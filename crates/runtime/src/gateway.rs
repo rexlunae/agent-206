@@ -949,6 +949,8 @@ impl Gateway {
                 ),
             )?;
         }
+        let programs_changed =
+            settings.program_directories != store.state.settings.program_directories;
         // Revocation also stops already-running inference and coding backends.
         let running = self.running.lock().map_err(poisoned("run"))?;
         for thread in &store.state.threads {
@@ -961,14 +963,16 @@ impl Gateway {
                     .find(|p| p.id == key.provider);
                 settings.providers.iter().find(|p| p.id == key.provider) != previous
             });
+            let current = store
+                .state
+                .settings
+                .backends
+                .iter()
+                .find(|b| b.kind == thread.backend);
+            // A runtime given program directories holds the old mounts.
             let backend_changed = thread.backend != CodingBackend::Native
-                && settings.backends.iter().find(|b| b.kind == thread.backend)
-                    != store
-                        .state
-                        .settings
-                        .backends
-                        .iter()
-                        .find(|b| b.kind == thread.backend);
+                && (settings.backends.iter().find(|b| b.kind == thread.backend) != current
+                    || (programs_changed && current.is_some_and(|b| b.program_directories)));
             if (provider_changed || backend_changed)
                 && let Some(token) = running.get(&thread.id)
             {
@@ -994,7 +998,7 @@ impl Gateway {
         self.stop_changed_mcp(
             &previous.mcp_servers,
             &store.state.settings.mcp_servers,
-            previous.program_directories != store.state.settings.program_directories,
+            programs_changed,
         )?;
         drop(store);
         // Background commands given a directory that was removed stop.
