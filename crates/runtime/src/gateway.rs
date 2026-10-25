@@ -972,7 +972,7 @@ impl Gateway {
             // A runtime given program directories holds the old mounts.
             let backend_changed = thread.backend != CodingBackend::Native
                 && (settings.backends.iter().find(|b| b.kind == thread.backend) != current
-                    || (programs_changed && current.is_some_and(|b| b.program_directories)));
+                    || (programs_changed && holds_programs(current, &thread.grant)));
             if (provider_changed || backend_changed)
                 && let Some(token) = running.get(&thread.id)
             {
@@ -2324,6 +2324,12 @@ pub fn scoped_path(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(target)
 }
 /// Replace `settings.toml` atomically with `settings`.
+/// Whether an external runtime is given the program directories at launch:
+/// its backend opted in and the thread may run programs.
+fn holds_programs(backend: Option<&BackendConfig>, grant: &Grant) -> bool {
+    backend.is_some_and(|b| b.program_directories)
+        && grant.capabilities.contains(&Capability::Execute)
+}
 fn write_settings(root: &Path, settings: &Settings) -> Result<()> {
     let text = toml::to_string_pretty(settings).map_err(GatewayError::EncodeSettings)?;
     let temporary = root.join("settings.toml.new");
