@@ -19,7 +19,11 @@ const SearchMemory = defineAction({
 const ReadMemory = defineAction({
   name: 'ReadMemory',
   description: 'Read a bounded Markdown path from the selected project memory.',
-  params: z.object({ projectId: z.string(), path: z.string() }),
+  params: z.object({
+    projectId: z.string(),
+    path: z.string(),
+    from: z.number().int().positive(),
+  }),
 });
 const AppendMemory = defineAction({
   name: 'AppendMemory',

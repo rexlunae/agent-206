@@ -394,12 +394,13 @@ pub(crate) fn write_file(
     let staged = StagedFile {
         directory: &directory,
         name: temporary,
+        removed: false,
     };
     file.write_all(contents).map_err(ProfileError::Write)?;
     file.sync_all().map_err(ProfileError::Write)?;
     drop(file);
 
-    match expected_digest {
+    let published = match expected_digest {
         Some(expected_digest) => {
             let latest = read_current(&directory, &name)?;
             if latest
@@ -422,15 +423,33 @@ pub(crate) fn write_file(
                     ProfileError::Write(error)
                 }
             }),
-    }
+    };
+    published?;
+    staged.remove()?;
+    sync_directory(&directory)?;
+    Ok(())
 }
 
 struct StagedFile<'a> {
     directory: &'a cap_std::fs::Dir,
     name: String,
+    removed: bool,
+}
+impl StagedFile<'_> {
+    fn remove(mut self) -> Result<(), ProfileError> {
+        match self.directory.remove_file(&self.name) {
+            Ok(()) => self.removed = true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.removed = true,
+            Err(error) => return Err(ProfileError::Write(error)),
+        }
+        Ok(())
+    }
 }
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
+        if self.removed {
+            return;
+        }
         if let Err(error) = self.directory.remove_file(&self.name)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -453,10 +472,11 @@ fn open_write_dir(dir: &Path) -> Result<cap_std::fs::Dir, ProfileError> {
             path: parent_path.to_owned(),
             source,
         })?;
-    match parent.symlink_metadata(name) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+    let created = match parent.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             parent.create_dir(name).map_err(ProfileError::Write)?;
+            true
         }
         Ok(_) => return Err(ProfileError::NotDirectory),
         Err(source) => {
@@ -465,6 +485,9 @@ fn open_write_dir(dir: &Path) -> Result<cap_std::fs::Dir, ProfileError> {
                 source,
             });
         }
+    };
+    if created {
+        sync_directory(&parent)?;
     }
     parent
         .open_dir(name)
@@ -472,6 +495,17 @@ fn open_write_dir(dir: &Path) -> Result<cap_std::fs::Dir, ProfileError> {
             path: dir.to_owned(),
             source,
         })
+}
+
+fn sync_directory(directory: &cap_std::fs::Dir) -> Result<(), ProfileError> {
+    #[cfg(unix)]
+    directory
+        .try_clone()
+        .map_err(ProfileError::Write)?
+        .into_std_file()
+        .sync_all()
+        .map_err(ProfileError::Write)?;
+    Ok(())
 }
 
 fn read_current(directory: &cap_std::fs::Dir, name: &str) -> Result<Option<Vec<u8>>, ProfileError> {

@@ -35,6 +35,12 @@ fn selected<'a>(
     }
 }
 
+fn profile_mode(value: &str) -> Option<Mode> {
+    Mode::ALL
+        .into_iter()
+        .find(|candidate| candidate.label() == value)
+}
+
 pub(crate) use a206_core::profiles::delegation;
 
 /// The profiles on the Modes page, with any file that could not be used.
@@ -211,7 +217,9 @@ fn ProfileEditor(
                 Field { label: rsx! { "Description" }, Input { value: ReadSignal::from(description), oninput: move |value| description.set(value), placeholder: "What this profile is for" } }
                 Field { label: rsx! { "Mode" }, hint: rsx! { "An optional fixed mode. The delegating conversation still controls the permitted model and capabilities." },
                     Select { label: name!("Profile mode"), value: ReadSignal::from(mode_value), placeholder: "Any permitted mode",
-                        options: Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())).collect(),
+                        options: std::iter::once(SelectChoice::new("", "Any permitted mode"))
+                            .chain(Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())))
+                            .collect(),
                         onchange: move |value: String| mode.set(value) }
                 }
                 Field { label: rsx! { "Model name" }, hint: rsx! { "Optional exact name as reported by a connected provider. It cannot add a model to the parent's allowed list." },
@@ -257,7 +265,7 @@ fn ProfileEditor(
                         id: id().trim().to_owned(),
                         name: name().trim().to_owned(),
                         description: (!description().trim().is_empty()).then(|| description().trim().to_owned()),
-                        mode: Mode::ALL.into_iter().find(|candidate| candidate.label() == mode()),
+                        mode: profile_mode(&mode()),
                         model: (!model().trim().is_empty()).then(|| model().trim().to_owned()),
                         connection: (!connection().trim().is_empty()).then(|| connection().trim().to_owned()),
                         capabilities: limit_capabilities().then_some(capabilities()),

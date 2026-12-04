@@ -20,6 +20,8 @@ use crate::{
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
+// Routable emits an unreachable fallback in its generated route parser.
+#[allow(unreachable_code)]
 #[derive(Clone, Debug, PartialEq, Routable)]
 pub(crate) enum Route {
     #[layout(Shell)]

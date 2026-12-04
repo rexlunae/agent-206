@@ -8,6 +8,19 @@ use a206_core::{
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
+fn advance_generation(mut generation: Signal<u64>) -> u64 {
+    let request = (*generation.peek()).wrapping_add(1);
+    generation.set(request);
+    request
+}
+
+fn memory_get_args(path: String, from: u32) -> Args {
+    let mut args = Args::new();
+    args.insert("path".into(), Value::Str(path));
+    args.insert("from".into(), Value::Int(i64::from(from)));
+    args
+}
+
 fn run_tool(
     project: Uuid,
     tool: &'static str,
@@ -15,10 +28,9 @@ fn run_tool(
     mut result: Signal<Option<(String, String)>>,
     mut failure: Signal<Option<ErrorReport>>,
     mut busy: Signal<bool>,
-    mut generation: Signal<u64>,
+    generation: Signal<u64>,
 ) {
-    let request = generation().wrapping_add(1);
-    generation.set(request);
+    let request = advance_generation(generation);
     result.set(None);
     failure.set(None);
     busy.set(true);
@@ -51,21 +63,23 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
     let mut selected = use_signal(|| project.map_or_else(String::new, |id| id.to_string()));
     let mut query = use_signal(String::new);
     let mut path = use_signal(|| "MEMORY.md".to_owned());
+    let mut from = use_signal(|| "1".to_owned());
     let mut note_path = use_signal(|| "memory/notes.md".to_owned());
     let mut note = use_signal(String::new);
     let mut result = use_signal(|| None::<(String, String)>);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut busy = use_signal(|| false);
-    let mut generation = use_signal(|| 0_u64);
+    let generation = use_signal(|| 0_u64);
 
     use_effect(use_reactive!(|project| {
         selected.set(project.map_or_else(String::new, |id| id.to_string()));
-        generation.set(generation().wrapping_add(1));
+        advance_generation(generation);
         result.set(None);
         failure.set(None);
         busy.set(false);
         query.set(String::new());
         path.set("MEMORY.md".into());
+        from.set("1".into());
         note_path.set("memory/notes.md".into());
         note.set(String::new());
     }));
@@ -113,12 +127,13 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                                 let project = Uuid::parse_str(&value).ok();
                                 selected.set(value);
                                 state.navigator.push(Route::Memory { project });
-                                generation.set(generation().wrapping_add(1));
+                                advance_generation(generation);
                                 result.set(None);
                                 failure.set(None);
                                 busy.set(false);
                                 query.set(String::new());
                                 path.set("MEMORY.md".into());
+                                from.set("1".into());
                                 note_path.set("memory/notes.md".into());
                                 note.set(String::new());
                             },
@@ -211,16 +226,21 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                                     label: rsx! { "Memory file path" },
                                     Input { value: ReadSignal::from(path), oninput: move |value| path.set(value), placeholder: "MEMORY.md or memory/decisions.md" }
                                 }
+                                Field {
+                                    label: rsx! { "Start line" },
+                                    hint: rsx! { "Search results include line numbers; enter one to read from that match." },
+                                    Input { value: ReadSignal::from(from), oninput: move |value| from.set(value), placeholder: "1" }
+                                }
                             }
                             CardFooter {
                                 Button {
                                     variant: ButtonVariant::Secondary,
-                                    disabled: !can_read || busy() || path().trim().is_empty(),
+                                    disabled: !can_read || busy() || path().trim().is_empty() || valid_start_line(&from()).is_none(),
                                     onclick: move |_| {
-                                        if let Some(project) = selected_id {
-                                            let mut args = Args::new();
-                                            args.insert("path".into(), Value::Str(path()));
-                                            run_tool(project, "memory_get", args, result, failure, busy, generation);
+                                        if let Some(project) = selected_id
+                                            && let Some(from) = valid_start_line(&from())
+                                        {
+                                            run_tool(project, "memory_get", memory_get_args(path(), from), result, failure, busy, generation);
                                         }
                                     },
                                     Icon { name: IconName::File, size: IconSize::Sm }
@@ -228,13 +248,13 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                                 }
                                 Button {
                                     variant: ButtonVariant::Ghost,
-                                    disabled: !can_read || busy(),
+                                    disabled: !can_read || busy() || valid_start_line(&from()).is_none(),
                                     onclick: move |_| {
                                         path.set("MEMORY.md".into());
-                                        if let Some(project) = selected_id {
-                                            let mut args = Args::new();
-                                            args.insert("path".into(), Value::Str("MEMORY.md".into()));
-                                            run_tool(project, "memory_get", args, result, failure, busy, generation);
+                                        if let Some(project) = selected_id
+                                            && let Some(from) = valid_start_line(&from())
+                                        {
+                                            run_tool(project, "memory_get", memory_get_args("MEMORY.md".into(), from), result, failure, busy, generation);
                                         }
                                     },
                                     "Read MEMORY.md"
@@ -301,5 +321,71 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                 }
             }
         }
+    }
+}
+
+fn valid_start_line(value: &str) -> Option<u32> {
+    value.trim().parse::<u32>().ok().filter(|line| *line > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[component]
+    fn ResultAfterRequest(project: bool) -> Element {
+        let generation = use_signal(|| 0_u64);
+        let mut result = use_signal(|| None::<&'static str>);
+        let mut received = use_signal(|| false);
+        use_effect(use_reactive!(|project| {
+            let _ = project;
+            advance_generation(generation);
+            result.set(None);
+        }));
+        use_effect(move || {
+            if !received() {
+                received.set(true);
+                result.set(Some("search reply"));
+                advance_generation(generation);
+            }
+        });
+        rsx! {
+            if let Some(reply) = result() {
+                p { "{reply}" }
+            }
+        }
+    }
+
+    #[test]
+    fn search_reply_survives_generation_bump_without_project_change() {
+        let mut dom = VirtualDom::new_with_props(
+            ResultAfterRequest,
+            ResultAfterRequestProps { project: true },
+        );
+        dom.rebuild_to_vec();
+        for _ in 0..4 {
+            dom.render_immediate_to_vec();
+        }
+        assert!(dioxus_ssr::render(&dom).contains("search reply"));
+    }
+
+    #[test]
+    fn memory_get_can_read_a_search_match_by_line_number() {
+        let line = 137;
+        let args = memory_get_args("memory/decisions.md".into(), line);
+        assert_eq!(
+            args.get("path"),
+            Some(&Value::Str("memory/decisions.md".into()))
+        );
+        assert_eq!(args.get("from"), Some(&Value::Int(i64::from(line))));
+    }
+
+    #[test]
+    fn memory_start_line_must_be_a_positive_integer() {
+        assert_eq!(valid_start_line(" 137 "), Some(137));
+        assert_eq!(valid_start_line("0"), None);
+        assert_eq!(valid_start_line("-1"), None);
+        assert_eq!(valid_start_line("1.5"), None);
+        assert_eq!(valid_start_line("4294967296"), None);
     }
 }
