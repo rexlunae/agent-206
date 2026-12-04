@@ -6,17 +6,20 @@
 //! rest. Only regular files are read, each bounded; the directory is in the
 //! gateway's protected state, which agents' tools cannot write.
 use a206_core::{
-    AgentProfile, AgentProfiles, Capability, ErrorKind, Mode, ModelKey, ProfileProblem,
-    ProviderConfig,
+    AgentProfile, AgentProfileDraft, AgentProfiles, Capability, ErrorKind, Mode, ModelKey,
+    ProfileProblem, ProviderConfig,
     profiles::{MAX_DESCRIPTION, MAX_FILE, MAX_INSTRUCTIONS, MAX_NAME, MAX_PROFILES, valid_id},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Why profiles, or one profile, could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -31,12 +34,22 @@ pub enum ProfileError {
     Read(#[source] std::io::Error),
     #[error("profile files must be regular files")]
     NotRegular,
+    #[error("the profile directory must be a regular directory, not a symbolic link")]
+    NotDirectory,
     #[error("profile files are limited to {MAX_FILE} bytes")]
     TooLarge,
     #[error("the profile file is not UTF-8 text")]
     Utf8(#[source] std::string::FromUtf8Error),
     #[error("the profile file is not valid profile TOML")]
     Parse(#[source] toml::de::Error),
+    #[error("could not encode the profile TOML")]
+    Encode(#[source] toml::ser::Error),
+    #[error("could not write the profile file")]
+    Write(#[source] std::io::Error),
+    #[error("the profile changed after it was loaded; refresh and try again")]
+    Conflict,
+    #[error("the gateway profile writer is unavailable")]
+    WriterPoisoned,
     #[error(
         "profile file names must be 1–64 lowercase letters, digits, `-` or `_`, ending in `.toml`"
     )]
@@ -77,6 +90,7 @@ impl crate::error::Classified for ProfileError {
         Some(match self {
             Self::Directory { .. } | Self::Read(_) => return None,
             Self::NotRegular
+            | Self::NotDirectory
             | Self::TooLarge
             | Self::Utf8(_)
             | Self::Parse(_)
@@ -89,15 +103,19 @@ impl crate::error::Classified for ProfileError {
             | Self::Mode { .. }
             | Self::AmbiguousModel { .. }
             | Self::ModelMismatch { .. } => ErrorKind::InvalidRequest,
+            Self::Conflict => ErrorKind::Conflict,
+            Self::WriterPoisoned => ErrorKind::Internal,
             Self::Unusable(..) => ErrorKind::InvalidRequest,
             Self::Unknown(_) => ErrorKind::NotFound,
             Self::ModelDenied { .. } => ErrorKind::PermissionDenied,
+            Self::Encode(_) => ErrorKind::Internal,
+            Self::Write(_) => return None,
         })
     }
 }
 
 /// A profile file's fields, as the user writes them.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     name: String,
@@ -286,6 +304,208 @@ pub fn parse(id: &str, text: &str, digest: String) -> Result<AgentProfile, Profi
         instructions: file.instructions.trim().to_owned(),
         digest,
     })
+}
+
+/// Validate and atomically create or update one profile. An update must name
+/// the digest that was reviewed; a create refuses to replace an existing file.
+pub fn save(
+    dir: &Path,
+    draft: AgentProfileDraft,
+    expected_digest: Option<&str>,
+) -> Result<AgentProfile, ProfileError> {
+    let file = File {
+        name: draft.name,
+        description: draft.description,
+        mode: draft.mode,
+        model: draft.model,
+        connection: draft.connection,
+        capabilities: draft.capabilities,
+        instructions: draft.instructions,
+    };
+    let text = toml::to_string(&file).map_err(ProfileError::Encode)?;
+    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
+    let profile = parse(&draft.id, &text, digest)?;
+    write_file(
+        dir,
+        &draft.id,
+        text.as_bytes(),
+        expected_digest,
+        MAX_PROFILES,
+    )?;
+    Ok(profile)
+}
+
+/// Atomically write a bounded TOML file under a protected gateway directory.
+/// `None` creates only; `Some` updates only the exact file the user reviewed.
+pub(crate) fn write_file(
+    dir: &Path,
+    id: &str,
+    contents: &[u8],
+    expected_digest: Option<&str>,
+    limit: usize,
+) -> Result<(), ProfileError> {
+    let _writer = WRITE_LOCK
+        .lock()
+        .map_err(|_| ProfileError::WriterPoisoned)?;
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    if contents.len() as u64 > MAX_FILE {
+        return Err(ProfileError::TooLarge);
+    }
+    let directory = open_write_dir(dir)?;
+    let name = format!("{id}.toml");
+    let current = read_current(&directory, &name)?;
+    match (expected_digest, current.as_deref()) {
+        (Some(expected), Some(bytes)) if file_digest(bytes) == expected => {}
+        (Some(_), _) | (None, Some(_)) => return Err(ProfileError::Conflict),
+        (None, None) => {
+            let entries = directory
+                .read_dir(".")
+                .map_err(|source| ProfileError::Directory {
+                    path: dir.to_owned(),
+                    source,
+                })?;
+            let mut count = 0;
+            for entry in entries {
+                let entry = entry.map_err(|source| ProfileError::Directory {
+                    path: dir.to_owned(),
+                    source,
+                })?;
+                if Path::new(&entry.file_name())
+                    .extension()
+                    .is_some_and(|extension| extension == "toml")
+                {
+                    count += 1;
+                }
+            }
+            if count >= limit {
+                return Err(ProfileError::TooMany { limit });
+            }
+        }
+    }
+
+    let temporary = format!(".agent206-{}.tmp", uuid::Uuid::new_v4().simple());
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = directory
+        .open_with(&temporary, &options)
+        .map_err(ProfileError::Write)?;
+    let staged = StagedFile {
+        directory: &directory,
+        name: temporary,
+    };
+    file.write_all(contents).map_err(ProfileError::Write)?;
+    file.sync_all().map_err(ProfileError::Write)?;
+    drop(file);
+
+    match expected_digest {
+        Some(expected_digest) => {
+            let latest = read_current(&directory, &name)?;
+            if latest
+                .as_deref()
+                .is_none_or(|bytes| file_digest(bytes) != expected_digest)
+            {
+                Err(ProfileError::Conflict)
+            } else {
+                directory
+                    .rename(&staged.name, &directory, &name)
+                    .map_err(ProfileError::Write)
+            }
+        }
+        None => directory
+            .hard_link(&staged.name, &directory, &name)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    ProfileError::Conflict
+                } else {
+                    ProfileError::Write(error)
+                }
+            }),
+    }
+}
+
+struct StagedFile<'a> {
+    directory: &'a cap_std::fs::Dir,
+    name: String,
+}
+impl Drop for StagedFile<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.directory.remove_file(&self.name)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not remove a profile staging file"
+            );
+        }
+    }
+}
+
+fn open_write_dir(dir: &Path) -> Result<cap_std::fs::Dir, ProfileError> {
+    let parent_path = dir.parent().ok_or(ProfileError::Id)?;
+    let name = dir
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(ProfileError::Id)?;
+    let parent = cap_std::fs::Dir::open_ambient_dir(parent_path, cap_std::ambient_authority())
+        .map_err(|source| ProfileError::Directory {
+            path: parent_path.to_owned(),
+            source,
+        })?;
+    match parent.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            parent.create_dir(name).map_err(ProfileError::Write)?;
+        }
+        Ok(_) => return Err(ProfileError::NotDirectory),
+        Err(source) => {
+            return Err(ProfileError::Directory {
+                path: dir.to_owned(),
+                source,
+            });
+        }
+    }
+    parent
+        .open_dir(name)
+        .map_err(|source| ProfileError::Directory {
+            path: dir.to_owned(),
+            source,
+        })
+}
+
+fn read_current(directory: &cap_std::fs::Dir, name: &str) -> Result<Option<Vec<u8>>, ProfileError> {
+    match directory.symlink_metadata(name) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(ProfileError::NotRegular),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(ProfileError::Read(source)),
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = directory
+        .open_with(name, &options)
+        .map_err(ProfileError::Read)?;
+    if !file.metadata().map_err(ProfileError::Read)?.is_file() {
+        return Err(ProfileError::NotRegular);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)
+        .map_err(ProfileError::Read)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(ProfileError::TooLarge);
+    }
+    Ok(Some(bytes))
+}
+
+fn file_digest(bytes: &[u8]) -> String {
+    crate::instructions::hex(&Sha256::digest(bytes))
 }
 
 /// The one permitted model `profile` names, if it names one.

@@ -6,6 +6,7 @@ use crate::{
     conversation::Workspace as Chat,
     imports::Imports,
     inbox::Inbox,
+    memory::Memory,
     messengers::Messengers,
     pages::{
         Browser, Conversations, Documents, Downloads, Extensions, Joshua, Overview as Workspace,
@@ -54,6 +55,8 @@ pub(crate) enum Route {
     Browser {},
     #[route("/documents")]
     Documents {},
+    #[route("/memory?:project")]
+    Memory { project: Option<Uuid> },
     #[route("/schedules")]
     Schedules {},
     #[route("/settings/appearance")]
@@ -75,6 +78,13 @@ pub(crate) enum Route {
 }
 
 impl Route {
+    pub(crate) fn is_current(&self, current: &Self) -> bool {
+        match (self, current) {
+            (Self::Memory { .. }, Self::Memory { .. }) => true,
+            _ => self == current,
+        }
+    }
+
     pub(crate) fn icon(&self) -> IconName {
         match self {
             Self::Workspace {} | Self::NotFound { .. } => IconName::Home,
@@ -89,6 +99,7 @@ impl Route {
             Self::Extensions {} => IconName::Plus,
             Self::Browser {} => IconName::Globe,
             Self::Documents {} => IconName::File,
+            Self::Memory { .. } => IconName::File,
             Self::Schedules {} => IconName::Clock,
             Self::Appearance {} => IconName::Settings,
             Self::Prompts {} => IconName::Edit,
@@ -111,6 +122,7 @@ impl Route {
             ],
             vec![
                 Self::Documents {},
+                Self::Memory { project: None },
                 Self::Browser {},
                 Self::Downloads {},
                 Self::Schedules {},
@@ -143,6 +155,7 @@ impl Route {
             Self::Extensions {} => "Extensions",
             Self::Browser {} => "Browser",
             Self::Documents {} => "Documents & git",
+            Self::Memory { .. } => "Project memory",
             Self::Schedules {} => "Schedules",
             Self::Appearance {} => "Appearance",
             Self::Prompts {} => "Agent modes",
@@ -255,6 +268,7 @@ pub(crate) mod tests {
         ] {
             assert_eq!(route.to_string().parse::<Route>().unwrap(), route);
         }
+
         assert_eq!(
             format!("/conversations/{id}").parse::<Route>().unwrap(),
             Route::Chat {
@@ -269,6 +283,34 @@ pub(crate) mod tests {
                 Route::NotFound { .. }
             ));
         }
+    }
+
+    #[test]
+    fn project_memory_address_keeps_its_optional_project() {
+        let project = Uuid::new_v4();
+        let routes = [
+            Route::Memory { project: None },
+            Route::Memory {
+                project: Some(project),
+            },
+        ];
+        for route in &routes {
+            assert_eq!(route.to_string().parse::<Route>().unwrap(), route.clone());
+        }
+        assert!(routes[0].is_current(&routes[1]));
+    }
+
+    #[test]
+    fn project_memory_deep_link_renders_the_shared_page() {
+        let project = Uuid::new_v4();
+        let (dom, history) = app_at(&format!("/memory?project={project}"));
+        let html = dioxus_ssr::render(&dom);
+        assert_eq!(
+            history.current_route(),
+            format!("/memory?project={project}")
+        );
+        assert!(html.contains("<h1>Project memory</h1>"));
+        assert!(html.contains("never added to a conversation automatically"));
     }
 
     /// Complete first-time setup once for this test process; the client stays lazy,

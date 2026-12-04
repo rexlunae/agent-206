@@ -4,11 +4,13 @@
 //! state, each problem reported beside the teams that can be used.
 use crate::agent_profiles::{self, ProfileError, Source, optional};
 use a206_core::{
-    AgentProfile, AgentTeam, AgentTeams, ErrorKind, TeamMember, TeamRole, ThreadTeam,
-    profiles::{MAX_DESCRIPTION, MAX_INSTRUCTIONS, MAX_NAME, valid_id},
+    AgentProfile, AgentTeam, AgentTeamDraft, AgentTeams, ErrorKind, TeamMember, TeamRole,
+    ThreadTeam,
+    profiles::{MAX_DESCRIPTION, MAX_FILE, MAX_INSTRUCTIONS, MAX_NAME, valid_id},
     teams::{MAX_MEMBERS, MAX_TEAMS},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, path::Path};
 
 /// Why teams, or one team, could not be read or used.
@@ -18,6 +20,8 @@ pub enum TeamError {
     File(#[from] ProfileError),
     #[error("the team file is not valid team TOML")]
     Parse(#[source] toml::de::Error),
+    #[error("could not encode the team TOML")]
+    Encode(#[source] toml::ser::Error),
     #[error("`{0}` is not an agent profile ID")]
     ProfileId(String),
     #[error("a team needs 1–{MAX_MEMBERS} `members`")]
@@ -52,6 +56,7 @@ impl crate::error::Classified for TeamError {
             | Self::Duplicate(_)
             | Self::Unusable(..)
             | Self::MemberRequired => ErrorKind::InvalidRequest,
+            Self::Encode(_) => ErrorKind::Internal,
             Self::Unknown(_) => ErrorKind::NotFound,
             Self::NotAMember(_) | Self::Nested => ErrorKind::PermissionDenied,
         })
@@ -59,7 +64,7 @@ impl crate::error::Classified for TeamError {
 }
 
 /// A team file's fields, as the user writes them.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct File {
     name: String,
@@ -86,6 +91,41 @@ pub fn find(dir: &Path, id: &str) -> Result<AgentTeam, TeamError> {
         Err(error) => Err(error.into()),
     }
     .map_err(|error| TeamError::Unusable(id.into(), Box::new(error)))
+}
+
+/// Validate and atomically create or update one team. The referenced profiles
+/// must exist and be usable before the team file is published.
+pub fn save(
+    dir: &Path,
+    profiles_dir: &Path,
+    draft: AgentTeamDraft,
+    expected_digest: Option<&str>,
+) -> Result<AgentTeam, TeamError> {
+    let file = File {
+        name: draft.name,
+        description: draft.description,
+        coordinator: draft.coordinator,
+        members: draft.members,
+        instructions: draft.instructions,
+    };
+    let text = toml::to_string(&file).map_err(TeamError::Encode)?;
+    if text.len() as u64 > MAX_FILE {
+        return Err(ProfileError::TooLarge.into());
+    }
+    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
+    let team = parse(Source {
+        id: draft.id.clone(),
+        text: text.clone(),
+        digest,
+    })?;
+    for profile in std::iter::once(&team.coordinator).chain(&team.members) {
+        agent_profiles::find(profiles_dir, profile).map_err(|source| TeamError::Member {
+            member: profile.clone(),
+            source,
+        })?;
+    }
+    agent_profiles::write_file(dir, &draft.id, text.as_bytes(), expected_digest, MAX_TEAMS)?;
+    Ok(team)
 }
 
 /// A team from its file.
