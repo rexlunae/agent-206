@@ -500,9 +500,8 @@ fn open_write_dir(dir: &Path) -> Result<cap_std::fs::Dir, ProfileError> {
 fn sync_directory(directory: &cap_std::fs::Dir) -> Result<(), ProfileError> {
     #[cfg(unix)]
     directory
-        .try_clone()
+        .open(".")
         .map_err(ProfileError::Write)?
-        .into_std_file()
         .sync_all()
         .map_err(ProfileError::Write)?;
     Ok(())
