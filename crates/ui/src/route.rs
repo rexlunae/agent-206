@@ -1,4 +1,7 @@
 //! Shared, typed navigation. Thread identity and split view have a single source of truth.
+// Routable emits an unreachable fallback in its generated route parser.
+#![allow(unreachable_code)]
+
 use crate::pages::Gateway;
 use crate::{
     PageFrame, Shell,
@@ -20,8 +23,6 @@ use crate::{
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
-// Routable emits an unreachable fallback in its generated route parser.
-#[allow(unreachable_code)]
 #[derive(Clone, Debug, PartialEq, Routable)]
 pub(crate) enum Route {
     #[layout(Shell)]
