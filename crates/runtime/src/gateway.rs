@@ -34,6 +34,7 @@ mod statuses;
 pub use plans::Plans;
 pub use pushes::Pushes;
 mod imports;
+mod operations;
 mod pause;
 mod profiles;
 mod skills;
@@ -412,6 +413,7 @@ pub struct Gateway {
     extensions: crate::extension_host::ExtensionHost,
     downloads: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
     running: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
+    work_starts: Arc<Mutex<BTreeSet<Id>>>,
     /// Native runs taking `Steer` messages; changed under the store lock.
     accepting: Arc<Mutex<BTreeSet<Id>>>,
     /// Bumped whenever a conversation is paused or resumed, so paused runs
@@ -620,6 +622,7 @@ impl Gateway {
             staged: Arc::default(),
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
+            work_starts: Arc::default(),
             accepting: Arc::new(Mutex::new(BTreeSet::new())),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
             pairing: Arc::new(Mutex::new(None)),
@@ -999,6 +1002,346 @@ impl Gateway {
         self.publish_messengers()?;
         Ok(Reply::Ok)
     }
+    async fn send(
+        &self,
+        id: Id,
+        text: String,
+        attachments: Vec<a206_core::TextAttachment>,
+        images: Vec<a206_core::ImageAttachment>,
+        work_item: Option<Id>,
+    ) -> Result<Reply> {
+        check(
+            images.len() <= MAX_IMAGES,
+            GatewayError::Invalid("attach at most four images"),
+        )?;
+        // Every image must still be stored exactly as staged.
+        if !images.is_empty() {
+            let (store, staged) = (self.images.clone(), images.clone());
+            tokio::task::spawn_blocking(move || {
+                staged
+                    .iter()
+                    .try_for_each(|image| store.read(image).map(drop))
+            })
+            .await??;
+        }
+        let image_size: usize = images.iter().map(|i| i.name.len() + 256).sum();
+        check(
+            attachments.len() <= 8,
+            GatewayError::Invalid("attach at most eight text documents"),
+        )?;
+        let attachment_size: usize = attachments.iter().map(|a| a.text.len()).sum();
+        check(
+            text.len() + attachment_size <= 128 * 1024,
+            GatewayError::Invalid("message and attachments exceed 128 KiB"),
+        )?;
+        for attachment in &attachments {
+            check(
+                !attachment.name.is_empty()
+                    && attachment.name.len() <= 255
+                    && !attachment.name.chars().any(char::is_control),
+                GatewayError::Invalid("invalid attachment name"),
+            )?;
+            check(
+                !attachment.text.contains('\0'),
+                GatewayError::Invalid("only UTF-8 text attachments are supported"),
+            )?;
+        }
+        check(
+            (!text.trim().is_empty() || !attachments.is_empty() || !images.is_empty())
+                && text.len() <= 128 * 1024,
+            GatewayError::Invalid("message must be 1–131072 bytes"),
+        )?;
+        let (token, config, thread, prompt, info, backend, workspace, root) = {
+            let mut store = self.lock()?;
+            // Admit the message only with room for it and for the
+            // run's first round, which applies the same bound, so an
+            // accepted message is never left without a reply for lack
+            // of storage.
+            check(
+                store.remaining()?
+                    >= text.len()
+                        + attachment_size
+                        + image_size
+                        + MESSAGE_OVERHEAD
+                        + run::NEXT_ROUND,
+                GatewayError::HistoryFull,
+            )?;
+            // Images never sent are removed under this lock, so one
+            // still present now stays once the message refers to it.
+            if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
+                return Err(crate::images::ImageError::Missing {
+                    digest: gone.digest.clone(),
+                }
+                .into());
+            }
+            let current = store.thread(id)?;
+            check(
+                current.state != RunState::Running,
+                GatewayError::Conflict("thread is already running"),
+            )?;
+            let (config, info) = native_model(&store.state, current)?;
+            if !images.is_empty() {
+                // An unreported capability is left to the provider,
+                // whose refusal reaches the client.
+                check(
+                    info.image_input != Some(false),
+                    GatewayError::Invalid(
+                        "the selected model's API reports that it does not accept images",
+                    ),
+                )?;
+            }
+            let prompt = store
+                .state
+                .settings
+                .prompts
+                .iter()
+                .find(|p| p.mode == current.mode)
+                .map(|p| p.prompt.clone())
+                .ok_or(GatewayError::Invalid("mode prompt missing"))?;
+            let prompt = with_profile(prompt, current);
+            let backend = if current.backend == CodingBackend::Native {
+                None
+            } else {
+                let backend = store
+                    .state
+                    .settings
+                    .backends
+                    .iter()
+                    .find(|b| b.kind == current.backend)
+                    .cloned()
+                    .ok_or(GatewayError::Invalid("coding backend is not configured"))?;
+                crate::backends::validate_selection(&config, current, &backend)?;
+                Some(backend)
+            };
+            let workspace = current
+                .project
+                .and_then(|id| store.state.projects.iter().find(|p| p.id == id))
+                .map(|p| PathBuf::from(&p.root));
+            let root = store.root.clone();
+            let previous = work_item.map(|_| store.thread(id).cloned()).transpose()?;
+            let thread = store.thread_mut(id)?;
+            thread.messages.push(Message {
+                id: Id::new_v4(),
+                role: Role::User,
+                text,
+                attachments,
+                images,
+                at: now(),
+                backend: thread.backend,
+                tool_calls: vec![],
+                compaction: None,
+                reasoning: String::new(),
+                reasoning_shortened: false,
+            });
+            thread.state = RunState::Running;
+            thread.backend_activity = None;
+            thread.error = None;
+            // The previous run's cost is not this run's.
+            thread.run_usage = None;
+            let copy = thread.clone();
+            if let Some(item) = work_item {
+                let work = store
+                    .state
+                    .work_items
+                    .iter()
+                    .find(|work| work.id == item)
+                    .ok_or(GatewayError::NotFound("work item not found"))?;
+                check(
+                    work.thread == Some(id) && !work.brief_admitted,
+                    GatewayError::Conflict("work item brief was already admitted or unlinked"),
+                )?;
+            }
+            // A subagent run its parent reserved is cancelled with it.
+            let token = match delegation::admit(self, id) {
+                Ok(token) => token,
+                Err(error) => {
+                    if let Some(previous) = previous {
+                        *store.thread_mut(id)? = previous;
+                    }
+                    return Err(error);
+                }
+            };
+            let admitted = (|| -> Result<()> {
+                if backend.is_none() {
+                    self.open_steering(id)?;
+                }
+                if let Some(item) = work_item {
+                    store
+                        .state
+                        .work_items
+                        .iter_mut()
+                        .find(|work| work.id == item)
+                        .ok_or(GatewayError::NotFound("work item not found"))?
+                        .brief_admitted = true;
+                }
+                store.persist(Some(EventKind::ThreadChanged { id }))?;
+                Ok(())
+            })();
+            if let Err(error) = admitted {
+                if let Some(item) = work_item
+                    && let Some(work) = store
+                        .state
+                        .work_items
+                        .iter_mut()
+                        .find(|work| work.id == item)
+                {
+                    work.brief_admitted = false;
+                }
+                if let Some(previous) = previous {
+                    *store.thread_mut(id)? = previous;
+                }
+                // The thread stays as last saved: no run to cancel or steer.
+                self.withdraw(id);
+                return Err(error);
+            }
+            (token, config, copy, prompt, info, backend, workspace, root)
+        };
+        let Some(backend) = backend else {
+            let ended = self
+                .native_run(&run::Native {
+                    thread: id,
+                    config,
+                    info,
+                    prompt,
+                    root,
+                    cancel: token.clone(),
+                })
+                .await;
+            self.running.lock().map_err(poisoned("run"))?.remove(&id);
+            self.expire_approvals(id)?;
+            let mut store = self.lock()?;
+            let thread = store.thread_mut(id)?;
+            run::settle_unfinished(thread);
+            match ended {
+                run::Ended::Complete { last, total } => {
+                    thread.usage = Some(last);
+                    thread.run_usage = Some(total);
+                    thread.state = RunState::Complete;
+                }
+                run::Ended::Failed(error) => fail_run(thread, id, &error),
+                run::Ended::Cancelled => thread.state = RunState::Cancelled,
+            }
+            // After the outcome: the run never read these.
+            self.settle_steering(thread)?;
+            // A pause holds a run; with the run over there is
+            // nothing left to hold.
+            thread.paused = false;
+            thread.held = false;
+            let thread = thread.clone();
+            store.persist(Some(EventKind::RunEnded {
+                thread: id,
+                state: thread.state.clone(),
+            }))?;
+            return Ok(Reply::Thread(Box::new(thread)));
+        };
+        let (sender, mut progress) = tokio::sync::mpsc::channel(32);
+        let dispatched = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let operation = async {
+            // Only the answered message's images are sent, so only
+            // they are read; as for native rounds, one changed or
+            // removed since it was attached is reported, not sent.
+            let images = match crate::backends::answered(&thread) {
+                Some(message) if !message.images.is_empty() => {
+                    let (images, message, info) =
+                        (self.images.clone(), message.clone(), info.clone());
+                    tokio::task::spawn_blocking(move || {
+                        crate::provider::ImageData::load_message(&images, &message, &info)
+                    })
+                    .await??
+                }
+                _ => crate::provider::ImageData::default(),
+            };
+            Ok::<_, GatewayError>(
+                crate::backends::complete(crate::backends::Run {
+                    config: &config,
+                    thread: &thread,
+                    prompt: &prompt,
+                    info: &info,
+                    images: &images,
+                    backend: &backend,
+                    workspace: workspace.as_deref(),
+                    state_root: &root,
+                    progress: sender,
+                    cancel: token.clone(),
+                    dispatched: dispatched.clone(),
+                })
+                .await?,
+            )
+        };
+        let mut operation = Box::pin(operation);
+        let mut progress_open = true;
+        let mut partial = PartialReply::default();
+        let mut activity_count = 0;
+        let result = loop {
+            let due = partial.due();
+            tokio::select! {
+                result = &mut operation => break (!token.is_cancelled()).then_some(result),
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
+                    let mut store = self.lock()?;
+                    partial.publish(&mut store, id)?;
+                }
+                update = progress.recv(), if progress_open => {
+                    let Some(update) = update else { progress_open = false; continue; };
+                    if let crate::backends::Progress::Activity(title) = update {
+                        if activity_count < 128 {
+                            activity_count += 1;
+                            let mut store = self.lock()?;
+                            store.thread_mut(id)?.backend_activity = Some(title.clone());
+                            store.persist(Some(EventKind::BackendActivity { thread: id, title }))?;
+                        }
+                    } else if partial.update(update) {
+                        let mut store = self.lock()?;
+                        partial.publish(&mut store, id)?;
+                    }
+                }
+            }
+        };
+        // External cancellation returns only after the proxy closes and
+        // the isolated process group is killed and its root reaped.
+        drop(operation);
+        // Text sent before the run ended still belongs to its reply.
+        while let Ok(update) = progress.try_recv() {
+            partial.update(update);
+        }
+        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        let mut store = self.lock()?;
+        let thread = store.thread_mut(id)?;
+        // A backend reports one total for its whole run; a run that
+        // ended without one counts once if it reached the provider.
+        match &result {
+            Some(Ok((_, usage))) => thread.usage_total.record(config.id, usage),
+            _ if dispatched.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
+                thread.usage_total.record_incomplete()
+            }
+            _ => {}
+        }
+        match result {
+            Some(Ok((text, usage))) => {
+                partial.finish(thread, text, None);
+                // A backend reports one total for its whole run.
+                thread.run_usage = Some(usage.clone());
+                thread.usage = Some(usage);
+                thread.state = RunState::Complete;
+            }
+            Some(Err(e)) => {
+                // Partial text stays visible, followed by the failure;
+                // the run is Failed, never Complete.
+                partial.apply(thread);
+                fail_run(thread, id, &e);
+            }
+            None => {
+                partial.apply(thread);
+                thread.state = RunState::Cancelled;
+            }
+        }
+        let thread = thread.clone();
+        store.persist(Some(EventKind::RunEnded {
+            thread: id,
+            state: thread.state.clone(),
+        }))?;
+        Ok(Reply::Thread(Box::new(thread)))
+    }
+
     async fn handle(&self, command: Command) -> Result<Reply> {
         match command {
             Command::GatewayStatus => Ok(Reply::Gateway(GatewayInfo {
@@ -1323,300 +1666,11 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::Send {
-                thread: id,
+                thread,
                 text,
                 attachments,
                 images,
-            } => {
-                check(
-                    images.len() <= MAX_IMAGES,
-                    GatewayError::Invalid("attach at most four images"),
-                )?;
-                // Every image must still be stored exactly as staged.
-                if !images.is_empty() {
-                    let (store, staged) = (self.images.clone(), images.clone());
-                    tokio::task::spawn_blocking(move || {
-                        staged
-                            .iter()
-                            .try_for_each(|image| store.read(image).map(drop))
-                    })
-                    .await??;
-                }
-                let image_size: usize = images.iter().map(|i| i.name.len() + 256).sum();
-                check(
-                    attachments.len() <= 8,
-                    GatewayError::Invalid("attach at most eight text documents"),
-                )?;
-                let attachment_size: usize = attachments.iter().map(|a| a.text.len()).sum();
-                check(
-                    text.len() + attachment_size <= 128 * 1024,
-                    GatewayError::Invalid("message and attachments exceed 128 KiB"),
-                )?;
-                for attachment in &attachments {
-                    check(
-                        !attachment.name.is_empty()
-                            && attachment.name.len() <= 255
-                            && !attachment.name.chars().any(char::is_control),
-                        GatewayError::Invalid("invalid attachment name"),
-                    )?;
-                    check(
-                        !attachment.text.contains('\0'),
-                        GatewayError::Invalid("only UTF-8 text attachments are supported"),
-                    )?;
-                }
-                check(
-                    (!text.trim().is_empty() || !attachments.is_empty() || !images.is_empty())
-                        && text.len() <= 128 * 1024,
-                    GatewayError::Invalid("message must be 1–131072 bytes"),
-                )?;
-                let (token, config, thread, prompt, info, backend, workspace, root) = {
-                    let mut store = self.lock()?;
-                    // Admit the message only with room for it and for the
-                    // run's first round, which applies the same bound, so an
-                    // accepted message is never left without a reply for lack
-                    // of storage.
-                    check(
-                        store.remaining()?
-                            >= text.len()
-                                + attachment_size
-                                + image_size
-                                + MESSAGE_OVERHEAD
-                                + run::NEXT_ROUND,
-                        GatewayError::HistoryFull,
-                    )?;
-                    // Images never sent are removed under this lock, so one
-                    // still present now stays once the message refers to it.
-                    if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
-                        return Err(crate::images::ImageError::Missing {
-                            digest: gone.digest.clone(),
-                        }
-                        .into());
-                    }
-                    let current = store.thread(id)?;
-                    check(
-                        current.state != RunState::Running,
-                        GatewayError::Conflict("thread is already running"),
-                    )?;
-                    let (config, info) = native_model(&store.state, current)?;
-                    if !images.is_empty() {
-                        // An unreported capability is left to the provider,
-                        // whose refusal reaches the client.
-                        check(
-                            info.image_input != Some(false),
-                            GatewayError::Invalid(
-                                "the selected model's API reports that it does not accept images",
-                            ),
-                        )?;
-                    }
-                    let prompt = store
-                        .state
-                        .settings
-                        .prompts
-                        .iter()
-                        .find(|p| p.mode == current.mode)
-                        .map(|p| p.prompt.clone())
-                        .ok_or(GatewayError::Invalid("mode prompt missing"))?;
-                    let prompt = with_profile(prompt, current);
-                    let backend = if current.backend == CodingBackend::Native {
-                        None
-                    } else {
-                        let backend = store
-                            .state
-                            .settings
-                            .backends
-                            .iter()
-                            .find(|b| b.kind == current.backend)
-                            .cloned()
-                            .ok_or(GatewayError::Invalid("coding backend is not configured"))?;
-                        crate::backends::validate_selection(&config, current, &backend)?;
-                        Some(backend)
-                    };
-                    let workspace = current
-                        .project
-                        .and_then(|id| store.state.projects.iter().find(|p| p.id == id))
-                        .map(|p| PathBuf::from(&p.root));
-                    let root = store.root.clone();
-                    let thread = store.thread_mut(id)?;
-                    thread.messages.push(Message {
-                        id: Id::new_v4(),
-                        role: Role::User,
-                        text,
-                        attachments,
-                        images,
-                        at: now(),
-                        backend: thread.backend,
-                        tool_calls: vec![],
-                        compaction: None,
-                        reasoning: String::new(),
-                        reasoning_shortened: false,
-                    });
-                    thread.state = RunState::Running;
-                    thread.backend_activity = None;
-                    thread.error = None;
-                    // The previous run's cost is not this run's.
-                    thread.run_usage = None;
-                    let copy = thread.clone();
-                    // A subagent run its parent reserved is cancelled with it.
-                    let token = delegation::admit(self, id)?;
-                    let admitted = (|| -> Result<()> {
-                        if backend.is_none() {
-                            self.open_steering(id)?;
-                        }
-                        store.persist(Some(EventKind::ThreadChanged { id }))?;
-                        Ok(())
-                    })();
-                    if let Err(error) = admitted {
-                        // The thread stays as last saved: no run to cancel or steer.
-                        self.withdraw(id);
-                        return Err(error);
-                    }
-                    (token, config, copy, prompt, info, backend, workspace, root)
-                };
-                let Some(backend) = backend else {
-                    let ended = self
-                        .native_run(&run::Native {
-                            thread: id,
-                            config,
-                            info,
-                            prompt,
-                            root,
-                            cancel: token.clone(),
-                        })
-                        .await;
-                    self.running.lock().map_err(poisoned("run"))?.remove(&id);
-                    self.expire_approvals(id)?;
-                    let mut store = self.lock()?;
-                    let thread = store.thread_mut(id)?;
-                    run::settle_unfinished(thread);
-                    match ended {
-                        run::Ended::Complete { last, total } => {
-                            thread.usage = Some(last);
-                            thread.run_usage = Some(total);
-                            thread.state = RunState::Complete;
-                        }
-                        run::Ended::Failed(error) => fail_run(thread, id, &error),
-                        run::Ended::Cancelled => thread.state = RunState::Cancelled,
-                    }
-                    // After the outcome: the run never read these.
-                    self.settle_steering(thread)?;
-                    // A pause holds a run; with the run over there is
-                    // nothing left to hold.
-                    thread.paused = false;
-                    thread.held = false;
-                    let thread = thread.clone();
-                    store.persist(Some(EventKind::RunEnded {
-                        thread: id,
-                        state: thread.state.clone(),
-                    }))?;
-                    return Ok(Reply::Thread(Box::new(thread)));
-                };
-                let (sender, mut progress) = tokio::sync::mpsc::channel(32);
-                let dispatched = Arc::<std::sync::atomic::AtomicUsize>::default();
-                let operation = async {
-                    // Only the answered message's images are sent, so only
-                    // they are read; as for native rounds, one changed or
-                    // removed since it was attached is reported, not sent.
-                    let images = match crate::backends::answered(&thread) {
-                        Some(message) if !message.images.is_empty() => {
-                            let (images, message, info) =
-                                (self.images.clone(), message.clone(), info.clone());
-                            tokio::task::spawn_blocking(move || {
-                                crate::provider::ImageData::load_message(&images, &message, &info)
-                            })
-                            .await??
-                        }
-                        _ => crate::provider::ImageData::default(),
-                    };
-                    Ok::<_, GatewayError>(
-                        crate::backends::complete(crate::backends::Run {
-                            config: &config,
-                            thread: &thread,
-                            prompt: &prompt,
-                            info: &info,
-                            images: &images,
-                            backend: &backend,
-                            workspace: workspace.as_deref(),
-                            state_root: &root,
-                            progress: sender,
-                            cancel: token.clone(),
-                            dispatched: dispatched.clone(),
-                        })
-                        .await?,
-                    )
-                };
-                let mut operation = Box::pin(operation);
-                let mut progress_open = true;
-                let mut partial = PartialReply::default();
-                let mut activity_count = 0;
-                let result = loop {
-                    let due = partial.due();
-                    tokio::select! {
-                        result = &mut operation => break (!token.is_cancelled()).then_some(result),
-                        _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
-                            let mut store = self.lock()?;
-                            partial.publish(&mut store, id)?;
-                        }
-                        update = progress.recv(), if progress_open => {
-                            let Some(update) = update else { progress_open = false; continue; };
-                            if let crate::backends::Progress::Activity(title) = update {
-                                if activity_count < 128 {
-                                    activity_count += 1;
-                                    let mut store = self.lock()?;
-                                    store.thread_mut(id)?.backend_activity = Some(title.clone());
-                                    store.persist(Some(EventKind::BackendActivity { thread: id, title }))?;
-                                }
-                            } else if partial.update(update) {
-                                let mut store = self.lock()?;
-                                partial.publish(&mut store, id)?;
-                            }
-                        }
-                    }
-                };
-                // External cancellation returns only after the proxy closes and
-                // the isolated process group is killed and its root reaped.
-                drop(operation);
-                // Text sent before the run ended still belongs to its reply.
-                while let Ok(update) = progress.try_recv() {
-                    partial.update(update);
-                }
-                self.running.lock().map_err(poisoned("run"))?.remove(&id);
-                let mut store = self.lock()?;
-                let thread = store.thread_mut(id)?;
-                // A backend reports one total for its whole run; a run that
-                // ended without one counts once if it reached the provider.
-                match &result {
-                    Some(Ok((_, usage))) => thread.usage_total.record(config.id, usage),
-                    _ if dispatched.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
-                        thread.usage_total.record_incomplete()
-                    }
-                    _ => {}
-                }
-                match result {
-                    Some(Ok((text, usage))) => {
-                        partial.finish(thread, text, None);
-                        // A backend reports one total for its whole run.
-                        thread.run_usage = Some(usage.clone());
-                        thread.usage = Some(usage);
-                        thread.state = RunState::Complete;
-                    }
-                    Some(Err(e)) => {
-                        // Partial text stays visible, followed by the failure;
-                        // the run is Failed, never Complete.
-                        partial.apply(thread);
-                        fail_run(thread, id, &e);
-                    }
-                    None => {
-                        partial.apply(thread);
-                        thread.state = RunState::Cancelled;
-                    }
-                }
-                let thread = thread.clone();
-                store.persist(Some(EventKind::RunEnded {
-                    thread: id,
-                    state: thread.state.clone(),
-                }))?;
-                Ok(Reply::Thread(Box::new(thread)))
-            }
+            } => self.send(thread, text, attachments, images, None).await,
             Command::SearchMessages { query, limit } => {
                 let store = self.store.lock().map_err(poisoned("store"))?;
                 Ok(Reply::Messages(a206_core::search::search(
@@ -1681,6 +1735,17 @@ impl Gateway {
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
                 Ok(Reply::Project(project))
             }
+            Command::SaveGoal {
+                draft,
+                expected_revision,
+            } => Ok(Reply::Goal(self.save_goal(draft, expected_revision)?)),
+            Command::SaveWorkItem {
+                draft,
+                expected_revision,
+            } => Ok(Reply::WorkItem(Box::new(
+                self.save_work_item(draft, expected_revision).await?,
+            ))),
+            Command::StartWorkItem { item } => self.start_work_item(item).await,
             Command::CreateSubagent {
                 parent,
                 title,
