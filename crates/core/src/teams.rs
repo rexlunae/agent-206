@@ -37,6 +37,17 @@ pub struct AgentTeam {
     pub digest: String,
 }
 
+/// User-authored team fields, without gateway-computed identity metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTeamDraft {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub coordinator: String,
+    pub members: Vec<String>,
+    pub instructions: String,
+}
+
 /// Every team the gateway could read, and every file it could not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTeams {

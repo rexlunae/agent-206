@@ -20,10 +20,10 @@ pub mod web_search;
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
-pub use profiles::{AgentProfile, AgentProfiles, ProfileProblem, ThreadProfile};
+pub use profiles::{AgentProfile, AgentProfileDraft, AgentProfiles, ProfileProblem, ThreadProfile};
 pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
-pub use teams::{AgentTeam, AgentTeams, TeamMember, TeamRole, ThreadTeam};
+pub use teams::{AgentTeam, AgentTeamDraft, AgentTeams, TeamMember, TeamRole, ThreadTeam};
 pub use tools::{
     ApprovalDecision, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction, ToolBudget,
     ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
@@ -1447,6 +1447,17 @@ pub enum Command {
     AgentProfiles,
     /// The agent teams in the gateway's team directory.
     AgentTeams,
+    /// Create or update a profile file. `expected_digest` is absent only for a
+    /// new file and prevents overwriting a profile changed since the user read it.
+    SaveAgentProfile {
+        draft: AgentProfileDraft,
+        expected_digest: Option<String>,
+    },
+    /// Create or update a team file with the same optimistic-concurrency guard.
+    SaveAgentTeam {
+        draft: AgentTeamDraft,
+        expected_digest: Option<String>,
+    },
     /// The full `SKILL.md` of one skill, for review.
     ReadSkill {
         name: String,
@@ -1576,6 +1587,8 @@ impl Command {
             Self::Skills => "skills",
             Self::AgentProfiles => "agent_profiles",
             Self::AgentTeams => "agent_teams",
+            Self::SaveAgentProfile { .. } => "save_agent_profile",
+            Self::SaveAgentTeam { .. } => "save_agent_team",
             Self::ReadSkill { .. } => "read_skill",
             Self::SetSkillEnabled { .. } => "set_skill_enabled",
             Self::ScheduleJob { .. } => "schedule_job",

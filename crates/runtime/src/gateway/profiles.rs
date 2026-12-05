@@ -4,7 +4,10 @@
 //! profile and team it was created with.
 use super::*;
 use crate::{agent_profiles, agent_teams};
-use a206_core::{AgentProfile, AgentProfiles, AgentTeam, AgentTeams, ThreadTeam};
+use a206_core::{
+    AgentProfile, AgentProfileDraft, AgentProfiles, AgentTeam, AgentTeamDraft, AgentTeams,
+    ThreadTeam,
+};
 use std::path::PathBuf;
 
 impl Gateway {
@@ -22,6 +25,29 @@ impl Gateway {
     pub(super) async fn agent_teams(&self) -> Result<AgentTeams> {
         let root = self.state_dir(a206_core::teams::DIRECTORY)?;
         Ok(tokio::task::spawn_blocking(move || agent_teams::load(&root)).await??)
+    }
+    pub(super) async fn save_agent_profile(
+        &self,
+        draft: AgentProfileDraft,
+        expected_digest: Option<String>,
+    ) -> Result<()> {
+        let root = self.state_dir(a206_core::profiles::DIRECTORY)?;
+        Ok(tokio::task::spawn_blocking(move || {
+            agent_profiles::save(&root, draft, expected_digest.as_deref()).map(|_| ())
+        })
+        .await??)
+    }
+    pub(super) async fn save_agent_team(
+        &self,
+        draft: AgentTeamDraft,
+        expected_digest: Option<String>,
+    ) -> Result<()> {
+        let teams = self.state_dir(a206_core::teams::DIRECTORY)?;
+        let profiles = self.state_dir(a206_core::profiles::DIRECTORY)?;
+        Ok(tokio::task::spawn_blocking(move || {
+            agent_teams::save(&teams, &profiles, draft, expected_digest.as_deref()).map(|_| ())
+        })
+        .await??)
     }
     /// Team `id`, with its coordinator profile and a record of its members
     /// as their profiles are now.
