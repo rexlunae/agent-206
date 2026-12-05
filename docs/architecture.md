@@ -287,7 +287,7 @@ is in `crates/ui/assets/agent206.svg`.
 
 Interactive browsing belongs to agents through gateway-enforced tools and an
 isolated browser profile/driver, not a manual browser page in the workbench.
-That broker is still planned. The existing `agent206.web` fetch/read tools provide
+That profile/driver is still planned. The existing `agent206.web` fetch/read tools provide
 public HTTPS access under network policy; they do not implement interactive
 automation. Users review agent activity and approvals through conversations.
 
