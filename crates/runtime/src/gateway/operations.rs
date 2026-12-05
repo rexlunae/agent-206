@@ -116,7 +116,14 @@ impl Gateway {
             GatewayError::Invalid("work item description exceeds the text limit"),
         )?;
         validate_blocked_reason(draft.status, draft.blocked_reason.as_deref())?;
-        if let Some(assignee) = &draft.assignee {
+        let unchanged_assignment = {
+            let store = self.lock()?;
+            draft
+                .id
+                .and_then(|id| store.state.work_items.iter().find(|item| item.id == id))
+                .is_some_and(|item| item.assignee == draft.assignee)
+        };
+        if !unchanged_assignment && let Some(assignee) = &draft.assignee {
             match assignee {
                 WorkAssignee::Profile(id) => {
                     self.agent_profile(id.clone()).await?;
@@ -125,7 +132,7 @@ impl Gateway {
                     self.agent_team(id.clone()).await?;
                 }
             }
-        } else {
+        } else if draft.assignee.is_none() {
             check(
                 draft.requested_capabilities.is_empty(),
                 GatewayError::Invalid("capabilities require an assigned profile or team"),
@@ -149,12 +156,20 @@ impl Gateway {
             .find(|project| project.id == draft.project)
             .ok_or(GatewayError::NotFound("work item project not found"))?;
         let manager = store.thread(project.manager)?;
-        check(
-            draft
-                .requested_capabilities
-                .is_subset(&manager.grant.capabilities),
-            GatewayError::Denied("requested capabilities exceed the project coordinator's grants"),
-        )?;
+        let unchanged_capabilities = draft
+            .id
+            .and_then(|id| store.state.work_items.iter().find(|item| item.id == id))
+            .is_some_and(|item| item.requested_capabilities == draft.requested_capabilities);
+        if !unchanged_capabilities {
+            check(
+                draft
+                    .requested_capabilities
+                    .is_subset(&manager.grant.capabilities),
+                GatewayError::Denied(
+                    "requested capabilities exceed the project coordinator's grants",
+                ),
+            )?;
+        }
 
         let item = match draft.id {
             Some(id) => {
@@ -196,6 +211,7 @@ impl Gateway {
                     requested_capabilities: draft.requested_capabilities,
                     blocked_reason: normalized_blocked_reason(draft.status, draft.blocked_reason),
                     thread: existing.thread,
+                    brief_admitted: existing.brief_admitted,
                     revision: existing
                         .revision
                         .checked_add(1)
@@ -230,6 +246,7 @@ impl Gateway {
                     requested_capabilities: draft.requested_capabilities,
                     blocked_reason: normalized_blocked_reason(draft.status, draft.blocked_reason),
                     thread: None,
+                    brief_admitted: false,
                     revision: 1,
                 }
             }
@@ -253,6 +270,68 @@ impl Gateway {
     }
 
     pub(super) async fn start_work_item(&self, id: Id) -> Result<Reply> {
+        {
+            let mut starts = self.work_starts.lock().map_err(poisoned("work starts"))?;
+            check(
+                starts.insert(id),
+                GatewayError::Conflict("work item is already starting"),
+            )?;
+        }
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            struct Starting(Arc<Mutex<BTreeSet<Id>>>, Id);
+            impl Drop for Starting {
+                fn drop(&mut self) {
+                    if let Ok(mut starts) = self.0.lock() {
+                        starts.remove(&self.1);
+                    }
+                }
+            }
+            let _starting = Starting(gateway.work_starts.clone(), id);
+            gateway.dispatch_work_item(id).await
+        })
+        .await?
+    }
+
+    async fn dispatch_work_item(&self, id: Id) -> Result<Reply> {
+        let Reply::Thread(thread) = self.prepare_work_item(id).await? else {
+            return Err(GatewayError::Invalid(
+                "gateway did not prepare the work item",
+            ));
+        };
+        let text = {
+            let store = self.lock()?;
+            let item = store
+                .state
+                .work_items
+                .iter()
+                .find(|item| item.id == id)
+                .ok_or(GatewayError::NotFound("work item not found"))?;
+            if item.brief_admitted {
+                return Ok(Reply::Thread(thread));
+            }
+            let project = store
+                .state
+                .projects
+                .iter()
+                .find(|project| project.id == item.project)
+                .ok_or(GatewayError::NotFound("work item project not found"))?;
+            check(
+                item.requested_capabilities
+                    .is_subset(&store.thread(project.manager)?.grant.capabilities),
+                GatewayError::Denied(
+                    "requested capabilities exceed the project coordinator's grants",
+                ),
+            )?;
+            let goal = item
+                .goal
+                .and_then(|id| store.state.goals.iter().find(|goal| goal.id == id));
+            item.prompt(goal)
+        };
+        self.send(thread.id, text, vec![], vec![], Some(id)).await
+    }
+
+    async fn prepare_work_item(&self, id: Id) -> Result<Reply> {
         let item = {
             let store = self.lock()?;
             let item = store
@@ -744,10 +823,101 @@ mod tests {
                 token_balance: None,
             });
             let manager = store.thread_mut(project.manager).unwrap();
-            manager.subagent_models.insert(model);
             manager.grant.capabilities.insert(Capability::ReadWorkspace);
             store.persist(None).unwrap();
         }
+        assert!(matches!(
+            call(
+                &gateway,
+                Command::SetSubagentModel {
+                    id: project.manager,
+                    model: model.clone(),
+                    allowed: true
+                }
+            )
+            .await,
+            Reply::Ok
+        ));
+
+        let mut retry_draft = work_item(project.id);
+        retry_draft.assignee = Some(WorkAssignee::Profile("coordinator".into()));
+        retry_draft
+            .requested_capabilities
+            .insert(Capability::ReadWorkspace);
+        let Reply::WorkItem(retry_item) = call(
+            &gateway,
+            Command::SaveWorkItem {
+                draft: retry_draft,
+                expected_revision: None,
+            },
+        )
+        .await
+        else {
+            panic!("retry task saved")
+        };
+        let Reply::Thread(prepared) = gateway.prepare_work_item(retry_item.id).await.unwrap()
+        else {
+            panic!("retry task prepared")
+        };
+        {
+            let mut store = gateway.lock().unwrap();
+            store
+                .thread_mut(project.manager)
+                .unwrap()
+                .grant
+                .capabilities
+                .remove(&Capability::ReadWorkspace);
+            store.persist(None).unwrap();
+        }
+        assert!(matches!(
+            call(
+                &gateway,
+                Command::StartWorkItem {
+                    item: retry_item.id
+                }
+            )
+            .await,
+            Reply::Error(_)
+        ));
+        assert!(
+            !gateway
+                .snapshot()
+                .unwrap()
+                .work_items
+                .iter()
+                .find(|item| item.id == retry_item.id)
+                .unwrap()
+                .brief_admitted
+        );
+        {
+            let mut store = gateway.lock().unwrap();
+            store
+                .thread_mut(project.manager)
+                .unwrap()
+                .grant
+                .capabilities
+                .insert(Capability::ReadWorkspace);
+            store.persist(None).unwrap();
+        }
+        let Reply::Thread(retried) = call(
+            &gateway,
+            Command::StartWorkItem {
+                item: retry_item.id,
+            },
+        )
+        .await
+        else {
+            panic!("retry task started")
+        };
+        assert_eq!(retried.id, prepared.id);
+        assert_eq!(
+            retried
+                .messages
+                .iter()
+                .filter(|message| message.role == Role::User)
+                .count(),
+            1
+        );
 
         for (assignee, title) in [
             (WorkAssignee::Profile("coordinator".into()), "Profile task"),
@@ -791,6 +961,73 @@ mod tests {
                 .unwrap();
             assert_eq!(linked.thread, Some(thread.id));
             assert_eq!(linked.status, WorkStatus::InProgress);
+            assert!(linked.brief_admitted);
+            assert_eq!(
+                thread
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .count(),
+                1
+            );
+            let Reply::Thread(repeated) =
+                call(&gateway, Command::StartWorkItem { item: item.id }).await
+            else {
+                panic!("repeated start should return the existing thread");
+            };
+            assert_eq!(repeated.id, thread.id);
+            assert_eq!(
+                repeated
+                    .messages
+                    .iter()
+                    .filter(|message| message.role == Role::User)
+                    .count(),
+                1
+            );
+            {
+                let mut store = gateway.lock().unwrap();
+                store
+                    .thread_mut(project.manager)
+                    .unwrap()
+                    .grant
+                    .capabilities
+                    .remove(&Capability::ReadWorkspace);
+                store.persist(None).unwrap();
+            }
+            let closed = WorkItemDraft {
+                id: Some(linked.id),
+                project: linked.project,
+                parent: linked.parent,
+                goal: linked.goal,
+                title: linked.title.clone(),
+                description: linked.description.clone(),
+                status: WorkStatus::Done,
+                priority: linked.priority,
+                assignee: linked.assignee.clone(),
+                requested_capabilities: linked.requested_capabilities.clone(),
+                blocked_reason: None,
+            };
+            assert!(matches!(
+                call(
+                    &gateway,
+                    Command::SaveWorkItem {
+                        draft: closed,
+                        expected_revision: Some(linked.revision)
+                    }
+                )
+                .await,
+                Reply::WorkItem(_)
+            ));
+            {
+                let mut store = gateway.lock().unwrap();
+                store
+                    .thread_mut(project.manager)
+                    .unwrap()
+                    .grant
+                    .capabilities
+                    .insert(Capability::ReadWorkspace);
+                store.persist(None).unwrap();
+            }
             if title == "Team task" {
                 assert_eq!(
                     thread.team.as_ref().map(|team| team.role),

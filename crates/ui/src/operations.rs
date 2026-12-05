@@ -33,6 +33,23 @@ async fn load_agents() -> Result<(AgentProfiles, AgentTeams), ErrorReport> {
 #[component]
 pub(crate) fn Work(project: Option<Uuid>) -> Element {
     let state = use_context::<State>();
+    let effective = {
+        let snapshot = state.data.read();
+        project
+            .filter(|id| {
+                snapshot
+                    .projects
+                    .iter()
+                    .any(|candidate| candidate.id == *id)
+            })
+            .or_else(|| snapshot.projects.first().map(|candidate| candidate.id))
+    };
+    rsx! { WorkBoard { key: "{effective:?}", project: effective } }
+}
+
+#[component]
+fn WorkBoard(project: Option<Uuid>) -> Element {
+    let state = use_context::<State>();
     let mut profiles = use_signal(AgentProfiles::default);
     let mut teams = use_signal(AgentTeams::default);
     let mut agent_failure = use_signal(|| None::<ErrorReport>);
@@ -103,6 +120,38 @@ pub(crate) fn Work(project: Option<Uuid>) -> Element {
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut saving_goal = use_signal(|| false);
     let mut saving_item = use_signal(|| false);
+    let mut starting_item = use_signal(|| None::<Uuid>);
+    let start_work = move |id: Uuid| {
+        if starting_item().is_some() {
+            return;
+        }
+        starting_item.set(Some(id));
+        spawn(async move {
+            let result = call(Command::StartWorkItem { item: id }).await;
+            starting_item.set(None);
+            match result {
+                Ok(Reply::Thread(thread)) if thread.state == a206_core::RunState::Failed => {
+                    failure.set(Some(thread.error.unwrap_or_else(|| {
+                        protocol_error("assigned work run failed without an error report")
+                    })));
+                }
+                Ok(Reply::Thread(thread)) if thread.state == a206_core::RunState::Cancelled => {
+                    failure.set(Some(protocol_error("assigned work run was cancelled")));
+                }
+                Ok(Reply::Thread(thread)) => {
+                    failure.set(None);
+                    state.navigator.push(Route::Chat {
+                        id: thread.id,
+                        split: None,
+                        message: None,
+                    });
+                }
+                Ok(_) => failure.set(Some(protocol_error("gateway did not start the work item"))),
+                Err(report) => failure.set(Some(report)),
+            }
+            crate::refresh(state).await;
+        });
+    };
 
     let profile_list = profiles();
     let team_list = teams();
@@ -271,11 +320,13 @@ pub(crate) fn Work(project: Option<Uuid>) -> Element {
                                             for item in lane_items {
                                                 WorkItemCard {
                                                     key: "{item.id}:{item.revision}",
-                                                    item,
+                                                    item: item.clone(),
                                                     goals: goals.clone(),
                                                     profiles: profile_list.clone(),
                                                     teams: team_list.clone(),
                                                     roster: roster.clone(),
+                                                    starting: starting_item() == Some(item.id),
+                                                    on_start: start_work,
                                                 }
                                             }
                                         }
@@ -543,6 +594,8 @@ fn WorkItemCard(
     profiles: AgentProfiles,
     teams: AgentTeams,
     roster: Vec<Thread>,
+    starting: bool,
+    on_start: EventHandler<Uuid>,
 ) -> Element {
     let state = use_context::<State>();
     let mut status = use_signal(|| format!("{:?}", item.status));
@@ -556,8 +609,6 @@ fn WorkItemCard(
     let linked_thread = item
         .thread
         .and_then(|id| roster.iter().find(|thread| thread.id == id));
-    let mut starting = use_signal(|| false);
-    let start_item = item.clone();
     let update_item = item.clone();
 
     rsx! {
@@ -601,49 +652,14 @@ fn WorkItemCard(
                     if let Some(reply) = thread.messages.iter().rev().find(|message| message.role == a206_core::Role::Assistant) {
                         Disclosure { summary: rsx! { "Latest agent response" }, p { "{reply.text}" } }
                     }
-                } else if item.assignee.is_some() && !matches!(item.status, WorkStatus::Done | WorkStatus::Cancelled) {
+                }
+                if item.assignee.is_some() && !matches!(item.status, WorkStatus::Done | WorkStatus::Cancelled)
+                    && !item.brief_admitted {
                     Button {
                         variant: ButtonVariant::Primary,
-                        busy: starting(),
+                        busy: starting,
                         onclick: move |_| {
-                            if starting() { return; }
-                            starting.set(true);
-                            let item = start_item.clone();
-                            let text = item.prompt(goal.as_ref());
-                            spawn(async move {
-                                let child = match call(Command::StartWorkItem { item: item.id }).await {
-                                    Ok(Reply::Thread(thread)) => thread,
-                                    Ok(_) => {
-                                        failure.set(Some(protocol_error("gateway did not start the work item")));
-                                        starting.set(false);
-                                        crate::refresh(state).await;
-                                        return;
-                                    }
-                                    Err(report) => {
-                                        failure.set(Some(report));
-                                        starting.set(false);
-                                        crate::refresh(state).await;
-                                        return;
-                                    }
-                                };
-                                state.navigator.push(Route::Chat {
-                                    id: child.id,
-                                    split: None,
-                                    message: None,
-                                });
-                                match call(Command::Send {
-                                    thread: child.id,
-                                    text,
-                                    attachments: vec![],
-                                    images: vec![],
-                                }).await {
-                                    Ok(Reply::Thread(_)) => failure.set(None),
-                                    Ok(_) => failure.set(Some(protocol_error("gateway did not accept the task prompt"))),
-                                    Err(report) => failure.set(Some(report)),
-                                }
-                                starting.set(false);
-                                crate::refresh(state).await;
-                            });
+                            on_start.call(item.id);
                         },
                         Icon { name: IconName::Play, size: IconSize::Sm } "Start assigned work"
                     }

@@ -47,6 +47,11 @@ downloads, Git status, document reads, durable events, `activity [--before SEQ]
 conversation or download progress notices), ACP/MCP, web and render.
 Use `agent206 --help` and subcommand help for the actual supported tree.
 
+Headless work starts require an explicitly allowed delegation model: use
+`work model allow PROJECT PROVIDER MODEL` with a provider UUID and an API-discovered
+model ID. `work model deny` revokes the allowance. `work item start` prints the
+linked conversation ID and exits nonzero if the assigned run fails or is cancelled.
+
 Status/reconnect must not launch a missing or deliberately stopped gateway.
 Explicit start/restart can resume it. Stop/restart wait for bounded cleanup and
 verified acknowledgement; never kill a guessed PID. Local stop also persists for

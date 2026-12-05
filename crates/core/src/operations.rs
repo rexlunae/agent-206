@@ -123,6 +123,8 @@ pub struct WorkItem {
     pub requested_capabilities: BTreeSet<Capability>,
     pub blocked_reason: Option<String>,
     pub thread: Option<Id>,
+    #[serde(default)]
+    pub brief_admitted: bool,
     pub revision: u64,
 }
 

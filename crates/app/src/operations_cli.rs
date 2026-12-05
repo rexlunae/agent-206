@@ -1,7 +1,7 @@
 //! Project goals and assigned work items for headless operation.
 use a206_core::{
-    Command, Goal, GoalDraft, GoalStatus, Reply, Snapshot, WorkAssignee, WorkItem, WorkItemDraft,
-    WorkPriority, WorkStatus,
+    Command, Goal, GoalDraft, GoalStatus, ModelKey, Reply, RunState, Snapshot, WorkAssignee,
+    WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
 };
 use a206_runtime::client::Client;
 use anyhow::{Result, bail};
@@ -23,6 +23,27 @@ pub enum WorkAction {
     Item {
         #[command(subcommand)]
         command: ItemAction,
+    },
+    /// Explicitly allow or revoke a coordinator's delegation model.
+    Model {
+        #[command(subcommand)]
+        command: ModelAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelAction {
+    /// Allow a discovered provider model for project delegation.
+    Allow {
+        project: Uuid,
+        provider: Uuid,
+        model: String,
+    },
+    /// Revoke a delegation model.
+    Deny {
+        project: Uuid,
+        provider: Uuid,
+        model: String,
     },
 }
 
@@ -171,6 +192,39 @@ pub async fn run(client: &Client, action: WorkAction) -> Result<()> {
         }
         WorkAction::Goal { command } => goal(client, command).await,
         WorkAction::Item { command } => item(client, command).await,
+        WorkAction::Model { command } => {
+            let (project, provider, model, allowed) = match command {
+                ModelAction::Allow {
+                    project,
+                    provider,
+                    model,
+                } => (project, provider, model, true),
+                ModelAction::Deny {
+                    project,
+                    provider,
+                    model,
+                } => (project, provider, model, false),
+            };
+            let snapshot = snapshot(client).await?;
+            let manager = snapshot
+                .projects
+                .iter()
+                .find(|candidate| candidate.id == project)
+                .ok_or_else(|| anyhow::anyhow!("project not found"))?
+                .manager;
+            match client
+                .call(Command::SetSubagentModel {
+                    id: manager,
+                    model: ModelKey { provider, model },
+                    allowed,
+                })
+                .await?
+            {
+                Reply::Ok => Ok(()),
+                Reply::Error(report) => Err(report.into()),
+                _ => bail!("gateway did not update the delegation model"),
+            }
+        }
     }
 }
 
@@ -280,43 +334,56 @@ async fn item(client: &Client, action: ItemAction) -> Result<()> {
             save_item(client, draft, Some(item.revision)).await
         }
         ItemAction::Start { item } => {
-            let snapshot = snapshot(client).await?;
-            let Some(item) = snapshot
-                .work_items
-                .iter()
-                .find(|candidate| candidate.id == item)
-            else {
-                bail!("work item not found");
-            };
-            let goal = item
-                .goal
-                .and_then(|id| snapshot.goals.iter().find(|goal| goal.id == id));
-            let text = item.prompt(goal);
-            let child = match client
-                .call(Command::StartWorkItem { item: item.id })
-                .await?
-            {
+            let child = match client.call(Command::StartWorkItem { item }).await? {
                 Reply::Thread(child) => child,
                 Reply::Error(report) => return Err(report.into()),
                 _ => bail!("gateway did not start the work item"),
             };
-            match client
-                .call(Command::Send {
-                    thread: child.id,
-                    text,
-                    attachments: vec![],
-                    images: vec![],
-                })
-                .await?
-            {
-                Reply::Thread(_) => {
-                    println!("{}", child.id);
-                    Ok(())
-                }
-                Reply::Error(report) => Err(report.into()),
-                _ => bail!("gateway did not accept the task prompt"),
-            }
+            println!("{}", child.id);
+            work_run_outcome(&child)
         }
+    }
+}
+
+fn work_run_outcome(thread: &a206_core::Thread) -> Result<()> {
+    match thread.state {
+        RunState::Failed => match &thread.error {
+            Some(report) => Err(report.clone().into()),
+            None => bail!("assigned work run failed without an error report"),
+        },
+        RunState::Cancelled => bail!("assigned work run was cancelled"),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{ErrorKind, ErrorReport, Mode, Thread};
+
+    #[test]
+    fn work_run_failure_and_cancellation_are_errors() {
+        let mut thread = Thread::new("Assigned".into(), Mode::Plan);
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(
+            ErrorKind::Internal,
+            "provider unavailable",
+        ));
+        assert!(
+            work_run_outcome(&thread)
+                .unwrap_err()
+                .to_string()
+                .contains("provider unavailable")
+        );
+        thread.state = RunState::Cancelled;
+        assert!(
+            work_run_outcome(&thread)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        thread.state = RunState::Complete;
+        assert!(work_run_outcome(&thread).is_ok());
     }
 }
 
