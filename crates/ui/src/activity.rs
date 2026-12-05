@@ -327,6 +327,38 @@ fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 (format!("Project {name} changed"), Some(Route::Projects {})),
             )
         }
+        EventKind::GoalChanged { project, goal } => {
+            let title = snapshot
+                .goals
+                .iter()
+                .find(|entry| entry.id == *goal)
+                .map_or("A removed goal", |entry| entry.title.as_str());
+            (
+                IconName::Check,
+                (
+                    format!("Goal {title} changed"),
+                    Some(Route::Work {
+                        project: Some(*project),
+                    }),
+                ),
+            )
+        }
+        EventKind::WorkItemChanged { project, item } => {
+            let title = snapshot
+                .work_items
+                .iter()
+                .find(|entry| entry.id == *item)
+                .map_or("A removed work item", |entry| entry.title.as_str());
+            (
+                IconName::Edit,
+                (
+                    format!("Work item {title} changed"),
+                    Some(Route::Work {
+                        project: Some(*project),
+                    }),
+                ),
+            )
+        }
         EventKind::MessengerChanged { name } => (
             IconName::Send,
             (

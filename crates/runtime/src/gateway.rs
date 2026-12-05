@@ -34,6 +34,7 @@ mod statuses;
 pub use plans::Plans;
 pub use pushes::Pushes;
 mod imports;
+mod operations;
 mod pause;
 mod profiles;
 mod skills;
@@ -1681,6 +1682,17 @@ impl Gateway {
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
                 Ok(Reply::Project(project))
             }
+            Command::SaveGoal {
+                draft,
+                expected_revision,
+            } => Ok(Reply::Goal(self.save_goal(draft, expected_revision)?)),
+            Command::SaveWorkItem {
+                draft,
+                expected_revision,
+            } => Ok(Reply::WorkItem(Box::new(
+                self.save_work_item(draft, expected_revision).await?,
+            ))),
+            Command::StartWorkItem { item } => self.start_work_item(item).await,
             Command::CreateSubagent {
                 parent,
                 title,

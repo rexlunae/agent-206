@@ -116,6 +116,7 @@ pub fn Projects() -> Element {
                 CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
                 CardFooter {
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" }
+                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Work { project: Some(project_id) }.to_string(), Icon { name: IconName::Check, size: IconSize::Sm } "Work board" }
                     LinkButton { variant: ButtonVariant::Ghost, href: Route::Memory { project: Some(project_id) }.to_string(), Icon { name: IconName::File, size: IconSize::Sm } "Project memory" }
                 }
             } } }

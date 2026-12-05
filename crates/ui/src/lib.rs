@@ -14,6 +14,7 @@ mod inbox;
 mod mcp;
 mod memory;
 mod messengers;
+mod operations;
 mod pages;
 mod palette;
 mod profiles;
@@ -165,6 +166,8 @@ pub(crate) fn empty_snapshot() -> Snapshot {
         mcp_servers: vec![],
         jobs: vec![],
         extension_proposals: vec![],
+        goals: vec![],
+        work_items: vec![],
     }
 }
 /// Send a command; a gateway-reported failure arrives as `Err` with its causes.

@@ -51,7 +51,10 @@ impl Gateway {
     }
     /// Team `id`, with its coordinator profile and a record of its members
     /// as their profiles are now.
-    async fn agent_team(&self, id: String) -> Result<(AgentTeam, AgentProfile, ThreadTeam)> {
+    pub(super) async fn agent_team(
+        &self,
+        id: String,
+    ) -> Result<(AgentTeam, AgentProfile, ThreadTeam)> {
         let teams = self.state_dir(a206_core::teams::DIRECTORY)?;
         let profiles = self.state_dir(a206_core::profiles::DIRECTORY)?;
         Ok(tokio::task::spawn_blocking(move || {
@@ -112,7 +115,7 @@ impl Gateway {
 
 /// A subagent of `parent` as `spawn` asks for it, started from `profile`,
 /// checked against `parent`'s subagent models, grant and team.
-fn subagent(
+pub(super) fn subagent(
     store: &crate::store::Store,
     parent: Id,
     spawn: Spawn,
