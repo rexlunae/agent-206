@@ -96,6 +96,8 @@ and reviewed imports are required next implementation gates; see
 [security setup/parity](docs/security-setup.md) and [import contract](docs/imports.md).
 The CLI is a supported headless interface alongside the GUI; see its
 [RustyClaw compatibility matrix](docs/cli.md).
+See the [Hermes Agent feature comparison](docs/hermes-parity.md) for a sourced
+overview of Hermes Agent and Agent 206's feature coverage and intentional gaps.
 
 ## Web client
 
@@ -169,6 +171,8 @@ printed authorization link first in each new browser session.
   destinations include the transfer library and `~/models`.
 - Owned local/SSH Joshua process start/stop, configurable API port, and API discovery.
 - UTF-8 document previews and scoped Git status.
+- A project-memory page for searching and reading notes and appending new ones
+  through the bundled memory extension's explicit workspace grants.
 - A compiled bundled WASM extension in a separate limited worker process, confined
   on Linux by bubblewrap + Landlock with no network.
 - A separate vault broker process holds the SecureStore-compatible vault, with

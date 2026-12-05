@@ -12,6 +12,7 @@ mod health;
 mod imports;
 mod inbox;
 mod mcp;
+mod memory;
 mod messengers;
 mod pages;
 mod palette;
@@ -787,7 +788,7 @@ fn Sidebar() -> Element {
     rsx! { NavSidebar { class: "a206-sidebar", label: name!("Workspace navigation"), title: rsx! { "Workspace" }, collapsible: false,
         div { class: "a206-nav-group",
             for item in primary {
-                LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}"
+                LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}"
                     if item == (Route::Inbox {}) && waiting > 0 { Badge { tone: BadgeTone::Warning, "{waiting}" } }
                 }
             }
@@ -809,13 +810,13 @@ fn Sidebar() -> Element {
         div { class: "a206-nav-group",
             NavHeading { "Workbench" }
             for item in workbench {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
             }
         }
         div { class: "a206-sidebar-footer a206-nav-group",
             NavHeading { "Control center" }
             for item in control {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
             }
         }
     } }

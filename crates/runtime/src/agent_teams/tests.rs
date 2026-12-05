@@ -10,6 +10,28 @@ fn source(id: &str, text: &str) -> Source {
 fn profile(id: &str) -> AgentProfile {
     agent_profiles::parse(id, &format!("name = \"{id} name\""), String::new()).unwrap()
 }
+fn profile_draft(id: &str) -> a206_core::AgentProfileDraft {
+    a206_core::AgentProfileDraft {
+        id: id.into(),
+        name: format!("{id} name"),
+        description: None,
+        mode: Some(a206_core::Mode::Plan),
+        model: None,
+        connection: None,
+        capabilities: None,
+        instructions: String::new(),
+    }
+}
+fn team_draft(id: &str, name: &str) -> AgentTeamDraft {
+    AgentTeamDraft {
+        id: id.into(),
+        name: name.into(),
+        description: Some("Research team".into()),
+        coordinator: "lead".into(),
+        members: vec!["reader".into()],
+        instructions: "Cite sources.".into(),
+    }
+}
 
 #[test]
 fn a_team_reads_its_fields_and_refuses_what_it_cannot_use() {
@@ -150,4 +172,55 @@ fn a_directory_lists_usable_teams_beside_the_files_it_could_not_use() {
         Err(TeamError::Unusable(..))
     ));
     assert!(a206_protocol::encode(&a206_core::Reply::AgentTeams(loaded)).is_ok());
+}
+
+#[test]
+fn team_saves_require_usable_profiles_and_the_reviewed_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let profiles = root.path().join("agent-profiles");
+    let teams = root.path().join("agent-teams");
+    for id in ["lead", "reader"] {
+        agent_profiles::save(&profiles, profile_draft(id), None).unwrap();
+    }
+
+    let created = save(&teams, &profiles, team_draft("research", "Research"), None).unwrap();
+    assert_eq!(find(&teams, "research").unwrap(), created);
+    let updated = save(
+        &teams,
+        &profiles,
+        team_draft("research", "Careful research"),
+        Some(&created.digest),
+    )
+    .unwrap();
+    assert_eq!(updated.name, "Careful research");
+    assert!(matches!(
+        save(
+            &teams,
+            &profiles,
+            team_draft("research", "Stale"),
+            Some(&created.digest)
+        ),
+        Err(TeamError::File(ProfileError::Conflict))
+    ));
+    let mut invalid = team_draft("missing", "Missing");
+    invalid.members = vec!["absent".into()];
+    assert!(matches!(
+        save(&teams, &profiles, invalid, None),
+        Err(TeamError::Member { member, .. }) if member == "absent"
+    ));
+    let mut oversized = team_draft("oversized", "Oversized");
+    oversized.members = vec!["absent".into(); MAX_MEMBERS + 1];
+    assert!(matches!(
+        save(&teams, &profiles, oversized, None),
+        Err(TeamError::Members)
+    ));
+    assert_eq!(find(&teams, "research").unwrap(), updated);
+    assert!(matches!(
+        find(&teams, "missing"),
+        Err(TeamError::Unknown(_))
+    ));
+    assert!(matches!(
+        find(&teams, "oversized"),
+        Err(TeamError::Unknown(_))
+    ));
 }

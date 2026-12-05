@@ -514,6 +514,30 @@ fn journal_form(command: &Command) -> std::borrow::Cow<'_, Command> {
                 module: Sha256::digest(module).to_vec(),
             })
         }
+        Command::SaveAgentProfile {
+            draft,
+            expected_digest,
+        } => {
+            let mut draft = draft.clone();
+            draft.instructions =
+                crate::instructions::hex(&Sha256::digest(draft.instructions.as_bytes()));
+            std::borrow::Cow::Owned(Command::SaveAgentProfile {
+                draft,
+                expected_digest: expected_digest.clone(),
+            })
+        }
+        Command::SaveAgentTeam {
+            draft,
+            expected_digest,
+        } => {
+            let mut draft = draft.clone();
+            draft.instructions =
+                crate::instructions::hex(&Sha256::digest(draft.instructions.as_bytes()));
+            std::borrow::Cow::Owned(Command::SaveAgentTeam {
+                draft,
+                expected_digest: expected_digest.clone(),
+            })
+        }
         command => std::borrow::Cow::Borrowed(command),
     }
 }
@@ -1920,6 +1944,20 @@ impl Gateway {
             Command::Skills => Ok(Reply::Skills(self.skills()?)),
             Command::AgentProfiles => Ok(Reply::AgentProfiles(self.agent_profiles().await?)),
             Command::AgentTeams => Ok(Reply::AgentTeams(self.agent_teams().await?)),
+            Command::SaveAgentProfile {
+                draft,
+                expected_digest,
+            } => {
+                self.save_agent_profile(draft, expected_digest).await?;
+                Ok(Reply::Ok)
+            }
+            Command::SaveAgentTeam {
+                draft,
+                expected_digest,
+            } => {
+                self.save_agent_team(draft, expected_digest).await?;
+                Ok(Reply::Ok)
+            }
             Command::ReadSkill { name } => Ok(Reply::Skill(self.read_skill(&name)?)),
             Command::SetSkillEnabled {
                 name,
@@ -2375,6 +2413,54 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_and_team_instructions_are_hashed_before_command_journaling() {
+        let private_text = "private profile instructions";
+        let profile = Command::SaveAgentProfile {
+            draft: a206_core::AgentProfileDraft {
+                id: "reviewer".into(),
+                name: "Reviewer".into(),
+                description: None,
+                mode: Some(Mode::Review),
+                model: None,
+                connection: None,
+                capabilities: None,
+                instructions: private_text.into(),
+            },
+            expected_digest: None,
+        };
+        let profile_form = journal_form(&profile);
+        let Command::SaveAgentProfile { draft, .. } = profile_form.as_ref() else {
+            panic!("profile journal form expected");
+        };
+        assert_ne!(draft.instructions, private_text);
+        assert_eq!(
+            draft.instructions,
+            crate::instructions::hex(&Sha256::digest(private_text.as_bytes()))
+        );
+
+        let team = Command::SaveAgentTeam {
+            draft: a206_core::AgentTeamDraft {
+                id: "research".into(),
+                name: "Research".into(),
+                description: None,
+                coordinator: "lead".into(),
+                members: vec!["reader".into()],
+                instructions: private_text.into(),
+            },
+            expected_digest: None,
+        };
+        let team_form = journal_form(&team);
+        let Command::SaveAgentTeam { draft, .. } = team_form.as_ref() else {
+            panic!("team journal form expected");
+        };
+        assert_ne!(draft.instructions, private_text);
+        assert_eq!(
+            draft.instructions,
+            crate::instructions::hex(&Sha256::digest(private_text.as_bytes()))
+        );
+    }
 
     #[test]
     fn shortened_reasoning_is_marked_while_streaming_before_any_final_reply() {

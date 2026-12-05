@@ -112,9 +112,12 @@ pub fn Projects() -> Element {
             Field { label: rsx! { "Workspace directory" }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute path on the gateway host" } }
         } } CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateProject { name: name(), root: root() }), Icon { name: IconName::Plus, size: IconSize::Sm } "Create project" } } }
         div { class: "a206-grid", for project in &state.data.read().projects {
-            { let manager = project.manager; rsx! { Card {
+            { let manager = project.manager; let project_id = project.id; rsx! { Card {
                 CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
-                CardFooter { LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" } }
+                CardFooter {
+                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" }
+                    LinkButton { variant: ButtonVariant::Ghost, href: Route::Memory { project: Some(project_id) }.to_string(), Icon { name: IconName::File, size: IconSize::Sm } "Project memory" }
+                }
             } } }
         } }
     } }

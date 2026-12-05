@@ -34,7 +34,8 @@ read only if they are regular files of at most 32 KiB; at most 64 are read, in
 name order. A file that cannot be used is listed with its reason beside the
 profiles that can, so one mistake does not hide the rest. The directory is in
 the gateway's protected state, which agents' tools cannot write: agents cannot
-create or edit profiles.
+create or edit profiles. The user can create and edit them on the Agent Modes
+page; clients send typed save commands and never write these files directly.
 
 The model is written by the user, never shipped: no model name is built in.
 It stays unbound until used, and is then matched only against the models the
@@ -70,15 +71,22 @@ enforces is the file as it is then.
 - Conversation details (desktop, web, TUI) offer an agent profile choice before
   creating a delegated conversation, and show the profile a subagent started
   from.
-- The Modes settings page lists every profile and every unusable file.
+- The Modes settings page lists every profile and every unusable file, and lets
+  the user create or edit a profile. Its capability choices are derived from
+  the modes' existing ceilings; leaving capabilities unrestricted never adds
+  authority. Model and connection names are entered by the user, not chosen
+  from a fabricated model catalog.
+- Saves are validated by the gateway and are create-only or digest-guarded
+  updates. If another client changed a profile after it was opened, the update
+  fails with a conflict; refresh and reopen the current version before editing.
 - `agent206 profiles` prints the same listing as TOML.
+- CLI profile editing is not implemented.
 - Agent teams start a coordinator and members from profiles
   ([agent-teams.md](agent-teams.md)).
 
 ## Not yet
 
-Editing profiles from the GUI or CLI (write the TOML files directly), importing
-RustyClaw agents, and per-profile tool permissions.
+CLI editing, importing RustyClaw agents, and per-profile tool permissions.
 
 Code: `crates/core/src/profiles.rs` (types), `crates/runtime/src/agent_profiles.rs`
 (reading and checks), `crates/runtime/src/gateway/profiles.rs`,
