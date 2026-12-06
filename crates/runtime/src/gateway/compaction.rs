@@ -195,8 +195,8 @@ fn plan(thread: &Thread, keep_turns: usize) -> Result<Plan, CompactionError> {
     // summary has covered. A kept request is not counted as covered.
     let earlier_request = kept_request(thread, previous);
     let shown: Vec<&Message> = request
-        .or(earlier_request)
         .filter(|&at| at < start)
+        .or(earlier_request)
         .into_iter()
         .chain(start..keep_from)
         .map(|at| &messages[at])
@@ -598,6 +598,28 @@ mod tests {
         assert_eq!(manual.covered, u32::try_from(KEEP_ROUNDS).unwrap());
         assert_eq!(manual.through, kept[KEEP_ROUNDS - 1]);
         assert!(manual.transcript.contains(request.text.as_str()));
+    }
+    #[test]
+    fn a_new_in_turn_cut_keeps_the_previous_uncovered_request() {
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        let request = message(Role::User);
+        thread.messages.push(request.clone());
+        for _ in 0..=KEEP_ROUNDS {
+            thread.messages.push(message(Role::Assistant));
+        }
+        let first = plan(&thread, KEEP_DURING_RUN).unwrap();
+        let summary = insert(&mut thread, &first);
+
+        let next_request = message(Role::User);
+        thread.messages.push(next_request.clone());
+        for _ in 0..=KEEP_ROUNDS {
+            thread.messages.push(message(Role::Assistant));
+        }
+        let next = plan(&thread, KEEP_DURING_RUN).unwrap();
+        assert_eq!(next.previous, Some(summary));
+        assert_eq!(next.request, Some(next_request.id));
+        assert!(next.transcript.contains(request.text.as_str()));
+        assert!(next.transcript.contains(next_request.text.as_str()));
     }
     #[test]
     fn an_earlier_long_turn_is_cut_inside_before_a_short_later_one() {

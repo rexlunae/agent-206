@@ -772,6 +772,79 @@ async fn a_memory_flush_round_precedes_the_compaction_once() {
 }
 
 #[tokio::test]
+async fn a_memory_flush_precedes_compaction_inside_a_single_long_turn() {
+    for api in PROTOCOLS {
+        let limit = limit();
+        let over = around_threshold(limit).1;
+        let save = tool_name("agent206.memory", "memory_save");
+        let host = EchoHost {
+            name: save.clone(),
+            marker: nonce(),
+        };
+        let mut rig = rig(api, Some(limit), Some(host)).await;
+        let asked = nonce();
+        let run = rig.send(rig.thread, &asked);
+        let values: Vec<String> = (0..3).map(|_| nonce()).collect();
+        let calls: Vec<Call> = values
+            .iter()
+            .map(|value| Call::new(&save, json!({"path": "memory/n.md", "text": value})))
+            .collect();
+        for (round, call) in calls.iter().enumerate() {
+            let opened = rig.next().await;
+            if round > 0 {
+                assert!(result_for(api, &opened.body, &calls[round - 1].id).is_some());
+            }
+            opened
+                .respond(calls_response_reporting(
+                    api,
+                    std::slice::from_ref(call),
+                    &nonce(),
+                    if round == 2 { over } else { 1 },
+                ))
+                .await;
+        }
+
+        let flushing = rig.next().await;
+        assert!(system_of(api, &flushing.body).contains(FLUSH), "{api:?}");
+        assert!(offered(api, &flushing.body).contains(&save), "{api:?}");
+        let flush_call = Call::new(&save, json!({"path": "memory/n.md", "text": nonce()}));
+        flushing
+            .respond(calls_response(
+                api,
+                std::slice::from_ref(&flush_call),
+                &nonce(),
+            ))
+            .await;
+        let answering = rig.next().await;
+        assert!(!system_of(api, &answering.body).contains(FLUSH), "{api:?}");
+        assert!(
+            result_for(api, &answering.body, &flush_call.id).is_some(),
+            "{api:?}"
+        );
+        answering
+            .respond(text_response_reporting(api, &nonce(), over))
+            .await;
+        let thread = finished(run).await;
+        assert!(summaries(&thread).is_empty(), "{api:?}");
+        assert!(thread.memory_flush.is_some(), "{api:?}");
+
+        let next_asked = nonce();
+        let run = rig.send(rig.thread, &next_asked);
+        let summary = rig.next().await;
+        assert!(!system_of(api, &summary.body).contains(FLUSH), "{api:?}");
+        assert!(mentions(&summary.body, &asked), "{api:?}");
+        assert!(mentions(&summary.body, &values[0]), "{api:?}");
+        assert!(!mentions(&summary.body, &next_asked), "{api:?}");
+        summary.respond(text_response(api, &nonce())).await;
+        let compacted = rig.next().await;
+        assert!(mentions(&compacted.body, &next_asked), "{api:?}");
+        assert!(!mentions(&compacted.body, &values[0]), "{api:?}");
+        compacted.respond(text_response(api, &nonce())).await;
+        assert_eq!(finished(run).await.state, RunState::Complete, "{api:?}");
+    }
+}
+
+#[tokio::test]
 async fn no_flush_without_permission_to_save() {
     let api = ProviderApi::OpenAi;
     let (mut rig, save, first, _) = flush_rig(api).await;
