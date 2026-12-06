@@ -81,7 +81,11 @@ pub fn Appearance() -> Element {
     let state = use_context::<State>();
     // Compatibility for a pre-existing legacy browser history entry. New
     // in-app navigation is intercepted before it creates such an entry.
-    rsx! { AppearanceDialog { open: true, onclose: move |_| { state.navigator.replace(crate::route::Route::Workspace {}); } } }
+    rsx! { AppearanceDialog { open: true, onclose: move |_| {
+        let mut open = state.appearance;
+        open.set(false);
+        state.navigator.replace(crate::route::Route::Workspace {});
+    } } }
 }
 #[component]
 pub(crate) fn AppearanceDialog(open: bool, onclose: EventHandler<()>) -> Element {
