@@ -19,6 +19,19 @@ pub fn Providers() -> Element {
         .iter()
         .find(|p| Some(&p.id) == preset.read().as_ref());
     let snapshot = state.data.read();
+    let backend_editors: Vec<_> = [CodingBackend::Codex, CodingBackend::ClaudeAgent]
+        .into_iter()
+        .map(|kind| {
+            let initial = snapshot
+                .settings
+                .backends
+                .iter()
+                .find(|b| b.kind == kind)
+                .cloned();
+            let key = backend_editor_key(kind, initial.as_ref());
+            (kind, initial, key)
+        })
+        .collect();
     rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.",
         Card { CardHeader { CardTitle { "Add a provider" } CardSubtitle { "Choose a connector. Models and account facts come from its API." } }
             CardBody { div { class: "a206-grid",
@@ -70,8 +83,8 @@ pub fn Providers() -> Element {
         crate::search_services::SearchServices {}
         h2 { "Coding-agent backends" }
         p { class: "a206-muted", "Configure optional Codex or Claude Agent runtimes separately from model providers." }
-        for kind in [CodingBackend::Codex, CodingBackend::ClaudeAgent] {
-            BackendEditor { key: "{kind.label()}", kind, initial: snapshot.settings.backends.iter().find(|b| b.kind == kind).cloned() }
+        for backend in backend_editors {
+            BackendEditor { key: "{backend.2}", kind: backend.0, initial: backend.1 }
         }
         Alert { title: rsx! { "Credentialed providers" }, "Store API credentials in the vault and bind them to the provider's API origin. Unlock the vault and pair the gateway before use." }
     } }
@@ -221,6 +234,38 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
             if enabled { Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut settings = state.data.read().settings.clone(); settings.backends.retain(|b| b.kind != kind); dispatch(state, Command::SaveSettings(Box::new(settings))); }, "Disconnect runtime" } }
         }
     } }
+}
+
+fn backend_editor_key(kind: CodingBackend, initial: Option<&BackendConfig>) -> String {
+    format!("{kind:?}-{initial:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_editor_key_changes_with_loaded_configuration() {
+        let codex = |program_directories| BackendConfig {
+            kind: CodingBackend::Codex,
+            executable: "/opt/codex".into(),
+            runtime_root: "/opt/codex-runtime".into(),
+            adapter_script: None,
+            program_directories,
+        };
+        let unloaded = backend_editor_key(CodingBackend::Codex, None);
+        let enabled = codex(true);
+        let disabled = codex(false);
+
+        assert_ne!(
+            unloaded,
+            backend_editor_key(CodingBackend::Codex, Some(&enabled))
+        );
+        assert_ne!(
+            backend_editor_key(CodingBackend::Codex, Some(&enabled)),
+            backend_editor_key(CodingBackend::Codex, Some(&disabled))
+        );
+    }
 }
 
 #[component]

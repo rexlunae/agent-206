@@ -221,11 +221,13 @@ impl Profile<'_> {
     }
 
     /// Refuses program directories that would expose a hidden path or
-    /// overlap a writable directory: the private scratch directory or a
-    /// writable workspace. Execute applies to everything beneath a program
-    /// directory, so one containing a writable directory would run whatever
-    /// the command writes there, and one inside it could be rewritten.
+    /// overlap the private `/proc` view or a writable directory: the private
+    /// scratch directory or a writable workspace. Execute applies to
+    /// everything beneath a program directory, so one containing a writable
+    /// directory would run whatever the command writes there, and one inside
+    /// it could be rewritten.
     pub fn check_programs(&self) -> Result<(), SandboxError> {
+        let private_proc = Path::new("/proc");
         let writable = std::iter::once(self.scratch).chain(
             self.workspace
                 .filter(|(_, write)| *write)
@@ -233,6 +235,11 @@ impl Profile<'_> {
         );
         let writable: Vec<&Path> = writable.collect();
         for program in self.programs {
+            if program.starts_with(private_proc) || private_proc.starts_with(program) {
+                return Err(SandboxError::PrivateProcProgramDirectory {
+                    directory: program.clone(),
+                });
+            }
             if let Some(hidden) = self
                 .hidden
                 .iter()
@@ -744,5 +751,24 @@ mod tests {
         }
         .arguments()
         .unwrap();
+    }
+
+    #[test]
+    fn program_directories_may_not_overlap_private_proc() {
+        let layout = layout();
+        for program in [
+            PathBuf::from("/proc"),
+            PathBuf::from("/proc/1"),
+            PathBuf::from("/"),
+        ] {
+            assert!(matches!(
+                Profile {
+                    programs: std::slice::from_ref(&program),
+                    ..layout.profile(None, &[], false)
+                }
+                .check_programs(),
+                Err(SandboxError::PrivateProcProgramDirectory { .. })
+            ));
+        }
     }
 }
