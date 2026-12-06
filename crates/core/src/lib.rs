@@ -10,6 +10,7 @@ pub mod error;
 pub mod extension;
 pub mod ignore;
 pub mod imports;
+pub mod operations;
 pub mod profiles;
 pub mod prompts;
 pub mod search;
@@ -20,6 +21,9 @@ pub mod web_search;
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
+pub use operations::{
+    Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
+};
 pub use profiles::{AgentProfile, AgentProfileDraft, AgentProfiles, ProfileProblem, ThreadProfile};
 pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
@@ -1036,6 +1040,12 @@ pub struct Snapshot {
     /// Extension packages agents prepared, waiting for the user.
     #[serde(default)]
     pub extension_proposals: Vec<ExtensionProposal>,
+    /// Project goals.
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+    /// Work assigned to profiles or teams.
+    #[serde(default)]
+    pub work_items: Vec<WorkItem>,
 }
 impl Snapshot {
     /// Retire only the connection owned by the managed process, including its model grants.
@@ -1142,6 +1152,16 @@ pub enum EventKind {
     /// A scheduled message was added, changed, ran or was removed.
     JobChanged {
         id: Id,
+    },
+    /// A project goal changed.
+    GoalChanged {
+        project: Id,
+        goal: Id,
+    },
+    /// A project work item changed.
+    WorkItemChanged {
+        project: Id,
+        item: Id,
     },
 }
 
@@ -1526,6 +1546,20 @@ pub enum Command {
     ResumeRun {
         thread: Id,
     },
+    /// Create or update a project goal. Updates require its current revision.
+    SaveGoal {
+        draft: GoalDraft,
+        expected_revision: Option<u64>,
+    },
+    /// Create or update a project work item. Updates require its current revision.
+    SaveWorkItem {
+        draft: WorkItemDraft,
+        expected_revision: Option<u64>,
+    },
+    /// Start an assigned work item under its project's coordinator conversation.
+    StartWorkItem {
+        item: Id,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -1600,6 +1634,9 @@ impl Command {
             Self::Steer { .. } => "steer",
             Self::PauseRun { .. } => "pause_run",
             Self::ResumeRun { .. } => "resume_run",
+            Self::SaveGoal { .. } => "save_goal",
+            Self::SaveWorkItem { .. } => "save_work_item",
+            Self::StartWorkItem { .. } => "start_work_item",
         }
     }
 }
@@ -1631,6 +1668,8 @@ pub enum Reply {
     Image(ImageAttachment),
     ImageData(#[serde(with = "serde_bytes")] Vec<u8>),
     JobRuns(Vec<JobRun>),
+    Goal(Goal),
+    WorkItem(Box<WorkItem>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

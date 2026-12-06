@@ -11,6 +11,7 @@ use crate::{
     inbox::Inbox,
     memory::Memory,
     messengers::Messengers,
+    operations::Work,
     pages::{
         Browser, Conversations, Documents, Downloads, Extensions, Joshua, Overview as Workspace,
         Projects, Security,
@@ -40,6 +41,8 @@ pub(crate) enum Route {
     },
     #[route("/projects")]
     Projects {},
+    #[route("/work?:project")]
+    Work { project: Option<Uuid> },
     #[route("/activity")]
     Activity {},
     #[route("/running")]
@@ -84,6 +87,7 @@ impl Route {
     pub(crate) fn is_current(&self, current: &Self) -> bool {
         match (self, current) {
             (Self::Memory { .. }, Self::Memory { .. }) => true,
+            (Self::Work { .. }, Self::Work { .. }) => true,
             _ => self == current,
         }
     }
@@ -93,6 +97,7 @@ impl Route {
             Self::Workspace {} | Self::NotFound { .. } => IconName::Home,
             Self::Chat { .. } | Self::Conversations {} => IconName::Sparkles,
             Self::Projects {} => IconName::Folder,
+            Self::Work { .. } => IconName::Check,
             Self::Activity {} => IconName::Clock,
             Self::Running {} => IconName::Play,
             Self::Inbox {} => IconName::Bell,
@@ -118,6 +123,7 @@ impl Route {
             vec![
                 Self::Workspace {},
                 Self::Projects {},
+                Self::Work { project: None },
                 Self::Conversations {},
                 Self::Running {},
                 Self::Inbox {},
@@ -149,6 +155,7 @@ impl Route {
             Self::Chat { .. } => "Conversation",
             Self::Conversations {} => "Conversations",
             Self::Projects {} => "Projects",
+            Self::Work { .. } => "Work board",
             Self::Activity {} => "Activity",
             Self::Running {} => "Running work",
             Self::Inbox {} => "Waiting on you",
@@ -314,6 +321,17 @@ pub(crate) mod tests {
         );
         assert!(html.contains("<h1>Project memory</h1>"));
         assert!(html.contains("never added to a conversation automatically"));
+    }
+
+    #[test]
+    fn project_work_deep_link_renders_the_board() {
+        let project = Uuid::new_v4();
+        let path = format!("/work?project={project}");
+        let (dom, history) = app_at(&path);
+        let html = dioxus_ssr::render(&dom);
+        assert_eq!(history.current_route(), path);
+        assert!(html.contains("<h1>Work board</h1>"));
+        assert!(html.contains("Create a project to organize work"));
     }
 
     /// Complete first-time setup once for this test process; the client stays lazy,

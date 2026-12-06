@@ -808,6 +808,8 @@ mod tests {
             mcp_servers: vec![],
             jobs: vec![],
             extension_proposals: vec![],
+            goals: vec![],
+            work_items: vec![],
             last_event: 0,
             managed_joshua_provider: None,
         }
