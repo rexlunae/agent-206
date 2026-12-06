@@ -763,6 +763,73 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
         };
         assert_eq!(result.state, RunState::Complete, "{:?}", result.messages);
     }
+    let mut settings = gateway.snapshot().unwrap().settings;
+    settings.program_directories = vec![tools.clone()];
+    for backend in &mut settings.backends {
+        if backend.kind == CodingBackend::Codex {
+            backend.program_directories = true;
+        }
+    }
+    assert_eq!(
+        command(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let Reply::Project(project) = command(
+        &gateway,
+        Command::CreateProject {
+            name: Id::new_v4().to_string(),
+            root: project_root.to_string_lossy().into(),
+        },
+    )
+    .await
+    else {
+        panic!();
+    };
+    command(
+        &gateway,
+        Command::ConfigureThread {
+            id: project.manager,
+            mode: Mode::Code,
+            model: Some(key.clone()),
+            subagent_models: Default::default(),
+        },
+    )
+    .await;
+    assert_eq!(
+        command(
+            &gateway,
+            Command::SetBackend {
+                thread: project.manager,
+                backend: CodingBackend::Codex,
+                capabilities: [Capability::ReadWorkspace, Capability::Execute].into(),
+            }
+        )
+        .await,
+        Reply::Ok
+    );
+    std::fs::remove_dir_all(&tools).unwrap();
+    let Reply::Thread(result) = command(
+        &gateway,
+        Command::Send {
+            thread: project.manager,
+            text: "fixture-programs-given".into(),
+            attachments: vec![],
+            images: vec![],
+        },
+    )
+    .await
+    else {
+        panic!();
+    };
+    assert_eq!(result.state, RunState::Failed, "{:?}", result.error);
+    assert!(
+        result.error.as_ref().is_some_and(|report| {
+            report.message.contains("program directory")
+                && report.message.contains("missing or inaccessible")
+        }),
+        "{:?}",
+        result.error
+    );
     server.abort();
 }
 /// Whether any host process was started from `executable`.

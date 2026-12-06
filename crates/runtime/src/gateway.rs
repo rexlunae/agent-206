@@ -2323,13 +2323,13 @@ pub fn scoped_path(root: &Path, path: &str) -> Result<PathBuf> {
     )?;
     Ok(target)
 }
-/// Replace `settings.toml` atomically with `settings`.
 /// Whether an external runtime is given the program directories at launch:
 /// its backend opted in and the thread may run programs.
 fn holds_programs(backend: Option<&BackendConfig>, grant: &Grant) -> bool {
     backend.is_some_and(|b| b.program_directories)
         && grant.capabilities.contains(&Capability::Execute)
 }
+/// Replace `settings.toml` atomically with `settings`.
 fn write_settings(root: &Path, settings: &Settings) -> Result<()> {
     let text = toml::to_string_pretty(settings).map_err(GatewayError::EncodeSettings)?;
     let temporary = root.join("settings.toml.new");

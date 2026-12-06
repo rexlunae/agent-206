@@ -62,7 +62,7 @@ pub enum BackendError {
     Sandbox(#[from] a206_sandbox::SandboxError),
     #[error(transparent)]
     SandboxStart(#[from] crate::sandbox::StartError),
-    #[error("a program directory cannot be given to the backend")]
+    #[error(transparent)]
     Programs(#[from] crate::exec_tool::programs::ProgramsError),
     #[error("backend has no usable process ID")]
     ProcessId,

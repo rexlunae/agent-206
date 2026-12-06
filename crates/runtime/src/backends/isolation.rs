@@ -8,6 +8,16 @@ use std::{
     process::Stdio,
 };
 use tokio::process::{Child, Command};
+
+fn reject_program_workspace_overlap(programs: &[PathBuf], workspace: &Path) -> Result<()> {
+    check(
+        !programs
+            .iter()
+            .any(|program| program.starts_with(workspace) || workspace.starts_with(program)),
+        BackendError::Placement("program directories must not overlap a writable workspace"),
+    )
+}
+
 pub struct Process {
     pub child: Child,
     pub cwd: PathBuf,
@@ -120,13 +130,22 @@ impl Process {
         // since it was saved. Without Execute nothing in them could run.
         let programs = if thread.grant.capabilities.contains(&Capability::Execute) {
             let home = std::env::var_os("HOME").map(PathBuf::from);
-            crate::exec_tool::programs::validate(
+            let programs = crate::exec_tool::programs::validate(
                 programs,
                 &[],
                 &hidden,
                 home.as_deref(),
                 &state_root,
-            )?
+            )?;
+            if thread
+                .grant
+                .capabilities
+                .contains(&Capability::WriteWorkspace)
+                && let Some(workspace) = workspace.as_deref()
+            {
+                reject_program_workspace_overlap(&programs, workspace)?;
+            }
+            programs
         } else {
             vec![]
         };
@@ -157,6 +176,7 @@ impl Process {
             path.push(":");
             path.push(directory);
         }
+
         path.push(":/usr/bin:/bin");
         command
             .env_clear()
@@ -316,4 +336,22 @@ fn sandbox_command(
     _port: u16,
 ) -> Result<Command> {
     Err(BackendError::Unsupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn program_directories_cannot_overlap_a_writable_workspace() {
+        let workspace = Path::new("/project");
+        assert!(
+            reject_program_workspace_overlap(&[PathBuf::from("/project/toolchain")], workspace)
+                .is_err()
+        );
+        assert!(reject_program_workspace_overlap(&[PathBuf::from("/")], workspace).is_err());
+        assert!(
+            reject_program_workspace_overlap(&[PathBuf::from("/opt/toolchain")], workspace).is_ok()
+        );
+    }
 }
