@@ -2,11 +2,58 @@
 use super::*;
 use a206_core::{ModelKey, Snapshot};
 
-const MANAGE: &str = "manage-models";
-const REFRESH: &str = "refresh-models:";
-
 fn value(key: &ModelKey) -> String {
     format!("{}:{}", key.provider, key.model)
+}
+
+fn connection_origin(provider: &a206_core::ProviderConfig) -> Option<String> {
+    a206_core::providers::base_url(&provider.base_url)
+        .ok()
+        .map(|url| url.origin().ascii_serialization())
+}
+
+fn refresh_actions(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
+    snapshot
+        .settings
+        .providers
+        .iter()
+        .map(|provider| {
+            let duplicates: Vec<_> = snapshot
+                .settings
+                .providers
+                .iter()
+                .filter(|other| other.label == provider.label)
+                .collect();
+            let label = if duplicates.len() == 1 {
+                format!("Refresh {} models", provider.label)
+            } else {
+                let origin = connection_origin(provider);
+                let same_origin = origin.as_ref().is_some_and(|origin| {
+                    duplicates
+                        .iter()
+                        .filter(|other| connection_origin(other) == Some(origin.clone()))
+                        .count()
+                        > 1
+                });
+                let suffix = if same_origin || origin.is_none() {
+                    format!(
+                        "connection {}",
+                        provider
+                            .id
+                            .simple()
+                            .to_string()
+                            .chars()
+                            .take(8)
+                            .collect::<String>()
+                    )
+                } else {
+                    origin.unwrap()
+                };
+                format!("Refresh {} models ({suffix})", provider.label)
+            };
+            (provider.id, label)
+        })
+        .collect()
 }
 
 fn choices(snapshot: &Snapshot, selected: Option<&ModelKey>) -> Vec<SelectChoice> {
@@ -49,45 +96,16 @@ fn choices(snapshot: &Snapshot, selected: Option<&ModelKey>) -> Vec<SelectChoice
     if choices.is_empty() {
         choices.push(SelectChoice::new("no-models", "No models loaded").disabled());
     }
-    for provider in &snapshot.settings.providers {
-        choices.push(
-            SelectChoice::new(
-                format!("{REFRESH}{}", provider.id),
-                format!("Refresh {} models", provider.label),
-            )
-            .in_group("Setup"),
-        );
-    }
-    choices.push(SelectChoice::new(MANAGE, "Manage models…").in_group("Setup"));
     choices
 }
 
-#[derive(Debug, PartialEq)]
-enum Selection {
-    Manage,
-    Refresh(Uuid),
-    Model(ModelKey),
-}
-
-fn selection(snapshot: &Snapshot, selected: &str) -> Option<Selection> {
-    if selected == MANAGE {
-        return Some(Selection::Manage);
-    }
-    if let Some(provider) = selected.strip_prefix(REFRESH) {
-        let id = Uuid::parse_str(provider).ok()?;
-        return snapshot
-            .settings
-            .providers
-            .iter()
-            .any(|provider| provider.id == id)
-            .then_some(Selection::Refresh(id));
-    }
+fn selection(snapshot: &Snapshot, selected: &str) -> Option<ModelKey> {
     snapshot
         .catalogs
         .iter()
         .flat_map(|catalog| &catalog.models)
         .find(|model| value(&model.key) == selected)
-        .map(|model| Selection::Model(model.key.clone()))
+        .map(|model| model.key.clone())
 }
 
 fn configure(snapshot: &Snapshot, id: Uuid, model: ModelKey) -> Option<Command> {
@@ -101,6 +119,35 @@ fn configure(snapshot: &Snapshot, id: Uuid, model: ModelKey) -> Option<Command> 
             model: Some(model),
             subagent_models: thread.subagent_models.clone(),
         })
+}
+
+#[component]
+fn ModelSetupActions(
+    refreshes: Vec<(Uuid, String)>,
+    on_refresh: EventHandler<Uuid>,
+    on_manage: EventHandler<()>,
+) -> Element {
+    rsx! {
+        details { class: "a206-model-setup",
+            summary { "Model setup" }
+            div { class: "a206-model-setup-actions",
+                for (provider, label) in refreshes {
+                    button {
+                        r#type: "button",
+                        class: "fc-btn",
+                        onclick: move |_| on_refresh.call(provider),
+                        "{label}"
+                    }
+                }
+                button {
+                    r#type: "button",
+                    class: "fc-btn",
+                    onclick: move |_| on_manage.call(()),
+                    "Manage models…"
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -120,25 +167,30 @@ pub(super) fn ModelSelector(
             .and_then(|thread| thread.model.as_ref())
             .map(value)
     });
-    let options = choices(&state.data.read(), model.as_ref());
+    let snapshot = state.data.read();
+    let options = choices(&snapshot, model.as_ref());
+    let refreshes = refresh_actions(&snapshot);
     rsx! {
-        Select {
-            class: "a206-compose-select a206-model-select", label: name!("Provider and model"),
-            value: ReadSignal::from(selected), availability,
-            options, placeholder: "Choose model",
-            onchange: move |chosen: String| {
-                // Read current state at activation, preserving concurrent mode
-                // and subagent scope changes and refusing stale catalog choices.
-                let action = selection(&state.data.peek(), &chosen);
-                match action {
-                    Some(Selection::Manage) => { state.navigator.push(Route::Providers {}); }
-                    Some(Selection::Refresh(provider)) => dispatch(state, Command::RefreshCatalog { provider }),
-                    Some(Selection::Model(model)) => {
+        div { class: "a206-model-picker",
+            Select {
+                class: "a206-compose-select a206-model-select", label: name!("Provider and model"),
+                value: ReadSignal::from(selected), availability,
+                options, placeholder: "Choose model",
+                onchange: move |chosen: String| {
+                    // Read current state at activation, preserving concurrent mode
+                    // and subagent scope changes and refusing stale catalog choices.
+                    if let Some(model) = selection(&state.data.peek(), &chosen) {
                         let command = configure(&state.data.peek(), id, model);
                         if let Some(command) = command { dispatch(state, command); }
                     }
-                    None => {}
                 }
+            }
+            ModelSetupActions {
+                refreshes,
+                on_refresh: move |provider| dispatch(state, Command::RefreshCatalog { provider }),
+                on_manage: move |_| {
+                    state.navigator.push(Route::Providers {});
+                },
             }
         }
     }
@@ -195,17 +247,11 @@ mod tests {
                 .iter()
                 .any(|option| option.value == value(&key) && !option.disabled)
         );
-        assert_eq!(
-            selection(&snapshot, &value(&key)),
-            Some(Selection::Model(key.clone()))
-        );
-        assert_eq!(selection(&snapshot, MANAGE), Some(Selection::Manage));
-        assert_eq!(
-            selection(&snapshot, &format!("{REFRESH}{}", key.provider)),
-            Some(Selection::Refresh(key.provider))
-        );
+        assert_eq!(selection(&snapshot, &value(&key)), Some(key.clone()));
         assert_eq!(selection(&snapshot, "no-models"), None);
         assert_eq!(selection(&snapshot, &Uuid::new_v4().to_string()), None);
+        assert!(options.iter().all(|option| option.value != "manage-models"));
+        assert_eq!(refresh_actions(&snapshot).len(), 1);
     }
 
     #[test]
@@ -221,15 +267,12 @@ mod tests {
         assert!(
             options
                 .iter()
-                .any(|option| option.value == MANAGE && !option.disabled)
+                .any(|option| option.value == value(&key) && option.disabled)
         );
         assert_eq!(selection(&snapshot, &value(&key)), None);
         let empty = choices(&crate::empty_snapshot(), None);
-        assert!(
-            empty
-                .iter()
-                .any(|option| option.value == MANAGE && !option.disabled)
-        );
+        assert!(empty.iter().all(|option| option.value != "manage-models"));
+        assert!(refresh_actions(&crate::empty_snapshot()).is_empty());
     }
 
     #[test]
@@ -263,5 +306,59 @@ mod tests {
         assert_eq!(configured_model, key);
         assert_eq!(subagent_models, [delegated].into());
         assert!(configure(&snapshot, Uuid::new_v4(), key).is_none());
+    }
+
+    #[test]
+    fn duplicate_connection_names_get_distinct_refresh_labels() {
+        let (mut snapshot, _) = fixture();
+        let mut second = snapshot.settings.providers[0].clone();
+        second.id = Uuid::new_v4();
+        second.base_url = "https://other.example/v1".into();
+        snapshot.settings.providers.push(second);
+
+        let actions = refresh_actions(&snapshot);
+        assert!(actions[0].1.contains("https://example.test"));
+        assert!(actions[1].1.contains("https://other.example"));
+        assert_ne!(actions[0].1, actions[1].1);
+
+        snapshot.settings.providers[1].base_url = snapshot.settings.providers[0].base_url.clone();
+        let actions = refresh_actions(&snapshot);
+        assert!(actions[0].1.contains("connection "));
+        assert!(actions[1].1.contains("connection "));
+        assert_ne!(actions[0].1, actions[1].1);
+    }
+
+    #[test]
+    fn setup_actions_are_separate_keyboard_native_buttons() {
+        fn render(refreshes: Vec<(Uuid, String)>) -> String {
+            #[derive(Props, Clone, PartialEq)]
+            struct Shown {
+                refreshes: Vec<(Uuid, String)>,
+            }
+            fn root(props: Shown) -> Element {
+                rsx! {
+                    ModelSetupActions {
+                        refreshes: props.refreshes,
+                        on_refresh: |_| {},
+                        on_manage: |_| {},
+                    }
+                }
+            }
+            let mut dom = VirtualDom::new_with_props(root, Shown { refreshes });
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        }
+
+        let empty = render(vec![]);
+        assert!(empty.contains("<summary>Model setup</summary>"));
+        assert!(empty.contains("type=\"button\""));
+        assert!(empty.contains("Manage models"));
+        assert!(!empty.contains("Refresh"));
+
+        let configured_but_unloaded =
+            render(vec![(Uuid::new_v4(), "Refresh Example models".into())]);
+        assert!(configured_but_unloaded.contains("Refresh Example models"));
+        assert!(configured_but_unloaded.contains("<button"));
+        assert!(configured_but_unloaded.contains("Manage models"));
     }
 }
