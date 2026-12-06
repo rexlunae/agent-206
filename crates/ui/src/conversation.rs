@@ -597,7 +597,7 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
                             options: Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())).collect(),
                             onchange: move |value: String| { if let Some(mode) = Mode::ALL.into_iter().find(|m| m.label() == value) { dispatch(state, Command::ConfigureThread { id, mode, model: selected_model.clone(), subagent_models: allowed_for_mode.clone() }); } }
                         }
-                        model_selector::ModelSelector { thread: thread.clone(), availability }
+                        model_selector::ModelSelector { id: thread.id, model: thread.model.clone(), availability }
                         if !effort_options.is_empty() {
                         Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
                             options: effort_options, placeholder: "Reasoning effort", title: "Reasoning effort",

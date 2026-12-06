@@ -30,10 +30,19 @@ fn choices(snapshot: &Snapshot, selected: Option<&ModelKey>) -> Vec<SelectChoice
     {
         // Keep the thread's explicit selection visible without inventing API
         // facts or selecting another model while its catalog is unavailable.
+        let description = if snapshot
+            .catalogs
+            .iter()
+            .any(|catalog| catalog.provider == selected.provider)
+        {
+            "This model is no longer offered · choose another model"
+        } else {
+            "Catalog unavailable · refresh models to check availability"
+        };
         choices.insert(
             0,
             SelectChoice::new(value(selected), &selected.model)
-                .describe("Catalog unavailable · refresh models to check availability")
+                .describe(description)
                 .disabled(),
         );
     }
@@ -81,10 +90,26 @@ fn selection(snapshot: &Snapshot, selected: &str) -> Option<Selection> {
         .map(|model| Selection::Model(model.key.clone()))
 }
 
+fn configure(snapshot: &Snapshot, id: Uuid, model: ModelKey) -> Option<Command> {
+    snapshot
+        .threads
+        .iter()
+        .find(|thread| thread.id == id)
+        .map(|thread| Command::ConfigureThread {
+            id,
+            mode: thread.mode,
+            model: Some(model),
+            subagent_models: thread.subagent_models.clone(),
+        })
+}
+
 #[component]
-pub(super) fn ModelSelector(thread: Thread, availability: Availability) -> Element {
+pub(super) fn ModelSelector(
+    id: Uuid,
+    model: Option<ModelKey>,
+    availability: Availability,
+) -> Element {
     let state = use_context::<State>();
-    let id = thread.id;
     let selected = use_memo(move || {
         state
             .data
@@ -95,7 +120,7 @@ pub(super) fn ModelSelector(thread: Thread, availability: Availability) -> Eleme
             .and_then(|thread| thread.model.as_ref())
             .map(value)
     });
-    let options = choices(&state.data.read(), thread.model.as_ref());
+    let options = choices(&state.data.read(), model.as_ref());
     rsx! {
         Select {
             class: "a206-compose-select a206-model-select", label: name!("Provider and model"),
@@ -109,11 +134,7 @@ pub(super) fn ModelSelector(thread: Thread, availability: Availability) -> Eleme
                     Some(Selection::Manage) => { state.navigator.push(Route::Providers {}); }
                     Some(Selection::Refresh(provider)) => dispatch(state, Command::RefreshCatalog { provider }),
                     Some(Selection::Model(model)) => {
-                        let command = state.data.peek().threads.iter().find(|thread| thread.id == id)
-                            .map(|thread| Command::ConfigureThread {
-                                id, mode: thread.mode, model: Some(model),
-                                subagent_models: thread.subagent_models.clone(),
-                            });
+                        let command = configure(&state.data.peek(), id, model);
                         if let Some(command) = command { dispatch(state, command); }
                     }
                     None => {}
@@ -209,5 +230,38 @@ mod tests {
                 .iter()
                 .any(|option| option.value == MANAGE && !option.disabled)
         );
+    }
+
+    #[test]
+    fn retired_models_and_configuring_a_thread_preserve_context() {
+        let (mut snapshot, key) = fixture();
+        let mut thread = Thread::new("chat".into(), Mode::Code);
+        thread.model = Some(key.clone());
+        let delegated = ModelKey {
+            provider: Uuid::new_v4(),
+            model: "delegate-model".into(),
+        };
+        thread.subagent_models.insert(delegated.clone());
+        let id = thread.id;
+        snapshot.threads.push(thread);
+
+        snapshot.catalogs[0].models.clear();
+        let options = choices(&snapshot, Some(&key));
+        assert!(options.iter().any(|option| option.value == value(&key)));
+
+        let Some(Command::ConfigureThread {
+            id: configured_id,
+            mode,
+            model: Some(configured_model),
+            subagent_models,
+        }) = configure(&snapshot, id, key.clone())
+        else {
+            panic!("the existing conversation could not be configured");
+        };
+        assert_eq!(configured_id, id);
+        assert_eq!(mode, Mode::Code);
+        assert_eq!(configured_model, key);
+        assert_eq!(subagent_models, [delegated].into());
+        assert!(configure(&snapshot, Uuid::new_v4(), key).is_none());
     }
 }
