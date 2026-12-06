@@ -120,34 +120,41 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut saving_goal = use_signal(|| false);
     let mut saving_item = use_signal(|| false);
-    let mut starting_item = use_signal(|| None::<Uuid>);
+    let mut starting_items = use_signal(BTreeSet::<Uuid>::new);
+    let mut start_failures = use_signal(std::collections::BTreeMap::<Uuid, ErrorReport>::new);
     let start_work = move |id: Uuid| {
-        if starting_item().is_some() {
+        if !starting_items.write().insert(id) {
             return;
         }
-        starting_item.set(Some(id));
+        start_failures.write().remove(&id);
         spawn(async move {
             let result = call(Command::StartWorkItem { item: id }).await;
-            starting_item.set(None);
+            starting_items.write().remove(&id);
             match result {
                 Ok(Reply::Thread(thread)) if thread.state == a206_core::RunState::Failed => {
-                    failure.set(Some(thread.error.unwrap_or_else(|| {
-                        protocol_error("assigned work run failed without an error report")
-                    })));
+                    start_failures.write().insert(
+                        id,
+                        thread.error.unwrap_or_else(|| {
+                            protocol_error("assigned work run failed without an error report")
+                        }),
+                    );
                 }
                 Ok(Reply::Thread(thread)) if thread.state == a206_core::RunState::Cancelled => {
-                    failure.set(Some(protocol_error("assigned work run was cancelled")));
+                    start_failures
+                        .write()
+                        .insert(id, protocol_error("assigned work run was cancelled"));
                 }
-                Ok(Reply::Thread(thread)) => {
-                    failure.set(None);
-                    state.navigator.push(Route::Chat {
-                        id: thread.id,
-                        split: None,
-                        message: None,
-                    });
+                Ok(Reply::Thread(_)) => {
+                    start_failures.write().remove(&id);
                 }
-                Ok(_) => failure.set(Some(protocol_error("gateway did not start the work item"))),
-                Err(report) => failure.set(Some(report)),
+                Ok(_) => {
+                    start_failures
+                        .write()
+                        .insert(id, protocol_error("gateway did not start the work item"));
+                }
+                Err(report) => {
+                    start_failures.write().insert(id, report);
+                }
             }
             crate::refresh(state).await;
         });
@@ -325,7 +332,8 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                                                     profiles: profile_list.clone(),
                                                     teams: team_list.clone(),
                                                     roster: roster.clone(),
-                                                    starting: starting_item() == Some(item.id),
+                                                    starting: starting_items().contains(&item.id),
+                                                    launch_failure: start_failures().get(&item.id).cloned(),
                                                     on_start: start_work,
                                                 }
                                             }
@@ -595,6 +603,7 @@ fn WorkItemCard(
     teams: AgentTeams,
     roster: Vec<Thread>,
     starting: bool,
+    launch_failure: Option<ErrorReport>,
     on_start: EventHandler<Uuid>,
 ) -> Element {
     let state = use_context::<State>();
@@ -640,6 +649,7 @@ fn WorkItemCard(
                     }
                 }
                 if let Some(report) = failure() { ErrorNotice { report, title: "Work item was not updated".to_string() } }
+                if let Some(report) = launch_failure { ErrorNotice { report, title: "Assigned work could not start".to_string() } }
                 if let Some(thread) = linked_thread {
                     div { class: "a206-stack",
                         p { class: "a206-muted", "Assigned conversation: {thread.state:?}" }

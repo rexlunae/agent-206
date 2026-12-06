@@ -212,6 +212,8 @@ impl Gateway {
                     blocked_reason: normalized_blocked_reason(draft.status, draft.blocked_reason),
                     thread: existing.thread,
                     brief_admitted: existing.brief_admitted,
+                    run_state: existing.run_state.clone(),
+                    run_error: existing.run_error.clone(),
                     revision: existing
                         .revision
                         .checked_add(1)
@@ -247,6 +249,8 @@ impl Gateway {
                     blocked_reason: normalized_blocked_reason(draft.status, draft.blocked_reason),
                     thread: None,
                     brief_admitted: false,
+                    run_state: None,
+                    run_error: None,
                     revision: 1,
                 }
             }
@@ -308,7 +312,12 @@ impl Gateway {
                 .find(|item| item.id == id)
                 .ok_or(GatewayError::NotFound("work item not found"))?;
             if item.brief_admitted {
-                return Ok(Reply::Thread(thread));
+                let mut thread = *thread;
+                if let Some(state) = &item.run_state {
+                    thread.state = state.clone();
+                    thread.error = item.run_error.clone();
+                }
+                return Ok(Reply::Thread(Box::new(thread)));
             }
             let project = store
                 .state
@@ -328,7 +337,25 @@ impl Gateway {
                 .and_then(|id| store.state.goals.iter().find(|goal| goal.id == id));
             item.prompt(goal)
         };
-        self.send(thread.id, text, vec![], vec![], Some(id)).await
+        let reply = self.send(thread.id, text, vec![], vec![], Some(id)).await?;
+        if let Reply::Thread(result) = &reply {
+            let mut store = self.lock()?;
+            let item = store
+                .state
+                .work_items
+                .iter_mut()
+                .find(|item| item.id == id)
+                .ok_or(GatewayError::NotFound("work item not found"))?;
+            item.run_state = Some(result.state.clone());
+            item.run_error = result.error.clone();
+            item.revision = item
+                .revision
+                .checked_add(1)
+                .ok_or(GatewayError::Conflict("work item revision is exhausted"))?;
+            let project = item.project;
+            store.persist(Some(EventKind::WorkItemChanged { project, item: id }))?;
+        }
+        Ok(reply)
     }
 
     async fn prepare_work_item(&self, id: Id) -> Result<Reply> {
@@ -962,6 +989,7 @@ mod tests {
             assert_eq!(linked.thread, Some(thread.id));
             assert_eq!(linked.status, WorkStatus::InProgress);
             assert!(linked.brief_admitted);
+            assert_eq!(linked.run_state, Some(thread.state.clone()));
             assert_eq!(
                 thread
                     .messages
@@ -984,6 +1012,20 @@ mod tests {
                     .count(),
                 1
             );
+            {
+                let mut store = gateway.lock().unwrap();
+                let follow_up = store.thread_mut(thread.id).unwrap();
+                follow_up.state = RunState::Complete;
+                follow_up.error = None;
+                store.persist(None).unwrap();
+            }
+            let Reply::Thread(repeated_after_follow_up) =
+                call(&gateway, Command::StartWorkItem { item: item.id }).await
+            else {
+                panic!("repeated start should return the assigned run outcome");
+            };
+            assert_eq!(repeated_after_follow_up.state, thread.state);
+            assert_eq!(repeated_after_follow_up.error, thread.error);
             {
                 let mut store = gateway.lock().unwrap();
                 store

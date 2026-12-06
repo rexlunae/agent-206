@@ -356,37 +356,6 @@ fn work_run_outcome(thread: &a206_core::Thread) -> Result<()> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use a206_core::{ErrorKind, ErrorReport, Mode, Thread};
-
-    #[test]
-    fn work_run_failure_and_cancellation_are_errors() {
-        let mut thread = Thread::new("Assigned".into(), Mode::Plan);
-        thread.state = RunState::Failed;
-        thread.error = Some(ErrorReport::new(
-            ErrorKind::Internal,
-            "provider unavailable",
-        ));
-        assert!(
-            work_run_outcome(&thread)
-                .unwrap_err()
-                .to_string()
-                .contains("provider unavailable")
-        );
-        thread.state = RunState::Cancelled;
-        assert!(
-            work_run_outcome(&thread)
-                .unwrap_err()
-                .to_string()
-                .contains("cancelled")
-        );
-        thread.state = RunState::Complete;
-        assert!(work_run_outcome(&thread).is_ok());
-    }
-}
-
 fn draft_from(
     item: &WorkItem,
     status: WorkStatus,
@@ -454,5 +423,36 @@ async fn snapshot(client: &Client) -> Result<Snapshot> {
         Reply::Snapshot(snapshot) => Ok(*snapshot),
         Reply::Error(report) => Err(report.into()),
         _ => bail!("gateway did not return its state"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{ErrorKind, ErrorReport, Mode, Thread};
+
+    #[test]
+    fn work_run_failure_and_cancellation_are_errors() {
+        let mut thread = Thread::new("Assigned".into(), Mode::Plan);
+        thread.state = RunState::Failed;
+        thread.error = Some(ErrorReport::new(
+            ErrorKind::Internal,
+            "provider unavailable",
+        ));
+        assert!(
+            work_run_outcome(&thread)
+                .unwrap_err()
+                .to_string()
+                .contains("provider unavailable")
+        );
+        thread.state = RunState::Cancelled;
+        assert!(
+            work_run_outcome(&thread)
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        thread.state = RunState::Complete;
+        assert!(work_run_outcome(&thread).is_ok());
     }
 }

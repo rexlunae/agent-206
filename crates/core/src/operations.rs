@@ -1,5 +1,5 @@
 //! Project goals and assigned work items for gateway-managed operations.
-use crate::{Capability, Id};
+use crate::{Capability, ErrorReport, Id, RunState};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -125,6 +125,10 @@ pub struct WorkItem {
     pub thread: Option<Id>,
     #[serde(default)]
     pub brief_admitted: bool,
+    #[serde(default)]
+    pub run_state: Option<RunState>,
+    #[serde(default)]
+    pub run_error: Option<ErrorReport>,
     pub revision: u64,
 }
 
