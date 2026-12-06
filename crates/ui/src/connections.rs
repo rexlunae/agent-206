@@ -108,7 +108,13 @@ pub(crate) fn ConnectionEditor(
             // closing a dialog cannot roll back a command already received.
             if !busy() { onclose.call(()); }
         },
-        div { class: "a206-stack",
+        div { class: "a206-stack a206-connection-editor-shortcut-guard",
+        onkeydown: move |event: KeyboardEvent| {
+            if crate::palette::opens(&event) {
+                event.prevent_default();
+                event.stop_propagation();
+            }
+        },
         if busy() { p { role: "status", "Saving connection… Wait for the result before closing." } }
         if stale { Alert { tone: AlertTone::Warning, "Settings changed. Your draft is preserved. Reload before editing the current connection." } }
         if !online { p { "Gateway is disconnected. Reconnect before saving." } }
@@ -184,6 +190,7 @@ mod tests {
             .split("</dialog>")
             .next()
             .unwrap();
+        assert!(html.contains("a206-connection-editor-shortcut-guard"));
         for control in [
             "Edit connection",
             "Close connection editor",

@@ -46,7 +46,15 @@ pub fn Providers() -> Element {
                 CardHeader { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } }
                 CardBody {
                     if editing() == Some(provider_id) {
-                        crate::connections::ConnectionEditor { key: "{provider_id}:{state.gateway_generation}", initial: snapshot.settings.clone(), provider: provider_id, onclose: move |_| editing.set(None) }
+                        div {
+                            onkeydown: move |event: KeyboardEvent| {
+                                if crate::palette::opens(&event) {
+                                    event.prevent_default();
+                                    event.stop_propagation();
+                                }
+                            },
+                            crate::connections::ConnectionEditor { key: "{provider_id}:{state.gateway_generation}", initial: snapshot.settings.clone(), provider: provider_id, onclose: move |_| editing.set(None) }
+                        }
                     }
                     div { class: "a206-row", Badge { "{provider.api.label()}" } if provider.credential.is_some() { Badge { "Vault broker required" } } }
                     if let Some(catalog) = catalog {
@@ -202,6 +210,10 @@ mod appearance_tests {
         *captured.borrow_mut() = Some(state);
         use_context_provider(|| state);
         let _route = use_route::<FixtureRoute>();
+        let navigable = try_consume_context::<Signal<bool>>()
+            .map(|navigable| navigable())
+            .unwrap_or(true);
+        crate::appearance_navigation::use_open_pending(navigable);
         crate::appearance_navigation::use_dismiss_on_host_navigation();
         rsx! {
             Outlet::<FixtureRoute> {}
@@ -220,6 +232,15 @@ mod appearance_tests {
     }
 
     fn fixture(path: &str, unknown_back: bool) -> (VirtualDom, Rc<FixtureHistory>, State) {
+        let (dom, history, state, _) = fixture_with_navigability(path, unknown_back, true);
+        (dom, history, state)
+    }
+
+    fn fixture_with_navigability(
+        path: &str,
+        unknown_back: bool,
+        initial_navigable: bool,
+    ) -> (VirtualDom, Rc<FixtureHistory>, State, Signal<bool>) {
         fn app() -> Element {
             crate::appearance_navigation::use_navigation();
             rsx! { Router::<FixtureRoute> {} }
@@ -231,12 +252,14 @@ mod appearance_tests {
             updater: RefCell::new(None),
         });
         let mut dom = VirtualDom::new(app);
+        let navigable = dom.in_scope(ScopeId::ROOT, || Signal::new(initial_navigable));
         dom.provide_root_context(captured.clone());
         dom.provide_root_context(history.clone() as Rc<dyn History>);
+        dom.provide_root_context(navigable);
         dom.rebuild_in_place();
         settle(&mut dom);
         let state = captured.borrow().unwrap();
-        (dom, history, state)
+        (dom, history, state, navigable)
     }
 
     #[test]
@@ -405,6 +428,19 @@ mod appearance_tests {
             assert_eq!(history.current_route(), "/");
             assert!(!(state.appearance)());
         }
+    }
+
+    #[test]
+    fn appearance_bookmark_waits_until_the_workspace_is_available() {
+        let (mut dom, history, state, mut navigable) =
+            fixture_with_navigability("/settings/appearance", false, false);
+        assert_eq!(history.current_route(), "/");
+        assert!(!(state.appearance)());
+
+        dom.in_scope(ScopeId::ROOT, || navigable.set(true));
+        settle(&mut dom);
+        assert!((state.appearance)());
+        assert_eq!(history.current_route(), "/");
     }
     #[test]
     fn appearance_action_preserves_route_and_keeps_errors_inside_the_dialog() {

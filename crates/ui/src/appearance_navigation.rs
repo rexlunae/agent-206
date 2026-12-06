@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct Open(pub Signal<bool>, Arc<AtomicUsize>);
+pub(crate) struct Open(pub Signal<bool>, Signal<bool>, Arc<AtomicUsize>);
 
 fn is_appearance(path: &str) -> bool {
     matches!(path.parse::<Route>(), Ok(Route::Appearance {}))
@@ -21,14 +21,15 @@ fn is_appearance(path: &str) -> bool {
 /// Install the product's modal action before the shared router creates entries.
 /// All ordinary navigation stays with the renderer's existing history provider.
 pub(crate) fn use_navigation() {
-    let mut open = use_signal(|| false);
+    let open = use_signal(|| false);
+    let mut pending = use_signal(|| false);
     let host_navigation = use_hook(|| Arc::new(AtomicUsize::new(0)));
     let host_events = host_navigation.clone();
     let history = use_hook(move || {
         let inner = dioxus::history::history();
         if is_appearance(&inner.current_route()) {
             inner.replace(Route::Workspace {}.to_string());
-            open.set(true);
+            pending.set(true);
         }
         let history = Rc::new(AppearanceNavigation {
             inner,
@@ -40,8 +41,20 @@ pub(crate) fn use_navigation() {
         dioxus::dioxus_core::provide_root_context(history.clone());
         history
     });
-    use_context_provider(|| Open(open, host_navigation));
+    use_context_provider(|| Open(open, pending, host_navigation));
     use_context_provider(|| history);
+}
+
+pub(crate) fn use_open_pending(navigable: bool) {
+    let state = use_context::<Open>();
+    let mut open = state.0;
+    let mut pending = state.1;
+    use_effect(use_reactive!(|navigable| {
+        if navigable && *pending.peek() {
+            pending.set(false);
+            open.set(true);
+        }
+    }));
 }
 
 /// Browser Back/Forward can arrive directly from the renderer rather than from
@@ -49,7 +62,7 @@ pub(crate) fn use_navigation() {
 pub(crate) fn use_dismiss_on_host_navigation() {
     let state = use_context::<Open>();
     let mut open = state.0;
-    let revision = state.1.load(Ordering::Relaxed);
+    let revision = state.2.load(Ordering::Relaxed);
     let previous = use_hook(|| Rc::new(Cell::new(0)));
     use_effect(use_reactive!(|revision| {
         if previous.replace(revision) != revision {

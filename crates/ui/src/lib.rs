@@ -685,6 +685,7 @@ fn Shell() -> Element {
     appearance_navigation::use_dismiss_on_host_navigation();
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup();
+    appearance_navigation::use_open_pending(navigable);
     // Close it when they do, so it does not reappear unasked afterwards.
     use_effect(move || {
         #[cfg(target_arch = "wasm32")]
