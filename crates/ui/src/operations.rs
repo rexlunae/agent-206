@@ -333,7 +333,10 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                                                     teams: team_list.clone(),
                                                     roster: roster.clone(),
                                                     starting: starting_items().contains(&item.id),
-                                                    launch_failure: start_failures().get(&item.id).cloned(),
+                                                    launch_failure: start_failures()
+                                                        .get(&item.id)
+                                                        .cloned()
+                                                        .or_else(|| work_item_launch_failure(&item)),
                                                     on_start: start_work,
                                                 }
                                             }
@@ -801,6 +804,20 @@ fn parse_work_status(value: &str) -> Option<WorkStatus> {
         .find(|status| format!("{status:?}") == value)
 }
 
+fn work_item_launch_failure(item: &WorkItem) -> Option<ErrorReport> {
+    match item.run_state {
+        Some(a206_core::RunState::Failed) => {
+            Some(item.run_error.clone().unwrap_or_else(|| {
+                protocol_error("assigned work run failed without an error report")
+            }))
+        }
+        Some(a206_core::RunState::Cancelled) => Some(item.run_error.clone().unwrap_or_else(|| {
+            ErrorReport::new(ErrorKind::Cancelled, "assigned work run was cancelled")
+        })),
+        _ => None,
+    }
+}
+
 fn parse_priority(value: &str) -> Option<WorkPriority> {
     WorkPriority::ALL
         .into_iter()
@@ -809,4 +826,35 @@ fn parse_priority(value: &str) -> Option<WorkPriority> {
 
 fn protocol_error(message: &str) -> ErrorReport {
     ErrorReport::new(ErrorKind::Protocol, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{RunState, WorkPriority};
+
+    #[test]
+    fn assigned_run_failure_is_reconstructed_from_the_saved_work_item() {
+        let report = ErrorReport::new(ErrorKind::Provider, "provider unavailable");
+        let item = WorkItem {
+            id: Uuid::new_v4(),
+            project: Uuid::new_v4(),
+            parent: None,
+            goal: None,
+            title: "Assigned task".into(),
+            description: String::new(),
+            status: WorkStatus::InProgress,
+            priority: WorkPriority::Normal,
+            assignee: Some(WorkAssignee::Profile("writer".into())),
+            requested_capabilities: BTreeSet::new(),
+            blocked_reason: None,
+            thread: Some(Uuid::new_v4()),
+            brief_admitted: true,
+            run_state: Some(RunState::Failed),
+            run_error: Some(report.clone()),
+            revision: 1,
+        };
+
+        assert_eq!(work_item_launch_failure(&item), Some(report));
+    }
 }
