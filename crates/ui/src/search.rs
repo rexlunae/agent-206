@@ -102,6 +102,40 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
+    #[test]
+    fn search_input_keeps_its_label_and_action_in_the_control_row() {
+        fn root() -> Element {
+            rsx! { MessageSearch {} }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+
+        let label_end = html
+            .find(">Search message text</label>")
+            .expect("visible search label");
+        let label_start = html[..label_end]
+            .rfind("<label ")
+            .expect("search label element");
+        let id = html[label_start..label_end]
+            .split_once("for=\"")
+            .and_then(|(_, rest)| rest.split_once('"').map(|(id, _)| id))
+            .expect("search input id");
+        assert!(html.contains(&format!("<input id=\"{id}\"")));
+
+        let controls_start = html
+            .find("<div class=\"a206-field-controls\"")
+            .expect("search control row");
+        let controls_end = controls_start
+            + html[controls_start..]
+                .find("</div>")
+                .expect("search control row end");
+        let controls = &html[controls_start..controls_end];
+        assert!(controls.contains(&format!("<input id=\"{id}\"")));
+        assert!(controls.contains("placeholder=\"Words to find\""));
+        assert!(controls.contains(">Search</button>"));
+    }
+
     fn render(query: String, hits: Vec<MessageHit>) -> String {
         #[derive(Props, Clone, PartialEq)]
         struct Shown {

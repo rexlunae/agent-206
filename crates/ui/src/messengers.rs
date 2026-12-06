@@ -614,6 +614,58 @@ mod tests {
         dioxus_ssr::render(&dom)
     }
 
+    fn assert_labeled_control(html: &str, label: &str, placeholder: &str, action: &str) {
+        let label_text = format!(">{label}</label>");
+        let label_end = html.find(&label_text).expect("visible field label");
+        let label_start = html[..label_end]
+            .rfind("<label ")
+            .expect("field label element");
+        let label_markup = &html[label_start..label_end + label_text.len()];
+        let id = label_markup
+            .split_once("for=\"")
+            .and_then(|(_, rest)| rest.split_once('"').map(|(id, _)| id))
+            .expect("label input id");
+        let controls = format!("<div class=\"a206-field-controls\"><input id=\"{id}\"");
+        let controls_start = html.find(&controls).expect("input in control row");
+        let controls_end = controls_start
+            + html[controls_start..]
+                .find("</div>")
+                .expect("control row end");
+        let controls = &html[controls_start..controls_end];
+        assert!(controls.contains(&format!("placeholder=\"{placeholder}\"")));
+        assert!(controls.contains(action));
+    }
+
+    #[test]
+    fn messenger_inputs_keep_visible_labels_and_control_rows() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot
+            .settings
+            .messengers
+            .push(MessengerConfig::new("irc-test".into(), MessengerKind::Irc));
+        snapshot.settings.messengers.push(MessengerConfig::new(
+            "slack-test".into(),
+            MessengerKind::Slack,
+        ));
+        let html = render_page(snapshot);
+
+        assert_labeled_control(&html, "Login", "Nickname", "Use login");
+        assert_labeled_control(
+            &html,
+            "Vault credential",
+            "Credential name",
+            "Use credential",
+        );
+        assert_labeled_control(
+            &html,
+            "App-level token credential",
+            "Credential name",
+            "Use credential",
+        );
+        assert_labeled_control(&html, "Chat id to allow", "Chat id", "Allow chat");
+        assert_labeled_control(&html, "Sender id to allow", "Sender id", "Allow sender");
+    }
+
     #[test]
     fn allowed_chats_of_a_connected_messenger_offer_a_test_send() {
         let id = || Uuid::new_v4().simple().to_string();
