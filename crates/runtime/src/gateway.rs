@@ -1055,7 +1055,7 @@ impl Gateway {
                 && text.len() <= 128 * 1024,
             GatewayError::Invalid("message must be 1–131072 bytes"),
         )?;
-        let (token, config, thread, prompt, info, backend, workspace, root) = {
+        let (token, config, thread, prompt, info, backend, programs, workspace, root) = {
             let mut store = self.lock()?;
             // Admit the message only with room for it and for the
             // run's first round, which applies the same bound, so an
@@ -1116,6 +1116,12 @@ impl Gateway {
                     .ok_or(GatewayError::Invalid("coding backend is not configured"))?;
                 crate::backends::validate_selection(&config, current, &backend)?;
                 Some(backend)
+            };
+            let programs = match &backend {
+                Some(backend) if backend.program_directories => {
+                    store.state.settings.program_directories.clone()
+                }
+                _ => vec![],
             };
             let workspace = current
                 .project
@@ -1198,7 +1204,9 @@ impl Gateway {
                 self.withdraw(id);
                 return Err(error);
             }
-            (token, config, copy, prompt, info, backend, workspace, root)
+            (
+                token, config, copy, prompt, info, backend, programs, workspace, root,
+            )
         };
         let Some(backend) = backend else {
             let ended = self
@@ -1265,6 +1273,7 @@ impl Gateway {
                     backend: &backend,
                     workspace: workspace.as_deref(),
                     state_root: &root,
+                    programs: &programs,
                     progress: sender,
                     cancel: token.clone(),
                     dispatched: dispatched.clone(),
