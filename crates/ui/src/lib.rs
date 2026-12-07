@@ -20,6 +20,8 @@ mod pages;
 mod palette;
 mod profiles;
 mod prompts;
+#[cfg(test)]
+mod readable_tests;
 mod route;
 mod running;
 mod schedules;
@@ -595,15 +597,30 @@ fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
     !appearance_open && !appearance_page
 }
 
+/// A snapshot that tests render pages with, as if the gateway had sent it.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Preloaded(pub(crate) Snapshot);
+#[cfg(test)]
+fn preloaded() -> Option<Snapshot> {
+    try_consume_context::<Preloaded>().map(|preloaded| preloaded.0)
+}
+#[cfg(not(test))]
+fn preloaded() -> Option<Snapshot> {
+    None
+}
+
 /// Persistent route layout: navigation does not restart the gateway connection or polling.
 #[component]
 fn Shell() -> Element {
-    let data = use_signal(empty_snapshot);
+    let preloaded = preloaded();
+    let shown = preloaded.is_some();
+    let data = use_signal(|| preloaded.unwrap_or_else(empty_snapshot));
     let status = use_signal(String::new);
     let error = use_signal(|| None);
     let outage = use_signal(|| None);
-    let connected = use_signal(|| false);
-    let loaded = use_signal(|| false);
+    let connected = use_signal(|| shown);
+    let loaded = use_signal(|| shown);
     let gateway = use_signal(|| None);
     let gateway_busy = use_signal(|| None);
     let gateway_generation = use_signal(|| 0);
@@ -781,7 +798,7 @@ fn Header(palette: Signal<bool>, navigable: bool) -> Element {
     let route = use_route::<Route>();
     rsx! { header { class: "a206-topbar",
         div { class: "a206-brand", img { src: asset!("/assets/agent206.svg"), alt: "", width: "34", height: "34" } "Agent 206" }
-        div { class: "fc-cluster",
+        Cluster {
             IconButton { icon: IconName::ArrowStart, label: name!("Go back"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: if state.navigator.can_go_back() { Availability::Enabled } else { Availability::Disabled },
                 onclick: move |_| state.navigator.go_back() }
@@ -819,7 +836,7 @@ fn Sidebar() -> Element {
         }
         div { class: "a206-nav-group",
             NavHeading { "Conversations" }
-            if snapshot.threads.is_empty() { p { class: "fc-u-text-muted", "No conversations" } }
+            if snapshot.threads.is_empty() { Text { tone: TextTone::Muted, "No conversations" } }
             for thread in snapshot.threads.iter().rev().take(12) {
                 { let id = thread.id; rsx! {
                     LinkButton { key: "{id}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if matches!(route, Route::Chat { id: current, .. } if current == id) { "a206-nav-active" } else { "" }, href: Route::Chat { id, split: None, message: None }.to_string(),
@@ -855,9 +872,9 @@ pub(crate) fn PageFrame(
 ) -> Element {
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
         header {
-            p { class: "fc-u-overline fc-u-text-muted", "{kicker}" }
+            Text { overline: true, tone: TextTone::Muted, "{kicker}" }
             div { class: "a206-page-heading", PageIcon { name: icon } h1 { "{title}" } }
-            p { class: "fc-u-text-muted", "{description}" }
+            Text { tone: TextTone::Muted, "{description}" }
         }
         {children}
     } } }
@@ -877,5 +894,74 @@ mod palette_shortcut_tests {
         assert!(!can_open_palette(true, false));
         assert!(!can_open_palette(false, true));
         assert!(can_open_palette(false, false));
+    }
+}
+
+#[cfg(test)]
+mod surface_theme_tests {
+    const APP_CSS: &str = include_str!("../assets/app.css");
+
+    /// The declarations inside the rule that starts with `selector {`.
+    fn rule(css: &str, selector: &str) -> String {
+        let opener = format!("{selector} {{");
+        let start = css
+            .find(&opener)
+            .unwrap_or_else(|| panic!("no rule for `{selector}`"));
+        let body = &css[start + opener.len()..];
+        let end = body
+            .find('}')
+            .unwrap_or_else(|| panic!("`{selector}` never closes"));
+        body[..end].to_owned()
+    }
+
+    /// The declared values only, so a test does not reject a selector or a
+    /// property name that happens to contain a color word.
+    fn values(block: &str) -> Vec<String> {
+        block
+            .split(';')
+            .filter_map(|declaration| declaration.split_once(':'))
+            .map(|(_, value)| value.trim().to_owned())
+            .collect()
+    }
+
+    /// Workspace chrome must be painted from theme tokens, so a theme switch
+    /// changes it. A hardcoded color would not follow the palette.
+    #[test]
+    fn workspace_chrome_is_painted_from_theme_tokens() {
+        for selector in [
+            ".a206-topbar",
+            ".a206-sidebar",
+            ".a206-chat-header",
+            ".a206-statusbar",
+            ".a206-sidebar .a206-nav-active, .a206-sidebar .fc-btn[aria-pressed=\"true\"]",
+        ] {
+            let block = rule(APP_CSS, selector);
+            let values = values(&block);
+            assert!(
+                values.iter().any(|value| value.contains("var(--fc-")),
+                "{selector} does not use a theme token: {block}"
+            );
+            for value in &values {
+                for hardcoded in ["#", "rgb(", "hsl(", "white", "black"] {
+                    assert!(
+                        !value.starts_with(hardcoded),
+                        "{selector} hardcodes `{hardcoded}`: {value}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A card heading keeps the card's own foreground, so accent text chosen
+    /// for the page background is not reused on a tinted card.
+    #[test]
+    fn card_headings_inherit_their_surface_foreground() {
+        let block = rule(APP_CSS, ".a206-page .fc-card h2");
+        assert!(block.contains("color: inherit"), "{block}");
+        let feature = rule(APP_CSS, ".a206-page .fc-card--feature h2");
+        assert!(
+            feature.contains("var(--fc-theme-feature-fg"),
+            "feature card h2 must use the feature foreground: {feature}"
+        );
     }
 }

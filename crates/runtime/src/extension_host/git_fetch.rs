@@ -10,8 +10,8 @@ use super::{
     git_branch::branch_name,
     git_commit::{Settings, has_hooks},
     git_push::{
-        MAX_ANCESTRY, Named, RefKind, ancestor, direct, head_branch, host, peeled, remote_name,
-        remote_url, settings, tag_chain,
+        MAX_ANCESTRY, Named, RefKind, RemoteUrl, ancestor, check_ssh_service_override, direct,
+        head_branch, host, peeled, remote_name, remote_url, settings, tag_chain,
     },
     git_tag::tag_name,
 };
@@ -39,7 +39,7 @@ pub(crate) struct FetchTarget {
     pub name: String,
     pub remote: String,
     /// The repository URL the remote fetches from.
-    pub url: url::Url,
+    pub url: RemoteUrl,
     pub hash: gix::hash::Kind,
     /// Whether the remote's fetch refspec allows a forced update (`+`);
     /// never for a tag.
@@ -162,7 +162,7 @@ pub(crate) fn target(
         [spec] if *spec == mapping => false,
         _ => return Err(RemoteError::Refspec(remote)),
     };
-    let url = fetch_url(&settings, &remote)?;
+    let url = git_fetch_url(&settings, &remote)?;
     let tracking = format!("refs/remotes/{remote}/{branch}");
     let previous = peeled(&repo, &tracking).map_err(host)?;
     let mut tips: Vec<ObjectId> = previous.into_iter().collect();
@@ -197,7 +197,7 @@ fn tag_target(
     interrupt: &AtomicBool,
 ) -> Result<FetchTarget, RemoteError> {
     tag_name(tag).ok_or(RemoteError::TagName)?;
-    let url = fetch_url(settings, &remote)?;
+    let url = git_fetch_url(settings, &remote)?;
     let mut target = FetchTarget {
         kind: RefKind::Tag,
         name: tag.to_owned(),
@@ -241,9 +241,9 @@ fn tag_target(
     Ok(target)
 }
 
-/// The HTTPS URL `remote` fetches from; one that a setting would rewrite is
+/// The URL `remote` fetches from; one that a setting would rewrite is
 /// refused.
-fn fetch_url(settings: &Settings, remote: &str) -> Result<url::Url, RemoteError> {
+fn fetch_url(settings: &Settings, remote: &str) -> Result<RemoteUrl, RemoteError> {
     let configured = settings
         .string(&format!("remote.{remote}.url"))
         .ok_or_else(|| RemoteError::NoRemote(remote.to_owned()))?;
@@ -252,6 +252,12 @@ fn fetch_url(settings: &Settings, remote: &str) -> Result<url::Url, RemoteError>
         return Err(RemoteError::Rewritten);
     }
     remote_url(configured)
+}
+
+fn git_fetch_url(settings: &Settings, remote: &str) -> Result<RemoteUrl, RemoteError> {
+    let url = fetch_url(settings, remote)?;
+    check_ssh_service_override(settings, remote, &url, "uploadpack", "git-upload-pack")?;
+    Ok(url)
 }
 
 /// The name and URL of `remote` (default: the current branch's remote,
@@ -266,7 +272,10 @@ pub(crate) fn remote_repository(
     let settings = settings(&repo).map_err(host)?;
     let current = head_branch(&repo)?;
     let remote = remote_name(&settings, current.as_deref().unwrap_or_default(), remote)?;
-    let url = fetch_url(&settings, &remote)?;
+    let url = match fetch_url(&settings, &remote)? {
+        RemoteUrl::Https(url) => url,
+        RemoteUrl::Ssh(ssh) => ssh.https().ok_or(RemoteError::ForgeSsh(remote.clone()))?,
+    };
     Ok((remote, url, current))
 }
 
@@ -489,6 +498,52 @@ mod tests {
     fn nonce() -> String {
         uuid::Uuid::new_v4().simple().to_string()
     }
+
+    #[test]
+    fn ssh_uploadpack_override_is_refused_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = gix::init(dir.path()).unwrap();
+        let config = dir.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str(&format!(
+            "[remote \"origin\"]\n\turl = ssh://{}.example/a.git\n\tuploadpack = ./custom-upload\n",
+            nonce()
+        ));
+        std::fs::write(&config, text).unwrap();
+        let settings = settings(&repo).unwrap();
+
+        assert!(matches!(
+            fetch_url(&settings, "origin"),
+            Ok(RemoteUrl::Ssh(_))
+        ));
+        assert!(matches!(
+            git_fetch_url(&settings, "origin"),
+            Err(RemoteError::UnsupportedSshServiceOverride {
+                setting: "uploadpack"
+            })
+        ));
+    }
+
+    #[test]
+    fn ssh_uploadpack_uses_the_first_repository_value() {
+        let host = format!("{}.example", nonce());
+        for (first, second, accepted) in [
+            ("git-upload-pack", "./custom-upload", true),
+            ("./custom-upload", "git-upload-pack", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = gix::init(dir.path()).unwrap();
+            let config = dir.path().join(".git/config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[remote \"origin\"]\n\turl = ssh://{host}/a.git\n\tuploadpack = {first}\n\tuploadpack = {second}\n"
+            ));
+            std::fs::write(config, text).unwrap();
+            let settings = settings(&repo).unwrap();
+            assert_eq!(git_fetch_url(&settings, "origin").is_ok(), accepted);
+        }
+    }
+
     /// A commit on `reference` with a new file, on top of `parent`.
     fn commit(repo: &gix::Repository, reference: &str, parent: Option<ObjectId>) -> ObjectId {
         let base = match parent {
