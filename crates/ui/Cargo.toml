@@ -25,6 +25,8 @@ futures-util.workspace = true
 tracing.workspace = true
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
 web-time = "1.1"
+# Message bodies are Markdown; rendered to Dioxus elements, never to HTML.
+pulldown-cmark = { version = "0.13", default-features = false }
 jiff = "0.2"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 a206-runtime.workspace = true

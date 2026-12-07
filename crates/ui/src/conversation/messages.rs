@@ -24,7 +24,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
             Chat { label: name!("Messages"), ChatGroup {
                 for message in &thread.messages {
                     ChatMessage { key: "{message.id}", message: message.clone(), linked: target == Some(message.id),
-                        live: reasoning_live(&thread, message, running) }
+                        live: reasoning_live(&thread, message, running), streaming: streaming(&thread, message, running) }
                 }
             } }
         }
@@ -39,9 +39,9 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
 }
 
 /// One message. `linked` scrolls to and marks it; `live` while its reasoning
-/// is still streaming.
+/// is still streaming; `streaming` while the running reply is still writing it.
 #[component]
-fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
+fn ChatMessage(message: Message, linked: bool, live: bool, streaming: bool) -> Element {
     let role = match message.role {
         Role::User => MessageRole::User,
         Role::Assistant => MessageRole::Assistant,
@@ -55,7 +55,23 @@ fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
         (Role::System, _) => "System",
         (Role::Tool, _) => "Tool",
     };
-    rsx! { fc_dioxus::prelude::Message { role, state: Lifecycle::Complete, author: rsx! { "{author}" },
+    let state = if streaming {
+        Lifecycle::Streaming
+    } else {
+        Lifecycle::Complete
+    };
+    let record = Record {
+        id: fc_dioxus::core::id::Id::try_from(format!("message-{}", message.id)).ok(),
+        state: Some(state),
+        ts: sent_at(message.at).map(|sent| sent.at),
+        ..Record::default()
+    };
+    let text = message.text.clone();
+    rsx! { fc_dioxus::prelude::Message { role, state, record, sent: sent_at(message.at),
+        author: rsx! {
+            Cluster { tag: HtmlTag::Span, Avatar { name: author.to_owned(), alt: Alt::Decorative, size: AvatarSize::Xs, neutral: message.role != Role::Assistant } "{author}" }
+        },
+        actions: (!streaming && !message.text.is_empty()).then(|| rsx! { CopyAction { text } }),
         if let Some(compaction) = &message.compaction {
             Badge { tone: BadgeTone::Accent,
                 {format!("{} {} earlier messages", match compaction.trigger { CompactionTrigger::Automatic => "Automatically summarized", CompactionTrigger::Manual => "Summarized" }, compaction.messages)}
@@ -67,19 +83,70 @@ fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
             }
         }
         if !message.reasoning.is_empty() {
-            MessageReasoning { message: message.clone(), live }
+            MessagePart { MessageReasoning { message: message.clone(), live } }
         }
         if !message.text.is_empty() || message.reasoning.is_empty() {
-            p { class: "a206-message-text", "{message.text}" }
-        }
-        if !message.images.is_empty() {
-            div { class: "a206-message-images",
-                for image in &message.images { MessageImage { key: "{image.digest}", image: image.clone() } }
+            MessagePart {
+                match message.role {
+                    // What a person typed shows as typed.
+                    Role::User => rsx! { p { class: "a206-message-text", "{message.text}" } },
+                    // Prose spaces the blocks; the part's own column would not.
+                    Role::Assistant | Role::System | Role::Tool => rsx! { Prose { super::markdown::Markdown { source: message.text.clone() } } },
+                }
             }
         }
-        for file in &message.attachments { Badge { Icon { name: IconName::File, size: IconSize::Sm } "{file.name} · {file.text.len()} B" } }
-        for call in &message.tool_calls { crate::tools::ToolTrace { key: "{call.id}", call: call.clone() } }
+        if !message.images.is_empty() {
+            MessagePart { div { class: "a206-message-images",
+                for image in &message.images { MessageImage { key: "{image.digest}", image: image.clone() } }
+            } }
+        }
+        if !message.attachments.is_empty() {
+            MessagePart { Cluster {
+                for file in &message.attachments { Badge { Icon { name: IconName::File, size: IconSize::Sm } "{file.name} · {file.text.len()} B" } }
+            } }
+        }
+        for call in &message.tool_calls { MessagePart { key: "{call.id}", crate::tools::ToolTrace { call: call.clone() } } }
     } }
+}
+
+/// When a message was written, in the local time zone; `None` for messages
+/// recorded without a time.
+fn sent_at(at: u64) -> Option<SentAt> {
+    let seconds = i64::try_from(at).ok().filter(|seconds| *seconds > 0)?;
+    let time = jiff::Timestamp::from_second(seconds).ok()?;
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    Some(SentAt {
+        at: fc_dioxus::core::attrs::Timestamp::from_epoch_millis(at.saturating_mul(1000)),
+        display: local.strftime("%H:%M").to_string(),
+    })
+}
+
+/// Copies a message's Markdown, saying whether it worked.
+#[component]
+fn CopyAction(text: String) -> Element {
+    let mut copied = use_signal(|| None::<bool>);
+    let copy = move |_| {
+        let text = text.clone();
+        async move {
+            let result = fc_dioxus::core::platform::DomBridge.copy_text(&text).await;
+            if let Err(error) = &result {
+                tracing::warn!(
+                    error = error as &dyn std::error::Error,
+                    "could not copy a message"
+                );
+            }
+            copied.set(Some(result.is_ok()));
+        }
+    };
+    let (icon, label) = match copied() {
+        Some(true) => (IconName::Check, name!("Copied")),
+        Some(false) => (
+            IconName::Warning,
+            name!("Copying is not available here; select the text instead"),
+        ),
+        None => (IconName::Copy, name!("Copy message")),
+    };
+    rsx! { MessageAction { icon_label: label, onclick: copy, Icon { name: icon, size: IconSize::Sm } } }
 }
 
 /// Scrolls a linked message into view where the renderer can scroll.
@@ -183,6 +250,16 @@ fn MessageImage(image: ImageAttachment) -> Element {
     }
 }
 
+/// The running reply is still writing its newest assistant message.
+fn streaming(thread: &Thread, message: &Message, running: bool) -> bool {
+    running
+        && message.role == Role::Assistant
+        && thread
+            .messages
+            .last()
+            .is_some_and(|last| last.id == message.id)
+}
+
 /// Reasoning is still being written only while it is the newest part of the
 /// running reply: once text or a tool call follows, that round has thought.
 fn reasoning_live(thread: &Thread, message: &Message, running: bool) -> bool {
@@ -201,7 +278,7 @@ fn reasoning_live(thread: &Thread, message: &Message, running: bool) -> bool {
 fn MessageReasoning(message: Message, live: bool) -> Element {
     rsx! {
         Reasoning { state: if live { Lifecycle::Running } else { Lifecycle::Complete },
-            p { class: "a206-message-reasoning", "{message.reasoning}" }
+            Prose { class: "a206-message-reasoning", super::markdown::Markdown { source: message.reasoning.clone() } }
             if message.reasoning_shortened {
                 Badge { tone: BadgeTone::Warning, "Reasoning was longer than a message keeps; the rest was not recorded" }
             }
@@ -276,6 +353,67 @@ mod tests {
         let settled = shown(message.clone(), false);
         assert!(settled.contains("Thought"), "{settled}");
         assert!(settled.contains("the rest was not recorded"), "{settled}");
+    }
+
+    fn message_html(message: Message, streaming: bool) -> String {
+        #[derive(Props, Clone, PartialEq)]
+        struct Shown {
+            message: Message,
+            streaming: bool,
+        }
+        fn root(props: Shown) -> Element {
+            rsx! { ChatMessage { message: props.message, linked: false, live: false, streaming: props.streaming } }
+        }
+        let mut dom = VirtualDom::new_with_props(root, Shown { message, streaming });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn a_finished_reply_shows_its_time_author_and_a_copy_action() {
+        let mut message = Message::new(
+            Role::Assistant,
+            format!("**{}**", Uuid::new_v4().simple()),
+            1_700_000_000,
+            CodingBackend::Native,
+        );
+        let html = message_html(message.clone(), false);
+        assert!(html.contains("<time"), "{html}");
+        assert!(html.contains("aria-label=\"Copy message\""), "{html}");
+        assert!(html.contains(message.backend.label()), "{html}");
+        assert!(html.contains("data-fc-state=\"complete\""), "{html}");
+        assert!(html.contains("<strong>"), "rendered as Markdown: {html}");
+        // While the reply is still being written it has no actions yet.
+        let html = message_html(message.clone(), true);
+        assert!(html.contains("data-fc-state=\"streaming\""), "{html}");
+        assert!(!html.contains("Copy message"), "{html}");
+        // A message recorded without a time shows none.
+        message.at = 0;
+        assert!(!message_html(message, false).contains("<time"));
+    }
+
+    #[test]
+    fn what_a_person_typed_shows_as_typed() {
+        let text = format!("**{}**", Uuid::new_v4().simple());
+        let html = message_html(
+            Message::new(Role::User, text.clone(), 1, CodingBackend::Native),
+            false,
+        );
+        assert!(html.contains(&text), "{html}");
+        assert!(!html.contains("<strong>"), "{html}");
+    }
+
+    #[test]
+    fn only_the_newest_assistant_message_of_a_running_reply_is_streaming() {
+        let mut thread = Thread::new(Uuid::new_v4().to_string(), Mode::default());
+        let user = Message::new(Role::User, String::new(), 0, CodingBackend::Native);
+        let reply = Message::new(Role::Assistant, String::new(), 0, CodingBackend::Native);
+        thread.messages = vec![user.clone(), reply.clone()];
+        assert!(streaming(&thread, &reply, true));
+        assert!(!streaming(&thread, &reply, false));
+        assert!(!streaming(&thread, &user, true));
+        thread.messages.push(user.clone());
+        assert!(!streaming(&thread, &reply, true));
     }
 
     #[test]

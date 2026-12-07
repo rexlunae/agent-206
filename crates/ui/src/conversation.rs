@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 mod composer;
 mod inspector;
+mod markdown;
 mod messages;
 #[cfg(test)]
 mod typing_tests;

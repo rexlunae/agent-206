@@ -38,7 +38,16 @@ fn snapshot() -> (Snapshot, Uuid) {
         ),
         Message::new(
             Role::Assistant,
-            "Three are open; one is waiting on review.".to_string(),
+            // Every Markdown construct a reply renders, so each is measured.
+            "## Open pull requests\n\nThree are open; **one** is *waiting* on ~~CI~~ review, \
+             see [the list](https://example.invalid/pulls) and `cargo test`.\n\n\
+             > Merging needs a review.\n\n\
+             - [x] Tests pass\n- [ ] Review\n\n\
+             1. First\n2. Second\n\n\
+             | PR | Lines |\n|---|--:|\n| Fix | 12 |\n\n\
+             ```rust\nfn main() { let answer = 42; // done\n}\n```\n\n\
+             ```unknownlang\nplain\n```\n\n---\n\nDone."
+                .to_string(),
             2,
             CodingBackend::default(),
         ),
