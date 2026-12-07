@@ -1,5 +1,9 @@
+use super::form::{ArgField, Kind, form_schedule};
+use super::history::RunList;
 use super::*;
-use a206_core::{ErrorKind, ErrorReport, JobKind, JobRun, Mode, Thread};
+use a206_core::{
+    ErrorKind, ErrorReport, JobAuthor, JobKind, JobRun, Mode, ScheduleInputError, Thread,
+};
 use dioxus::history::{History, MemoryHistory};
 use std::rc::Rc;
 
