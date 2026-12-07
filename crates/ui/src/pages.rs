@@ -7,7 +7,7 @@ use uuid::Uuid;
 #[component]
 pub fn Overview() -> Element {
     let state = use_context::<State>();
-    let now = crate::messengers::use_catalog_clock(state)();
+    let now = crate::catalogs::use_catalog_clock(state)();
     let snapshot = state.data.read();
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
         Card { variant: CardVariant::Feature, as_: CardTag::Div, class: "a206-hero",
