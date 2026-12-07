@@ -70,7 +70,7 @@ pub enum CompactionError {
     )]
     NothingToCompact,
     #[error("the replacement history would not be smaller; no summary was added")]
-    NoReduction,
+    NoReduction(Usage),
     #[error("the summary request failed; the conversation was not changed")]
     Summary(#[source] provider::ProviderError),
     #[error("the model returned an empty summary; the conversation was not changed")]
@@ -85,7 +85,7 @@ pub enum CompactionError {
 impl crate::error::Classified for CompactionError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::NothingToCompact | Self::NoReduction | Self::Changed => ErrorKind::Conflict,
+            Self::NothingToCompact | Self::NoReduction(_) | Self::Changed => ErrorKind::Conflict,
             Self::Summary(_) => return None,
             Self::EmptySummary => ErrorKind::Provider,
             Self::Cancelled => ErrorKind::Cancelled,
@@ -398,14 +398,13 @@ impl Gateway {
             previous: plan.previous,
             input_tokens: request.input_tokens,
             context_limit: request.info.context_limit,
-            usage,
+            usage: usage.clone(),
             request: plan.request,
         });
         let current = store.thread(id)?;
-        check(
-            replacement_reduces_history(current, plan, &message)?,
-            CompactionError::NoReduction,
-        )?;
+        if !replacement_reduces_history(current, plan, &message)? {
+            return Err(CompactionError::NoReduction(usage).into());
+        }
         let size = rmp_serde::to_vec_named(&message)?.len();
         check(
             size + super::run::NEXT_ROUND <= store.remaining()?,

@@ -672,6 +672,70 @@ async fn a_long_turn_is_compacted_between_its_rounds() {
 }
 
 #[tokio::test]
+async fn a_discarded_summary_counts_toward_run_usage() {
+    for api in PROTOCOLS {
+        let context_limit = limit();
+        let tool = format!("echo_{}", nonce());
+        let host = EchoHost {
+            name: tool.clone(),
+            marker: nonce(),
+        };
+        let mut rig = rig(api, Some(context_limit), Some(host)).await;
+        let asked = nonce();
+        let run = rig.send(rig.thread, &asked);
+        let values: Vec<String> = (0..3).map(|_| nonce()).collect();
+        let calls: Vec<Call> = values
+            .iter()
+            .map(|value| Call::new(&tool, json!({ "value": value })))
+            .collect();
+        let (first_input, second_input) = (1, 2);
+        let third_input = around_threshold(context_limit).1;
+        for (round, call) in calls.iter().enumerate() {
+            let opened = rig.next().await;
+            let input = match round {
+                0 => first_input,
+                1 => second_input,
+                _ => third_input,
+            };
+            opened
+                .respond(calls_response_reporting(
+                    api,
+                    std::slice::from_ref(call),
+                    &nonce(),
+                    input,
+                ))
+                .await;
+        }
+
+        let summary_input = 11;
+        let summary_request = rig.next().await;
+        assert!(mentions(&summary_request.body, &asked), "{api:?}");
+        summary_request
+            .respond(text_response_reporting(
+                api,
+                &"s".repeat(4096),
+                summary_input,
+            ))
+            .await;
+        let final_input = 13;
+        let final_request = rig.next().await;
+        assert!(mentions(&final_request.body, &asked), "{api:?}");
+        final_request
+            .respond(text_response_reporting(api, &nonce(), final_input))
+            .await;
+
+        let thread = finished(run).await;
+        assert_eq!(thread.state, RunState::Complete, "{api:?}");
+        assert!(summaries(&thread).is_empty(), "{api:?}");
+        assert_eq!(
+            thread.run_usage.unwrap().input_tokens,
+            Some(first_input + second_input + third_input + summary_input + final_input),
+            "{api:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_larger_in_turn_summary_keeps_the_original_history() {
     let api = ProviderApi::OpenAi;
     let limit = limit();
