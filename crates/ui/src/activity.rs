@@ -79,7 +79,7 @@ async fn fetch(before: Option<u64>) -> Result<ActivityPage, ErrorReport> {
 }
 
 #[component]
-pub fn Activity() -> Element {
+pub(crate) fn Activity() -> Element {
     let state = use_context::<State>();
     let mut shown = use_signal(Shown::default);
     let mut loaded = use_signal(|| false);

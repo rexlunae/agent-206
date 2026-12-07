@@ -104,7 +104,7 @@ fn chat(id: Uuid) -> String {
 }
 
 #[component]
-pub fn Running() -> Element {
+pub(crate) fn Running() -> Element {
     let state = use_context::<State>();
     let connected = (state.connected)();
     let snapshot = state.data.read();

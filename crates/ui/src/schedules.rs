@@ -249,7 +249,7 @@ fn title(snapshot: &Snapshot, thread: Uuid) -> Option<String> {
 }
 
 #[component]
-pub fn Schedules() -> Element {
+pub(crate) fn Schedules() -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let mut jobs: Vec<&Job> = snapshot.jobs.iter().collect();

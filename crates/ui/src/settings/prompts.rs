@@ -5,7 +5,7 @@ use a206_core::Mode;
 use fc_dioxus::prelude::*;
 
 #[component]
-pub fn Prompts() -> Element {
+pub(crate) fn Prompts() -> Element {
     let state = use_context::<State>();
     rsx! { PageFrame { icon: IconName::Edit, kicker: "Settings", title: "Agent modes", description: "Prompts guide behavior. Tool permissions are enforced separately at the gateway.", settings_child: true,
         for mode in Mode::ALL { PromptEditor { key: "{mode.label()}", mode, initial: state.data.read().settings.prompts.iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() } }

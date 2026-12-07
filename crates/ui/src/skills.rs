@@ -84,7 +84,7 @@ impl Folder {
 
 /// The profile's skills, then each project's that has any.
 #[component]
-pub fn Skills() -> Element {
+pub(crate) fn Skills() -> Element {
     let state = use_context::<State>();
     let projects: Vec<(Id, String)> = state
         .data

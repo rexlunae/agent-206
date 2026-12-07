@@ -27,7 +27,7 @@ fn place(finding: &AuditFinding) -> String {
 /// Findings as a warning to check before approving; a clean report says what
 /// the audit covers, since finding nothing does not make content safe.
 #[component]
-pub fn AuditFindings(report: AuditReport) -> Element {
+pub(crate) fn AuditFindings(report: AuditReport) -> Element {
     if report.is_clean() {
         return rsx! { Text { tone: TextTone::Muted, "The audit found none of the risky patterns it checks for. Review the text yourself as well." } };
     }

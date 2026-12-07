@@ -5,24 +5,24 @@ use dioxus::router::Navigator;
 use fc_dioxus::prelude::*;
 #[derive(Clone, Copy)]
 pub(crate) struct State {
-    pub data: Signal<Snapshot>,
-    pub navigator: Navigator,
-    pub loaded: Signal<bool>,
-    pub status: Signal<String>,
-    pub error: Signal<Option<ErrorReport>>,
-    pub outage: Signal<Option<ErrorReport>>,
-    pub connected: Signal<bool>,
-    pub gateway: Signal<Option<GatewayReport>>,
-    pub gateway_busy: Signal<Option<GatewayAction>>,
-    pub gateway_generation: Signal<u64>,
-    pub theme: Signal<ThemeChoice>,
+    pub(crate) data: Signal<Snapshot>,
+    pub(crate) navigator: Navigator,
+    pub(crate) loaded: Signal<bool>,
+    pub(crate) status: Signal<String>,
+    pub(crate) error: Signal<Option<ErrorReport>>,
+    pub(crate) outage: Signal<Option<ErrorReport>>,
+    pub(crate) connected: Signal<bool>,
+    pub(crate) gateway: Signal<Option<GatewayReport>>,
+    pub(crate) gateway_busy: Signal<Option<GatewayAction>>,
+    pub(crate) gateway_generation: Signal<u64>,
+    pub(crate) theme: Signal<ThemeChoice>,
     /// A workspace overlay; opening appearance never changes the content route.
-    pub appearance: Signal<bool>,
+    pub(crate) appearance: Signal<bool>,
     /// First-time (or changed) gateway setup is showing instead of the workspace.
-    pub setup: Signal<bool>,
+    pub(crate) setup: Signal<bool>,
     /// A server opened to other devices is asking this browser to sign in.
     #[cfg(target_arch = "wasm32")]
-    pub sign_in: Signal<bool>,
+    pub(crate) sign_in: Signal<bool>,
 }
 impl State {
     /// Save the gateway's settings with `change` applied to those of the

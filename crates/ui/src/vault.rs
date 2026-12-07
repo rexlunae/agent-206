@@ -47,8 +47,8 @@ use view::VaultPanel;
 /// Provider setup supplies only non-secret details to the private vault panel.
 #[derive(Clone, PartialEq)]
 pub(crate) struct ProviderKey {
-    pub label: String,
-    pub origin: String,
+    pub(crate) label: String,
+    pub(crate) origin: String,
 }
 
 /// The account name shown in the authenticator app, as the CLI uses by default.

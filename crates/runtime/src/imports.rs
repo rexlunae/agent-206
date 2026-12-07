@@ -180,11 +180,8 @@ pub async fn preview(
     .await
 }
 
-/// Settings-only review: no source labels, model text or credential references.
-pub async fn preview_settings(source: &Path, settings: &Settings) -> Result<Preview, ReaderError> {
-    preview_settings_for(a206_import::Tool::RustyClaw, source, settings).await
-}
-
+/// Settings-only review of `tool`'s files: no source labels, model text or
+/// credential references.
 pub async fn preview_settings_for(
     tool: a206_import::Tool,
     source: &Path,
