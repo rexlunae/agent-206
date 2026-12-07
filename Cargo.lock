@@ -3453,7 +3453,7 @@ source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a
 [[package]]
 name = "fc-dioxus"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=41dca9be9f81a18e79a845113a0e49b501b9f6c8#41dca9be9f81a18e79a845113a0e49b501b9f6c8"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=7d35928dbbc12542ac7246c112f707e66acd44fb#7d35928dbbc12542ac7246c112f707e66acd44fb"
 dependencies = [
  "dioxus",
  "fc-context-menu",
@@ -3515,7 +3515,7 @@ source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a
 [[package]]
 name = "fc-tokens"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=41dca9be9f81a18e79a845113a0e49b501b9f6c8#41dca9be9f81a18e79a845113a0e49b501b9f6c8"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=7d35928dbbc12542ac7246c112f707e66acd44fb#7d35928dbbc12542ac7246c112f707e66acd44fb"
 
 [[package]]
 name = "fdeflate"
