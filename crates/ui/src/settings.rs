@@ -29,6 +29,19 @@ pub fn Providers() -> Element {
         .iter()
         .find(|p| Some(&p.id) == preset.read().as_ref());
     let snapshot = state.data.read();
+    let backend_editors: Vec<_> = [CodingBackend::Codex, CodingBackend::ClaudeAgent]
+        .into_iter()
+        .map(|kind| {
+            let initial = snapshot
+                .settings
+                .backends
+                .iter()
+                .find(|b| b.kind == kind)
+                .cloned();
+            let key = backend_editor_key(kind, initial.as_ref());
+            (kind, initial, key)
+        })
+        .collect();
     rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.", settings_child: true,
         Card { CardHeader { CardTitle { "Add a provider" } CardSubtitle { "Choose a connector. Models and account facts come from its API." } }
             CardBody { GridAuto {
@@ -106,8 +119,8 @@ pub fn Providers() -> Element {
         crate::search_services::SearchServices {}
         h2 { "Coding-agent backends" }
         Text { tone: TextTone::Muted, "Configure optional Codex or Claude Agent runtimes separately from model providers." }
-        for kind in [CodingBackend::Codex, CodingBackend::ClaudeAgent] {
-            BackendEditor { key: "{kind.label()}", kind, initial: snapshot.settings.backends.iter().find(|b| b.kind == kind).cloned() }
+        for backend in backend_editors {
+            BackendEditor { key: "{backend.2}", kind: backend.0, initial: backend.1 }
         }
         Alert { title: rsx! { "Credentialed providers" },
             p { "Choose or add a vault credential for the provider's exact origin. Unlock the vault and pair the gateway before use. You can disable the credential or change its permitted destinations in Security. Agent-use policies do not govern requests made by a configured provider." }
@@ -643,6 +656,14 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
             .and_then(|c| c.adapter_script.clone())
             .unwrap_or_default()
     });
+    let mut programs = use_signal(|| initial.as_ref().is_some_and(|c| c.program_directories));
+    let programs_on = use_memo(move || {
+        if programs() {
+            CheckState::On
+        } else {
+            CheckState::Off
+        }
+    });
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "{kind.label()}" } CardSubtitle { if kind == CodingBackend::Codex { "Codex app-server · isolated stdio" } else { "Claude Agent SDK · ACP adapter · isolated stdio" } } }
         CardBody { GridAuto {
@@ -652,19 +673,53 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
                 Field { label: rsx! { "Claude Agent ACP entry point" }, Input { value: ReadSignal::from(script), oninput: move |v| script.set(v), placeholder: "Absolute adapter JavaScript path" } }
             }
         }
+        Checkbox { label: rsx! { "Use program directories" }, checked: ReadSignal::from(programs_on), onchange: move |on: bool| programs.set(on) }
+        Text { tone: TextTone::Muted, "When a thread grants Execute, mounts the program directories chosen in Modes settings read-only, with their programs on the runtime's PATH. Changing them stops a running turn." }
         Text { tone: TextTone::Muted, if kind == CodingBackend::Codex { "Requires a provider with the Responses API. Uses the exact API-discovered model you select." } else { "Requires the Anthropic Messages API. Uses API-key authentication through the future broker; subscription login is not offered." } }
-        Text { tone: TextTone::Muted, "Experimental · macOS isolation only · authenticated dispatch and external delegation remain disabled." }
+        Text { tone: TextTone::Muted, "Experimental · macOS and Linux isolation only · authenticated dispatch and external delegation remain disabled." }
         }
         CardFooter {
             Button { variant: ButtonVariant::Primary, onclick: move |_| {
                 let mut settings = state.data.read().settings.clone();
                 settings.backends.retain(|b| b.kind != kind);
-                settings.backends.push(BackendConfig { kind, executable: executable(), runtime_root: root(), adapter_script: (kind == CodingBackend::ClaudeAgent).then(&*script) });
+                settings.backends.push(BackendConfig { kind, executable: executable(), runtime_root: root(), adapter_script: (kind == CodingBackend::ClaudeAgent).then(&*script), program_directories: programs() });
                 dispatch(state, Command::SaveSettings(Box::new(settings)));
             }, if enabled { "Save runtime" } else { "Configure runtime" } }
             if enabled { Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut settings = state.data.read().settings.clone(); settings.backends.retain(|b| b.kind != kind); dispatch(state, Command::SaveSettings(Box::new(settings))); }, "Disconnect runtime" } }
         }
     } }
+}
+
+fn backend_editor_key(kind: CodingBackend, initial: Option<&BackendConfig>) -> String {
+    format!("{kind:?}-{initial:?}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_editor_key_changes_with_loaded_configuration() {
+        let codex = |program_directories| BackendConfig {
+            kind: CodingBackend::Codex,
+            executable: "/opt/codex".into(),
+            runtime_root: "/opt/codex-runtime".into(),
+            adapter_script: None,
+            program_directories,
+        };
+        let unloaded = backend_editor_key(CodingBackend::Codex, None);
+        let enabled = codex(true);
+        let disabled = codex(false);
+
+        assert_ne!(
+            unloaded,
+            backend_editor_key(CodingBackend::Codex, Some(&enabled))
+        );
+        assert_ne!(
+            backend_editor_key(CodingBackend::Codex, Some(&enabled)),
+            backend_editor_key(CodingBackend::Codex, Some(&disabled))
+        );
+    }
 }
 
 #[component]

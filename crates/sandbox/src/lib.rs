@@ -185,6 +185,11 @@ pub enum SandboxError {
     )]
     HiddenProgramDirectory { directory: PathBuf, hidden: PathBuf },
     #[error(
+        "program directory {} overlaps the sandbox's private /proc view; choose another directory",
+        directory.display()
+    )]
+    PrivateProcProgramDirectory { directory: PathBuf },
+    #[error(
         "program directory {} overlaps the writable directory {}; programs there could be written by the command",
         directory.display(),
         writable.display()
@@ -246,9 +251,9 @@ impl SandboxError {
             Self::Bubblewrap(_) | Self::SandboxExec(_) | Self::NotEnforced | Self::Unsupported => {
                 ErrorKind::Unavailable
             }
-            Self::Exposed { .. } | Self::HiddenProgramDirectory { .. } => {
-                ErrorKind::PermissionDenied
-            }
+            Self::Exposed { .. }
+            | Self::HiddenProgramDirectory { .. }
+            | Self::PrivateProcProgramDirectory { .. } => ErrorKind::PermissionDenied,
             Self::WritableProgramDirectory { .. } => ErrorKind::Conflict,
             Self::Path { .. } => ErrorKind::InvalidRequest,
             Self::Inspect { .. } => return None,
