@@ -231,13 +231,15 @@ fn CredentialRow(messenger: String, app: bool, current: Option<String>) -> Eleme
     };
     rsx! {
         Text { tone: TextTone::Muted, "{shown}" }
-        Cluster {
-            Input { aria_label: label, value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Credential name" }
+        Field { label: rsx! { "{label}" },
+          div { class: "a206-field-controls",
+            Input { value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Credential name" }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = Some(draft().trim().to_owned());
                 save_messenger(state, &messenger, |m| if app { m.app_credential = value } else { m.credential = value });
                 draft.set(String::new());
             }, if current.is_some() { "Change credential" } else { "Use credential" } }
+          }
         }
     }
 }
@@ -254,13 +256,15 @@ fn LoginRow(messenger: String, current: Option<String>) -> Element {
     };
     rsx! {
         Text { tone: TextTone::Muted, "{shown}" }
-        Cluster {
-            Input { aria_label: "Login", value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Nickname" }
+        Field { label: rsx! { "Login" },
+          div { class: "a206-field-controls",
+            Input { value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Nickname" }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = Some(draft().trim().to_owned());
                 save_messenger(state, &messenger, |m| m.login = value);
                 draft.set(String::new());
             }, if current.is_some() { "Change login" } else { "Use login" } }
+          }
         }
     }
 }
@@ -324,13 +328,15 @@ fn AllowList(
                 }
             }
         }
-        Cluster {
-            Input { aria_label: if senders { "Sender id to allow" } else { "Chat id to allow" }, value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: if senders { "Sender id" } else { "Chat id" } }
+        Field { label: rsx! { if senders { "Sender id to allow" } else { "Chat id to allow" } },
+          div { class: "a206-field-controls",
+            Input { value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: if senders { "Sender id" } else { "Chat id" } }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = draft().trim().to_owned();
                 edit_list(state, &messenger, senders, |list, kind| { list.insert(kind.fold(&value)); });
                 draft.set(String::new());
             }, if senders { "Allow sender" } else { "Allow chat" } }
+          }
         }
     }
 }
@@ -606,6 +612,58 @@ mod tests {
         );
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    fn assert_labeled_control(html: &str, label: &str, placeholder: &str, action: &str) {
+        let label_text = format!(">{label}</label>");
+        let label_end = html.find(&label_text).expect("visible field label");
+        let label_start = html[..label_end]
+            .rfind("<label ")
+            .expect("field label element");
+        let label_markup = &html[label_start..label_end + label_text.len()];
+        let id = label_markup
+            .split_once("for=\"")
+            .and_then(|(_, rest)| rest.split_once('"').map(|(id, _)| id))
+            .expect("label input id");
+        let controls = format!("<div class=\"a206-field-controls\"><input id=\"{id}\"");
+        let controls_start = html.find(&controls).expect("input in control row");
+        let controls_end = controls_start
+            + html[controls_start..]
+                .find("</div>")
+                .expect("control row end");
+        let controls = &html[controls_start..controls_end];
+        assert!(controls.contains(&format!("placeholder=\"{placeholder}\"")));
+        assert!(controls.contains(action));
+    }
+
+    #[test]
+    fn messenger_inputs_keep_visible_labels_and_control_rows() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot
+            .settings
+            .messengers
+            .push(MessengerConfig::new("irc-test".into(), MessengerKind::Irc));
+        snapshot.settings.messengers.push(MessengerConfig::new(
+            "slack-test".into(),
+            MessengerKind::Slack,
+        ));
+        let html = render_page(snapshot);
+
+        assert_labeled_control(&html, "Login", "Nickname", "Use login");
+        assert_labeled_control(
+            &html,
+            "Vault credential",
+            "Credential name",
+            "Use credential",
+        );
+        assert_labeled_control(
+            &html,
+            "App-level token credential",
+            "Credential name",
+            "Use credential",
+        );
+        assert_labeled_control(&html, "Chat id to allow", "Chat id", "Allow chat");
+        assert_labeled_control(&html, "Sender id to allow", "Sender id", "Allow sender");
     }
 
     #[test]
