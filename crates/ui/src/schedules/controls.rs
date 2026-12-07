@@ -149,6 +149,7 @@ pub(super) fn ZoneSelector(mut zone: Signal<String>, gateway_default: bool) -> E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use a206_core::schedule::parse_interval;
     #[test]
     fn calendar_controls_generate_exact_wall_clock_and_weekdays() {
         assert_eq!(
