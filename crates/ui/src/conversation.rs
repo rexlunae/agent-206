@@ -61,9 +61,9 @@ pub fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Ele
     let can_add = shown.len() + 1 < Columns::MAX_VISIBLE;
     rsx! {
         if let Some(thread) = thread {
-            div { class: "a206-chat-header fc-cluster fc-cluster--between",
+            Cluster { justify: ClusterJustify::Between, class: "a206-chat-header",
                 strong { "Conversations" }
-                div { class: "fc-cluster a206-chat-actions",
+                Cluster { class: "a206-chat-actions",
                     if can_add {
                         NativeSelect { class: "a206-split-selector", size: InputSize::Sm, aria_label: "Open another conversation beside this one", value: String::new(),
                             onchange: {
@@ -86,7 +86,10 @@ pub fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Ele
                             "Close {other.title}"
                         }
                     }
-                    RenameTitle { key: "{thread.id}:{thread.title}", id: thread.id, initial: thread.title.clone() }
+                    // Keyed so a new title remounts the field; a key must open its block.
+                    for title in [thread.title.clone()] {
+                        RenameTitle { key: "{thread.id}:{title}", id: thread.id, initial: title }
+                    }
                 }
             }
             if missing > 0 {
@@ -436,8 +439,15 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
     } else {
         Availability::Enabled
     };
+    // A label that opens the native file picker cannot be a Button.
+    let attach_look = ButtonLook {
+        variant: ButtonVariant::Ghost,
+        size: ButtonSize::Sm,
+        icon_only: true,
+    }
+    .class();
     rsx! { Card { as_: CardTag::Div, class: "a206-conversation", aria_label: "Conversation",
-        div { class: "a206-pane-title fc-cluster fc-cluster--between", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
+        Cluster { justify: ClusterJustify::Between, class: "a206-pane-title", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
         div { class: "a206-messages",
             if thread.messages.is_empty() {
                 Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
@@ -547,7 +557,7 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
 
                 div { class: "a206-compose-toolbar",
                     div { class: "a206-compose-selectors",
-                        label { class: "a206-attach fc-btn fc-btn--ghost fc-btn--sm fc-btn--icon", title: "Attach UTF-8 text documents (128 KiB in all) or up to four PNG, JPEG, GIF or WebP images (2 MiB each)",
+                        label { class: "a206-attach {attach_look}", title: "Attach UTF-8 text documents (128 KiB in all) or up to four PNG, JPEG, GIF or WebP images (2 MiB each)",
                             Icon { name: IconName::Attach }
                             // A keyed fragment replaces the native input after reading it,
                             // so choosing the same file again emits a fresh change event.
@@ -665,12 +675,12 @@ fn Inspector(thread: Thread) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let id = thread.id;
-    rsx! { aside { class: "a206-inspector fc-stack", aria_label: "Conversation details",
+    rsx! { Stack { tag: HtmlTag::Aside, class: "a206-inspector", aria_label: "Conversation details",
         h3 { "Conversation details" }
         ThreadFacts { thread: thread.clone() }
         BackendControls { thread: thread.clone() }
         if thread.backend == CodingBackend::Native {
-            div { key: "{id}", class: "fc-stack",
+            Stack { key: "{id}",
                 Divider {}
                 crate::budgets::RunBudgets { thread: id }
                 Divider {}
@@ -681,8 +691,8 @@ fn Inspector(thread: Thread) -> Element {
         crate::subagents::Subagents { thread: id }
         Divider {}
         h3 { "Subagent models" }
-        p { class: "fc-u-text-muted", "Choose which models this conversation may delegate to." }
-        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { p { class: "fc-u-mono fc-u-text-muted", "Connect a provider to discover models." } }
+        Text { tone: TextTone::Muted, "Choose which models this conversation may delegate to." }
+        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
         for model in snapshot.catalogs.iter().flat_map(|c| &c.models) {
             SubagentModel { key: "{model.key.provider}:{model.key.model}", thread: id, model: model.clone() }
         }
@@ -757,7 +767,7 @@ fn BackendControls(thread: Thread) -> Element {
         Availability::Enabled
     };
     let grants = thread.grant.capabilities.clone();
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         h3 { "Agent engine" }
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
@@ -765,11 +775,11 @@ fn BackendControls(thread: Thread) -> Element {
         }
         LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: Route::Providers {}.to_string(), "Manage connections" }
         if thread.backend == CodingBackend::Native {
-            p { class: "fc-u-text-muted", "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
+            Text { tone: TextTone::Muted, "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
         } else {
-            p { class: "fc-u-text-muted", "Project tools are off until you grant them. External subagents and direct network access are disabled." }
+            Text { tone: TextTone::Muted, "Project tools are off until you grant them. External subagents and direct network access are disabled." }
         }
-        if thread.project.is_none() { p { class: "fc-u-text-muted", "Open a project coordinator to grant workspace and git tools." } }
+        if thread.project.is_none() { Text { tone: TextTone::Muted, "Open a project coordinator to grant workspace and git tools." } }
         for capability in thread.backend.grantable().iter().copied() {
             BackendGrant { key: "{capability:?}", thread: id, capability }
         }
@@ -898,7 +908,7 @@ fn ThreadFacts(thread: Thread) -> Element {
         p { class: "a206-fact-note", {totals_note(if has_subagents { &family } else { total })} }
         div { class: "a206-permissions",
             strong { "Tool permissions" }
-            if thread.grant.capabilities.is_empty() { span { class: "fc-u-text-muted", "None granted" } }
+            if thread.grant.capabilities.is_empty() { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "None granted" } }
             for grant in &thread.grant.capabilities { Badge { "{grant:?}" } }
         }
     } }
@@ -973,14 +983,14 @@ fn ThreadPlan(thread: Thread) -> Element {
         .count();
     let total = thread.plan.len();
     rsx! { Card { as_: CardTag::Section, class: "a206-plan", aria_label: "Plan",
-        div { class: "fc-cluster",
+        Cluster {
             strong { "Plan" }
-            span { class: "fc-u-text-muted", {format!("{done} of {total} done")} }
+            Text { tag: HtmlTag::Span, tone: TextTone::Muted, {format!("{done} of {total} done")} }
         }
         Progress { label: name!("Plan steps done"), value: ProgressValue::Of { value: done as f64, max: total as f64 } }
         ol { class: "a206-plan-steps",
             for (index, step) in thread.plan.iter().enumerate() {
-                li { key: "{index}", class: "fc-cluster",
+                Cluster { key: "{index}", tag: HtmlTag::Li,
                     Badge { tone: match step.status { PlanStatus::Done => BadgeTone::Success, PlanStatus::InProgress => BadgeTone::Accent, PlanStatus::Pending => BadgeTone::Neutral },
                         if step.status == PlanStatus::Done { Icon { name: IconName::Check, size: IconSize::Sm } }
                         "{step.status.label()}"
@@ -1008,10 +1018,10 @@ fn ContextControls(thread: Thread) -> Element {
     } else {
         Availability::Disabled
     };
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         strong { "Context" }
         if native {
-            p { class: "fc-u-text-muted",
+            Text { tone: TextTone::Muted,
                 {format!("Earlier messages are summarized automatically when a request uses more than {}% of the context limit the model's API reports. With no reported limit, only you can compact.", a206_core::COMPACTION_THRESHOLD_PERCENT)}
             }
             p { class: "a206-fact-note", {format!("{summaries} summaries in this conversation")} }
@@ -1023,16 +1033,16 @@ fn ContextControls(thread: Thread) -> Element {
         }
         strong { "Project instructions" }
         if thread.instructions.is_empty() {
-            span { class: "fc-u-text-muted", "None loaded by the latest run" }
+            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "None loaded by the latest run" }
         }
         for file in &thread.instructions {
-            div { key: "{file.path}", class: "fc-cluster",
+            Cluster { key: "{file.path}",
                 Badge { tone: match file.status { InstructionStatus::Included => BadgeTone::Success, InstructionStatus::Truncated => BadgeTone::Warning, InstructionStatus::Skipped => BadgeTone::Neutral },
                     {match file.status { InstructionStatus::Included => "Included", InstructionStatus::Truncated => "Truncated", InstructionStatus::Skipped => "Skipped" }}
                 }
                 span { "{file.path}" }
-                span { class: "fc-u-text-muted", {format!("{} bytes", file.bytes)} }
-                if let Some(report) = &file.error { span { class: "fc-u-text-muted", "{report.message}" } }
+                Text { tag: HtmlTag::Span, tone: TextTone::Muted, {format!("{} bytes", file.bytes)} }
+                if let Some(report) = &file.error { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{report.message}" } }
             }
         }
     } }

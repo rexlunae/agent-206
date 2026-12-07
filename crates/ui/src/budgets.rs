@@ -125,11 +125,11 @@ fn BudgetEditor(
     };
     rsx! {
         Disclosure { summary: rsx! { "Run limits" },
-            p { class: "fc-u-text-muted", "Limits per response; token counts include summaries. Ancestor ceilings still apply. The gateway stops a token-limited run if the provider does not report usage. Changes apply at the next step." }
+            Text { tone: TextTone::Muted, "Limits per response; token counts include summaries. Ancestor ceilings still apply. The gateway stops a token-limited run if the provider does not report usage. Changes apply at the next step." }
             p { class: "a206-fact-note", "Saved here: {description(current)}" }
             match inherited {
                 Some(budget) => rsx! { p { class: "a206-fact-note", "Effective with ancestors: {description(budget)}" } },
-                None => rsx! { p { class: "fc-u-text-muted", "Inherited limits are unavailable in this snapshot. The gateway still enforces them." } },
+                None => rsx! { Text { tone: TextTone::Muted, "Inherited limits are unavailable in this snapshot. The gateway still enforces them." } },
             }
             Field { label: rsx! { "Model rounds" }, hint: rsx! { "Includes the first model request." },
                 Input { size: InputSize::Sm, r#type: InputType::Number, min: "1", max: "{ToolBudget::MAX}", step: "1", availability: availability.clone(), value: ReadSignal::from(rounds), oninput: move |value| rounds.set(value) }
@@ -142,8 +142,8 @@ fn BudgetEditor(
             }
             if parsed.is_none() { p { role: "status", "Enter whole numbers: 1–{ToolBudget::MAX} rounds, 0–{ToolBudget::MAX} calls, and a positive token budget or blank." } }
             if stale { p { role: "status", "Saved limits changed while you were editing. Reload before saving." } }
-            if !online { p { class: "fc-u-text-muted", "Connect to the gateway to save limits." } }
-            div { class: "fc-cluster",
+            if !online { Text { tone: TextTone::Muted, "Connect to the gateway to save limits." } }
+            Cluster {
                 Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: save, busy,
                     onclick: move |_| {
                         if !disabled && !stale && let Some(budget) = parse(&rounds(), &calls(), &token_limit()) && budget != current {
