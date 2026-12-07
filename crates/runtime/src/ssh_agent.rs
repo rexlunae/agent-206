@@ -47,7 +47,10 @@ pub struct Agent<S: Signer> {
 /// Serve `listener` until it is dropped or the task is aborted.
 pub async fn serve<S: Signer>(listener: UnixListener, mut agent: Agent<S>) {
     let mut signatures = 0;
-    for _ in 0..MAX_CONNECTIONS {
+    let mut served = 0;
+    // Refused connections do not count: another process probing the socket
+    // must not use up the one connection the SSH client needs.
+    while served < MAX_CONNECTIONS {
         let Ok((stream, _)) = listener.accept().await else {
             return;
         };
@@ -74,6 +77,7 @@ pub async fn serve<S: Signer>(listener: UnixListener, mut agent: Agent<S>) {
                 "SSH agent connection ended"
             );
         }
+        served += 1;
     }
 }
 
@@ -208,6 +212,46 @@ mod tests {
     }
     fn sign_request(key: &[u8], data: &[u8]) -> Vec<u8> {
         sign_request_with_flags(key, data, 0)
+    }
+
+    #[tokio::test]
+    async fn refused_connections_do_not_use_up_the_client_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent");
+        let listener = UnixListener::bind(&path).unwrap();
+        let key = uuid::Uuid::new_v4().as_bytes().to_vec();
+        let comment = uuid::Uuid::new_v4().to_string();
+        let (client, waiting) = watch::channel(None);
+        let (failures, _failed) = mpsc::channel(4);
+        let task = tokio::spawn(serve(
+            listener,
+            Agent {
+                key: key.clone(),
+                comment: comment.clone(),
+                signer: Echo,
+                client: waiting,
+                failures,
+            },
+        ));
+        // Some other process probes the socket more often than the whole
+        // connection budget before the client connects.
+        client.send(Some(std::process::id() + 1)).unwrap();
+        let mut byte = [0; 1];
+        for _ in 0..MAX_CONNECTIONS * 2 {
+            let mut stranger = UnixStream::connect(&path).await.unwrap();
+            assert_eq!(stranger.read(&mut byte).await.unwrap(), 0);
+        }
+
+        // The client it names is still served, and its key still offered.
+        client.send(Some(std::process::id())).unwrap();
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let mut listed = vec![IDENTITIES_ANSWER];
+        listed.extend(1u32.to_be_bytes());
+        put(&mut listed, &key);
+        put(&mut listed, comment.as_bytes());
+        assert_eq!(exchange(&mut stream, &[REQUEST_IDENTITIES]).await, listed);
+        drop(stream);
+        task.abort();
     }
 
     #[tokio::test]
