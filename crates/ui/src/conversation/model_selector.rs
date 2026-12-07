@@ -35,8 +35,9 @@ fn refresh_actions(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
                         .count()
                         > 1
                 });
-                let suffix = if same_origin || origin.is_none() {
-                    format!(
+                let suffix = match origin {
+                    Some(origin) if !same_origin => origin,
+                    _ => format!(
                         "connection {}",
                         provider
                             .id
@@ -45,9 +46,7 @@ fn refresh_actions(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
                             .chars()
                             .take(8)
                             .collect::<String>()
-                    )
-                } else {
-                    origin.unwrap()
+                    ),
                 };
                 format!("Refresh {} models ({suffix})", provider.label)
             };
@@ -127,23 +126,32 @@ fn ModelSetupActions(
     on_refresh: EventHandler<Uuid>,
     on_manage: EventHandler<()>,
 ) -> Element {
+    let mut open = use_signal(|| false);
     rsx! {
-        details { class: "a206-model-setup",
-            summary { "Model setup" }
-            div { class: "a206-model-setup-actions",
-                for (provider, label) in refreshes {
+        div { class: "a206-model-setup",
+            button {
+                r#type: "button",
+                class: "fc-btn a206-model-setup-toggle",
+                aria_expanded: "{open()}",
+                onclick: move |_| open.toggle(),
+                "Model setup"
+            }
+            if open() {
+                div { class: "a206-model-setup-actions",
+                    for (provider, label) in refreshes {
+                        button {
+                            r#type: "button",
+                            class: "fc-btn",
+                            onclick: move |_| on_refresh.call(provider),
+                            "{label}"
+                        }
+                    }
                     button {
                         r#type: "button",
                         class: "fc-btn",
-                        onclick: move |_| on_refresh.call(provider),
-                        "{label}"
+                        onclick: move |_| on_manage.call(()),
+                        "Manage models…"
                     }
-                }
-                button {
-                    r#type: "button",
-                    class: "fc-btn",
-                    onclick: move |_| on_manage.call(()),
-                    "Manage models…"
                 }
             }
         }
@@ -329,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_actions_are_separate_keyboard_native_buttons() {
+    fn setup_toggle_is_a_native_button_and_actions_start_closed() {
         fn render(refreshes: Vec<(Uuid, String)>) -> String {
             #[derive(Props, Clone, PartialEq)]
             struct Shown {
@@ -350,15 +358,16 @@ mod tests {
         }
 
         let empty = render(vec![]);
-        assert!(empty.contains("<summary>Model setup</summary>"));
+        assert!(empty.contains("Model setup"));
+        assert!(empty.contains("aria-expanded=\"false\""));
         assert!(empty.contains("type=\"button\""));
-        assert!(empty.contains("Manage models"));
+        assert!(!empty.contains("a206-model-setup-actions"));
         assert!(!empty.contains("Refresh"));
 
         let configured_but_unloaded =
             render(vec![(Uuid::new_v4(), "Refresh Example models".into())]);
-        assert!(configured_but_unloaded.contains("Refresh Example models"));
         assert!(configured_but_unloaded.contains("<button"));
-        assert!(configured_but_unloaded.contains("Manage models"));
+        assert!(configured_but_unloaded.contains("aria-expanded=\"false\""));
+        assert!(!configured_but_unloaded.contains("a206-model-setup-actions"));
     }
 }
