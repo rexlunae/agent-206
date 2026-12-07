@@ -341,6 +341,7 @@ async fn project_and_skill_requirements_are_reported() {
                 permission: ToolPermission::Allow,
                 whole_output: true,
                 side_effects: false,
+                waits_for_user: false,
             })
             .collect(),
         unavailable: vec![],

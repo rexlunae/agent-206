@@ -125,6 +125,36 @@ async fn the_tool_runs_by_default_and_is_refused_once_the_user_denies_it() {
     assert_eq!(offer.permission, None);
     assert_eq!(offer.default, ToolPermission::Allow);
     assert_eq!(offer.effective, ToolPermission::Allow);
+    // `None` from a client denies, as it always did; resetting returns the
+    // tool to its default.
+    let effective = |rig: &Rig| {
+        let gateway = rig.gateway.clone();
+        let thread = rig.thread;
+        async move {
+            let Reply::Tools(list) = request(&gateway, Command::ListTools { thread }).await else {
+                panic!("tool listing failed");
+            };
+            let offer = list.tools.into_iter().find(|t| t.name == TOOL).unwrap();
+            (offer.permission, offer.effective)
+        }
+    };
+    let set = |command| request(&rig.gateway, command);
+    let none = Command::SetToolPermission {
+        thread: rig.thread,
+        tool: TOOL.into(),
+        permission: None,
+    };
+    assert_eq!(set(none).await, Reply::Ok);
+    assert_eq!(
+        effective(&rig).await,
+        (Some(ToolPermission::Deny), ToolPermission::Deny)
+    );
+    let reset = Command::ResetToolPermission {
+        thread: rig.thread,
+        tool: TOOL.into(),
+    };
+    assert_eq!(set(reset).await, Reply::Ok);
+    assert_eq!(effective(&rig).await, (None, ToolPermission::Allow));
     assert_eq!(
         request(
             &rig.gateway,

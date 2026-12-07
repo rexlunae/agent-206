@@ -998,8 +998,11 @@ async fn an_agent_prepared_package_waits_for_the_user() {
     };
     rig.ok(grant).await;
 
-    // Proposing installs nothing, so the tool runs by default; refused once
-    // this conversation denies it.
+    // A proposal replaces another conversation's pending one for the same
+    // extension, so the tool asks first by default; refused once this
+    // conversation denies it.
+    let offer = rig.offer().await.expect("the propose tool is listed");
+    assert_eq!(offer.default, ToolPermission::Ask);
     rig.permit(ToolPermission::Deny).await;
     let update = rig.prepared(package(&id, "2.0.0"));
     let (thread, _) = rig.round_trip(std::slice::from_ref(&update)).await;

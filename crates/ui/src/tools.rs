@@ -210,7 +210,11 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
                             value: offer.permission.map(|p| p.label().to_owned()).unwrap_or_default(),
                             onchange: move |value: String| {
                                 let permission = ToolPermission::ALL.into_iter().find(|p| p.label() == value);
-                                dispatch(state, Command::SetToolPermission { thread, tool: offer.name.clone(), permission });
+                                let tool = offer.name.clone();
+                                dispatch(state, match permission {
+                                    Some(permission) => Command::SetToolPermission { thread, tool, permission: Some(permission) },
+                                    None => Command::ResetToolPermission { thread, tool },
+                                });
                             },
                             option { value: "", selected: offer.permission.is_none(), "Default ({offer.default.label()})" }
                             for permission in ToolPermission::ALL {

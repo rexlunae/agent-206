@@ -1710,7 +1710,14 @@ impl Gateway {
                 thread,
                 tool,
                 permission,
-            } => self.set_tool_permission(thread, tool, permission),
+            } => self.set_tool_permission(
+                thread,
+                tool,
+                Some(permission.unwrap_or(ToolPermission::Deny)),
+            ),
+            Command::ResetToolPermission { thread, tool } => {
+                self.set_tool_permission(thread, tool, None)
+            }
             Command::SetToolBudget { thread, budget } => self.set_tool_budget(thread, budget, None),
             Command::UpdateToolBudget {
                 thread,

@@ -135,7 +135,11 @@ declares a capability that changes things (`Capability::changes_things`:
 editing files, running commands, git writes, reviews, downloads, the browser,
 credentials, subagents) or marks itself `ToolSpec::side_effects` (starting,
 steering or stopping a subagent, sending a message, adding or removing a
-schedule), never above the host's policy. Defaults replaced deny-when-unset because,
+schedule, proposing an extension package, which replaces any pending proposal
+for that extension), never above the host's policy. A tool that waits for the
+user in an app (`ToolSpec::waits_for_user`: `ask_user`) is denied by default
+where a messenger chat drives the conversation or an ancestor, since the
+chat cannot show the question and the messenger waits for the turn. Defaults replaced deny-when-unset because,
 with every unset tool denied, a new conversation sent the model no tools at
 all. Capabilities are still denied until granted, so a default never reaches
 beyond the conversation's grants. A delegated conversation's withheld
@@ -194,7 +198,7 @@ leaves unknown fails the run (`RunError::UsageUnknown`), even after a final
 reply, which is kept, instead of letting it run or end unmeasured. CLI: `tools budget THREAD --rounds R --tool-calls C
 [--tokens T]`.
 
-Commands: `ListTools`, `SetToolPermission`, `SetToolBudget`, `UpdateToolBudget`, `ResolveApproval`.
+Commands: `ListTools`, `SetToolPermission` (`None` stores Deny, which is what clients from before defaults meant by it), `ResetToolPermission` (back to the default), `SetToolBudget`, `UpdateToolBudget`, `ResolveApproval`.
 CLI: `agent206 tools list|permit|budget` and `agent206 approvals list|approve|deny`.
 
 ## Approvals

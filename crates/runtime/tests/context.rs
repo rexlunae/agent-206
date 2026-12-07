@@ -59,6 +59,7 @@ impl ToolHost for EchoHost {
                     permission: ToolPermission::Allow,
                     whole_output: false,
                     side_effects: false,
+                    waits_for_user: false,
                 }],
                 unavailable: vec![],
             }

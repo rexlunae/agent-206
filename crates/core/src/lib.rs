@@ -1364,11 +1364,20 @@ pub enum Command {
         before: Option<u64>,
         limit: u32,
     },
-    /// Set (or with `None`, clear back to deny) one tool's permission.
+    /// Set one tool's permission. `None` stores Deny: clients from before
+    /// unset tools took a default sent it to deny the tool, so it keeps
+    /// meaning that. [`Command::ResetToolPermission`] returns a tool to its
+    /// default.
     SetToolPermission {
         thread: Id,
         tool: String,
         permission: Option<ToolPermission>,
+    },
+    /// Clear the conversation's setting for one tool, so it takes its
+    /// default (`ToolOffer::default`).
+    ResetToolPermission {
+        thread: Id,
+        tool: String,
     },
     SetToolBudget {
         thread: Id,
@@ -1669,6 +1678,7 @@ impl Command {
             Self::CompactThread { .. } => "compact_thread",
             Self::ListTools { .. } => "list_tools",
             Self::SetToolPermission { .. } => "set_tool_permission",
+            Self::ResetToolPermission { .. } => "reset_tool_permission",
             Self::SetToolBudget { .. } => "set_tool_budget",
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",

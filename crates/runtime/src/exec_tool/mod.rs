@@ -509,6 +509,7 @@ impl ExecHost {
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
     fn process_spec() -> ToolSpec {
@@ -549,6 +550,7 @@ impl ExecHost {
             permission: ToolPermission::Allow,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
     fn write_spec() -> ToolSpec {
@@ -584,6 +586,7 @@ impl ExecHost {
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
     /// Run one authorized call.

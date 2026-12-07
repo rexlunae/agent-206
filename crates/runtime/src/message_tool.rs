@@ -88,6 +88,7 @@ impl MessageHost {
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: true,
+            waits_for_user: false,
         }
     }
 

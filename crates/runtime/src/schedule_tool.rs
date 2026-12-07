@@ -94,6 +94,7 @@ impl ScheduleHost {
             // their small results are never turned into a failure.
             whole_output: name == LIST,
             side_effects: name != LIST,
+            waits_for_user: false,
         };
         vec![
             spec(

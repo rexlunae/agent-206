@@ -92,6 +92,7 @@ impl ListHost {
             permission: ToolPermission::Allow,
             whole_output: true,
             side_effects: false,
+            waits_for_user: false,
         }
     }
     async fn list_extensions(

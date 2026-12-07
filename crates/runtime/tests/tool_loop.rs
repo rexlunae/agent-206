@@ -147,6 +147,7 @@ fn tool(name: &str, permission: ToolPermission, capabilities: &[Capability]) -> 
         permission,
         whole_output: false,
         side_effects: false,
+        waits_for_user: false,
     }
 }
 

@@ -319,6 +319,7 @@ impl RemoteHost {
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -339,6 +340,7 @@ impl RemoteHost {
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
 

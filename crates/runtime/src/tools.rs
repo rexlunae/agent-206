@@ -60,6 +60,11 @@ pub struct ToolSpec {
     /// Such a tool, like one declaring a capability that changes things,
     /// asks before each call until the user sets a permission for it.
     pub side_effects: bool,
+    /// A call waits for the user to answer in an app (`ask_user`). Denied
+    /// by default in a conversation that a messenger chat drives, or whose
+    /// ancestor one does: the chat cannot show the question, and the
+    /// messenger waits for the turn, so nobody in it could answer.
+    pub waits_for_user: bool,
 }
 
 /// The authority a call runs under.
@@ -251,8 +256,20 @@ pub(crate) fn scope_capabilities(thread: &Thread, ancestors: &[&Thread]) -> BTre
 }
 
 /// What a tool the user has not set gets: Allow for a tool whose calls only
-/// read, Ask for one that changes something, never above the host's policy.
-pub(crate) fn unset_permission(spec: &ToolSpec) -> ToolPermission {
+/// read, Ask for one that changes something, never above the host's policy;
+/// Deny for one that waits for the user where a messenger chat drives the
+/// conversation (see [`ToolSpec::waits_for_user`]).
+pub(crate) fn unset_permission(
+    spec: &ToolSpec,
+    thread: &Thread,
+    ancestors: &[&Thread],
+) -> ToolPermission {
+    let chat = std::iter::once(thread)
+        .chain(ancestors.iter().copied())
+        .any(|t| t.chat.is_some());
+    if spec.waits_for_user && chat {
+        return ToolPermission::Deny;
+    }
     let changes = spec.side_effects || spec.capabilities.iter().any(|c| c.changes_things());
     let default = if changes {
         ToolPermission::Ask
@@ -280,7 +297,7 @@ pub(crate) fn decide(
         t.tool_permissions
             .get(&spec.name)
             .copied()
-            .unwrap_or_else(|| unset_permission(spec))
+            .unwrap_or_else(|| unset_permission(spec, thread, ancestors))
     };
     let mut effective = spec.permission.min(setting(thread));
     for ancestor in ancestors {
@@ -306,7 +323,7 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     capabilities: routed.spec.capabilities.clone(),
                     host_permission: routed.spec.permission,
                     permission: thread.tool_permissions.get(&routed.spec.name).copied(),
-                    default: unset_permission(&routed.spec),
+                    default: unset_permission(&routed.spec, thread, ancestors),
                     effective,
                     missing,
                 }
@@ -389,6 +406,7 @@ mod tests {
             permission,
             whole_output: false,
             side_effects: false,
+            waits_for_user: false,
         }
     }
     #[test]
@@ -421,6 +439,20 @@ mod tests {
         );
         thread.grant.capabilities.clear();
         thread.mode = Mode::Plan;
+        // A question for the user is not asked where a messenger chat drives
+        // the conversation (or an ancestor), since nobody there could answer.
+        let mut asks = spec(&name, Allow, &[]);
+        asks.waits_for_user = true;
+        assert_eq!(decide(&asks, &thread, &[]).0, Allow);
+        let mut chatting = Thread::new(String::new(), Mode::Chat);
+        chatting.chat = Some(Box::new(a206_core::ChatBinding {
+            messenger: Id::new_v4().to_string(),
+            chat: Id::new_v4().to_string(),
+        }));
+        assert_eq!(decide(&asks, &chatting, &[]).0, Deny);
+        assert_eq!(decide(&asks, &thread, &[&chatting]).0, Deny);
+        chatting.tool_permissions.insert(name.clone(), Allow);
+        assert_eq!(decide(&asks, &chatting, &[]).0, Allow);
         // The user's Deny wins over any default.
         thread.tool_permissions.insert(name.clone(), Deny);
         assert_eq!(decide(&spec(&name, Allow, &[]), &thread, &[]).0, Deny);

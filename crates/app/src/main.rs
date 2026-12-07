@@ -1251,10 +1251,13 @@ mod native {
                             thread,
                             tool,
                             permission: value,
-                        } => Command::SetToolPermission {
-                            thread,
-                            tool,
-                            permission: permission(&value)?,
+                        } => match permission(&value)? {
+                            Some(permission) => Command::SetToolPermission {
+                                thread,
+                                tool,
+                                permission: Some(permission),
+                            },
+                            None => Command::ResetToolPermission { thread, tool },
                         },
                         ToolAction::Budget {
                             thread,
