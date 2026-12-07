@@ -50,7 +50,13 @@ pub fn Overview() -> Element {
             ] {
                 Card { variant: CardVariant::Elevated, CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: target.icon(), size: IconSize::Sm } "{title}" } } }
                     CardBody { Text { tone: TextTone::Muted, "{body}" } }
-                    CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: target.to_string(), "Open {title}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
+                    CardFooter {
+                        if target == (Route::Appearance {}) {
+                            Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| { let mut open = state.appearance; open.set(true); }, "Open {title}" Icon { name: IconName::Settings, size: IconSize::Sm } }
+                        } else {
+                            LinkButton { variant: ButtonVariant::Ghost, href: target.to_string(), "Open {title}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }
+                        }
+                    }
                 }
             }
         }
