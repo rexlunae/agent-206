@@ -49,10 +49,15 @@ fn use_state_provider() -> State {
 
 /// Polls the gateway every two seconds once one is chosen (and, on the web,
 /// once this browser may use it), applying each gateway's theme with its
-/// first snapshot.
+/// first snapshot. A test's preloaded snapshot stands in for the gateway,
+/// which is then never polled.
 fn use_polling(state: State) {
     let mut theme = state.theme;
+    let stand_in = use_hook(crate::state::gateway_stand_in);
     use_future(move || async move {
+        if stand_in {
+            return;
+        }
         // The web bridge may not have a gateway yet; it is asked once this
         // browser may use it, before any gateway is polled.
         #[cfg(target_arch = "wasm32")]
@@ -197,12 +202,13 @@ fn Notices() -> Element {
 fn StatusBar() -> Element {
     let state = use_context::<State>();
     let connected = (state.connected)();
-    let data = state.data.read();
+    let counts = crate::use_snapshot(|snapshot| (snapshot.threads.len(), snapshot.projects.len()));
+    let (conversations, projects) = counts();
     rsx! { footer { class: "a206-statusbar",
         LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Gateway {}.to_string(),
             Badge { tone: if connected { BadgeTone::Success } else { BadgeTone::Warning }, dot: true, if connected { "Gateway connected" } else { "Gateway offline" } }
         }
-        span { "{data.threads.len()} conversations · {data.projects.len()} projects" }
+        span { "{conversations} conversations · {projects} projects" }
         span { "Agent 206 / development preview" }
     } }
 }

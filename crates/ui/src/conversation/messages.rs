@@ -3,7 +3,7 @@
 use super::size_label;
 use a206_core::{
     Command, CompactionTrigger, ErrorKind, ErrorReport, ImageAttachment, Message, PlanStatus,
-    Reply, Role, RunState, Thread,
+    PlanStep, Reply, Role, RunState, Thread,
 };
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -30,7 +30,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
         }
         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
-        if !thread.plan.is_empty() { ThreadPlan { thread: thread.clone() } }
+        if !thread.plan.is_empty() { ThreadPlan { plan: thread.plan.clone() } }
         if running { {let (state, label) = run_status(&thread); rsx! { AgentStatus { state, label: rsx! { "{label}" } } }} }
         if let Some(report) = thread.error.clone().filter(|_| !running && thread.state == RunState::Failed) {
             crate::error::ErrorNotice { report, title: "Run failed".to_string() }
@@ -119,13 +119,12 @@ pub(crate) fn run_status(thread: &Thread) -> (Lifecycle, String) {
 
 /// The checklist the conversation's models keep with `plan_update`.
 #[component]
-fn ThreadPlan(thread: Thread) -> Element {
-    let done = thread
-        .plan
+fn ThreadPlan(plan: Vec<PlanStep>) -> Element {
+    let done = plan
         .iter()
         .filter(|step| step.status == PlanStatus::Done)
         .count();
-    let total = thread.plan.len();
+    let total = plan.len();
     rsx! { Card { as_: CardTag::Section, class: "a206-plan", aria_label: "Plan",
         Cluster {
             strong { "Plan" }
@@ -133,7 +132,7 @@ fn ThreadPlan(thread: Thread) -> Element {
         }
         Progress { label: name!("Plan steps done"), value: ProgressValue::Of { value: done as f64, max: total as f64 } }
         ol { class: "a206-plan-steps",
-            for (index, step) in thread.plan.iter().enumerate() {
+            for (index, step) in plan.iter().enumerate() {
                 Cluster { key: "{index}", tag: HtmlTag::Li,
                     Badge { tone: match step.status { PlanStatus::Done => BadgeTone::Success, PlanStatus::InProgress => BadgeTone::Accent, PlanStatus::Pending => BadgeTone::Neutral },
                         if step.status == PlanStatus::Done { Icon { name: IconName::Check, size: IconSize::Sm } }
@@ -239,7 +238,7 @@ mod tests {
             thread: Thread,
         }
         fn root(props: Shown) -> Element {
-            rsx! { ThreadPlan { thread: props.thread } }
+            rsx! { ThreadPlan { plan: props.thread.plan } }
         }
         let mut dom = VirtualDom::new_with_props(root, Shown { thread });
         dom.rebuild_in_place();

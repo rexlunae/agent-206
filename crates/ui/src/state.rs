@@ -38,14 +38,48 @@ impl State {
         (self.connected)() && self.gateway_busy.read().is_none()
     }
 }
+/// A value read from the latest snapshot, recomputed when the snapshot
+/// changes. Its readers re-render only when the value itself changes.
+///
+/// Components read the snapshot through this or [`use_thread`], never through
+/// `State::data` while rendering: a component that reads `data` renders again
+/// on every change to any conversation, which while a reply streams is every
+/// few hundred milliseconds, and renders its children with it.
+pub(crate) fn use_snapshot<T: PartialEq + 'static>(
+    read: impl Fn(&Snapshot) -> T + 'static,
+) -> Memo<T> {
+    let state = use_context::<State>();
+    use_memo(move || read(&state.data.read()))
+}
 /// A value read from one conversation in the latest snapshot, recomputed when
-/// the snapshot changes; `None` once the conversation is gone.
+/// the snapshot or `id` changes; `None` once the conversation is gone.
 pub(crate) fn use_thread<T: PartialEq + 'static>(
     id: uuid::Uuid,
     read: impl Fn(&a206_core::Thread) -> T + 'static,
 ) -> Memo<Option<T>> {
+    use_thread_with(id, move |thread, _| read(thread))
+}
+/// [`use_thread`] for a value that also reads the rest of the snapshot, such
+/// as the conversation's model in its provider's catalog.
+pub(crate) fn use_thread_with<T: PartialEq + 'static>(
+    id: uuid::Uuid,
+    read: impl Fn(&a206_core::Thread, &Snapshot) -> T + 'static,
+) -> Memo<Option<T>> {
     let state = use_context::<State>();
-    use_memo(move || state.data.read().thread(id).map(&read))
+    use_memo(use_reactive!(|id| {
+        let snapshot = state.data.read();
+        snapshot.thread(id).map(|thread| read(thread, &snapshot))
+    }))
+}
+/// `thread` without its messages, for a component that shows a conversation
+/// but not its transcript. Messages change with every streamed token, and a
+/// component given them renders again with each one; the composer, the
+/// inspector and the workspace header take this instead.
+pub(crate) fn without_messages(thread: &a206_core::Thread) -> a206_core::Thread {
+    a206_core::Thread {
+        messages: Vec::new(),
+        ..thread.clone()
+    }
 }
 pub(crate) fn empty_snapshot() -> Snapshot {
     Snapshot {
@@ -92,6 +126,9 @@ pub(crate) fn theme_from(settings: &Settings) -> ThemeChoice {
     choice
 }
 /// A snapshot that tests render pages with, as if the gateway had sent it.
+/// It stands in for the gateway: the shell polls none, and commands fail at
+/// once as if none were reachable, so a test that runs the app's tasks never
+/// starts one.
 #[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct Preloaded(pub(crate) Snapshot);
@@ -102,4 +139,13 @@ pub(crate) fn preloaded() -> Option<Snapshot> {
 #[cfg(not(test))]
 pub(crate) fn preloaded() -> Option<Snapshot> {
     None
+}
+/// Whether a test's [`Preloaded`] snapshot stands in for the gateway.
+#[cfg(test)]
+pub(crate) fn gateway_stand_in() -> bool {
+    try_consume_context::<Preloaded>().is_some()
+}
+#[cfg(not(test))]
+pub(crate) fn gateway_stand_in() -> bool {
+    false
 }

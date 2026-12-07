@@ -146,6 +146,16 @@ attribution. Prefer a small replacement over carrying historical architecture.
   rejects a text field with `value:`, and crates/ui/src/conversation/typing_tests.rs
   types into the composer at desktop timing (fc_dioxus::testing::LateHost) and
   checks what each keystroke renders; a new draft-holding field gets a case there.
+- A streamed reply renders only its transcript. The client polls the gateway every
+  two seconds and a running reply changes the snapshot on each poll, so a component
+  that reads `State::data` while rendering renders again with every poll, and so
+  does each child it gives markup or a new closure (Dioxus compares those by
+  pointer). Read the snapshot through `use_snapshot`, `use_thread` or
+  `use_thread_with` memos that select what the component shows; give the parts
+  around a transcript the conversation `without_messages`; keep a closed overlay
+  from reading anything. crates/ui/src/streaming_tests.rs renders the whole app at
+  a running conversation and checks that a streamed token renders its message alone
+  and that a reply in another conversation renders nothing.
 - Build a beautiful, information-rich workspace with concurrent chats, project
   supervision, visible privilege scopes, editable mode prompts, context usage and
   API-sourced cost/balance information. Show unknown/error/stale states honestly.

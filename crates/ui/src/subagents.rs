@@ -1,7 +1,7 @@
 //! Where a conversation sits among its delegated conversations: the one it was
 //! delegated from and the tree of subagents below it, each with its state.
 use crate::{State, route::Route};
-use a206_core::{RunState, Snapshot, Thread};
+use a206_core::{Mode, RunState, Snapshot, Thread};
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -20,65 +20,104 @@ fn state(state: &RunState) -> (BadgeTone, &'static str) {
     }
 }
 
-fn children(snapshot: &Snapshot, parent: Uuid) -> Vec<Thread> {
+/// A subagent as the tree shows it: its state, and the subagents delegated
+/// from it down to the last level one view shows.
+#[derive(Debug, Clone, PartialEq)]
+struct Node {
+    id: Uuid,
+    title: String,
+    state: RunState,
+    mode: Mode,
+    below: Vec<Node>,
+    /// It has subagents deeper than one view shows; opening it shows them.
+    more: bool,
+}
+
+/// The subagents delegated from `parent`, shown at `level`. `seen` holds the
+/// branch's ancestors, so a cycle in malformed parent links ends instead of
+/// recursing.
+fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>) -> Vec<Node> {
+    delegated(snapshot, parent, seen)
+        .map(|thread| {
+            let mut seen = seen.clone();
+            seen.insert(thread.id);
+            // Children already shown above (a malformed cycle) are not "more".
+            let has_below = delegated(snapshot, thread.id, &seen).next().is_some();
+            let more = has_below && level >= LEVELS;
+            Node {
+                id: thread.id,
+                title: thread.title.clone(),
+                state: thread.state.clone(),
+                mode: thread.mode,
+                below: if has_below && !more {
+                    branch(snapshot, thread.id, level + 1, &seen)
+                } else {
+                    Vec::new()
+                },
+                more,
+            }
+        })
+        .collect()
+}
+
+/// The conversations delegated from `parent`, other than those in `seen`.
+fn delegated<'a>(
+    snapshot: &'a Snapshot,
+    parent: Uuid,
+    seen: &'a BTreeSet<Uuid>,
+) -> impl Iterator<Item = &'a Thread> + 'a {
     snapshot
         .threads
         .iter()
-        .filter(|t| t.parent == Some(parent))
-        .cloned()
-        .collect()
+        .filter(move |t| t.parent == Some(parent) && !seen.contains(&t.id))
 }
+
+/// Where conversation `thread` was delegated from, if it was: the id and
+/// title of that conversation, or `None` once it no longer exists.
+type Delegator = Option<Option<(Uuid, String)>>;
 
 /// The conversation `thread` was delegated from and the subagents below it.
 #[component]
 pub(crate) fn Subagents(thread: Uuid) -> Element {
     let state = use_context::<State>();
-    let snapshot = state.data.read();
-    let current = snapshot.thread(thread);
-    let parent = current
-        .and_then(|t| t.parent)
-        .map(|id| (id, snapshot.thread(id)));
-    let below: Vec<Thread> = children(&snapshot, thread)
-        .into_iter()
-        .filter(|child| child.id != thread)
-        .collect();
+    // Read when the snapshot changes; the tree renders again only when a
+    // subagent's title, state or place in it does.
+    let tree = use_memo(use_reactive!(|thread| {
+        let snapshot = state.data.read();
+        let delegator: Delegator = snapshot
+            .thread(thread)
+            .and_then(|t| t.parent)
+            .map(|parent| snapshot.thread(parent).map(|p| (p.id, p.title.clone())));
+        let below = branch(&snapshot, thread, 1, &BTreeSet::from([thread]));
+        (delegator, below)
+    }));
+    let (delegator, below) = tree();
     rsx! { Stack {
         h3 { "Subagents" }
-        match parent {
-            Some((_, Some(parent))) => rsx! { Text { tone: TextTone::Muted, "Delegated from "
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: parent.id, split: None, message: None }.to_string(), "{parent.title}" }
+        match delegator {
+            Some(Some((parent, title))) => rsx! { Text { tone: TextTone::Muted, "Delegated from "
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: parent, split: None, message: None }.to_string(), "{title}" }
             } },
-            Some((_, None)) => rsx! { Text { tone: TextTone::Muted, "Delegated from a conversation that no longer exists." } },
+            Some(None) => rsx! { Text { tone: TextTone::Muted, "Delegated from a conversation that no longer exists." } },
             None => rsx! {},
         }
         if below.is_empty() {
             Text { tone: TextTone::Muted, "No subagents yet." }
         } else {
-            NavList { Branch { threads: below, level: 1, seen: BTreeSet::from([thread]) } }
+            NavList { Branch { nodes: below } }
         }
     } }
 }
 
-/// `seen` holds this branch's ancestors, so a cycle in malformed parent
-/// links ends instead of recursing.
 #[component]
-fn Branch(threads: Vec<Thread>, level: usize, seen: BTreeSet<Uuid>) -> Element {
-    let state = use_context::<State>();
+fn Branch(nodes: Vec<Node>) -> Element {
     rsx! {
-        for thread in threads {
-            { let (tone, label) = self::state(&thread.state);
-              let mut seen = seen.clone();
-              seen.insert(thread.id);
-              // Children already shown above (a malformed cycle) are not "more".
-              let below: Vec<Thread> = children(&state.data.read(), thread.id)
-                  .into_iter()
-                  .filter(|child| !seen.contains(&child.id))
-                  .collect();
-              let more = !below.is_empty() && level >= LEVELS;
-              rsx! { NavLink { key: "{thread.id}", label: thread.title.clone(), href: Route::Chat { id: thread.id, split: None, message: None }.to_string(),
-                  meta: rsx! { Badge { tone, "{label}" } " " Badge { tone: BadgeTone::Accent, "{thread.mode.label()}" }
-                      if more { " " Badge { "More subagents inside" } } },
-                  nested: (!below.is_empty() && !more).then(|| rsx! { NavList { nested: true, Branch { threads: below, level: level + 1, seen } } }),
+        for node in nodes {
+            { let (tone, label) = self::state(&node.state);
+              rsx! { NavLink { key: "{node.id}", label: node.title.clone(), href: Route::Chat { id: node.id, split: None, message: None }.to_string(),
+                  meta: rsx! { Badge { tone, "{label}" } " " Badge { tone: BadgeTone::Accent, "{node.mode.label()}" }
+                      if node.more { " " Badge { "More subagents inside" } } },
+                  nested: (!node.below.is_empty()).then(|| rsx! { NavList { nested: true, Branch { nodes: node.below.clone() } } }),
               } }
             }
         }

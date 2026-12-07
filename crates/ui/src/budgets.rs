@@ -55,12 +55,15 @@ pub(crate) fn RunBudgets(thread: Id) -> Element {
     let state = use_context::<State>();
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
-    let snapshot = state.data.read();
-    let Some(current) = snapshot.thread(thread) else {
+    let budgets = crate::use_thread_with(thread, |current, snapshot| {
+        (
+            current.tool_budget,
+            effective(&snapshot.threads, current.id),
+        )
+    });
+    let Some((current, inherited)) = budgets() else {
         return rsx! { p { "Run limits unavailable: conversation is missing." } };
     };
-    let current = current.tool_budget;
-    let inherited = effective(&snapshot.threads, thread);
     let online = (state.connected)();
     rsx! {
         BudgetEditor { current, inherited, online, busy: busy(),
