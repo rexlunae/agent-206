@@ -286,6 +286,15 @@ fn public_line(key: &[u8]) -> Result<String, RemoteError> {
 }
 
 #[cfg(unix)]
+fn private_agent_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix("a206-ssh-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
+#[cfg(unix)]
 /// One conversation with a git service over ssh. Dropping it kills ssh and
 /// stops its agent, so a cancelled call leaves nothing running.
 pub struct SshSession {
@@ -320,10 +329,7 @@ impl SshSession {
         signer: S,
     ) -> Result<Self, RemoteError> {
         // Owner-only, so no other user can reach the agent's socket.
-        let dir = tempfile::Builder::new()
-            .prefix("a206-ssh-")
-            .tempdir()
-            .map_err(RemoteError::SshStart)?;
+        let dir = private_agent_dir().map_err(RemoteError::SshStart)?;
         let identity = dir.path().join("key.pub");
         std::fs::write(&identity, public_line(&key)?).map_err(RemoteError::SshStart)?;
         let socket = dir.path().join("agent");
@@ -793,5 +799,19 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_agent_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = private_agent_dir().unwrap();
+        let mode = std::fs::metadata(directory.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

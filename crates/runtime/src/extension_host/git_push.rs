@@ -158,6 +158,7 @@ pub(crate) fn target(
         return Err(RemoteError::Rewritten);
     }
     let url = remote_url(configured)?;
+    check_ssh_service_override(&settings, &remote, &url, "receivepack", "git-receive-pack")?;
     Ok(PushTarget {
         kind,
         name,
@@ -296,6 +297,23 @@ pub(super) fn remote_url(configured: &str) -> Result<RemoteUrl, RemoteError> {
         return remote.map(RemoteUrl::Ssh);
     }
     https_url(configured).map(RemoteUrl::Https)
+}
+
+pub(super) fn check_ssh_service_override(
+    settings: &Settings,
+    remote: &str,
+    url: &RemoteUrl,
+    setting: &'static str,
+    default: &'static str,
+) -> Result<(), RemoteError> {
+    if matches!(url, RemoteUrl::Ssh(_))
+        && settings
+            .string(&format!("remote.{remote}.{setting}"))
+            .is_some_and(|configured| configured != default)
+    {
+        return Err(RemoteError::UnsupportedSshServiceOverride { setting });
+    }
+    Ok(())
 }
 
 fn https_url(configured: &str) -> Result<url::Url, RemoteError> {
@@ -633,6 +651,30 @@ mod tests {
             target_of(&dir, None, Some("a/../b")),
             Err(RemoteError::RemoteName)
         ));
+    }
+
+    #[test]
+    fn ssh_receivepack_overrides_are_refused_but_https_overrides_are_ignored() {
+        let host = format!("{}.example", nonce());
+        let ssh = project(&format!(
+            "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = ./custom-receive\n"
+        ));
+        assert!(matches!(
+            target_of(&ssh, None, None),
+            Err(RemoteError::UnsupportedSshServiceOverride {
+                setting: "receivepack"
+            })
+        ));
+
+        let default_ssh = project(&format!(
+            "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = git-receive-pack\n"
+        ));
+        assert!(target_of(&default_ssh, None, None).is_ok());
+
+        let https = project(&format!(
+            "[remote \"origin\"]\n\turl = https://{host}/a.git\n\treceivepack = ./custom-receive\n"
+        ));
+        assert!(target_of(&https, None, None).is_ok());
     }
 
     #[test]

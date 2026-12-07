@@ -139,6 +139,10 @@ pub enum RemoteError {
     )]
     Rewritten,
     #[error(
+        "SSH remotes with a custom {setting} command are not supported; use the default Git service"
+    )]
+    UnsupportedSshServiceOverride { setting: &'static str },
+    #[error(
         "no git credential is set for {origin}; add one in Settings, Git credentials, and bind the vault credential to {origin}"
     )]
     NoCredential { origin: String },
@@ -222,7 +226,8 @@ impl crate::error::Classified for RemoteError {
             | Self::RemoteName
             | Self::SshUrl
             | Self::SshUser
-            | Self::SshPath(_) => ErrorKind::InvalidRequest,
+            | Self::SshPath(_)
+            | Self::UnsupportedSshServiceOverride { .. } => ErrorKind::InvalidRequest,
             Self::UnknownTool(_)
             | Self::NoBranch(_)
             | Self::NoTag(_)
