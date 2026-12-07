@@ -212,7 +212,7 @@ pub(super) fn Credentials(
                             rsx! { strong { "{meta.label}" } br {} code { "{name}" } },
                         ),
                         TableCell::text(kind(meta.kind)),
-                        TableCell::rich(name, rsx! { span { class: "a206-policy-identifier", "{policy(&meta.policy)}" } }),
+                        TableCell::rich(name, rsx! { span { class: "fc-u-prewrap fc-u-break-anywhere", "{policy(&meta.policy)}" } }),
                         TableCell::text(if meta.destinations.is_empty() {
                             "No permitted destinations".into()
                         } else {
@@ -264,7 +264,7 @@ pub(super) fn Credentials(
             if let Some(page) = &page { Badge { "{page.total}" } }
         }
         CardBody {
-            p { class: "a206-muted", "Values are never displayed. Agent access, destination restrictions and per-use policies all apply." }
+            p { class: "fc-u-text-muted", "Values are never displayed. Agent access, destination restrictions and per-use policies all apply." }
             if let Some(page) = &page {
                 Table { caption: rsx! { "Stored credential policies" }, compact: true, busy,
                     columns: vec![TableColumn::new("Credential").row_header(), TableColumn::new("Kind"), TableColumn::new("Policy"), TableColumn::new("Destinations"), TableColumn::new("Status"), TableColumn::new("Action")], rows,
@@ -320,7 +320,7 @@ fn DeleteConfirmation(
     };
     rsx! {
         h3 { "Delete this credential?" }
-        code { class: "a206-policy-identifier", "{name:?}" }
+        code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" }
         p { "Permanently removes this stored credential and its restrictions. This cannot be undone here. Applications using it may stop working; other credentials and global agent access are unchanged." }
         Button { variant: ButtonVariant::Primary, availability: available.clone(), onclick: move |_| ondelete.call(name.clone()), "Delete credential permanently" }
         Button { variant: ButtonVariant::Ghost, availability: available, onclick: move |_| oncancel.call(()), "Keep credential" }
@@ -464,7 +464,7 @@ fn KeyForm(
         }
         if let Some(provider) = &provider {
             p { "Permitted destination: " code { "{provider.origin}" } }
-            p { class: "a206-muted", "Change access policy or destinations later in Security." }
+            p { class: "fc-u-text-muted", "Change access policy or destinations later in Security." }
         } else {
             Field { label: rsx! { "Permitted origins" }, hint: rsx! { "Separate exact HTTPS origins with spaces. No paths or queries. Leave empty to prevent brokered use." },
                 Input { availability: availability.clone(), value: ReadSignal::from(origins), oninput: move |v| origins.set(v) }

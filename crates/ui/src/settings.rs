@@ -31,7 +31,7 @@ pub fn Providers() -> Element {
     let snapshot = state.data.read();
     rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.",
         Card { CardHeader { CardTitle { "Add a provider" } CardSubtitle { "Choose a connector. Models and account facts come from its API." } }
-            CardBody { div { class: "a206-grid",
+            CardBody { div { class: "fc-grid-auto",
                 Field { label: rsx! { "Provider" }, Select { label: name!("Provider connector"), availability: edit_availability.clone(), value: ReadSignal::from(preset), placeholder: "Choose provider",
                     options: presets.iter().map(|p| SelectChoice::new(p.id.clone(), p.name.clone()).in_group(p.group.clone())).collect(),
                     onchange: move |value: String| { if let Some(p) = state.data.read().settings.provider_presets.effective().into_iter().find(|p| p.id == value) { preset.set(Some(value)); label.set(p.name); endpoint.set(p.base_url); api.set(p.api.label().into()); credential.set(None); } }
@@ -42,7 +42,7 @@ pub fn Providers() -> Element {
                     options: ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |value| api.set(value)
                 } }
             } }
-            CardBody { p { class: "a206-muted", {selected.map(|p| p.setup.clone()).unwrap_or_else(|| "Select a provider, or enter a custom connection below. No accounts are activated by the preset library.".into())} } }
+            CardBody { p { class: "fc-u-text-muted", {selected.map(|p| p.setup.clone()).unwrap_or_else(|| "Select a provider, or enter a custom connection below. No accounts are activated by the preset library.".into())} } }
             CardBody {
                 if credential().is_none() {
                     p { "No vault credential selected." }
@@ -76,15 +76,15 @@ pub fn Providers() -> Element {
                     if editing() == Some(provider_id) {
                         crate::connections::ConnectionEditor { key: "{provider_id}:{state.gateway_generation}", initial: snapshot.settings.clone(), provider: provider_id, onclose: move |_| editing.set(None) }
                     }
-                    div { class: "a206-row", Badge { "{provider.api.label()}" } if provider.credential.is_some() { Badge { "Vault broker required" } } }
+                    div { class: "fc-cluster", Badge { "{provider.api.label()}" } if provider.credential.is_some() { Badge { "Vault broker required" } } }
                     if let Some(catalog) = catalog {
-                        div { class: "a206-row", Badge { "{catalog.models.len()} models" } span { class: "a206-muted", "Last refreshed: {catalog.fetched_at} · expires: {catalog.expires_at}" } }
+                        div { class: "fc-cluster", Badge { "{catalog.models.len()} models" } span { class: "fc-u-text-muted", "Last refreshed: {catalog.fetched_at} · expires: {catalog.expires_at}" } }
                         for model in &catalog.models {
-                            div { class: "a206-row a206-between", span { "{model.name}" } span { class: "a206-number", {model.context_limit.map(|v| format!("{v} context")).unwrap_or_else(|| "Context not reported".into())} } }
-                            p { class: "a206-number", {format!("Input: {} · Output: {}", model.input_cost_per_token.map(|v| format!("{v} / token")).unwrap_or_else(|| "not reported".into()), model.output_cost_per_token.map(|v| format!("{v} / token")).unwrap_or_else(|| "not reported".into()))} }
+                            div { class: "fc-cluster fc-cluster--between", span { "{model.name}" } span { class: "fc-u-mono fc-u-text-muted", {model.context_limit.map(|v| format!("{v} context")).unwrap_or_else(|| "Context not reported".into())} } }
+                            p { class: "fc-u-mono fc-u-text-muted", {format!("Input: {} · Output: {}", model.input_cost_per_token.map(|v| format!("{v} / token")).unwrap_or_else(|| "not reported".into()), model.output_cost_per_token.map(|v| format!("{v} / token")).unwrap_or_else(|| "not reported".into()))} }
                         }
-                        p { class: "a206-muted", "Account balance: {catalog.balance.map(|v| v.to_string()).unwrap_or_else(|| \"not reported by this API\".into())}" }
-                    } else { p { class: "a206-muted", "No catalog fetched yet." } }
+                        p { class: "fc-u-text-muted", "Account balance: {catalog.balance.map(|v| v.to_string()).unwrap_or_else(|| \"not reported by this API\".into())}" }
+                    } else { p { class: "fc-u-text-muted", "No catalog fetched yet." } }
                 }
                 CardFooter {
                     Button { variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
@@ -97,7 +97,7 @@ pub fn Providers() -> Element {
         PresetLibrary {}
         crate::search_services::SearchServices {}
         h2 { "Coding-agent backends" }
-        p { class: "a206-muted", "Configure optional Codex or Claude Agent runtimes separately from model providers." }
+        p { class: "fc-u-text-muted", "Configure optional Codex or Claude Agent runtimes separately from model providers." }
         for kind in [CodingBackend::Codex, CodingBackend::ClaudeAgent] {
             BackendEditor { key: "{kind.label()}", kind, initial: snapshot.settings.backends.iter().find(|b| b.kind == kind).cloned() }
         }
@@ -147,10 +147,10 @@ fn GitCredentials() -> Element {
         CardHeader { CardTitle { "Git credentials" } CardSubtitle { "The vault credential the git_push tool sends to each forge. Each push is still approved by you." } }
         CardBody {
             if entries.is_empty() {
-                p { class: "a206-muted", "None. Agents cannot push until you add one. Store the forge's access token in the vault, bound to the forge's origin, then name it here." }
+                p { class: "fc-u-text-muted", "None. Agents cannot push until you add one. Store the forge's access token in the vault, bound to the forge's origin, then name it here." }
             }
             for entry in entries {
-                div { key: "{entry.origin}", class: "a206-row",
+                div { key: "{entry.origin}", class: "fc-cluster",
                     code { "{entry.origin}" }
                     span { "{entry.username} with {entry.credential}" }
                     Button { variant: ButtonVariant::Ghost, onclick: { let origin = entry.origin.clone(); move |_| { let mut settings = state.data.read().settings.clone(); settings.git_credentials.retain(|e| e.origin != origin); dispatch(state, Command::SaveSettings(Box::new(settings))); } }, "Remove" }
@@ -174,10 +174,10 @@ fn ProgramDirectories() -> Element {
         CardHeader { CardTitle { "Command programs" } CardSubtitle { "Directories whose programs sandboxed commands may run, read-only, besides /usr/bin and /bin" } }
         CardBody {
             if directories.is_empty() {
-                p { class: "a206-muted", "None. Add a toolchain or package manager prefix, such as a Homebrew directory, to make its programs available. Its bin directory goes on the command's PATH." }
+                p { class: "fc-u-text-muted", "None. Add a toolchain or package manager prefix, such as a Homebrew directory, to make its programs available. Its bin directory goes on the command's PATH." }
             }
             for directory in directories {
-                div { key: "{directory.display()}", class: "a206-row",
+                div { key: "{directory.display()}", class: "fc-cluster",
                     code { "{directory.display()}" }
                     Button { variant: ButtonVariant::Ghost, onclick: { let directory = directory.clone(); move |_| { let mut settings = state.data.read().settings.clone(); settings.program_directories.retain(|d| *d != directory); dispatch(state, Command::SaveSettings(Box::new(settings))); } }, "Remove" }
                 }
@@ -222,15 +222,15 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
     });
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "{kind.label()}" } CardSubtitle { if kind == CodingBackend::Codex { "Codex app-server · isolated stdio" } else { "Claude Agent SDK · ACP adapter · isolated stdio" } } }
-        CardBody { div { class: "a206-grid",
+        CardBody { div { class: "fc-grid-auto",
             Field { label: rsx! { if kind == CodingBackend::Codex { "Codex executable" } else { "Node executable" } }, Input { value: ReadSignal::from(executable), oninput: move |v| executable.set(v), placeholder: "Absolute executable path" } }
             Field { label: rsx! { "Runtime installation directory" }, hint: rsx! { "Contains the executable, libraries and adapter. Do not select your home, project or private state directory." }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute installation directory" } }
             if kind == CodingBackend::ClaudeAgent {
                 Field { label: rsx! { "Claude Agent ACP entry point" }, Input { value: ReadSignal::from(script), oninput: move |v| script.set(v), placeholder: "Absolute adapter JavaScript path" } }
             }
         }
-        p { class: "a206-muted", if kind == CodingBackend::Codex { "Requires a provider with the Responses API. Uses the exact API-discovered model you select." } else { "Requires the Anthropic Messages API. Uses API-key authentication through the future broker; subscription login is not offered." } }
-        p { class: "a206-muted", "Experimental · macOS isolation only · authenticated dispatch and external delegation remain disabled." }
+        p { class: "fc-u-text-muted", if kind == CodingBackend::Codex { "Requires a provider with the Responses API. Uses the exact API-discovered model you select." } else { "Requires the Anthropic Messages API. Uses API-key authentication through the future broker; subscription login is not offered." } }
+        p { class: "fc-u-text-muted", "Experimental · macOS isolation only · authenticated dispatch and external delegation remain disabled." }
         }
         CardFooter {
             Button { variant: ButtonVariant::Primary, onclick: move |_| {
@@ -284,7 +284,7 @@ fn PresetLibrary() -> Element {
         CardHeader { CardTitle { "Provider library" } CardSubtitle { "{library.effective().len()} visible presets · stored overrides never change existing accounts" } }
         CardBody {
             Checkbox { label: rsx! { "Include bundled providers" }, checked: ReadSignal::from(builtins), onchange: move |include| { let mut settings = state.data.read().settings.clone(); settings.provider_presets.include_builtins = include; dispatch(state, Command::SaveSettings(Box::new(settings))); } }
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 Select { label: name!("Edit provider preset"), value: ReadSignal::from(selected), options, placeholder: "Choose a preset to edit", onchange: move |value| { selected.set(Some(value)); editing.set(true); } }
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| { selected.set(None); generation.set(generation().wrapping_add(1)); editing.set(true); }, "New preset" }
             }
@@ -340,9 +340,9 @@ fn PresetEditor(initial: Option<ProviderPreset>) -> Element {
     let api_value = use_memo(move || Some(api()));
     let reset_id = original.clone();
     let hide_id = original.clone();
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         Divider {}
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             Field { label: rsx! { "Preset ID" }, hint: rsx! { "Stable letters, digits, dots, hyphens or underscores. Reuse a bundled ID to override it." }, Input { value: ReadSignal::from(id), oninput: move |v| id.set(v), placeholder: "Stable identifier" } }
             Field { label: rsx! { "Provider name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
             Field { label: rsx! { "Group" }, Input { value: ReadSignal::from(group), oninput: move |v| group.set(v) } }
@@ -350,7 +350,7 @@ fn PresetEditor(initial: Option<ProviderPreset>) -> Element {
             Field { label: rsx! { "Protocol" }, Select { label: name!("Preset API protocol"), value: ReadSignal::from(api_value), options: ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |v| api.set(v) } }
         }
         Field { label: rsx! { "Setup instructions · no secrets" }, Textarea { rows: "2", value: ReadSignal::from(setup), oninput: move |v| setup.set(v) } }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             Button { variant: ButtonVariant::Primary, onclick: move |_| {
                 let mut settings = state.data.read().settings.clone();
                 let entry = ProviderPreset { id: id().trim().to_owned(), name: name().trim().to_owned(), group: group().trim().to_owned(), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default(), base_url: url().trim().to_owned(), setup: setup() };

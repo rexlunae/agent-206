@@ -61,9 +61,9 @@ pub fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Ele
     let can_add = shown.len() + 1 < Columns::MAX_VISIBLE;
     rsx! {
         if let Some(thread) = thread {
-            div { class: "a206-chat-header a206-row a206-between",
+            div { class: "a206-chat-header fc-cluster fc-cluster--between",
                 strong { "Conversations" }
-                div { class: "a206-row a206-chat-actions",
+                div { class: "fc-cluster a206-chat-actions",
                     if can_add {
                         NativeSelect { class: "a206-split-selector", size: InputSize::Sm, aria_label: "Open another conversation beside this one", value: String::new(),
                             onchange: {
@@ -437,7 +437,7 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
         Availability::Enabled
     };
     rsx! { Card { as_: CardTag::Div, class: "a206-conversation", aria_label: "Conversation",
-        div { class: "a206-pane-title a206-row a206-between", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
+        div { class: "a206-pane-title fc-cluster fc-cluster--between", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
         div { class: "a206-messages",
             if thread.messages.is_empty() {
                 Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
@@ -665,12 +665,12 @@ fn Inspector(thread: Thread) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let id = thread.id;
-    rsx! { aside { class: "a206-inspector a206-stack", aria_label: "Conversation details",
+    rsx! { aside { class: "a206-inspector fc-stack", aria_label: "Conversation details",
         h3 { "Conversation details" }
         ThreadFacts { thread: thread.clone() }
         BackendControls { thread: thread.clone() }
         if thread.backend == CodingBackend::Native {
-            div { key: "{id}", class: "a206-stack",
+            div { key: "{id}", class: "fc-stack",
                 Divider {}
                 crate::budgets::RunBudgets { thread: id }
                 Divider {}
@@ -681,8 +681,8 @@ fn Inspector(thread: Thread) -> Element {
         crate::subagents::Subagents { thread: id }
         Divider {}
         h3 { "Subagent models" }
-        p { class: "a206-muted", "Choose which models this conversation may delegate to." }
-        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { p { class: "a206-number", "Connect a provider to discover models." } }
+        p { class: "fc-u-text-muted", "Choose which models this conversation may delegate to." }
+        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { p { class: "fc-u-mono fc-u-text-muted", "Connect a provider to discover models." } }
         for model in snapshot.catalogs.iter().flat_map(|c| &c.models) {
             SubagentModel { key: "{model.key.provider}:{model.key.model}", thread: id, model: model.clone() }
         }
@@ -757,7 +757,7 @@ fn BackendControls(thread: Thread) -> Element {
         Availability::Enabled
     };
     let grants = thread.grant.capabilities.clone();
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         h3 { "Agent engine" }
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
@@ -765,11 +765,11 @@ fn BackendControls(thread: Thread) -> Element {
         }
         LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: Route::Providers {}.to_string(), "Manage connections" }
         if thread.backend == CodingBackend::Native {
-            p { class: "a206-muted", "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
+            p { class: "fc-u-text-muted", "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
         } else {
-            p { class: "a206-muted", "Project tools are off until you grant them. External subagents and direct network access are disabled." }
+            p { class: "fc-u-text-muted", "Project tools are off until you grant them. External subagents and direct network access are disabled." }
         }
-        if thread.project.is_none() { p { class: "a206-muted", "Open a project coordinator to grant workspace and git tools." } }
+        if thread.project.is_none() { p { class: "fc-u-text-muted", "Open a project coordinator to grant workspace and git tools." } }
         for capability in thread.backend.grantable().iter().copied() {
             BackendGrant { key: "{capability:?}", thread: id, capability }
         }
@@ -898,7 +898,7 @@ fn ThreadFacts(thread: Thread) -> Element {
         p { class: "a206-fact-note", {totals_note(if has_subagents { &family } else { total })} }
         div { class: "a206-permissions",
             strong { "Tool permissions" }
-            if thread.grant.capabilities.is_empty() { span { class: "a206-muted", "None granted" } }
+            if thread.grant.capabilities.is_empty() { span { class: "fc-u-text-muted", "None granted" } }
             for grant in &thread.grant.capabilities { Badge { "{grant:?}" } }
         }
     } }
@@ -973,14 +973,14 @@ fn ThreadPlan(thread: Thread) -> Element {
         .count();
     let total = thread.plan.len();
     rsx! { Card { as_: CardTag::Section, class: "a206-plan", aria_label: "Plan",
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             strong { "Plan" }
-            span { class: "a206-muted", {format!("{done} of {total} done")} }
+            span { class: "fc-u-text-muted", {format!("{done} of {total} done")} }
         }
         Progress { label: name!("Plan steps done"), value: ProgressValue::Of { value: done as f64, max: total as f64 } }
         ol { class: "a206-plan-steps",
             for (index, step) in thread.plan.iter().enumerate() {
-                li { key: "{index}", class: "a206-row",
+                li { key: "{index}", class: "fc-cluster",
                     Badge { tone: match step.status { PlanStatus::Done => BadgeTone::Success, PlanStatus::InProgress => BadgeTone::Accent, PlanStatus::Pending => BadgeTone::Neutral },
                         if step.status == PlanStatus::Done { Icon { name: IconName::Check, size: IconSize::Sm } }
                         "{step.status.label()}"
@@ -1008,10 +1008,10 @@ fn ContextControls(thread: Thread) -> Element {
     } else {
         Availability::Disabled
     };
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         strong { "Context" }
         if native {
-            p { class: "a206-muted",
+            p { class: "fc-u-text-muted",
                 {format!("Earlier messages are summarized automatically when a request uses more than {}% of the context limit the model's API reports. With no reported limit, only you can compact.", a206_core::COMPACTION_THRESHOLD_PERCENT)}
             }
             p { class: "a206-fact-note", {format!("{summaries} summaries in this conversation")} }
@@ -1023,16 +1023,16 @@ fn ContextControls(thread: Thread) -> Element {
         }
         strong { "Project instructions" }
         if thread.instructions.is_empty() {
-            span { class: "a206-muted", "None loaded by the latest run" }
+            span { class: "fc-u-text-muted", "None loaded by the latest run" }
         }
         for file in &thread.instructions {
-            div { key: "{file.path}", class: "a206-row",
+            div { key: "{file.path}", class: "fc-cluster",
                 Badge { tone: match file.status { InstructionStatus::Included => BadgeTone::Success, InstructionStatus::Truncated => BadgeTone::Warning, InstructionStatus::Skipped => BadgeTone::Neutral },
                     {match file.status { InstructionStatus::Included => "Included", InstructionStatus::Truncated => "Truncated", InstructionStatus::Skipped => "Skipped" }}
                 }
                 span { "{file.path}" }
-                span { class: "a206-muted", {format!("{} bytes", file.bytes)} }
-                if let Some(report) = &file.error { span { class: "a206-muted", "{report.message}" } }
+                span { class: "fc-u-text-muted", {format!("{} bytes", file.bytes)} }
+                if let Some(report) = &file.error { span { class: "fc-u-text-muted", "{report.message}" } }
             }
         }
     } }
