@@ -78,6 +78,12 @@ pub(crate) async fn call(command: Command) -> Result<Reply, ErrorReport> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn controller() -> Result<a206_runtime::control::GatewayController, ErrorReport> {
+    if crate::state::gateway_stand_in() {
+        return Err(ErrorReport::new(
+            ErrorKind::Unavailable,
+            "a test's snapshot stands in for the gateway",
+        ));
+    }
     CLIENT
         .lock()
         .map_err(|_| ErrorReport::new(ErrorKind::Internal, "connection lock poisoned"))?

@@ -1,7 +1,7 @@
 //! The details beside a conversation: usage, engine and grants, context,
 //! budgets and delegation. The composer's details popover shows the parts
 //! that split view, which has no inspector, still needs.
-use crate::{State, dispatch, use_thread};
+use crate::{State, dispatch, use_snapshot, use_thread};
 use a206_core::{
     Capability, CodingBackend, Command, InstructionStatus, ModelInfo, RunState, Thread,
 };
@@ -13,8 +13,7 @@ pub(super) use facts::ThreadFacts;
 
 #[component]
 pub(super) fn Inspector(thread: Thread) -> Element {
-    let state = use_context::<State>();
-    let snapshot = state.data.read();
+    let models = use_snapshot(|snapshot| snapshot.models().cloned().collect::<Vec<_>>());
     let id = thread.id;
     rsx! { Stack { tag: HtmlTag::Aside, class: "a206-inspector", aria_label: "Conversation details",
         h3 { "Conversation details" }
@@ -33,8 +32,8 @@ pub(super) fn Inspector(thread: Thread) -> Element {
         Divider {}
         h3 { "Subagent models" }
         Text { tone: TextTone::Muted, "Choose which models this conversation may delegate to." }
-        if snapshot.models().next().is_none() { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
-        for model in snapshot.models() {
+        if models.read().is_empty() { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
+        for model in models.read().iter() {
             SubagentModel { key: "{model.key.provider}:{model.key.model}", thread: id, model: model.clone() }
         }
         if !thread.subagent_models.is_empty() {
@@ -48,12 +47,13 @@ pub(super) fn Inspector(thread: Thread) -> Element {
 #[component]
 fn SubagentModel(thread: Uuid, model: ModelInfo) -> Element {
     let state = use_context::<State>();
-    let provider = state
-        .data
-        .read()
-        .provider(model.key.provider)
-        .map(|p| p.label.clone())
-        .unwrap_or_else(|| "Unavailable connection".into());
+    let connection = model.key.provider;
+    let provider = use_snapshot(move |snapshot| {
+        snapshot
+            .provider(connection)
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| "Unavailable connection".into())
+    })();
     let observed = model.key.clone();
     let checked = use_thread(thread, move |t| t.subagent_models.contains(&observed));
     let checked = use_memo(move || check_state(checked().unwrap_or(false)));
@@ -72,20 +72,17 @@ pub(super) fn BackendControls(thread: Thread) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
     let selected = use_thread(id, |t| t.backend.label().to_owned());
-    let options = CodingBackend::ALL
-        .into_iter()
-        .filter(|kind| {
-            *kind == CodingBackend::Native
-                || state
-                    .data
-                    .read()
-                    .settings
-                    .backends
-                    .iter()
-                    .any(|b| b.kind == *kind)
-        })
-        .map(|kind| SelectChoice::new(kind.label(), kind.label()))
-        .collect();
+    // Native, and each external backend the settings configure.
+    let options = use_snapshot(|snapshot| {
+        CodingBackend::ALL
+            .into_iter()
+            .filter(|kind| {
+                *kind == CodingBackend::Native
+                    || snapshot.settings.backends.iter().any(|b| b.kind == *kind)
+            })
+            .map(|kind| SelectChoice::new(kind.label(), kind.label()))
+            .collect::<Vec<_>>()
+    })();
     let availability = if thread.state == RunState::Running || thread.parent.is_some() {
         Availability::Disabled
     } else {
@@ -152,12 +149,13 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     let state = use_context::<State>();
     let granted = use_thread(thread, move |t| t.grant.capabilities.contains(&capability));
     let checked = use_memo(move || check_state(granted().unwrap_or(false)));
-    let enabled = state.data.read().thread(thread).is_some_and(|t| {
+    let enabled = use_thread(thread, move |t| {
         (t.project.is_some() || capability == Capability::Network)
             && t.parent.is_none()
             && t.state != RunState::Running
             && t.mode.ceiling().contains(&capability)
-    });
+    })()
+    .unwrap_or(false);
     let label = capability.label();
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: if enabled { Availability::Enabled } else { Availability::Disabled }, onchange: move |allowed| {
         let current = state.data.read().thread(thread).map(|t| (t.backend, t.grant.capabilities.clone()));
@@ -173,11 +171,12 @@ pub(super) fn ContextControls(thread: Thread) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
     let native = thread.backend == CodingBackend::Native;
-    let summaries = thread
-        .messages
-        .iter()
-        .filter(|m| m.compaction.is_some())
-        .count();
+    // Read from the snapshot: the parts around a transcript are given the
+    // conversation without its messages.
+    let summaries = use_thread(id, |t| {
+        t.messages.iter().filter(|m| m.compaction.is_some()).count()
+    })()
+    .unwrap_or_default();
     let availability = if native && thread.state != RunState::Running && thread.model.is_some() {
         Availability::Enabled
     } else {

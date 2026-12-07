@@ -3,6 +3,7 @@
 use crate::{
     State, dispatch,
     route::{Columns, Route},
+    use_snapshot, without_messages,
 };
 use a206_core::{Catalog, Command, ImageAttachment, ModelInfo, Snapshot, TextAttachment, Thread};
 use dioxus::dioxus_core::current_scope_id;
@@ -90,13 +91,13 @@ impl<'a> Selected<'a> {
             catalog: key.and_then(|key| snapshot.catalog(key.provider)),
         }
     }
-    /// The share of the model's reported context limit, in percent, that the
-    /// conversation's last request used; unknown without both numbers.
-    pub(crate) fn context_used(&self, thread: &Thread) -> Option<f64> {
-        let limit = self.model.and_then(|m| m.context_limit)?;
-        let used = thread.usage.as_ref().and_then(|u| u.input_tokens)?;
-        (limit > 0).then_some(used as f64 / limit as f64 * 100.0)
-    }
+}
+
+/// The share of a model's reported context `limit`, in percent, that a
+/// request of `used` input tokens took; unknown without both numbers.
+pub(crate) fn context_used(used: Option<u64>, limit: Option<u64>) -> Option<f64> {
+    let (used, limit) = (used?, limit?);
+    (limit > 0).then_some(used as f64 / limit as f64 * 100.0)
 }
 
 /// A byte count in B, KiB or MiB.
@@ -108,25 +109,50 @@ fn size_label(bytes: u64) -> String {
     }
 }
 
+/// The conversations a workspace shows: `id`, and those `split` names beside
+/// it that the snapshot still has, with how many it no longer has.
+#[derive(PartialEq)]
+struct Shown {
+    thread: Option<Thread>,
+    beside: Vec<Thread>,
+    missing: usize,
+}
+
 /// The conversation `id`, with the conversations `split` names beside it
 /// and `message` marked.
 #[component]
 pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
     let state = use_context::<State>();
-    let snapshot = state.data.read();
-    let Some(thread) = snapshot.thread(id).cloned() else {
+    // Only the conversations on screen: a reply streaming into any other
+    // conversation renders nothing here.
+    let shown = use_memo(use_reactive!(|id, split| {
+        let snapshot = state.data.read();
+        let beside = split.as_ref().map(|c| c.beside(id)).unwrap_or_default();
+        let found: Vec<Thread> = beside
+            .iter()
+            .filter_map(|other| snapshot.thread(*other))
+            .cloned()
+            .collect();
+        Shown {
+            thread: snapshot.thread(id).cloned(),
+            missing: beside.len() - found.len(),
+            beside: found,
+        }
+    }));
+    let shown = shown.read();
+    let Shown {
+        thread,
+        beside: shown,
+        missing,
+    } = &*shown;
+    let Some(thread) = thread.clone() else {
         return rsx! { MissingConversation {} };
     };
-    let beside = split.as_ref().map(|c| c.beside(id)).unwrap_or_default();
-    let shown: Vec<Thread> = beside
-        .iter()
-        .filter_map(|other| snapshot.thread(*other))
-        .cloned()
-        .collect();
-    let missing = beside.len() - shown.len();
+    let missing = *missing;
     let shown_ids: Vec<Uuid> = shown.iter().map(|t| t.id).collect();
+    let titles: Vec<(Uuid, String)> = shown.iter().map(|t| (t.id, t.title.clone())).collect();
     rsx! {
-        WorkspaceHeader { thread: thread.clone(), shown: shown.clone() }
+        WorkspaceHeader { id, title: thread.title.clone(), beside: titles }
         if missing > 0 {
             Alert { title: rsx! { if missing == 1 { "A conversation beside this one is unavailable" } else { "{missing} conversations beside this one are unavailable" } },
                 "It may have been removed or belong to another gateway.",
@@ -142,10 +168,10 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
             if shown.is_empty() {
                 Split { key: "inspector:{thread.id}", label: name!("Conversation and inspector"), default_value: 73.0, min: 45.0, max: 85.0,
                     primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
-                    secondary: rsx! { inspector::Inspector { thread } }
+                    secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
                 }
             } else {
-                SideBySide { first: thread, target: message, rest: shown }
+                SideBySide { first: thread, target: message, rest: shown.clone() }
             }
         }
     }
@@ -172,14 +198,22 @@ fn MissingConversation() -> Element {
     } }
 }
 
-/// Adding and closing columns beside `thread`, and renaming it.
+/// Adding and closing columns beside conversation `id`, titled `title`, and
+/// renaming it. `beside` holds the id and title of each column beside it.
 #[component]
-fn WorkspaceHeader(thread: Thread, shown: Vec<Thread>) -> Element {
+fn WorkspaceHeader(id: Uuid, title: String, beside: Vec<(Uuid, String)>) -> Element {
     let state = use_context::<State>();
-    let id = thread.id;
-    let shown_ids: Vec<Uuid> = shown.iter().map(|t| t.id).collect();
-    let can_add = shown.len() + 1 < Columns::MAX_VISIBLE;
-    let snapshot = state.data.read();
+    let shown_ids: Vec<Uuid> = beside.iter().map(|(id, _)| *id).collect();
+    let can_add = beside.len() + 1 < Columns::MAX_VISIBLE;
+    // Every conversation's title, for opening one beside this one.
+    let listed = use_snapshot(|snapshot| {
+        snapshot
+            .threads
+            .iter()
+            .map(|t| (t.id, t.title.clone()))
+            .collect::<Vec<_>>()
+    });
+    let listed = listed.read();
     rsx! { Cluster { justify: ClusterJustify::Between, class: "a206-chat-header",
         strong { "Conversations" }
         Cluster { class: "a206-chat-actions",
@@ -195,18 +229,18 @@ fn WorkspaceHeader(thread: Thread, shown: Vec<Thread>) -> Element {
                             }
                         }
                     },
-                    option { value: "", selected: true, if shown.is_empty() { "Split view…" } else { "Add a column…" } }
-                    for other in snapshot.threads.iter().filter(|t| t.id != id && !shown_ids.contains(&t.id)) { option { value: "{other.id}", "{other.title}" } }
+                    option { value: "", selected: true, if beside.is_empty() { "Split view…" } else { "Add a column…" } }
+                    for (other, other_title) in listed.iter().filter(|(other, _)| *other != id && !shown_ids.contains(other)) { option { value: "{other}", "{other_title}" } }
                 }
             }
-            for other in shown.iter() {
-                LinkButton { key: "{other.id}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                    href: columns(id, shown_ids.iter().copied().filter(|shown| *shown != other.id).collect()).to_string(),
-                    "Close {other.title}"
+            for (other, other_title) in beside.iter() {
+                LinkButton { key: "{other}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                    href: columns(id, shown_ids.iter().copied().filter(|shown| shown != other).collect()).to_string(),
+                    "Close {other_title}"
                 }
             }
             // Keyed so a new title remounts the field; a key must open its block.
-            for title in [thread.title.clone()] {
+            for title in [title.clone()] {
                 RenameTitle { key: "{id}:{title}", id, initial: title }
             }
         }
@@ -241,7 +275,7 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
     rsx! { Card { as_: CardTag::Div, class: "a206-conversation", aria_label: "Conversation",
         Cluster { justify: ClusterJustify::Between, class: "a206-pane-title", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{thread.mode.label()} · {thread.backend.label()}" } }
         messages::Transcript { thread: thread.clone(), target, running }
-        composer::Composer { thread, submitting, steering }
+        composer::Composer { thread: without_messages(&thread), submitting, steering }
     } }
 }
 

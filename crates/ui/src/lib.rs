@@ -29,6 +29,8 @@ mod profiles;
 mod prompts;
 #[cfg(test)]
 mod readable_tests;
+#[cfg(test)]
+mod render_counter;
 mod route;
 mod running;
 mod schedules;
@@ -43,6 +45,8 @@ mod sign_in;
 mod skills;
 mod slash;
 mod state;
+#[cfg(test)]
+mod streaming_tests;
 mod subagents;
 mod teams;
 mod tools;
@@ -68,7 +72,9 @@ use route::Route;
 pub(crate) use shell::{PageFrame, PageIcon, Shell};
 #[cfg(test)]
 pub(crate) use state::Preloaded;
-pub(crate) use state::{State, empty_snapshot, use_thread};
+pub(crate) use state::{
+    State, empty_snapshot, use_snapshot, use_thread, use_thread_with, without_messages,
+};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use web_client::{
     captured, forget_web_session, store_web_session, web_post, web_request, web_session,

@@ -266,6 +266,23 @@ pub(crate) fn opens(event: &KeyboardEvent) -> bool {
         && !modifiers.shift()
 }
 
+/// Everything the palette offers on `route`, read from the snapshot only while
+/// the palette is open. A closed palette keeps what it offered last, which its
+/// closing transition still shows, and renders nothing as the snapshot changes
+/// behind it.
+fn use_offered(open: Signal<bool>, route: Route) -> Memo<Vec<Entry>> {
+    let state = use_context::<State>();
+    let mut last = use_hook(|| CopyValue::new(Vec::new()));
+    use_memo(use_reactive!(|route| {
+        if !open() {
+            return last.peek().clone();
+        }
+        let offered = entries(&state.data.read(), &route, state.ready());
+        last.set(offered.clone());
+        offered
+    }))
+}
+
 #[component]
 pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
     let state = use_context::<State>();
@@ -273,8 +290,7 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
     let mut selected = use_signal(|| 0usize);
     let list = use_id();
     let status = use_id();
-    let can_create = state.ready();
-    let shown = filter(entries(&state.data.read(), &route, can_create), &query());
+    let shown = filter(use_offered(open, route)(), &query());
     let count = shown.len();
     let current = selected().min(count.saturating_sub(1));
     let mut close = move || {
@@ -282,10 +298,12 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
         query.set(String::new());
         selected.set(0);
     };
-    let mut choose = move |action: Action| {
+    // One handler for every render, so moving the highlight renders only the
+    // two rows whose highlight changed.
+    let choose = use_callback(move |action: Action| {
         close();
         run(state, action);
-    };
+    });
     let highlighted = shown.get(current).map(|entry| entry.title.clone());
     let first = shown.get(current).map(|entry| entry.action.clone());
     rsx! {
@@ -299,7 +317,7 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
                         Keyed::Highlight(index) => { event.prevent_default(); selected.set(index); }
                         Keyed::Run => {
                             event.prevent_default();
-                            if let Some(action) = first.clone() { choose(action); }
+                            if let Some(action) = first.clone() { choose.call(action); }
                         }
                         Keyed::Pass => {}
                     },
@@ -605,6 +623,76 @@ mod tests {
         use_context_provider(|| state);
         let open = use_signal(|| true);
         rsx! { CommandPalette { open, route: Route::Workspace {} } }
+    }
+
+    /// Whether the palette is open, and the snapshot it reads; a test
+    /// changes both.
+    #[derive(Clone)]
+    struct Controls {
+        open: Signal<bool>,
+        data: Signal<Snapshot>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    enum ControlledRoute {
+        #[route("/")]
+        Controlled {},
+    }
+    #[component]
+    fn Controlled() -> Element {
+        let controls = use_context::<Controls>();
+        let mut state = crate::route::tests::loaded_state(controls.data.peek().clone());
+        state.data = controls.data;
+        use_context_provider(|| state);
+        rsx! { CommandPalette { open: controls.open, route: Route::Workspace {} } }
+    }
+
+    #[test]
+    fn a_closed_palette_renders_nothing_as_conversations_change_and_opens_on_the_current_ones() {
+        use dioxus::core::NoOpMutations;
+        use dioxus::history::{History, MemoryHistory};
+        use std::rc::Rc;
+        crate::route::tests::configured();
+        fn app() -> Element {
+            rsx! { Router::<ControlledRoute> {} }
+        }
+        let first = thread(Mode::Chat);
+        let mut dom = VirtualDom::new(app);
+        let controls = dom.in_scope(ScopeId::ROOT, || Controls {
+            open: Signal::new(false),
+            data: Signal::new(snapshot(vec![first.clone()])),
+        });
+        dom.provide_root_context(controls.clone());
+        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+        dom.rebuild_in_place();
+        // While it is closed, one conversation is renamed and another starts.
+        let mut renamed = first.clone();
+        renamed.title = format!("renamed-{}", Uuid::new_v4().simple());
+        let added = thread(Mode::Code);
+        let changed = snapshot(vec![renamed.clone(), added.clone()]);
+        let rendered = crate::render_counter::renders_during(|| {
+            dom.in_scope(ScopeId::ROOT, || {
+                let mut data = controls.data;
+                data.set(changed);
+            });
+            dom.render_immediate(&mut NoOpMutations);
+        });
+        assert!(
+            !rendered
+                .iter()
+                .any(|name| name == "CommandPalette" || name == "PaletteRow"),
+            "{rendered:?}"
+        );
+        // Opened, it offers them as they are now.
+        dom.in_scope(ScopeId::ROOT, || {
+            let mut open = controls.open;
+            open.set(true);
+        });
+        dom.render_immediate(&mut NoOpMutations);
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains(&renamed.title), "{html}");
+        assert!(html.contains(&added.title), "{html}");
+        assert!(!html.contains(&first.title), "{html}");
     }
 
     #[test]

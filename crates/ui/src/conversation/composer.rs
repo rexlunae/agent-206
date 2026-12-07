@@ -160,9 +160,13 @@ pub(super) fn Composer(
             });
         }
     });
-    let image_input = Selected::of(&state.data.read(), &thread)
-        .model
-        .and_then(|m| m.image_input);
+    // Whether the conversation's model takes images, as its catalog lists it.
+    let image_input = crate::use_thread_with(id, |thread, snapshot| {
+        Selected::of(snapshot, thread)
+            .model
+            .and_then(|m| m.image_input)
+    })()
+    .flatten();
     let details = use_id();
     rsx! { div { class: "a206-composer",
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
@@ -292,10 +296,13 @@ fn RunSettings(thread: Thread, running: bool) -> Element {
     let mode_value = crate::use_thread(id, |t| t.mode.label().to_owned());
     // An unset effort shows as the "Auto effort" choice.
     let effort_value = crate::use_thread(id, |t| t.effort.clone().unwrap_or_default());
-    let efforts = Selected::of(&state.data.read(), &thread)
-        .model
-        .map(|m| m.reasoning_efforts.clone())
-        .unwrap_or_default();
+    let efforts = crate::use_thread_with(id, |thread, snapshot| {
+        Selected::of(snapshot, thread)
+            .model
+            .map(|m| m.reasoning_efforts.clone())
+            .unwrap_or_default()
+    })()
+    .unwrap_or_default();
     let effort_options: Vec<_> = if efforts.is_empty() {
         vec![]
     } else {
