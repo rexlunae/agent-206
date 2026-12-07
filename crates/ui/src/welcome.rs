@@ -656,30 +656,11 @@ mod tests {
         assert!(step.detail.contains("Changed since"), "{}", step.detail);
     }
 
-    #[derive(Clone, Debug, PartialEq, Routable)]
-    enum PageRoute {
-        #[route("/")]
-        Page {},
-    }
-    #[component]
-    fn Page() -> Element {
-        let state = crate::route::tests::loaded_state(crate::empty_snapshot());
-        use_context_provider(|| state);
-        rsx! { Welcome {} }
-    }
-
     #[test]
     fn the_page_shows_the_checklist_vault_card_and_first_conversation() {
-        use dioxus::history::{History, MemoryHistory};
-        use std::rc::Rc;
         crate::route::tests::configured();
-        fn app() -> Element {
-            rsx! { Router::<PageRoute> {} }
-        }
-        let mut dom = VirtualDom::new(app);
-        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html =
+            crate::route::tests::render_page(crate::empty_snapshot(), || rsx! { Welcome {} });
         assert!(html.contains("Setup checklist"), "{html}");
         // Nothing has reported yet, so nothing is counted as done.
         assert!(html.contains("0 of 7 done"), "{html}");

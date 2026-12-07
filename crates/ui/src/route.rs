@@ -617,6 +617,41 @@ pub(crate) mod tests {
         assert!(!html.contains("All settings"), "{html}");
     }
 
+    /// What a [`render_page`] test renders.
+    #[derive(Clone)]
+    struct PageUnderTest(std::rc::Rc<dyn Fn() -> Element>);
+
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    enum PageRoute {
+        #[route("/")]
+        TestPage {},
+    }
+
+    #[component]
+    fn TestPage() -> Element {
+        let state = loaded_state(use_context::<a206_core::Snapshot>());
+        use_context_provider(|| state);
+        (use_context::<PageUnderTest>().0)()
+    }
+
+    /// Render `page` once, under a router and loaded state showing `snapshot`.
+    pub(crate) fn render_page(
+        snapshot: a206_core::Snapshot,
+        page: impl Fn() -> Element + 'static,
+    ) -> String {
+        use dioxus::history::{History, MemoryHistory};
+        use std::rc::Rc;
+        fn app() -> Element {
+            rsx! { Router::<PageRoute> {} }
+        }
+        let mut dom = VirtualDom::new(app);
+        dom.provide_root_context(snapshot);
+        dom.provide_root_context(PageUnderTest(Rc::new(page)));
+        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
     /// Loaded, connected client state showing `snapshot`.
     pub(crate) fn loaded_state(snapshot: a206_core::Snapshot) -> crate::State {
         crate::State {

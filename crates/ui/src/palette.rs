@@ -611,16 +611,8 @@ mod tests {
         assert_eq!(keyed(&Key::Tab, false, 3, 1), Keyed::Pass);
     }
 
-    #[derive(Clone, Debug, PartialEq, Routable)]
-    enum PageRoute {
-        #[route("/")]
-        Page {},
-    }
     #[component]
-    fn Page() -> Element {
-        let snapshot = use_context::<Snapshot>();
-        let state = crate::route::tests::loaded_state(snapshot);
-        use_context_provider(|| state);
+    fn OpenPalette() -> Element {
         let open = use_signal(|| true);
         rsx! { CommandPalette { open, route: Route::Workspace {} } }
     }
@@ -697,18 +689,12 @@ mod tests {
 
     #[test]
     fn the_open_palette_lists_matches_and_names_the_one_enter_runs() {
-        use dioxus::history::{History, MemoryHistory};
-        use std::rc::Rc;
         crate::route::tests::configured();
-        fn app() -> Element {
-            rsx! { Router::<PageRoute> {} }
-        }
         let conversation = thread(Mode::Chat);
-        let mut dom = VirtualDom::new(app);
-        dom.provide_root_context(snapshot(vec![conversation.clone()]));
-        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = crate::route::tests::render_page(
+            snapshot(vec![conversation.clone()]),
+            || rsx! { OpenPalette {} },
+        );
         assert!(html.contains("Go to or run"), "{html}");
         assert!(html.contains("Enter chooses New conversation"), "{html}");
         assert!(html.contains(&conversation.title), "{html}");

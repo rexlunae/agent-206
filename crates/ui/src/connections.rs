@@ -173,34 +173,18 @@ pub(crate) fn ConnectionEditor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[derive(Clone, Debug, PartialEq, Routable)]
-    enum FixtureRoute {
-        #[route("/")]
-        Page {},
-    }
     #[component]
     fn Page() -> Element {
-        let snapshot = use_context::<a206_core::Snapshot>();
-        let state = crate::route::tests::loaded_state(snapshot.clone());
-        use_context_provider(|| state);
+        let snapshot = use_context::<crate::State>().data.read().clone();
         let provider = snapshot.settings.providers[0].id;
         rsx! { ConnectionEditor { initial: snapshot.settings, provider, onclose: |_| {} } }
     }
     #[test]
     fn account_edits_are_in_a_dialog_with_cancel_and_saved_value_recovery() {
-        use dioxus::history::{History, MemoryHistory};
-        use std::rc::Rc;
-        fn app() -> Element {
-            rsx! { Router::<FixtureRoute> {} }
-        }
         let (settings, _) = fixture();
         let mut snapshot = crate::empty_snapshot();
         snapshot.settings = settings;
-        let mut dom = VirtualDom::new(app);
-        dom.provide_root_context(snapshot);
-        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = crate::route::tests::render_page(snapshot, || rsx! { Page {} });
         let dialog = html
             .split("<dialog")
             .find(|dialog| dialog.contains("aria-label=\"Close connection editor\""))
