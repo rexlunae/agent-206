@@ -67,13 +67,13 @@ pub(crate) fn AgentProfilesCard() -> Element {
         CardBody {
             if let Some(report) = failure() { ErrorNotice { report, title: "Agent profiles unavailable".to_string(), dismiss: move |_| failure.set(None) } }
             if listed.profiles.is_empty() && listed.problems.is_empty() && editing().is_none() {
-                p { class: "a206-muted", "No profiles yet. Create one here to make a reusable, permission-narrowing preset for delegated conversations." }
+                p { class: "fc-u-text-muted", "No profiles yet. Create one here to make a reusable, permission-narrowing preset for delegated conversations." }
             }
             for profile in &listed.profiles {
-                div { key: "{profile.id}", class: "a206-stack",
-                    div { class: "a206-row", strong { "{profile.name}" } code { "{profile.id}" } }
-                    if let Some(description) = &profile.description { p { class: "a206-muted", "{description}" } }
-                    div { class: "a206-row",
+                div { key: "{profile.id}", class: "fc-stack",
+                    div { class: "fc-cluster", strong { "{profile.name}" } code { "{profile.id}" } }
+                    if let Some(description) = &profile.description { p { class: "fc-u-text-muted", "{description}" } }
+                    div { class: "fc-cluster",
                         Badge { tone: BadgeTone::Accent, {profile.mode.map(|m| m.label()).unwrap_or("Any mode")} }
                         Badge { {match (&profile.model, &profile.connection) {
                             (Some(model), Some(connection)) => format!("{model} on {connection}"),
@@ -203,9 +203,9 @@ fn ProfileEditor(
         CardBody {
             if let Some(report) = failure() {
                 ErrorNotice { report, title: "Profile was not saved".to_string() }
-                p { class: "a206-muted", "If this is a conflict, refresh the list and reopen the latest version before editing." }
+                p { class: "fc-u-text-muted", "If this is a conflict, refresh the list and reopen the latest version before editing." }
             }
-            div { class: "a206-grid",
+            div { class: "fc-grid-auto",
                 if creating {
                     Field { label: rsx! { "Profile ID" }, hint: rsx! { "Lowercase letters, digits, hyphens and underscores; used in team references." },
                         Input { value: ReadSignal::from(id), oninput: move |value| id.set(value), placeholder: "e.g. reviewer" }
@@ -229,12 +229,12 @@ fn ProfileEditor(
                     Input { value: ReadSignal::from(connection), oninput: move |value| connection.set(value), placeholder: "Optional connection name" }
                 }
             }
-            div { class: "a206-stack",
+            div { class: "fc-stack",
                 Checkbox { label: rsx! { "Limit this profile's capabilities" }, checked: ReadSignal::from(limit_checked),
                     onchange: move |value| limit_capabilities.set(value) }
-                p { class: "a206-muted", "When unchecked, the profile adds no capability limit; the parent's grant and the selected mode still apply. When checked, only the selected capabilities may be passed through." }
+                p { class: "fc-u-text-muted", "When unchecked, the profile adds no capability limit; the parent's grant and the selected mode still apply. When checked, only the selected capabilities may be passed through." }
                 if limit_capabilities() {
-                    div { class: "a206-grid",
+                    div { class: "fc-grid-auto",
                         for capability in capability_options.iter().copied() {
                             CapabilityToggle { key: "{capability:?}", capability,
                                 selected: capabilities().contains(&capability),
@@ -252,7 +252,7 @@ fn ProfileEditor(
                 Textarea { value: ReadSignal::from(instructions), oninput: move |value| instructions.set(value), rows: "5" }
             }
             if invalid {
-                p { class: "a206-muted", "Check the profile ID, required name, field length limits and model/connection pairing before saving." }
+                p { class: "fc-u-text-muted", "Check the profile ID, required name, field length limits and model/connection pairing before saving." }
             }
         }
         CardFooter {
@@ -361,7 +361,7 @@ pub(crate) fn Delegate(thread: Uuid) -> Element {
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Delegated task".into());
     let id = selected_id;
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         if let Some(report) = failure() { ErrorNotice { report, title: "Agent profiles unavailable".to_string(), dismiss: move |_| failure.set(None) } }
         if let Some(report) = selection_failure { ErrorNotice { report, title: "Selected profile unavailable".to_string() } }
         if !listed.profiles.is_empty() || id.is_some() {
@@ -371,7 +371,7 @@ pub(crate) fn Delegate(thread: Uuid) -> Element {
             }
         }
         if profile.is_some() && request.is_none() {
-            p { class: "a206-muted", "This profile must match exactly one permitted model connection. Check its model and connection settings." }
+            p { class: "fc-u-text-muted", "This profile must match exactly one permitted model connection. Check its model and connection settings." }
         }
         Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, disabled: request.is_none(), onclick: move |_| {
             if let Some((mode, model)) = request.clone() {
