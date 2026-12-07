@@ -591,6 +591,10 @@ pub fn App() -> Element {
     }
 }
 
+fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
+    !appearance_open && !appearance_page
+}
+
 /// Persistent route layout: navigation does not restart the gateway connection or polling.
 #[component]
 fn Shell() -> Element {
@@ -681,6 +685,7 @@ fn Shell() -> Element {
     let signing_in = false;
     let mut palette = use_signal(|| false);
     let route = use_route::<Route>();
+    let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup();
     appearance_navigation::use_open_pending(navigable);
@@ -715,7 +720,9 @@ fn Shell() -> Element {
             onkeydown: move |event: KeyboardEvent| {
                 if navigable && palette::opens(&event) {
                     event.prevent_default();
-                    if !*state.appearance.peek() { palette.set(true); }
+                    if can_open_palette(appearance_page, *state.appearance.peek()) {
+                        palette.set(true);
+                    }
                 }
             },
             Header { palette, navigable }
@@ -858,4 +865,16 @@ pub(crate) fn PageFrame(
 #[component]
 pub(crate) fn PageIcon(name: IconName) -> Element {
     rsx! { span { class: "a206-page-icon", Icon { name, size: IconSize::Lg } } }
+}
+
+#[cfg(test)]
+mod palette_shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn palette_shortcut_stays_closed_on_the_legacy_appearance_route() {
+        assert!(!can_open_palette(true, false));
+        assert!(!can_open_palette(false, true));
+        assert!(can_open_palette(false, false));
+    }
 }
