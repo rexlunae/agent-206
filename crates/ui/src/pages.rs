@@ -225,7 +225,7 @@ pub fn Joshua() -> Element {
     let mut service_status =
         use_signal(|| "Check status to inspect the managed process.".to_owned());
     rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Joshua", description: "Run a model from ~/models locally or over SSH.", settings_child: true,
-        Card { CardHeader { CardTitle { "Managed inference" } } CardBody { div { class: "a206-grid",
+        Card { CardHeader { CardTitle { "Managed inference" } } CardBody { GridAuto {
             Field { label: rsx! { "Connection name" }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
             Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
             Field { label: rsx! { "API port" }, Input { value: ReadSignal::from(port), oninput: move |v| port.set(v), r#type: InputType::Number } }
