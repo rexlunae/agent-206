@@ -60,6 +60,7 @@ fn ExtensionSwitch(extension: String, capability: Option<Capability>) -> Element
 
 #[component]
 pub(super) fn ExtensionCard(plugin: PluginSummary, onopen: EventHandler<Open>) -> Element {
+    let state = use_context::<State>();
     let mut confirm = use_signal(|| false);
     let id = plugin.id.clone();
     let enabled = plugin.enabled;
@@ -90,7 +91,10 @@ pub(super) fn ExtensionCard(plugin: PluginSummary, onopen: EventHandler<Open>) -
             if plugin.source != PluginSource::Bundled { AuditFindings { report: a206_audit::plugin(&plugin) } }
         }
         if confirm() {
-            CardBody { ConfirmUninstall { id: id.clone(), name: plugin.name.clone(), confirm } }
+            CardBody { ConfirmUninstall { name: plugin.name.clone(), confirm,
+                // Dispatched from the card, which stays mounted: a task the
+                // prompt spawned would be dropped as the prompt closes.
+                onconfirm: { let id = id.clone(); move |()| { confirm.set(false); dispatch(state, Command::UninstallExtension { extension: id.clone() }); } } } }
         }
         CardFooter {
             if matches!(plugin.source, PluginSource::Installed { .. }) {
@@ -108,13 +112,13 @@ pub(super) fn ExtensionCard(plugin: PluginSummary, onopen: EventHandler<Open>) -
     } }
 }
 
-/// Uninstalling removes the package and its data, so it asks first.
+/// Uninstalling removes the package and its data, so it asks first. The card
+/// runs `onconfirm`, since this prompt is gone before a task it started runs.
 #[component]
-fn ConfirmUninstall(id: String, name: String, confirm: Signal<bool>) -> Element {
-    let state = use_context::<State>();
+fn ConfirmUninstall(name: String, confirm: Signal<bool>, onconfirm: EventHandler<()>) -> Element {
     let mut confirm = confirm;
     rsx! { Alert { title: rsx! { "Uninstall {name}?" }, "Its package and everything it stored are removed. Installing it again starts disabled, with nothing granted.",
-        Button { variant: ButtonVariant::Danger, onclick: move |_| { confirm.set(false); dispatch(state, Command::UninstallExtension { extension: id.clone() }); }, "Confirm uninstall" }
+        Button { variant: ButtonVariant::Danger, onclick: move |_| onconfirm.call(()), "Confirm uninstall" }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| confirm.set(false), "Keep it" }
     } }
 }
