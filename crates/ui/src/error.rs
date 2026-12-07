@@ -40,7 +40,7 @@ pub(crate) fn ErrorNotice(
                         }
                     }
                     if let Some(id) = report.correlation {
-                        p { class: "a206-muted", "Reference {id} (matches the log entry)" }
+                        p { class: "fc-u-text-muted", "Reference {id} (matches the log entry)" }
                     }
                 }
             }) },

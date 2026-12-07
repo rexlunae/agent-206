@@ -39,6 +39,167 @@ async fn run(gateway: &Gateway, command: Command) -> Reply {
         .await
         .body
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_setup_key_is_persisted_and_used_only_for_its_enabled_destination() {
+    use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
+    use a206_vault_channel::{
+        CREDENTIALS_SCHEMA_VERSION, Reply as VaultReply, Request as VaultRequest, Secret,
+    };
+    use axum::http::HeaderMap;
+
+    let key = Id::new_v4().to_string();
+    let model = Id::new_v4().to_string();
+    let expected_key = key.clone();
+    let expected_model = model.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let origin = format!("http://{address}");
+    let server = tokio::spawn(async move {
+        let router = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let key = expected_key.clone();
+                let model = expected_model.clone();
+                async move {
+                    assert_eq!(
+                        headers.get("authorization").unwrap().to_str().unwrap(),
+                        format!("Bearer {key}")
+                    );
+                    Json(json!({ "data": [{ "id": model }] }))
+                }
+            }),
+        );
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let broker_root = root.clone();
+    let broker_task = tokio::spawn(async move { a206_broker::serve(&broker_root).await.unwrap() });
+    let mut user = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Ok(client) = Client::connect(&root, Role::User).await {
+                break client;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let password = Id::new_v4().to_string();
+    user.call(BrokerRequest::Unlock {
+        password: WireSecret::new(password.clone()),
+        totp: None,
+        create: true,
+    })
+    .await
+    .unwrap();
+
+    let name = Id::new_v4().to_string();
+    let input = VaultRequest::AddApiKey {
+        version: CREDENTIALS_SCHEMA_VERSION,
+        name: name.clone(),
+        label: Id::new_v4().to_string(),
+        destinations: vec![origin.clone()],
+        value: Secret::new(key.clone()),
+    };
+    a206_broker::channel::validate(&input).unwrap();
+    let stored = user.call(a206_broker::channel::request(input)).await;
+    assert!(matches!(
+        a206_broker::channel::reply(Ok(stored.unwrap())),
+        VaultReply::Ok
+    ));
+    let BrokerReply::GatewayPairing { token } =
+        user.call(BrokerRequest::PairGateway).await.unwrap()
+    else {
+        panic!("missing pairing");
+    };
+    let gateway = Gateway::open(&root).unwrap();
+    assert_eq!(
+        run(
+            &gateway,
+            Command::PairBroker {
+                pairing: BrokerPairing::new(token.expose().to_owned()),
+            }
+        )
+        .await,
+        Reply::Ok
+    );
+    let provider = Id::new_v4();
+    let mut settings = Settings::default();
+    settings.providers.push(ProviderConfig {
+        id: provider,
+        label: Id::new_v4().to_string(),
+        base_url: format!("{origin}/v1"),
+        credential: Some(name.clone()),
+        api: ProviderApi::OpenAi,
+    });
+    assert!(!format!("{settings:?}").contains(&key));
+    assert_eq!(
+        run(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let refresh = || Command::RefreshCatalog { provider };
+    let Reply::Catalog(catalog) = run(&gateway, refresh()).await else {
+        panic!("credentialed catalog refresh failed");
+    };
+    assert_eq!(catalog.models[0].key.model, model);
+    assert!(
+        !a206_protocol::encode(&gateway.snapshot().unwrap())
+            .unwrap()
+            .windows(key.len())
+            .any(|bytes| bytes == key.as_bytes())
+    );
+    assert!(
+        !std::fs::read(a206_broker::vault_path(&root))
+            .unwrap()
+            .windows(key.len())
+            .any(|bytes| bytes == key.as_bytes())
+    );
+
+    user.call(BrokerRequest::UpdateCredential {
+        name: name.clone(),
+        policy: None,
+        disabled: Some(true),
+        destinations: None,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(run(&gateway, refresh()).await, Reply::Error(_)));
+    user.call(BrokerRequest::UpdateCredential {
+        name: name.clone(),
+        policy: None,
+        disabled: Some(false),
+        destinations: Some(vec!["https://other.example.invalid".into()]),
+    })
+    .await
+    .unwrap();
+    assert!(matches!(run(&gateway, refresh()).await, Reply::Error(_)));
+    user.call(BrokerRequest::Lock).await.unwrap();
+    user.call(BrokerRequest::Unlock {
+        password: WireSecret::new(password),
+        totp: None,
+        create: false,
+    })
+    .await
+    .unwrap();
+    let BrokerReply::Credentials { typed, .. } =
+        user.call(BrokerRequest::Credentials).await.unwrap()
+    else {
+        panic!("missing credential metadata");
+    };
+    let (_, meta) = typed.iter().find(|(saved, _)| saved == &name).unwrap();
+    assert_eq!(meta.policy, a206_vault::AccessPolicy::WithApproval);
+    assert_eq!(meta.destinations, ["https://other.example.invalid"]);
+    assert!(matches!(run(&gateway, refresh()).await, Reply::Error(_)));
+    user.call(BrokerRequest::Shutdown).await.unwrap();
+    broker_task.await.unwrap();
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test]
 async fn shutdown_cancels_active_inference_and_rejects_new_work() {
     let identity = Id::new_v4();

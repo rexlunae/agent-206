@@ -144,7 +144,7 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                         }
                     }
                     if !(state.loaded)() {
-                        p { class: "a206-muted", "Loading projects and extension permissions…" }
+                        p { class: "fc-u-text-muted", "Loading projects and extension permissions…" }
                     } else if projects.is_empty() {
                         EmptyState {
                             compact: true,
@@ -170,7 +170,7 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                 ErrorNotice { report, title: "Project memory action failed".to_string() }
             }
             if busy() {
-                p { class: "a206-muted", "Working with project memory…" }
+                p { class: "fc-u-text-muted", "Working with project memory…" }
             }
 
             if let Some(plugin) = &memory {
@@ -188,7 +188,7 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                     }
                 }
                 if read_allowed {
-                    div { class: "a206-grid",
+                    div { class: "fc-grid-auto",
                         Card {
                             CardHeader {
                                 CardTitle { "Search notes" }
@@ -276,7 +276,7 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                                     Textarea { value: ReadSignal::from(note), oninput: move |value| note.set(value), placeholder: "Write a concise project fact or decision…" }
                                 }
                                 if !write_allowed {
-                                    p { class: "a206-muted", "Appending also requires the separate Edit project files permission." }
+                                    p { class: "fc-u-text-muted", "Appending also requires the separate Edit project files permission." }
                                 }
                             }
                             CardFooter {

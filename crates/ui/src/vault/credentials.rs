@@ -58,12 +58,14 @@ impl Panel {
             self.finish().await;
         });
     }
-    pub(super) fn add_key(mut self, input: KeyInput) {
+    pub(super) fn add_key(mut self, input: KeyInput, onsaved: Option<EventHandler<String>>) {
         if !self.begin() {
             return;
         }
         self.credential_failure.set(None);
         spawn(async move {
+            let name = input.name.clone();
+            let mut saved = false;
             match self
                 .session()
                 .call(Request::AddApiKey {
@@ -80,6 +82,7 @@ impl Panel {
                     self.notice
                         .set(Some("API key saved. Each agent use requires approval."));
                     self.credential_page.set(None);
+                    saved = true;
                 }
                 Ok(_) => self.credential_failure.set(Some(failure(
                     "vault_add_key",
@@ -98,6 +101,9 @@ impl Panel {
                 }
             }
             self.finish().await;
+            if saved && let Some(onsaved) = onsaved {
+                onsaved.call(name);
+            }
         });
     }
 }
@@ -151,9 +157,16 @@ fn kind(kind: CredentialKind) -> &'static str {
         CredentialKind::Other => "Other",
     }
 }
+fn usable_for_provider(meta: &a206_vault_channel::CredentialMeta, provider: &ProviderKey) -> bool {
+    !meta.disabled
+        && matches!(meta.kind, CredentialKind::ApiKey | CredentialKind::Token)
+        && meta.destinations.contains(&provider.origin)
+}
 #[component]
 pub(super) fn Credentials(
     panel: Panel,
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onselect: Option<EventHandler<String>>,
     onread: EventHandler<Option<String>>,
     onadd: EventHandler<KeyInput>,
     onchange: EventHandler<(String, bool)>,
@@ -199,7 +212,7 @@ pub(super) fn Credentials(
                             rsx! { strong { "{meta.label}" } br {} code { "{name}" } },
                         ),
                         TableCell::text(kind(meta.kind)),
-                        TableCell::rich(name, rsx! { span { class: "a206-policy-identifier", "{policy(&meta.policy)}" } }),
+                        TableCell::rich(name, rsx! { span { class: "fc-u-prewrap fc-u-break-anywhere", "{policy(&meta.policy)}" } }),
                         TableCell::text(if meta.destinations.is_empty() {
                             "No permitted destinations".into()
                         } else {
@@ -207,6 +220,13 @@ pub(super) fn Credentials(
                         }),
                         TableCell::text(if meta.disabled { "Disabled" } else { "Enabled" }),
                         TableCell::rich(name, rsx! {
+                            if provider.as_ref().is_some_and(|p| usable_for_provider(meta, p))
+                                && let Some(onselect) = onselect {
+                                Button { variant: ButtonVariant::Secondary, availability: available.clone(),
+                                    onclick: { let name = name.clone(); move |_| onselect.call(name.clone()) },
+                                    "Use {meta.label} for this connection"
+                                }
+                            }
                             CredentialStateAction {
                                 name: name.clone(), label: meta.label.clone(), disabled: meta.disabled,
                                 busy: changing, onrequest: onchange,
@@ -244,7 +264,7 @@ pub(super) fn Credentials(
             if let Some(page) = &page { Badge { "{page.total}" } }
         }
         CardBody {
-            p { class: "a206-muted", "Values are never displayed. Agent access, destination restrictions and per-use policies all apply." }
+            p { class: "fc-u-text-muted", "Values are never displayed. Agent access, destination restrictions and per-use policies all apply." }
             if let Some(page) = &page {
                 Table { caption: rsx! { "Stored credential policies" }, compact: true, busy,
                     columns: vec![TableColumn::new("Credential").row_header(), TableColumn::new("Kind"), TableColumn::new("Policy"), TableColumn::new("Destinations"), TableColumn::new("Status"), TableColumn::new("Action")], rows,
@@ -253,7 +273,7 @@ pub(super) fn Credentials(
                 if page.legacy_count > 0 { p { "{page.legacy_count} legacy entries are available through the trusted local CLI." } }
             }
             if (panel.key_editor)() {
-                KeyForm { busy, needs_auth: !(panel.status)().is_some_and(|s| s.step_up_active) || (panel.flow)() != Flow::Idle,
+                KeyForm { busy, provider: provider.clone(), needs_auth: !(panel.status)().is_some_and(|s| s.step_up_active) || (panel.flow)() != Flow::Idle,
                     onadd, oncancel: move |_| panel.key_editor.set(false), onauthenticate: move |_| panel.start(Task::AddCredential) }
             }
             if let Some(draft) = editing() {
@@ -300,7 +320,7 @@ fn DeleteConfirmation(
     };
     rsx! {
         h3 { "Delete this credential?" }
-        code { class: "a206-policy-identifier", "{name:?}" }
+        code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" }
         p { "Permanently removes this stored credential and its restrictions. This cannot be undone here. Applications using it may stop working; other credentials and global agent access are unchanged." }
         Button { variant: ButtonVariant::Primary, availability: available.clone(), onclick: move |_| ondelete.call(name.clone()), "Delete credential permanently" }
         Button { variant: ButtonVariant::Ghost, availability: available, onclick: move |_| oncancel.call(()), "Keep credential" }
@@ -375,17 +395,48 @@ fn CredentialStateAction(
     }
 }
 #[component]
+fn SecretInput(mut value: Signal<String>, generation: u64, disabled: bool) -> Element {
+    let id = use_id();
+    let hint = format!("{id}-hint");
+    rsx! {
+        Field { label: rsx! { "API key" }, control: id.clone(), hint: rsx! { "Cleared after every submit. Re-enter it after correcting an error. Saved with approval required for every agent use." },
+            // The toolkit's controlled Input renders its value as an attribute.
+            input { key: "{generation}", class: "fc-input", id: "{id}", aria_describedby: "{hint}", r#type: "password", autocomplete: "off", disabled,
+                oninput: move |event| { let mut buffer = value.write(); buffer.zeroize(); *buffer = event.value(); }
+            }
+        }
+    }
+}
+
+#[component]
 fn KeyForm(
     busy: bool,
     needs_auth: bool,
+    #[props(default)] provider: Option<ProviderKey>,
     onadd: EventHandler<KeyInput>,
     oncancel: EventHandler<()>,
     onauthenticate: EventHandler<()>,
 ) -> Element {
-    let mut name = use_signal(String::new);
-    let mut label = use_signal(String::new);
-    let mut origins = use_signal(String::new);
+    let mut name = use_signal(|| {
+        provider
+            .as_ref()
+            .map(|_| format!("provider-{}", uuid::Uuid::new_v4()))
+            .unwrap_or_default()
+    });
+    let mut label = use_signal(|| {
+        provider
+            .as_ref()
+            .map(|p| format!("{} API key", p.label))
+            .unwrap_or_default()
+    });
+    let mut origins = use_signal(|| {
+        provider
+            .as_ref()
+            .map(|p| p.origin.clone())
+            .unwrap_or_default()
+    });
     let mut value = use_signal(String::new);
+    let mut generation = use_signal(|| 0_u64);
     // Clear the input buffer on cancellation, lock or navigation as well as
     // submission. The form never retains a key for an authentication retry.
     use_drop(move || {
@@ -405,20 +456,26 @@ fn KeyForm(
         && !label.read().trim().is_empty()
         && !value.read().is_empty();
     rsx! {
-        Field { label: rsx! { "Credential name" }, hint: rsx! { "A unique vault identifier. Existing credentials cannot be replaced here." },
-            Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| name.set(v) }
+        if provider.is_none() {
+            Field { label: rsx! { "Credential name" }, hint: rsx! { "A unique vault identifier. Existing credentials cannot be replaced here." },
+                Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| name.set(v) }
+            }
+            Field { label: rsx! { "Label" }, Input { availability: availability.clone(), value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
         }
-        Field { label: rsx! { "Label" }, Input { availability: availability.clone(), value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
-        Field { label: rsx! { "Permitted origins" }, hint: rsx! { "Separate exact HTTPS origins with spaces. No paths or queries. Leave empty to prevent brokered use." },
-            Input { availability: availability.clone(), value: ReadSignal::from(origins), oninput: move |v| origins.set(v) }
+        if let Some(provider) = &provider {
+            p { "Permitted destination: " code { "{provider.origin}" } }
+            p { class: "fc-u-text-muted", "Change access policy or destinations later in Security." }
+        } else {
+            Field { label: rsx! { "Permitted origins" }, hint: rsx! { "Separate exact HTTPS origins with spaces. No paths or queries. Leave empty to prevent brokered use." },
+                Input { availability: availability.clone(), value: ReadSignal::from(origins), oninput: move |v| origins.set(v) }
+            }
         }
-        Field { label: rsx! { "API key" }, hint: rsx! { "Cleared after every submit. Re-enter it after correcting an error. Saved with approval required for every agent use." },
-            Input { availability: availability.clone(), r#type: InputType::Password, value: ReadSignal::from(value), oninput: move |v| { let mut buffer = value.write(); buffer.zeroize(); *buffer = v; }, autocomplete: "off" }
-        }
+        SecretInput { value, generation: generation(), disabled: busy || needs_auth }
         if needs_auth { Button { variant: ButtonVariant::Secondary, availability: if busy { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onauthenticate.call(()), "Authenticate to continue" } }
         Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled },
             onclick: move |_| {
                 let input = KeyInput { name: name(), label: label(), destinations: origins.read().split_whitespace().map(str::to_owned).collect(), value: WireSecret::new(take(value)) };
+                generation += 1;
                 onadd.call(input);
             }, "Save API key" }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| { value.write().zeroize(); oncancel.call(()); }, "Cancel API key" }
@@ -428,6 +485,70 @@ fn KeyForm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_value_is_never_rendered_as_an_attribute() {
+        fn root(secret: String) -> Element {
+            let value = use_signal(|| secret.clone());
+            rsx! { SecretInput { value, generation: 0, disabled: false } }
+        }
+        let secret = uuid::Uuid::new_v4().to_string();
+        let mut dom = VirtualDom::new_with_props(root, secret.clone());
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("type=\"password\""), "{html}");
+        assert!(!html.contains(&secret), "{html}");
+        assert!(!html.contains(" value="), "{html}");
+        assert!(html.contains("aria-describedby="), "{html}");
+    }
+
+    #[test]
+    fn provider_selection_requires_an_enabled_key_bound_to_the_exact_origin() {
+        let provider = ProviderKey {
+            label: uuid::Uuid::new_v4().to_string(),
+            origin: "https://example.invalid".into(),
+        };
+        let mut meta = a206_vault_channel::CredentialMeta {
+            label: uuid::Uuid::new_v4().to_string(),
+            kind: CredentialKind::ApiKey,
+            policy: AccessPolicy::WithApproval,
+            description: None,
+            disabled: false,
+            destinations: vec![provider.origin.clone()],
+        };
+        assert!(usable_for_provider(&meta, &provider));
+        meta.kind = CredentialKind::Token;
+        assert!(usable_for_provider(&meta, &provider));
+        meta.disabled = true;
+        assert!(!usable_for_provider(&meta, &provider));
+        meta.disabled = false;
+        meta.kind = CredentialKind::SecureNote;
+        assert!(!usable_for_provider(&meta, &provider));
+        meta.kind = CredentialKind::ApiKey;
+        meta.destinations = vec!["https://other.example.invalid".into()];
+        assert!(!usable_for_provider(&meta, &provider));
+    }
+
+    #[test]
+    fn provider_key_entry_fixes_destination_and_requires_authentication() {
+        fn root(provider: ProviderKey) -> Element {
+            rsx! { KeyForm { busy: false, needs_auth: true, provider: Some(provider), onadd: move |_| {}, oncancel: move |_| {}, onauthenticate: move |_| {} } }
+        }
+        let origin = "https://example.invalid".to_owned();
+        let mut dom = VirtualDom::new_with_props(
+            root,
+            ProviderKey {
+                label: uuid::Uuid::new_v4().to_string(),
+                origin: origin.clone(),
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains(&origin), "{html}");
+        assert!(html.contains("Authenticate to continue"), "{html}");
+        assert!(!html.contains("Permitted origins"), "{html}");
+        assert!(!html.contains("Credential name"), "{html}");
+        assert!(html.contains(" disabled=true"), "{html}");
+    }
     #[test]
     fn deletion_confirmation_names_exact_target_and_disables_both_actions_while_busy() {
         fn root((name, busy): (String, bool)) -> Element {
