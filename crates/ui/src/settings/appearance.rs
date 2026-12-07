@@ -3,7 +3,7 @@ use crate::State;
 use fc_dioxus::prelude::*;
 
 #[component]
-pub fn Appearance() -> Element {
+pub(crate) fn Appearance() -> Element {
     let state = use_context::<State>();
     // Compatibility for a pre-existing legacy browser history entry. New
     // in-app navigation is intercepted before it creates such an entry.

@@ -33,7 +33,7 @@ pub(crate) fn count(snapshot: &Snapshot) -> usize {
 }
 
 #[component]
-pub fn Inbox() -> Element {
+pub(crate) fn Inbox() -> Element {
     let state = use_context::<State>();
     let connected = (state.connected)();
     let snapshot = state.data.read();

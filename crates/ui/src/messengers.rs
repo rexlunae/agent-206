@@ -20,7 +20,7 @@ use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
 #[component]
-pub fn Messengers() -> Element {
+pub(crate) fn Messengers() -> Element {
     let state = use_context::<State>();
     let now = use_catalog_clock(state)();
     let snapshot = state.data.read();

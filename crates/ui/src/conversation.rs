@@ -111,7 +111,7 @@ fn size_label(bytes: u64) -> String {
 /// The conversation `id`, with the conversations `split` names beside it
 /// and `message` marked.
 #[component]
-pub fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
+pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let Some(thread) = snapshot.thread(id).cloned() else {

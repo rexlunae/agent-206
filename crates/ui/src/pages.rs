@@ -1,11 +1,11 @@
-pub use crate::extensions::Extensions;
+pub(crate) use crate::extensions::Extensions;
 use crate::health::HealthChecks;
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
 use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 #[component]
-pub fn Overview() -> Element {
+pub(crate) fn Overview() -> Element {
     let state = use_context::<State>();
     let now = crate::catalogs::use_catalog_clock(state)();
     let snapshot = state.data.read();
@@ -64,7 +64,7 @@ pub fn Overview() -> Element {
     } } }
 }
 #[component]
-pub fn Conversations() -> Element {
+pub(crate) fn Conversations() -> Element {
     let mut query = use_signal(String::new);
     rsx! { PageFrame { icon: IconName::Sparkles, kicker: "Workspace", title: "Conversations", description: "Find and reopen any conversation, including project coordinators and delegated work.",
         Card {
@@ -108,7 +108,7 @@ fn ConversationList(
     } }
 }
 #[component]
-pub fn Projects() -> Element {
+pub(crate) fn Projects() -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut root = use_signal(String::new);
@@ -130,7 +130,7 @@ pub fn Projects() -> Element {
     } }
 }
 #[component]
-pub fn Downloads() -> Element {
+pub(crate) fn Downloads() -> Element {
     let state = use_context::<State>();
     let mut url = use_signal(String::new);
     let mut name = use_signal(String::new);
@@ -157,7 +157,7 @@ pub fn Downloads() -> Element {
     } }
 }
 #[component]
-pub fn Documents() -> Element {
+pub(crate) fn Documents() -> Element {
     let state = use_context::<State>();
     let mut project = use_signal(String::new);
     let mut path = use_signal(String::new);
@@ -192,7 +192,7 @@ pub fn Documents() -> Element {
     } }
 }
 #[component]
-pub fn Security() -> Element {
+pub(crate) fn Security() -> Element {
     rsx! { PageFrame { icon: IconName::Lock, kicker: "Settings", title: "Security", description: "Manage vault authentication and gateway access.", settings_child: true,
         GridAuto {
             Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
@@ -216,7 +216,7 @@ pub(crate) fn VaultControls() -> Element {
     rsx! { crate::vault::VaultSection {} }
 }
 #[component]
-pub fn Joshua() -> Element {
+pub(crate) fn Joshua() -> Element {
     let mut state = use_context::<State>();
     let mut label = use_signal(String::new);
     let mut model = use_signal(String::new);
@@ -245,7 +245,7 @@ pub fn Joshua() -> Element {
 }
 
 #[component]
-pub fn Gateway() -> Element {
+pub(crate) fn Gateway() -> Element {
     let state = use_context::<State>();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());

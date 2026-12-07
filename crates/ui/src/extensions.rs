@@ -18,7 +18,7 @@ struct Open {
 }
 
 #[component]
-pub fn Extensions() -> Element {
+pub(crate) fn Extensions() -> Element {
     let state = use_context::<State>();
     let project = use_signal(String::new);
     let open = use_signal(|| None::<Open>);

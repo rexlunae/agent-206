@@ -6,7 +6,7 @@ use a206_core::web_search::{SearchApi, SearchConfig};
 use fc_dioxus::prelude::*;
 
 #[component]
-pub fn SearchServices() -> Element {
+pub(crate) fn SearchServices() -> Element {
     let state = use_context::<State>();
     let mut api = use_signal(|| None::<String>);
     let mut label = use_signal(String::new);

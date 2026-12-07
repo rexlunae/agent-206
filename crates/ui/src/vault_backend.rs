@@ -120,9 +120,9 @@ fn reviewed_supported(version: u16, request: &Request) -> Result<(), Failure> {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
-    pub type Target = std::path::PathBuf;
+    pub(crate) type Target = std::path::PathBuf;
     #[derive(Clone)]
-    pub struct Session(a206_runtime::vault::Session);
+    pub(crate) struct Session(a206_runtime::vault::Session);
     fn failure(error: a206_runtime::vault::VaultError) -> Failure {
         if let a206_runtime::vault::VaultError::Broker(a206_broker::ClientError::Broker(
             a206_broker::BrokerError::ImportFailure(report)
@@ -146,10 +146,10 @@ mod imp {
         }
     }
     impl Session {
-        pub fn open(root: Target) -> Self {
+        pub(crate) fn open(root: Target) -> Self {
             Self(a206_runtime::vault::Session::open(root))
         }
-        pub async fn call(&self, request: Request) -> Result<Reply, Failure> {
+        pub(crate) async fn call(&self, request: Request) -> Result<Reply, Failure> {
             if let Err(error) = a206_broker::channel::validate(&request) {
                 return checked(a206_broker::channel::reply(Err(error)));
             }
@@ -167,24 +167,24 @@ mod imp {
                 .map_err(failure)?;
             checked(a206_broker::channel::reply(Ok(result)))
         }
-        pub async fn status(&self) -> Result<Status, Failure> {
+        pub(crate) async fn status(&self) -> Result<Status, Failure> {
             match self.call(Request::Status).await? {
                 Reply::Status(s) => Ok(s),
                 _ => Err(unexpected()),
             }
         }
         /// Observe a running broker without undoing a deliberate stop.
-        pub async fn status_if_running(&self) -> Result<Option<Status>, Failure> {
+        pub(crate) async fn status_if_running(&self) -> Result<Option<Status>, Failure> {
             self.0
                 .status_if_running()
                 .await
                 .map(|value| value.map(a206_broker::channel::status))
                 .map_err(failure)
         }
-        pub async fn pair_gateway(&self) -> Result<(), Failure> {
+        pub(crate) async fn pair_gateway(&self) -> Result<(), Failure> {
             self.0.pair_gateway().await.map_err(failure)
         }
-        pub async fn pair_if_running(&self) -> Result<bool, Failure> {
+        pub(crate) async fn pair_if_running(&self) -> Result<bool, Failure> {
             self.0.pair_if_running().await.map_err(failure)
         }
     }
@@ -216,14 +216,14 @@ mod imp {
     use super::*;
     use a206_vault_channel::{Channel, Handshake, RelayReply, RelayRequest};
     use std::{cell::RefCell, rc::Rc};
-    pub type Target = Vec<u8>;
+    pub(crate) type Target = Vec<u8>;
     struct Active {
         id: String,
         channel: Channel,
         broker_version: u16,
     }
     #[derive(Clone)]
-    pub struct Session {
+    pub(crate) struct Session {
         key: Rc<Vec<u8>>,
         active: Rc<RefCell<Option<Active>>>,
     }
@@ -248,13 +248,13 @@ mod imp {
         }
     }
     impl Session {
-        pub fn open(key: Target) -> Self {
+        pub(crate) fn open(key: Target) -> Self {
             Self {
                 key: Rc::new(key),
                 active: Rc::default(),
             }
         }
-        pub async fn call(&self, request: Request) -> Result<Reply, Failure> {
+        pub(crate) async fn call(&self, request: Request) -> Result<Reply, Failure> {
             // The panel serializes operations. Taking the state also invalidates
             // the channel if this future is cancelled after sending a mutation.
             let mut active = self.active.borrow_mut().take();
@@ -292,13 +292,13 @@ mod imp {
             *self.active.borrow_mut() = Some(active);
             checked(reply)
         }
-        pub async fn status(&self) -> Result<Status, Failure> {
+        pub(crate) async fn status(&self) -> Result<Status, Failure> {
             match self.call(Request::Status).await? {
                 Reply::Status(s) => Ok(s),
                 _ => Err(unexpected()),
             }
         }
-        pub async fn pair_gateway(&self) -> Result<(), Failure> {
+        pub(crate) async fn pair_gateway(&self) -> Result<(), Failure> {
             let Reply::GatewayPairing { token } = self.call(Request::PairGateway).await? else {
                 return Err(unexpected());
             };
@@ -318,7 +318,7 @@ mod imp {
                 _ => Err(unexpected()),
             }
         }
-        pub async fn pair_if_running(&self) -> Result<bool, Failure> {
+        pub(crate) async fn pair_if_running(&self) -> Result<bool, Failure> {
             // Inspect through the existing controller; status never starts a deliberately stopped gateway.
             let report: a206_core::GatewayReport =
                 crate::web_request("/api/gateway", a206_core::GatewayAction::Status)

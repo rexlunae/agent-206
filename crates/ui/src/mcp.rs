@@ -14,7 +14,7 @@ const AUTHORITY: [(Capability, &str); 4] = [
 ];
 
 #[component]
-pub fn McpServers() -> Element {
+pub(crate) fn McpServers() -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     rsx! {
