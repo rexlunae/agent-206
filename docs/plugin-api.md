@@ -52,7 +52,17 @@ stops with a notice naming how many files it ranked; under the default
 50,000,000 fuel that is roughly 230 KB of English or 30 KB of CJK text per
 search. Bundled tools cut text past
 192 KiB with a notice (the SDK's `excerpt`), so a long result never exceeds
-the outcome limit. Users can also install third-party packages (see
+the outcome limit.
+
+`agent206.worklog` (`plugins/worklog`) keeps a project's Literate AI work
+queue, `docs/roadmap/active-work.md`, and its changelog in the format
+`litai work record`/`close` use: `work_list` under `read_workspace`, and
+`work_record`, `work_add`, `work_check`, `work_close` and `changelog_add`
+under `read_workspace` + `write_workspace`. Like `memory_save`, every change
+is an `edit_file` over the whole old text, so a file changed meanwhile fails
+with `conflict`; see [Development process](development-process.md).
+
+Users can also install third-party packages (see
 [Installed packages](#installed-packages)), including packages agents prepare
 for review ([Agent-prepared packages](#agent-prepared-packages)).
 
@@ -284,7 +294,7 @@ unsafe operation.
 
 | Request | Needs | Reply | Bounds |
 | --- | --- | --- | --- |
-| `skill_list` | bundled `agent206.skills` only + enabled builtin/current approval pins | complete index as UTF-8 file bytes | 64 KiB, no partial success |
+| `skill_list` | bundled `agent206.skills` only + enabled builtin/current approval pins (profile, and the conversation's project's when it may read the project) | complete index as UTF-8 file bytes; project skills named `project:NAME` | 64 KiB, no partial success |
 | `skill_read { name, path }` | same builtin/pin checks; no workspace authority | approved instructions or supporting UTF-8 file bytes | 64 KiB result, relative paths only, no traversal or symlinks |
 | `read_file { path }` | `read_workspace` + a project | file bytes | 512 KiB, regular files only (opened without blocking) |
 | `list_directory { path }` | `read_workspace` + a project | entries (name, kind, size if known) | 1,024 entries |
