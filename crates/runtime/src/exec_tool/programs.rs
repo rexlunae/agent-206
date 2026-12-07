@@ -21,7 +21,7 @@ pub enum ProgramsError {
     #[error("program directory {} is not a directory", path.display())]
     NotDirectory { path: PathBuf },
     #[error(
-        "program directory {} is inside protected gateway or credential state",
+        "program directory {} contains private system or protected gateway or credential state",
         path.display()
     )]
     Protected { path: PathBuf },
@@ -92,6 +92,10 @@ pub fn validate(
             }
             if resolved.as_os_str().as_encoded_bytes().contains(&b':') {
                 return Err(ProgramsError::Separator { path: path.clone() });
+            }
+            let private_proc = Path::new("/proc");
+            if resolved.starts_with(private_proc) || private_proc.starts_with(&resolved) {
+                return Err(ProgramsError::Protected { path: path.clone() });
             }
             if hidden.iter().any(|hidden| resolved.starts_with(hidden)) {
                 return Err(ProgramsError::Protected { path: path.clone() });
@@ -204,6 +208,18 @@ mod tests {
                 "{}: {variant}",
                 path.display()
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_proc_cannot_be_saved_as_a_program_directory() {
+        let layout = layout();
+        for path in [PathBuf::from("/proc"), PathBuf::from("/proc/self")] {
+            assert!(matches!(
+                layout.validate(std::slice::from_ref(&path)),
+                Err(ProgramsError::Protected { .. })
+            ));
         }
     }
 
