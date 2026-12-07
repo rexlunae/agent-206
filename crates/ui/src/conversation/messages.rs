@@ -19,6 +19,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
                 EmptyState { compact: true, title: rsx! { "New conversation" },
                     body: rsx! { if thread.model.is_some() { "Write a message to begin." } else { "Choose a model below. Use Manage models… in the selector to set up a provider." } },
                 }
+                StartingCommands { thread: id }
             }
         } else {
             Chat { label: name!("Messages"), ChatGroup {
@@ -37,6 +38,35 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
         }
     } }
 }
+
+/// Commands that set a new conversation up, offered before its first
+/// message; choosing one puts it in the composer to finish.
+#[component]
+fn StartingCommands(thread: Uuid) -> Element {
+    let drafts = try_use_context::<super::Drafts>();
+    let commands = STARTING.iter().filter_map(|name| {
+        crate::slash::COMMANDS
+            .iter()
+            .find(|spec| spec.name == *name)
+    });
+    rsx! {
+        Suggestions { label: name!("Commands to set this conversation up"), grid: true,
+            for spec in commands.copied() {
+                Suggestion { key: "{spec.name}", hint: rsx! { "{spec.about}" },
+                    onclick: move |_| {
+                        if let Some(drafts) = drafts {
+                            drafts.of(thread).text.set(spec.completion());
+                        }
+                    },
+                    "{spec.usage()}"
+                }
+            }
+        }
+    }
+}
+
+/// The slash commands that matter before a conversation's first message.
+const STARTING: [&str; 4] = ["mode", "model", "effort", "every"];
 
 /// One message. `linked` scrolls to and marks it; `live` while its reasoning
 /// is still streaming; `streaming` while the running reply is still writing it.
@@ -414,6 +444,30 @@ mod tests {
         assert!(!streaming(&thread, &user, true));
         thread.messages.push(user.clone());
         assert!(!streaming(&thread, &reply, true));
+    }
+
+    #[test]
+    fn a_new_conversation_offers_the_commands_that_set_it_up() {
+        for name in STARTING {
+            assert!(
+                crate::slash::COMMANDS.iter().any(|spec| spec.name == name),
+                "{name} is a slash command"
+            );
+        }
+        fn root() -> Element {
+            rsx! { StartingCommands { thread: Uuid::nil() } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        for name in STARTING {
+            assert!(html.contains(&format!("/{name}")), "{html}");
+        }
+        assert!(
+            html.contains("Commands to set this conversation up"),
+            "{html}"
+        );
+        assert_eq!(fc_dioxus::testing::audit(&html).errors(), 0, "{html}");
     }
 
     #[test]

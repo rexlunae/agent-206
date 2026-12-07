@@ -25,6 +25,8 @@ futures-util.workspace = true
 tracing.workspace = true
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
 web-time = "1.1"
+# Tool arguments and results are JSON (provider tool-call format).
+serde_json.workspace = true
 # Message bodies are Markdown; rendered to Dioxus elements, never to HTML.
 pulldown-cmark = { version = "0.13", default-features = false }
 jiff = "0.2"
@@ -42,6 +44,5 @@ reqwest = { version = "0.12", default-features = false }
 rqrr = { version = "0.11", default-features = false }
 dioxus-ssr.workspace = true
 fc-dioxus = { workspace = true, features = ["router", "testing"] }
-serde_json.workspace = true
 [lints]
 workspace = true

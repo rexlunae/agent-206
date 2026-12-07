@@ -166,7 +166,7 @@ fn kind(tag: Tag<'_>) -> Kind {
 
 /// `target` when following it opens a page or a mail: never script,
 /// files or an application's own routes.
-fn followable(target: &str) -> Option<String> {
+pub(crate) fn followable(target: &str) -> Option<String> {
     let scheme = target.split_once(':')?.0.to_ascii_lowercase();
     matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| target.to_owned())
 }
@@ -224,7 +224,7 @@ fn element(kind: &Kind, nodes: &[Node]) -> Element {
     }
 }
 
-fn code_block(lang: Option<&str>, text: &str) -> Element {
+pub(crate) fn code_block(lang: Option<&str>, text: &str) -> Element {
     let source = match lang {
         Some(lang) => CodeSource::highlighted(text, lang),
         None => CodeSource::Plain(text.to_owned()),

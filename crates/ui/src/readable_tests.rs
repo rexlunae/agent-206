@@ -52,6 +52,39 @@ fn snapshot() -> (Snapshot, Uuid) {
             CodingBackend::default(),
         ),
     ];
+    // Tools with their own views: a search's sources and a file edit's diff.
+    chat.messages[1].tool_calls = [
+        (
+            crate::tools::WEB_SEARCH,
+            serde_json::json!({"query": "open pull requests"}),
+            Some(
+                serde_json::json!({"service": "Search", "query": "open pull requests", "results": [
+                    {"title": "Pull requests", "url": "https://example.invalid/pulls"},
+                    {"url": "https://www.example.invalid/review"},
+                ]})
+                .to_string(),
+            ),
+        ),
+        (
+            crate::tools::EDIT_FILE,
+            serde_json::json!({"path": "src/main.rs", "old_text": "fn main() {\n    run();\n}\n", "new_text": "fn main() {\n    run().unwrap();\n}\n"}),
+            Some("edited src/main.rs".to_string()),
+        ),
+    ]
+    .into_iter()
+    .map(|(tool, arguments, output)| {
+        let mut call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4().to_string(),
+            "tool": tool,
+            "arguments": arguments.to_string(),
+            "digest": Uuid::new_v4().to_string(),
+            "state": "succeeded",
+        }))
+        .unwrap();
+        call.output = output;
+        call
+    })
+    .collect();
     let mut child = Thread::new("Delegated check".to_string(), Mode::Chat);
     child.parent = Some(chat.id);
     let id = chat.id;
@@ -214,6 +247,8 @@ fn every_page_is_readable_in_light_and_dark() {
     .map(String::from)
     .collect();
     paths.push(format!("/conversations/{chat}"));
+    // A conversation with no messages yet shows its welcome and commands.
+    paths.push(format!("/conversations/{}", snapshot.threads[1].id));
     let mut failures = Vec::new();
     for path in &paths {
         for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
