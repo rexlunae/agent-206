@@ -1281,4 +1281,17 @@ async fn project_skills_follow_the_conversations_current_grant() {
     assert!(code(host.handle(read("project:notes")).await).is_some());
     *reads.lock().unwrap() = 0;
     assert_eq!(text(host.handle(read("notes")).await), profile_body);
+
+    store
+        .lock()
+        .unwrap()
+        .state
+        .settings
+        .enabled_project_skills
+        .remove(&project_id);
+    *reads.lock().unwrap() = 0;
+    *revoke_at.lock().unwrap() = 3;
+    let listing = text(host.handle(HostRequest::SkillList).await);
+    assert!(listing.contains("notes"));
+    assert_eq!(*reads.lock().unwrap(), 2);
 }

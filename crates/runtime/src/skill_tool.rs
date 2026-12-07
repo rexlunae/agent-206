@@ -134,6 +134,11 @@ impl Sources {
             }),
         }
     }
+    pub(crate) fn has_approved_project_skills(&self) -> bool {
+        self.project
+            .as_ref()
+            .is_some_and(|(_, pins)| !pins.is_empty())
+    }
     /// The folder, pins and plain name a model-facing name refers to.
     fn locate<'a>(
         &'a self,

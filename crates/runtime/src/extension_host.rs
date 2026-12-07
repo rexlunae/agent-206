@@ -906,18 +906,23 @@ impl HostCalls {
             .project_skills
             .as_ref()
             .filter(|_| self.may_read_project());
-        // The index includes project skills; a named read reaches the
-        // project only for a `project:` name.
-        let reads_project = project.is_some()
-            && (name != crate::skill_tool::INFO
-                || arguments
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|skill| skill.starts_with(crate::skill_tool::PROJECT_PREFIX)));
         let sources = |settings: &a206_core::Settings| {
             crate::skill_tool::Sources::new(settings, &self.skills_root, project)
         };
         let pins = sources(&self.lock()?.state.settings);
+        // The index reaches project files only when a project skill is
+        // approved; a named read reaches them only for a `project:` name.
+        let reads_project = match name {
+            crate::skill_tool::LIST => pins.has_approved_project_skills(),
+            crate::skill_tool::INFO => {
+                project.is_some()
+                    && arguments
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|skill| skill.starts_with(crate::skill_tool::PROJECT_PREFIX))
+            }
+            _ => false,
+        };
         let approved = pins.clone();
         let request = crate::tools::ToolRequest {
             call: String::new(),
