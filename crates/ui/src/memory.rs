@@ -2,7 +2,7 @@
 //! available to conversations.
 use crate::{PageFrame, State, call, error::ErrorNotice, route::Route};
 use a206_core::{
-    Capability, Command, ErrorKind, ErrorReport, Reply,
+    Capability, Command, ErrorKind, ErrorReport, PluginSummary, Reply,
     extension::{Args, Value},
 };
 use fc_dioxus::prelude::*;
@@ -21,69 +21,76 @@ fn memory_get_args(path: String, from: u32) -> Args {
     args
 }
 
-fn run_tool(
-    project: Uuid,
-    tool: &'static str,
-    args: Args,
-    mut result: Signal<Option<(String, String)>>,
-    mut failure: Signal<Option<ErrorReport>>,
-    mut busy: Signal<bool>,
+/// The memory tool the page last ran: its reply, failure and whether it is
+/// still running. Only the latest run may report.
+#[derive(Clone, Copy, PartialEq)]
+struct Tools {
+    project: Option<Uuid>,
+    result: Signal<Option<(String, String)>>,
+    failure: Signal<Option<ErrorReport>>,
+    busy: Signal<bool>,
     generation: Signal<u64>,
-) {
-    let request = advance_generation(generation);
-    result.set(None);
-    failure.set(None);
-    busy.set(true);
-    spawn(async move {
-        let reply = call(Command::CallTool {
-            extension: "agent206.memory".into(),
-            tool: tool.into(),
-            args,
-            project: Some(project),
-        })
-        .await;
-        if generation() != request {
+}
+impl Tools {
+    /// Forget the last run, and drop any reply still on its way.
+    fn reset(mut self) {
+        advance_generation(self.generation);
+        self.result.set(None);
+        self.failure.set(None);
+        self.busy.set(false);
+    }
+    /// Run memory `tool` in the selected project.
+    fn run(mut self, tool: &'static str, args: Args) {
+        let Some(project) = self.project else {
             return;
+        };
+        let request = advance_generation(self.generation);
+        self.result.set(None);
+        self.failure.set(None);
+        self.busy.set(true);
+        spawn(async move {
+            let reply = call(Command::CallTool {
+                extension: "agent206.memory".into(),
+                tool: tool.into(),
+                args,
+                project: Some(project),
+            })
+            .await;
+            if (self.generation)() != request {
+                return;
+            }
+            match reply {
+                Ok(Reply::Text(text)) => self.result.set(Some((tool.to_owned(), text))),
+                Ok(_) => self.failure.set(Some(ErrorReport::new(
+                    ErrorKind::Protocol,
+                    "The gateway returned an unexpected response for project memory",
+                ))),
+                Err(report) => self.failure.set(Some(report)),
+            }
+            self.busy.set(false);
+        });
+    }
+}
+
+/// What the memory extension is allowed to do.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Allowed {
+    read: bool,
+    write: bool,
+}
+impl Allowed {
+    fn of(plugin: &PluginSummary) -> Self {
+        let read = plugin.enabled && plugin.granted.contains(&Capability::ReadWorkspace);
+        Self {
+            read,
+            write: read && plugin.granted.contains(&Capability::WriteWorkspace),
         }
-        match reply {
-            Ok(Reply::Text(text)) => result.set(Some((tool.to_owned(), text))),
-            Ok(_) => failure.set(Some(ErrorReport::new(
-                ErrorKind::Protocol,
-                "The gateway returned an unexpected response for project memory",
-            ))),
-            Err(report) => failure.set(Some(report)),
-        }
-        busy.set(false);
-    });
+    }
 }
 
 #[component]
 pub(crate) fn Memory(project: Option<Uuid>) -> Element {
     let state = use_context::<State>();
-    let mut selected = use_signal(|| project.map_or_else(String::new, |id| id.to_string()));
-    let mut query = use_signal(String::new);
-    let mut path = use_signal(|| "MEMORY.md".to_owned());
-    let mut from = use_signal(|| "1".to_owned());
-    let mut note_path = use_signal(|| "memory/notes.md".to_owned());
-    let mut note = use_signal(String::new);
-    let mut result = use_signal(|| None::<(String, String)>);
-    let mut failure = use_signal(|| None::<ErrorReport>);
-    let mut busy = use_signal(|| false);
-    let generation = use_signal(|| 0_u64);
-
-    use_effect(use_reactive!(|project| {
-        selected.set(project.map_or_else(String::new, |id| id.to_string()));
-        advance_generation(generation);
-        result.set(None);
-        failure.set(None);
-        busy.set(false);
-        query.set(String::new());
-        path.set("MEMORY.md".into());
-        from.set("1".into());
-        note_path.set("memory/notes.md".into());
-        note.set(String::new());
-    }));
-
     let snapshot = state.data.read();
     let projects = snapshot.projects.clone();
     let memory = snapshot
@@ -92,20 +99,24 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
         .find(|plugin| plugin.id == "agent206.memory")
         .cloned();
     drop(snapshot);
-
-    let selected_id = Uuid::parse_str(&selected()).ok();
     let project_exists =
-        selected_id.is_some_and(|id| projects.iter().any(|project| project.id == id));
-    let read_allowed = memory.as_ref().is_some_and(|plugin| {
-        plugin.enabled && plugin.granted.contains(&Capability::ReadWorkspace)
-    });
-    let write_allowed = memory.as_ref().is_some_and(|plugin| {
-        plugin.enabled
-            && plugin.granted.contains(&Capability::ReadWorkspace)
-            && plugin.granted.contains(&Capability::WriteWorkspace)
-    });
-
-    let can_read = (state.loaded)() && project_exists && read_allowed;
+        project.is_some_and(|id| projects.iter().any(|candidate| candidate.id == id));
+    let tools = Tools {
+        project: project.filter(|_| project_exists),
+        result: use_signal(|| None),
+        failure: use_signal(|| None),
+        busy: use_signal(|| false),
+        generation: use_signal(|| 0),
+    };
+    // Another project starts with nothing shown; its forms remount by key.
+    use_effect(use_reactive!(|project| {
+        let _ = project;
+        tools.reset();
+    }));
+    let allowed = memory.as_ref().map(Allowed::of);
+    let can_read = (state.loaded)() && project_exists && allowed.is_some_and(|a| a.read);
+    let busy = (tools.busy)();
+    let key = format!("{project:?}");
 
     rsx! {
         PageFrame {
@@ -113,200 +124,53 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
             kicker: "Workspace",
             title: "Project memory",
             description: "Search and read project notes, or append a new note. Memory stays in the selected project and is never added to a conversation automatically.",
-            Card {
-                CardHeader {
-                    CardTitle { "Choose a project" }
-                    CardSubtitle { "Each project has its own MEMORY.md and memory/ notes." }
-                }
-                CardBody {
-                    Field {
-                        label: rsx! { "Project" },
-                        NativeSelect {
-                            value: selected(),
-                            onchange: move |value: String| {
-                                let project = Uuid::parse_str(&value).ok();
-                                selected.set(value);
-                                state.navigator.push(Route::Memory { project });
-                                advance_generation(generation);
-                                result.set(None);
-                                failure.set(None);
-                                busy.set(false);
-                                query.set(String::new());
-                                path.set("MEMORY.md".into());
-                                from.set("1".into());
-                                note_path.set("memory/notes.md".into());
-                                note.set(String::new());
-                            },
-                            option { value: "", "Select a project…" }
-                            for item in &projects {
-                                option { value: "{item.id}", "{item.name}" }
-                            }
-                        }
-                    }
-                    if !(state.loaded)() {
-                        Text { tone: TextTone::Muted, "Loading projects and extension permissions…" }
-                    } else if projects.is_empty() {
-                        EmptyState {
-                            compact: true,
-                            title: rsx! { "Create a project first" },
-                            body: rsx! { "Memory belongs to a project workspace. Create one before reading or saving notes." },
-                            actions: rsx! {
-                                LinkButton { href: Route::Projects {}.to_string(), variant: ButtonVariant::Primary, "Open projects" }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if selected_id.is_some() && !project_exists {
+            ProjectPicker { project }
+            if project.is_some() && !project_exists {
                 Alert {
                     title: rsx! { "Project unavailable" },
                     "This memory link no longer points to a project in the connected gateway.",
                     LinkButton { href: Route::Projects {}.to_string(), variant: ButtonVariant::Secondary, "Choose another project" }
                 }
             }
-
-            if let Some(report) = failure() {
+            if let Some(report) = (tools.failure)() {
                 ErrorNotice { report, title: "Project memory action failed".to_string() }
             }
-            if busy() {
+            if busy {
                 Text { tone: TextTone::Muted, "Working with project memory…" }
             }
-
-            if let Some(plugin) = &memory {
-                if !plugin.enabled {
+            match (memory, allowed) {
+                (Some(plugin), Some(allowed)) => rsx! {
+                    if !plugin.enabled {
+                        Alert {
+                            title: rsx! { "Project memory is disabled" },
+                            "Enable the bundled Project memory extension before using these controls.",
+                            LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Review extensions" }
+                        }
+                    } else if !allowed.read {
+                        Alert {
+                            title: rsx! { "Read permission is required" },
+                            "Grant Project memory the Read project files permission in Extensions. Reading and searching remain unavailable until you grant it.",
+                            LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Manage extension permissions" }
+                        }
+                    }
+                    if allowed.read {
+                        GridAuto { key: "{key}",
+                            SearchNotes { tools, ready: can_read && !busy }
+                            ReadNote { tools, ready: can_read && !busy }
+                            AppendNote { tools, ready: can_read && !busy, write: allowed.write }
+                        }
+                    }
+                },
+                _ if (state.loaded)() => rsx! {
                     Alert {
-                        title: rsx! { "Project memory is disabled" },
-                        "Enable the bundled Project memory extension before using these controls.",
-                        LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Review extensions" }
+                        title: rsx! { "Project memory is unavailable" },
+                        "The bundled memory extension is not present in this gateway snapshot.",
+                        LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Open extensions" }
                     }
-                } else if !read_allowed {
-                    Alert {
-                        title: rsx! { "Read permission is required" },
-                        "Grant Project memory the Read project files permission in Extensions. Reading and searching remain unavailable until you grant it.",
-                        LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Manage extension permissions" }
-                    }
-                }
-                if read_allowed {
-                    GridAuto {
-                        Card {
-                            CardHeader {
-                                CardTitle { "Search notes" }
-                                CardSubtitle { "Searches MEMORY.md and Markdown files under memory/." }
-                            }
-                            CardBody {
-                                Field {
-                                    label: rsx! { "Search terms" },
-                                    Input { value: ReadSignal::from(query), oninput: move |value| query.set(value), placeholder: "A project decision, preference, or topic" }
-                                }
-                            }
-                            CardFooter {
-                                Button {
-                                    variant: ButtonVariant::Primary,
-                                    disabled: !can_read || busy() || query().trim().is_empty(),
-                                    onclick: move |_| {
-                                        if let Some(project) = selected_id {
-                                            let mut args = Args::new();
-                                            args.insert("query".into(), Value::Str(query()));
-                                            run_tool(project, "memory_search", args, result, failure, busy, generation);
-                                        }
-                                    },
-                                    Icon { name: IconName::Search, size: IconSize::Sm }
-                                    "Search memory"
-                                }
-                            }
-                        }
-                        Card {
-                            CardHeader {
-                                CardTitle { "Read a note" }
-                                CardSubtitle { "Reads a bounded line range from MEMORY.md or a Markdown note under memory/." }
-                            }
-                            CardBody {
-                                Field {
-                                    label: rsx! { "Memory file path" },
-                                    Input { value: ReadSignal::from(path), oninput: move |value| path.set(value), placeholder: "MEMORY.md or memory/decisions.md" }
-                                }
-                                Field {
-                                    label: rsx! { "Start line" },
-                                    hint: rsx! { "Search results include line numbers; enter one to read from that match." },
-                                    Input { value: ReadSignal::from(from), oninput: move |value| from.set(value), placeholder: "1" }
-                                }
-                            }
-                            CardFooter {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    disabled: !can_read || busy() || path().trim().is_empty() || valid_start_line(&from()).is_none(),
-                                    onclick: move |_| {
-                                        if let Some(project) = selected_id
-                                            && let Some(from) = valid_start_line(&from())
-                                        {
-                                            run_tool(project, "memory_get", memory_get_args(path(), from), result, failure, busy, generation);
-                                        }
-                                    },
-                                    Icon { name: IconName::File, size: IconSize::Sm }
-                                    "Read note"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    disabled: !can_read || busy() || valid_start_line(&from()).is_none(),
-                                    onclick: move |_| {
-                                        path.set("MEMORY.md".into());
-                                        if let Some(project) = selected_id
-                                            && let Some(from) = valid_start_line(&from())
-                                        {
-                                            run_tool(project, "memory_get", memory_get_args("MEMORY.md".into(), from), result, failure, busy, generation);
-                                        }
-                                    },
-                                    "Read MEMORY.md"
-                                }
-                            }
-                        }
-                        Card {
-                            CardHeader {
-                                CardTitle { "Append a note" }
-                                CardSubtitle { "Creates a note or appends to one under memory/. Existing content is never replaced." }
-                            }
-                            CardBody {
-                                Field {
-                                    label: rsx! { "Note path" },
-                                    Input { value: ReadSignal::from(note_path), oninput: move |value| note_path.set(value), placeholder: "memory/decisions.md" }
-                                }
-                                Field {
-                                    label: rsx! { "Note text" },
-                                    Textarea { value: ReadSignal::from(note), oninput: move |value| note.set(value), placeholder: "Write a concise project fact or decision…" }
-                                }
-                                if !write_allowed {
-                                    Text { tone: TextTone::Muted, "Appending also requires the separate Edit project files permission." }
-                                }
-                            }
-                            CardFooter {
-                                Button {
-                                    variant: ButtonVariant::Primary,
-                                    disabled: !can_read || !write_allowed || busy() || note_path().trim().is_empty() || note().trim().is_empty(),
-                                    onclick: move |_| {
-                                        if let Some(project) = selected_id {
-                                            let mut args = Args::new();
-                                            args.insert("path".into(), Value::Str(note_path()));
-                                            args.insert("text".into(), Value::Str(note()));
-                                            run_tool(project, "memory_save", args, result, failure, busy, generation);
-                                        }
-                                    },
-                                    Icon { name: IconName::Plus, size: IconSize::Sm }
-                                    "Append note"
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if (state.loaded)() {
-                Alert {
-                    title: rsx! { "Project memory is unavailable" },
-                    "The bundled memory extension is not present in this gateway snapshot.",
-                    LinkButton { href: Route::Extensions {}.to_string(), variant: ButtonVariant::Secondary, "Open extensions" }
-                }
+                },
+                _ => rsx! {},
             }
-
-            if let Some((tool, text)) = result() {
+            if let Some((tool, text)) = (tools.result)() {
                 Card {
                     variant: CardVariant::Elevated,
                     CardHeader {
@@ -322,6 +186,167 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
             }
         }
     }
+}
+
+/// Choosing the project whose memory the page shows.
+#[component]
+fn ProjectPicker(project: Option<Uuid>) -> Element {
+    let state = use_context::<State>();
+    let projects = state.data.read().projects.clone();
+    rsx! { Card {
+        CardHeader {
+            CardTitle { "Choose a project" }
+            CardSubtitle { "Each project has its own MEMORY.md and memory/ notes." }
+        }
+        CardBody {
+            Field {
+                label: rsx! { "Project" },
+                NativeSelect {
+                    value: project.map_or_else(String::new, |id| id.to_string()),
+                    onchange: move |value: String| {
+                        state.navigator.push(Route::Memory { project: Uuid::parse_str(&value).ok() });
+                    },
+                    option { value: "", "Select a project…" }
+                    for item in &projects {
+                        option { value: "{item.id}", "{item.name}" }
+                    }
+                }
+            }
+            if !(state.loaded)() {
+                Text { tone: TextTone::Muted, "Loading projects and extension permissions…" }
+            } else if projects.is_empty() {
+                EmptyState {
+                    compact: true,
+                    title: rsx! { "Create a project first" },
+                    body: rsx! { "Memory belongs to a project workspace. Create one before reading or saving notes." },
+                    actions: rsx! {
+                        LinkButton { href: Route::Projects {}.to_string(), variant: ButtonVariant::Primary, "Open projects" }
+                    }
+                }
+            }
+        }
+    } }
+}
+
+/// Searching notes. `ready` while a project is chosen, reading is granted
+/// and no tool runs.
+#[component]
+fn SearchNotes(tools: Tools, ready: bool) -> Element {
+    let mut query = use_signal(String::new);
+    rsx! { Card {
+        CardHeader {
+            CardTitle { "Search notes" }
+            CardSubtitle { "Searches MEMORY.md and Markdown files under memory/." }
+        }
+        CardBody {
+            Field {
+                label: rsx! { "Search terms" },
+                Input { value: ReadSignal::from(query), oninput: move |value| query.set(value), placeholder: "A project decision, preference, or topic" }
+            }
+        }
+        CardFooter {
+            Button {
+                variant: ButtonVariant::Primary,
+                disabled: !ready || query().trim().is_empty(),
+                onclick: move |_| {
+                    let mut args = Args::new();
+                    args.insert("query".into(), Value::Str(query()));
+                    tools.run("memory_search", args);
+                },
+                Icon { name: IconName::Search, size: IconSize::Sm }
+                "Search memory"
+            }
+        }
+    } }
+}
+
+/// Reading a note from a line, such as a search match's.
+#[component]
+fn ReadNote(tools: Tools, ready: bool) -> Element {
+    let mut path = use_signal(|| "MEMORY.md".to_owned());
+    let mut from = use_signal(|| "1".to_owned());
+    let start = valid_start_line(&from());
+    rsx! { Card {
+        CardHeader {
+            CardTitle { "Read a note" }
+            CardSubtitle { "Reads a bounded line range from MEMORY.md or a Markdown note under memory/." }
+        }
+        CardBody {
+            Field {
+                label: rsx! { "Memory file path" },
+                Input { value: ReadSignal::from(path), oninput: move |value| path.set(value), placeholder: "MEMORY.md or memory/decisions.md" }
+            }
+            Field {
+                label: rsx! { "Start line" },
+                hint: rsx! { "Search results include line numbers; enter one to read from that match." },
+                Input { value: ReadSignal::from(from), oninput: move |value| from.set(value), placeholder: "1" }
+            }
+        }
+        CardFooter {
+            Button {
+                variant: ButtonVariant::Secondary,
+                disabled: !ready || path().trim().is_empty() || start.is_none(),
+                onclick: move |_| {
+                    if let Some(from) = start {
+                        tools.run("memory_get", memory_get_args(path(), from));
+                    }
+                },
+                Icon { name: IconName::File, size: IconSize::Sm }
+                "Read note"
+            }
+            Button {
+                variant: ButtonVariant::Ghost,
+                disabled: !ready || start.is_none(),
+                onclick: move |_| {
+                    path.set("MEMORY.md".into());
+                    if let Some(from) = start {
+                        tools.run("memory_get", memory_get_args("MEMORY.md".into(), from));
+                    }
+                },
+                "Read MEMORY.md"
+            }
+        }
+    } }
+}
+
+/// Appending a note, which also needs `write`.
+#[component]
+fn AppendNote(tools: Tools, ready: bool, write: bool) -> Element {
+    let mut path = use_signal(|| "memory/notes.md".to_owned());
+    let mut note = use_signal(String::new);
+    rsx! { Card {
+        CardHeader {
+            CardTitle { "Append a note" }
+            CardSubtitle { "Creates a note or appends to one under memory/. Existing content is never replaced." }
+        }
+        CardBody {
+            Field {
+                label: rsx! { "Note path" },
+                Input { value: ReadSignal::from(path), oninput: move |value| path.set(value), placeholder: "memory/decisions.md" }
+            }
+            Field {
+                label: rsx! { "Note text" },
+                Textarea { value: ReadSignal::from(note), oninput: move |value| note.set(value), placeholder: "Write a concise project fact or decision…" }
+            }
+            if !write {
+                Text { tone: TextTone::Muted, "Appending also requires the separate Edit project files permission." }
+            }
+        }
+        CardFooter {
+            Button {
+                variant: ButtonVariant::Primary,
+                disabled: !ready || !write || path().trim().is_empty() || note().trim().is_empty(),
+                onclick: move |_| {
+                    let mut args = Args::new();
+                    args.insert("path".into(), Value::Str(path()));
+                    args.insert("text".into(), Value::Str(note()));
+                    tools.run("memory_save", args);
+                },
+                Icon { name: IconName::Plus, size: IconSize::Sm }
+                "Append note"
+            }
+        }
+    } }
 }
 
 fn valid_start_line(value: &str) -> Option<u32> {
