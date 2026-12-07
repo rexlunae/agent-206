@@ -20,6 +20,8 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-page-inner { max-inline-size: 1100px; margin-inline: auto; display: flex; flex-direction: column; gap: var(--fc-space-4); }
 .a206-page h1 { font-size: clamp(1.8rem, 3vw, 3.1rem); letter-spacing: -.055em; font-weight: 500; line-height: 1.1; margin: .5rem 0; }
 .a206-page h2 { font-size: 1.2rem; font-weight: 550; letter-spacing: -.025em; color: var(--fc-color-accent-text); }
+.a206-page .fc-card h2 { color: inherit; }
+.a206-page .fc-card--feature { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); --fc-content-fg: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-page .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-page-heading { display: flex; align-items: center; gap: var(--fc-space-3); margin-block: var(--fc-space-2); }
 .a206-page-heading h1 { margin-block: 0; min-inline-size: 0; overflow-wrap: anywhere; }
@@ -50,7 +52,7 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-message-reasoning { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; color: var(--fc-color-text-muted); margin: 0; }
 .a206-composer { padding: var(--fc-space-2) var(--fc-space-3) var(--fc-space-3); flex: none; container-type: inline-size; }
 .a206-compose-surface { border: 1px solid var(--fc-color-accent-border); padding: var(--fc-space-2); background: var(--fc-composer-bg, var(--fc-color-bg-raised)); overflow: visible; border-radius: min(var(--fc-radius-xl), 1rem); box-shadow: var(--fc-shadow-raised); }
-.a206-compose-surface:focus-within { border-color: var(--fc-color-focus-ring); }
+.a206-compose-surface:focus-within { border-color: var(--fc-color-border-interactive); }
 .a206-compose-input { display: block; inline-size: 100%; min-block-size: 2.25rem; max-block-size: 9rem; field-sizing: content; resize: none; padding: var(--fc-space-2); border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: .875rem; line-height: 1.5; }
 .a206-compose-input:focus-visible { outline-offset: -2px; }
 .a206-compose-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fc-space-1); padding-block-start: var(--fc-space-1); }
@@ -96,7 +98,7 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
    otherwise the overflow caught clicks meant for the neighboring mode select. */
 .a206-attach { position: relative; flex: none; inline-size: 1.875rem; min-block-size: 1.875rem; padding: 0; cursor: pointer; overflow: hidden; }
 .a206-attach input { position: absolute; inset: 0; inline-size: 100%; block-size: 100%; margin: 0; overflow: hidden; opacity: 0; cursor: pointer; }
-.a206-attach:focus-within { outline: 2px solid var(--fc-color-focus-ring); outline-offset: 2px; }
+.a206-attach:focus-within { outline: 2px solid var(--fc-color-border-interactive); outline-offset: 2px; }
 .a206-attachment-chips { display: flex; gap: var(--fc-space-1); flex-wrap: wrap; padding: var(--fc-space-1) var(--fc-space-2); }
 .a206-attachment-chips .fc-btn { font-size: .7rem; min-block-size: 1.5rem; max-inline-size: 100%; overflow-wrap: anywhere; }
 .a206-message-images { display: flex; flex-wrap: wrap; gap: var(--fc-space-2); margin-block: var(--fc-space-1); }
@@ -110,7 +112,6 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-sidebar .fc-nav__title { color: var(--fc-color-accent-text); font-size: .7rem; text-transform: uppercase; letter-spacing: .1em; }
 .a206-sidebar .fc-nav__heading { padding-inline: var(--fc-space-2); margin-block: var(--fc-space-2) var(--fc-space-1); font-size: .6rem; }
 .a206-sidebar .a206-nav-active, .a206-sidebar .fc-btn[aria-pressed="true"] { background: var(--fc-nav-selected-bg, var(--fc-color-accent-bg-subtle)); color: var(--fc-nav-selected-fg, var(--fc-color-accent-text)); }
-.a206-page .fc-card:not(.fc-card--feature) .fc-card__title .fc-icon { color: var(--fc-color-accent-text); }
 .a206-nav-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
 .a206-sidebar .fc-badge { font-size: .6rem; padding: 0 var(--fc-space-1-5); }
 .a206-statusbar .fc-badge { font-size: .65rem; }

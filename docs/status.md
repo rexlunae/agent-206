@@ -53,10 +53,13 @@ implemented structure for finished agent execution or security parity.
 Workspace surfaces use palette tints in the top bar, sidebar, chat header and
 status bar. Selected navigation uses the design's own foreground/background pair,
 and the composer uses its theme surface with accent and focus-ring borders.
-Reading surfaces retain their neutral background. Browser checks verified loaded
-Helix, Ocean and Ember light/dark colors, Graphite, high contrast and forced colors,
-keyboard focus, draft retention and a 600px chat layout. Native desktop/TUI color
-interaction acceptance remains pending.
+Reading surfaces retain their neutral background. A disposable browser session
+verified loaded Helix, Ocean and Ember light/dark colors, Graphite, high contrast
+and forced colors, keyboard focus, draft retention and a 600px chat layout before
+the current PR rebase; those visual checks have not been rerun on this head. The
+UI test harness renders markup but does not compute browser styles, so color
+verification remains manual. Native desktop/TUI color interaction acceptance
+remains pending.
 
 Scheduling now has structured interval, daily/weekly calendar and time-zone
 controls. Disposable browser checks verified exact Sunday/time/zone and two-week
