@@ -126,11 +126,7 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let projects = snapshot.projects.clone();
-    let memory = snapshot
-        .plugins
-        .iter()
-        .find(|plugin| plugin.id == "agent206.memory")
-        .cloned();
+    let memory = snapshot.plugin("agent206.memory").cloned();
     drop(snapshot);
     let project_exists =
         project.is_some_and(|id| projects.iter().any(|candidate| candidate.id == id));
