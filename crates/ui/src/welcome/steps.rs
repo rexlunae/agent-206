@@ -230,15 +230,19 @@ pub(super) fn agent_step(profiles: Option<&Result<AgentProfiles, ErrorReport>>) 
             Progress::Unknown,
             "Agent profiles could not be read. Refresh or open Agent modes for details.",
         ),
+        Some(Ok(list)) if !list.problems.is_empty() => Step::new(
+            TITLE,
+            Progress::ToDo,
+            format!(
+                "Usable delegated-agent profiles: {}. Profile files with errors: {}. Open Agent modes to fix them.",
+                list.profiles.len(),
+                list.problems.len()
+            ),
+        ),
         Some(Ok(list)) if !list.profiles.is_empty() => Step::new(
             TITLE,
             Progress::Done,
             format!("Usable delegated-agent profiles: {}.", list.profiles.len()),
-        ),
-        Some(Ok(list)) if !list.problems.is_empty() => Step::new(
-            TITLE,
-            Progress::Unknown,
-            "No usable profiles were found. Open Agent modes to review the reported problems.",
         ),
         Some(Ok(_)) => Step::new(
             TITLE,

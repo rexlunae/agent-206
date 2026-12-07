@@ -173,6 +173,8 @@ pub(crate) fn Welcome() -> Element {
         SetupChecklist { steps }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
+        } else if let Some(Ok(list)) = profile_result {
+            ProfileProblems { problems: list.problems }
         }
         Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| profiles.reload(), "Check agent profiles again" }
         Card { variant: CardVariant::Elevated,
@@ -203,6 +205,15 @@ pub(crate) fn Welcome() -> Element {
             CardBody { Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." } }
         }
     } }
+}
+
+#[component]
+fn ProfileProblems(problems: Vec<a206_core::ProfileProblem>) -> Element {
+    rsx! {
+        for problem in problems {
+            ErrorNotice { key: "{problem.file}", report: problem.error, title: format!("{} cannot be used", problem.file) }
+        }
+    }
 }
 
 /// The first-run steps in order, with how many are done.
@@ -513,6 +524,42 @@ mod tests {
         assert_eq!(step.progress, Progress::Optional);
         assert_eq!(step.page, Some(Route::Prompts {}));
         assert!(step.detail.contains("without one"));
+    }
+
+    #[test]
+    fn agent_profile_step_shows_mixed_file_failures() {
+        let listing = AgentProfiles {
+            profiles: vec![a206_core::AgentProfile {
+                id: "reviewer".into(),
+                name: "Reviewer".into(),
+                description: None,
+                mode: None,
+                model: None,
+                connection: None,
+                capabilities: None,
+                instructions: String::new(),
+                digest: String::new(),
+            }],
+            problems: vec![a206_core::ProfileProblem {
+                file: "planner.toml".into(),
+                error: ErrorReport::new(ErrorKind::InvalidRequest, "Invalid mode"),
+            }],
+        };
+        let step = agent_step(Some(&Ok(listing.clone())));
+        assert_eq!(step.progress, Progress::ToDo);
+        assert_eq!(step.page, Some(Route::Prompts {}));
+        assert!(step.detail.contains("profiles: 1"), "{}", step.detail);
+        assert!(step.detail.contains("errors: 1"), "{}", step.detail);
+        let mut dom = VirtualDom::new_with_props(
+            ProfileProblems,
+            ProfileProblemsProps {
+                problems: listing.problems,
+            },
+        );
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("planner.toml cannot be used"), "{html}");
+        assert!(html.contains("Invalid mode"), "{html}");
     }
 
     #[test]
