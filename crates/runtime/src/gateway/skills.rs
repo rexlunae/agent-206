@@ -319,13 +319,12 @@ mod tests {
         .expect("revocation must not wait for project filesystem permits");
         revoked.unwrap();
         assert!(
-            g.lock()
+            !g.lock()
                 .unwrap()
                 .state
                 .settings
                 .enabled_project_skills
-                .get(&project)
-                .is_none()
+                .contains_key(&project)
         );
         drop(permits);
     }
