@@ -254,6 +254,31 @@ pub(crate) mod tests {
     use std::rc::Rc;
 
     #[test]
+    fn settings_pages_exclude_the_appearance_dialog_and_cover_every_section() {
+        let pages: Vec<Route> = Route::pages().collect();
+        // Appearance is a shell dialog opened from the hub, so it is never a
+        // navigable page even though the hub lists it as an entry.
+        assert!(
+            !pages.contains(&Route::Appearance {}),
+            "Appearance must not be a page: {pages:?}"
+        );
+        // Every other hub entry is a page and a settings page. Appearance is
+        // the exception by design: the hub opens it as a shell dialog.
+        for (index, section) in crate::settings_hub::sections().into_iter().enumerate() {
+            for item in section.items {
+                if matches!(item.route, Route::Appearance {}) {
+                    assert!(item.route.is_settings(), "section {index}");
+                    continue;
+                }
+                assert!(pages.contains(&item.route), "{} is not a page", item.route);
+                assert!(item.route.is_settings(), "{} is not settings", item.route);
+            }
+        }
+        assert!(Route::Settings {}.is_settings());
+        assert!(!Route::Workspace {}.is_settings());
+    }
+
+    #[test]
     fn conversation_addresses_round_trip_and_reject_malformed_identity() {
         let id = Uuid::new_v4();
         let split = Uuid::new_v4();
