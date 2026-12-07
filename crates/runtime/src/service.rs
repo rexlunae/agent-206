@@ -119,11 +119,28 @@ pub(crate) async fn lifecycle_guard(root: &Path) -> Result<crate::store::Held> {
     }
 }
 #[cfg(unix)]
+fn validate_socket_path(path: &Path) -> std::io::Result<()> {
+    nix::sys::socket::UnixAddr::new(path)
+        .map(|_| ())
+        .map_err(|error| {
+            if error == nix::errno::Errno::ENAMETOOLONG {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Unix socket path is too long; shorten the profile's --data-dir path",
+                )
+            } else {
+                error.into()
+            }
+        })
+}
+#[cfg(unix)]
 pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
     let lifecycle = lifecycle_guard(root).await?;
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
+    let path = root.join("gateway.sock");
+    validate_socket_path(&path).map_err(ServiceError::Socket)?;
     let gateway = crate::gateway::Gateway::open(root)?;
     // Repeat under the acquired store lock: an automatic starter can race stop.
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
@@ -138,7 +155,6 @@ pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
         let gateway = gateway.clone();
         async move { gateway.supervise_schedule().await }
     });
-    let path = root.join("gateway.sock");
     if path.exists() {
         std::fs::remove_file(&path).map_err(ServiceError::Socket)?;
     }
@@ -378,6 +394,23 @@ pub async fn refresh_catalogs(gateway: crate::gateway::Gateway) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_validation_matches_the_platform_boundary() {
+        let invalid_len = (1..=4096)
+            .find(|len| {
+                nix::sys::socket::UnixAddr::new(Path::new(&format!("/{}", "s".repeat(*len))))
+                    .is_err()
+            })
+            .expect("Unix socket paths have a finite platform limit");
+        let valid = Path::new(&format!("/{}", "s".repeat(invalid_len - 1))).to_path_buf();
+        let too_long = Path::new(&format!("/{}", "s".repeat(invalid_len))).to_path_buf();
+
+        assert!(validate_socket_path(&valid).is_ok());
+        let error = validate_socket_path(&too_long).unwrap_err();
+        assert!(error.to_string().contains("shorten the profile"));
+    }
 
     #[test]
     fn offline_stop_is_serialized_with_startup_ownership() {
