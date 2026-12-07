@@ -754,7 +754,7 @@ fn VaultPlacement(
                 CardHeader { CardTitle { "Vault" } Badge { tone: BadgeTone::Neutral, "Remote gateway" } }
                 CardBody {
                     p { "This client uses the gateway at {endpoint}. Its vault broker runs on that host, and vault controls for a remote gateway are not available here yet." }
-                    p { class: "fc-u-text-muted", "Run `agent206 vault init`, `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
+                    Text { tone: TextTone::Muted, "Run `agent206 vault init`, `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
                 }
             }
         },
@@ -900,7 +900,7 @@ fn VaultPanel(
                     Alert { tone: AlertTone::Warning, title: rsx! { "Verify an authenticator next" }, "Your vault is encrypted. Set up two-factor authentication and confirm a code before considering enrollment complete. Agent credential access stays off by default." }
                 }
                 if status.unlocked && status.totp_enrolled == Some(true) && !allow_totp_removal {
-                    p { class: "fc-u-text-muted", "Network web sign-in needs an enrolled authenticator. Removal is available only through the desktop, a confirmed loopback web server or the trusted CLI after arranging access." }
+                    Text { tone: TextTone::Muted, "Network web sign-in needs an enrolled authenticator. Removal is available only through the desktop, a confirmed loopback web server or the trusted CLI after arranging access." }
                 }
                 if status.unlocked && status.totp_enrolled == Some(true) && status.gateway_paired == Some(true) {
                     Alert { tone: AlertTone::Success, title: rsx! { "Vault enrollment verified" }, "Encryption is active, an authenticator is enrolled, and the gateway holds a current pairing. Lock and unlock once to check your recovery workflow. Restarting the gateway requires pairing it again." }
@@ -919,13 +919,13 @@ fn VaultPanel(
                     }
                 }
             } else if (panel.failure)().is_none() && (panel.poll_failure)().is_none() {
-                p { class: "fc-u-text-muted", role: "status", "Checking the vault…" }
+                Text { tone: TextTone::Muted, role: "status", "Checking the vault…" }
             }
             if let Some(message) = (panel.notice)() {
                 Alert { tone: AlertTone::Success, urgency: Urgency::Polite, "{message}" }
             }
             if let Some(applied) = (panel.import_result)() {
-                if let Some(path) = applied.receipt { p { class: "fc-u-text-muted", "Vault import receipt: {path.display()}" } }
+                if let Some(path) = applied.receipt { Text { tone: TextTone::Muted, "Vault import receipt: {path.display()}" } }
                 if let Some(report) = applied.receipt_error { ErrorNotice { report, title: "Vault imported; receipt not confirmed".to_string() } }
             }
             if let Some(Failure { title, report }) = (panel.failure)() {
@@ -951,11 +951,11 @@ fn VaultPanel(
                 Flow::StepUp(task) => rsx! {
                     p { match &task { Task::Pair => "Confirm it is you before pairing the gateway.", Task::Enroll => "Confirm it is you before enrolling an authenticator.", Task::AddCredential => "Confirm it is you before adding an API key.", Task::DeleteCredential { .. } => "Confirm it is you before permanently deleting this credential.", Task::SetAgentAccess(true) => "Confirm it is you before enabling agent credential access.", Task::SetAgentAccess(false) => "Confirm it is you before disabling agent credential access.", Task::SetCredentialDisabled { disabled: true, .. } => "Confirm it is you before disabling this credential.", Task::SetCredentialDisabled { disabled: false, .. } => "Confirm it is you before enabling this credential.", Task::SetCredentialDestinations { .. } => "Confirm it is you before replacing this credential's permitted destinations.", Task::SetCredentialPolicy { .. } => "Confirm it is you before changing this credential's policy." } }
                     if let Task::SetCredentialPolicy { name, policy } = &task {
-                        code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" }
+                        Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{name:?}" }
                         credential_policy::PolicySummary { policy: policy.clone() }
                     }
                     if let Task::SetCredentialDisabled { name, .. } = &task { code { "{name}" } }
-                    if let Task::DeleteCredential { name } = &task { code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" } }
+                    if let Task::DeleteCredential { name } = &task { Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{name:?}" } }
                     if let Task::SetCredentialDestinations { name, destinations } = &task {
                         code { "{name}" }
                         p { "New permitted destinations:" }

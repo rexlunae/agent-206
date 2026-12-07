@@ -168,14 +168,14 @@ pub(super) fn Migration(
             DescriptionList {
                 DescriptionItem { term: rsx! { "Source on broker host" }, code { "{review.source.display()}" } }
                 DescriptionItem { term: rsx! { "Bytes" }, "{review.bytes}" }
-                DescriptionItem { term: rsx! { "Source SHA-256" }, code { class: "fc-u-mono fc-u-text-muted", {review.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>()} } }
+                DescriptionItem { term: rsx! { "Source SHA-256" }, Text { tag: HtmlTag::Code, tone: TextTone::Muted, mono: true, {review.sha256.iter().map(|b| format!("{b:02x}")).collect::<String>()} } }
             }
-            p { class: "fc-u-text-muted", "This identifies the file; its password and any enrolled authenticator are verified on a private copy when imported. A source edit or lost connection requires another preview. Connections and tool grants are not imported here." }
+            Text { tone: TextTone::Muted, "This identifies the file; its password and any enrolled authenticator are verified on a private copy when imported. A source edit or lost connection requires another preview. Connections and tool grants are not imported here." }
             Field { label: rsx! { "Source vault password" }, Input { r#type: InputType::Password, autocomplete: "current-password", availability: availability.clone(), value: ReadSignal::from(password), oninput: move |v| password.set(v) } }
             Field { label: rsx! { "Source authenticator code" }, hint: rsx! { if needs_code { "Required. Enter the source password again and its current authenticator code." } else { "Enter the current code if the source vault has an authenticator." } },
                 Input { availability: availability.clone(), autocomplete: "one-time-code", inputmode: "numeric", value: ReadSignal::from(code), oninput: move |v| code.set(v) }
             }
-            div { class: "fc-cluster",
+            Cluster {
                 Button { variant: ButtonVariant::Primary, availability: if enabled { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                     if !can_apply(panel.import_review.peek().as_ref(), &password.peek(), &code.peek(), *panel.import_totp.peek(), *panel.busy.peek()) { return; }
                     let password = WireSecret::new(take(password));
