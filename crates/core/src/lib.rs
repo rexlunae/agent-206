@@ -1794,6 +1794,12 @@ pub struct GatewayInfo {
     /// locks, which only the broker knows; `None` from older gateways.
     #[serde(default)]
     pub vault_paired: Option<bool>,
+    /// Unset tools take a default and `ResetToolPermission` returns a tool
+    /// to it. False from older gateways, which deny unset tools, have no
+    /// `ResetToolPermission` and clear a setting with
+    /// `SetToolPermission { permission: None }`.
+    #[serde(default)]
+    pub tool_defaults: bool,
 }
 
 /// User control operations live outside the agent command/tool surface.

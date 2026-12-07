@@ -619,24 +619,17 @@ mod native {
     }
     /// Store each image with the gateway, which checks its format and size.
     /// The command that returns `tool` to its default. A gateway from before
-    /// defaults lists tools without one and clears a setting with
+    /// defaults (`GatewayInfo::tool_defaults` false) clears a setting with
     /// `SetToolPermission { permission: None }`; a current gateway reads that
-    /// as Deny and resets with `ResetToolPermission`.
+    /// as Deny and resets with `ResetToolPermission`. Asked through the
+    /// gateway status, which starts nothing, rather than a tool listing.
     async fn reset_tool(
         client: &a206_runtime::client::Client,
         thread: a206_core::Id,
         tool: String,
     ) -> anyhow::Result<Command> {
-        let older = match client
-            .call(Command::ListTools { thread })
-            .await?
-            .into_result()?
-        {
-            Reply::Tools(list) => list
-                .tools
-                .iter()
-                .find(|offer| offer.name == tool)
-                .is_some_and(|offer| offer.default.is_none()),
+        let older = match client.call(Command::GatewayStatus).await?.into_result()? {
+            Reply::Gateway(info) => !info.tool_defaults,
             _ => false,
         };
         Ok(if older {

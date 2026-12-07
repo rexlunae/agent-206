@@ -332,6 +332,7 @@ mod tests {
             active_downloads: 0,
             accepting_work: None,
             vault_paired,
+            tool_defaults: true,
         };
         GatewayReport::new(text(), GatewayPhase::Running, Some(info), None)
     }

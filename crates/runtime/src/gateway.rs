@@ -1382,6 +1382,7 @@ impl Gateway {
                         .draining,
                 ),
                 vault_paired: Some(self.pairing()?.is_some()),
+                tool_defaults: true,
             })),
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),
             Command::PairBroker { pairing } => {
