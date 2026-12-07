@@ -103,13 +103,7 @@ pub(super) fn IntervalFields(amount: Signal<String>, unit: Signal<IntervalUnit>)
 
 #[component]
 pub(super) fn WeekdayChoice(day: u8, label: &'static str, days: Signal<Vec<u8>>) -> Element {
-    let checked = use_memo(move || {
-        if days.read().contains(&day) {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
-    });
+    let checked = use_memo(move || CheckState::from(days.read().contains(&day)));
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), onchange: move |on| {
         let mut chosen = days.write();
         chosen.retain(|value| *value != day);

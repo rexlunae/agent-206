@@ -138,11 +138,7 @@ pub(crate) fn WebVault() -> Element {
         }
     });
     let busy_now = busy();
-    let availability = if busy_now {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!busy_now);
     if let Shown::Remote(endpoint) = shown() {
         return rsx! { Card { variant: CardVariant::Subtle,
             CardHeader { CardTitle { "Vault" } Badge { tone: BadgeTone::Neutral, "Remote gateway" } }

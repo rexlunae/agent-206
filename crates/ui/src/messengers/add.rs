@@ -116,7 +116,7 @@ pub(super) fn AddMessenger() -> Element {
                 Field { label: rsx! { "{endpoint.label}" }, hint: rsx! { "{endpoint.hint}" }, Input { value: ReadSignal::from(server), oninput: move |v| server.set(v), placeholder: endpoint.placeholder } }
             }
         }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
             let Some(service) = selected else { return };
             let mut entry = MessengerConfig::new(name().trim().to_owned(), service);
             entry.credential = Some(credential().trim().to_owned()).filter(|c| service.needs_credential() && !c.is_empty());

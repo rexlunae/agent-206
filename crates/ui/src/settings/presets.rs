@@ -13,11 +13,7 @@ pub(super) fn PresetLibrary() -> Element {
     let mut editing = use_signal(|| false);
     let mut generation = use_signal(|| 0_u64);
     let builtins = use_memo(move || {
-        if state.data.read().settings.provider_presets.include_builtins {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
+        CheckState::from(state.data.read().settings.provider_presets.include_builtins)
     });
     let snapshot = state.data.read();
     let library = &snapshot.settings.provider_presets;

@@ -99,11 +99,7 @@ pub(super) fn PolicyForm(
     let Some(current) = draft() else {
         return rsx! {};
     };
-    let available = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!busy);
     let scoped = matches!(current.kind, PolicyKind::Skills | PolicyKind::Triggers);
     let oversized = scoped && current.scopes().len() > a206_vault_channel::MAX_POLICY_SCOPES;
     rsx! {
@@ -127,12 +123,12 @@ pub(super) fn PolicyForm(
             for index in 0..current.scopes().len() {
                 ScopeRow { key: "{current.kind.key()}-{index}", draft, index, busy }
             }
-            Button { variant: ButtonVariant::Secondary, availability: if busy || current.scopes().len() >= a206_vault_channel::MAX_POLICY_SCOPES { Availability::Disabled } else { Availability::Enabled },
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!(busy || current.scopes().len() >= a206_vault_channel::MAX_POLICY_SCOPES)),
                 onclick: move |_| { if let Some(scopes) = draft.write().as_mut().and_then(PolicyDraft::scopes_mut) { scopes.push(String::new()); } },
                 "Add permitted identifier"
             }
         }
-        Button { variant: ButtonVariant::Primary, availability: if busy || oversized { Availability::Disabled } else { Availability::Enabled },
+        Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy || oversized)),
             onclick: move |_| { if let Some(current) = draft() { onsave.call((current.name.clone(), current.policy())); } },
             "Save policy"
         }
@@ -157,11 +153,7 @@ fn ScopeRow(mut draft: Signal<Option<PolicyDraft>>, index: usize, busy: bool) ->
             .and_then(|d| d.scopes().get(index).cloned())
             .unwrap_or_default()
     });
-    let available = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!busy);
     rsx! {
         Field { label: rsx! { "Permitted identifier {index + 1}" },
             Input { availability: available.clone(), value: ReadSignal::from(value),

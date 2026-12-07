@@ -232,7 +232,7 @@ fn NewWorkItem(
         CardFooter {
             Button {
                 variant: ButtonVariant::Primary,
-                availability: if saving() || title().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
+                availability: Availability::enabled_when(!(saving() || title().trim().is_empty())),
                 onclick: move |_| {
                     let Some(chosen_priority) = parse_named(WorkPriority::ALL, &priority()) else { return; };
                     let draft = WorkItemDraft {
@@ -405,13 +405,7 @@ fn WorkCapabilityToggle(
     onchange: EventHandler<bool>,
 ) -> Element {
     let mut checked = use_signal(|| selected);
-    let checked_state = use_memo(move || {
-        if checked() {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
-    });
+    let checked_state = use_memo(move || CheckState::from(checked()));
     rsx! {
         Checkbox {
             label: rsx! { "{capability.label()}" },

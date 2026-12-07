@@ -57,14 +57,14 @@ pub(crate) fn Imports() -> Element {
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Source settings" } CardSubtitle { "The path is on the gateway host, including when you connect remotely." } }
             CardBody {
-                Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: if busy() { Availability::Disabled } else { Availability::Enabled }, options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); review.set(None); failure.set(None); } } }
+                Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: Availability::enabled_when(!busy()), options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); review.set(None); failure.set(None); } } }
                 Field { label: rsx! { "Settings directory" }, hint: rsx! { {source_hint(tool())} },
-                    Input { value: ReadSignal::from(source), availability: if busy() { Availability::Disabled } else { Availability::Enabled }, placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); review.set(None); failure.set(None); } }
+                    Input { value: ReadSignal::from(source), availability: Availability::enabled_when(!busy()), placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); review.set(None); failure.set(None); } }
                 }
             }
             // The gateway validates its own host's path syntax. A web/TUI/
             // desktop client must not apply its platform's filesystem rules.
-            CardFooter { Button { variant: ButtonVariant::Primary, availability: if busy() || source().trim().is_empty() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| {
+            CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy() || source().trim().is_empty())), onclick: move |_| {
                 busy.set(true); failure.set(None); review.set(None);
                 let source = source();
                 let tool = tool();
@@ -130,7 +130,7 @@ fn ReviewPanel(review: Review) -> Element {
                 else { Text { tone: TextTone::Muted, "Receipt: imports/{applied.receipt.id}.toml on the gateway host." } }
             }
         } }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: if enabled && valid { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled && valid), onclick: move |_| {
             busy.set(true); attempted.set(true); failure.set(None);
             let chosen = selection();
             spawn(async move {
@@ -151,16 +151,10 @@ fn ProviderRow(
     mut selection: Signal<Selection>,
     enabled: bool,
 ) -> Element {
-    let checked = use_memo(move || {
-        if selection.read().providers.contains(&index) {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
-    });
+    let checked = use_memo(move || CheckState::from(selection.read().providers.contains(&index)));
     let available = provider.action == ProviderAction::Add;
     rsx! { Stack {
-        Checkbox { label: rsx! { "{provider.label}" }, checked: ReadSignal::from(checked), availability: if enabled && available { Availability::Enabled } else { Availability::Disabled },
+        Checkbox { label: rsx! { "{provider.label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled && available),
             onchange: move |on| { let mut value = selection.write(); if on { value.providers.insert(index); } else { value.providers.remove(&index); } } }
         Text { tone: TextTone::Muted, "{provider.api.label()} · {provider.base_url}" }
         if !available { Badge { {provider_status(&provider.action)} } }
@@ -174,16 +168,10 @@ fn MessengerRow(
     mut selection: Signal<Selection>,
     enabled: bool,
 ) -> Element {
-    let checked = use_memo(move || {
-        if selection.read().messengers.contains(&index) {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
-    });
+    let checked = use_memo(move || CheckState::from(selection.read().messengers.contains(&index)));
     let available = messenger.action == MessengerAction::Add;
     rsx! { Stack {
-        Checkbox { label: rsx! { "{messenger.name} · {messenger.source_kind}" }, checked: ReadSignal::from(checked), availability: if enabled && available { Availability::Enabled } else { Availability::Disabled },
+        Checkbox { label: rsx! { "{messenger.name} · {messenger.source_kind}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled && available),
             onchange: move |on| { let mut value = selection.write(); if on { value.messengers.insert(index); } else { value.messengers.remove(&index); } } }
         if available { Badge { "Will be imported disabled" } }
         if !available { Badge { {messenger_status(&messenger.action)} } }

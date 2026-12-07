@@ -54,13 +54,7 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
             .unwrap_or_default()
     });
     let mut programs = use_signal(|| initial.as_ref().is_some_and(|c| c.program_directories));
-    let programs_on = use_memo(move || {
-        if programs() {
-            CheckState::On
-        } else {
-            CheckState::Off
-        }
-    });
+    let programs_on = use_memo(move || CheckState::from(programs()));
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "{kind.label()}" } CardSubtitle { if kind == CodingBackend::Codex { "Codex app-server · isolated stdio" } else { "Claude Agent SDK · ACP adapter · isolated stdio" } } }
         CardBody { GridAuto {

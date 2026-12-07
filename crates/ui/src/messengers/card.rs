@@ -27,11 +27,7 @@ fn tone(state: MessengerState) -> BadgeTone {
 pub(super) fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> Element {
     let state = use_context::<State>();
     let enabled = config.enabled;
-    let enabled = use_memo(use_reactive!(|enabled| if enabled {
-        CheckState::On
-    } else {
-        CheckState::Off
-    }));
+    let enabled = use_memo(use_reactive!(|enabled| CheckState::from(enabled)));
     let endpoint = config.endpoint().unwrap_or("no server chosen").to_owned();
     let send_only = config.kind.is_send_only();
     let name = config.name.clone();
@@ -148,11 +144,11 @@ fn CardActions(config: MessengerConfig, status: MessengerStatus) -> Element {
     );
     rsx! {
         if config.kind.is_send_only() {
-            Button { variant: ButtonVariant::Secondary, availability: if config.enabled && status.state == MessengerState::Ready && config.credential.is_some() { Availability::Enabled } else { Availability::Disabled }, onclick: { let name = name.clone(); move |_| dispatch(state, Command::SendTestMessage { destination: name.clone() }) }, "Send test message" }
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(config.enabled && status.state == MessengerState::Ready && config.credential.is_some()), onclick: { let name = name.clone(); move |_| dispatch(state, Command::SendTestMessage { destination: name.clone() }) }, "Send test message" }
         } else if running {
             Button { variant: ButtonVariant::Secondary, onclick: { let name = name.clone(); move |_| dispatch(state, Command::DisconnectMessenger { name: name.clone() }) }, "Disconnect" }
         } else {
-            Button { variant: ButtonVariant::Secondary, availability: if config.enabled { Availability::Enabled } else { Availability::Disabled }, onclick: { let name = name.clone(); move |_| dispatch(state, Command::ConnectMessenger { name: name.clone() }) }, "Connect" }
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(config.enabled), onclick: { let name = name.clone(); move |_| dispatch(state, Command::ConnectMessenger { name: name.clone() }) }, "Connect" }
         }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { settings.messengers.retain(|m| m.name != name); }); }, "Remove messenger" }
     }

@@ -193,11 +193,7 @@ pub(super) fn Credentials(
         || editing().is_some()
         || deleting().is_some()
         || (panel.policy_editor)().is_some();
-    let available = if changing {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!changing);
     let rows = page
         .as_ref()
         .map(|page| {
@@ -233,7 +229,7 @@ pub(super) fn Credentials(
                             }
                             Button {
                                 variant: ButtonVariant::Ghost,
-                                availability: if changing { Availability::Disabled } else { Availability::Enabled },
+                                availability: Availability::enabled_when(!changing),
                                 onclick: {
                                     let name = name.clone();
                                     let destinations = meta.destinations.clone();
@@ -242,7 +238,7 @@ pub(super) fn Credentials(
                                 "Edit destinations for {meta.label}"
                             }
                             Button { variant: ButtonVariant::Ghost,
-                                availability: if changing { Availability::Disabled } else { Availability::Enabled },
+                                availability: Availability::enabled_when(!changing),
                                 onclick: {
                                     let name = name.clone();
                                     let policy = meta.policy.clone();
@@ -313,11 +309,7 @@ fn DeleteConfirmation(
     ondelete: EventHandler<String>,
     oncancel: EventHandler<()>,
 ) -> Element {
-    let available = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!busy);
     rsx! {
         h3 { "Delete this credential?" }
         Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{name:?}" }
@@ -335,11 +327,7 @@ fn CredentialPaging(
     next: Option<String>,
     onread: EventHandler<Option<String>>,
 ) -> Element {
-    let available = if unavailable || editing {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!(unavailable || editing));
     rsx! {
         Button { variant: ButtonVariant::Ghost, availability: available.clone(), onclick: move |_| onread.call(None), if failed { "Retry credentials" } else { "Refresh credentials" } }
         if let Some(next) = next {
@@ -357,11 +345,7 @@ fn DestinationForm(
     onsave: EventHandler<(String, Vec<String>)>,
     oncancel: EventHandler<()>,
 ) -> Element {
-    let available = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let available = Availability::enabled_when(!busy);
     rsx! {
         h3 { "Edit permitted destinations" }
         code { "{name}" }
@@ -388,7 +372,7 @@ fn CredentialStateAction(
     rsx! {
         Button {
             variant: ButtonVariant::Ghost,
-            availability: if busy { Availability::Disabled } else { Availability::Enabled },
+            availability: Availability::enabled_when(!busy),
             onclick: move |_| onrequest.call((name.clone(), !disabled)),
             if disabled { "Enable {label}" } else { "Disable {label}" }
         }
@@ -445,11 +429,7 @@ fn KeyForm(
         }
         // A disposed signal is already gone; no input buffer remains to clear.
     });
-    let availability = if busy || needs_auth {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!(busy || needs_auth));
     let ready = !busy
         && !needs_auth
         && !name.read().trim().is_empty()
@@ -471,8 +451,8 @@ fn KeyForm(
             }
         }
         SecretInput { value, generation: generation(), disabled: busy || needs_auth }
-        if needs_auth { Button { variant: ButtonVariant::Secondary, availability: if busy { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onauthenticate.call(()), "Authenticate to continue" } }
-        Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled },
+        if needs_auth { Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy), onclick: move |_| onauthenticate.call(()), "Authenticate to continue" } }
+        Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready),
             onclick: move |_| {
                 let input = KeyInput { name: name(), label: label(), destinations: origins.read().split_whitespace().map(str::to_owned).collect(), value: WireSecret::new(take(value)) };
                 generation += 1;

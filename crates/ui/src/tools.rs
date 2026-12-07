@@ -107,11 +107,7 @@ fn reduction_note(reduction: &OutputReduction) -> String {
 pub(crate) fn PendingApproval(thread: Uuid, request: ApprovalRequest) -> Element {
     let state = use_context::<State>();
     let mut deciding = use_signal(|| false);
-    let availability = if deciding() {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!deciding());
     let (approval, digest) = (request.id, request.digest.clone());
     let capabilities = capability_list(&request.capabilities);
     let decide = move |decision| {

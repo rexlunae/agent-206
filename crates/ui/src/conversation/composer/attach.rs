@@ -174,7 +174,7 @@ fn StagedList(
     }
     rsx! { div { class: "a206-attachment-chips", aria_label: label,
         for (index, item) in items.into_iter().enumerate() {
-            Button { size: ButtonSize::Sm, variant: ButtonVariant::Subtle, availability: if running { Availability::Disabled } else { Availability::Enabled },
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Subtle, availability: Availability::enabled_when(!running),
                 aria_label: item.remove, title: item.title,
                 onclick: move |_| onremove.call(index),
                 Icon { name: item.icon, size: IconSize::Sm } "{item.label}" Icon { name: IconName::Close, size: IconSize::Sm }

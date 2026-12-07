@@ -154,11 +154,7 @@ pub(super) fn Migration(
     let mut password = use_signal(String::new);
     let mut code = use_signal(String::new);
     let busy = (panel.busy)();
-    let availability = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!busy);
     let review = (panel.import_review)();
     let needs_code = (panel.import_totp)();
     let enabled = can_apply(review.as_ref(), &password(), &code(), needs_code, busy);
@@ -176,7 +172,7 @@ pub(super) fn Migration(
                 Input { availability: availability.clone(), autocomplete: "one-time-code", inputmode: "numeric", value: ReadSignal::from(code), oninput: move |v| code.set(v) }
             }
             Cluster {
-                Button { variant: ButtonVariant::Primary, availability: if enabled { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled), onclick: move |_| {
                     if !can_apply(panel.import_review.peek().as_ref(), &password.peek(), &code.peek(), *panel.import_totp.peek(), *panel.busy.peek()) { return; }
                     let password = WireSecret::new(take(password));
                     let code = take(code);
@@ -188,7 +184,7 @@ pub(super) fn Migration(
             Field { label: rsx! { "RustyClaw vault file" }, hint: rsx! { "Absolute file path on the broker host, usually credentials/secrets.json under your RustyClaw directory. This is not a browser upload." },
                 Input { availability: availability.clone(), value: ReadSignal::from(source), oninput: move |v| source.set(v), placeholder: "Absolute path to the encrypted vault" }
             }
-            Button { variant: ButtonVariant::Secondary, availability: if busy || source.read().trim().is_empty() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| { take(password); take(code); onpreview.call(source()); }, "Preview vault import" }
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!(busy || source.read().trim().is_empty())), onclick: move |_| { take(password); take(code); onpreview.call(source()); }, "Preview vault import" }
         }
     } }
 }

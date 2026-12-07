@@ -179,7 +179,7 @@ pub(super) fn AddJob() -> Element {
             SendFields { sends, text, inputs, arg_error }
             RepeatFields { when, invalid }
         } }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
             let Some(schedule) = prepared_schedule.clone() else { return };
             let Some(thread) = target else { return };
             let Ok(kind) = job_kind.clone() else { return };

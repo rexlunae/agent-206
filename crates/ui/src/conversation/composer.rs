@@ -244,7 +244,7 @@ fn PrimaryButton(
         label: match primary { Primary::Stop => name!("Stop response"), Primary::Run => name!("Run command"), Primary::Send => name!("Send message") },
         title: match primary { Primary::Stop => "Stop response", Primary::Run => "Run command · Enter", Primary::Send => "Send · Enter (Shift+Enter for a new line)" },
         class: "a206-compose-send", size: ButtonSize::Sm, variant: ButtonVariant::Primary,
-        availability: if can_send { Availability::Enabled } else { Availability::Disabled },
+        availability: Availability::enabled_when(can_send),
         onclick: move |_| if primary == Primary::Stop { stop(()) } else { submit(()) }
     } }
 }
@@ -255,7 +255,7 @@ fn SteerButton(text: Signal<String>, submit: Callback<()>) -> Element {
     rsx! { IconButton { icon: IconName::Send, label: name!("Add to the running response"),
         title: "Add to the running response · Enter",
         size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-        availability: if text.read().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
+        availability: Availability::enabled_when(!text.read().trim().is_empty()),
         onclick: move |_| submit(()),
     } }
 }
@@ -310,11 +310,7 @@ fn RunSettings(thread: Thread, running: bool) -> Element {
             .chain(efforts.into_iter().map(|v| SelectChoice::new(v.clone(), v)))
             .collect()
     };
-    let availability = if running {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!running);
     let selected_model = thread.model.clone();
     let allowed_for_mode = thread.subagent_models.clone();
     rsx! {

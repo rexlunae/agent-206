@@ -66,7 +66,7 @@ fn NewGoal(project: Uuid, goals: Vec<Goal>, failure: Signal<Option<ErrorReport>>
         CardFooter {
             Button {
                 variant: ButtonVariant::Primary,
-                availability: if ready { Availability::Enabled } else { Availability::Disabled },
+                availability: Availability::enabled_when(ready),
                 onclick: move |_| {
                     let draft = GoalDraft {
                         id: None,

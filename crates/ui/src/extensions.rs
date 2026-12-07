@@ -289,7 +289,7 @@ fn ExtensionCard(plugin: PluginSummary, onopen: EventHandler<Open>) -> Element {
                 {
                     let label = format!("Open {}", panel.title);
                     let target = Open { extension: id.clone(), panel: panel.id, title: panel.title };
-                    rsx! { Button { key: "{target.panel}", variant: ButtonVariant::Secondary, availability: if enabled { Availability::Enabled } else { Availability::Disabled },
+                    rsx! { Button { key: "{target.panel}", variant: ButtonVariant::Secondary, availability: Availability::enabled_when(enabled),
                         onclick: move |_| onopen.call(target.clone()), "{label}" } }
                 }
             }

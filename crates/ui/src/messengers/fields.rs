@@ -20,7 +20,7 @@ fn DraftField(
         Field { label: rsx! { "{label}" },
           div { class: "a206-field-controls",
             Input { value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder }
-            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: Availability::enabled_when(ready), onclick: move |_| {
                 onsubmit.call(draft().trim().to_owned());
                 draft.set(String::new());
             }, "{action}" }
@@ -105,7 +105,7 @@ pub(super) fn AllowList(
                 code { "{entry}" }
                 Cluster {
                     if !senders {
-                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_label: format!("Send test message to {entry} using {messenger}"), availability: if testable { Availability::Enabled } else { Availability::Disabled }, onclick: { let destination = chat_destination(&messenger, &entry); move |_| dispatch(state, Command::SendTestMessage { destination: destination.clone() }) }, "Send test" }
+                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_label: format!("Send test message to {entry} using {messenger}"), availability: Availability::enabled_when(testable), onclick: { let destination = chat_destination(&messenger, &entry); move |_| dispatch(state, Command::SendTestMessage { destination: destination.clone() }) }, "Send test" }
                     }
                     Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: { let messenger = messenger.clone(); let entry = entry.clone(); move |_| edit_list(state, &messenger, senders, |list, _| { list.remove(&entry); }) }, "Remove" }
                 }

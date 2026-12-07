@@ -158,7 +158,7 @@ pub(crate) fn HealthChecks() -> Element {
                                     Button {
                                         variant: ButtonVariant::Secondary,
                                         busy: repairing.read().as_ref() == Some(&fix),
-                                        availability: if busy { Availability::Disabled } else { Availability::Enabled },
+                                        availability: Availability::enabled_when(!busy),
                                         aria_label: format!("Repair: {fix}"),
                                         onclick: { let fix = fix.clone(); move |_| make(fix.clone()) },
                                         Icon { name: IconName::Settings, size: IconSize::Sm } "Repair"
@@ -174,7 +174,7 @@ pub(crate) fn HealthChecks() -> Element {
             }
         }
         CardFooter {
-            Button { variant: ButtonVariant::Secondary, busy: running(), availability: if busy { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| refresh(), if !running() { Icon { name: IconName::Refresh, size: IconSize::Sm } } if running() { "Checking…" } else { "Run health checks" } }
+            Button { variant: ButtonVariant::Secondary, busy: running(), availability: Availability::enabled_when(!busy), onclick: move |_| refresh(), if !running() { Icon { name: IconName::Refresh, size: IconSize::Sm } } if running() { "Checking…" } else { "Run health checks" } }
         }
     } }
 }

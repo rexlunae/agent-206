@@ -242,7 +242,7 @@ fn MemberPicker(
                             None => rsx! { "{profile_id} · unavailable — uncheck to remove" },
                         },
                         selected: chosen.contains(&profile_id),
-                        availability: if chosen.contains(&profile_id) || !full { Availability::Enabled } else { Availability::Disabled },
+                        availability: Availability::enabled_when(chosen.contains(&profile_id) || !full),
                         onchange: move |enabled: bool| {
                             let mut selected = members();
                             if enabled && selected.len() < MAX_MEMBERS && !selected.contains(&profile_id) {

@@ -40,17 +40,9 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
     let name = config.name.clone();
     // Reactive on the prop, so a change saved elsewhere reaches this control.
     let enabled = config.enabled;
-    let enabled = use_memo(use_reactive!(|enabled| if enabled {
-        CheckState::On
-    } else {
-        CheckState::Off
-    }));
+    let enabled = use_memo(use_reactive!(|enabled| CheckState::from(enabled)));
     let programs = config.program_directories;
-    let programs = use_memo(use_reactive!(|programs| if programs {
-        CheckState::On
-    } else {
-        CheckState::Off
-    }));
+    let programs = use_memo(use_reactive!(|programs| CheckState::from(programs)));
     let authority = AUTHORITY
         .iter()
         .filter(|(c, _)| config.capabilities.contains(c))
@@ -84,7 +76,7 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
             if running {
                 Button { variant: ButtonVariant::Secondary, onclick: { let name = name.clone(); move |_| dispatch(state, Command::DisconnectMcpServer { name: name.clone() }) }, "Disconnect" }
             } else {
-                Button { variant: ButtonVariant::Secondary, availability: if config.enabled { Availability::Enabled } else { Availability::Disabled }, onclick: { let name = name.clone(); move |_| dispatch(state, Command::ConnectMcpServer { name: name.clone() }) }, "Connect" }
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(config.enabled), onclick: { let name = name.clone(); move |_| dispatch(state, Command::ConnectMcpServer { name: name.clone() }) }, "Connect" }
             }
             Button { variant: ButtonVariant::Ghost, onclick: { let name = name.clone(); move |_| save_servers(state, |servers| servers.retain(|s| s.name != name)) }, "Remove server" }
         }
@@ -141,7 +133,7 @@ fn AddMcpServer() -> Element {
             } }
         }
         }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
             let capabilities = authority();
             let entry = McpServerConfig {
                 name: name().trim().to_owned(),
