@@ -2,10 +2,12 @@
 //! controls beside it. Every step shows what the gateway, the vault broker
 //! and the snapshot report right now; nothing is remembered as "done" by the
 //! page itself, and a fact nobody reported stays unknown. The steps are the
-//! ones `agent206 setup` walks through, plus a provider and a first
-//! conversation; projects, messengers and skills follow as extras.
+//! ones `agent206 setup` walks through, plus a provider, agent profiles and a
+//! first conversation; projects, messengers and skills follow as extras.
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{Command, ErrorKind, ErrorReport, GatewayPhase, Mode, Reply, SkillSummary};
+use a206_core::{
+    AgentProfiles, Command, ErrorKind, ErrorReport, GatewayPhase, Mode, Reply, SkillSummary,
+};
 use fc_dioxus::prelude::*;
 
 /// What a vault card last read from its broker, in terms the checklist uses.
@@ -55,7 +57,7 @@ mod steps;
 pub(crate) use steps::unfinished;
 use steps::{Progress, Step, extras, steps};
 #[cfg(test)]
-use steps::{provider_step, vault_steps};
+use steps::{agent_step, provider_step, vault_steps};
 
 /// The profile's skills as the gateway last listed them, and a way to list
 /// them again; `None` while a listing is pending.
@@ -108,16 +110,59 @@ fn use_skill_listing(state: State) -> SkillListing {
     listing
 }
 
+#[derive(Clone, Copy)]
+struct ProfileListing {
+    profiles: Signal<Option<Result<AgentProfiles, ErrorReport>>>,
+    latest: Signal<u64>,
+}
+impl ProfileListing {
+    fn reload(mut self) {
+        let request = self.latest.peek().wrapping_add(1);
+        self.latest.set(request);
+        self.profiles.set(None);
+        spawn(async move {
+            let result = crate::profiles::load().await;
+            if let Err(report) = &result {
+                crate::error::record("agent_profiles", report);
+            }
+            if *self.latest.peek() == request {
+                self.profiles.set(Some(result));
+            }
+        });
+    }
+}
+
+fn use_profile_listing(state: State) -> ProfileListing {
+    let listing = ProfileListing {
+        profiles: use_signal(|| None),
+        latest: use_signal(|| 0),
+    };
+    let gateway_generation = (state.gateway_generation)();
+    use_effect(use_reactive!(|gateway_generation| {
+        let _ = gateway_generation;
+        listing.reload();
+    }));
+    listing
+}
+
 #[component]
 pub(crate) fn Welcome() -> Element {
     let state = use_context::<State>();
     let progress = use_context_provider(|| VaultProgress(Signal::new(None)));
     let now = crate::catalogs::use_catalog_clock(state)();
     let listing = use_skill_listing(state);
+    let profiles = use_profile_listing(state);
     let vault = initial_vault(progress);
     let snapshot = state.data.read();
     let gateway = state.gateway.read();
-    let steps = steps(gateway.as_ref(), vault, &snapshot, now);
+    let profile_result = (profiles.profiles)();
+    let steps = steps(
+        gateway.as_ref(),
+        vault,
+        &snapshot,
+        now,
+        profile_result.as_ref(),
+    );
     let gateway_running = gateway
         .as_ref()
         .is_some_and(|report| report.phase == GatewayPhase::Running);
@@ -126,6 +171,10 @@ pub(crate) fn Welcome() -> Element {
     let skills_failed = skills.and_then(Result::err);
     rsx! { PageFrame { icon: IconName::Check, kicker: "Get started", title: "Set up Agent 206.", description: "Each step shows what your gateway and vault report now. Finish them in any order; this page updates as you go.", settings_child: true,
         SetupChecklist { steps }
+        if let Some(Err(report)) = profile_result {
+            ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
+        }
+        Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| profiles.reload(), "Check agent profiles again" }
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "When you're ready" }
                 Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| listing.reload(), "Check skills again" }
@@ -339,14 +388,26 @@ mod tests {
             Some(facts(false, false, None, None)),
             &snapshot,
             0,
+            Some(&Ok(AgentProfiles::default())),
         );
-        assert_eq!(progress(&steps), [Progress::ToDo; 6]);
+        assert_eq!(
+            progress(&steps),
+            [
+                Progress::ToDo,
+                Progress::ToDo,
+                Progress::ToDo,
+                Progress::ToDo,
+                Progress::ToDo,
+                Progress::Optional,
+                Progress::ToDo
+            ]
+        );
         assert!(unfinished(&snapshot, 0));
     }
 
     #[test]
     fn nothing_reported_is_checking_not_done() {
-        let steps = steps(None, None, &crate::empty_snapshot(), 0);
+        let steps = steps(None, None, &crate::empty_snapshot(), 0, None);
         assert_eq!(progress(&steps[..4]), [Progress::Checking; 4]);
     }
 
@@ -423,9 +484,35 @@ mod tests {
             Some(facts(true, true, Some(true), Some(true))),
             &snapshot,
             0,
+            Some(&Ok(AgentProfiles {
+                profiles: vec![a206_core::AgentProfile {
+                    id: "helper".into(),
+                    name: "Helper".into(),
+                    description: None,
+                    mode: None,
+                    model: None,
+                    connection: None,
+                    capabilities: None,
+                    instructions: String::new(),
+                    digest: String::new(),
+                }],
+                problems: vec![],
+            })),
         );
-        assert_eq!(progress(&steps), [Progress::Done; 6]);
+        assert_eq!(progress(&steps), [Progress::Done; 7]);
         assert!(!unfinished(&snapshot, 0));
+    }
+
+    #[test]
+    fn agent_profile_step_distinguishes_checking_failure_and_optional_setup() {
+        assert_eq!(agent_step(None).progress, Progress::Checking);
+        let failure = Err(ErrorReport::new(ErrorKind::Unavailable, "offline"));
+        assert_eq!(agent_step(Some(&failure)).progress, Progress::Unknown);
+        let empty = Ok(AgentProfiles::default());
+        let step = agent_step(Some(&empty));
+        assert_eq!(step.progress, Progress::Optional);
+        assert_eq!(step.page, Some(Route::Prompts {}));
+        assert!(step.detail.contains("without one"));
     }
 
     #[test]
@@ -548,11 +635,16 @@ mod tests {
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("Setup checklist"), "{html}");
         // Nothing has reported yet, so nothing is counted as done.
-        assert!(html.contains("0 of 6 done"), "{html}");
+        assert!(html.contains("0 of 7 done"), "{html}");
         assert!(html.contains("Checking the configured gateway"), "{html}");
         assert!(html.contains("Checking the vault"), "{html}");
         assert!(
             html.contains(&format!("href=\"{}\"", Route::Providers {})),
+            "{html}"
+        );
+        assert!(html.contains("Configure agent profiles"), "{html}");
+        assert!(
+            html.contains(&format!("href=\"{}\"", Route::Prompts {})),
             "{html}"
         );
         assert!(html.contains("Start a conversation"), "{html}");
