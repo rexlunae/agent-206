@@ -16,26 +16,28 @@ fn is_appearance(path: &str) -> bool {
 pub(crate) fn use_navigation() {
     let open = use_signal(|| false);
     let mut pending = use_signal(|| false);
-    let (host_navigation, host_events) = use_hook(|| {
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-        (sender, Arc::new(tokio::sync::Mutex::new(receiver)))
-    });
-    use_future({
-        let host_events = host_events.clone();
-        move || {
-            let host_events = host_events.clone();
-            async move {
-                loop {
-                    if host_events.lock().await.recv().await.is_none() {
-                        break;
-                    }
-                    let mut open = open;
-                    open.set(false);
-                }
+    // The renderer's own history callbacks wake this loop. A reactive
+    // context's receiver is a futures channel, so it works on every
+    // renderer with no async runtime and no `tokio`.
+    let (host_navigation, host_events) = dioxus::dioxus_core::ReactiveContext::new();
+    let host_events = use_hook(|| Arc::new(std::sync::Mutex::new(Some(host_events))));
+    let host_navigation = Arc::new(host_navigation);
+    let open_loop = open;
+    use_future(move || {
+        let mut open = open_loop;
+        let host_events = Arc::clone(&host_events);
+        async move {
+            use futures_util::StreamExt;
+            let Some(mut host_events) = host_events.lock().ok().and_then(|mut slot| slot.take())
+            else {
+                return;
+            };
+            while host_events.next().await.is_some() {
+                open.set(false);
             }
         }
     });
-    let history_events = host_navigation.clone();
+    let history_events = Arc::clone(&host_navigation);
     let history = use_hook(move || {
         let inner = dioxus::history::history();
         if is_appearance(&inner.current_route()) {
@@ -70,7 +72,7 @@ pub(crate) fn use_open_pending(navigable: bool) {
 struct AppearanceNavigation {
     inner: Rc<dyn History>,
     open: Signal<bool>,
-    host_navigation: tokio::sync::mpsc::UnboundedSender<()>,
+    host_navigation: Arc<dioxus::dioxus_core::ReactiveContext>,
 }
 impl AppearanceNavigation {
     fn set_open(&self, value: bool) {
@@ -119,11 +121,12 @@ impl History for AppearanceNavigation {
         self.inner.external(url)
     }
     fn updater(&self, callback: Arc<dyn Fn() + Send + Sync>) {
-        let host_navigation = self.host_navigation.clone();
+        let host_navigation = Arc::clone(&self.host_navigation);
         self.inner.updater(Arc::new(move || {
-            if host_navigation.send(()).is_err() {
-                tracing::debug!("appearance navigation listener has stopped");
-            }
+            // Both the renderer's own jump and the callback queued on this
+            // provider are notifications: mark the subscribing effect stale so
+            // it re-reads, whichever one the renderer drives.
+            host_navigation.mark_dirty();
             callback();
         }));
     }

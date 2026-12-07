@@ -13,8 +13,8 @@ pub fn Overview() -> Element {
         Card { variant: CardVariant::Feature, as_: CardTag::Div, class: "a206-hero",
             div { class: "a206-hero-copy",
                 div { class: "a206-page-heading", crate::PageIcon { name: IconName::Home } h1 { "Workspace" } }
-                p { class: "a206-muted", "Conversations, projects, and local services." }
-                div { class: "a206-row",
+                p { class: "fc-u-text-muted", "Conversations, projects, and local services." }
+                div { class: "fc-cluster",
                     Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), Icon { name: IconName::Plus, size: IconSize::Sm } "Start a conversation" }
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Projects {}.to_string(), Icon { name: IconName::Folder, size: IconSize::Sm } "Open a project" }
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Gateway {}.to_string(), Icon { name: IconName::Terminal, size: IconSize::Sm } "Manage gateway" }
@@ -24,32 +24,32 @@ pub fn Overview() -> Element {
                 Badge { tone: BadgeTone::Accent, Icon { name: IconName::Play, size: IconSize::Sm } "{snapshot.threads.iter().filter(|t| t.state == a206_core::RunState::Running).count()} active responses" } }
         }
         if crate::welcome::unfinished(&snapshot, now) {
-            Card { variant: CardVariant::Subtle, CardBody { div { class: "a206-row a206-between",
-                div { strong { class: "a206-icon-label", Icon { name: IconName::Warning, size: IconSize::Sm } "Setup incomplete" } p { class: "a206-muted", "Open the setup checklist to see the remaining steps." } }
+            Card { variant: CardVariant::Subtle, CardBody { div { class: "fc-cluster fc-cluster--between",
+                div { strong { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Warning, size: IconSize::Sm } "Setup incomplete" } p { class: "fc-u-text-muted", "Open the setup checklist to see the remaining steps." } }
                 LinkButton { variant: ButtonVariant::Primary, href: Route::Welcome {}.to_string(), Icon { name: IconName::ArrowEnd, size: IconSize::Sm } "Get started" }
             } } }
         }
-        div { class: "a206-grid",
-            Metric { label: name!("Conversations"), title: rsx! { span { class: "a206-icon-label", Icon { name: IconName::Sparkles, size: IconSize::Sm } "Conversations" } }, value: Some(snapshot.threads.len() as f64), display: snapshot.threads.len().to_string(), meta: rsx! {} }
-            Metric { label: name!("Projects"), title: rsx! { span { class: "a206-icon-label", Icon { name: IconName::Folder, size: IconSize::Sm } "Projects" } }, value: Some(snapshot.projects.len() as f64), display: snapshot.projects.len().to_string(), meta: rsx! { "Coordinator conversations" } }
-            Metric { label: name!("Configured providers"), title: rsx! { span { class: "a206-icon-label", Icon { name: IconName::Link, size: IconSize::Sm } "Providers" } }, value: Some(snapshot.settings.providers.len() as f64), display: snapshot.settings.providers.len().to_string(), meta: rsx! { "Configured connections" } }
+        div { class: "fc-grid-auto",
+            Metric { label: name!("Conversations"), title: rsx! { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Sparkles, size: IconSize::Sm } "Conversations" } }, value: Some(snapshot.threads.len() as f64), display: snapshot.threads.len().to_string(), meta: rsx! {} }
+            Metric { label: name!("Projects"), title: rsx! { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Folder, size: IconSize::Sm } "Projects" } }, value: Some(snapshot.projects.len() as f64), display: snapshot.projects.len().to_string(), meta: rsx! { "Coordinator conversations" } }
+            Metric { label: name!("Configured providers"), title: rsx! { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Link, size: IconSize::Sm } "Providers" } }, value: Some(snapshot.settings.providers.len() as f64), display: snapshot.settings.providers.len().to_string(), meta: rsx! { "Configured connections" } }
         }
         Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: IconName::Sparkles, size: IconSize::Sm } "Recent conversations" } } }
+            CardHeader { CardTitle { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Sparkles, size: IconSize::Sm } "Recent conversations" } } }
             CardBody {
                 ConversationList { limit: 8 }
             }
             CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Conversations {}.to_string(), "All conversations ({snapshot.threads.len()})" } }
         }
         h2 { "Shortcuts" }
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             for (title, body, target) in [
                 ("Connections", "Configure providers and refresh available models.", Route::Providers {}),
                 ("Projects", "Create a project or open its coordinator.", Route::Projects {}),
                 ("Appearance", "Set the theme, color scheme and contrast.", Route::Appearance {}),
             ] {
-                Card { variant: CardVariant::Elevated, CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: target.icon(), size: IconSize::Sm } "{title}" } } }
-                    CardBody { p { class: "a206-muted", "{body}" } }
+                Card { variant: CardVariant::Elevated, CardHeader { CardTitle { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: target.icon(), size: IconSize::Sm } "{title}" } } }
+                    CardBody { p { class: "fc-u-text-muted", "{body}" } }
                     CardFooter {
                         if target == (Route::Appearance {}) {
                             Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| { let mut open = state.appearance; open.set(true); }, "Open {title}" Icon { name: IconName::Settings, size: IconSize::Sm } }
@@ -60,7 +60,7 @@ pub fn Overview() -> Element {
                 }
             }
         }
-        Card { variant: CardVariant::Subtle, CardBody { div { class: "a206-row a206-between", div { strong { class: "a206-icon-label", Icon { name: IconName::Lock, size: IconSize::Sm } "Tool permissions" } p { class: "a206-muted", "Agents begin without tool grants. Modes and delegated tasks can narrow access further." } } LinkButton { variant: ButtonVariant::Secondary, href: Route::Security {}.to_string(), "Security details" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } } } }
+        Card { variant: CardVariant::Subtle, CardBody { div { class: "fc-cluster fc-cluster--between", div { strong { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Lock, size: IconSize::Sm } "Tool permissions" } p { class: "fc-u-text-muted", "Agents begin without tool grants. Modes and delegated tasks can narrow access further." } } LinkButton { variant: ButtonVariant::Secondary, href: Route::Security {}.to_string(), "Security details" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } } } }
     } } }
 }
 #[component]
@@ -92,14 +92,14 @@ fn ConversationList(
         .take(limit.unwrap_or(usize::MAX))
         .collect();
     rsx! { div { class: "a206-nav-group",
-        if threads.is_empty() { p { class: "a206-muted", if snapshot.threads.is_empty() { "Start a conversation to begin." } else { "No conversations match this title." } } }
+        if threads.is_empty() { p { class: "fc-u-text-muted", if snapshot.threads.is_empty() { "Start a conversation to begin." } else { "No conversations match this title." } } }
         for thread in threads {
             { let id = thread.id;
               let model = thread.model.as_ref().and_then(|key| snapshot.catalogs.iter().flat_map(|c| &c.models).find(|m| &m.key == key)).map(|m| m.name.as_str()).unwrap_or("Choose a model");
               rsx! { LinkButton { key: "{id}", class: "a206-recent-thread", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                   href: Route::Chat { id, split: None, message: None }.to_string(),
                   Icon { name: IconName::Sparkles, size: IconSize::Sm }
-                  span { class: "a206-nav-title", strong { "{thread.title}" } span { class: "a206-muted", "{model} · {thread.messages.len()} messages" } }
+                  span { class: "a206-nav-title", strong { "{thread.title}" } span { class: "fc-u-text-muted", "{model} · {thread.messages.len()} messages" } }
                   Badge { tone: BadgeTone::Accent, "{thread.mode.label()}" }
                   Badge { tone: if thread.state == a206_core::RunState::Failed { BadgeTone::Danger } else { BadgeTone::Neutral }, "{thread.state:?}" }
               } }
@@ -113,13 +113,13 @@ pub fn Projects() -> Element {
     let mut name = use_signal(String::new);
     let mut root = use_signal(String::new);
     rsx! { PageFrame { icon: IconName::Folder, kicker: "Workspace", title: "Projects", description: "Create a project with a workspace directory and coordinator conversation.",
-        Card { CardBody { div { class: "a206-grid",
+        Card { CardBody { div { class: "fc-grid-auto",
             Field { label: rsx! { "Project name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
             Field { label: rsx! { "Workspace directory" }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute path on the gateway host" } }
         } } CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateProject { name: name(), root: root() }), Icon { name: IconName::Plus, size: IconSize::Sm } "Create project" } } }
-        div { class: "a206-grid", for project in &state.data.read().projects {
+        div { class: "fc-grid-auto", for project in &state.data.read().projects {
             { let manager = project.manager; let project_id = project.id; rsx! { Card {
-                CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
+                CardHeader { CardTitle { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
                 CardFooter {
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" }
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Work { project: Some(project_id) }.to_string(), Icon { name: IconName::Check, size: IconSize::Sm } "Work board" }
@@ -137,7 +137,7 @@ pub fn Downloads() -> Element {
     let mut hash = use_signal(String::new);
     let mut models_directory = use_signal(|| false);
     rsx! { PageFrame { icon: IconName::Download, kicker: "Workbench", title: "Downloads", description: "Start, monitor or cancel downloads. Supply a SHA-256 hash to verify the file.",
-        Card { CardBody { div { class: "a206-grid",
+        Card { CardBody { div { class: "fc-grid-auto",
             Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), r#type: InputType::Url } }
             Field { label: rsx! { "Filename" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
             Field { label: rsx! { "Expected SHA-256 (optional)" }, Input { value: ReadSignal::from(hash), oninput: move |v| hash.set(v) } }
@@ -179,11 +179,11 @@ pub fn Documents() -> Element {
         });
     };
     rsx! { PageFrame { icon: IconName::File, kicker: "Workbench", title: "Documents & Git", description: "Read a project file or inspect its Git status.",
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             Field { label: rsx! { "Project" }, NativeSelect { value: project(), onchange: move |v| project.set(v), option { value: "", "Select a project…" } for p in &state.data.read().projects { option { value: "{p.id}", "{p.name}" } } } }
             Field { label: rsx! { "Document path" }, Input { value: ReadSignal::from(path), oninput: move |v| path.set(v), placeholder: "Path relative to your project" } }
         }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             Button { variant: ButtonVariant::Primary, onclick: move |_| if let Ok(project) = Uuid::parse_str(&project()) { read(Command::ReadDocument { project, path: path() }); }, "Read document" }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| if let Ok(project) = Uuid::parse_str(&project()) { read(Command::GitStatus { project }); }, "Git status" }
         }
@@ -230,13 +230,13 @@ pub fn Joshua() -> Element {
             Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
             Field { label: rsx! { "API port" }, Input { value: ReadSignal::from(port), oninput: move |v| port.set(v), r#type: InputType::Number } }
             Field { label: rsx! { "SSH endpoint (optional)" }, Input { value: ReadSignal::from(remote), oninput: move |v| remote.set(v), placeholder: "ssh://user@host" } }
-        } p { class: "a206-muted", "{service_status}" } }
+        } p { class: "fc-u-text-muted", "{service_status}" } }
         CardFooter {
             Button { variant: ButtonVariant::Primary, onclick: move |_| { if let Ok(port) = port().parse() { dispatch(state, Command::StartJoshua { label: label(), model_file: model(), port, remote: (!remote().is_empty()).then_some(remote()) }); } else { state.status.set("Enter a valid API port".into()); } }, "Start Joshua" }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::StopJoshua), "Stop managed process" }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| { spawn(async move { if let Ok(Reply::Text(text)) = call(Command::JoshuaStatus).await { service_status.set(text); } }); }, "Check status" }
         } }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             LinkButton { variant: ButtonVariant::Secondary, href: Route::Downloads {}.to_string(), "Download a model" }
             LinkButton { variant: ButtonVariant::Secondary, href: Route::Providers {}.to_string(), "Discover models" }
         }
@@ -254,7 +254,7 @@ pub fn Gateway() -> Element {
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
             CardBody {
-                p { class: "a206-muted", {report.as_ref().map(|report| report.target.clone()).unwrap_or_else(|| "Checking configured connection…".into())} }
+                p { class: "fc-u-text-muted", {report.as_ref().map(|report| report.target.clone()).unwrap_or_else(|| "Checking configured connection…".into())} }
                 if let Some(info) = info {
                     dl { class: "a206-fact-grid",
                         dt { "Process" } dd { "{info.pid}" }
@@ -314,7 +314,7 @@ fn GatewayControls() -> Element {
         Availability::Disabled
     };
     rsx! { Card { variant: CardVariant::Feature,
-        CardHeader { CardTitle { span { class: "a206-icon-label", Icon { name: IconName::Terminal, size: IconSize::Sm } "Gateway controls" } }
+        CardHeader { CardTitle { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Terminal, size: IconSize::Sm } "Gateway controls" } }
             Badge { tone: if running { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
                 if let Some(action) = busy { "{action:?} in progress" } else { "{label}" }
             }
