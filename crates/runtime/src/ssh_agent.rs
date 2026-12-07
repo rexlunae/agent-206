@@ -53,19 +53,10 @@ pub async fn serve<S: Signer>(listener: UnixListener, mut agent: Agent<S>) {
         };
         let expected = *agent.client.borrow();
         let credentials = stream.peer_cred().ok();
-        let peer = credentials
-            .as_ref()
-            .and_then(|credentials| credentials.pid());
+        let peer = peer_pid(&stream);
         let peer_uid = credentials.as_ref().map(|credentials| credentials.uid());
         let allowed = expected.is_some_and(|expected| {
-            credentials
-                .as_ref()
-                .is_some_and(|credentials| match credentials.pid() {
-                    Some(pid) => u32::try_from(pid).ok() == Some(expected),
-                    // macOS does not expose peer PIDs; its owner-only socket
-                    // directory limits the fallback to this user's processes.
-                    None => credentials.uid() == nix::unistd::geteuid().as_raw(),
-                })
+            peer == Some(expected) && peer_uid == Some(nix::unistd::geteuid().as_raw())
         });
         if !allowed {
             tracing::warn!(
@@ -84,6 +75,14 @@ pub async fn serve<S: Signer>(listener: UnixListener, mut agent: Agent<S>) {
             );
         }
     }
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid).ok()?;
+    #[cfg(not(target_os = "macos"))]
+    let pid = stream.peer_cred().ok()?.pid()?;
+    u32::try_from(pid).ok()
 }
 
 async fn answer<S: Signer>(
@@ -293,5 +292,17 @@ mod tests {
             .unwrap();
         assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_pid_identifies_the_connected_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent");
+        let listener = UnixListener::bind(&path).unwrap();
+        let connecting = UnixStream::connect(&path);
+        let (accepted, connected) =
+            tokio::join!(async { listener.accept().await.unwrap().0 }, connecting);
+        let _connected = connected.unwrap();
+        assert_eq!(peer_pid(&accepted), Some(std::process::id()));
     }
 }

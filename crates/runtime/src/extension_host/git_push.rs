@@ -308,7 +308,8 @@ pub(super) fn check_ssh_service_override(
 ) -> Result<(), RemoteError> {
     if matches!(url, RemoteUrl::Ssh(_))
         && settings
-            .string(&format!("remote.{remote}.{setting}"))
+            .strings(&format!("remote.{remote}.{setting}"))
+            .first()
             .is_some_and(|configured| configured != default)
     {
         return Err(RemoteError::UnsupportedSshServiceOverride { setting });
@@ -675,6 +676,52 @@ mod tests {
             "[remote \"origin\"]\n\turl = https://{host}/a.git\n\treceivepack = ./custom-receive\n"
         ));
         assert!(target_of(&https, None, None).is_ok());
+    }
+
+    #[test]
+    fn ssh_receivepack_uses_the_first_value_in_git_config_order() {
+        let host = format!("{}.example", nonce());
+        let cases = [
+            (
+                "[remote \"origin\"]\n\turl = git@HOST:a.git\n\treceivepack = git-receive-pack\n\treceivepack = ./custom\n",
+                true,
+            ),
+            (
+                "[remote \"origin\"]\n\turl = git@HOST:a.git\n\treceivepack = ./custom\n\treceivepack = git-receive-pack\n",
+                false,
+            ),
+        ];
+        for (config, accepted) in cases {
+            let config = config.replace("HOST", &host);
+            let dir = project(&config);
+            assert_eq!(target_of(&dir, None, None).is_ok(), accepted);
+        }
+
+        for (user_value, repository_value, accepted) in [
+            ("git-receive-pack", "./custom", true),
+            ("./custom", "git-receive-pack", false),
+        ] {
+            let dir = project(&format!(
+                "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = {repository_value}\n"
+            ));
+            let repo = gix::open(dir.path()).unwrap();
+            let user_text = format!("[remote \"origin\"]\n\treceivepack = {user_value}\n");
+            let user_config = gix::config::File::try_from(user_text.as_str()).unwrap();
+            let user = super::super::git_commit::UserGit::given(user_config, None);
+            let settings = Settings::resolve(&repo, &user).unwrap();
+            let url = remote_url(&format!("git@{host}:a.git")).unwrap();
+            assert_eq!(
+                check_ssh_service_override(
+                    &settings,
+                    "origin",
+                    &url,
+                    "receivepack",
+                    "git-receive-pack"
+                )
+                .is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]

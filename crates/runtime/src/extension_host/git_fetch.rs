@@ -524,6 +524,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn ssh_uploadpack_uses_the_first_repository_value() {
+        let host = format!("{}.example", nonce());
+        for (first, second, accepted) in [
+            ("git-upload-pack", "./custom-upload", true),
+            ("./custom-upload", "git-upload-pack", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = gix::init(dir.path()).unwrap();
+            let config = dir.path().join(".git/config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[remote \"origin\"]\n\turl = ssh://{host}/a.git\n\tuploadpack = {first}\n\tuploadpack = {second}\n"
+            ));
+            std::fs::write(config, text).unwrap();
+            let settings = settings(&repo).unwrap();
+            assert_eq!(git_fetch_url(&settings, "origin").is_ok(), accepted);
+        }
+    }
+
     /// A commit on `reference` with a new file, on top of `parent`.
     fn commit(repo: &gix::Repository, reference: &str, parent: Option<ObjectId>) -> ObjectId {
         let base = match parent {
