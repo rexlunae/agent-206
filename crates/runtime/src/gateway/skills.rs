@@ -181,16 +181,20 @@ impl Gateway {
         enabled: bool,
         reviewed: Option<&str>,
     ) -> Result<()> {
-        let dir = self.project_skills_dir(project)?;
-        let name = name.to_owned();
-        let name_for_edit = name.clone();
-        let reviewed = reviewed.map(str::to_owned);
-        let digest = bounded_blocking(
-            self.project_skill_io.clone(),
-            PROJECT_SKILL_TIMEOUT,
-            move || reviewed_pin(&dir, &name, enabled, reviewed.as_deref()),
-        )
-        .await?;
+        let name_for_edit = name.to_owned();
+        let digest = if enabled {
+            let dir = self.project_skills_dir(project)?;
+            let name = name.to_owned();
+            let reviewed = reviewed.map(str::to_owned);
+            bounded_blocking(
+                self.project_skill_io.clone(),
+                PROJECT_SKILL_TIMEOUT,
+                move || reviewed_pin(&dir, &name, true, reviewed.as_deref()),
+            )
+            .await?
+        } else {
+            None
+        };
         self.edit_skill_pins(|settings| {
             let pins = settings.enabled_project_skills.entry(project).or_default();
             match digest {
@@ -287,6 +291,43 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoking_a_project_skill_does_not_wait_for_project_reads() {
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(state.path()).unwrap();
+        let (project, _) = project(&g, root.path()).await;
+        write_in_project(root.path(), "notes", "Reviewed.");
+        let digest = g.read_project_skill(project, "notes").await.unwrap().digest;
+        g.set_project_skill_enabled(project, "notes", true, Some(&digest))
+            .await
+            .unwrap();
+
+        let permits = g
+            .project_skill_io
+            .clone()
+            .acquire_many_owned(2)
+            .await
+            .unwrap();
+        let revoked = tokio::time::timeout(
+            Duration::from_millis(100),
+            g.set_project_skill_enabled(project, "notes", false, None),
+        )
+        .await
+        .expect("revocation must not wait for project filesystem permits");
+        revoked.unwrap();
+        assert!(
+            g.lock()
+                .unwrap()
+                .state
+                .settings
+                .enabled_project_skills
+                .get(&project)
+                .is_none()
+        );
+        drop(permits);
     }
 
     fn write(g: &Gateway, name: &str, body: &str) {
