@@ -56,7 +56,7 @@ pub(crate) fn RunBudgets(thread: Id) -> Element {
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let snapshot = state.data.read();
-    let Some(current) = snapshot.threads.iter().find(|t| t.id == thread) else {
+    let Some(current) = snapshot.thread(thread) else {
         return rsx! { p { "Run limits unavailable: conversation is missing." } };
     };
     let current = current.tool_budget;

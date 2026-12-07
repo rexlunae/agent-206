@@ -158,6 +158,22 @@ pub(crate) struct State {
     #[cfg(target_arch = "wasm32")]
     pub sign_in: Signal<bool>,
 }
+impl State {
+    /// The gateway is connected and not starting, stopping or switching, so
+    /// it takes commands that create work.
+    pub(crate) fn ready(&self) -> bool {
+        (self.connected)() && self.gateway_busy.read().is_none()
+    }
+}
+/// A value read from one conversation in the latest snapshot, recomputed when
+/// the snapshot changes; `None` once the conversation is gone.
+pub(crate) fn use_thread<T: PartialEq + 'static>(
+    id: uuid::Uuid,
+    read: impl Fn(&a206_core::Thread) -> T + 'static,
+) -> Memo<Option<T>> {
+    let state = use_context::<State>();
+    use_memo(move || state.data.read().thread(id).map(&read))
+}
 pub(crate) fn empty_snapshot() -> Snapshot {
     Snapshot {
         settings: Settings::default(),
@@ -816,7 +832,7 @@ fn Header(palette: Signal<bool>, navigable: bool) -> Element {
                 availability: if navigable { Availability::Enabled } else { Availability::Disabled },
                 onclick: move |_| { let mut open = state.appearance; open.set(true); }, Icon { name: IconName::Settings } "Theme" }
             SignOut {}
-            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: if (state.connected)() && state.gateway_busy.read().is_none() { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), "+ New chat" }
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: if state.ready() { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), "+ New chat" }
         }
     } }
 }

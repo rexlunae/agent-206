@@ -34,10 +34,10 @@ fn children(snapshot: &Snapshot, parent: Uuid) -> Vec<Thread> {
 pub(crate) fn Subagents(thread: Uuid) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
-    let current = snapshot.threads.iter().find(|t| t.id == thread);
+    let current = snapshot.thread(thread);
     let parent = current
         .and_then(|t| t.parent)
-        .map(|id| (id, snapshot.threads.iter().find(|t| t.id == id)));
+        .map(|id| (id, snapshot.thread(id)));
     let below: Vec<Thread> = children(&snapshot, thread)
         .into_iter()
         .filter(|child| child.id != thread)

@@ -41,7 +41,7 @@ pub fn Inbox() -> Element {
     let delegator = |thread: &Thread| {
         thread
             .parent
-            .and_then(|parent| snapshot.threads.iter().find(|t| t.id == parent))
+            .and_then(|parent| snapshot.thread(parent))
             .map(|t| t.title.clone())
     };
     rsx! { PageFrame { icon: IconName::Bell, kicker: "Supervision", title: "Waiting on you.", description: "Tool calls asking for approval and questions agents asked, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",

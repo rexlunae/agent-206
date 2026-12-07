@@ -305,11 +305,7 @@ fn ProposalCard(proposal: ExtensionProposal) -> Element {
     let summary = &proposal.summary;
     let (conversation, replaces) = {
         let data = state.data.read();
-        let conversation = data
-            .threads
-            .iter()
-            .find(|t| t.id == proposal.thread)
-            .map(|t| t.title.clone());
+        let conversation = data.thread(proposal.thread).map(|t| t.title.clone());
         let replaces = data.plugins.iter().find(|p| p.id == summary.id).cloned();
         (conversation, replaces)
     };

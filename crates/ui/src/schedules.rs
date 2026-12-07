@@ -244,11 +244,7 @@ fn send_choices(plugins: &[PluginSummary]) -> Vec<(Sends, String)> {
 }
 
 fn title(snapshot: &Snapshot, thread: Uuid) -> Option<String> {
-    snapshot
-        .threads
-        .iter()
-        .find(|t| t.id == thread)
-        .map(|t| t.title.clone())
+    snapshot.thread(thread).map(|t| t.title.clone())
 }
 
 #[component]

@@ -1,6 +1,8 @@
 //! Choosing a model stays in chat; setup is an explicit choice in the list.
-use super::*;
-use a206_core::{ModelKey, Snapshot};
+use crate::{State, dispatch, route::Route};
+use a206_core::{Command, ModelKey, Snapshot};
+use fc_dioxus::prelude::*;
+use uuid::Uuid;
 
 fn value(key: &ModelKey) -> String {
     format!("{}:{}", key.provider, key.model)
@@ -164,9 +166,7 @@ pub(super) fn ModelSelector(
         state
             .data
             .read()
-            .threads
-            .iter()
-            .find(|thread| thread.id == id)
+            .thread(id)
             .and_then(|thread| thread.model.as_ref())
             .map(value)
     });
@@ -202,7 +202,7 @@ pub(super) fn ModelSelector(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Catalog, ModelInfo, ProviderApi, ProviderConfig};
+    use a206_core::{Catalog, Mode, ModelInfo, ProviderApi, ProviderConfig, Thread};
 
     fn fixture() -> (Snapshot, ModelKey) {
         let mut snapshot = crate::empty_snapshot();

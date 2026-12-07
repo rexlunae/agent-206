@@ -324,12 +324,7 @@ pub(crate) fn Delegate(thread: Uuid) -> Element {
         });
     });
     let snapshot = state.data.read();
-    let Some(permitted) = snapshot
-        .threads
-        .iter()
-        .find(|t| t.id == thread)
-        .map(|t| t.subagent_models.clone())
-    else {
+    let Some(permitted) = snapshot.thread(thread).map(|t| t.subagent_models.clone()) else {
         return rsx! {};
     };
     let listed = profiles();
