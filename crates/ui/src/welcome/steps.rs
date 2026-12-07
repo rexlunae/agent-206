@@ -185,7 +185,7 @@ pub(super) fn vault_steps(vault: Option<VaultSeen>, gateway: Option<&GatewayRepo
 pub(super) fn provider_step(snapshot: &Snapshot, now: u64) -> Step {
     const TITLE: &str = "Connect a model provider";
     let connections = snapshot.settings.providers.len();
-    let models = crate::messengers::current_models(snapshot, now).count();
+    let models = crate::catalogs::current_models(snapshot, now).count();
     let step = match (connections, models) {
         (0, _) => Step::new(
             TITLE,

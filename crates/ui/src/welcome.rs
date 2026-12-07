@@ -112,7 +112,7 @@ fn use_skill_listing(state: State) -> SkillListing {
 pub(crate) fn Welcome() -> Element {
     let state = use_context::<State>();
     let progress = use_context_provider(|| VaultProgress(Signal::new(None)));
-    let now = crate::messengers::use_catalog_clock(state)();
+    let now = crate::catalogs::use_catalog_clock(state)();
     let listing = use_skill_listing(state);
     let vault = initial_vault(progress);
     let snapshot = state.data.read();

@@ -86,11 +86,11 @@ pub fn Activity() -> Element {
     let mut loading_older = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     // Ages are relative, so the page keeps its own clock.
-    let mut clock = use_signal(crate::messengers::now);
+    let mut clock = use_signal(crate::catalogs::now);
     use_future(move || async move {
         loop {
             futures_timer::Delay::new(std::time::Duration::from_secs(30)).await;
-            clock.set(crate::messengers::now());
+            clock.set(crate::catalogs::now());
         }
     });
     // Each new journal event the snapshot reports refreshes the newest page,
