@@ -863,3 +863,72 @@ pub(crate) fn PageFrame(
 pub(crate) fn PageIcon(name: IconName) -> Element {
     rsx! { span { class: "a206-page-icon", Icon { name, size: IconSize::Lg } } }
 }
+
+#[cfg(test)]
+mod surface_theme_tests {
+    const APP_CSS: &str = include_str!("../assets/app.css");
+
+    /// The declarations inside the rule that starts with `selector {`.
+    fn rule(css: &str, selector: &str) -> String {
+        let opener = format!("{selector} {{");
+        let start = css
+            .find(&opener)
+            .unwrap_or_else(|| panic!("no rule for `{selector}`"));
+        let body = &css[start + opener.len()..];
+        let end = body
+            .find('}')
+            .unwrap_or_else(|| panic!("`{selector}` never closes"));
+        body[..end].to_owned()
+    }
+
+    /// The declared values only, so a test does not reject a selector or a
+    /// property name that happens to contain a color word.
+    fn values(block: &str) -> Vec<String> {
+        block
+            .split(';')
+            .filter_map(|declaration| declaration.split_once(':'))
+            .map(|(_, value)| value.trim().to_owned())
+            .collect()
+    }
+
+    /// Workspace chrome must be painted from theme tokens, so a theme switch
+    /// changes it. A hardcoded color would not follow the palette.
+    #[test]
+    fn workspace_chrome_is_painted_from_theme_tokens() {
+        for selector in [
+            ".a206-topbar",
+            ".a206-sidebar",
+            ".a206-chat-header",
+            ".a206-statusbar",
+            ".a206-sidebar .a206-nav-active, .a206-sidebar .fc-btn[aria-pressed=\"true\"]",
+        ] {
+            let block = rule(APP_CSS, selector);
+            let values = values(&block);
+            assert!(
+                values.iter().any(|value| value.contains("var(--fc-")),
+                "{selector} does not use a theme token: {block}"
+            );
+            for value in &values {
+                for hardcoded in ["#", "rgb(", "hsl(", "white", "black"] {
+                    assert!(
+                        !value.starts_with(hardcoded),
+                        "{selector} hardcodes `{hardcoded}`: {value}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A card heading keeps the card's own foreground, so accent text chosen
+    /// for the page background is not reused on a tinted card.
+    #[test]
+    fn card_headings_inherit_their_surface_foreground() {
+        let block = rule(APP_CSS, ".a206-page .fc-card h2");
+        assert!(block.contains("color: inherit"), "{block}");
+        let feature = rule(APP_CSS, ".a206-page .fc-card--feature h2");
+        assert!(
+            feature.contains("var(--fc-theme-feature-fg"),
+            "feature card h2 must use the feature foreground: {feature}"
+        );
+    }
+}
