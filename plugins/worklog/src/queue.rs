@@ -627,11 +627,26 @@ fn progress(tasks: &[Task<'_>]) -> State {
     }
 }
 
+/// A checklist name as the queue stores it: lowercased, with the underscores
+/// and hyphens a model writes turned into the spaces the heading uses, so
+/// `release_target`, `release-target` and `Release target` name one section.
+fn section_key(section: &str) -> String {
+    section
+        .trim()
+        .chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// The queue with a task added to the end of `group` in item `id`, and
 /// whether a closed item was reopened by it.
 pub fn add(text: &str, id: &str, group: &str, task: &str) -> Result<(String, bool), QueueError> {
     let task = line_field("text", task)?;
-    let group = line_field("section", group)?.to_lowercase();
+    let group = section_key(line_field("section", group)?);
     let text = close_unfinished_fence(text);
     let items = items(&text);
     let item = find(&items, id)?;
@@ -690,7 +705,7 @@ pub fn check(
     if number == 0 {
         return Err(QueueError::Number("number"));
     }
-    let group = line_field("section", group)?.to_lowercase();
+    let group = section_key(line_field("section", group)?);
     let result = result
         .map(|r| line_field("result", r).map(escape_inline_markdown))
         .transpose()?;

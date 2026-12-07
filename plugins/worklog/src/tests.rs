@@ -335,6 +335,28 @@ fn evidence_is_checked_only_with_its_result_and_closing_needs_every_box() {
 }
 
 #[test]
+fn adding_then_checking_a_multi_word_section_finds_one_checklist() {
+    let text = "# Q\n\n### [ ] A-001 — a\n\n- **Owner:** o\n";
+    let (added, _) = queue::add(text, "A-001", "Release_target", "cut one").unwrap();
+    assert!(
+        added.contains("- **Release target:**\n  - [ ] cut one"),
+        "{added}"
+    );
+    // Checking with the name the model wrote first finds that same section.
+    let checked = queue::check(&added, "A-001", "release_target", 1, None).unwrap();
+    assert!(!checked.contains("- [ ] cut one"), "{checked}");
+    assert_eq!(
+        checked.matches("Release target:**").count(),
+        1,
+        "must not create a second heading: {checked}"
+    );
+    // Adding again appends rather than starting another checklist.
+    let (again, _) = queue::add(&checked, "A-001", "release-target", "cut two").unwrap();
+    assert_eq!(again.matches("Release target:**").count(), 1, "{again}");
+    assert!(again.contains("cut two"), "{again}");
+}
+
+#[test]
 fn adding_a_task_to_a_multi_word_group_label_creates_a_readable_heading() {
     // `section` is lowercased before the label is built, so an underscore or
     // hyphen written by the model must become a space, not leak into it.
