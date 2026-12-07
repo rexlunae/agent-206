@@ -175,6 +175,8 @@ impl ForgeHost {
             permission: ToolPermission::Allow,
             // A cut answer would not be JSON; `fill` keeps it within bounds.
             whole_output: true,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -198,6 +200,8 @@ impl ForgeHost {
             capabilities: [Capability::GitRead].into(),
             permission: ToolPermission::Allow,
             whole_output: true,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -221,6 +225,8 @@ impl ForgeHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -241,6 +247,8 @@ impl ForgeHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -265,6 +273,8 @@ impl ForgeHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 
@@ -286,6 +296,8 @@ impl ForgeHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 

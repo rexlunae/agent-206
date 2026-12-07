@@ -224,8 +224,15 @@ pub struct ToolOffer {
     pub capabilities: BTreeSet<Capability>,
     /// The tool host's own policy (for example an MCP server entry).
     pub host_permission: ToolPermission,
-    /// The user's setting for this conversation; unset means deny.
+    /// The user's setting for this conversation; unset means `default`.
     pub permission: Option<ToolPermission>,
+    /// What the tool gets while the user has not set it: Allow for a tool
+    /// that only reads, Ask for one that changes something, never above the
+    /// host's policy. `None` from a gateway from before defaults existed,
+    /// which denied an unset tool and has no `ResetToolPermission`: clear a
+    /// setting there with `SetToolPermission { permission: None }`.
+    #[serde(default)]
+    pub default: Option<ToolPermission>,
     /// What the gateway enforces: the most restrictive of the above, the
     /// parent conversation's and the capability grant.
     pub effective: ToolPermission,

@@ -213,6 +213,8 @@ fn spec(name: String, offer: McpOffer) -> Result<ToolSpec, McpToolError> {
         capabilities: offer.capabilities,
         permission: permission(offer.policy),
         whole_output: false,
+        side_effects: false,
+        waits_for_user: false,
     })
 }
 

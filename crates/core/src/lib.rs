@@ -52,6 +52,22 @@ pub enum Capability {
     ReadHarness,
 }
 impl Capability {
+    /// A tool using it can change something outside the conversation: files,
+    /// processes, repositories, reviews, downloads, browser state, the use
+    /// of a credential or new subagents. Reading capabilities do not.
+    pub fn changes_things(self) -> bool {
+        match self {
+            Self::WriteWorkspace
+            | Self::Execute
+            | Self::GitWrite
+            | Self::ReviewPullRequests
+            | Self::Download
+            | Self::Browser
+            | Self::UseSecret
+            | Self::SpawnAgent => true,
+            Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadWorkspace => "Read project files",
@@ -1352,11 +1368,20 @@ pub enum Command {
         before: Option<u64>,
         limit: u32,
     },
-    /// Set (or with `None`, clear back to deny) one tool's permission.
+    /// Set one tool's permission. `None` stores Deny: clients from before
+    /// unset tools took a default sent it to deny the tool, so it keeps
+    /// meaning that. [`Command::ResetToolPermission`] returns a tool to its
+    /// default.
     SetToolPermission {
         thread: Id,
         tool: String,
         permission: Option<ToolPermission>,
+    },
+    /// Clear the conversation's setting for one tool, so it takes its
+    /// default (`ToolOffer::default`).
+    ResetToolPermission {
+        thread: Id,
+        tool: String,
     },
     SetToolBudget {
         thread: Id,
@@ -1657,6 +1682,7 @@ impl Command {
             Self::CompactThread { .. } => "compact_thread",
             Self::ListTools { .. } => "list_tools",
             Self::SetToolPermission { .. } => "set_tool_permission",
+            Self::ResetToolPermission { .. } => "reset_tool_permission",
             Self::SetToolBudget { .. } => "set_tool_budget",
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",
@@ -1768,6 +1794,12 @@ pub struct GatewayInfo {
     /// locks, which only the broker knows; `None` from older gateways.
     #[serde(default)]
     pub vault_paired: Option<bool>,
+    /// Unset tools take a default and `ResetToolPermission` returns a tool
+    /// to it. False from older gateways, which deny unset tools, have no
+    /// `ResetToolPermission` and clear a setting with
+    /// `SetToolPermission { permission: None }`.
+    #[serde(default)]
+    pub tool_defaults: bool,
 }
 
 /// User control operations live outside the agent command/tool surface.

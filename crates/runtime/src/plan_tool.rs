@@ -98,6 +98,8 @@ impl PlanHost {
             permission: ToolPermission::Allow,
             // The result is the plan the model acts on, and is bounded.
             whole_output: true,
+            side_effects: false,
+            waits_for_user: false,
         }
     }
 

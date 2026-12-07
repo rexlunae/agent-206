@@ -176,6 +176,15 @@ fn policy_revision(threads: &[a206_core::Thread], thread: Uuid) -> PolicyInputs 
     .collect()
 }
 
+/// What the select shows for an unset tool: its default, or deny on a
+/// gateway from before defaults.
+fn unset_label(default: Option<ToolPermission>) -> String {
+    match default {
+        Some(default) => format!("Default ({})", default.label()),
+        None => "Not set (deny)".into(),
+    }
+}
+
 /// The tools this conversation could use, with the user's Allow/Ask/Deny for each.
 #[component]
 pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
@@ -197,7 +206,7 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
     let current = listing.read().clone();
     rsx! {
         h3 { "Tools" }
-        Text { tone: TextTone::Muted, "Unset tools are denied. Ask waits for your approval of each call." }
+        Text { tone: TextTone::Muted, "A tool you have not set uses its default: tools that only read are allowed, tools that change something ask first. Ask waits for your approval of each call." }
         match current {
             None => rsx! { AgentStatus { state: Lifecycle::Running, label: rsx! { "Loading tools…" } } },
             Some(Err(report)) => rsx! { ErrorNotice { report, title: "Tools unavailable".to_string() } },
@@ -215,9 +224,15 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
                             value: offer.permission.map(|p| p.label().to_owned()).unwrap_or_default(),
                             onchange: move |value: String| {
                                 let permission = ToolPermission::ALL.into_iter().find(|p| p.label() == value);
-                                dispatch(state, Command::SetToolPermission { thread, tool: offer.name.clone(), permission });
+                                let tool = offer.name.clone();
+                                dispatch(state, match (permission, offer.default) {
+                                    (Some(permission), _) => Command::SetToolPermission { thread, tool, permission: Some(permission) },
+                                    (None, Some(_)) => Command::ResetToolPermission { thread, tool },
+                                    // A gateway from before defaults clears a setting this way.
+                                    (None, None) => Command::SetToolPermission { thread, tool, permission: None },
+                                });
                             },
-                            option { value: "", selected: offer.permission.is_none(), "Not set (deny)" }
+                            option { value: "", selected: offer.permission.is_none(), {unset_label(offer.default)} }
                             for permission in ToolPermission::ALL {
                                 option { value: "{permission.label()}", selected: offer.permission == Some(permission), "{permission.label()}" }
                             }
@@ -261,6 +276,19 @@ mod tests {
             injection: Vec::new(),
             repeated: None,
         }
+    }
+    #[test]
+    fn an_unset_tool_shows_its_default_or_deny_on_an_older_gateway() {
+        assert_eq!(unset_label(Some(ToolPermission::Ask)), "Default (Ask)");
+        // An older gateway's listing has no default and denies unset tools.
+        let older: a206_core::ToolOffer = serde_json::from_value(serde_json::json!({
+            "name": "t", "description": "", "capabilities": [],
+            "host_permission": "allow", "permission": null,
+            "effective": "deny", "missing": []
+        }))
+        .unwrap();
+        assert_eq!(older.default, None);
+        assert_eq!(unset_label(older.default), "Not set (deny)");
     }
     #[test]
     fn a_listing_refreshes_when_any_ancestor_changes() {

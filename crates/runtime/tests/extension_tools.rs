@@ -298,22 +298,25 @@ fn tool_schema(body: &serde_json::Value, name: &str) -> serde_json::Value {
 
 async fn a_permitted_extension_tool_runs_in_a_native_run() {
     let mut rig = rig().await;
-    // Available, but denied until the user permits it in this conversation.
+    // Available, and allowed by default because it only reads.
     let offer = rig.offer().await.expect("the extension tool is listed");
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.effective, ToolPermission::Deny);
+    assert_eq!(offer.default, Some(ToolPermission::Allow));
+    assert_eq!(offer.effective, ToolPermission::Allow);
     assert_eq!(offer.capabilities, [Capability::ReadWorkspace].into());
     assert!(offer.missing.is_empty());
+    // Not offered once the user denies it in this conversation.
+    rig.permit(ToolPermission::Deny).await;
     let task = rig.send();
     let first = rig.next_request().await;
-    assert!(offered(API, &first.body).is_empty());
+    assert!(!offered(API, &first.body).contains(&rig.tool));
     first.respond(text_response(API, &nonce())).await;
     finished(task).await;
 
     rig.permit(ToolPermission::Ask).await;
     let task = rig.send();
     let first = rig.next_request().await;
-    assert_eq!(offered(API, &first.body), vec![rig.tool.clone()]);
+    assert!(offered(API, &first.body).contains(&rig.tool));
     let schema = tool_schema(&first.body, &rig.tool);
     assert_eq!(schema["type"], "object");
     assert_eq!(schema["properties"]["path"]["type"], "string");
@@ -402,7 +405,7 @@ async fn the_conversation_grant_caps_the_extension() {
     assert_eq!(offer.missing, [Capability::ReadWorkspace].into());
     let task = rig.send();
     let first = rig.next_request().await;
-    assert!(offered(API, &first.body).is_empty());
+    assert!(!offered(API, &first.body).contains(&rig.tool));
     let call = Call::new(&rig.tool, json!({"path": rig.file.0}));
     first
         .respond(calls_response(API, std::slice::from_ref(&call), ""))
@@ -430,7 +433,7 @@ async fn disabled_or_ungranted_extensions_are_not_offered() {
     let call = Call::new(&rig.tool, json!({"path": rig.file.0}));
     let task = rig.send();
     let first = rig.next_request().await;
-    assert!(offered(API, &first.body).is_empty());
+    assert!(!offered(API, &first.body).contains(&rig.tool));
     first
         .respond(calls_response(API, std::slice::from_ref(&call), ""))
         .await;
@@ -879,20 +882,25 @@ async fn approved_skills_reach_the_model_through_the_skill_tools() {
         })
         .await;
     assert_eq!(approved, Reply::Ok);
-    // The skill tools stay denied until this conversation permits them.
+    // Reading skills changes nothing, so the tools are offered until this
+    // conversation denies them.
     let task = rig.send();
     let first = rig.next_request().await;
-    assert!(offered(api, &first.body).is_empty());
+    let skills = a206_runtime::skill_tool::INFO.to_string();
+    assert!(offered(api, &first.body).contains(&skills));
+    first.respond(text_response(api, &nonce())).await;
+    finished(task).await;
+    rig.permit(ToolPermission::Deny).await;
+    let task = rig.send();
+    let first = rig.next_request().await;
+    assert!(!offered(api, &first.body).contains(&skills));
     first.respond(text_response(api, &nonce())).await;
     finished(task).await;
 
     rig.permit(ToolPermission::Allow).await;
     let task = rig.send();
     let first = rig.next_request().await;
-    assert_eq!(
-        offered(api, &first.body),
-        vec![a206_runtime::skill_tool::INFO.to_string()]
-    );
+    assert!(offered(api, &first.body).contains(&skills));
     let call = Call::new(a206_runtime::skill_tool::INFO, json!({"name": "notes"}));
     first
         .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
@@ -990,7 +998,12 @@ async fn an_agent_prepared_package_waits_for_the_user() {
     };
     rig.ok(grant).await;
 
-    // Denied until this conversation permits the tool.
+    // A proposal replaces another conversation's pending one for the same
+    // extension, so the tool asks first by default; refused once this
+    // conversation denies it.
+    let offer = rig.offer().await.expect("the propose tool is listed");
+    assert_eq!(offer.default, Some(ToolPermission::Ask));
+    rig.permit(ToolPermission::Deny).await;
     let update = rig.prepared(package(&id, "2.0.0"));
     let (thread, _) = rig.round_trip(std::slice::from_ref(&update)).await;
     assert_eq!(

@@ -293,9 +293,12 @@ impl ToolHost for ExtensionToolHost {
                         description: offered.spec.description,
                         capabilities: offered.spec.capabilities,
                         // Extensions add no policy of their own; the user's
-                        // setting (deny when unset) decides.
+                        // setting decides, and when unset the capabilities
+                        // the tool declares (Ask if any changes things).
                         permission: ToolPermission::Allow,
                         whole_output: false,
+                        side_effects: false,
+                        waits_for_user: false,
                     })
                     .collect(),
                 unavailable: offers.unavailable,

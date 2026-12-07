@@ -740,6 +740,7 @@ mod tests {
             active_downloads: 0,
             accepting_work: Some(true),
             vault_paired: paired,
+            tool_defaults: true,
         }
     }
 

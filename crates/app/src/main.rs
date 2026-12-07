@@ -324,7 +324,7 @@ mod native {
     enum ToolAction {
         /// List the tools a conversation could use and how each is permitted.
         List { thread: uuid::Uuid },
-        /// Set one tool to allow, ask or deny; `unset` returns it to deny.
+        /// Set one tool to allow, ask or deny; `unset` returns it to its default (allow if it only reads, otherwise ask).
         Permit {
             thread: uuid::Uuid,
             tool: String,
@@ -618,6 +618,30 @@ mod native {
         Ok(Command::SaveSettings(Box::new(settings)))
     }
     /// Store each image with the gateway, which checks its format and size.
+    /// The command that returns `tool` to its default. A gateway from before
+    /// defaults (`GatewayInfo::tool_defaults` false) clears a setting with
+    /// `SetToolPermission { permission: None }`; a current gateway reads that
+    /// as Deny and resets with `ResetToolPermission`. Asked through the
+    /// gateway status, which starts nothing, rather than a tool listing.
+    async fn reset_tool(
+        client: &a206_runtime::client::Client,
+        thread: a206_core::Id,
+        tool: String,
+    ) -> anyhow::Result<Command> {
+        let older = match client.call(Command::GatewayStatus).await?.into_result()? {
+            Reply::Gateway(info) => !info.tool_defaults,
+            _ => false,
+        };
+        Ok(if older {
+            Command::SetToolPermission {
+                thread,
+                tool,
+                permission: None,
+            }
+        } else {
+            Command::ResetToolPermission { thread, tool }
+        })
+    }
     async fn stage_images(
         client: &a206_runtime::client::Client,
         paths: &[PathBuf],
@@ -1251,10 +1275,13 @@ mod native {
                             thread,
                             tool,
                             permission: value,
-                        } => Command::SetToolPermission {
-                            thread,
-                            tool,
-                            permission: permission(&value)?,
+                        } => match permission(&value)? {
+                            Some(permission) => Command::SetToolPermission {
+                                thread,
+                                tool,
+                                permission: Some(permission),
+                            },
+                            None => reset_tool(&client, thread, tool).await?,
                         },
                         ToolAction::Budget {
                             thread,

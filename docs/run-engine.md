@@ -129,13 +129,34 @@ cannot be saved is withdrawn, so it takes no messages and cannot be cancelled.
 ## Permissions
 
 `Thread::tool_permissions` holds the user's Allow/Ask/Deny per model-facing tool
-name; an unset tool is denied. The enforced permission is the most restrictive of:
-the user's setting, every ancestor conversation's setting, the host's own policy
+name. An unset tool gets its own default (`tools::unset_permission`, shown as
+`ToolOffer::default`): Allow for a tool that only reads, Ask for one that
+declares a capability that changes things (`Capability::changes_things`:
+editing files, running commands, git writes, reviews, downloads, the browser,
+credentials, subagents) or marks itself `ToolSpec::side_effects` (starting,
+steering or stopping a subagent, sending a message, adding or removing a
+schedule, proposing an extension package, which replaces any pending proposal
+for that extension), never above the host's policy. A tool that waits for the
+user in an app (`ToolSpec::waits_for_user`: `ask_user`) is denied by default
+where a messenger chat drives the conversation or an ancestor, since the
+chat cannot show the question and the messenger waits for the turn. Defaults replaced deny-when-unset because,
+with every unset tool denied, a new conversation sent the model no tools at
+all. Capabilities are still denied until granted, so a default never reaches
+beyond the conversation's grants. A delegated conversation's withheld
+delegation tools are stored as an explicit Deny. The enforced permission is
+the most restrictive of: the user's setting (or the default when unset), every ancestor conversation's setting, the host's own policy
 (`ToolSpec::permission`, for example an MCP server's per-tool policy), and Deny if
 any capability the tool declares is outside the conversation's grant within its
 mode ceiling or outside any ancestor's current grant within that ancestor's
 ceiling. A delegated conversation cannot be set above its parent, and a parent
 narrowed later narrows its descendants at their next decision.
+
+Each round's system prompt ends with a note naming the tools a host offers
+that the conversation may not use only for want of a user setting or grant
+(`tools::withheld`; tools a user or ancestor set to Deny, and tools the host
+denies, are left out), with the grants each needs, so a model sent few tools
+tells the user what would help instead of saying it has none. It carries tool
+names and the gateway's capability labels only, never host descriptions.
 
 Withdrawn authority also stops work in flight. `SetToolPermission`,
 `ConfigureThread`, `SetBackend`, `GrantExtension`, `EnableExtension`,
@@ -177,7 +198,7 @@ leaves unknown fails the run (`RunError::UsageUnknown`), even after a final
 reply, which is kept, instead of letting it run or end unmeasured. CLI: `tools budget THREAD --rounds R --tool-calls C
 [--tokens T]`.
 
-Commands: `ListTools`, `SetToolPermission`, `SetToolBudget`, `UpdateToolBudget`, `ResolveApproval`.
+Commands: `ListTools`, `SetToolPermission` (`None` stores Deny, which is what clients from before defaults meant by it), `ResetToolPermission` (back to the default), `SetToolBudget`, `UpdateToolBudget`, `ResolveApproval`.
 CLI: `agent206 tools list|permit|budget` and `agent206 approvals list|approve|deny`.
 
 ## Approvals
@@ -386,8 +407,8 @@ the helper), and
 - **Spec.** The schema is `{"type": "object", "properties": {<param>: {"type",
   "description"}}, "required": [...], "additionalProperties": false}` from
   the `ParamSpec`s; `capabilities` are the tool's manifest declaration; the
-  host policy is Allow, so the conversation's setting (deny when unset)
-  decides.
+  host policy is Allow, so the conversation's setting decides (when unset,
+  Ask if a declared capability changes things, otherwise Allow).
 - **Arguments.** JSON values convert kind for kind (`null` → nil, integers that
   fit `i64` → integer, other numbers → float, arrays, objects). An integer
   beyond `i64` is refused; nothing is coerced. `call_tool` then checks them

@@ -96,6 +96,10 @@ impl ProposeHost {
             capabilities: [Capability::ReadWorkspace].into(),
             permission: ToolPermission::Allow,
             whole_output: false,
+            // A proposal replaces any pending one for the same extension,
+            // whichever conversation made it, so the user approves each.
+            side_effects: true,
+            waits_for_user: false,
         }
     }
     async fn propose(

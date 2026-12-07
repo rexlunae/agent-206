@@ -284,6 +284,10 @@ impl DelegationHost {
             capabilities: Default::default(),
             permission: ToolPermission::Allow,
             whole_output: false,
+            // Starting, steering or stopping a subagent spends the user's
+            // budget; listing and waiting only read.
+            side_effects: matches!(name, SPAWN | SEND | CANCEL),
+            waits_for_user: false,
         };
         vec![
             spec(

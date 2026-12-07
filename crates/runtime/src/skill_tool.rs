@@ -314,6 +314,8 @@ impl SkillToolHost {
                 permission: ToolPermission::Allow,
                 // Skill instructions are atomic model input.
                 whole_output: true,
+                side_effects: false,
+                waits_for_user: false,
             })
             .collect())
     }

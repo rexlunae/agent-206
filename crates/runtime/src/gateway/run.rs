@@ -317,10 +317,12 @@ impl Gateway {
         )?;
         let mut store = self.lock()?;
         let view = view(&store, id)?;
+        // An ancestor that has not set the tool leaves it at the host's
+        // policy, which caps every conversation's setting anyway.
         let ceiling = view
             .ancestors
             .iter()
-            .map(|t| t.tool_permissions.get(&tool).copied().unwrap_or_default())
+            .filter_map(|t| t.tool_permissions.get(&tool).copied())
             .min();
         check(
             permission.is_none_or(|p| ceiling.is_none_or(|ceiling| p <= ceiling)),
@@ -599,7 +601,13 @@ impl Gateway {
             } else {
                 String::new()
             };
-            let round_prompt = format!("{prompt}{plan}{flushing}");
+            // Tools nobody switched on yet are named, so a model offered few or
+            // none can say what would help rather than that it has no tools.
+            let withheld = {
+                let ancestors: Vec<_> = view.ancestors.iter().collect();
+                tools::withheld(&catalog, &view.thread, &ancestors)
+            };
+            let round_prompt = format!("{prompt}{plan}{flushing}{withheld}");
             let broker = provider::Broker {
                 root: &run.root,
                 pairing: pairing.as_ref(),
