@@ -59,7 +59,10 @@ verified loaded Helix, Ocean and Ember light/dark colors, Graphite, high contras
 and forced colors, keyboard focus, draft retention and a 600px chat layout before
 the current PR rebase; those visual checks have not been rerun on this head. The
 UI test harness renders markup but does not compute browser styles, so color
-verification remains manual. Native desktop/TUI color interaction acceptance
+verification remains manual. What is tested is that each themed surface paints
+from theme tokens with no hardcoded colors and that card headings keep their
+surface foreground (`surface_theme_tests`), which fails if a surface is reverted
+to a neutral or hardcoded fill. Native desktop/TUI color interaction acceptance
 remains pending.
 
 Scheduling now has structured interval, daily/weekly calendar and time-zone
