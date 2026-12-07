@@ -28,6 +28,7 @@ mod schedules;
 mod search;
 mod search_services;
 mod settings;
+mod settings_hub;
 mod skills;
 mod slash;
 mod subagents;
@@ -855,10 +856,11 @@ fn Sidebar() -> Element {
             }
         }
         div { class: "a206-sidebar-footer a206-nav-group",
-            NavHeading { "Control center" }
-            for item in control {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
-            }
+            NavList { for item in control {
+                NavLink { label: item.label(), href: item.to_string(), icon: rsx! { Icon { name: item.icon(), size: IconSize::Sm } },
+                    current: if route == item { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
+                }
+            } }
         }
     } }
 }
@@ -868,9 +870,17 @@ pub(crate) fn PageFrame(
     kicker: String,
     title: String,
     description: String,
+    #[props(default)] settings_child: bool,
     children: Element,
 ) -> Element {
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
+        if settings_child {
+            nav { aria_label: "Settings navigation",
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Settings {}.to_string(),
+                    Icon { name: IconName::ArrowStart, size: IconSize::Sm } "All settings"
+                }
+            }
+        }
         header {
             Text { overline: true, tone: TextTone::Muted, "{kicker}" }
             div { class: "a206-page-heading", PageIcon { name: icon } h1 { "{title}" } }
