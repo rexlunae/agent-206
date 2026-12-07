@@ -26,6 +26,13 @@ mod migration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+/// Provider setup supplies only non-secret details to the private vault panel.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ProviderKey {
+    pub label: String,
+    pub origin: String,
+}
+
 /// The account name shown in the authenticator app, as the CLI uses by default.
 const TOTP_ACCOUNT: &str = "agent206";
 
@@ -710,12 +717,20 @@ impl Panel {
 /// The Security page's vault section for this client.
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
-pub(crate) fn VaultSection() -> Element {
-    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode() } }
+pub(crate) fn VaultSection(
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
+    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode(), provider, onsaved } }
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
-fn VaultPlacement(placement: Placement, #[props(default)] terminal: bool) -> Element {
+fn VaultPlacement(
+    placement: Placement,
+    #[props(default)] terminal: bool,
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     // Refuse before mounting VaultPanel, including its broker session and all
     // password, authenticator, import and credential-entry state. Masking the
     // painted text alone would not fix the renderer's value-attribute handling.
@@ -731,7 +746,9 @@ fn VaultPlacement(placement: Placement, #[props(default)] terminal: bool) -> Ele
         };
     }
     match placement {
-        Placement::Local(root) => rsx! { VaultPanel { target: root, allow_totp_removal: true } },
+        Placement::Local(root) => {
+            rsx! { VaultPanel { target: root, allow_totp_removal: true, provider, onsaved } }
+        }
         Placement::Remote(endpoint) => rsx! {
             Card { variant: CardVariant::Subtle,
                 CardHeader { CardTitle { "Vault" } Badge { tone: BadgeTone::Neutral, "Remote gateway" } }
@@ -779,7 +796,12 @@ fn TotpRemoval(
     }
 }
 #[component]
-fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
+fn VaultPanel(
+    target: Target,
+    allow_totp_removal: bool,
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     let panel = Panel {
         allow_totp_removal,
         session: use_signal(|| Session::open(target.clone())),
@@ -1058,9 +1080,9 @@ fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
         ErrorNotice { report, title }
     }
     if status.as_ref().is_some_and(|s| s.unlocked) {
-        credentials::Credentials { panel,
+        credentials::Credentials { panel, provider, onselect: onsaved,
             onread: move |after| panel.read_credentials(after),
-            onadd: move |input| panel.add_key(input),
+            onadd: move |input| panel.add_key(input, onsaved),
             onchange: move |(name, disabled)| panel.start(Task::SetCredentialDisabled { name, disabled }),
             ondestinations: move |(name, destinations)| panel.start(Task::SetCredentialDestinations { name, destinations }),
         }
@@ -1322,7 +1344,10 @@ mod tests {
 /// broker independently of the HTTP relay. Never trust an API-returned key alone.
 #[cfg(target_arch = "wasm32")]
 #[component]
-pub(crate) fn VaultSection() -> Element {
+pub(crate) fn VaultSection(
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     let mut verified = use_signal(|| None::<Vec<u8>>);
     let mut key = use_signal(String::new);
     let mut problem = use_signal(|| None::<String>);
@@ -1332,7 +1357,7 @@ pub(crate) fn VaultSection() -> Element {
             Alert { tone: AlertTone::Success, title: rsx! { "Encrypted vault connection" },
                 "The broker key is verified for this panel. Passwords and authenticator setup travel encrypted directly to the vault broker."
             }
-            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback() }
+            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback(), provider, onsaved }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| verified.set(None), "Disconnect vault controls" }
         };
     }
