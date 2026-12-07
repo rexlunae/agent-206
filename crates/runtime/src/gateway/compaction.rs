@@ -69,6 +69,8 @@ pub enum CompactionError {
         "there is nothing to compact yet: only the most recent turns are in the model's context"
     )]
     NothingToCompact,
+    #[error("the replacement history would not be smaller; no summary was added")]
+    NoReduction,
     #[error("the summary request failed; the conversation was not changed")]
     Summary(#[source] provider::ProviderError),
     #[error("the model returned an empty summary; the conversation was not changed")]
@@ -83,7 +85,7 @@ pub enum CompactionError {
 impl crate::error::Classified for CompactionError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::NothingToCompact | Self::Changed => ErrorKind::Conflict,
+            Self::NothingToCompact | Self::NoReduction | Self::Changed => ErrorKind::Conflict,
             Self::Summary(_) => return None,
             Self::EmptySummary => ErrorKind::Provider,
             Self::Cancelled => ErrorKind::Cancelled,
@@ -293,6 +295,23 @@ fn transcript(previous: Option<&Message>, older: &[&Message]) -> String {
     text
 }
 
+fn history_size(thread: &Thread) -> Result<usize> {
+    Ok(rmp_serde::to_vec_named(&provider::history(thread))?.len())
+}
+
+fn replacement_reduces_history(thread: &Thread, plan: &Plan, summary: &Message) -> Result<bool> {
+    let mut candidate = thread.clone();
+    let at = candidate
+        .messages
+        .iter()
+        .position(|message| message.id == plan.through)
+        .map(|at| at + 1)
+        .filter(|&at| candidate.messages.get(at).map(|message| message.id) == Some(plan.first_kept))
+        .ok_or(CompactionError::Changed)?;
+    candidate.messages.insert(at, summary.clone());
+    Ok(history_size(&candidate)? < history_size(thread)?)
+}
+
 impl Gateway {
     /// Summarize the thread's older turns and insert the summary. Returns
     /// the summary request's usage. Cancel-safe: nothing changes before the
@@ -382,6 +401,11 @@ impl Gateway {
             usage,
             request: plan.request,
         });
+        let current = store.thread(id)?;
+        check(
+            replacement_reduces_history(current, plan, &message)?,
+            CompactionError::NoReduction,
+        )?;
         let size = rmp_serde::to_vec_named(&message)?.len();
         check(
             size + super::run::NEXT_ROUND <= store.remaining()?,
@@ -599,6 +623,34 @@ mod tests {
         assert_eq!(manual.through, kept[KEEP_ROUNDS - 1]);
         assert!(manual.transcript.contains(request.text.as_str()));
     }
+    #[test]
+    fn a_larger_replacement_history_is_not_compacted() {
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        let request = message(Role::User);
+        thread.messages.push(request);
+        for _ in 0..=KEEP_ROUNDS {
+            thread.messages.push(message(Role::Assistant));
+        }
+        let plan = plan(&thread, KEEP_DURING_RUN).unwrap();
+        let mut candidate = thread.clone();
+        let summary_id = insert(&mut candidate, &plan);
+        let summary = {
+            let summary = candidate
+                .messages
+                .iter_mut()
+                .find(|message| message.id == summary_id)
+                .unwrap();
+            summary.text = "long summary ".repeat(100);
+            summary.clone()
+        };
+
+        assert!(
+            history_size(&candidate).unwrap() >= history_size(&thread).unwrap(),
+            "fixture should make the replacement larger"
+        );
+        assert!(!replacement_reduces_history(&thread, &plan, &summary).unwrap());
+    }
+
     #[test]
     fn a_new_in_turn_cut_keeps_the_previous_uncovered_request() {
         let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);

@@ -672,6 +672,51 @@ async fn a_long_turn_is_compacted_between_its_rounds() {
 }
 
 #[tokio::test]
+async fn a_larger_in_turn_summary_keeps_the_original_history() {
+    let api = ProviderApi::OpenAi;
+    let limit = limit();
+    let tool = format!("echo_{}", nonce());
+    let host = EchoHost {
+        name: tool.clone(),
+        marker: nonce(),
+    };
+    let mut rig = rig(api, Some(limit), Some(host)).await;
+    let asked = nonce();
+    let run = rig.send(rig.thread, &asked);
+    let calls: Vec<Call> = (0..3)
+        .map(|_| Call::new(&tool, json!({ "value": nonce() })))
+        .collect();
+    for (round, call) in calls.iter().enumerate() {
+        let opened = rig.next().await;
+        opened
+            .respond(calls_response_reporting(
+                api,
+                std::slice::from_ref(call),
+                &nonce(),
+                if round == 2 {
+                    around_threshold(limit).1
+                } else {
+                    1
+                },
+            ))
+            .await;
+    }
+
+    let summary_request = rig.next().await;
+    summary_request
+        .respond(text_response(api, &"unhelpfully long summary ".repeat(100)))
+        .await;
+    let continuation = rig.next().await;
+    assert!(mentions(&continuation.body, &asked));
+    for call in &calls {
+        assert!(result_for(api, &continuation.body, &call.id).is_some());
+    }
+    continuation.respond(text_response(api, &nonce())).await;
+    let thread = finished(run).await;
+    assert!(summaries(&thread).is_empty());
+}
+
+#[tokio::test]
 async fn compaction_is_refused_while_a_run_is_in_progress() {
     let mut rig = rig(ProviderApi::OpenAi, None, None).await;
     rig.turn(1).await;

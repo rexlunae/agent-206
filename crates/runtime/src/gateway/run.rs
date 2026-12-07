@@ -555,7 +555,9 @@ impl Gateway {
                         }
                     }
                     // Only the current turns are in context; send them as they are.
-                    Err(GatewayError::Compaction(CompactionError::NothingToCompact)) => {}
+                    Err(GatewayError::Compaction(
+                        CompactionError::NothingToCompact | CompactionError::NoReduction,
+                    )) => {}
                     Err(GatewayError::Compaction(CompactionError::Cancelled)) => {
                         return Ok(Ended::Cancelled);
                     }
