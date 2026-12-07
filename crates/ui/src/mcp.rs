@@ -19,7 +19,7 @@ pub fn McpServers() -> Element {
     let snapshot = state.data.read();
     rsx! {
         h2 { "MCP servers" }
-        p { class: "a206-muted", "Tool servers you install yourself. Each runs isolated with only the authority you give it, and a conversation can use it only when its own permissions include all of that authority." }
+        p { class: "fc-u-text-muted", "Tool servers you install yourself. Each runs isolated with only the authority you give it, and a conversation can use it only when its own permissions include all of that authority." }
         for server in &snapshot.settings.mcp_servers {
             McpServerCard { key: "{server.name}", config: server.clone(), status: snapshot.mcp_servers.iter().find(|s| s.name == server.name).cloned().unwrap_or_default() }
         }
@@ -64,17 +64,17 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
     rsx! { Card {
         CardHeader { CardTitle { "{config.name}" } CardSubtitle { "{config.executable}" } }
         CardBody {
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 Badge { "{status.state.label()}" }
-                if let Some(server) = &status.server { span { class: "a206-muted", "Reports itself as {server}" } }
+                if let Some(server) = &status.server { span { class: "fc-u-text-muted", "Reports itself as {server}" } }
             }
-            p { class: "a206-muted", if authority.is_empty() { "No network, project or command access." } else { {format!("Authority: {}", authority.join(", "))} } }
+            p { class: "fc-u-text-muted", if authority.is_empty() { "No network, project or command access." } else { {format!("Authority: {}", authority.join(", "))} } }
             Checkbox { label: rsx! { "Enabled" }, checked: ReadSignal::from(enabled), onchange: { let name = name.clone(); move |on: bool| save_servers(state, |servers| { for s in servers.iter_mut().filter(|s| s.name == name) { s.enabled = on; } }) } }
             Checkbox { label: rsx! { "Use program directories" }, checked: ReadSignal::from(programs), onchange: { let name = name.clone(); move |on: bool| save_servers(state, |servers| { for s in servers.iter_mut().filter(|s| s.name == name) { s.program_directories = on; } }) } }
-            p { class: "a206-muted", "Mounts the program directories chosen in Modes settings read-only, with their programs on the server's PATH. Changing this or the directories stops a running server; connect it again to use them." }
+            p { class: "fc-u-text-muted", "Mounts the program directories chosen in Modes settings read-only, with their programs on the server's PATH. Changing this or the directories stops a running server; connect it again to use them." }
             if let Some(report) = status.failure.clone() { ErrorNotice { report, title: "MCP server failed".to_string() } }
             if status.tools.is_empty() {
-                p { class: "a206-muted", if status.state == McpServerState::Connected { "This server offers no tools." } else { "Connect the server to see its tools." } }
+                p { class: "fc-u-text-muted", if status.state == McpServerState::Connected { "This server offers no tools." } else { "Connect the server to see its tools." } }
             }
             for tool in &status.tools {
                 ToolRow { key: "{tool.name}", server: config.name.clone(), tool: tool.name.clone(), description: tool.description.clone().unwrap_or_default(), policy: config.policy(&tool.name) }
@@ -95,8 +95,8 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
 fn ToolRow(server: String, tool: String, description: String, policy: ToolPolicy) -> Element {
     let state = use_context::<State>();
     let value = use_memo(use_reactive!(|policy| Some(policy.label().to_owned())));
-    rsx! { div { class: "a206-row a206-between",
-        div { strong { "{tool}" } if !description.is_empty() { p { class: "a206-muted", "{description}" } } }
+    rsx! { div { class: "fc-cluster fc-cluster--between",
+        div { strong { "{tool}" } if !description.is_empty() { p { class: "fc-u-text-muted", "{description}" } } }
         Select { label: name!("Policy for this tool"), value: ReadSignal::from(value),
             options: ToolPolicy::ALL.into_iter().map(|p| SelectChoice::new(p.label(), p.label())).collect(),
             onchange: move |label: String| {
@@ -125,7 +125,7 @@ fn AddMcpServer() -> Element {
         && (!workspace || project().is_some());
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "Add an MCP server" } CardSubtitle { "A local program that speaks MCP over stdio. It stays off until you enable it." } }
-        CardBody { div { class: "a206-grid",
+        CardBody { div { class: "fc-grid-auto",
             Field { label: rsx! { "Name" }, hint: rsx! { "Lowercase letters, digits and hyphens." }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "files" } }
             Field { label: rsx! { "Server executable" }, Input { value: ReadSignal::from(executable), oninput: move |v| executable.set(v), placeholder: "Absolute executable path" } }
             Field { label: rsx! { "Installation directory" }, hint: rsx! { "Contains the executable and everything it loads. Not your home, project or private state directory." }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute installation directory" } }
