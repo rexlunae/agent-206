@@ -72,6 +72,39 @@ impl Tools {
     }
 }
 
+/// What is typed into the page's forms. The page owns it so that a draft
+/// survives the forms being hidden while permissions change; only choosing
+/// another project clears it.
+#[derive(Clone, Copy, PartialEq)]
+struct Drafts {
+    query: Signal<String>,
+    path: Signal<String>,
+    from: Signal<String>,
+    note_path: Signal<String>,
+    note: Signal<String>,
+}
+impl Drafts {
+    const READ_PATH: &str = "MEMORY.md";
+    const NOTE_PATH: &str = "memory/notes.md";
+
+    fn use_drafts() -> Self {
+        Self {
+            query: use_signal(String::new),
+            path: use_signal(|| Self::READ_PATH.to_owned()),
+            from: use_signal(|| "1".to_owned()),
+            note_path: use_signal(|| Self::NOTE_PATH.to_owned()),
+            note: use_signal(String::new),
+        }
+    }
+    fn clear(mut self) {
+        self.query.set(String::new());
+        self.path.set(Self::READ_PATH.into());
+        self.from.set("1".into());
+        self.note_path.set(Self::NOTE_PATH.into());
+        self.note.set(String::new());
+    }
+}
+
 /// What the memory extension is allowed to do.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Allowed {
@@ -108,15 +141,16 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
         busy: use_signal(|| false),
         generation: use_signal(|| 0),
     };
-    // Another project starts with nothing shown; its forms remount by key.
+    let drafts = Drafts::use_drafts();
+    // Another project starts with nothing shown and empty forms.
     use_effect(use_reactive!(|project| {
         let _ = project;
         tools.reset();
+        drafts.clear();
     }));
     let allowed = memory.as_ref().map(Allowed::of);
     let can_read = (state.loaded)() && project_exists && allowed.is_some_and(|a| a.read);
     let busy = (tools.busy)();
-    let key = format!("{project:?}");
 
     rsx! {
         PageFrame {
@@ -154,10 +188,10 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
                         }
                     }
                     if allowed.read {
-                        GridAuto { key: "{key}",
-                            SearchNotes { tools, ready: can_read && !busy }
-                            ReadNote { tools, ready: can_read && !busy }
-                            AppendNote { tools, ready: can_read && !busy, write: allowed.write }
+                        GridAuto {
+                            SearchNotes { tools, drafts, ready: can_read && !busy }
+                            ReadNote { tools, drafts, ready: can_read && !busy }
+                            AppendNote { tools, drafts, ready: can_read && !busy, write: allowed.write }
                         }
                     }
                 },
@@ -231,8 +265,8 @@ fn ProjectPicker(project: Option<Uuid>) -> Element {
 /// Searching notes. `ready` while a project is chosen, reading is granted
 /// and no tool runs.
 #[component]
-fn SearchNotes(tools: Tools, ready: bool) -> Element {
-    let mut query = use_signal(String::new);
+fn SearchNotes(tools: Tools, drafts: Drafts, ready: bool) -> Element {
+    let Drafts { mut query, .. } = drafts;
     rsx! { Card {
         CardHeader {
             CardTitle { "Search notes" }
@@ -262,9 +296,10 @@ fn SearchNotes(tools: Tools, ready: bool) -> Element {
 
 /// Reading a note from a line, such as a search match's.
 #[component]
-fn ReadNote(tools: Tools, ready: bool) -> Element {
-    let mut path = use_signal(|| "MEMORY.md".to_owned());
-    let mut from = use_signal(|| "1".to_owned());
+fn ReadNote(tools: Tools, drafts: Drafts, ready: bool) -> Element {
+    let Drafts {
+        mut path, mut from, ..
+    } = drafts;
     let start = valid_start_line(&from());
     rsx! { Card {
         CardHeader {
@@ -298,9 +333,9 @@ fn ReadNote(tools: Tools, ready: bool) -> Element {
                 variant: ButtonVariant::Ghost,
                 disabled: !ready || start.is_none(),
                 onclick: move |_| {
-                    path.set("MEMORY.md".into());
+                    path.set(Drafts::READ_PATH.into());
                     if let Some(from) = start {
-                        tools.run("memory_get", memory_get_args("MEMORY.md".into(), from));
+                        tools.run("memory_get", memory_get_args(Drafts::READ_PATH.into(), from));
                     }
                 },
                 "Read MEMORY.md"
@@ -311,9 +346,12 @@ fn ReadNote(tools: Tools, ready: bool) -> Element {
 
 /// Appending a note, which also needs `write`.
 #[component]
-fn AppendNote(tools: Tools, ready: bool, write: bool) -> Element {
-    let mut path = use_signal(|| "memory/notes.md".to_owned());
-    let mut note = use_signal(String::new);
+fn AppendNote(tools: Tools, drafts: Drafts, ready: bool, write: bool) -> Element {
+    let Drafts {
+        note_path: mut path,
+        mut note,
+        ..
+    } = drafts;
     rsx! { Card {
         CardHeader {
             CardTitle { "Append a note" }
@@ -392,6 +430,67 @@ mod tests {
             dom.render_immediate_to_vec();
         }
         assert!(dioxus_ssr::render(&dom).contains("search reply"));
+    }
+
+    /// The test's handles on the host's project and whether its forms show.
+    type Controls = std::rc::Rc<std::cell::Cell<Option<(Signal<u8>, Signal<bool>)>>>;
+
+    /// Hides the append form while `hidden`, as losing read access does,
+    /// and clears the drafts when `project` changes.
+    #[component]
+    fn DraftHost() -> Element {
+        let project = use_signal(|| 1_u8);
+        let hidden = use_signal(|| false);
+        let controls = use_context::<Controls>();
+        use_hook(move || controls.set(Some((project, hidden))));
+        let drafts = Drafts::use_drafts();
+        let tools = Tools {
+            project: None,
+            result: use_signal(|| None),
+            failure: use_signal(|| None),
+            busy: use_signal(|| false),
+            generation: use_signal(|| 0),
+        };
+        let mut seen = use_signal(|| 1_u8);
+        let mut note = drafts.note;
+        use_hook(move || note.set("Keep this decision".into()));
+        use_effect(move || {
+            if project() != *seen.peek() {
+                seen.set(project());
+                drafts.clear();
+            }
+        });
+        rsx! {
+            if !hidden() {
+                AppendNote { tools, drafts, ready: true, write: true }
+            }
+        }
+    }
+
+    fn settle(dom: &mut VirtualDom) -> String {
+        for _ in 0..4 {
+            dom.render_immediate_to_vec();
+        }
+        dioxus_ssr::render(dom)
+    }
+
+    #[test]
+    fn a_draft_survives_hiding_the_forms_but_not_a_project_switch() {
+        let controls = Controls::default();
+        let mut dom = VirtualDom::new(DraftHost).with_root_context(controls.clone());
+        dom.rebuild_to_vec();
+        let draft = "Keep this decision";
+        assert!(settle(&mut dom).contains(draft));
+        let (mut project, mut hidden) = controls.get().expect("the host registers its controls");
+        for hide in [true, false] {
+            dom.in_runtime(|| hidden.set(hide));
+            let html = settle(&mut dom);
+            assert_eq!(html.contains(draft), !hide, "{html}");
+        }
+        dom.in_runtime(|| project.set(2));
+        let html = settle(&mut dom);
+        assert!(!html.contains(draft), "{html}");
+        assert!(html.contains("memory/notes.md"), "{html}");
     }
 
     #[test]
