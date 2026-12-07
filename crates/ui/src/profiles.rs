@@ -323,8 +323,15 @@ pub(crate) fn Delegate(thread: Uuid) -> Element {
             }
         });
     });
-    let snapshot = state.data.read();
-    let Some(permitted) = snapshot.thread(thread).map(|t| t.subagent_models.clone()) else {
+    // Read when the snapshot changes; the form renders again only when the
+    // permitted models or the connections do.
+    let allowed = crate::use_thread_with(thread, |t, snapshot| {
+        (
+            t.subagent_models.clone(),
+            snapshot.settings.providers.clone(),
+        )
+    });
+    let Some((permitted, providers)) = allowed() else {
         return rsx! {};
     };
     let listed = profiles();
@@ -334,7 +341,7 @@ pub(crate) fn Delegate(thread: Uuid) -> Element {
         Err(report) => (None, Some(report)),
     };
     let request = if selection_failure.is_none() {
-        delegation(profile.as_ref(), &permitted, &snapshot.settings.providers)
+        delegation(profile.as_ref(), &permitted, &providers)
     } else {
         None
     };

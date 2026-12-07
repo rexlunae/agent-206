@@ -170,9 +170,16 @@ pub(super) fn ModelSelector(
             .and_then(|thread| thread.model.as_ref())
             .map(value)
     });
-    let snapshot = state.data.read();
-    let options = choices(&snapshot, model.as_ref());
-    let refreshes = refresh_actions(&snapshot);
+    // The catalogs' models and the connections to refresh, recomputed when the
+    // snapshot changes and rendered again only when they do.
+    let listed = use_memo(use_reactive!(|model| {
+        let snapshot = state.data.read();
+        (
+            choices(&snapshot, model.as_ref()),
+            refresh_actions(&snapshot),
+        )
+    }));
+    let (options, refreshes) = listed();
     rsx! {
         div { class: "a206-model-picker",
             Select {

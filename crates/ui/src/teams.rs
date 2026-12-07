@@ -362,8 +362,15 @@ pub(crate) fn StartTeam(thread: Uuid) -> Element {
             }
         });
     });
-    let snapshot = state.data.read();
-    let Some(parent) = snapshot.thread(thread) else {
+    // Read when the snapshot changes; the form renders again only when the
+    // conversation's settings or the connections do, not its messages.
+    let read = crate::use_thread_with(thread, |t, snapshot| {
+        (
+            crate::without_messages(t),
+            snapshot.settings.providers.clone(),
+        )
+    });
+    let Some((parent, providers)) = read() else {
         return rsx! {};
     };
     let listed = teams();
@@ -373,7 +380,7 @@ pub(crate) fn StartTeam(thread: Uuid) -> Element {
     let team = chosen().and_then(|id| listed.get(&id).cloned());
     let request = team
         .as_ref()
-        .and_then(|t| start(t, parent, &profiles(), &snapshot.settings.providers));
+        .and_then(|t| start(t, &parent, &profiles(), &providers));
     let choices: Vec<SelectChoice> = std::iter::once(SelectChoice::new("", "Choose a team"))
         .chain(
             listed

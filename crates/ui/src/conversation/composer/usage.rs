@@ -1,6 +1,6 @@
 //! The composer's compact context, balance and cost widgets.
-use crate::{State, conversation::Selected};
-use a206_core::Thread;
+use crate::conversation::{Selected, context_used};
+use a206_core::{Catalog, Thread};
 use fc_dioxus::prelude::*;
 
 /// A token count in thousands past a thousand, or a dash when not reported.
@@ -12,19 +12,9 @@ fn short_tokens(value: Option<u64>) -> String {
     }
 }
 
-/// Context used and tools granted, then balance and cost; each opens the
-/// conversation's `details` popover.
-#[component]
-pub(super) fn UsageWidgets(thread: Thread, details: Id) -> Element {
-    let state = use_context::<State>();
-    let snapshot = state.data.read();
-    let selected = Selected::of(&snapshot, &thread);
-    let limit = selected.model.and_then(|m| m.context_limit);
-    let used = thread.usage.as_ref().and_then(|u| u.input_tokens);
-    let context = selected.context_used(&thread);
-    let context_label = format!("{} / {} ctx", short_tokens(used), short_tokens(limit));
-    let catalog = selected.catalog;
-    let balance_label = catalog
+/// A catalog's token balance, or else its balance in its currency.
+fn balance_label(catalog: Option<&Catalog>) -> String {
+    catalog
         .and_then(|c| c.token_balance)
         .map(|v| format!("{} tokens", short_tokens(Some(v))))
         .or_else(|| {
@@ -37,7 +27,26 @@ pub(super) fn UsageWidgets(thread: Thread, details: Id) -> Element {
                 })
             })
         })
-        .unwrap_or_else(|| "Balance —".into());
+        .unwrap_or_else(|| "Balance —".into())
+}
+
+/// Context used and tools granted, then balance and cost; each opens the
+/// conversation's `details` popover.
+#[component]
+pub(super) fn UsageWidgets(thread: Thread, details: Id) -> Element {
+    // The model's context limit and its provider's balance, read when the
+    // snapshot changes and rendered again only when they do.
+    let (limit, balance_label) = crate::use_thread_with(thread.id, |thread, snapshot| {
+        let selected = Selected::of(snapshot, thread);
+        (
+            selected.model.and_then(|m| m.context_limit),
+            balance_label(selected.catalog),
+        )
+    })()
+    .unwrap_or_else(|| (None, balance_label(None)));
+    let used = thread.usage.as_ref().and_then(|u| u.input_tokens);
+    let context = context_used(used, limit);
+    let context_label = format!("{} / {} ctx", short_tokens(used), short_tokens(limit));
     // Cost is the whole run's: every model request it made.
     let cost_label = thread
         .run_usage
