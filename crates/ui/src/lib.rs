@@ -682,7 +682,6 @@ fn Shell() -> Element {
     let mut palette = use_signal(|| false);
     let route = use_route::<Route>();
     let appearance_page = matches!(route, Route::Appearance {});
-    appearance_navigation::use_dismiss_on_host_navigation();
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup();
     appearance_navigation::use_open_pending(navigable);

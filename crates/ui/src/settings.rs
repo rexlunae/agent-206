@@ -214,7 +214,6 @@ mod appearance_tests {
             .map(|navigable| navigable())
             .unwrap_or(true);
         crate::appearance_navigation::use_open_pending(navigable);
-        crate::appearance_navigation::use_dismiss_on_host_navigation();
         rsx! {
             Outlet::<FixtureRoute> {}
             AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } }
@@ -330,6 +329,24 @@ mod appearance_tests {
             assert_eq!(history.current_route(), chat.to_string());
             assert!(!(state.appearance)());
         }
+    }
+
+    #[test]
+    fn host_navigation_dismisses_appearance_without_changing_the_route() {
+        let (mut dom, history, mut state) = fixture("/projects", true);
+        dom.in_scope(ScopeId::ROOT, || state.appearance.set(true));
+        settle(&mut dom);
+        assert!((state.appearance)());
+
+        history.notify();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(dom.wait_for_work());
+        settle(&mut dom);
+
+        assert!(!(state.appearance)());
     }
     #[test]
     fn legacy_modal_requests_preserve_forward_history_for_push_and_replace() {
