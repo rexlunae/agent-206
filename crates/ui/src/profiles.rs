@@ -11,7 +11,7 @@ use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-async fn load() -> Result<AgentProfiles, ErrorReport> {
+pub(crate) async fn load() -> Result<AgentProfiles, ErrorReport> {
     decode_profiles(call(Command::AgentProfiles).await?)
 }
 fn decode_profiles(reply: Reply) -> Result<AgentProfiles, ErrorReport> {

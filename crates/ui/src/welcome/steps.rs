@@ -3,7 +3,8 @@
 use super::VaultSeen;
 use crate::route::Route;
 use a206_core::{
-    ErrorReport, GatewayPhase, GatewayReport, MessengerKind, MessengerState, SkillSummary, Snapshot,
+    AgentProfiles, ErrorReport, GatewayPhase, GatewayReport, MessengerKind, MessengerState,
+    SkillSummary, Snapshot,
 };
 use fc_dioxus::prelude::*;
 
@@ -220,15 +221,49 @@ pub(super) fn conversation_step(snapshot: &Snapshot) -> Step {
     }
 }
 
+pub(super) fn agent_step(profiles: Option<&Result<AgentProfiles, ErrorReport>>) -> Step {
+    const TITLE: &str = "Configure agent profiles";
+    let step = match profiles {
+        None => Step::new(TITLE, Progress::Checking, "Checking agent profiles…"),
+        Some(Err(_)) => Step::new(
+            TITLE,
+            Progress::Unknown,
+            "Agent profiles could not be read. Refresh or open Agent modes for details.",
+        ),
+        Some(Ok(list)) if !list.problems.is_empty() => Step::new(
+            TITLE,
+            Progress::ToDo,
+            format!(
+                "Usable delegated-agent profiles: {}. Profile files with errors: {}. Open Agent modes to fix them.",
+                list.profiles.len(),
+                list.problems.len()
+            ),
+        ),
+        Some(Ok(list)) if !list.profiles.is_empty() => Step::new(
+            TITLE,
+            Progress::Done,
+            format!("Usable delegated-agent profiles: {}.", list.profiles.len()),
+        ),
+        Some(Ok(_)) => Step::new(
+            TITLE,
+            Progress::Optional,
+            "Create a reusable preset for delegated agents in Agent modes. Conversations can also run without one.",
+        ),
+    };
+    step.on(Route::Prompts {})
+}
+
 pub(super) fn steps(
     gateway: Option<&GatewayReport>,
     vault: Option<VaultSeen>,
     snapshot: &Snapshot,
     now: u64,
+    profiles: Option<&Result<AgentProfiles, ErrorReport>>,
 ) -> Vec<Step> {
     let mut steps = vec![gateway_step(gateway)];
     steps.extend(vault_steps(vault, gateway));
     steps.push(provider_step(snapshot, now));
+    steps.push(agent_step(profiles));
     steps.push(conversation_step(snapshot));
     steps
 }
