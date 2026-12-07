@@ -27,7 +27,9 @@ Unknown keys are refused, as are a coordinator listed among the members and a
 member listed twice. Files follow the profile directory's limits (regular files
 of at most 32 KiB, at most 64 read in name order) and are in protected gateway
 state: agents cannot create or edit teams. A file that cannot be used is listed
-with its reason beside the teams that can.
+with its reason beside the teams that can. The user can create or edit teams in
+the Agent Modes page; the client sends typed commands to the gateway, which
+validates referenced profiles and writes the protected file.
 
 ## Starting a team
 
@@ -52,6 +54,12 @@ conversation, the coordinator:
 The coordinator records the team as it was (ID, name, file SHA-256, shared
 instructions, each member's profile ID, name and description); editing the file
 changes later teams only.
+
+The Agent Modes page lets the user create and edit teams using the current
+usable-profile listing. The coordinator must be distinct from 1–16 distinct
+members. Saves are gateway-validated and updates require the digest of the
+version the user reviewed; conflicts require refreshing and reopening the
+current team. CLI team editing is not implemented.
 
 ## Coordinating
 
@@ -85,8 +93,8 @@ details name each conversation's team and role.
 
 ## Not yet
 
-Editing teams from the GUI or CLI, importing RustyClaw swarms, and a team
-member reaching another member.
+CLI editing, importing RustyClaw swarms, and a team member reaching another
+member.
 
 Code: `crates/core/src/teams.rs` (types, the shared `start` request),
 `crates/runtime/src/agent_teams.rs` (reading and checks),

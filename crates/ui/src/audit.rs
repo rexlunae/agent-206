@@ -29,7 +29,7 @@ fn place(finding: &AuditFinding) -> String {
 #[component]
 pub fn AuditFindings(report: AuditReport) -> Element {
     if report.is_clean() {
-        return rsx! { p { class: "a206-muted", "The audit found none of the risky patterns it checks for. Review the text yourself as well." } };
+        return rsx! { p { class: "fc-u-text-muted", "The audit found none of the risky patterns it checks for. Review the text yourself as well." } };
     }
     rsx! {
         Alert { tone: AlertTone::Warning, title: rsx! { "Check before approving" },
@@ -39,7 +39,7 @@ pub fn AuditFindings(report: AuditReport) -> Element {
                     ListItem { key: "{index}", headline: rsx! { "{finding.rule.label()}" }, supporting: rsx! { "{place(finding)}" } }
                 }
             }
-            if report.more > 0 { p { class: "a206-muted", "And {report.more} more." } }
+            if report.more > 0 { p { class: "fc-u-text-muted", "And {report.more} more." } }
         }
     }
 }

@@ -25,10 +25,10 @@ pub fn SearchServices() -> Element {
         && !credential().trim().is_empty();
     rsx! {
         h2 { "Web search" }
-        p { class: "a206-muted", "Services the web_search tool sends queries to. A conversation can use one once it has the network grant and permits the tool." }
+        p { class: "fc-u-text-muted", "Services the web_search tool sends queries to. A conversation can use one once it has the network grant and permits the tool." }
         Card {
             CardHeader { CardTitle { "Add a search service" } CardSubtitle { "The key stays in the vault; the broker sends it only to the endpoint it is bound to." } }
-            CardBody { div { class: "a206-grid",
+            CardBody { div { class: "fc-grid-auto",
                 Field { label: rsx! { "Service" }, Select { label: name!("Search service"), value: ReadSignal::from(api), placeholder: "Choose a service",
                     options: SearchApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(),
                     onchange: move |value: String| {
@@ -43,7 +43,7 @@ pub fn SearchServices() -> Element {
                 Field { label: rsx! { "API endpoint" }, hint: rsx! { "HTTPS or loopback HTTP." }, Input { r#type: InputType::Url, value: ReadSignal::from(endpoint), oninput: move |v| endpoint.set(v), placeholder: "The service's API endpoint" } }
                 Field { label: rsx! { "Vault credential name" }, hint: rsx! { "A reference only. Never paste an API key here." }, Input { value: ReadSignal::from(credential), oninput: move |v| credential.set(v), placeholder: "Saved credential name" } }
             } }
-            if let Some(chosen) = chosen { CardBody { p { class: "a206-muted", "{chosen.setup()}" } } }
+            if let Some(chosen) = chosen { CardBody { p { class: "fc-u-text-muted", "{chosen.setup()}" } } }
             CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
                 let mut settings = state.data.read().settings.clone();
@@ -56,7 +56,7 @@ pub fn SearchServices() -> Element {
         for service in &snapshot.settings.search_services {
             { let id = service.id; rsx! { Card { key: "{id}",
                 CardHeader { CardTitle { "{service.label}" } CardSubtitle { "{service.base_url}" } }
-                CardBody { div { class: "a206-row", Badge { "{service.api.label()}" } Badge { "Vault credential: {service.credential}" } } }
+                CardBody { div { class: "fc-cluster", Badge { "{service.api.label()}" } Badge { "Vault credential: {service.credential}" } } }
                 CardFooter { Button { variant: ButtonVariant::Ghost, onclick: move |_| {
                     let mut settings = state.data.read().settings.clone();
                     settings.search_services.retain(|s| s.id != id);

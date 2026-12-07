@@ -61,11 +61,11 @@ pub(crate) fn view(uri: &str, manual_key: &str, graphic: &Result<Graphic, ErrorR
         Disclosure { summary: rsx! { "Can't scan? Enter a setup key instead" }, open: terminal || graphic.is_err(), boxed: true,
             p { "In your authenticator, add a time-based account named Agent 206 with this key. Codes have six digits and refresh every 30 seconds." }
             DescriptionList { layout: DlLayout::Stacked,
-                DescriptionItem { term: rsx! { "Setup key" }, code { class: "a206-secret-text", "{manual_key}" } }
+                DescriptionItem { term: rsx! { "Setup key" }, code { class: "fc-u-break-anywhere fc-u-select-all", "{manual_key}" } }
             }
             Disclosure { summary: rsx! { "Authenticator app setup URI" },
                 p { "Use this URI only in your authenticator app. It contains the same secret as the QR code." }
-                code { class: "a206-secret-text", "{uri}" }
+                code { class: "fc-u-break-anywhere fc-u-select-all", "{uri}" }
             }
         }
     }

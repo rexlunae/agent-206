@@ -10,6 +10,7 @@ pub mod error;
 pub mod extension;
 pub mod ignore;
 pub mod imports;
+pub mod operations;
 pub mod profiles;
 pub mod prompts;
 pub mod search;
@@ -20,10 +21,13 @@ pub mod web_search;
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
-pub use profiles::{AgentProfile, AgentProfiles, ProfileProblem, ThreadProfile};
+pub use operations::{
+    Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
+};
+pub use profiles::{AgentProfile, AgentProfileDraft, AgentProfiles, ProfileProblem, ThreadProfile};
 pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
-pub use teams::{AgentTeam, AgentTeams, TeamMember, TeamRole, ThreadTeam};
+pub use teams::{AgentTeam, AgentTeamDraft, AgentTeams, TeamMember, TeamRole, ThreadTeam};
 pub use tools::{
     ApprovalDecision, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction, ToolBudget,
     ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
@@ -552,6 +556,11 @@ pub struct Compaction {
     pub context_limit: Option<u64>,
     /// The summarization request's own usage.
     pub usage: Usage,
+    /// Set when the summary covers earlier rounds of a turn in progress: the
+    /// user message that started that turn. It is not covered, and is sent
+    /// verbatim with the summary ahead of the rounds kept after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Id>,
 }
 /// What happened to one project instruction file a native run looked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1036,6 +1045,12 @@ pub struct Snapshot {
     /// Extension packages agents prepared, waiting for the user.
     #[serde(default)]
     pub extension_proposals: Vec<ExtensionProposal>,
+    /// Project goals.
+    #[serde(default)]
+    pub goals: Vec<Goal>,
+    /// Work assigned to profiles or teams.
+    #[serde(default)]
+    pub work_items: Vec<WorkItem>,
 }
 impl Snapshot {
     /// Retire only the connection owned by the managed process, including its model grants.
@@ -1142,6 +1157,16 @@ pub enum EventKind {
     /// A scheduled message was added, changed, ran or was removed.
     JobChanged {
         id: Id,
+    },
+    /// A project goal changed.
+    GoalChanged {
+        project: Id,
+        goal: Id,
+    },
+    /// A project work item changed.
+    WorkItemChanged {
+        project: Id,
+        item: Id,
     },
 }
 
@@ -1447,6 +1472,17 @@ pub enum Command {
     AgentProfiles,
     /// The agent teams in the gateway's team directory.
     AgentTeams,
+    /// Create or update a profile file. `expected_digest` is absent only for a
+    /// new file and prevents overwriting a profile changed since the user read it.
+    SaveAgentProfile {
+        draft: AgentProfileDraft,
+        expected_digest: Option<String>,
+    },
+    /// Create or update a team file with the same optimistic-concurrency guard.
+    SaveAgentTeam {
+        draft: AgentTeamDraft,
+        expected_digest: Option<String>,
+    },
     /// The full `SKILL.md` of one skill, for review.
     ReadSkill {
         name: String,
@@ -1515,6 +1551,20 @@ pub enum Command {
     ResumeRun {
         thread: Id,
     },
+    /// Create or update a project goal. Updates require its current revision.
+    SaveGoal {
+        draft: GoalDraft,
+        expected_revision: Option<u64>,
+    },
+    /// Create or update a project work item. Updates require its current revision.
+    SaveWorkItem {
+        draft: WorkItemDraft,
+        expected_revision: Option<u64>,
+    },
+    /// Start an assigned work item under its project's coordinator conversation.
+    StartWorkItem {
+        item: Id,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -1576,6 +1626,8 @@ impl Command {
             Self::Skills => "skills",
             Self::AgentProfiles => "agent_profiles",
             Self::AgentTeams => "agent_teams",
+            Self::SaveAgentProfile { .. } => "save_agent_profile",
+            Self::SaveAgentTeam { .. } => "save_agent_team",
             Self::ReadSkill { .. } => "read_skill",
             Self::SetSkillEnabled { .. } => "set_skill_enabled",
             Self::ScheduleJob { .. } => "schedule_job",
@@ -1587,6 +1639,9 @@ impl Command {
             Self::Steer { .. } => "steer",
             Self::PauseRun { .. } => "pause_run",
             Self::ResumeRun { .. } => "resume_run",
+            Self::SaveGoal { .. } => "save_goal",
+            Self::SaveWorkItem { .. } => "save_work_item",
+            Self::StartWorkItem { .. } => "start_work_item",
         }
     }
 }
@@ -1618,6 +1673,8 @@ pub enum Reply {
     Image(ImageAttachment),
     ImageData(#[serde(with = "serde_bytes")] Vec<u8>),
     JobRuns(Vec<JobRun>),
+    Goal(Goal),
+    WorkItem(Box<WorkItem>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.
@@ -1893,6 +1950,57 @@ pub enum VaultReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compaction_request_is_omitted_when_unset_and_round_trips_when_set() {
+        #[derive(Serialize)]
+        struct LegacyCompaction {
+            trigger: CompactionTrigger,
+            messages: u32,
+            previous: Option<Id>,
+            input_tokens: Option<u64>,
+            context_limit: Option<u64>,
+            usage: Usage,
+        }
+
+        let legacy = LegacyCompaction {
+            trigger: CompactionTrigger::Manual,
+            messages: 3,
+            previous: None,
+            input_tokens: Some(12),
+            context_limit: Some(100),
+            usage: Usage {
+                input_tokens: Some(12),
+                output_tokens: Some(3),
+                cost: None,
+            },
+        };
+        let current = Compaction {
+            trigger: legacy.trigger,
+            messages: legacy.messages,
+            previous: legacy.previous,
+            input_tokens: legacy.input_tokens,
+            context_limit: legacy.context_limit,
+            usage: legacy.usage.clone(),
+            request: None,
+        };
+        let legacy_bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        assert_eq!(rmp_serde::to_vec_named(&current).unwrap(), legacy_bytes);
+        assert_eq!(
+            rmp_serde::from_slice::<Compaction>(&legacy_bytes).unwrap(),
+            current
+        );
+
+        let current = Compaction {
+            request: Some(Id::new_v4()),
+            ..current
+        };
+        let bytes = rmp_serde::to_vec_named(&current).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<Compaction>(&bytes).unwrap(),
+            current
+        );
+    }
+
     #[test]
     fn usage_totals_sum_what_was_reported_and_count_what_was_not() {
         let n = || (Id::new_v4().as_u128() % 10_000) as u64 + 1;
