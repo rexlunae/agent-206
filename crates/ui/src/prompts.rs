@@ -46,11 +46,7 @@ pub(crate) fn PendingPrompt(thread: Uuid, question: Question) -> Element {
         });
     });
     let send_text = move || answer(PromptAnswer::Text { text: text() });
-    let availability = if sending() {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!sending());
     rsx! {
         UserPrompt { label: name!("Question from the agent"), region: true,
             record: Record { state: Some(Lifecycle::Pending), ..Record::default() },

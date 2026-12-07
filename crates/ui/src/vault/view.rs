@@ -93,11 +93,7 @@ fn offered(panel: Panel) -> Offer {
 }
 
 fn availability(panel: Panel) -> Availability {
-    if (panel.busy)() {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    }
+    Availability::enabled_when(!(panel.busy)())
 }
 
 #[component]

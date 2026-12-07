@@ -47,11 +47,7 @@ fn NewConnection() -> Element {
     let mut credential = use_signal(|| None::<String>);
     let mut adding_key = use_signal(|| None::<crate::vault::ProviderKey>);
     let adding = adding_key().is_some();
-    let edit_availability = if adding {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let edit_availability = Availability::enabled_when(!adding);
     let origin = key_origin(&endpoint());
     let presets = state.data.read().settings.provider_presets.effective();
     let selected = presets
@@ -80,12 +76,12 @@ fn NewConnection() -> Element {
                 }
             }
             CardFooter {
-                Button { variant: ButtonVariant::Secondary, availability: if adding || label().trim().is_empty() || origin.is_none() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| {
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || origin.is_none())), onclick: move |_| {
                     if let Some(origin) = key_origin(&endpoint()) {
                         adding_key.set(Some(crate::vault::ProviderKey { label: label().trim().to_owned(), origin }));
                     }
                 }, "Choose or add vault credential" }
-                Button { variant: ButtonVariant::Primary, availability: if adding || label().trim().is_empty() || endpoint().trim().is_empty() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| {
+                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
                     state.save_settings(|settings| {
                         settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
                     });

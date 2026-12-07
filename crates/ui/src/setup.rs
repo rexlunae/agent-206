@@ -230,11 +230,7 @@ fn SetupForm(current: SetupStatus) -> Element {
     let can_cancel = !current.required();
     let ssh = kind() == "ssh";
     let busy = matches!(step(), Step::Checking);
-    let availability = if busy {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!busy);
     let mut save = move |target: GatewayTarget| {
         step.set(Step::Checking);
         spawn(async move {

@@ -130,7 +130,7 @@ pub(crate) fn EditorActions(
 ) -> Element {
     rsx! {
         Button { variant: ButtonVariant::Primary,
-            availability: if ready && !busy() { Availability::Enabled } else { Availability::Disabled },
+            availability: Availability::enabled_when(ready && !busy()),
             onclick: move |_| onsave.call(()),
             if busy() { "Saving…" } else { "{label}" }
         }
@@ -146,10 +146,6 @@ pub(crate) fn Toggle(
     #[props(default)] availability: Availability,
     onchange: EventHandler<bool>,
 ) -> Element {
-    let checked = use_memo(use_reactive!(|selected| if selected {
-        CheckState::On
-    } else {
-        CheckState::Off
-    }));
+    let checked = use_memo(use_reactive!(|selected| CheckState::from(selected)));
     rsx! { Checkbox { label, checked: ReadSignal::from(checked), availability, onchange: move |value| onchange.call(value) } }
 }

@@ -470,7 +470,7 @@ pub(crate) fn VaultSection(
                 if let Some(message) = problem() { Alert { tone: AlertTone::Danger, "{message}" } }
             }
             CardFooter {
-                Button { variant: ButtonVariant::Primary, busy: busy(), availability: if busy() { Availability::Disabled } else { Availability::Enabled },
+                Button { variant: ButtonVariant::Primary, busy: busy(), availability: Availability::enabled_when(!busy()),
                     onclick: move |_| {
                         let value = key().trim().to_owned();
                         let parsed = parse_public_key(&value);

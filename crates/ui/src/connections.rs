@@ -87,11 +87,7 @@ pub(crate) fn ConnectionEditor(
     let stale = base.read().revision != state.data.read().settings.revision;
     let online = (state.connected)();
     let disabled = busy() || !online || adding_key().is_some();
-    let availability = if disabled {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!disabled);
     let can_save = change(
         &base.read(),
         state.data.read().settings.revision,
@@ -131,7 +127,7 @@ pub(crate) fn ConnectionEditor(
             Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| { if let Some(p) = draft.write().as_mut() { p.credential = None; } }, "Remove credential selection" }
         }
         Button { variant: ButtonVariant::Secondary,
-            availability: if !disabled && draft.read().as_ref().is_some_and(|p| !p.label.trim().is_empty() && a206_core::providers::base_url(p.base_url.trim()).is_ok()) { Availability::Enabled } else { Availability::Disabled },
+            availability: Availability::enabled_when(!disabled && draft.read().as_ref().is_some_and(|p| !p.label.trim().is_empty() && a206_core::providers::base_url(p.base_url.trim()).is_ok())),
             onclick: move |_| {
                 if let Some(p) = draft.read().as_ref()
                     && let Ok(url) = a206_core::providers::base_url(p.base_url.trim()) {
@@ -149,7 +145,7 @@ pub(crate) fn ConnectionEditor(
         }
         if let Some(report) = failure() { ErrorNotice { report, title: "Connection not saved".to_string() } }
         Cluster {
-            Button { variant: ButtonVariant::Primary, availability: if can_save { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(can_save), onclick: move |_| {
                 let Some(settings) = change(&base.read(), state.data.read().settings.revision, draft.read().as_ref(), (state.connected)(), busy()) else { return; };
                 busy.set(true); failure.set(None);
                 // Deliberately detached from this synchronous event handler,
@@ -169,7 +165,7 @@ pub(crate) fn ConnectionEditor(
                 draft.set(settings.providers.iter().find(|p| p.id == provider).cloned());
                 base.set(settings); failure.set(None);
             }, "Reload saved values" }
-            Button { variant: ButtonVariant::Ghost, availability: if busy() || adding_key().is_some() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!(busy() || adding_key().is_some())), onclick: move |_| onclose.call(()), "Cancel" }
         }
     } } } }
 }

@@ -308,11 +308,7 @@ fn GatewayControls() -> Element {
         Some(GatewayPhase::Offline) => "Offline",
         None => "Checking connection",
     };
-    let availability = if busy.is_none() {
-        Availability::Enabled
-    } else {
-        Availability::Disabled
-    };
+    let availability = Availability::enabled_when(busy.is_none());
     rsx! { Card { variant: CardVariant::Feature,
         CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Terminal, size: IconSize::Sm } "Gateway controls" } }
             Badge { tone: if running { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,

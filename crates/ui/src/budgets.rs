@@ -116,16 +116,10 @@ fn BudgetEditor(
     let parsed = parse(&rounds(), &calls(), &token_limit());
     let stale = base() != current;
     let disabled = busy || !online;
-    let availability = if disabled {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
-    let save = if disabled || stale || parsed.is_none() || parsed == Some(current) {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability = Availability::enabled_when(!disabled);
+    let save = Availability::enabled_when(
+        !(disabled || stale || parsed.is_none() || parsed == Some(current)),
+    );
     rsx! {
         Disclosure { summary: rsx! { "Run limits" },
             Text { tone: TextTone::Muted, "Limits per response; token counts include summaries. Ancestor ceilings still apply. The gateway stops a token-limited run if the provider does not report usage. Changes apply at the next step." }

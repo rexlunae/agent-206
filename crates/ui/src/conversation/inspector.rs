@@ -63,7 +63,7 @@ fn SubagentModel(thread: Uuid, model: ModelInfo) -> Element {
 }
 
 fn check_state(on: bool) -> CheckState {
-    if on { CheckState::On } else { CheckState::Off }
+    CheckState::from(on)
 }
 
 /// The coding-agent backend and the tools it is granted.
@@ -83,11 +83,8 @@ pub(super) fn BackendControls(thread: Thread) -> Element {
             .map(|kind| SelectChoice::new(kind.label(), kind.label()))
             .collect::<Vec<_>>()
     })();
-    let availability = if thread.state == RunState::Running || thread.parent.is_some() {
-        Availability::Disabled
-    } else {
-        Availability::Enabled
-    };
+    let availability =
+        Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
     let grants = thread.grant.capabilities.clone();
     rsx! { Stack {
         h3 { "Agent engine" }
@@ -157,7 +154,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     })()
     .unwrap_or(false);
     let label = capability.label();
-    rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: if enabled { Availability::Enabled } else { Availability::Disabled }, onchange: move |allowed| {
+    rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled), onchange: move |allowed| {
         let current = state.data.read().thread(thread).map(|t| (t.backend, t.grant.capabilities.clone()));
         if let Some((backend, capabilities)) = current {
             dispatch(state, Command::SetBackend { thread, backend, capabilities: regranted(capabilities, capability, allowed) });
@@ -177,11 +174,9 @@ pub(super) fn ContextControls(thread: Thread) -> Element {
         t.messages.iter().filter(|m| m.compaction.is_some()).count()
     })()
     .unwrap_or_default();
-    let availability = if native && thread.state != RunState::Running && thread.model.is_some() {
-        Availability::Enabled
-    } else {
-        Availability::Disabled
-    };
+    let availability = Availability::enabled_when(
+        native && thread.state != RunState::Running && thread.model.is_some(),
+    );
     rsx! { Stack {
         strong { "Context" }
         if native {

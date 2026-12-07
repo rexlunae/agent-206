@@ -41,7 +41,7 @@ pub(crate) fn SearchServices() -> Element {
                 Field { label: rsx! { "Vault credential name" }, hint: rsx! { "A reference only. Never paste an API key here." }, Input { value: ReadSignal::from(credential), oninput: move |v| credential.set(v), placeholder: "Saved credential name" } }
             } }
             if let Some(chosen) = chosen { CardBody { Text { tone: TextTone::Muted, "{chosen.setup()}" } } }
-            CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
+            CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
                 let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
                 state.save_settings(|settings| {
                 let mut service = SearchConfig::new(label().trim().to_owned(), chosen, credential().trim().to_owned());

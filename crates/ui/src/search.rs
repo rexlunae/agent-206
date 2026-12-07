@@ -59,7 +59,7 @@ pub(crate) fn MessageSearch() -> Element {
             },
                 Input { value: ReadSignal::from(query), oninput: move |value| query.set(value), placeholder: "Words to find" }
                 Button { variant: ButtonVariant::Secondary, busy: searching,
-                    availability: if query().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
+                    availability: Availability::enabled_when(!query().trim().is_empty()),
                     onclick: move |_| run(), "Search" }
             }
         }

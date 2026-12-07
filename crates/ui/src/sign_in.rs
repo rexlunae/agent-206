@@ -109,7 +109,7 @@ pub(crate) fn SignIn() -> Element {
                 CardBody {
                     Field { label: rsx! { "Code" }, hint: rsx! { "Six digits from your authenticator app. The vault on the web server's computer must be unlocked." },
                         Input { value: ReadSignal::from(code), autocomplete: "one-time-code", inputmode: "numeric",
-                            availability: if busy() { Availability::Disabled } else { Availability::Enabled },
+                            availability: Availability::enabled_when(!busy()),
                             oninput: move |value: String| code.set(value) }
                     }
                     if let Some(report) = failure() {
@@ -118,7 +118,7 @@ pub(crate) fn SignIn() -> Element {
                 }
                 CardFooter {
                     Button { variant: ButtonVariant::Primary, r#type: ButtonType::Submit, busy: busy(),
-                        availability: if code().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
+                        availability: Availability::enabled_when(!code().trim().is_empty()),
                         "Sign in" }
                 }
             }
