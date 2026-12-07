@@ -51,7 +51,22 @@ fn item(entry: &str, newline: &str) -> Result<String, QueueError> {
 }
 
 fn is_unreleased(line: &str) -> bool {
-    let title = line.trim_start_matches('#').trim();
+    let title = line.trim_start_matches('#').trim_start();
+    let title = title
+        .split_once("<!--")
+        .map_or(title, |(title, _)| title)
+        .trim_end();
+    let without_closing = title.trim_end_matches('#');
+    let title = if without_closing.len() < title.len()
+        && without_closing
+            .chars()
+            .last()
+            .is_some_and(char::is_whitespace)
+    {
+        without_closing.trim_end()
+    } else {
+        title
+    };
     let title = title
         .strip_prefix('[')
         .and_then(|title| title.strip_suffix(']'))
@@ -120,7 +135,11 @@ pub fn add(
         return Ok(insert(text, lines[index].0, end, &item));
     };
     let sub = lines[index + 1..].iter().position(|&(at, line, level)| {
-        at < section_end && level == Some(3) && line[3..].trim().eq_ignore_ascii_case(category)
+        at < section_end && level == Some(3) && {
+            let title = line[3..].trim();
+            title.eq_ignore_ascii_case(category)
+                || title.eq_ignore_ascii_case(&queue::escape_inline_markdown(category))
+        }
     });
     Ok(match sub {
         Some(offset) => {

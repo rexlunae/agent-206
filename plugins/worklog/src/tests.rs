@@ -226,6 +226,21 @@ fn a_record_goes_under_its_priority_section() {
     assert!(text.contains("- **GitHub issue:** [#42](https://github.com/o/r/issues/42)\n"));
 }
 
+#[test]
+fn issue_urls_with_trailing_slashes_stay_linked() {
+    let mut fake = Fake::default();
+    let mut fields = record_args(&item("API-001"));
+    fields.insert(
+        "issue".into(),
+        Value::Str("https://github.com/o/r/issues/42/".into()),
+    );
+    record(&mut fake, &fields).unwrap();
+    assert!(
+        fake.text(queue::QUEUE)
+            .contains("[#42](https://github.com/o/r/issues/42/)")
+    );
+}
+
 // ── Checking, adding and closing ──────────────────────────────────────────
 
 #[test]
@@ -340,6 +355,16 @@ fn adding_a_group_to_the_final_item_without_a_newline_keeps_it_inside() {
     assert_eq!(
         updated,
         "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] proof"
+    );
+}
+
+#[test]
+fn adding_a_task_keeps_it_before_a_horizontal_rule() {
+    let text = "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] first\n---\n";
+    let (updated, _) = queue::add(text, "A-001", "Evidence", "second").unwrap();
+    assert_eq!(
+        updated,
+        "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] first\n  - [ ] second\n---\n"
     );
 }
 
@@ -692,6 +717,33 @@ fn changelog_entries_join_unreleased_in_its_existing_style() {
 }
 
 #[test]
+fn changelog_matches_bumped_and_closed_hash_unreleased_headings() {
+    let bumped = queue::bump_revision("## Unreleased\n\n- one\n").unwrap();
+    let added = changelog::add(Some(&bumped), "two", None).unwrap();
+    assert!(
+        added.contains("## Unreleased <!-- worklog-revision:1 -->"),
+        "{added}"
+    );
+    assert!(added.contains("- one\n- two\n"), "{added}");
+
+    let closed = "# Changelog\n\n## Unreleased ##\n\n- one\n";
+    let added = changelog::add(Some(closed), "two", None).unwrap();
+    assert!(
+        added.contains("## Unreleased ##\n\n- one\n- two\n"),
+        "{added}"
+    );
+    assert_eq!(added.matches("Unreleased").count(), 1);
+}
+
+#[test]
+fn changelog_reuses_categories_with_escaped_punctuation() {
+    let existing = "# Changelog\n\n## Unreleased\n\n### API \\/ CLI\n\n- one\n";
+    let added = changelog::add(Some(existing), "two", Some("API / CLI")).unwrap();
+    assert_eq!(added.matches("### API").count(), 1, "{added}");
+    assert!(added.contains("- one\n- two\n"), "{added}");
+}
+
+#[test]
 fn changelog_preserves_line_endings_and_does_not_match_noncanonical_headings() {
     let adjacent = "# Changelog\r\n\r\n## Unreleased\r\n\r\n- one\r\n- two\r\n";
     let added = changelog::add(Some(adjacent), "three", None).unwrap();
@@ -723,6 +775,13 @@ fn changelog_closes_trailing_fences_and_limits_normalized_entry_size() {
         changelog::add(None, &"x".repeat(changelog::MAX_ENTRY + 1), None),
         Err(QueueError::LongEntry(limit)) if limit == changelog::MAX_ENTRY
     ));
+}
+
+#[test]
+fn changelog_closes_unfinished_list_fences_at_their_indentation() {
+    let existing = "# Changelog\n\n## Unreleased\n\n- example\n  ```text\n  code";
+    let added = changelog::add(Some(existing), "visible", None).unwrap();
+    assert!(added.contains("  code\n  ```\n- visible\n"), "{added:?}");
 }
 
 #[test]

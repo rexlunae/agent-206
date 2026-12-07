@@ -145,8 +145,11 @@ pub(crate) fn close_unfinished_fence(text: &str) -> String {
     let mut open = None;
     for (_, line, inside) in lines(text) {
         match (open, fence(line), inside) {
-            (None, Some((mark, length)), true) => open = Some((mark, length)),
-            (Some((mark, length)), Some((closing, run)), true)
+            (None, Some((mark, length)), true) => {
+                let indent = line.len() - line.trim_start().len();
+                open = Some((mark, length, indent));
+            }
+            (Some((mark, length, _)), Some((closing, run)), true)
                 if mark == closing
                     && run >= length
                     && line.trim_start()[run..].trim().is_empty() =>
@@ -156,15 +159,28 @@ pub(crate) fn close_unfinished_fence(text: &str) -> String {
             _ => {}
         }
     }
-    let Some((mark, length)) = open else {
+    let Some((mark, length, indent)) = open else {
         return text.to_string();
     };
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let content = text.trim_end_matches(['\r', '\n']);
     format!(
-        "{content}{newline}{}{newline}",
+        "{content}{newline}{}{}{newline}",
+        " ".repeat(indent),
         char::from(mark).to_string().repeat(length)
     )
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let marks: Vec<_> = line
+        .trim()
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let Some(mark @ ('-' | '*' | '_')) = marks.first().copied() else {
+        return false;
+    };
+    marks.len() >= 3 && marks.iter().all(|character| *character == mark)
 }
 
 pub(crate) fn escape_inline_markdown(text: &str) -> String {
@@ -230,6 +246,9 @@ pub fn items(text: &str) -> Vec<Item<'_>> {
         {
             item.groups.push((label.clone(), start + line.len()));
             group = label;
+            continue;
+        }
+        if is_horizontal_rule(line) {
             continue;
         }
         if !line.trim().is_empty()
@@ -551,7 +570,7 @@ fn lines_of_section(text: &str, name: &str) -> Option<usize> {
 fn issue_line(issue: &str) -> String {
     let parsed = issue.strip_prefix("https://").and_then(|url| {
         let (host, path) = url.split_once('/')?;
-        let parts: Vec<_> = path.split('/').collect();
+        let parts: Vec<_> = path.trim_end_matches('/').split('/').collect();
         let valid_segment = |part: &str| {
             !part.is_empty()
                 && part
