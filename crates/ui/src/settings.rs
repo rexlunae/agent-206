@@ -12,7 +12,7 @@ pub fn Providers() -> Element {
     let mut preset = use_signal(|| None::<String>);
     let mut api = use_signal(|| ProviderApi::OpenAi.label().to_owned());
     let api_value = use_memo(move || Some(api()));
-    let mut credential = use_signal(String::new);
+    let mut credential = use_signal(|| None::<String>);
     let mut editing = use_signal(|| None::<Uuid>);
     let mut adding_key = use_signal(|| None::<crate::vault::ProviderKey>);
     let adding = adding_key().is_some();
@@ -34,7 +34,7 @@ pub fn Providers() -> Element {
             CardBody { div { class: "a206-grid",
                 Field { label: rsx! { "Provider" }, Select { label: name!("Provider connector"), availability: edit_availability.clone(), value: ReadSignal::from(preset), placeholder: "Choose provider",
                     options: presets.iter().map(|p| SelectChoice::new(p.id.clone(), p.name.clone()).in_group(p.group.clone())).collect(),
-                    onchange: move |value: String| { if let Some(p) = state.data.read().settings.provider_presets.effective().into_iter().find(|p| p.id == value) { preset.set(Some(value)); label.set(p.name); endpoint.set(p.base_url); api.set(p.api.label().into()); credential.set(String::new()); } }
+                    onchange: move |value: String| { if let Some(p) = state.data.read().settings.provider_presets.effective().into_iter().find(|p| p.id == value) { preset.set(Some(value)); label.set(p.name); endpoint.set(p.base_url); api.set(p.api.label().into()); credential.set(None); } }
                 } }
                 Field { label: rsx! { "Connection name" }, Input { availability: edit_availability.clone(), value: ReadSignal::from(label), oninput: move |v| label.set(v), placeholder: "A name you recognize" } }
                 Field { label: rsx! { "API base URL" }, hint: rsx! { "Include the API path, usually /v1. HTTPS or loopback HTTP." }, Input { availability: edit_availability.clone(), r#type: InputType::Url, value: ReadSignal::from(endpoint), oninput: move |v| endpoint.set(v), placeholder: "Your API endpoint" } }
@@ -44,11 +44,11 @@ pub fn Providers() -> Element {
             } }
             CardBody { p { class: "a206-muted", {selected.map(|p| p.setup.clone()).unwrap_or_else(|| "Select a provider, or enter a custom connection below. No accounts are activated by the preset library.".into())} } }
             CardBody {
-                if credential().is_empty() {
+                if credential().is_none() {
                     p { "No vault credential selected." }
                 } else {
                     p { "Vault credential selected." }
-                    Button { variant: ButtonVariant::Ghost, availability: edit_availability.clone(), onclick: move |_| credential.set(String::new()), "Remove credential selection" }
+                    Button { variant: ButtonVariant::Ghost, availability: edit_availability.clone(), onclick: move |_| credential.set(None), "Remove credential selection" }
                 }
             }
             CardFooter {
@@ -59,13 +59,13 @@ pub fn Providers() -> Element {
                 }, "Choose or add vault credential" }
                 Button { variant: ButtonVariant::Primary, availability: if adding || label().trim().is_empty() || endpoint().trim().is_empty() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| {
                 let mut settings = state.data.read().settings.clone();
-                settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: (!credential().trim().is_empty()).then(|| credential().trim().to_owned()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
+                settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
                 dispatch(state, Command::SaveSettings(Box::new(settings)));
             }, "Save connection" } }
         }
         if let Some(provider) = adding_key() {
             p { "Unlock the vault and choose a credential bound to this origin, or select Add API key. A new key is saved separately before the connection; canceling setup does not delete it." }
-            crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| { credential.set(name); adding_key.set(None); } }
+            crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| { credential.set(Some(name)); adding_key.set(None); } }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
         }
         for provider in &snapshot.settings.providers {

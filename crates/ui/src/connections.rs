@@ -4,6 +4,10 @@ use crate::{State, error::ErrorNotice};
 use a206_core::{Command, ErrorKind, ErrorReport, Id, ProviderConfig, Reply, Settings};
 use fc_dioxus::prelude::*;
 
+pub(crate) fn credential_reference(reference: Option<String>) -> Option<String> {
+    reference.filter(|name| !name.is_empty())
+}
+
 fn update(base: &Settings, draft: &ProviderConfig) -> Result<Settings, ErrorReport> {
     let mut settings = base.clone();
     let account = settings
@@ -25,12 +29,7 @@ fn update(base: &Settings, draft: &ProviderConfig) -> Result<Settings, ErrorRepo
     *account = ProviderConfig {
         label: draft.label.trim().into(),
         base_url: draft.base_url.trim().into(),
-        credential: draft
-            .credential
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        credential: credential_reference(draft.credential.clone()),
         ..draft.clone()
     };
     Ok(settings)
@@ -190,7 +189,7 @@ mod tests {
         assert_eq!(next.providers[0].label, "Renamed");
         assert_eq!(
             next.providers[0].credential.as_deref(),
-            Some("saved-reference")
+            Some(" saved-reference ")
         );
         assert_eq!(base, untouched);
         let mut expected = base;
@@ -200,7 +199,7 @@ mod tests {
     #[test]
     fn empty_reference_removes_binding_and_removed_accounts_are_not_recreated() {
         let (mut base, mut account) = fixture();
-        account.credential = Some("  ".into());
+        account.credential = Some(String::new());
         assert_eq!(
             update(&base, &account).unwrap().providers[0].credential,
             None
@@ -210,6 +209,16 @@ mod tests {
             update(&base, &account).unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn credential_references_are_kept_verbatim() {
+        assert_eq!(
+            credential_reference(Some(" team-key ".into())).as_deref(),
+            Some(" team-key ")
+        );
+        assert_eq!(credential_reference(Some(String::new())), None);
+        assert_eq!(credential_reference(None), None);
     }
     #[test]
     fn missing_fields_and_unexpected_success_replies_are_refused() {
