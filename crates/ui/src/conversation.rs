@@ -5,27 +5,76 @@ use crate::{
     route::{Columns, Route},
 };
 use a206_core::{Catalog, Command, ImageAttachment, ModelInfo, Snapshot, TextAttachment, Thread};
+use dioxus::dioxus_core::current_scope_id;
 use fc_dioxus::prelude::*;
 use std::collections::HashMap;
 use uuid::Uuid;
 mod composer;
 mod inspector;
 mod messages;
+#[cfg(test)]
+mod typing_tests;
 pub(crate) use messages::run_status;
 
-/// What a composer holds but has not sent.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Unsent {
-    pub(crate) text: String,
-    pub(crate) attachments: Vec<TextAttachment>,
+/// What a conversation's composer holds but has not sent. The composer edits
+/// these signals directly, so typing copies nothing; they belong to [`Drafts`],
+/// not to the composer, so the draft outlives it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Draft {
+    pub(crate) text: Signal<String>,
+    pub(crate) attachments: Signal<Vec<TextAttachment>>,
     /// Images the gateway has stored for this message.
-    pub(crate) images: Vec<ImageAttachment>,
+    pub(crate) images: Signal<Vec<ImageAttachment>>,
+}
+impl Draft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.read().trim().is_empty()
+            && self.attachments.read().is_empty()
+            && self.images.read().is_empty()
+    }
 }
 /// Unsent drafts by conversation for the life of the client, so adding or
 /// closing a column, which remounts the conversations, or leaving the page
-/// keeps them.
+/// keeps them. Each draft's signals belong to the component that provides
+/// this, which outlives every composer.
 #[derive(Clone, Copy)]
-pub(crate) struct Drafts(pub(crate) Signal<HashMap<Uuid, Unsent>>);
+pub(crate) struct Drafts {
+    owner: ScopeId,
+    all: CopyValue<HashMap<Uuid, Draft>>,
+}
+impl Drafts {
+    /// Drafts owned by the current component.
+    pub(crate) fn new() -> Self {
+        Self {
+            owner: current_scope_id(),
+            all: CopyValue::new(HashMap::new()),
+        }
+    }
+    /// Conversation `id`'s draft, empty until something is typed or attached.
+    pub(crate) fn of(self, id: Uuid) -> Draft {
+        let mut all = self.all;
+        *all.write().entry(id).or_insert_with(|| Draft {
+            text: Signal::new_in_scope(String::new(), self.owner),
+            attachments: Signal::new_in_scope(Vec::new(), self.owner),
+            images: Signal::new_in_scope(Vec::new(), self.owner),
+        })
+    }
+    /// Empties and forgets every draft, including one a composer still shows.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn clear(self) {
+        let mut all = self.all;
+        for (_, draft) in all.write().drain() {
+            let Draft {
+                mut text,
+                mut attachments,
+                mut images,
+            } = draft;
+            text.set(String::new());
+            attachments.set(Vec::new());
+            images.set(Vec::new());
+        }
+    }
+}
 
 /// A conversation's model and its provider's catalog, as the snapshot lists
 /// them; either is `None` when not chosen or no longer listed.

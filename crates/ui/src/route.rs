@@ -641,7 +641,7 @@ pub(crate) mod tests {
         let fixture = use_context::<ThreadFixture>();
         let state = loaded_state(fixture.snapshot.clone());
         use_context_provider(|| state);
-        use_context_provider(|| crate::conversation::Drafts(Signal::new(Default::default())));
+        use_context_provider(crate::conversation::Drafts::new);
         rsx! { Chat { id: fixture.id, split: fixture.split, message: fixture.message } }
     }
 
@@ -789,18 +789,11 @@ pub(crate) mod tests {
         }
         let mut dom = VirtualDom::new(app);
         let (mut step, drafts) = dom.in_scope(ScopeId::ROOT, || {
-            let drafts = typed
-                .iter()
-                .map(|(id, text)| {
-                    let unsent = crate::conversation::Unsent {
-                        text: text.clone(),
-                        attachments: vec![],
-                        images: vec![],
-                    };
-                    (*id, unsent)
-                })
-                .collect();
-            (Signal::new(0), Signal::new(drafts))
+            let drafts = crate::conversation::Drafts::new();
+            for (id, text) in &typed {
+                drafts.of(*id).text.set(text.clone());
+            }
+            (Signal::new(0), drafts)
         });
         // Add a column, close the one before the last, then close split view.
         let steps = vec![
@@ -820,7 +813,7 @@ pub(crate) mod tests {
             id: first,
             steps: steps.clone(),
             step,
-            drafts: crate::conversation::Drafts(drafts),
+            drafts,
         });
         dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
         dom.rebuild_in_place();
@@ -834,8 +827,10 @@ pub(crate) mod tests {
                 assert!(html.contains(&typed[id]), "step {index}: {html}");
             }
         }
-        let kept = dom.in_scope(ScopeId::ROOT, || drafts.peek().len());
-        assert_eq!(kept, typed.len());
+        for (id, text) in &typed {
+            let kept = dom.in_scope(ScopeId::ROOT, || drafts.of(*id).text.peek().clone());
+            assert_eq!(&kept, text);
+        }
     }
 
     #[test]

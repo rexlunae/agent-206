@@ -134,6 +134,18 @@ attribution. Prefer a small replacement over carrying historical architecture.
 - Prefer fc-dioxus components to raw HTML/basic Dioxus controls. Use its chat,
   context, tool trace, approval, transfer, git, document, progress, navigation and
   theme-picker components. Columns use accessible resizable splitters.
+- Typing never competes with a render. Never give a text field `value:`: Dioxus
+  writes it on every render, and on desktop a render lands a frame after the keys
+  that caused it, so older text overwrites newer typing (keys vanish or reorder,
+  the caret jumps to the end). fc-dioxus text components write `value` only when
+  their owner changes the text; a raw field uses `use_host_text` and
+  `..host.value(&text)`. Keep a keystroke cheap: only the field and small
+  components that show the draft read it, never one that renders a toolbar or
+  transcript or clones a `Thread`; drafts are signals edited in place, not copied
+  per key; polled state is set only when it changed. crates/ui/tests/toolkit_rules.rs
+  rejects a text field with `value:`, and crates/ui/src/conversation/typing_tests.rs
+  types into the composer at desktop timing (fc_dioxus::testing::LateHost) and
+  checks what each keystroke renders; a new draft-holding field gets a case there.
 - Build a beautiful, information-rich workspace with concurrent chats, project
   supervision, visible privilege scopes, editable mode prompts, context usage and
   API-sourced cost/balance information. Show unknown/error/stale states honestly.
