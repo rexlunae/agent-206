@@ -12,7 +12,7 @@ use a206_core::*;
 use a206_runtime::{extension_tools::tool_name, gateway::Gateway};
 use futures_util::future::BoxFuture;
 use serde_json::json;
-use std::path::PathBuf;
+use std::{path::PathBuf, process::ExitCode};
 use support::*;
 use tokio::sync::mpsc;
 
@@ -33,22 +33,21 @@ const TESTS: &[(&str, Test)] = &[
     ),
 ];
 
-fn main() {
+fn main() -> ExitCode {
     if let Some(result) = a206_sandbox::dispatch() {
-        result.expect("sandbox helper could not report to the gateway");
-        return;
+        return result.expect("sandbox helper could not report to the gateway");
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "extension-worker") {
         a206_extensions::worker::serve(std::io::stdin(), std::io::stdout())
             .expect("the worker channel failed");
-        return;
+        return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--list") {
         for (name, _) in TESTS {
             println!("{name}: test");
         }
-        return;
+        return ExitCode::SUCCESS;
     }
     let filter = args.iter().skip(1).find(|a| !a.starts_with('-'));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -67,6 +66,7 @@ fn main() {
         ran += 1;
     }
     println!("test result: ok. {ran} passed");
+    ExitCode::SUCCESS
 }
 
 // ── Rig ─────────────────────────────────────────────────────────────────────
