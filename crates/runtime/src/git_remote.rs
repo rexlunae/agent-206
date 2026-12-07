@@ -318,6 +318,7 @@ impl RemoteHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
         }
     }
 
@@ -337,6 +338,7 @@ impl RemoteHost {
             capabilities: [Capability::GitWrite].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
         }
     }
 

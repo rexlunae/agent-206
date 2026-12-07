@@ -58,6 +58,7 @@ impl ToolHost for EchoHost {
                     capabilities: Default::default(),
                     permission: ToolPermission::Allow,
                     whole_output: false,
+                    side_effects: false,
                 }],
                 unavailable: vec![],
             }
@@ -961,7 +962,7 @@ async fn no_flush_without_permission_to_save() {
         .run(Command::SetToolPermission {
             thread: rig.thread,
             tool: save,
-            permission: None,
+            permission: Some(ToolPermission::Deny),
         })
         .await;
     assert_eq!(denied, Reply::Ok);

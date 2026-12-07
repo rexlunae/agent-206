@@ -350,13 +350,18 @@ impl Delegator {
     }
     fn inherit(&self, caller: Id, child: Id, withheld: &[&str]) -> Result<Child> {
         let mut store = self.base.lock()?;
-        let permissions: BTreeMap<String, ToolPermission> = store
+        let mut permissions: BTreeMap<String, ToolPermission> = store
             .thread(caller)?
             .tool_permissions
             .iter()
             .filter(|(tool, _)| !withheld.contains(&tool.as_str()))
             .map(|(tool, permission)| (tool.clone(), *permission))
             .collect();
+        // An unset tool follows its own default, so withholding one takes
+        // an explicit Deny.
+        for tool in withheld {
+            permissions.insert((*tool).to_owned(), ToolPermission::Deny);
+        }
         let thread = store.thread_mut(child)?;
         thread.tool_permissions = permissions;
         let summary = Child::of(thread);

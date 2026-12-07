@@ -340,6 +340,7 @@ async fn project_and_skill_requirements_are_reported() {
                 capabilities: t.capabilities.clone(),
                 permission: ToolPermission::Allow,
                 whole_output: true,
+                side_effects: false,
             })
             .collect(),
         unavailable: vec![],

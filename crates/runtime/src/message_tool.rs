@@ -87,6 +87,7 @@ impl MessageHost {
             capabilities: Default::default(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: true,
         }
     }
 

@@ -55,6 +55,11 @@ pub struct ToolSpec {
     /// model acts on): a result that does not fit is settled as a failed call
     /// rather than cut short.
     pub whole_output: bool,
+    /// A call changes something beyond its own result although it declares
+    /// no capability that does (it starts a subagent, sends a message).
+    /// Such a tool, like one declaring a capability that changes things,
+    /// asks before each call until the user sets a permission for it.
+    pub side_effects: bool,
 }
 
 /// The authority a call runs under.
@@ -245,10 +250,25 @@ pub(crate) fn scope_capabilities(thread: &Thread, ancestors: &[&Thread]) -> BTre
     })
 }
 
+/// What a tool the user has not set gets: Allow for a tool whose calls only
+/// read, Ask for one that changes something, never above the host's policy.
+pub(crate) fn unset_permission(spec: &ToolSpec) -> ToolPermission {
+    let changes = spec.side_effects || spec.capabilities.iter().any(|c| c.changes_things());
+    let default = if changes {
+        ToolPermission::Ask
+    } else {
+        ToolPermission::Allow
+    };
+    default.min(spec.permission)
+}
+
 /// The permission the gateway enforces for `spec` in `thread`: the most
-/// restrictive of the user's setting (unset is deny), every ancestor's
-/// setting, the host's policy, and deny if any capability is missing from
-/// the grant of the thread or of any ancestor.
+/// restrictive of the user's setting, every ancestor's setting, the host's
+/// policy, and deny if any capability is missing from the grant of the
+/// thread or of any ancestor. A tool the user has not set gets its own
+/// default ([`unset_permission`]): tools that only read run, the others ask.
+/// Capabilities still have to be granted, so an unset tool never reaches
+/// beyond the conversation's grants.
 pub(crate) fn decide(
     spec: &ToolSpec,
     thread: &Thread,
@@ -260,7 +280,7 @@ pub(crate) fn decide(
         t.tool_permissions
             .get(&spec.name)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_else(|| unset_permission(spec))
     };
     let mut effective = spec.permission.min(setting(thread));
     for ancestor in ancestors {
@@ -286,6 +306,7 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     capabilities: routed.spec.capabilities.clone(),
                     host_permission: routed.spec.permission,
                     permission: thread.tool_permissions.get(&routed.spec.name).copied(),
+                    default: unset_permission(&routed.spec),
                     effective,
                     missing,
                 }
@@ -293,6 +314,66 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
             .collect(),
         unavailable: catalog.unavailable.clone(),
     }
+}
+
+/// Most tool names [`withheld`] lists in one group; the rest are counted.
+const WITHHELD_NAMES: usize = 48;
+
+/// A note for the system prompt naming the tools the catalog has that the
+/// conversation may not use only because it lacks a grant they need.
+/// Without it a model sent few or no tools concludes it has none, rather
+/// than telling the user which one would help. Tools the user (or an
+/// ancestor's user setting) set to Deny, and tools their host denies, are
+/// left out, so the model is not invited to ask again. Only names and the
+/// gateway's own capability labels are included, never host-written
+/// descriptions. Empty when nothing is withheld.
+pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) -> String {
+    let denied_by_user = |name: &str| {
+        std::iter::once(thread)
+            .chain(ancestors.iter().copied())
+            .any(|t| t.tool_permissions.get(name) == Some(&ToolPermission::Deny))
+    };
+    let mut ungranted: BTreeMap<BTreeSet<Capability>, Vec<&str>> = BTreeMap::new();
+    for routed in catalog.tools.values() {
+        let spec = &routed.spec;
+        if spec.permission == ToolPermission::Deny || denied_by_user(&spec.name) {
+            continue;
+        }
+        let (effective, missing) = decide(spec, thread, ancestors);
+        if effective != ToolPermission::Deny {
+            continue;
+        }
+        if !missing.is_empty() {
+            ungranted.entry(missing).or_default().push(&spec.name);
+        }
+    }
+    if ungranted.is_empty() {
+        return String::new();
+    }
+    let list = |names: &[&str]| {
+        let shown = names
+            .iter()
+            .take(WITHHELD_NAMES)
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match names.len().saturating_sub(WITHHELD_NAMES) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    let mut note = String::from(
+        "\n\n# Tools that are switched off\n\nThese tools exist in Agent 206 but are not in your tool list, because this conversation lacks a grant they need. You cannot grant it. If one would help, tell the user which tool and grant instead of saying you have no tools. The user gives grants in this conversation's details; a mode allows only some grants, and grants other than network access need the conversation to belong to a project.\n",
+    );
+    for (missing, names) in &ungranted {
+        let grants = missing
+            .iter()
+            .map(|capability| format!("\"{}\"", capability.label()))
+            .collect::<Vec<_>>()
+            .join(" and ");
+        note.push_str(&format!("\n- Need {grants}: {}", list(names)));
+    }
+    note
 }
 
 #[cfg(test)]
@@ -307,13 +388,41 @@ mod tests {
             capabilities: caps.iter().copied().collect(),
             permission,
             whole_output: false,
+            side_effects: false,
         }
     }
     #[test]
-    fn unset_permissions_deny_and_every_layer_can_only_restrict() {
+    fn unset_permissions_take_the_tools_default_and_every_layer_can_only_restrict() {
         use ToolPermission::*;
         let name = Id::new_v4().simple().to_string();
         let mut thread = Thread::new(String::new(), Mode::Plan);
+        // Unset: a tool that only reads runs, one that changes things asks,
+        // and neither goes above the host's policy.
+        assert_eq!(decide(&spec(&name, Allow, &[]), &thread, &[]).0, Allow);
+        assert_eq!(decide(&spec(&name, Ask, &[]), &thread, &[]).0, Ask);
+        let mut acting = spec(&name, Allow, &[]);
+        acting.side_effects = true;
+        assert_eq!(decide(&acting, &thread, &[]).0, Ask);
+        thread.mode = Mode::Code;
+        thread.grant.capabilities.insert(Capability::ReadWorkspace);
+        thread.grant.capabilities.insert(Capability::GitWrite);
+        assert_eq!(
+            decide(
+                &spec(&name, Allow, &[Capability::ReadWorkspace]),
+                &thread,
+                &[]
+            )
+            .0,
+            Allow
+        );
+        assert_eq!(
+            decide(&spec(&name, Allow, &[Capability::GitWrite]), &thread, &[]).0,
+            Ask
+        );
+        thread.grant.capabilities.clear();
+        thread.mode = Mode::Plan;
+        // The user's Deny wins over any default.
+        thread.tool_permissions.insert(name.clone(), Deny);
         assert_eq!(decide(&spec(&name, Allow, &[]), &thread, &[]).0, Deny);
         thread.tool_permissions.insert(name.clone(), Allow);
         assert_eq!(decide(&spec(&name, Allow, &[]), &thread, &[]).0, Allow);
@@ -323,11 +432,16 @@ mod tests {
         let mut parent = Thread::new(String::new(), Mode::Plan);
         parent.tool_permissions.insert(name.clone(), Ask);
         assert_eq!(decide(&spec(&name, Allow, &[]), &thread, &[&parent]).0, Ask);
-        parent.tool_permissions.clear();
+        parent.tool_permissions.insert(name.clone(), Deny);
         assert_eq!(
             decide(&spec(&name, Allow, &[]), &thread, &[&parent]).0,
             Deny
         );
+        // A parent that has not set the tool leaves it at the default.
+        parent.tool_permissions.clear();
+        let mut acting = spec(&name, Allow, &[]);
+        acting.side_effects = true;
+        assert_eq!(decide(&acting, &thread, &[&parent]).0, Ask);
         // A capability outside the grant, or outside the mode, denies.
         let read = spec(&name, Allow, &[Capability::ReadWorkspace]);
         let (effective, missing) = decide(&read, &thread, &[]);
@@ -373,6 +487,64 @@ mod tests {
             scope_capabilities(&child, &[&parent, &root]),
             [Capability::ReadWorkspace].into()
         );
+    }
+    #[test]
+    fn withheld_names_tools_waiting_on_the_user_but_not_ones_they_denied() {
+        use ToolPermission::*;
+        let name = || Id::new_v4().simple().to_string();
+        let (unset, both, denied, parent_denied, host_denied, allowed) =
+            (name(), name(), name(), name(), name(), name());
+        let network = name();
+        let mut catalog = Catalog::default();
+        let host: Arc<dyn ToolHost> = Arc::new(Fixed(vec![]));
+        for spec in [
+            spec(&unset, Ask, &[]),
+            spec(&network, Allow, &[Capability::Network]),
+            spec(&both, Allow, &[Capability::Network, Capability::Download]),
+            spec(&denied, Allow, &[]),
+            spec(&parent_denied, Allow, &[Capability::Network]),
+            spec(&host_denied, Deny, &[]),
+            spec(&allowed, Allow, &[]),
+        ] {
+            catalog.tools.insert(
+                spec.name.clone(),
+                Routed {
+                    spec,
+                    host: host.clone(),
+                },
+            );
+        }
+        let mut thread = Thread::new(String::new(), Mode::Research);
+        thread.tool_permissions.insert(denied.clone(), Deny);
+        thread.tool_permissions.insert(allowed.clone(), Allow);
+        let mut parent = Thread::new(String::new(), Mode::Research);
+        parent.tool_permissions.insert(allowed.clone(), Allow);
+        parent.tool_permissions.insert(parent_denied.clone(), Deny);
+        let note = withheld(&catalog, &thread, &[&parent]);
+        let line = |name: &str| {
+            note.lines()
+                .find(|line| line.contains(&format!("`{name}`")))
+                .map(str::to_owned)
+        };
+        assert!(
+            line(&network).unwrap().contains("Use the network"),
+            "{note}"
+        );
+        // Every missing grant is named on the tool's line.
+        let both = line(&both).unwrap();
+        assert!(
+            both.contains("Use the network") && both.contains("Download files"),
+            "{note}"
+        );
+        // A tool waiting only on an approval is offered, so not withheld.
+        for absent in [&unset, &denied, &parent_denied, &host_denied, &allowed] {
+            assert_eq!(line(absent), None, "{note}");
+        }
+        // Nothing withheld, nothing said.
+        let mut open = Catalog::default();
+        open.tools
+            .insert(allowed.clone(), catalog.tools[&allowed].clone());
+        assert_eq!(withheld(&open, &thread, &[&parent]), "");
     }
     struct Fixed(Vec<ToolSpec>);
     impl ToolHost for Fixed {

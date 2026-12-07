@@ -107,15 +107,30 @@ fn refused(reply: &Reply, kind: ErrorKind) -> bool {
 }
 
 #[tokio::test]
-async fn the_tool_is_denied_until_the_user_permits_it() {
+async fn the_tool_is_offered_until_the_user_denies_it() {
     let rig = rig(ProviderApi::OpenAi).await;
-    let Reply::Tools(list) = rig.run(Command::ListTools { thread: rig.thread }).await else {
-        panic!("tool listing failed");
+    let listed = || async {
+        let Reply::Tools(list) = rig.run(Command::ListTools { thread: rig.thread }).await else {
+            panic!("tool listing failed");
+        };
+        list.tools.into_iter().find(|t| t.name == TOOL).unwrap()
     };
-    let offer = list.tools.iter().find(|t| t.name == TOOL).unwrap();
+    // Asking the user a question changes nothing outside the conversation.
+    let offer = listed().await;
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.effective, ToolPermission::Deny);
+    assert_eq!(offer.default, ToolPermission::Allow);
+    assert_eq!(offer.effective, ToolPermission::Allow);
     assert!(offer.missing.is_empty());
+    assert_eq!(
+        rig.run(Command::SetToolPermission {
+            thread: rig.thread,
+            tool: TOOL.into(),
+            permission: Some(ToolPermission::Deny),
+        })
+        .await,
+        Reply::Ok
+    );
+    assert_eq!(listed().await.effective, ToolPermission::Deny);
 }
 
 #[tokio::test]

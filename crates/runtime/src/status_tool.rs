@@ -78,6 +78,7 @@ impl StatusHost {
             permission: ToolPermission::Allow,
             // The result is bounded, and a cut status would misreport.
             whole_output: true,
+            side_effects: false,
         }
     }
 }

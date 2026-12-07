@@ -204,20 +204,30 @@ impl Rig {
     }
 }
 
+/// Whether a request offered no MCP tool; the gateway's own tools may be there.
+fn no_mcp(offered: &[String]) -> bool {
+    !offered
+        .iter()
+        .any(|t| t.starts_with(&format!("{}__", a206_runtime::mcp_tools::SOURCE)))
+}
+
 #[tokio::test]
-async fn mcp_tools_are_denied_until_the_user_permits_them() {
+async fn mcp_tools_ask_by_default_and_are_refused_once_the_user_denies_them() {
     let mut rig = rig().await;
     let offer = rig
         .offer("echo")
         .await
         .expect("the fixture's tools are listed");
+    // The server entry's policy (Ask by default) is the tool's default.
     assert_eq!(offer.permission, None);
     assert_eq!(offer.host_permission, ToolPermission::Ask);
-    assert_eq!(offer.effective, ToolPermission::Deny);
+    assert_eq!(offer.default, ToolPermission::Ask);
+    assert_eq!(offer.effective, ToolPermission::Ask);
     assert_eq!(offer.capabilities, [AUTHORITY].into());
+    rig.permit("echo", ToolPermission::Deny).await;
     let call = Call::new(&rig.tool("echo"), json!({"text": nonce()}));
     let (offered, thread, results) = rig.round_trip(std::slice::from_ref(&call)).await;
-    assert!(offered.is_empty(), "{offered:?}");
+    assert!(!offered.contains(&rig.tool("echo")), "{offered:?}");
     let record = &calls_of(&thread)[0];
     assert_eq!(record.state, ToolCallState::Denied);
     assert_eq!(error_kind(record), ErrorKind::PermissionDenied);
@@ -235,7 +245,7 @@ async fn an_ask_tool_runs_after_the_user_approves_and_its_result_reaches_the_mod
     let call = Call::new(&rig.tool("echo"), json!({"text": text}));
     let task = send(&rig.gateway, rig.thread);
     let first = next_request(&mut rig.requests).await;
-    assert_eq!(offered(API, &first.body), vec![rig.tool("echo")]);
+    assert!(offered(API, &first.body).contains(&rig.tool("echo")));
     first
         .respond(calls_response(API, std::slice::from_ref(&call), ""))
         .await;
@@ -271,7 +281,7 @@ async fn a_tool_reported_failure_reaches_the_model_as_a_failure() {
     let missing = format!("/{}", nonce());
     let call = Call::new(&rig.tool("read_file"), json!({"path": missing}));
     let (offered, thread, results) = rig.round_trip(std::slice::from_ref(&call)).await;
-    assert_eq!(offered, vec![rig.tool("read_file")]);
+    assert!(offered.contains(&rig.tool("read_file")), "{offered:?}");
     let record = &calls_of(&thread)[0];
     assert_eq!(record.state, ToolCallState::Failed, "{record:?}");
     // The model receives the tool's own text, which is the report's cause.
@@ -296,7 +306,7 @@ async fn the_servers_deny_caps_the_conversations_allow() {
     assert_eq!(offer.effective, ToolPermission::Deny);
     let call = Call::new(&rig.tool("echo"), json!({"text": nonce()}));
     let (offered, thread, _) = rig.round_trip(std::slice::from_ref(&call)).await;
-    assert!(offered.is_empty(), "{offered:?}");
+    assert!(!offered.contains(&rig.tool("echo")), "{offered:?}");
     let record = &calls_of(&thread)[0];
     assert_eq!(record.state, ToolCallState::Denied);
     assert_eq!(error_kind(record), ErrorKind::PermissionDenied);
@@ -312,7 +322,7 @@ async fn a_conversation_without_the_servers_authority_is_not_offered_its_tools()
     let text = nonce();
     let call = Call::new(&rig.tool("echo"), json!({"text": text}));
     let (offered, thread, results) = rig.round_trip(std::slice::from_ref(&call)).await;
-    assert!(offered.is_empty(), "{offered:?}");
+    assert!(no_mcp(&offered), "{offered:?}");
     let record = &calls_of(&thread)[0];
     assert_eq!(record.state, ToolCallState::Denied);
     assert_eq!(error_kind(record), ErrorKind::NotFound);
@@ -457,7 +467,7 @@ async fn withdrawing_the_server_stops_its_running_call() {
         let second = next_request(&mut rig.requests).await;
         let result = result_for(API, &second.body, &call.id).unwrap();
         assert!(result.contains("withdrawn"), "{how:?}: {result}");
-        assert!(offered(API, &second.body).is_empty(), "{how:?}");
+        assert!(no_mcp(&offered(API, &second.body)), "{how:?}");
         second.respond(text_response(API, &nonce())).await;
         let thread = finished(task).await;
         assert_eq!(

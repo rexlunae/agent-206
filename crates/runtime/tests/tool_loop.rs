@@ -146,6 +146,7 @@ fn tool(name: &str, permission: ToolPermission, capabilities: &[Capability]) -> 
         capabilities: capabilities.iter().copied().collect(),
         permission,
         whole_output: false,
+        side_effects: false,
     }
 }
 
@@ -172,6 +173,7 @@ async fn rig(api: ProviderApi, tools: Vec<ToolSpec>, blocking: Option<String>) -
     let release = Arc::new(tokio::sync::Notify::new());
     let listing = Arc::new(Mutex::new(None));
     let state = tempfile::tempdir().unwrap();
+    let ours: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
     let gateway = Gateway::open(state.path())
         .unwrap()
         .with_tool_host(Arc::new(TestHost {
@@ -217,6 +219,29 @@ async fn rig(api: ProviderApi, tools: Vec<ToolSpec>, blocking: Option<String>) -
         })
         .await;
     assert!(matches!(configured, Reply::Thread(_)), "{configured:?}");
+    // The gateway's own tools mostly run or ask by default. These tests are
+    // about the test host's tools, so the others are denied unless a test
+    // permits one, including the command tools a later grant would offer.
+    let Reply::Tools(list) = rig.run(Command::ListTools { thread: thread.id }).await else {
+        panic!("tool listing failed");
+    };
+    let own: Vec<String> = list
+        .tools
+        .into_iter()
+        .map(|offer| offer.name)
+        .filter(|name| !ours.contains(name))
+        .chain(
+            [
+                a206_runtime::exec_tool::NAME,
+                a206_runtime::exec_tool::PROCESS,
+                a206_runtime::exec_tool::PROCESS_WRITE,
+            ]
+            .map(String::from),
+        )
+        .collect();
+    for name in own {
+        rig.permit(&name, ToolPermission::Deny).await;
+    }
     rig
 }
 impl Rig {
@@ -349,11 +374,11 @@ async fn allowed_tools_run_and_their_results_return_to_the_model_in_every_protoc
 #[tokio::test]
 async fn denied_tools_are_not_offered_and_calls_to_them_are_refused() {
     let api = ProviderApi::OpenAi;
-    let (unset, ungranted, revoked) = (nonce(), nonce(), nonce());
+    let (refused, ungranted, revoked) = (nonce(), nonce(), nonce());
     let mut rig = rig(
         api,
         vec![
-            tool(&unset, ToolPermission::Allow, &[]),
+            tool(&refused, ToolPermission::Allow, &[]),
             // Allowed by the user, but the Chat mode never grants Network.
             tool(&ungranted, ToolPermission::Allow, &[Capability::Network]),
             tool(&revoked, ToolPermission::Allow, &[]),
@@ -361,14 +386,15 @@ async fn denied_tools_are_not_offered_and_calls_to_them_are_refused() {
         None,
     )
     .await;
+    rig.permit(&refused, ToolPermission::Deny).await;
     rig.permit(&ungranted, ToolPermission::Allow).await;
     rig.permit(&revoked, ToolPermission::Allow).await;
     let Reply::Tools(list) = rig.run(Command::ListTools { thread: rig.thread }).await else {
         panic!("tool listing failed");
     };
     let offer = |name: &str| list.tools.iter().find(|t| t.name == name).unwrap().clone();
-    assert_eq!(offer(&unset).effective, ToolPermission::Deny);
-    assert_eq!(offer(&unset).permission, None);
+    assert_eq!(offer(&refused).effective, ToolPermission::Deny);
+    assert_eq!(offer(&refused).default, ToolPermission::Allow);
     assert_eq!(offer(&ungranted).effective, ToolPermission::Deny);
     assert_eq!(offer(&ungranted).missing, [Capability::Network].into());
     assert_eq!(offer(&revoked).effective, ToolPermission::Allow);
@@ -376,18 +402,35 @@ async fn denied_tools_are_not_offered_and_calls_to_them_are_refused() {
     let task = rig.send();
     let first = rig.next_request().await;
     assert_eq!(offered(api, &first.body), vec![revoked.clone()]);
+    // The model is told which tools only want a grant, and which, so it does
+    // not conclude it has none; one the user denied is not mentioned.
+    let system = system_of(api, &first.body);
+    let note = &system[system
+        .find("# Tools that are switched off")
+        .unwrap_or_else(|| panic!("{system}"))..];
+    let line = |name: &str| {
+        note.lines()
+            .find(|line| line.contains(&format!("`{name}`")))
+            .map(str::to_owned)
+    };
+    assert!(
+        line(&ungranted).unwrap().contains("Use the network"),
+        "{note}"
+    );
+    assert_eq!(line(&refused), None, "{note}");
+    assert_eq!(line(&revoked), None, "{note}");
     // The user revokes the tool while the model is answering.
     assert_eq!(
         rig.run(Command::SetToolPermission {
             thread: rig.thread,
             tool: revoked.clone(),
-            permission: None,
+            permission: Some(ToolPermission::Deny),
         })
         .await,
         Reply::Ok
     );
     let calls = [
-        Call::new(&unset, json!({})),
+        Call::new(&refused, json!({})),
         Call::new(&ungranted, json!({})),
         Call::new(&revoked, json!({})),
         // No tool can answer an approval, whatever the model calls it.
@@ -866,7 +909,7 @@ async fn delegated_conversations_cannot_permit_more_than_their_parent() {
         rig.run(Command::SetToolPermission {
             thread: rig.thread,
             tool: name.clone(),
-            permission: None,
+            permission: Some(ToolPermission::Deny),
         })
         .await,
         Reply::Ok
@@ -1015,7 +1058,7 @@ async fn revoking_a_tool_stops_its_running_call_and_its_approval_wait() {
         rig.run(Command::SetToolPermission {
             thread: rig.thread,
             tool: waiting.clone(),
-            permission: None,
+            permission: Some(ToolPermission::Deny),
         })
         .await,
         Reply::Ok
@@ -1102,7 +1145,7 @@ async fn a_parent_losing_a_grant_stops_its_childs_running_call() {
         "the child's call kept running"
     );
     assert!(
-        offered(api, &second.body).is_empty(),
+        !offered(api, &second.body).contains(&name),
         "a denied tool was offered"
     );
     second.respond(text_response(api, &nonce())).await;
@@ -2148,10 +2191,19 @@ async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() 
     let child = thread_of(&rig, id);
     assert_eq!(child.parent, Some(rig.thread));
     assert_eq!(child.model.as_ref(), Some(&rig.model));
+    // The parent's settings are copied; delegation is withheld by an
+    // explicit Deny, since an unset tool would take its default.
     assert_eq!(
-        child.tool_permissions.keys().cloned().collect::<Vec<_>>(),
-        vec![name]
+        child.tool_permissions.get(&name),
+        Some(&ToolPermission::Allow)
     );
+    for tool in subagents::ALL {
+        assert_eq!(
+            child.tool_permissions.get(tool),
+            Some(&ToolPermission::Deny),
+            "{tool}"
+        );
+    }
 }
 
 #[tokio::test]

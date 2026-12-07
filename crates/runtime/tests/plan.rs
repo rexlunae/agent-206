@@ -114,15 +114,29 @@ fn plan_of(thread: &Thread) -> Vec<(String, PlanStatus)> {
 }
 
 #[tokio::test]
-async fn the_tool_is_denied_until_the_user_permits_it() {
+async fn the_tool_runs_by_default_and_is_refused_once_the_user_denies_it() {
     let mut rig = rig(ProviderApi::OpenAi).await;
     let Reply::Tools(list) = request(&rig.gateway, Command::ListTools { thread: rig.thread }).await
     else {
         panic!("tool listing failed");
     };
+    // Keeping the plan changes nothing outside the conversation.
     let offer = list.tools.iter().find(|t| t.name == TOOL).unwrap();
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.effective, ToolPermission::Deny);
+    assert_eq!(offer.default, ToolPermission::Allow);
+    assert_eq!(offer.effective, ToolPermission::Allow);
+    assert_eq!(
+        request(
+            &rig.gateway,
+            Command::SetToolPermission {
+                thread: rig.thread,
+                tool: TOOL.into(),
+                permission: Some(ToolPermission::Deny),
+            }
+        )
+        .await,
+        Reply::Ok
+    );
     // Not offered, and a call anyway is refused without changing the plan.
     let run = send(&rig.gateway, rig.thread);
     let first = next_request(&mut rig.requests).await;

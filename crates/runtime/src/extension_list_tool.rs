@@ -91,6 +91,7 @@ impl ListHost {
             capabilities: BTreeSet::new(),
             permission: ToolPermission::Allow,
             whole_output: true,
+            side_effects: false,
         }
     }
     async fn list_extensions(

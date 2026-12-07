@@ -96,6 +96,7 @@ impl ProposeHost {
             capabilities: [Capability::ReadWorkspace].into(),
             permission: ToolPermission::Allow,
             whole_output: false,
+            side_effects: false,
         }
     }
     async fn propose(

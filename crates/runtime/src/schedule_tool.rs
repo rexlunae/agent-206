@@ -93,6 +93,7 @@ impl ScheduleHost {
             // useless cut. Adding and removing commit before they return, so
             // their small results are never turned into a failure.
             whole_output: name == LIST,
+            side_effects: name != LIST,
         };
         vec![
             spec(

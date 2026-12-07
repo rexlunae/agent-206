@@ -324,7 +324,7 @@ mod native {
     enum ToolAction {
         /// List the tools a conversation could use and how each is permitted.
         List { thread: uuid::Uuid },
-        /// Set one tool to allow, ask or deny; `unset` returns it to deny.
+        /// Set one tool to allow, ask or deny; `unset` returns it to its default (allow if it only reads, otherwise ask).
         Permit {
             thread: uuid::Uuid,
             tool: String,

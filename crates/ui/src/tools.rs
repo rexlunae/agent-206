@@ -192,7 +192,7 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
     let current = listing.read().clone();
     rsx! {
         h3 { "Tools" }
-        Text { tone: TextTone::Muted, "Unset tools are denied. Ask waits for your approval of each call." }
+        Text { tone: TextTone::Muted, "A tool you have not set uses its default: tools that only read are allowed, tools that change something ask first. Ask waits for your approval of each call." }
         match current {
             None => rsx! { AgentStatus { state: Lifecycle::Running, label: rsx! { "Loading tools…" } } },
             Some(Err(report)) => rsx! { ErrorNotice { report, title: "Tools unavailable".to_string() } },
@@ -212,7 +212,7 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
                                 let permission = ToolPermission::ALL.into_iter().find(|p| p.label() == value);
                                 dispatch(state, Command::SetToolPermission { thread, tool: offer.name.clone(), permission });
                             },
-                            option { value: "", selected: offer.permission.is_none(), "Not set (deny)" }
+                            option { value: "", selected: offer.permission.is_none(), "Default ({offer.default.label()})" }
                             for permission in ToolPermission::ALL {
                                 option { value: "{permission.label()}", selected: offer.permission == Some(permission), "{permission.label()}" }
                             }

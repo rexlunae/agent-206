@@ -508,6 +508,7 @@ impl ExecHost {
             capabilities: [Capability::Execute].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
         }
     }
     fn process_spec() -> ToolSpec {
@@ -547,6 +548,7 @@ impl ExecHost {
             capabilities: [Capability::Execute].into(),
             permission: ToolPermission::Allow,
             whole_output: false,
+            side_effects: false,
         }
     }
     fn write_spec() -> ToolSpec {
@@ -581,6 +583,7 @@ impl ExecHost {
             capabilities: [Capability::Execute].into(),
             permission: ToolPermission::Ask,
             whole_output: false,
+            side_effects: false,
         }
     }
     /// Run one authorized call.

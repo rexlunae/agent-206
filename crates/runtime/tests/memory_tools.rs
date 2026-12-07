@@ -288,8 +288,9 @@ async fn search_and_get_reach_only_memory_files() {
     assert_eq!(names.len(), 2, "{names:?}");
     assert!(names.contains(&search().as_str()) && names.contains(&get().as_str()));
     for offer in &offers {
-        // Denied until this conversation permits it.
-        assert_eq!(offer.effective, ToolPermission::Deny);
+        // Allowed by default, because they only read.
+        assert_eq!(offer.default, ToolPermission::Allow);
+        assert_eq!(offer.effective, ToolPermission::Allow);
         assert_eq!(offer.capabilities, [Capability::ReadWorkspace].into());
     }
     rig.permit(&[search(), get()]).await;
@@ -399,6 +400,14 @@ async fn saving_needs_the_separate_write_grant() {
     // Both grants: notes are created and appended under memory/ only.
     rig.grant_thread(&[Capability::ReadWorkspace, Capability::WriteWorkspace])
         .await;
+    // Saving writes files, so it asks first until the user sets it.
+    let offer = rig
+        .offers()
+        .await
+        .into_iter()
+        .find(|o| o.name == save())
+        .unwrap();
+    assert_eq!(offer.default, ToolPermission::Ask);
     rig.permit(&[search()]).await;
     let memory = read(&rig.path("MEMORY.md")).unwrap();
     let (outside, _) = rig.outside.clone();

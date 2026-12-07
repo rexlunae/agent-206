@@ -52,6 +52,22 @@ pub enum Capability {
     ReadHarness,
 }
 impl Capability {
+    /// A tool using it can change something outside the conversation: files,
+    /// processes, repositories, reviews, downloads, browser state, the use
+    /// of a credential or new subagents. Reading capabilities do not.
+    pub fn changes_things(self) -> bool {
+        match self {
+            Self::WriteWorkspace
+            | Self::Execute
+            | Self::GitWrite
+            | Self::ReviewPullRequests
+            | Self::Download
+            | Self::Browser
+            | Self::UseSecret
+            | Self::SpawnAgent => true,
+            Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadWorkspace => "Read project files",

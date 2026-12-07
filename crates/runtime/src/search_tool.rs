@@ -231,6 +231,7 @@ impl SearchHost {
             capabilities: [Capability::Network].into(),
             permission: ToolPermission::Allow,
             whole_output: false,
+            side_effects: false,
         }
     }
 
