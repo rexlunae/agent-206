@@ -32,6 +32,11 @@ attribution. Prefer a small replacement over carrying historical architecture.
   attributes or logs. Use opaque handles and brokered, destination-bound operations.
   Preserve encrypted storage and RustyClaw's approval/TOTP and credential policies.
   Never silently downgrade protections when a platform lacks an isolation facility.
+- Store all user credentials in the encrypted vault through its authenticated
+  broker, including credentials entered during setup or imported from other tools.
+  Configuration and provider accounts retain only non-secret vault references;
+  never persist credential values in settings, environment files or application
+  state. Preserve user-controlled policies and exact destination restrictions.
 - Browser pages are hostile. Separate profiles/origins; vault injection is approved
   for an exact origin and use, and cannot expose values through the agent API.
 - SSH uses host verification, argv-safe invocation, keepalives and timeouts.

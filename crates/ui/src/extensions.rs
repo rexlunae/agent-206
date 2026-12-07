@@ -67,15 +67,15 @@ pub fn Extensions() -> Element {
         if !proposals.is_empty() {
             section { aria_label: "Prepared by agents",
                 h2 { "Prepared by agents" }
-                p { class: "a206-muted", "Review what each package asks for. Nothing here runs or has any permission; installing one adds it disabled, with nothing granted." }
-                div { class: "a206-grid",
+                p { class: "fc-u-text-muted", "Review what each package asks for. Nothing here runs or has any permission; installing one adds it disabled, with nothing granted." }
+                div { class: "fc-grid-auto",
                     for proposal in proposals {
                         ProposalCard { key: "{proposal.digest}", proposal: proposal.clone() }
                     }
                 }
             }
         }
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             for plugin in plugins {
                 ExtensionCard { key: "{plugin.id}", plugin: plugin.clone(), onopen: move |target| show(target, None) }
             }
@@ -113,7 +113,7 @@ fn InstallExtension() -> Element {
         }
         CardBody {
             if let Some(report) = failure() { ErrorNotice { report, title: "Could not install the extension".to_string() } }
-            if let Some(name) = installed() { p { class: "a206-muted", "Installed {name}. Review its permissions below before enabling it." } }
+            if let Some(name) = installed() { p { class: "fc-u-text-muted", "Installed {name}. Review its permissions below before enabling it." } }
             for key in [version()] {
                 input { key: "{key}", r#type: "file", multiple: true, accept: ".toml,.wasm", aria_label: "Choose an extension's plugin.toml and .wasm module", disabled: reading(),
                     onchange: move |event: FormEvent| {
@@ -246,25 +246,25 @@ fn ExtensionCard(plugin: PluginSummary, onopen: EventHandler<Open>) -> Element {
             CardSubtitle { "{plugin.description}" }
         }
         CardBody {
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 PackageSource { source: plugin.source.clone() }
                 if !plugin.version.is_empty() { Badge { tone: BadgeTone::Neutral, outline: true, "Version {plugin.version}" } }
             }
-            p { class: "a206-muted", code { "{plugin.id}" } }
+            p { class: "fc-u-text-muted", code { "{plugin.id}" } }
             ExtensionSwitch { extension: id.clone(), capability: None }
             if plugin.capabilities.is_empty() {
-                p { class: "a206-muted", "This extension requests no permissions." }
+                p { class: "fc-u-text-muted", "This extension requests no permissions." }
             } else {
-                p { class: "a206-eyebrow", "Permissions" }
+                p { class: "fc-u-overline fc-u-text-muted", "Permissions" }
                 for capability in plugin.capabilities.iter().copied() {
                     ExtensionSwitch { key: "{capability:?}", extension: id.clone(), capability: Some(capability) }
                 }
                 if !plugin.hosts.is_empty() {
-                    p { class: "a206-muted", "{network_destinations(&plugin.hosts)}" }
+                    p { class: "fc-u-text-muted", "{network_destinations(&plugin.hosts)}" }
                 }
             }
             if !plugin.tools.is_empty() {
-                p { class: "a206-eyebrow", "Tools for agents" }
+                p { class: "fc-u-overline fc-u-text-muted", "Tools for agents" }
                 List { divided: true,
                     for tool in &plugin.tools {
                         ListItem { key: "{tool.name}", headline: rsx! { code { "{tool.name}" } }, supporting: rsx! { "{tool.description}" } }
@@ -320,33 +320,33 @@ fn ProposalCard(proposal: ExtensionProposal) -> Element {
             CardSubtitle { "{summary.description}" }
         }
         CardBody {
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 Prepared { digest: proposal.digest.clone() }
                 if !summary.version.is_empty() { Badge { tone: BadgeTone::Neutral, outline: true, "Version {summary.version}" } }
             }
-            p { class: "a206-muted", code { "{summary.id}" } }
+            p { class: "fc-u-text-muted", code { "{summary.id}" } }
             match conversation {
-                Some(title) => rsx! { div { class: "a206-row", span { class: "a206-muted", "From the conversation" } LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: crate::Route::Chat { id: proposal.thread, split: None, message: None }.to_string(), "{title}" } } },
-                None => rsx! { p { class: "a206-muted", "From a conversation that no longer exists." } },
+                Some(title) => rsx! { div { class: "fc-cluster", span { class: "fc-u-text-muted", "From the conversation" } LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: crate::Route::Chat { id: proposal.thread, split: None, message: None }.to_string(), "{title}" } } },
+                None => rsx! { p { class: "fc-u-text-muted", "From a conversation that no longer exists." } },
             }
             if let Some(installed) = replaces {
                 Alert { title: rsx! { "Replaces {installed.name} {installed.version}" }, "Installing this update disables the extension and removes every permission you granted it." }
             }
             if summary.capabilities.is_empty() {
-                p { class: "a206-muted", "It requests no permissions." }
+                p { class: "fc-u-text-muted", "It requests no permissions." }
             } else {
-                p { class: "a206-eyebrow", "Permissions it will ask for" }
+                p { class: "fc-u-overline fc-u-text-muted", "Permissions it will ask for" }
                 List { divided: true,
                     for capability in summary.capabilities.iter() {
                         ListItem { key: "{capability:?}", headline: rsx! { "{capability.label()}" } }
                     }
                 }
                 if !summary.hosts.is_empty() {
-                    p { class: "a206-muted", "{network_destinations(&summary.hosts)}" }
+                    p { class: "fc-u-text-muted", "{network_destinations(&summary.hosts)}" }
                 }
             }
             if !summary.tools.is_empty() {
-                p { class: "a206-eyebrow", "Tools for agents" }
+                p { class: "fc-u-overline fc-u-text-muted", "Tools for agents" }
                 List { divided: true,
                     for tool in &summary.tools {
                         ListItem { key: "{tool.name}", headline: rsx! { code { "{tool.name}" } }, supporting: rsx! { "{tool.description}" } }

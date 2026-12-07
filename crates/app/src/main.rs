@@ -573,9 +573,12 @@ mod native {
         let mut named = projects.iter().filter(|project| project.name == selector);
         match (named.next(), named.next()) {
             (Some(project), None) => Ok(project.id),
-            (None, _) => {
-                anyhow::bail!("no project has the id or name \"{selector}\"")
-            }
+            (None, _) => match selector.parse::<uuid::Uuid>() {
+                // An id that no project owns: say so, so a mistyped id is not
+                // reported as a missing name.
+                Ok(_) => anyhow::bail!("no project has the id \"{selector}\""),
+                Err(_) => anyhow::bail!("no project has the id or name \"{selector}\""),
+            },
             (Some(_), Some(_)) => {
                 anyhow::bail!("several projects are named \"{selector}\"; pass the project's id")
             }
@@ -1539,6 +1542,15 @@ mod native {
                 select_project(&projects, &other.id.to_string()).unwrap(),
                 other.id
             );
+        }
+        #[test]
+        fn a_missing_id_is_reported_as_an_id() {
+            let projects = [project("other")];
+            let missing = uuid::Uuid::new_v4().to_string();
+            let id_error = select_project(&projects, &missing).unwrap_err().to_string();
+            assert_eq!(id_error, format!("no project has the id \"{missing}\""));
+            let name_error = select_project(&projects, "absent").unwrap_err().to_string();
+            assert_eq!(name_error, "no project has the id or name \"absent\"");
         }
         #[test]
         fn a_shared_name_is_refused() {

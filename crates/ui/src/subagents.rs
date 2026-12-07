@@ -42,17 +42,17 @@ pub(crate) fn Subagents(thread: Uuid) -> Element {
         .into_iter()
         .filter(|child| child.id != thread)
         .collect();
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         h3 { "Subagents" }
         match parent {
-            Some((_, Some(parent))) => rsx! { p { class: "a206-muted", "Delegated from "
+            Some((_, Some(parent))) => rsx! { p { class: "fc-u-text-muted", "Delegated from "
                 LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: parent.id, split: None, message: None }.to_string(), "{parent.title}" }
             } },
-            Some((_, None)) => rsx! { p { class: "a206-muted", "Delegated from a conversation that no longer exists." } },
+            Some((_, None)) => rsx! { p { class: "fc-u-text-muted", "Delegated from a conversation that no longer exists." } },
             None => rsx! {},
         }
         if below.is_empty() {
-            p { class: "a206-muted", "No subagents yet." }
+            p { class: "fc-u-text-muted", "No subagents yet." }
         } else {
             NavList { Branch { threads: below, level: 1, seen: BTreeSet::from([thread]) } }
         }

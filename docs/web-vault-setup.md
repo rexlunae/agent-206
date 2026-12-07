@@ -58,6 +58,19 @@ saved encrypted with approval required for each agent use; global agent access
 does not change. Existing entries cannot be overwritten. If a save is not
 confirmed, refresh metadata before retrying: the write may have committed.
 
+On Connections, **Choose or add vault credential** opens these same controls
+for a new or existing provider. Select an enabled API key or token already
+bound to the provider's exact origin, or add an API key with that origin fixed.
+The key is saved before its name is selected in the unsaved connection draft;
+save the connection separately. Canceling the draft does not delete the key.
+If the key save is unconfirmed, refresh the vault list before retrying or
+selecting it. Browser users must verify the broker identity for this panel too.
+TUI and remote SSH clients cannot enter or select vault credentials here; use
+the desktop on the gateway host or `agent206 vault` and `agent206 settings`.
+The broker applies the enabled flag and destination binding to configured
+provider requests. Agent-use policies govern separate agent credential requests,
+not requests by a user-configured provider.
+
 These controls require broker v17 and refuse older brokers before sending the
 new requests. Generic setup still works with v10, and migration with v11.
 Global agent credential access has separate enable/disable actions when unlocked.
