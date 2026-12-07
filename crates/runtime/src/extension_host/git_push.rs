@@ -56,7 +56,7 @@ pub(crate) struct PushTarget {
     pub tags: Vec<ObjectId>,
     pub remote: String,
     /// The repository URL the remote pushes to.
-    pub url: url::Url,
+    pub url: RemoteUrl,
     pub hash: gix::hash::Kind,
 }
 impl PushTarget {
@@ -158,6 +158,7 @@ pub(crate) fn target(
         return Err(RemoteError::Rewritten);
     }
     let url = remote_url(configured)?;
+    check_ssh_service_override(&settings, &remote, &url, "receivepack", "git-receive-pack")?;
     Ok(PushTarget {
         kind,
         name,
@@ -271,9 +272,52 @@ pub(super) fn head_branch(repo: &gix::Repository) -> Result<Option<String>, Remo
         }))
 }
 
-/// An HTTPS repository URL (or loopback HTTP, for a forge on this computer)
-/// that carries no credentials, query or fragment.
-pub(super) fn remote_url(configured: &str) -> Result<url::Url, RemoteError> {
+/// A repository URL git_push and git_fetch reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteUrl {
+    /// HTTPS, or loopback HTTP, through the vault broker.
+    Https(url::Url),
+    /// git's ssh transport, through OpenSSH and a vault-held key.
+    Ssh(crate::git_ssh::SshRemote),
+}
+impl RemoteUrl {
+    /// The origin the vault binds this repository's credential to.
+    pub fn origin(&self) -> String {
+        match self {
+            Self::Https(url) => url.origin().ascii_serialization(),
+            Self::Ssh(remote) => remote.origin(),
+        }
+    }
+}
+
+/// An ssh repository URL, or an HTTPS one (or loopback HTTP, for a forge on
+/// this computer) that carries no credentials, query or fragment.
+pub(super) fn remote_url(configured: &str) -> Result<RemoteUrl, RemoteError> {
+    if let Some(remote) = crate::git_ssh::SshRemote::parse(configured) {
+        return remote.map(RemoteUrl::Ssh);
+    }
+    https_url(configured).map(RemoteUrl::Https)
+}
+
+pub(super) fn check_ssh_service_override(
+    settings: &Settings,
+    remote: &str,
+    url: &RemoteUrl,
+    setting: &'static str,
+    default: &'static str,
+) -> Result<(), RemoteError> {
+    if matches!(url, RemoteUrl::Ssh(_))
+        && settings
+            .strings(&format!("remote.{remote}.{setting}"))
+            .first()
+            .is_some_and(|configured| configured != default)
+    {
+        return Err(RemoteError::UnsupportedSshServiceOverride { setting });
+    }
+    Ok(())
+}
+
+fn https_url(configured: &str) -> Result<url::Url, RemoteError> {
     let url = url::Url::parse(configured).map_err(|_| RemoteError::RemoteUrl)?;
     let loopback = matches!(
         url.host(),
@@ -575,13 +619,16 @@ mod tests {
         ));
         let current = target_of(&dir, None, None).unwrap();
         assert_eq!(current.remote, "origin");
-        assert_eq!(current.url.as_str(), format!("https://{host}/a.git"));
+        assert_eq!(current.url.origin(), format!("https://{host}"));
         assert_eq!(current.reference(), format!("refs/heads/{}", current.name));
         let head = gix::open(dir.path()).unwrap().head_id().unwrap().detach();
         assert_eq!(current.tip, head);
         // A push URL wins over the fetch URL.
         let up = target_of(&dir, None, Some("up")).unwrap();
-        assert_eq!(up.url.as_str(), format!("https://{other}/push.git"));
+        assert_eq!(
+            up.url,
+            RemoteUrl::Https(format!("https://{other}/push.git").parse().unwrap())
+        );
         // The branch's configured remote is its default.
         let path = dir.path().join(".git/config");
         let mut text = std::fs::read_to_string(&path).unwrap();
@@ -608,16 +655,86 @@ mod tests {
     }
 
     #[test]
+    fn ssh_receivepack_overrides_are_refused_but_https_overrides_are_ignored() {
+        let host = format!("{}.example", nonce());
+        let ssh = project(&format!(
+            "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = ./custom-receive\n"
+        ));
+        assert!(matches!(
+            target_of(&ssh, None, None),
+            Err(RemoteError::UnsupportedSshServiceOverride {
+                setting: "receivepack"
+            })
+        ));
+
+        let default_ssh = project(&format!(
+            "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = git-receive-pack\n"
+        ));
+        assert!(target_of(&default_ssh, None, None).is_ok());
+
+        let https = project(&format!(
+            "[remote \"origin\"]\n\turl = https://{host}/a.git\n\treceivepack = ./custom-receive\n"
+        ));
+        assert!(target_of(&https, None, None).is_ok());
+    }
+
+    #[test]
+    fn ssh_receivepack_uses_the_first_value_in_git_config_order() {
+        let host = format!("{}.example", nonce());
+        let cases = [
+            (
+                "[remote \"origin\"]\n\turl = git@HOST:a.git\n\treceivepack = git-receive-pack\n\treceivepack = ./custom\n",
+                true,
+            ),
+            (
+                "[remote \"origin\"]\n\turl = git@HOST:a.git\n\treceivepack = ./custom\n\treceivepack = git-receive-pack\n",
+                false,
+            ),
+        ];
+        for (config, accepted) in cases {
+            let config = config.replace("HOST", &host);
+            let dir = project(&config);
+            assert_eq!(target_of(&dir, None, None).is_ok(), accepted);
+        }
+
+        for (user_value, repository_value, accepted) in [
+            ("git-receive-pack", "./custom", true),
+            ("./custom", "git-receive-pack", false),
+        ] {
+            let dir = project(&format!(
+                "[remote \"origin\"]\n\turl = git@{host}:a.git\n\treceivepack = {repository_value}\n"
+            ));
+            let repo = gix::open(dir.path()).unwrap();
+            let user_text = format!("[remote \"origin\"]\n\treceivepack = {user_value}\n");
+            let user_config = gix::config::File::try_from(user_text.as_str()).unwrap();
+            let user = super::super::git_commit::UserGit::given(user_config, None);
+            let settings = Settings::resolve(&repo, &user).unwrap();
+            let url = remote_url(&format!("git@{host}:a.git")).unwrap();
+            assert_eq!(
+                check_ssh_service_override(
+                    &settings,
+                    "origin",
+                    &url,
+                    "receivepack",
+                    "git-receive-pack"
+                )
+                .is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
     fn remotes_git_would_treat_differently_refuse_a_push() {
         let host = format!("{}.example", nonce());
         let cases = [
             (
-                format!("[remote \"origin\"]\n\turl = git@{host}:a.git\n"),
+                format!("[remote \"origin\"]\n\turl = git://{host}/a.git\n"),
                 "url",
             ),
             (
-                format!("[remote \"origin\"]\n\turl = ssh://{host}/a.git\n"),
-                "url",
+                format!("[remote \"origin\"]\n\turl = ssh://{host}/a%20b.git\n"),
+                "ssh",
             ),
             (
                 format!("[remote \"origin\"]\n\turl = http://{host}/a.git\n"),
@@ -643,6 +760,7 @@ mod tests {
             let result = target_of(&dir, None, None);
             let matched = match expected {
                 "url" => matches!(result, Err(RemoteError::RemoteUrl)),
+                "ssh" => matches!(result, Err(RemoteError::SshUrl)),
                 "credentials" => matches!(result, Err(RemoteError::RemoteCredentials)),
                 _ => matches!(result, Err(RemoteError::Rewritten)),
             };

@@ -120,15 +120,15 @@ pub(crate) fn HealthChecks() -> Element {
     };
     let busy = running() || repairing.read().is_some();
     rsx! { Card { variant: CardVariant::Subtle,
-        CardHeader { CardTitle { span { class: "fc-cluster fc-cluster--2 fc-cluster--inline", Icon { name: IconName::Info, size: IconSize::Sm } "Health checks" } } }
+        CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Info, size: IconSize::Sm } "Health checks" } } }
         CardBody {
             match &*report.read() {
-                None => rsx! { p { class: "fc-u-text-muted", if cfg!(target_arch = "wasm32") { "Check the web server's profile, gateway, vault broker and provider accounts. Nothing is started or changed." } else { "Check the profile, gateway, vault broker and provider accounts. Nothing is started or changed." } } },
+                None => rsx! { Text { tone: TextTone::Muted, if cfg!(target_arch = "wasm32") { "Check the web server's profile, gateway, vault broker and provider accounts. Nothing is started or changed." } else { "Check the profile, gateway, vault broker and provider accounts. Nothing is started or changed." } } },
                 Some(Err(error)) => rsx! { ErrorNotice { report: error.clone(), title: "Health checks could not run".to_string() } },
                 Some(Ok(report)) => rsx! {
-                    ul { class: "fc-stack", aria_label: "Health check results",
+                    Stack { tag: HtmlTag::Ul, aria_label: "Health check results",
                         for check in report.checks.iter() {
-                            li { class: "fc-cluster",
+                            Cluster { tag: HtmlTag::Li,
                                 Badge { tone: tone(check.health),
                                     Icon { size: IconSize::Sm, name: match check.health {
                                         Level::Ok => IconName::Check,
@@ -140,7 +140,7 @@ pub(crate) fn HealthChecks() -> Element {
                                 }
                                 span { "{check.finding}" }
                                 if let Some(recovery) = check.finding.recovery().filter(|_| check.health != Level::Ok) {
-                                    code { class: "fc-u-text-muted", "{recovery}" }
+                                    Text { tag: HtmlTag::Code, tone: TextTone::Muted, "{recovery}" }
                                 }
                             }
                             if let Some(error) = &check.error {
@@ -150,10 +150,10 @@ pub(crate) fn HealthChecks() -> Element {
                     }
                     if !report.repairs.is_empty() {
                         h3 { "Repairs" }
-                        p { class: "fc-u-text-muted", "Each repair only removes group and other access, or fetches a model list from the provider's API. It is made when you press its button." }
-                        ul { class: "fc-stack", aria_label: "Available repairs",
+                        Text { tone: TextTone::Muted, "Each repair only removes group and other access, or fetches a model list from the provider's API. It is made when you press its button." }
+                        Stack { tag: HtmlTag::Ul, aria_label: "Available repairs",
                             for fix in report.repairs.iter().cloned() {
-                                li { class: "fc-cluster",
+                                Cluster { tag: HtmlTag::Li,
                                     span { "{fix}" }
                                     Button {
                                         variant: ButtonVariant::Secondary,

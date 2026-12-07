@@ -39,5 +39,7 @@ reqwest = { version = "0.12", default-features = false }
 [dev-dependencies]
 rqrr = { version = "0.11", default-features = false }
 dioxus-ssr.workspace = true
+fc-dioxus = { workspace = true, features = ["router", "testing"] }
+serde_json.workspace = true
 [lints]
 workspace = true
