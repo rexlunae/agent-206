@@ -47,8 +47,7 @@ pub(crate) fn use_navigation() {
             open,
             host_navigation: history_events,
         }) as Rc<dyn History>;
-        // Navigator may also be called from a root-scope command callback.
-        // Keep its provider identical to the one consumed below the App.
+        // Root-scope callbacks and the local router share this same provider.
         dioxus::dioxus_core::provide_root_context(history.clone());
         history
     });

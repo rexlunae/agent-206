@@ -185,7 +185,7 @@ mod tests {
         let html = dioxus_ssr::render(&dom);
         let dialog = html
             .split("<dialog")
-            .nth(1)
+            .find(|dialog| dialog.contains("aria-label=\"Close connection editor\""))
             .unwrap()
             .split("</dialog>")
             .next()

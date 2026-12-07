@@ -681,7 +681,6 @@ fn Shell() -> Element {
     let signing_in = false;
     let mut palette = use_signal(|| false);
     let route = use_route::<Route>();
-    let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup();
     appearance_navigation::use_open_pending(navigable);
@@ -716,7 +715,7 @@ fn Shell() -> Element {
             onkeydown: move |event: KeyboardEvent| {
                 if navigable && palette::opens(&event) {
                     event.prevent_default();
-                    if !*state.appearance.peek() && !appearance_page { palette.set(true); }
+                    if !*state.appearance.peek() { palette.set(true); }
                 }
             },
             Header { palette, navigable }
