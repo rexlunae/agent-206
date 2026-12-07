@@ -7,7 +7,28 @@ use super::{Gateway, Result, write_settings};
 use crate::skill_tool::{self, SkillOffer, Sources};
 use a206_core::*;
 use a206_skills::{Skill, SkillError, SkillsDir};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+
+const PROJECT_SKILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn bounded_blocking<T: Send + 'static>(
+    permits: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = tokio::time::timeout_at(deadline, permits.acquire_owned())
+        .await
+        .map_err(|_| super::GatewayError::ProjectSkillTimeout)?
+        .map_err(super::GatewayError::Limiter)?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    tokio::time::timeout_at(deadline, task)
+        .await
+        .map_err(|_| super::GatewayError::ProjectSkillTimeout)??
+}
 
 /// Each skill in `dir`, with its approval state under `approved`.
 fn summaries(dir: &SkillsDir, approved: &BTreeMap<String, String>) -> Result<Vec<SkillSummary>> {
@@ -96,10 +117,15 @@ impl Gateway {
     }
 
     /// The skills in `project`'s `.agent206/skills` directory.
-    pub(super) fn project_skills(&self, project: Id) -> Result<Vec<SkillSummary>> {
+    pub(super) async fn project_skills(&self, project: Id) -> Result<Vec<SkillSummary>> {
         let dir = self.project_skills_dir(project)?;
         let approved = self.project_pins(project)?;
-        summaries(&dir, &approved)
+        bounded_blocking(
+            self.project_skill_io.clone(),
+            PROJECT_SKILL_TIMEOUT,
+            move || summaries(&dir, &approved),
+        )
+        .await
     }
     fn project_pins(&self, project: Id) -> Result<BTreeMap<String, String>> {
         Ok(self
@@ -116,8 +142,15 @@ impl Gateway {
         review(&SkillsDir::profile(self.skills_root()?), name)
     }
 
-    pub(super) fn read_project_skill(&self, project: Id, name: &str) -> Result<SkillText> {
-        review(&self.project_skills_dir(project)?, name)
+    pub(super) async fn read_project_skill(&self, project: Id, name: &str) -> Result<SkillText> {
+        let dir = self.project_skills_dir(project)?;
+        let name = name.to_owned();
+        bounded_blocking(
+            self.project_skill_io.clone(),
+            PROJECT_SKILL_TIMEOUT,
+            move || review(&dir, &name),
+        )
+        .await
     }
 
     /// Approve the version of the skill the user reviewed, identified by its
@@ -141,7 +174,7 @@ impl Gateway {
 
     /// [`Gateway::set_skill_enabled`] for a skill of `project`, approved for
     /// conversations in that project only.
-    pub(super) fn set_project_skill_enabled(
+    pub(super) async fn set_project_skill_enabled(
         &self,
         project: Id,
         name: &str,
@@ -149,12 +182,20 @@ impl Gateway {
         reviewed: Option<&str>,
     ) -> Result<()> {
         let dir = self.project_skills_dir(project)?;
-        let digest = reviewed_pin(&dir, name, enabled, reviewed)?;
+        let name = name.to_owned();
+        let name_for_edit = name.clone();
+        let reviewed = reviewed.map(str::to_owned);
+        let digest = bounded_blocking(
+            self.project_skill_io.clone(),
+            PROJECT_SKILL_TIMEOUT,
+            move || reviewed_pin(&dir, &name, enabled, reviewed.as_deref()),
+        )
+        .await?;
         self.edit_skill_pins(|settings| {
             let pins = settings.enabled_project_skills.entry(project).or_default();
             match digest {
-                Some(digest) => pins.insert(name.to_owned(), digest),
-                None => pins.remove(name),
+                Some(digest) => pins.insert(name_for_edit, digest),
+                None => pins.remove(&name_for_edit),
             };
             if pins.is_empty() {
                 settings.enabled_project_skills.remove(&project);
@@ -224,6 +265,29 @@ mod tests {
     use super::*;
     use crate::gateway::GatewayError;
     use a206_protocol::Request;
+
+    #[tokio::test]
+    async fn timed_out_blocking_skill_work_keeps_its_permit_until_it_finishes() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let (release, wait) = std::sync::mpsc::channel();
+
+        let result = bounded_blocking(Arc::clone(&permits), Duration::from_millis(10), move || {
+            wait.recv().unwrap();
+            Ok(())
+        })
+        .await;
+
+        assert!(matches!(result, Err(GatewayError::ProjectSkillTimeout)));
+        assert_eq!(permits.available_permits(), 0);
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while permits.available_permits() == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 
     fn write(g: &Gateway, name: &str, body: &str) {
         let dir = g.skills_root().unwrap().join(name);
@@ -678,8 +742,9 @@ mod tests {
         let (project, thread) = project(&g, root.path()).await;
         may_read(&g, thread, true);
         write_in_project(root.path(), "notes", "Reviewed.");
-        let digest = g.read_project_skill(project, "notes").unwrap().digest;
+        let digest = g.read_project_skill(project, "notes").await.unwrap().digest;
         g.set_project_skill_enabled(project, "notes", true, Some(&digest))
+            .await
             .unwrap();
         assert_eq!(offered(&g, thread), ["project:notes"]);
         // Replace the folder with a link to an identical copy elsewhere.

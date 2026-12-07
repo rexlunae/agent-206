@@ -260,6 +260,8 @@ pub enum GatewayError {
     Task(#[from] tokio::task::JoinError),
     #[error("gateway request limiter closed")]
     Limiter(#[source] tokio::sync::AcquireError),
+    #[error("project skill filesystem operation timed out")]
+    ProjectSkillTimeout,
     #[error("reply channel closed")]
     ReplyChannel,
     #[error("the web search services cannot be saved")]
@@ -289,7 +291,7 @@ impl crate::error::Classified for GatewayError {
             | Self::EncodeSettings(_)
             | Self::Task(_)
             | Self::Limiter(_) => ErrorKind::Internal,
-            Self::ShutdownTimeout(_) => ErrorKind::Timeout,
+            Self::ShutdownTimeout(_) | Self::ProjectSkillTimeout => ErrorKind::Timeout,
             Self::DownloadCancelled => ErrorKind::Cancelled,
             Self::Integrity | Self::Length { .. } => ErrorKind::Provider,
             // `transparent` hides these from the chain, so classify them here.
@@ -455,6 +457,8 @@ pub struct Gateway {
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
+    /// Bounds blocking scans and reads of project skill folders.
+    project_skill_io: Arc<tokio::sync::Semaphore>,
 }
 /// The broker pairing this gateway holds, with the connection that anchors it.
 struct Paired {
@@ -652,6 +656,7 @@ impl Gateway {
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
             import_reviews: Arc::default(),
+            project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
         };
         // Schedule tools; each conversation still denies them until the user
         // permits them, and each new job waits for the user's approval.
@@ -2036,9 +2041,11 @@ impl Gateway {
                 self.set_skill_enabled(&name, enabled, digest.as_deref())?;
                 Ok(Reply::Ok)
             }
-            Command::ProjectSkills { project } => Ok(Reply::Skills(self.project_skills(project)?)),
+            Command::ProjectSkills { project } => {
+                Ok(Reply::Skills(self.project_skills(project).await?))
+            }
             Command::ReadProjectSkill { project, name } => {
-                Ok(Reply::Skill(self.read_project_skill(project, &name)?))
+                Ok(Reply::Skill(self.read_project_skill(project, &name).await?))
             }
             Command::SetProjectSkillEnabled {
                 project,
@@ -2046,7 +2053,8 @@ impl Gateway {
                 enabled,
                 digest,
             } => {
-                self.set_project_skill_enabled(project, &name, enabled, digest.as_deref())?;
+                self.set_project_skill_enabled(project, &name, enabled, digest.as_deref())
+                    .await?;
                 Ok(Reply::Ok)
             }
             Command::ConnectMcpServer { name } => {

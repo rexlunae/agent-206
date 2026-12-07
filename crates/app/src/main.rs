@@ -445,6 +445,29 @@ mod native {
             project: Option<String>,
         },
     }
+    fn terminal_safe(text: &str) -> String {
+        use std::fmt::Write as _;
+
+        let mut safe = String::with_capacity(text.len());
+        for character in text.chars() {
+            if (character.is_control() && character != '\n')
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                write!(safe, "\\u{{{:04X}}}", character as u32)
+                    .expect("writing to a String cannot fail");
+            } else {
+                safe.push(character);
+            }
+        }
+        safe
+    }
     #[derive(Subcommand)]
     enum McpServerAction {
         /// Show each server's state, reported tools and last failure.
@@ -1073,11 +1096,15 @@ mod native {
                             };
                             match client.call(command).await? {
                                 Reply::Skill(skill) => {
-                                    print!("{}", skill.text);
+                                    print!("{}", terminal_safe(&skill.text));
                                     for file in &skill.files {
-                                        println!("\n--- {} ({} bytes) ---", file.path, file.bytes);
+                                        println!(
+                                            "\n--- {} ({} bytes) ---",
+                                            terminal_safe(&file.path),
+                                            file.bytes
+                                        );
                                         match &file.text {
-                                            Some(text) => println!("{text}"),
+                                            Some(text) => println!("{}", terminal_safe(text)),
                                             None => println!("Binary content: not inspected by the text audit."),
                                         }
                                     }
@@ -1090,7 +1117,7 @@ mod native {
                                             {
                                                 eprintln!("  line {line}: {}", finding.rule.label());
                                             } else if let a206_core::AuditLocation::File { path, line } = &finding.location {
-                                                eprintln!("  {path}{}: {}", line.map(|line| format!(":{line}")).unwrap_or_default(), finding.rule.label());
+                                                eprintln!("  {}{}: {}", terminal_safe(path), line.map(|line| format!(":{line}")).unwrap_or_default(), finding.rule.label());
                                             }
                                         }
                                         if audit.more > 0 {
@@ -1482,7 +1509,7 @@ mod native {
     }
     #[cfg(test)]
     mod select_project_tests {
-        use super::select_project;
+        use super::{select_project, terminal_safe};
         use a206_core::Project;
         fn project(name: &str) -> Project {
             Project {
@@ -1518,6 +1545,13 @@ mod native {
             let name = uuid::Uuid::new_v4().simple().to_string();
             let projects = [project(&name), project(&name)];
             assert!(select_project(&projects, &name).is_err());
+        }
+        #[test]
+        fn skill_output_escapes_terminal_controls_and_bidi_overrides() {
+            assert_eq!(
+                terminal_safe("hello\n\u{001b}[31m\u{202e}world"),
+                "hello\n\\u{001B}[31m\\u{202E}world"
+            );
         }
     }
 }
