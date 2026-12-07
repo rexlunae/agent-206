@@ -296,35 +296,35 @@ fn JobCard(
     rsx! { Card {
         CardHeader { CardTitle { "{job.name}" } CardSubtitle { "{describe(&job.schedule, &zone)}" } }
         CardBody {
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 if job.enabled { Badge { tone: BadgeTone::Accent, "Active" } } else { Badge { "Paused" } }
                 if job.kind == JobKind::Heartbeat { Badge { "Heartbeat check" } }
                 if matches!(job.kind, JobKind::Trigger { .. }) { Badge { "Trigger check" } }
-                span { class: "a206-muted", "{author}" }
+                span { class: "fc-u-text-muted", "{author}" }
             }
             p { "To " match conversation {
                 Some(title) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: job.thread, split: None, message: None }.to_string(), "{title}" } },
-                None => rsx! { span { class: "a206-muted", "a conversation that no longer exists" } },
+                None => rsx! { span { class: "fc-u-text-muted", "a conversation that no longer exists" } },
             } }
             match &job.kind {
                 JobKind::Message => rsx! { blockquote { class: "a206-quote", "{job.text}" } },
-                JobKind::Heartbeat => rsx! { p { class: "a206-muted", "Sends the checklist in HEARTBEAT.md at the conversation's project root, read when it runs. A reply of exactly HEARTBEAT_OK means nothing needed attention." } },
+                JobKind::Heartbeat => rsx! { p { class: "fc-u-text-muted", "Sends the checklist in HEARTBEAT.md at the conversation's project root, read when it runs. A reply of exactly HEARTBEAT_OK means nothing needed attention." } },
                 JobKind::Trigger { extension, trigger, args } => rsx! {
-                    p { class: "a206-muted", "{trigger_summary(&plugins, extension, trigger)}" }
+                    p { class: "fc-u-text-muted", "{trigger_summary(&plugins, extension, trigger)}" }
                     if !args.is_empty() {
                         DescriptionList { for (name, value) in args.iter() { DescriptionItem { key: "{name}", term: rsx! { "{name}" }, "{show_value(value)}" } } }
                     }
                     if !job.text.is_empty() { blockquote { class: "a206-quote", "{job.text}" } }
                 },
             }
-            p { class: "a206-muted", match (job.enabled, job.next) {
+            p { class: "fc-u-text-muted", match (job.enabled, job.next) {
                 (true, Some(next)) => format!("Next: {}", show_time(next, &zone)),
                 (false, _) => "Paused; resuming skips the times it missed.".to_owned(),
                 (true, None) => "It will not run again.".to_owned(),
             } }
             if let Some(last) = &job.last {
                 { let (tone, label) = outcome(&last.outcome, &job.kind); rsx! {
-                    div { class: "a206-row", span { class: "a206-muted", "Latest run {show_time(last.at, &zone)}" } Badge { tone, "{label}" } }
+                    div { class: "fc-cluster", span { class: "fc-u-text-muted", "Latest run {show_time(last.at, &zone)}" } Badge { tone, "{label}" } }
                 } }
                 if let JobOutcome::Refused(report) = &last.outcome { ErrorNotice { report: report.clone(), title: "The latest run was not sent".to_string() } }
                 if let Some(Delivery::Failed(report)) = &last.delivery { ErrorNotice { report: report.clone(), title: "The latest reply was not posted".to_string() } }
@@ -389,10 +389,10 @@ fn JobHistory(job: Job) -> Element {
         let _ = (last, settled);
         reload();
     }));
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         if let Some(report) = failure() { ErrorNotice { report, title: "Run history unavailable".to_string(), dismiss: move |_| failure.set(None) } }
         match runs() {
-            None if failure().is_none() => rsx! { p { class: "a206-muted", "Loading run history…" } },
+            None if failure().is_none() => rsx! { p { class: "fc-u-text-muted", "Loading run history…" } },
             None => rsx! {},
             Some(list) => rsx! { RunList { runs: list, kind: job.kind.clone() } },
         }
@@ -404,18 +404,18 @@ fn JobHistory(job: Job) -> Element {
 fn RunList(runs: Vec<JobRun>, kind: JobKind) -> Element {
     let zone = TimeZone::system();
     if runs.is_empty() {
-        return rsx! { p { class: "a206-muted", "It has not run yet." } };
+        return rsx! { p { class: "fc-u-text-muted", "It has not run yet." } };
     }
     rsx! {
-        p { class: "a206-muted", "The gateway keeps the latest {MAX_JOB_RUNS} runs of each scheduled message, newest first." }
-        ul { class: "a206-stack",
+        p { class: "fc-u-text-muted", "The gateway keeps the latest {MAX_JOB_RUNS} runs of each scheduled message, newest first." }
+        ul { class: "fc-stack",
             for run in runs {
                 li { key: "{run.id}",
                     { let (tone, label) = outcome(&run.outcome, &kind); rsx! {
-                        div { class: "a206-row",
+                        div { class: "fc-cluster",
                             span { "{show_time(run.at, &zone)}" }
                             Badge { tone, "{label}" }
-                            if let Some(ended) = run.ended { span { class: "a206-muted", "took {format_interval(ended.saturating_sub(run.at))}" } }
+                            if let Some(ended) = run.ended { span { class: "fc-u-text-muted", "took {format_interval(ended.saturating_sub(run.at))}" } }
                             if let Some(posted) = &run.delivery { { let (tone, label) = delivery(posted); rsx! { Badge { tone, "{label}" } } } }
                         }
                     } }
@@ -557,7 +557,7 @@ fn AddJob() -> Element {
     let arg_error = job_kind.as_ref().err().map(ToString::to_string);
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "Schedule a message" } CardSubtitle { "The gateway checks the schedule and the conversation when you add it." } }
-        CardBody { div { class: "a206-grid",
+        CardBody { div { class: "fc-grid-auto",
             Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "Morning summary" } }
             Field { label: rsx! { "Conversation" }, Select { label: name!("Conversation to message"), value: ReadSignal::from(thread), placeholder: "Choose a conversation", options: conversations, onchange: move |id: String| thread.set(Some(id)) } }
             Field { label: rsx! { "Send" }, hint: rsx! { "Triggers come from enabled extensions." }, Select { label: name!("What the job sends"), value: ReadSignal::from(sends_key), options,
@@ -568,19 +568,19 @@ fn AddJob() -> Element {
             } }
             match sends() {
                 Sends::Heartbeat => rsx! {
-                    p { class: "a206-muted", "The conversation's project needs a HEARTBEAT.md checklist, and the conversation needs permission to read the project." }
+                    p { class: "fc-u-text-muted", "The conversation's project needs a HEARTBEAT.md checklist, and the conversation needs permission to read the project." }
                 },
                 Sends::Message => rsx! {
                     Field { label: rsx! { "Message" }, Textarea { value: ReadSignal::from(text), oninput: move |v| text.set(v), rows: "3" } }
                 },
                 Sends::Trigger { spec, .. } => rsx! {
-                    p { class: "a206-muted", "{spec.description} Each run checks it with the conversation's permissions at the time; the extension also needs the permissions the trigger uses. A run that finds nothing sends nothing." }
+                    p { class: "fc-u-text-muted", "{spec.description} Each run checks it with the conversation's permissions at the time; the extension also needs the permissions the trigger uses. A run that finds nothing sends nothing." }
                     for param in spec.params.clone() {
                         ArgField { key: "{param.name}", param: param.clone(), value: inputs().get(&param.name).cloned().unwrap_or_default(),
                             oninput: move |v: String| { inputs.write().insert(param.name.clone(), v); }
                         }
                     }
-                    if let Some(error) = arg_error.clone() { p { class: "a206-muted", role: "status", "{error}" } }
+                    if let Some(error) = arg_error.clone() { p { class: "fc-u-text-muted", role: "status", "{error}" } }
                     Field { label: rsx! { "When it fires" }, hint: rsx! { "Optional. Sent before the extension's report, such as what to do about it." }, Textarea { value: ReadSignal::from(text), oninput: move |v| text.set(v), rows: "2" } }
                 },
             }
@@ -601,7 +601,7 @@ fn AddJob() -> Element {
                     Field { label: rsx! { "Time" }, hint: rsx! { "Wall-clock time in the selected time zone." }, Input { aria_label: "Repeat time", r#type: InputType::Time, step: "60", value: ReadSignal::from(calendar_time), oninput: move |v| calendar_time.set(v) } }
                     if kind() == Kind::Weekly {
                         fieldset { legend { "Days of the week" }
-                            div { class: "a206-row", for (day, label) in WEEKDAYS { WeekdayChoice { key: "{day}", day, label, days: weekdays } } }
+                            div { class: "fc-cluster", for (day, label) in WEEKDAYS { WeekdayChoice { key: "{day}", day, label, days: weekdays } } }
                         }
                         if weekdays.read().is_empty() { p { role: "status", "Choose at least one day." } }
                     }
@@ -641,7 +641,7 @@ fn ArgField(param: ParamSpec, value: String, oninput: EventHandler<String>) -> E
             } },
             ParamKind::Integer | ParamKind::Number => rsx! { Input { r#type: InputType::Number, step: if param.kind == ParamKind::Integer { "1" } else { "any" }, value: ReadSignal::from(value), oninput: move |v| oninput.call(v) } },
             ParamKind::String => rsx! { Input { value: ReadSignal::from(value), oninput: move |v| oninput.call(v) } },
-            ParamKind::Array | ParamKind::Object => rsx! { p { class: "a206-muted", "This trigger needs a structured argument. Use agent206 schedule add --trigger to configure it." } },
+            ParamKind::Array | ParamKind::Object => rsx! { p { class: "fc-u-text-muted", "This trigger needs a structured argument. Use agent206 schedule add --trigger to configure it." } },
         }
     } }
 }

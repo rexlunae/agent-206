@@ -19,6 +19,8 @@ pub enum ServiceError {
     Store(#[from] crate::store::StoreError),
     #[error("could not publish the gateway socket")]
     Socket(#[source] std::io::Error),
+    #[error(transparent)]
+    SocketPath(#[from] SocketPathError),
     #[error("could not accept a gateway client")]
     Accept(#[source] std::io::Error),
     #[error("could not prepare the gateway log")]
@@ -55,6 +57,7 @@ impl crate::error::Classified for ServiceError {
             Self::StdinMode(_) => ErrorKind::Internal,
             Self::Lock(_)
             | Self::Socket(_)
+            | Self::SocketPath(_)
             | Self::Accept(_)
             | Self::Log(_)
             | Self::Spawn(_)
@@ -119,11 +122,30 @@ pub(crate) async fn lifecycle_guard(root: &Path) -> Result<crate::store::Held> {
     }
 }
 #[cfg(unix)]
+pub(crate) fn validate_socket_path(path: &Path) -> std::result::Result<(), SocketPathError> {
+    nix::sys::socket::UnixAddr::new(path)
+        .map(|_| ())
+        .map_err(|error| match error {
+            nix::errno::Errno::ENAMETOOLONG => SocketPathError::TooLong,
+            error => SocketPathError::Invalid(error.into()),
+        })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SocketPathError {
+    #[error("Unix socket path is too long; shorten the profile's --data-dir path")]
+    TooLong,
+    #[error("invalid Unix socket path")]
+    Invalid(#[source] std::io::Error),
+}
+#[cfg(unix)]
 pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
     let lifecycle = lifecycle_guard(root).await?;
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
+    let path = root.join("gateway.sock");
+    validate_socket_path(&path).map_err(ServiceError::SocketPath)?;
     let gateway = crate::gateway::Gateway::open(root)?;
     // Repeat under the acquired store lock: an automatic starter can race stop.
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
@@ -138,7 +160,6 @@ pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
         let gateway = gateway.clone();
         async move { gateway.supervise_schedule().await }
     });
-    let path = root.join("gateway.sock");
     if path.exists() {
         std::fs::remove_file(&path).map_err(ServiceError::Socket)?;
     }
@@ -224,6 +245,7 @@ pub async fn connect(root: &Path, start: bool, explicit: bool) -> Result<tokio::
         start && (explicit || !is_stopped(root)),
         ServiceError::NotRunning,
     )?;
+    validate_socket_path(&path).map_err(ServiceError::SocketPath)?;
     // Concurrent starters are serialized by the store's advisory lock.
     let log_dir = root.to_owned();
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -379,6 +401,23 @@ pub async fn refresh_catalogs(gateway: crate::gateway::Gateway) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_validation_matches_the_platform_boundary() {
+        let invalid_len = (1..=4096)
+            .find(|len| {
+                nix::sys::socket::UnixAddr::new(Path::new(&format!("/{}", "s".repeat(*len))))
+                    .is_err()
+            })
+            .expect("Unix socket paths have a finite platform limit");
+        let valid = Path::new(&format!("/{}", "s".repeat(invalid_len - 1))).to_path_buf();
+        let too_long = Path::new(&format!("/{}", "s".repeat(invalid_len))).to_path_buf();
+
+        assert!(validate_socket_path(&valid).is_ok());
+        let error = validate_socket_path(&too_long).unwrap_err();
+        assert!(error.to_string().contains("shorten the profile"));
+    }
+
     #[test]
     fn offline_stop_is_serialized_with_startup_ownership() {
         let directory = tempfile::tempdir().unwrap();
@@ -423,5 +462,16 @@ mod tests {
         assert!(result.is_err());
         assert!(is_stopped(&root));
         assert!(!root.join("gateway.sock").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_start_reports_long_socket_path_before_preparing_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("p".repeat(256));
+        let error = connect(&root, true, false).await.unwrap_err();
+
+        assert!(error.to_string().contains("shorten the profile"));
+        assert!(!root.join("gateway.log").exists());
     }
 }

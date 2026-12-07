@@ -157,7 +157,7 @@ pub fn Activity() -> Element {
             ErrorNotice { report, title: "Could not read activity".to_string() }
         }
         if !loaded() {
-            p { class: "a206-muted", role: "status", "Reading activity…" }
+            p { class: "fc-u-text-muted", role: "status", "Reading activity…" }
         } else if current.events.is_empty() && failure().is_none() {
             EmptyState { title: rsx! { "Nothing yet" }, icon: rsx! { Icon { name: IconName::Clock } },
                 body: rsx! { "Approvals, questions, downloads and configuration changes appear here as they happen." } }
@@ -166,7 +166,7 @@ pub fn Activity() -> Element {
             if current.more {
                 Button { variant: ButtonVariant::Secondary, busy: loading_older(), onclick: older, "Show older activity" }
             } else if !current.events.is_empty() {
-                p { class: "a206-muted", "This is the start of the retained log." }
+                p { class: "fc-u-text-muted", "This is the start of the retained log." }
             }
         }
     } }
@@ -325,6 +325,38 @@ fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
             (
                 IconName::Folder,
                 (format!("Project {name} changed"), Some(Route::Projects {})),
+            )
+        }
+        EventKind::GoalChanged { project, goal } => {
+            let title = snapshot
+                .goals
+                .iter()
+                .find(|entry| entry.id == *goal)
+                .map_or("A removed goal", |entry| entry.title.as_str());
+            (
+                IconName::Check,
+                (
+                    format!("Goal {title} changed"),
+                    Some(Route::Work {
+                        project: Some(*project),
+                    }),
+                ),
+            )
+        }
+        EventKind::WorkItemChanged { project, item } => {
+            let title = snapshot
+                .work_items
+                .iter()
+                .find(|entry| entry.id == *item)
+                .map_or("A removed work item", |entry| entry.title.as_str());
+            (
+                IconName::Edit,
+                (
+                    format!("Work item {title} changed"),
+                    Some(Route::Work {
+                        project: Some(*project),
+                    }),
+                ),
             )
         }
         EventKind::MessengerChanged { name } => (

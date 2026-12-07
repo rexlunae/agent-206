@@ -91,3 +91,9 @@ fn an_unexpected_reply_is_a_protocol_failure_rather_than_an_empty_listing() {
         AgentProfiles::default()
     );
 }
+
+#[test]
+fn a_profile_mode_can_be_cleared_after_selecting_a_fixed_mode() {
+    assert_eq!(profile_mode(Mode::Review.label()), Some(Mode::Review));
+    assert_eq!(profile_mode(""), None);
+}

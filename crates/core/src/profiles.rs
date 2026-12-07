@@ -49,6 +49,19 @@ pub struct AgentProfile {
     pub digest: String,
 }
 
+/// User-authored profile fields, without gateway-computed identity metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentProfileDraft {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub mode: Option<Mode>,
+    pub model: Option<String>,
+    pub connection: Option<String>,
+    pub capabilities: Option<BTreeSet<Capability>>,
+    pub instructions: String,
+}
+
 impl AgentProfile {
     /// Whether `key` is the model this profile names, on the connection it
     /// names; any model is when it names none.

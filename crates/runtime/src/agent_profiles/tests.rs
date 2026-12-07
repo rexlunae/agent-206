@@ -16,6 +16,18 @@ fn provider(id: Id, label: &str) -> ProviderConfig {
         api: Default::default(),
     }
 }
+fn draft(id: &str, name: &str) -> AgentProfileDraft {
+    AgentProfileDraft {
+        id: id.into(),
+        name: name.into(),
+        description: None,
+        mode: Some(Mode::Plan),
+        model: None,
+        connection: None,
+        capabilities: Some([Capability::ReadWorkspace].into()),
+        instructions: "Review safely.".into(),
+    }
+}
 
 #[test]
 fn a_profile_reads_its_fields_and_refuses_what_it_cannot_use() {
@@ -206,4 +218,121 @@ fn a_directory_lists_usable_profiles_beside_the_files_it_could_not_use() {
         find(dir.path(), "broken"),
         Err(ProfileError::Unusable(_, _))
     ));
+}
+
+#[test]
+fn profile_saves_create_and_update_only_the_reviewed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent-profiles");
+    let created = save(&dir, draft("reviewer", "Reviewer"), None).unwrap();
+    assert_eq!(find(&dir, "reviewer").unwrap(), created);
+
+    let updated = save(
+        &dir,
+        draft("reviewer", "Careful reviewer"),
+        Some(&created.digest),
+    )
+    .unwrap();
+    assert_eq!(updated.name, "Careful reviewer");
+    assert_ne!(updated.digest, created.digest);
+    assert!(matches!(
+        save(&dir, draft("reviewer", "Overwritten"), None),
+        Err(ProfileError::Conflict)
+    ));
+    assert!(matches!(
+        save(&dir, draft("reviewer", "Stale edit"), Some(&created.digest)),
+        Err(ProfileError::Conflict)
+    ));
+    assert_eq!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| { entry.unwrap().file_name().to_string_lossy().into_owned() })
+            .collect::<Vec<_>>(),
+        ["reviewer.toml".to_owned()]
+    );
+    assert_eq!(find(&dir, "reviewer").unwrap(), updated);
+}
+
+#[test]
+fn concurrent_profile_updates_cannot_both_replace_the_reviewed_version() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent-profiles");
+    let original = save(&dir, draft("reviewer", "Reviewer"), None).unwrap();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let workers = ["First edit", "Second edit"].map(|name| {
+        let dir = dir.clone();
+        let digest = original.digest.clone();
+        let barrier = barrier.clone();
+        std::thread::spawn(move || {
+            barrier.wait();
+            save(&dir, draft("reviewer", name), Some(&digest))
+        })
+    });
+    barrier.wait();
+    let results = workers.map(|worker| worker.join().unwrap());
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| matches!(result, Err(ProfileError::Conflict)))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        find(&dir, "reviewer").unwrap().name.as_str(),
+        "First edit" | "Second edit"
+    ));
+}
+
+#[test]
+fn profile_saves_validate_before_writing_and_respect_the_directory_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent-profiles");
+    assert!(matches!(
+        save(&dir, draft("Upper", "Invalid"), None),
+        Err(ProfileError::Id)
+    ));
+    let mut invalid = draft("reviewer", "Invalid");
+    invalid.instructions = "x".repeat(MAX_INSTRUCTIONS + 1);
+    assert!(matches!(
+        save(&dir, invalid, None),
+        Err(ProfileError::Instructions)
+    ));
+    let mut invalid = draft("reviewer", "Invalid");
+    invalid.connection = Some("unpaired".into());
+    assert!(matches!(
+        save(&dir, invalid, None),
+        Err(ProfileError::ConnectionWithoutModel)
+    ));
+    assert!(matches!(
+        write_file(
+            &dir,
+            "large",
+            &vec![0; MAX_FILE as usize + 1],
+            None,
+            MAX_PROFILES
+        ),
+        Err(ProfileError::TooLarge)
+    ));
+    assert!(!dir.exists());
+
+    write_file(&dir, "first", b"first", None, 1).unwrap();
+    assert!(matches!(
+        write_file(&dir, "second", b"second", None, 1),
+        Err(ProfileError::TooMany { limit: 1 })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_saves_refuse_a_symlinked_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let dir = root.path().join("agent-profiles");
+    std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+    assert!(matches!(
+        save(&dir, draft("reviewer", "Reviewer"), None),
+        Err(ProfileError::NotDirectory)
+    ));
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 }

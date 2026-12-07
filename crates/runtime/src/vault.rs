@@ -21,6 +21,8 @@ pub enum VaultError {
     VersionMismatch(#[source] a206_broker::ClientError),
     #[error("could not prepare the vault directory")]
     Directory(#[source] std::io::Error),
+    #[error(transparent)]
+    SocketPath(#[from] crate::service::SocketPathError),
     #[error("could not open the vault broker log")]
     Log(#[source] std::io::Error),
     #[error("could not locate the agent206 executable")]
@@ -75,6 +77,7 @@ impl crate::error::Classified for VaultError {
             Self::Gateway(error) => return crate::error::classify(error),
             // The cause (I/O, frame or the gateway's own report) knows the kind.
             Self::Directory(_)
+            | Self::SocketPath(_)
             | Self::Log(_)
             | Self::Spawn(_)
             | Self::GatewayChannel(_)
@@ -126,6 +129,8 @@ mod imp {
             // Not running yet: start it below. Startup failure is reported instead.
             Err(_) => {}
         }
+        crate::service::validate_socket_path(&a206_broker::socket_path(root))
+            .map_err(VaultError::SocketPath)?;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let dir = root.join("vault");
         std::fs::create_dir_all(&dir)
@@ -508,5 +513,19 @@ mod tests {
         // Nothing was spawned or prepared for one.
         assert!(!a206_broker::socket_path(root.path()).exists());
         assert!(!root.path().join("vault").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn automatic_start_reports_long_socket_path_before_preparing_logs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("p".repeat(256));
+        let error = match connect(&root).await {
+            Ok(_) => panic!("a long socket path should not start a broker"),
+            Err(error) => error,
+        };
+
+        assert!(error.to_string().contains("shorten the profile"));
+        assert!(!root.join("vault").exists());
     }
 }

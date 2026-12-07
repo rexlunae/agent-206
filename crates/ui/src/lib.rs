@@ -12,7 +12,9 @@ mod health;
 mod imports;
 mod inbox;
 mod mcp;
+mod memory;
 mod messengers;
+mod operations;
 mod pages;
 mod palette;
 mod profiles;
@@ -164,6 +166,8 @@ pub(crate) fn empty_snapshot() -> Snapshot {
         mcp_servers: vec![],
         jobs: vec![],
         extension_proposals: vec![],
+        goals: vec![],
+        work_items: vec![],
     }
 }
 /// Send a command; a gateway-reported failure arrives as `Err` with its causes.
@@ -758,7 +762,7 @@ fn Header(palette: Signal<bool>, navigable: bool) -> Element {
     let route = use_route::<Route>();
     rsx! { header { class: "a206-topbar",
         div { class: "a206-brand", img { src: asset!("/assets/agent206.svg"), alt: "", width: "34", height: "34" } "Agent 206" }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             IconButton { icon: IconName::ArrowStart, label: name!("Go back"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: if state.navigator.can_go_back() { Availability::Enabled } else { Availability::Disabled },
                 onclick: move |_| state.navigator.go_back() }
@@ -787,14 +791,14 @@ fn Sidebar() -> Element {
     rsx! { NavSidebar { class: "a206-sidebar", label: name!("Workspace navigation"), title: rsx! { "Workspace" }, collapsible: false,
         div { class: "a206-nav-group",
             for item in primary {
-                LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}"
+                LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}"
                     if item == (Route::Inbox {}) && waiting > 0 { Badge { tone: BadgeTone::Warning, "{waiting}" } }
                 }
             }
         }
         div { class: "a206-nav-group",
             NavHeading { "Conversations" }
-            if snapshot.threads.is_empty() { p { class: "a206-muted", "No conversations" } }
+            if snapshot.threads.is_empty() { p { class: "fc-u-text-muted", "No conversations" } }
             for thread in snapshot.threads.iter().rev().take(12) {
                 { let id = thread.id; rsx! {
                     LinkButton { key: "{id}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if matches!(route, Route::Chat { id: current, .. } if current == id) { "a206-nav-active" } else { "" }, href: Route::Chat { id, split: None, message: None }.to_string(),
@@ -809,13 +813,13 @@ fn Sidebar() -> Element {
         div { class: "a206-nav-group",
             NavHeading { "Workbench" }
             for item in workbench {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
             }
         }
         div { class: "a206-sidebar-footer a206-nav-group",
             NavHeading { "Control center" }
             for item in control {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if route == item { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if item.is_current(&route) { "a206-nav-active" } else { "" }, href: item.to_string(), Icon { name: item.icon(), size: IconSize::Sm } "{item.label()}" }
             }
         }
     } }
@@ -830,9 +834,9 @@ pub(crate) fn PageFrame(
 ) -> Element {
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
         header {
-            p { class: "a206-eyebrow", "{kicker}" }
+            p { class: "fc-u-overline fc-u-text-muted", "{kicker}" }
             div { class: "a206-page-heading", PageIcon { name: icon } h1 { "{title}" } }
-            p { class: "a206-muted", "{description}" }
+            p { class: "fc-u-text-muted", "{description}" }
         }
         {children}
     } } }

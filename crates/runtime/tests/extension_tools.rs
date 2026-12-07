@@ -84,20 +84,20 @@ const TESTS: &[(&str, Test)] = &[
     ),
 ];
 
-fn main() {
+fn main() -> std::process::ExitCode {
     if let Some(result) = a206_sandbox::dispatch() {
-        result.expect("sandbox helper could not report to the gateway");
-        return;
+        return result.expect("sandbox helper could not report to the gateway");
     }
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "extension-worker") {
-        return worker(&args);
+        worker(&args);
+        return std::process::ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--list") {
         for (name, _) in TESTS {
             println!("{name}: test");
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
     let filter = args.iter().skip(1).find(|a| !a.starts_with('-'));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -116,6 +116,7 @@ fn main() {
         ran += 1;
     }
     println!("test result: ok. {ran} passed");
+    std::process::ExitCode::SUCCESS
 }
 
 fn worker(args: &[String]) {
