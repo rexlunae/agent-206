@@ -27,6 +27,8 @@ pub enum QueueError {
     MultiLine(&'static str),
     #[error("`{0}` is longer than {MAX_FIELD} bytes")]
     LongField(&'static str),
+    #[error("changelog entry is longer than {0} bytes")]
+    LongEntry(usize),
     #[error("`{0}` has more than {MAX_ENTRIES} entries")]
     TooManyEntries(&'static str),
     #[error("`{0}` needs at least one entry")]
@@ -35,6 +37,10 @@ pub enum QueueError {
     Number(&'static str),
     #[error("work item {0} already exists")]
     Duplicate(String),
+    #[error("work ID space is exhausted for area `{0}`")]
+    IdExhausted(String),
+    #[error("the work queue has an invalid revision marker")]
+    InvalidRevision,
     #[error("{QUEUE} does not exist; record an item with work_record first")]
     NoQueue,
     #[error("there is no work item {0}")]
@@ -87,11 +93,13 @@ impl QueueError {
             | Self::EmptyField(_)
             | Self::MultiLine(_)
             | Self::LongField(_)
+            | Self::LongEntry(_)
             | Self::TooManyEntries(_)
             | Self::EmptyChecklist(_)
             | Self::Number(_)
             | Self::NotChangelog(_) => "invalid_argument",
             Self::Duplicate(_) => "duplicate",
+            Self::IdExhausted(_) | Self::InvalidRevision => "invalid_argument",
             Self::NoQueue | Self::NoItem(_) | Self::NoGroup { .. } | Self::NoTask { .. } => {
                 "not_found"
             }

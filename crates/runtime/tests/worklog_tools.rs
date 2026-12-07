@@ -310,7 +310,7 @@ async fn an_item_is_recorded_checked_and_closed_with_evidence() {
     );
     assert_eq!(
         std::fs::read_to_string(rig.path("CHANGELOG.md")).unwrap(),
-        format!("# Changelog\n\n## Unreleased\n\n- {entry}\n")
+        format!("# Changelog <!-- worklog-revision:1 -->\n\n## Unreleased\n\n- {entry}\n")
     );
     assert!(system.contains("Record before implementing"), "{system}");
 }

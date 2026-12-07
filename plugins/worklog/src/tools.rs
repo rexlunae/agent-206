@@ -49,7 +49,7 @@ pub fn record(host: &mut impl Host, args: &Args) -> Result<String, QueueError> {
         release_target: optional(args, "release_target")?,
         issue: optional(args, "issue")?,
     };
-    let updated = queue::record(text, &record)?;
+    let updated = queue::bump_revision(&queue::record(text, &record)?)?;
     replace(host, QUEUE, existing.as_deref(), &updated)?;
     Ok(format!("recorded {id} in {QUEUE}"))
 }
@@ -80,7 +80,7 @@ pub fn check(host: &mut impl Host, args: &Args) -> Result<String, QueueError> {
     let text = existing_queue(host)?;
     let updated = queue::check(&text, id, group, number, optional(args, "result")?)?;
     replace(host, QUEUE, Some(&text), &updated)?;
-    let summary = queue::list(queue::show(&updated, id)?, false);
+    let summary = queue::summary_for(&updated, id)?;
     Ok(format!("checked it.\n{summary}"))
 }
 
@@ -115,6 +115,7 @@ pub fn changelog_add(host: &mut impl Host, args: &Args) -> Result<String, QueueE
         required(args, "text")?,
         optional(args, "category")?,
     )?;
+    let updated = queue::bump_revision(&updated)?;
     replace(host, path, existing.as_deref(), &updated)?;
     Ok(format!("added to the Unreleased section of {path}"))
 }

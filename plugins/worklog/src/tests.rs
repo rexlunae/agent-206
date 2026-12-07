@@ -137,7 +137,10 @@ fn the_first_record_creates_the_queue_in_literate_ai_shape() {
     assert!(out.contains("API-001"), "{out}");
     assert!(fake.directories.contains("docs/roadmap"));
     let text = fake.text(queue::QUEUE);
-    assert!(text.starts_with("# Active work\n"), "{text}");
+    assert!(
+        text.starts_with("# Active work <!-- worklog-revision:1 -->\n"),
+        "{text}"
+    );
     let expected = format!("### [ ] API-001 — {}\n\n- **Priority:** P1\n", item.title);
     assert!(text.contains(&expected), "{text}");
     assert!(text.contains("- **Depends on:** none\n- **Implementation:**\n"));
@@ -219,7 +222,7 @@ fn a_record_goes_under_its_priority_section() {
     let c = text.find("### [ ] C-001").unwrap();
     assert!(text.find("### [ ] A-001").unwrap() < c);
     assert!(c < text.find("## P1").unwrap(), "{text}");
-    assert!(text.contains("- **Depends on:** A-001, B-001\n"));
+    assert!(text.contains("- **Depends on:** A\\-001, B\\-001\n"));
     assert!(text.contains("- **GitHub issue:** [#42](https://github.com/o/r/issues/42)\n"));
 }
 
@@ -307,7 +310,13 @@ fn evidence_is_checked_only_with_its_result_and_closing_needs_every_box() {
     assert!(out.contains("open again"), "{out}");
     let text = fake.text(queue::QUEUE);
     assert!(text.contains("### [~] API-001"), "{text}");
-    assert!(text.ends_with(&format!("  - [ ] {follow_up}\n")), "{text}");
+    assert!(
+        text.ends_with(&format!(
+            "  - [ ] {}\n",
+            queue::escape_inline_markdown(&follow_up)
+        )),
+        "{text}"
+    );
 }
 
 #[test]
@@ -325,13 +334,93 @@ fn adding_to_a_missing_group_creates_it_inside_the_item() {
 }
 
 #[test]
+fn adding_a_task_keeps_the_previous_tasks_continuation_attached() {
+    let text = "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] smoke test\n    output:\n    ```text\n    passed\n    ```\n\n### [ ] B-001 — b\n";
+    let (updated, _) = queue::add(text, "A-001", "Evidence", "follow-up").unwrap();
+    let proof = updated.find("passed\n    ```").unwrap();
+    let follow_up = updated.find("  - [ ] follow\\-up").unwrap();
+    assert!(proof < follow_up, "{updated}");
+    assert!(
+        follow_up < updated.find("### [ ] B-001").unwrap(),
+        "{updated}"
+    );
+}
+
+#[test]
+fn recording_after_an_unclosed_fence_keeps_the_item_visible() {
+    let text = "# Q\n\n### [ ] A-001 — a\n```markdown\nexample";
+    let mut fake = Fake::default().file(queue::QUEUE, text);
+    record(&mut fake, &record_args(&item("B-001"))).unwrap();
+    let updated = fake.text(queue::QUEUE);
+    assert!(
+        updated.contains("example\n```\n\n### [ ] B-001"),
+        "{updated}"
+    );
+    assert_eq!(
+        queue::items(updated)
+            .iter()
+            .map(|item| item.id)
+            .collect::<Vec<_>>(),
+        ["A-001", "B-001"]
+    );
+}
+
+#[test]
+fn work_queue_fields_escape_markdown_and_generated_lines_stay_bounded() {
+    let mut fake = Fake::default();
+    let mut args = record_args(&item("API-001"));
+    args.insert("title".into(), Value::Str("**heading**".into()));
+    args.insert("owner".into(), Value::Str("[owner](url)".into()));
+    args.insert("implementation".into(), Value::Str("-\n**task**".into()));
+    record(&mut fake, &args).unwrap();
+    let text = fake.text(queue::QUEUE);
+    assert!(text.contains("\\*\\*heading\\*\\*"), "{text}");
+    assert!(text.contains("\\[owner\\]\\(url\\)"), "{text}");
+    assert!(text.contains("\\*\\*task\\*\\*"), "{text}");
+    assert_eq!(queue::items(text).len(), 1);
+
+    let mut args = record_args(&item("API-003"));
+    args.insert(
+        "issue".into(),
+        Value::Str("https://mygithub.com/o/r/issues/42".into()),
+    );
+    record(&mut fake, &args).unwrap();
+    let text = fake.text(queue::QUEUE);
+    assert!(
+        text.contains("- **Issue:** https\\:\\/\\/mygithub\\.com\\/o\\/r\\/issues\\/42"),
+        "{text}"
+    );
+    assert!(!text.contains("**GitHub issue:**"), "{text}");
+
+    let dependencies = (0..queue::MAX_ENTRIES)
+        .map(|index| format!("{}-{index}", "A".repeat(queue::MAX_FIELD - 10)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut args = record_args(&item("API-002"));
+    args.insert("depends_on".into(), Value::Str(dependencies));
+    assert!(matches!(
+        record(&mut fake, &args),
+        Err(QueueError::LongField("depends_on"))
+    ));
+}
+
+#[test]
+fn next_id_refuses_to_overflow_the_area_number() {
+    let text = "### [ ] API-4294967295 — last\n";
+    assert!(matches!(
+        queue::next_id(text, "API"),
+        Err(QueueError::IdExhausted(area)) if area == "API"
+    ));
+}
+
+#[test]
 fn a_change_made_meanwhile_is_not_overwritten() {
     struct Racing(Fake);
     impl Host for Racing {
         fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostFailure> {
             let read = self.0.read_file(path);
-            // Someone edits the middle of the queue between read and write.
-            let changed = self.0.text(path).replacen("Owner", &unique("Owner "), 1);
+            // Someone edits the first line between read and write.
+            let changed = self.0.text(path).replacen('#', "# concurrent", 1);
             self.0.files.insert(path.into(), changed);
             read
         }
@@ -357,6 +446,95 @@ fn a_change_made_meanwhile_is_not_overwritten() {
     let refused = record(&mut host, &record_args(&item("API-002"))).unwrap_err();
     assert_eq!(code(refused), "conflict");
     assert_eq!(host.0.edits, 0);
+
+    let mut seed = Fake::default();
+    record(&mut seed, &record_args(&item("API-001"))).unwrap();
+    let mut host = Racing(seed);
+    let refused = add(
+        &mut host,
+        &args(&[
+            ("id", "API-001"),
+            ("section", "evidence"),
+            ("text", "follow-up"),
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(code(refused), "conflict");
+
+    let mut seed = Fake::default();
+    record(&mut seed, &record_args(&item("API-001"))).unwrap();
+    let mut host = Racing(seed);
+    let check_args = with_number(
+        args(&[
+            ("id", "API-001"),
+            ("section", "evidence"),
+            ("result", "passed"),
+        ]),
+        1,
+    );
+    let refused = check(&mut host, &check_args).unwrap_err();
+    assert_eq!(code(refused), "conflict");
+
+    let seed = Fake::default().file("CHANGELOG.md", "# Changelog\n");
+    let mut host = Racing(seed);
+    let refused = changelog_add(&mut host, &args(&[("text", "entry")])).unwrap_err();
+    assert_eq!(code(refused), "conflict");
+}
+
+#[test]
+fn concurrent_area_records_conflict_instead_of_creating_duplicate_ids() {
+    struct RacingRecord {
+        inner: Fake,
+        concurrent: Option<Args>,
+    }
+    impl Host for RacingRecord {
+        fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostFailure> {
+            let read = self.inner.read_file(path);
+            if path == queue::QUEUE
+                && let Some(args) = self.concurrent.take()
+            {
+                record(&mut self.inner, &args).unwrap();
+            }
+            read
+        }
+        fn create_directory(&mut self, path: &str) -> Result<(), HostFailure> {
+            self.inner.create_directory(path)
+        }
+        fn write_file(
+            &mut self,
+            path: &str,
+            contents: &[u8],
+            overwrite: bool,
+        ) -> Result<(), HostFailure> {
+            self.inner.write_file(path, contents, overwrite)
+        }
+        fn edit_file(&mut self, path: &str, old: &str, new: &str) -> Result<(), HostFailure> {
+            self.inner.edit_file(path, old, new)
+        }
+    }
+
+    fn area_args() -> Args {
+        let mut args = record_args(&item("unused"));
+        args.remove("id");
+        args.insert("area".into(), Value::Str("API".into()));
+        args
+    }
+
+    let mut inner = Fake::default();
+    record(&mut inner, &record_args(&item("API-001"))).unwrap();
+    let mut host = RacingRecord {
+        inner,
+        concurrent: Some(area_args()),
+    };
+    assert_eq!(
+        code(record(&mut host, &area_args()).unwrap_err()),
+        "conflict"
+    );
+    let ids: Vec<_> = queue::items(host.inner.text(queue::QUEUE))
+        .iter()
+        .map(|item| item.id)
+        .collect();
+    assert_eq!(ids, ["API-001", "API-002"]);
 }
 
 #[test]
@@ -449,7 +627,7 @@ fn an_empty_changelog_is_refused_rather_than_overwritten() {
     changelog_add(&mut fake, &args(&[("text", "t")])).unwrap();
     assert_eq!(
         fake.text("CHANGELOG.md"),
-        "# Changelog\n\n## Unreleased\n\n- t\n"
+        "# Changelog <!-- worklog-revision:1 -->\n\n## Unreleased\n\n- t\n"
     );
 }
 
@@ -476,7 +654,7 @@ fn changelog_entries_join_unreleased_in_its_existing_style() {
     changelog_add(&mut fake, &args(&[("text", &entry)])).unwrap();
     assert_eq!(
         fake.text("CHANGELOG.md"),
-        format!("# Changelog\n\n## Unreleased\n\n- {entry}\n")
+        format!("# Changelog <!-- worklog-revision:1 -->\n\n## Unreleased\n\n- {entry}\n")
     );
 
     // Blank-separated entries, as Literate AI writes them.
@@ -501,6 +679,40 @@ fn changelog_entries_join_unreleased_in_its_existing_style() {
         changelog::add(Some("# Changelog\n\n## 1.0.0\n\n- old\n"), "new", None).unwrap(),
         "# Changelog\n\n## Unreleased\n\n- new\n\n## 1.0.0\n\n- old\n"
     );
+}
+
+#[test]
+fn changelog_preserves_line_endings_and_does_not_match_noncanonical_headings() {
+    let adjacent = "# Changelog\r\n\r\n## Unreleased\r\n\r\n- one\r\n- two\r\n";
+    let added = changelog::add(Some(adjacent), "three", None).unwrap();
+    assert!(added.contains("- two\r\n- three\r\n"), "{added:?}");
+    assert!(!added.replace("\r\n", "").contains('\n'), "{added:?}");
+
+    let blank_separated = "# Changelog\r\n\r\n## Unreleased\r\n\r\n- one\r\n\r\n- two\r\n";
+    let added = changelog::add(Some(blank_separated), "three", None).unwrap();
+    assert!(added.contains("- two\r\n\r\n- three\r\n"), "{added:?}");
+    assert!(!added.replace("\r\n", "").contains('\n'), "{added:?}");
+
+    let noncanonical = "# Changelog\n\n## Unreleased Notes\n\n- old\n";
+    let added = changelog::add(Some(noncanonical), "new", None).unwrap();
+    assert!(
+        added.contains("## Unreleased\n\n- new\n\n## Unreleased Notes"),
+        "{added}"
+    );
+}
+
+#[test]
+fn changelog_closes_trailing_fences_and_limits_normalized_entry_size() {
+    let existing = "# Changelog\n\n## Unreleased\n\n```text\nexample";
+    let added = changelog::add(Some(existing), "visible", None).unwrap();
+    assert!(added.contains("example\n```\n\n- visible\n"), "{added}");
+
+    let padded = format!("short\n{}", " \n".repeat(changelog::MAX_ENTRY));
+    assert!(changelog::add(None, &padded, None).is_ok());
+    assert!(matches!(
+        changelog::add(None, &"x".repeat(changelog::MAX_ENTRY + 1), None),
+        Err(QueueError::LongEntry(limit)) if limit == changelog::MAX_ENTRY
+    ));
 }
 
 #[test]

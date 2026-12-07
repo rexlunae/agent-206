@@ -141,6 +141,43 @@ pub(crate) fn lines(text: &str) -> Vec<(usize, &str, bool)> {
     out
 }
 
+pub(crate) fn close_unfinished_fence(text: &str) -> String {
+    let mut open = None;
+    for (_, line, inside) in lines(text) {
+        match (open, fence(line), inside) {
+            (None, Some((mark, length)), true) => open = Some((mark, length)),
+            (Some((mark, length)), Some((closing, run)), true)
+                if mark == closing
+                    && run >= length
+                    && line.trim_start()[run..].trim().is_empty() =>
+            {
+                open = None;
+            }
+            _ => {}
+        }
+    }
+    let Some((mark, length)) = open else {
+        return text.to_string();
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let content = text.trim_end_matches(['\r', '\n']);
+    format!(
+        "{content}{newline}{}{newline}",
+        char::from(mark).to_string().repeat(length)
+    )
+}
+
+pub(crate) fn escape_inline_markdown(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii_punctuation() {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 /// The level of a Markdown ATX heading line, if it is one.
 fn heading_level(line: &str) -> Option<usize> {
     let level = line.bytes().take_while(|b| *b == b'#').count();
@@ -179,6 +216,11 @@ pub fn items(text: &str) -> Vec<Item<'_>> {
         }
         let Some(item) = open.as_mut() else { continue };
         if fenced {
+            if !group.is_empty()
+                && let Some(last) = item.groups.iter_mut().rev().find(|(g, _)| *g == group)
+            {
+                last.1 = start + line.len();
+            }
             continue;
         }
         if let Some(label) = line
@@ -189,6 +231,12 @@ pub fn items(text: &str) -> Vec<Item<'_>> {
             item.groups.push((label.clone(), start + line.len()));
             group = label;
             continue;
+        }
+        if !line.trim().is_empty()
+            && !group.is_empty()
+            && let Some(last) = item.groups.iter_mut().rev().find(|(g, _)| *g == group)
+        {
+            last.1 = start + line.len();
         }
         let indent = line.len() - line.trim_start().len();
         let body = line.trim_start();
@@ -338,11 +386,52 @@ pub fn next_id(text: &str, area: &str) -> Result<String, QueueError> {
         .filter_map(|item| item.id.strip_prefix(&prefix)?.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
-    let id = format!("{prefix}{:03}", highest + 1);
+    let next = highest
+        .checked_add(1)
+        .ok_or_else(|| QueueError::IdExhausted(area.into()))?;
+    let id = format!("{prefix}{next:03}");
     if !valid_id(&id) {
         return Err(QueueError::InvalidArea(area.into()));
     }
     Ok(id)
+}
+
+const REVISION_MARKER: &str = " <!-- worklog-revision:";
+
+pub(crate) fn bump_revision(text: &str) -> Result<String, QueueError> {
+    let line_end = text.find('\n').unwrap_or(text.len());
+    let content_end = if line_end > 0 && text.as_bytes()[line_end - 1] == b'\r' {
+        line_end - 1
+    } else {
+        line_end
+    };
+    let line = &text[..content_end];
+    let (heading, revision) = match line.rsplit_once(REVISION_MARKER) {
+        Some((heading, revision)) => (
+            heading,
+            revision
+                .strip_suffix(" -->")
+                .and_then(|revision| revision.parse::<u64>().ok())
+                .ok_or(QueueError::InvalidRevision)?,
+        ),
+        None => (line, 0),
+    };
+    let revision = revision.checked_add(1).ok_or(QueueError::InvalidRevision)?;
+    let mut updated = String::with_capacity(text.len() + 40);
+    updated.push_str(heading);
+    updated.push_str(REVISION_MARKER);
+    updated.push_str(&revision.to_string());
+    updated.push_str(" -->");
+    updated.push_str(&text[content_end..]);
+    Ok(updated)
+}
+
+fn field_line(field: &'static str, label: &str, value: &str) -> Result<String, QueueError> {
+    let line = format!("- **{label}:** {}", escape_inline_markdown(value));
+    if line.len() > MAX_FIELD {
+        return Err(QueueError::LongField(field));
+    }
+    Ok(line)
 }
 
 /// The queue with `record` added: at the end of the `## <priority>`
@@ -355,6 +444,7 @@ pub fn record(text: &str, record: &Record<'_>) -> Result<String, QueueError> {
     if items(text).iter().any(|item| item.id == record.id) {
         return Err(QueueError::Duplicate(record.id.into()));
     }
+    let text = close_unfinished_fence(text);
     let title = line_field("title", record.title)?;
     let priority = line_field("priority", record.priority)?;
     let owner = line_field("owner", record.owner)?;
@@ -366,37 +456,67 @@ pub fn record(text: &str, record: &Record<'_>) -> Result<String, QueueError> {
     if record.evidence.is_empty() {
         return Err(QueueError::EmptyChecklist("evidence"));
     }
+    let heading = format!("### [ ] {} — {}", record.id, escape_inline_markdown(title));
+    if heading.len() > MAX_FIELD {
+        return Err(QueueError::LongField("title"));
+    }
     let mut lines = vec![
-        format!("### [ ] {} — {title}", record.id),
+        heading,
         String::new(),
-        format!("- **Priority:** {priority}"),
+        field_line("priority", "Priority", priority)?,
     ];
     if let Some(target) = record.release_target {
-        lines.push(format!(
-            "- **Release target:** {}",
-            line_field("release_target", target)?
-        ));
+        lines.push(field_line(
+            "release_target",
+            "Release target",
+            line_field("release_target", target)?,
+        )?);
     }
-    lines.push(format!("- **Owner:** {owner}"));
+    lines.push(field_line("owner", "Owner", owner)?);
     if let Some(issue) = record.issue {
-        lines.push(issue_line(line_field("issue", issue)?));
+        let line = issue_line(line_field("issue", issue)?);
+        if line.len() > MAX_FIELD {
+            return Err(QueueError::LongField("issue"));
+        }
+        lines.push(line);
     }
-    lines.push(format!("- **Direction:** {direction}"));
-    lines.push(format!("- **Conclusion:** {conclusion}"));
+    lines.push(field_line("direction", "Direction", direction)?);
+    lines.push(field_line("conclusion", "Conclusion", conclusion)?);
     let dependencies = if record.depends_on.is_empty() {
         "none".to_string()
     } else {
-        record.depends_on.join(", ")
+        record
+            .depends_on
+            .iter()
+            .map(|value| escape_inline_markdown(value))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
-    lines.push(format!("- **Depends on:** {dependencies}"));
+    let dependency_line = format!("- **Depends on:** {dependencies}");
+    if dependency_line.len() > MAX_FIELD {
+        return Err(QueueError::LongField("depends_on"));
+    }
+    lines.push(dependency_line);
     lines.push("- **Implementation:**".into());
-    lines.extend(record.implementation.iter().map(|t| format!("  - [ ] {t}")));
+    for task in &record.implementation {
+        let line = format!("  - [ ] {}", escape_inline_markdown(task));
+        if line.len() > MAX_FIELD {
+            return Err(QueueError::LongField("implementation"));
+        }
+        lines.push(line);
+    }
     lines.push("- **Evidence:**".into());
-    lines.extend(record.evidence.iter().map(|t| format!("  - [ ] {t}")));
+    for task in &record.evidence {
+        let line = format!("  - [ ] {}", escape_inline_markdown(task));
+        if line.len() > MAX_FIELD {
+            return Err(QueueError::LongField("evidence"));
+        }
+        lines.push(line);
+    }
     let block = lines.join("\n");
 
     let token = priority.split_whitespace().next().unwrap_or(priority);
-    let section = lines_of_section(text, token);
+    let section = lines_of_section(&text, token);
     Ok(match section {
         Some(end) => {
             let (before, after) = text.split_at(end);
@@ -429,21 +549,46 @@ fn lines_of_section(text: &str, name: &str) -> Option<usize> {
 
 /// The issue as Literate AI cites it: `**GitHub issue:** [#NN](url)`.
 fn issue_line(issue: &str) -> String {
-    let forge = if issue.contains("github") {
-        "GitHub issue"
-    } else if issue.contains("gitlab") {
-        "GitLab issue"
-    } else {
-        "Issue"
-    };
-    let number = issue
-        .trim_end_matches('/')
-        .rsplit_once("/issues/")
-        .map(|(_, n)| n)
-        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-    match number {
-        Some(n) if issue.starts_with("https://") => format!("- **{forge}:** [#{n}]({issue})"),
-        _ => format!("- **{forge}:** {issue}"),
+    let parsed = issue.strip_prefix("https://").and_then(|url| {
+        let (host, path) = url.split_once('/')?;
+        let parts: Vec<_> = path.split('/').collect();
+        let valid_segment = |part: &str| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        };
+        match host {
+            "github.com"
+                if parts.len() == 4
+                    && valid_segment(parts[0])
+                    && valid_segment(parts[1])
+                    && parts[2] == "issues"
+                    && !parts[3].is_empty()
+                    && parts[3].bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                Some(("GitHub issue", parts[3]))
+            }
+            "gitlab.com"
+                if parts.len() >= 5
+                    && parts[parts.len() - 3] == "-"
+                    && parts[parts.len() - 2] == "issues"
+                    && !parts[parts.len() - 1].is_empty()
+                    && parts[parts.len() - 1]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit())
+                    && parts[..parts.len() - 3]
+                        .iter()
+                        .all(|part| valid_segment(part)) =>
+            {
+                Some(("GitLab issue", parts[parts.len() - 1]))
+            }
+            _ => None,
+        }
+    });
+    match parsed {
+        Some((forge, number)) => format!("- **{forge}:** [#{number}]({issue})"),
+        None => format!("- **Issue:** {}", escape_inline_markdown(issue)),
     }
 }
 
@@ -465,10 +610,14 @@ fn progress(tasks: &[Task<'_>]) -> State {
 pub fn add(text: &str, id: &str, group: &str, task: &str) -> Result<(String, bool), QueueError> {
     let task = line_field("text", task)?;
     let group = line_field("section", group)?.to_lowercase();
-    let items = items(text);
+    let text = close_unfinished_fence(text);
+    let items = items(&text);
     let item = find(&items, id)?;
-    let line = format!("\n  - [ ] {task}");
-    let mut updated = text.to_string();
+    let line = format!("\n  - [ ] {}", escape_inline_markdown(task));
+    if line.len() > MAX_FIELD {
+        return Err(QueueError::LongField("text"));
+    }
+    let mut updated = text.clone();
     match item.groups.iter().rev().find(|(g, _)| *g == group) {
         Some(&(_, at)) => updated.insert_str(at, &line),
         None => {
@@ -503,8 +652,13 @@ pub fn check(
     number: usize,
     result: Option<&str>,
 ) -> Result<String, QueueError> {
+    if number == 0 {
+        return Err(QueueError::Number("number"));
+    }
     let group = line_field("section", group)?.to_lowercase();
-    let result = result.map(|r| line_field("result", r)).transpose()?;
+    let result = result
+        .map(|r| line_field("result", r).map(escape_inline_markdown))
+        .transpose()?;
     let items = items(text);
     let item = find(&items, id)?;
     let tasks: Vec<&Task<'_>> = item.tasks.iter().filter(|t| t.group == group).collect();
@@ -514,13 +668,11 @@ pub fn check(
             group,
         });
     }
-    let task = *tasks
-        .get(number.wrapping_sub(1))
-        .ok_or_else(|| QueueError::NoTask {
-            id: id.into(),
-            group: group.clone(),
-            count: tasks.len(),
-        })?;
+    let task = *tasks.get(number - 1).ok_or_else(|| QueueError::NoTask {
+        id: id.into(),
+        group: group.clone(),
+        count: tasks.len(),
+    })?;
     if task.state == State::Done {
         return Err(QueueError::AlreadyChecked {
             id: id.into(),
@@ -534,7 +686,11 @@ pub fn check(
     let mut updated = text.to_string();
     // Insert after the line first, so the mark's offset stays valid.
     if let Some(result) = result {
-        updated.insert_str(task.line_end, &format!(" — {result}"));
+        let line = format!(" — {result}");
+        if line.len() > MAX_FIELD {
+            return Err(QueueError::LongField("result"));
+        }
+        updated.insert_str(task.line_end, &line);
     }
     set_mark(&mut updated, task.mark_at, State::Done);
     if item.state == State::Open {
@@ -579,30 +735,7 @@ pub fn list(text: &str, include_closed: bool) -> String {
             closed += 1;
             continue;
         }
-        let mut line = format!("[{}] {} — {}", item.state.mark(), item.id, item.title);
-        let mut groups: Vec<&str> = Vec::new();
-        for task in &item.tasks {
-            if !groups.contains(&task.group.as_str()) {
-                groups.push(&task.group);
-            }
-        }
-        let counts: Vec<String> = groups
-            .iter()
-            .map(|g| {
-                let all = item.tasks.iter().filter(|t| t.group == *g);
-                let done = all.clone().filter(|t| t.state == State::Done).count();
-                format!("{g} {done}/{}", all.count())
-            })
-            .collect();
-        if !counts.is_empty() {
-            line.push_str(&format!(" ({})", counts.join(", ")));
-        }
-        if item.state != State::Done
-            && let Some(next) = item.tasks.iter().find(|t| t.state != State::Done)
-        {
-            line.push_str(&format!("\n    next: {}: {}", next.group, next.text));
-        }
-        out.push(line);
+        out.push(summary(item));
     }
     if out.is_empty() {
         out.push("no open work items".into());
@@ -611,6 +744,39 @@ pub fn list(text: &str, include_closed: bool) -> String {
         out.push(format!("[{closed} closed items not shown]"));
     }
     out.join("\n")
+}
+
+fn summary(item: &Item<'_>) -> String {
+    let mut line = format!("[{}] {} — {}", item.state.mark(), item.id, item.title);
+    let mut groups: Vec<&str> = Vec::new();
+    for task in &item.tasks {
+        if !groups.contains(&task.group.as_str()) {
+            groups.push(&task.group);
+        }
+    }
+    let counts: Vec<String> = groups
+        .iter()
+        .map(|group| {
+            let all = item.tasks.iter().filter(|task| task.group == *group);
+            let done = all.clone().filter(|task| task.state == State::Done).count();
+            format!("{group} {done}/{}", all.count())
+        })
+        .collect();
+    if !counts.is_empty() {
+        line.push_str(&format!(" ({})", counts.join(", ")));
+    }
+    if item.state != State::Done
+        && let Some(next) = item.tasks.iter().find(|task| task.state != State::Done)
+    {
+        line.push_str(&format!("\n    next: {}: {}", next.group, next.text));
+    }
+    line
+}
+
+/// One line summary for a single queue item.
+pub fn summary_for(text: &str, id: &str) -> Result<String, QueueError> {
+    let items = items(text);
+    Ok(summary(find(&items, id)?))
 }
 
 /// The full Markdown of item `id`.

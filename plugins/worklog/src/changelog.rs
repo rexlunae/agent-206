@@ -1,7 +1,10 @@
 //! Adding an entry to a changelog's `## Unreleased` section, where Literate
 //! AI keeps release-visible outcomes as work items close (`litai release
 //! prepare` only promotes that section). A pure text transformation.
-use crate::{error::QueueError, queue::MAX_FIELD};
+use crate::{
+    error::QueueError,
+    queue::{self, MAX_FIELD},
+};
 
 /// The default changelog, relative to the project root.
 pub const CHANGELOG: &str = "CHANGELOG.md";
@@ -25,7 +28,7 @@ fn headings(text: &str) -> Vec<(usize, &str, Option<usize>)> {
 
 /// The entry as a Markdown list item: `- ` before its first line and two
 /// spaces before each following non-blank line.
-fn item(entry: &str) -> Result<String, QueueError> {
+fn item(entry: &str, newline: &str) -> Result<String, QueueError> {
     let lines: Vec<&str> = entry
         .lines()
         .map(str::trim)
@@ -34,24 +37,27 @@ fn item(entry: &str) -> Result<String, QueueError> {
     let Some((first, rest)) = lines.split_first() else {
         return Err(QueueError::EmptyField("text"));
     };
-    if entry.len() > MAX_ENTRY {
-        return Err(QueueError::LongField("text"));
-    }
     let first = first.strip_prefix("- ").unwrap_or(first);
     let mut out = format!("- {first}");
     for line in rest {
-        out.push_str("\n  ");
+        out.push_str(newline);
+        out.push_str("  ");
         out.push_str(line);
+    }
+    if out.len() > MAX_ENTRY {
+        return Err(QueueError::LongEntry(MAX_ENTRY));
     }
     Ok(out)
 }
 
 fn is_unreleased(line: &str) -> bool {
-    line.trim_start_matches('#')
-        .trim()
-        .trim_start_matches('[')
-        .to_lowercase()
-        .starts_with("unreleased")
+    let title = line.trim_start_matches('#').trim();
+    let title = title
+        .strip_prefix('[')
+        .and_then(|title| title.strip_suffix(']'))
+        .unwrap_or(title)
+        .trim();
+    title.eq_ignore_ascii_case("unreleased")
 }
 
 /// The changelog with `entry` added under `## Unreleased` (and under
@@ -62,17 +68,32 @@ pub fn add(
     entry: &str,
     category: Option<&str>,
 ) -> Result<String, QueueError> {
-    let item = item(entry)?;
+    let newline = existing
+        .filter(|text| text.contains("\r\n"))
+        .map_or("\n", |_| "\r\n");
+    let item = item(entry, newline)?;
     let category = category
         .map(|c| crate::queue::line_field("category", c))
         .transpose()?;
-    let fresh = |item: &str| match category {
-        Some(c) => format!("## Unreleased\n\n### {c}\n\n{item}\n"),
-        None => format!("## Unreleased\n\n{item}\n"),
+    let rendered_category = category.map(queue::escape_inline_markdown);
+    if rendered_category
+        .as_ref()
+        .is_some_and(|category| format!("### {category}").len() > MAX_FIELD)
+    {
+        return Err(QueueError::LongField("category"));
+    }
+    let fresh = |item: &str| match rendered_category.as_deref() {
+        Some(c) => {
+            format!("## Unreleased{newline}{newline}### {c}{newline}{newline}{item}{newline}")
+        }
+        None => format!("## Unreleased{newline}{newline}{item}{newline}"),
     };
     let Some(text) = existing.filter(|t| !t.trim().is_empty()) else {
-        return Ok(format!("# Changelog\n\n{}", fresh(&item)));
+        let fresh = format!("# Changelog{newline}{newline}{}", fresh(&item));
+        return Ok(fresh);
     };
+    let text = queue::close_unfinished_fence(text);
+    let text = text.as_str();
     let lines = headings(text);
     let Some(index) = lines
         .iter()
@@ -115,7 +136,10 @@ pub fn add(
             text,
             lines[index].0,
             section_end,
-            &format!("### {category}\n\n{item}"),
+            &format!(
+                "### {}{newline}{newline}{item}",
+                queue::escape_inline_markdown(category)
+            ),
         ),
     })
 }
@@ -127,13 +151,19 @@ fn insert(text: &str, start: usize, end: usize, block: &str) -> String {
     let content_end = start + region.len();
     let items: Vec<usize> = region.match_indices("\n- ").map(|(at, _)| at).collect();
     // Blank lines between entries when the region already separates them so.
-    let blank_separated = items.len() >= 2 && region[..items[1]].ends_with('\n');
+    let blank_separated =
+        items.len() >= 2 && region[..items[1]].trim_end_matches('\r').ends_with('\n');
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let separator = if items.is_empty() || block.starts_with('#') || blank_separated {
-        "\n\n"
+        format!("{newline}{newline}")
     } else {
-        "\n"
+        newline.to_string()
     };
     let rest = &text[end..];
-    let tail = if rest.is_empty() { "\n" } else { "\n\n" };
+    let tail = if rest.is_empty() {
+        newline.to_string()
+    } else {
+        format!("{newline}{newline}")
+    };
     format!("{}{separator}{block}{tail}{rest}", &text[..content_end])
 }
