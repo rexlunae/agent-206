@@ -1085,6 +1085,10 @@ impl Snapshot {
             .iter()
             .find(|catalog| catalog.provider == provider)
     }
+    /// The installed or bundled extension with this id.
+    pub fn plugin(&self, id: &str) -> Option<&PluginSummary> {
+        self.plugins.iter().find(|plugin| plugin.id == id)
+    }
     /// The provider connection with this id.
     pub fn provider(&self, id: Id) -> Option<&ProviderConfig> {
         self.settings
