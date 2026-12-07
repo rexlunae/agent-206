@@ -657,12 +657,24 @@ pub fn add(text: &str, id: &str, group: &str, task: &str) -> Result<(String, boo
     Ok((updated, reopened))
 }
 
+/// A group label from its lowercased form: snake_case and kebab-case words
+/// split into space-separated words, with the first word capitalized, so
+/// `release_target` and `release-target` both give `Release target`.
 fn capitalize(label: &str) -> String {
-    let mut chars = label.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
+    let mut words = label.split(['_', '-']).filter(|word| !word.is_empty());
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut capital = first.chars();
+    let mut out = match capital.next() {
+        Some(initial) => initial.to_uppercase().chain(capital).collect::<String>(),
         None => String::new(),
+    };
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
     }
+    out
 }
 
 /// The queue with task `number` (from 1) of `group` in item `id` checked,

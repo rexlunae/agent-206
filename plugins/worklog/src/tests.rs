@@ -335,6 +335,20 @@ fn evidence_is_checked_only_with_its_result_and_closing_needs_every_box() {
 }
 
 #[test]
+fn adding_a_task_to_a_multi_word_group_label_creates_a_readable_heading() {
+    // `section` is lowercased before the label is built, so an underscore or
+    // hyphen written by the model must become a space, not leak into it.
+    for written in ["Release_target", "release-target"] {
+        let text = "# Q\n\n### [ ] A-001 — a\n\n- **Owner:** o\n";
+        let (updated, _) = queue::add(text, "A-001", written, "cut one").unwrap();
+        assert!(
+            updated.contains("- **Release target:**\n  - [ ] cut one"),
+            "{written}: {updated}"
+        );
+    }
+}
+
+#[test]
 fn adding_to_a_missing_group_creates_it_inside_the_item() {
     let text = "# Q\n\n### [ ] A-001 — a\n\n- **Owner:** o\n\n### [ ] B-001 — b\n";
     let (updated, reopened) = queue::add(text, "A-001", "Evidence", "proof").unwrap();
