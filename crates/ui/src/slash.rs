@@ -220,7 +220,7 @@ fn refused(message: &str) -> ErrorReport {
 /// The models a conversation can choose: those the composer's model
 /// selector lists.
 fn models(snapshot: &Snapshot) -> impl Iterator<Item = &ModelInfo> {
-    snapshot.catalogs.iter().flat_map(|c| &c.models)
+    snapshot.models()
 }
 
 fn connection<'a>(snapshot: &'a Snapshot, model: &ModelInfo) -> &'a str {

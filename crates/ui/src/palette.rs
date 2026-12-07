@@ -64,10 +64,7 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
         _ => vec![],
     };
     let named = visible.len() > 1;
-    for thread in visible
-        .iter()
-        .filter_map(|id| snapshot.threads.iter().find(|t| t.id == *id))
-    {
+    for thread in visible.iter().filter_map(|id| snapshot.thread(*id)) {
         let title = |action: &str| {
             if named {
                 format!("{action}: {}", thread.title)
@@ -276,7 +273,7 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
     let mut selected = use_signal(|| 0usize);
     let list = use_id();
     let status = use_id();
-    let can_create = (state.connected)() && state.gateway_busy.read().is_none();
+    let can_create = state.ready();
     let shown = filter(entries(&state.data.read(), &route, can_create), &query());
     let count = shown.len();
     let current = selected().min(count.saturating_sub(1));

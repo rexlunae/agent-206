@@ -95,7 +95,7 @@ fn ConversationList(
         if threads.is_empty() { Text { tone: TextTone::Muted, if snapshot.threads.is_empty() { "Start a conversation to begin." } else { "No conversations match this title." } } }
         for thread in threads {
             { let id = thread.id;
-              let model = thread.model.as_ref().and_then(|key| snapshot.catalogs.iter().flat_map(|c| &c.models).find(|m| &m.key == key)).map(|m| m.name.as_str()).unwrap_or("Choose a model");
+              let model = thread.model.as_ref().and_then(|key| snapshot.models().find(|m| &m.key == key)).map(|m| m.name.as_str()).unwrap_or("Choose a model");
               rsx! { LinkButton { key: "{id}", class: "a206-recent-thread", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                   href: Route::Chat { id, split: None, message: None }.to_string(),
                   Icon { name: IconName::Sparkles, size: IconSize::Sm }

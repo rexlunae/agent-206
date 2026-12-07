@@ -1067,6 +1067,31 @@ pub struct Snapshot {
     pub work_items: Vec<WorkItem>,
 }
 impl Snapshot {
+    /// The conversation with this id.
+    pub fn thread(&self, id: Id) -> Option<&Thread> {
+        self.threads.iter().find(|thread| thread.id == id)
+    }
+    /// Every model the connected providers' catalogs list.
+    pub fn models(&self) -> impl Iterator<Item = &ModelInfo> {
+        self.catalogs.iter().flat_map(|catalog| &catalog.models)
+    }
+    /// The catalog entry for this model, if its provider still lists it.
+    pub fn model(&self, key: &ModelKey) -> Option<&ModelInfo> {
+        self.models().find(|model| &model.key == key)
+    }
+    /// The catalog of this provider connection.
+    pub fn catalog(&self, provider: Id) -> Option<&Catalog> {
+        self.catalogs
+            .iter()
+            .find(|catalog| catalog.provider == provider)
+    }
+    /// The provider connection with this id.
+    pub fn provider(&self, id: Id) -> Option<&ProviderConfig> {
+        self.settings
+            .providers
+            .iter()
+            .find(|provider| provider.id == id)
+    }
     /// Retire only the connection owned by the managed process, including its model grants.
     pub fn clear_managed_joshua(&mut self) -> Option<Id> {
         let provider = self.managed_joshua_provider.take()?;

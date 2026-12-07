@@ -363,7 +363,7 @@ pub(crate) fn StartTeam(thread: Uuid) -> Element {
         });
     });
     let snapshot = state.data.read();
-    let Some(parent) = snapshot.threads.iter().find(|t| t.id == thread) else {
+    let Some(parent) = snapshot.thread(thread) else {
         return rsx! {};
     };
     let listed = teams();

@@ -125,13 +125,7 @@ pub fn Running() -> Element {
         .collect();
     let responses: usize = trees.iter().map(count).sum();
     let paused = snapshot.threads.iter().filter(|t| resumable(t)).count();
-    let title = |id: Uuid| {
-        snapshot
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .map(|t| t.title.clone())
-    };
+    let title = |id: Uuid| snapshot.thread(id).map(|t| t.title.clone());
     rsx! { PageFrame { icon: IconName::Play, kicker: "Supervision", title: "Running work.", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
         GridAuto {
             Metric { label: name!("Running responses"), title: rsx! { "Running" }, value: Some(responses as f64), display: responses.to_string(), meta: rsx! { "Including subagents" } }
