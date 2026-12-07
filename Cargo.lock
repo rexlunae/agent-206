@@ -3435,12 +3435,12 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fc-context-menu"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 
 [[package]]
 name = "fc-core"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 dependencies = [
  "serde",
 ]
@@ -3448,12 +3448,12 @@ dependencies = [
 [[package]]
 name = "fc-diff"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 
 [[package]]
 name = "fc-dioxus"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=21c06dbdf4ab1e969db98f4f4d4f9e50d6a88b07#21c06dbdf4ab1e969db98f4f4d4f9e50d6a88b07"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=41dca9be9f81a18e79a845113a0e49b501b9f6c8#41dca9be9f81a18e79a845113a0e49b501b9f6c8"
 dependencies = [
  "dioxus",
  "fc-context-menu",
@@ -3472,12 +3472,12 @@ dependencies = [
 [[package]]
 name = "fc-git"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 
 [[package]]
 name = "fc-grid"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 dependencies = [
  "fc-core",
  "serde",
@@ -3486,12 +3486,12 @@ dependencies = [
 [[package]]
 name = "fc-highlight"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 
 [[package]]
 name = "fc-model"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 dependencies = [
  "fc-core",
  "serde",
@@ -3500,7 +3500,7 @@ dependencies = [
 [[package]]
 name = "fc-rich-text"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 dependencies = [
  "fc-core",
  "fc-model",
@@ -3510,12 +3510,12 @@ dependencies = [
 [[package]]
 name = "fc-select"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=a2aeeb7dce16a18bec454aef52393e5a794ae7d4#a2aeeb7dce16a18bec454aef52393e5a794ae7d4"
+source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
 
 [[package]]
 name = "fc-tokens"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=21c06dbdf4ab1e969db98f4f4d4f9e50d6a88b07#21c06dbdf4ab1e969db98f4f4d4f9e50d6a88b07"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=41dca9be9f81a18e79a845113a0e49b501b9f6c8#41dca9be9f81a18e79a845113a0e49b501b9f6c8"
 
 [[package]]
 name = "fdeflate"
