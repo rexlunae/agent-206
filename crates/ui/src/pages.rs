@@ -50,7 +50,13 @@ pub fn Overview() -> Element {
             ] {
                 Card { variant: CardVariant::Elevated, CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: target.icon(), size: IconSize::Sm } "{title}" } } }
                     CardBody { Text { tone: TextTone::Muted, "{body}" } }
-                    CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: target.to_string(), "Open {title}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
+                    CardFooter {
+                        if target == (Route::Appearance {}) {
+                            Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| { let mut open = state.appearance; open.set(true); }, "Open {title}" Icon { name: IconName::Settings, size: IconSize::Sm } }
+                        } else {
+                            LinkButton { variant: ButtonVariant::Ghost, href: target.to_string(), "Open {title}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }
+                        }
+                    }
                 }
             }
         }
@@ -187,7 +193,7 @@ pub fn Documents() -> Element {
 }
 #[component]
 pub fn Security() -> Element {
-    rsx! { PageFrame { icon: IconName::Lock, kicker: "Settings", title: "Security", description: "Manage vault authentication and gateway access.",
+    rsx! { PageFrame { icon: IconName::Lock, kicker: "Settings", title: "Security", description: "Manage vault authentication and gateway access.", settings_child: true,
         GridAuto {
             Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
             Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
@@ -218,7 +224,7 @@ pub fn Joshua() -> Element {
     let mut remote = use_signal(String::new);
     let mut service_status =
         use_signal(|| "Check status to inspect the managed process.".to_owned());
-    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Joshua", description: "Run a model from ~/models locally or over SSH.",
+    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Joshua", description: "Run a model from ~/models locally or over SSH.", settings_child: true,
         Card { CardHeader { CardTitle { "Managed inference" } } CardBody { GridAuto {
             Field { label: rsx! { "Connection name" }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
             Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
@@ -243,7 +249,7 @@ pub fn Gateway() -> Element {
     let state = use_context::<State>();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
-    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
+    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.", settings_child: true,
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
