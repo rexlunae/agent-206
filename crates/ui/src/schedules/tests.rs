@@ -4,8 +4,6 @@ use super::*;
 use a206_core::{
     ErrorKind, ErrorReport, JobAuthor, JobKind, JobRun, Mode, ScheduleInputError, Thread,
 };
-use dioxus::history::{History, MemoryHistory};
-use std::rc::Rc;
 
 /// A value the test does not choose by hand.
 fn arbitrary(range: u64) -> u64 {
@@ -32,29 +30,8 @@ fn job(thread: Uuid) -> Job {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Routable)]
-enum Fixture {
-    #[route("/")]
-    Page {},
-}
-
-#[component]
-fn Page() -> Element {
-    let snapshot = use_context::<Snapshot>();
-    let state = crate::route::tests::loaded_state(snapshot);
-    use_context_provider(|| state);
-    rsx! { Schedules {} }
-}
-
 fn render(snapshot: Snapshot) -> String {
-    fn app() -> Element {
-        rsx! { Router::<Fixture> {} }
-    }
-    let mut dom = VirtualDom::new(app);
-    dom.provide_root_context(snapshot);
-    dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
-    dom.rebuild_in_place();
-    dioxus_ssr::render(&dom)
+    crate::route::tests::render_page(snapshot, || rsx! { Schedules {} })
 }
 
 #[test]

@@ -67,39 +67,15 @@ pub(crate) fn SearchServices() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::Snapshot;
-    use dioxus::history::{History, MemoryHistory};
-    use std::rc::Rc;
     use uuid::Uuid;
-
-    #[derive(Clone, Debug, PartialEq, Routable)]
-    enum Fixture {
-        #[route("/")]
-        Page {},
-    }
-
-    #[component]
-    fn Page() -> Element {
-        let snapshot = use_context::<Snapshot>();
-        let state = crate::route::tests::loaded_state(snapshot);
-        use_context_provider(|| state);
-        rsx! { SearchServices {} }
-    }
 
     #[test]
     fn configured_services_are_listed_with_their_endpoint_and_key_name() {
-        fn app() -> Element {
-            rsx! { Router::<Fixture> {} }
-        }
         let word = || Uuid::new_v4().simple().to_string();
         let mut snapshot = crate::empty_snapshot();
         let service = SearchConfig::new(word(), SearchApi::Exa, word());
         snapshot.settings.search_services = vec![service.clone()];
-        let mut dom = VirtualDom::new(app);
-        dom.provide_root_context(snapshot);
-        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = crate::route::tests::render_page(snapshot, || rsx! { SearchServices {} });
         for shown in [
             service.label.as_str(),
             service.base_url.as_str(),

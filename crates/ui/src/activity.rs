@@ -2,11 +2,11 @@
 //!
 //! Entries name what changed and link to where it can be seen; the journal
 //! records that something changed, not what, so neither does this page.
-use crate::{PageFrame, State, error::ErrorNotice, route::Route};
-use a206_core::{
-    ActivityPage, ApprovalOutcome, Command, DownloadState, ErrorKind, ErrorReport, Event,
-    EventKind, Id, MAX_ACTIVITY, PromptOutcome, Reply, RunState, Snapshot,
-};
+mod describe;
+
+use crate::{PageFrame, State, error::ErrorNotice};
+use a206_core::{ActivityPage, Command, ErrorKind, ErrorReport, Event, MAX_ACTIVITY, Reply};
+use describe::{ago, describe};
 use fc_dioxus::prelude::*;
 
 /// Journal events shown so far, newest first, and whether older ones remain.
@@ -78,27 +78,44 @@ async fn fetch(before: Option<u64>) -> Result<ActivityPage, ErrorReport> {
     }
 }
 
-#[component]
-pub(crate) fn Activity() -> Element {
-    let state = use_context::<State>();
-    let mut shown = use_signal(Shown::default);
-    let mut loaded = use_signal(|| false);
-    let mut loading_older = use_signal(|| false);
-    let mut failure = use_signal(|| None::<ErrorReport>);
-    // Ages are relative, so the page keeps its own clock.
-    let mut clock = use_signal(crate::catalogs::now);
-    use_future(move || async move {
-        loop {
-            futures_timer::Delay::new(std::time::Duration::from_secs(30)).await;
-            clock.set(crate::catalogs::now());
-        }
-    });
-    // Each new journal event the snapshot reports refreshes the newest page,
-    // and another gateway starts the list over.
-    let last_event = use_memo(move || state.data.read().last_event);
-    let gateway = state.gateway_generation;
-    use_effect(move || {
-        let _ = last_event();
+/// The journal as the page shows it: what is loaded, whether a load is
+/// running, and why the last one failed.
+#[derive(Clone, Copy, PartialEq)]
+struct Feed {
+    shown: Signal<Shown>,
+    loaded: Signal<bool>,
+    loading_older: Signal<bool>,
+    failure: Signal<Option<ErrorReport>>,
+    gateway: Signal<u64>,
+}
+
+impl Feed {
+    /// Keep the newest page current: each new journal event the snapshot
+    /// reports refreshes it, and another gateway starts the list over.
+    fn use_feed(state: State) -> Self {
+        let feed = Self {
+            shown: use_signal(Shown::default),
+            loaded: use_signal(|| false),
+            loading_older: use_signal(|| false),
+            failure: use_signal(|| None),
+            gateway: state.gateway_generation,
+        };
+        let last_event = use_memo(move || state.data.read().last_event);
+        use_effect(move || {
+            let _ = last_event();
+            feed.refresh();
+        });
+        feed
+    }
+
+    fn refresh(self) {
+        let Self {
+            mut shown,
+            mut loaded,
+            mut failure,
+            gateway,
+            ..
+        } = self;
         let generation = gateway();
         if shown.peek().gateway != generation {
             shown.set(Shown {
@@ -122,8 +139,17 @@ pub(crate) fn Activity() -> Element {
             }
             loaded.set(true);
         });
-    });
-    let older = move |_| {
+    }
+
+    /// Load the page before the oldest event shown, unless one is loading.
+    fn older(self) {
+        let Self {
+            mut shown,
+            mut loading_older,
+            mut failure,
+            gateway,
+            ..
+        } = self;
         if *loading_older.peek() {
             return;
         }
@@ -148,23 +174,42 @@ pub(crate) fn Activity() -> Element {
             }
             loading_older.set(false);
         });
-    };
-    let now = clock();
-    let snapshot = state.data.read();
-    let current = shown();
+    }
+}
+
+/// Unix seconds, renewed every 30 seconds: ages are relative, so the page
+/// keeps its own clock.
+fn use_age_clock() -> Signal<u64> {
+    let mut clock = use_signal(crate::catalogs::now);
+    use_future(move || async move {
+        loop {
+            futures_timer::Delay::new(std::time::Duration::from_secs(30)).await;
+            clock.set(crate::catalogs::now());
+        }
+    });
+    clock
+}
+
+#[component]
+pub(crate) fn Activity() -> Element {
+    let state = use_context::<State>();
+    let feed = Feed::use_feed(state);
+    let now = use_age_clock()();
+    let current = (feed.shown)();
+    let failure = (feed.failure)();
     rsx! { PageFrame { icon: IconName::Clock, kicker: "Activity", title: "What happened, newest first.", description: "Approvals, questions, downloads and changes to extensions, connections and settings, from the gateway's event log.",
-        if let Some(report) = failure() {
+        if let Some(report) = failure.clone() {
             ErrorNotice { report, title: "Could not read activity".to_string() }
         }
-        if !loaded() {
+        if !(feed.loaded)() {
             Text { tone: TextTone::Muted, role: "status", "Reading activity…" }
-        } else if current.events.is_empty() && failure().is_none() {
+        } else if current.events.is_empty() && failure.is_none() {
             EmptyState { title: rsx! { "Nothing yet" }, icon: rsx! { Icon { name: IconName::Clock } },
                 body: rsx! { "Approvals, questions, downloads and configuration changes appear here as they happen." } }
         } else {
-            ActivityList { now, events: current.events.clone(), snapshot: snapshot.clone() }
+            ActivityList { now, events: current.events.clone() }
             if current.more {
-                Button { variant: ButtonVariant::Secondary, busy: loading_older(), onclick: older, "Show older activity" }
+                Button { variant: ButtonVariant::Secondary, busy: (feed.loading_older)(), onclick: move |_| feed.older(), "Show older activity" }
             } else if !current.events.is_empty() {
                 Text { tone: TextTone::Muted, "This is the start of the retained log." }
             }
@@ -173,7 +218,9 @@ pub(crate) fn Activity() -> Element {
 }
 
 #[component]
-fn ActivityList(now: u64, events: Vec<Event>, snapshot: Snapshot) -> Element {
+fn ActivityList(now: u64, events: Vec<Event>) -> Element {
+    let state = use_context::<State>();
+    let snapshot = state.data.read();
     rsx! {
         List { divided: true, aria_label: "Activity",
             for event in events {
@@ -190,231 +237,11 @@ fn ActivityList(now: u64, events: Vec<Event>, snapshot: Snapshot) -> Element {
     }
 }
 
-/// One journal event in words, with the page that shows it.
-struct Entry {
-    icon: IconName,
-    text: String,
-    link: Option<Route>,
-}
-
-fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
-    let conversation = |id: &Id, text: &dyn Fn(&str) -> String| match snapshot
-        .threads
-        .iter()
-        .find(|thread| thread.id == *id)
-    {
-        Some(thread) => (
-            text(&format!("“{}”", thread.title)),
-            Some(Route::Chat {
-                id: *id,
-                split: None,
-                message: None,
-            }),
-        ),
-        None => (text("a conversation that no longer exists"), None),
-    };
-    let (icon, (text, link)) = match kind {
-        EventKind::ThreadChanged { id } => (
-            IconName::Sparkles,
-            conversation(id, &|c| format!("Conversation {c} changed")),
-        ),
-        EventKind::ThreadCreated { id } => (
-            IconName::Plus,
-            conversation(id, &|c| format!("Conversation {c} started")),
-        ),
-        // The journal keeps no earlier title, so only the current one is named.
-        EventKind::ThreadRenamed { id } => (
-            IconName::Edit,
-            conversation(id, &|c| format!("Conversation renamed; now called {c}")),
-        ),
-        EventKind::RunEnded { thread, state } => {
-            let (icon, ended) = match state {
-                RunState::Failed => (IconName::Error, "failed"),
-                RunState::Cancelled => (IconName::Close, "was stopped"),
-                RunState::Complete => (IconName::Check, "finished"),
-                // Not sent by the gateway; said without claiming success.
-                RunState::Idle | RunState::Running => (IconName::Info, "ended"),
-            };
-            (
-                icon,
-                conversation(thread, &|c| format!("Reply {ended} in {c}")),
-            )
-        }
-        EventKind::BackendActivity { thread, title } => (
-            IconName::Terminal,
-            conversation(thread, &|c| format!("{title} (in {c})")),
-        ),
-        EventKind::ApprovalRequested { thread, .. } => (
-            IconName::Bell,
-            conversation(thread, &|c| {
-                format!("A tool call is waiting for approval in {c}")
-            }),
-        ),
-        EventKind::ApprovalResolved {
-            thread, outcome, ..
-        } => {
-            let outcome = match outcome {
-                ApprovalOutcome::Approved => "approved",
-                ApprovalOutcome::Denied => "denied",
-                ApprovalOutcome::Expired => "expired unanswered",
-                ApprovalOutcome::Revoked => "withdrawn when its permission changed",
-            };
-            (
-                IconName::Check,
-                conversation(thread, &|c| format!("Tool call {outcome} in {c}")),
-            )
-        }
-        EventKind::PromptRequested { thread, .. } => (
-            IconName::Help,
-            conversation(thread, &|c| format!("The agent asked a question in {c}")),
-        ),
-        EventKind::PromptResolved {
-            thread, outcome, ..
-        } => {
-            let outcome = match outcome {
-                PromptOutcome::Answered => "answered",
-                PromptOutcome::Declined => "declined",
-                PromptOutcome::Expired => "expired unanswered",
-            };
-            (
-                IconName::Check,
-                conversation(thread, &|c| format!("Question {outcome} in {c}")),
-            )
-        }
-        EventKind::CatalogChanged { provider } => {
-            let name = snapshot
-                .settings
-                .providers
-                .iter()
-                .find(|entry| entry.id == *provider)
-                .map_or("a removed connection", |entry| entry.label.as_str());
-            (
-                IconName::Refresh,
-                (
-                    format!("Model list updated for {name}"),
-                    Some(Route::Providers {}),
-                ),
-            )
-        }
-        EventKind::DownloadChanged(download) => {
-            let what = match download.state {
-                DownloadState::Queued => "queued",
-                DownloadState::Running => "in progress",
-                DownloadState::Complete => "finished",
-                DownloadState::Failed => "failed",
-                DownloadState::Cancelled => "cancelled",
-            };
-            (
-                IconName::Download,
-                (
-                    format!("Download {what}: {}", download.name),
-                    Some(Route::Downloads {}),
-                ),
-            )
-        }
-        EventKind::SettingsChanged => (
-            IconName::Settings,
-            ("Settings saved".to_owned(), Some(Route::Gateway {})),
-        ),
-        EventKind::ProjectChanged { id } => {
-            let name = snapshot
-                .projects
-                .iter()
-                .find(|project| project.id == *id)
-                .map_or("A removed project", |project| project.name.as_str());
-            (
-                IconName::Folder,
-                (format!("Project {name} changed"), Some(Route::Projects {})),
-            )
-        }
-        EventKind::GoalChanged { project, goal } => {
-            let title = snapshot
-                .goals
-                .iter()
-                .find(|entry| entry.id == *goal)
-                .map_or("A removed goal", |entry| entry.title.as_str());
-            (
-                IconName::Check,
-                (
-                    format!("Goal {title} changed"),
-                    Some(Route::Work {
-                        project: Some(*project),
-                    }),
-                ),
-            )
-        }
-        EventKind::WorkItemChanged { project, item } => {
-            let title = snapshot
-                .work_items
-                .iter()
-                .find(|entry| entry.id == *item)
-                .map_or("A removed work item", |entry| entry.title.as_str());
-            (
-                IconName::Edit,
-                (
-                    format!("Work item {title} changed"),
-                    Some(Route::Work {
-                        project: Some(*project),
-                    }),
-                ),
-            )
-        }
-        EventKind::MessengerChanged { name } => (
-            IconName::Send,
-            (
-                format!("Messenger {name} changed"),
-                Some(Route::Messengers {}),
-            ),
-        ),
-        EventKind::McpServerChanged { name } => (
-            IconName::Code,
-            (
-                format!("MCP server {name} changed"),
-                Some(Route::Extensions {}),
-            ),
-        ),
-        EventKind::ExtensionChanged { id } => {
-            let name = snapshot
-                .plugin(id)
-                .map_or(id.as_str(), |plugin| plugin.name.as_str());
-            (
-                IconName::Plus,
-                (
-                    format!("Extension {name} changed"),
-                    Some(Route::Extensions {}),
-                ),
-            )
-        }
-        EventKind::JobChanged { id } => (
-            IconName::Clock,
-            match snapshot.jobs.iter().find(|job| job.id == *id) {
-                Some(job) => conversation(&job.thread, &|c| {
-                    format!("Scheduled message {} changed in {c}", job.name)
-                }),
-                None => ("A removed scheduled message changed".to_owned(), None),
-            },
-        ),
-    };
-    Entry { icon, text, link }
-}
-
-/// How long before `now` an event at `at` happened, both in Unix seconds.
-fn ago(now: u64, at: u64) -> String {
-    let seconds = now.saturating_sub(at);
-    let (count, unit) = match seconds {
-        0..60 => return "Just now".to_owned(),
-        60..3_600 => (seconds / 60, "minute"),
-        3_600..86_400 => (seconds / 3_600, "hour"),
-        _ => (seconds / 86_400, "day"),
-    };
-    let plural = if count == 1 { "" } else { "s" };
-    format!("{count} {unit}{plural} ago")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Mode, Thread};
+    use crate::route::Route;
+    use a206_core::{EventKind, Id, Mode, PromptOutcome, RunState, Thread};
 
     fn event(sequence: u64, kind: EventKind) -> Event {
         Event {
@@ -485,16 +312,9 @@ mod tests {
                 },
             ),
         ];
-        let mut dom = VirtualDom::new_with_props(
-            ActivityList,
-            ActivityListProps {
-                now: 7_200,
-                events,
-                snapshot,
-            },
-        );
-        dom.rebuild_in_place();
-        let html = dioxus_ssr::render(&dom);
+        let html = crate::route::tests::render_page(snapshot, move || {
+            rsx! { ActivityList { now: 7_200, events: events.clone() } }
+        });
         assert!(html.contains(&format!(
             "A tool call is waiting for approval in “{}”",
             thread.title

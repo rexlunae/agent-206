@@ -204,29 +204,7 @@ mod tests {
     }
 
     fn render_page(snapshot: a206_core::Snapshot) -> String {
-        use dioxus::history::{History, MemoryHistory};
-        #[derive(Clone, Debug, PartialEq, Routable)]
-        enum Fixture {
-            #[route("/")]
-            Page {},
-        }
-        #[component]
-        fn Page() -> Element {
-            let snapshot = use_context::<a206_core::Snapshot>();
-            let state = crate::route::tests::loaded_state(snapshot);
-            use_context_provider(|| state);
-            rsx! { Messengers {} }
-        }
-        fn app() -> Element {
-            rsx! { Router::<Fixture> {} }
-        }
-        let mut dom = VirtualDom::new(app);
-        dom.provide_root_context(snapshot);
-        dom.provide_root_context(
-            std::rc::Rc::new(MemoryHistory::default()) as std::rc::Rc<dyn History>
-        );
-        dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        crate::route::tests::render_page(snapshot, || rsx! { Messengers {} })
     }
 
     fn assert_labeled_control(html: &str, label: &str, placeholder: &str, action: &str) {
