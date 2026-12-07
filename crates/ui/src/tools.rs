@@ -7,6 +7,10 @@ use a206_core::{
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
+mod views;
+#[cfg(test)]
+pub(crate) use views::{EDIT_FILE, WEB_SEARCH};
+
 fn capability_list(capabilities: &std::collections::BTreeSet<a206_core::Capability>) -> String {
     capabilities
         .iter()
@@ -38,6 +42,7 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
             payload: Clipped::chars(call.arguments.clone(), 240),
             error: if failed { call.error.clone().map(|report| rsx! { ErrorNotice { report } }) } else { None },
         }
+        views::ToolView { call: call.clone() }
         if call.state == ToolCallState::Succeeded && let Some(output) = call.output.clone() {
             Disclosure { summary: rsx! { "Result from {call.tool}" },
                 pre { class: "a206-tool-output", "{output}" }

@@ -19,12 +19,13 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
                 EmptyState { compact: true, title: rsx! { "New conversation" },
                     body: rsx! { if thread.model.is_some() { "Write a message to begin." } else { "Choose a model below. Use Manage models… in the selector to set up a provider." } },
                 }
+                StartingCommands { thread: id }
             }
         } else {
             Chat { label: name!("Messages"), ChatGroup {
                 for message in &thread.messages {
                     ChatMessage { key: "{message.id}", message: message.clone(), linked: target == Some(message.id),
-                        live: reasoning_live(&thread, message, running) }
+                        live: reasoning_live(&thread, message, running), streaming: streaming(&thread, message, running) }
                 }
             } }
         }
@@ -38,10 +39,45 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
     } }
 }
 
-/// One message. `linked` scrolls to and marks it; `live` while its reasoning
-/// is still streaming.
+/// Commands that set a new conversation up, offered before its first
+/// message while its composer is empty; choosing one puts it there to
+/// finish. Once something is typed they step aside rather than replace it.
 #[component]
-fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
+fn StartingCommands(thread: Uuid) -> Element {
+    let draft = try_use_context::<super::Drafts>().map(|drafts| drafts.of(thread).text);
+    // Changes only when the draft empties or fills, not with each key.
+    let empty = use_memo(move || draft.is_none_or(|text| text.read().is_empty()));
+    if !empty() {
+        return rsx! {};
+    }
+    let commands = STARTING.iter().filter_map(|name| {
+        crate::slash::COMMANDS
+            .iter()
+            .find(|spec| spec.name == *name)
+    });
+    rsx! {
+        Suggestions { label: name!("Commands to set this conversation up"), grid: true,
+            for spec in commands.copied() {
+                Suggestion { key: "{spec.name}", hint: rsx! { "{spec.about}" },
+                    onclick: move |_| {
+                        if let Some(mut text) = draft && text.peek().is_empty() {
+                            text.set(spec.completion());
+                        }
+                    },
+                    "{spec.usage()}"
+                }
+            }
+        }
+    }
+}
+
+/// The slash commands that matter before a conversation's first message.
+const STARTING: [&str; 4] = ["mode", "model", "effort", "every"];
+
+/// One message. `linked` scrolls to and marks it; `live` while its reasoning
+/// is still streaming; `streaming` while the running reply is still writing it.
+#[component]
+fn ChatMessage(message: Message, linked: bool, live: bool, streaming: bool) -> Element {
     let role = match message.role {
         Role::User => MessageRole::User,
         Role::Assistant => MessageRole::Assistant,
@@ -55,7 +91,23 @@ fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
         (Role::System, _) => "System",
         (Role::Tool, _) => "Tool",
     };
-    rsx! { fc_dioxus::prelude::Message { role, state: Lifecycle::Complete, author: rsx! { "{author}" },
+    let state = if streaming {
+        Lifecycle::Streaming
+    } else {
+        Lifecycle::Complete
+    };
+    let record = Record {
+        id: fc_dioxus::core::id::Id::try_from(format!("message-{}", message.id)).ok(),
+        state: Some(state),
+        ts: sent_at(message.at).map(|sent| sent.at),
+        ..Record::default()
+    };
+    let text = message.text.clone();
+    rsx! { fc_dioxus::prelude::Message { role, state, record, sent: sent_at(message.at),
+        author: rsx! {
+            Cluster { tag: HtmlTag::Span, Avatar { name: author.to_owned(), alt: Alt::Decorative, size: AvatarSize::Xs, neutral: message.role != Role::Assistant } "{author}" }
+        },
+        actions: (!streaming && !message.text.is_empty()).then(|| rsx! { CopyAction { text } }),
         if let Some(compaction) = &message.compaction {
             Badge { tone: BadgeTone::Accent,
                 {format!("{} {} earlier messages", match compaction.trigger { CompactionTrigger::Automatic => "Automatically summarized", CompactionTrigger::Manual => "Summarized" }, compaction.messages)}
@@ -67,19 +119,109 @@ fn ChatMessage(message: Message, linked: bool, live: bool) -> Element {
             }
         }
         if !message.reasoning.is_empty() {
-            MessageReasoning { message: message.clone(), live }
+            MessagePart { MessageReasoning { message: message.clone(), live } }
         }
         if !message.text.is_empty() || message.reasoning.is_empty() {
-            p { class: "a206-message-text", "{message.text}" }
-        }
-        if !message.images.is_empty() {
-            div { class: "a206-message-images",
-                for image in &message.images { MessageImage { key: "{image.digest}", image: image.clone() } }
+            MessagePart {
+                match message.role {
+                    // What a person typed shows as typed.
+                    Role::User => rsx! { p { class: "a206-message-text", "{message.text}" } },
+                    // Prose spaces the blocks; the part's own column would not.
+                    Role::Assistant | Role::System | Role::Tool => rsx! { Prose { super::markdown::Markdown { source: message.text.clone() } } },
+                }
             }
         }
-        for file in &message.attachments { Badge { Icon { name: IconName::File, size: IconSize::Sm } "{file.name} · {file.text.len()} B" } }
-        for call in &message.tool_calls { crate::tools::ToolTrace { key: "{call.id}", call: call.clone() } }
+        if !message.images.is_empty() {
+            MessagePart { div { class: "a206-message-images",
+                for image in &message.images { MessageImage { key: "{image.digest}", image: image.clone() } }
+            } }
+        }
+        if !message.attachments.is_empty() {
+            MessagePart { Cluster {
+                for file in &message.attachments { Badge { Icon { name: IconName::File, size: IconSize::Sm } "{file.name} · {file.text.len()} B" } }
+            } }
+        }
+        for call in &message.tool_calls { MessagePart { key: "{call.id}", crate::tools::ToolTrace { call: call.clone() } } }
     } }
+}
+
+/// When a message was written, in the local time zone; `None` for messages
+/// recorded without a time.
+fn sent_at(at: u64) -> Option<SentAt> {
+    let seconds = i64::try_from(at).ok().filter(|seconds| *seconds > 0)?;
+    let time = jiff::Timestamp::from_second(seconds).ok()?;
+    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    Some(SentAt {
+        at: fc_dioxus::core::attrs::Timestamp::from_epoch_millis(at.saturating_mul(1000)),
+        display: local.strftime("%H:%M").to_string(),
+    })
+}
+
+/// Puts `text` on the clipboard: the browser's in the web client, the
+/// system's natively (WebKit withholds the web clipboard from the desktop
+/// app's custom origin). Says whether it worked; a failure is logged.
+#[cfg(target_arch = "wasm32")]
+async fn copy_text(text: &str) -> bool {
+    match fc_dioxus::core::platform::DomBridge.copy_text(text).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not copy a message"
+            );
+            false
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+async fn copy_text(text: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    // Kept for the process: on Linux the clipboard's contents are served by
+    // the instance that set them, and would go with it.
+    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    let cell = CLIPBOARD.get_or_init(|| Mutex::new(None));
+    let mut held = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = match held.as_mut() {
+        Some(clipboard) => clipboard.set_text(text),
+        None => arboard::Clipboard::new().and_then(|mut clipboard| {
+            let set = clipboard.set_text(text);
+            *held = Some(clipboard);
+            set
+        }),
+    };
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not copy a message"
+            );
+            false
+        }
+    }
+}
+
+/// Copies a message's Markdown, saying whether it worked.
+#[component]
+fn CopyAction(text: String) -> Element {
+    let mut copied = use_signal(|| None::<bool>);
+    let copy = move |_| {
+        let text = text.clone();
+        async move {
+            copied.set(Some(copy_text(&text).await));
+        }
+    };
+    let (icon, label) = match copied() {
+        Some(true) => (IconName::Check, name!("Copied")),
+        Some(false) => (
+            IconName::Warning,
+            name!("Copying is not available here; select the text instead"),
+        ),
+        None => (IconName::Copy, name!("Copy message")),
+    };
+    rsx! { MessageAction { icon_label: label, onclick: copy, Icon { name: icon, size: IconSize::Sm } } }
 }
 
 /// Scrolls a linked message into view where the renderer can scroll.
@@ -183,6 +325,21 @@ fn MessageImage(image: ImageAttachment) -> Element {
     }
 }
 
+/// The running reply is still writing its newest assistant message. A
+/// message that asked for tools is finished: the run writes its calls only
+/// once the text is done, and may then wait on an approval or a question.
+fn streaming(thread: &Thread, message: &Message, running: bool) -> bool {
+    running
+        && message.role == Role::Assistant
+        && message.tool_calls.is_empty()
+        && thread.approvals.is_empty()
+        && thread.prompts.is_empty()
+        && thread
+            .messages
+            .last()
+            .is_some_and(|last| last.id == message.id)
+}
+
 /// Reasoning is still being written only while it is the newest part of the
 /// running reply: once text or a tool call follows, that round has thought.
 fn reasoning_live(thread: &Thread, message: &Message, running: bool) -> bool {
@@ -201,7 +358,7 @@ fn reasoning_live(thread: &Thread, message: &Message, running: bool) -> bool {
 fn MessageReasoning(message: Message, live: bool) -> Element {
     rsx! {
         Reasoning { state: if live { Lifecycle::Running } else { Lifecycle::Complete },
-            p { class: "a206-message-reasoning", "{message.reasoning}" }
+            Prose { class: "a206-message-reasoning", super::markdown::Markdown { source: message.reasoning.clone() } }
             if message.reasoning_shortened {
                 Badge { tone: BadgeTone::Warning, "Reasoning was longer than a message keeps; the rest was not recorded" }
             }
@@ -276,6 +433,115 @@ mod tests {
         let settled = shown(message.clone(), false);
         assert!(settled.contains("Thought"), "{settled}");
         assert!(settled.contains("the rest was not recorded"), "{settled}");
+    }
+
+    fn message_html(message: Message, streaming: bool) -> String {
+        #[derive(Props, Clone, PartialEq)]
+        struct Shown {
+            message: Message,
+            streaming: bool,
+        }
+        fn root(props: Shown) -> Element {
+            rsx! { ChatMessage { message: props.message, linked: false, live: false, streaming: props.streaming } }
+        }
+        let mut dom = VirtualDom::new_with_props(root, Shown { message, streaming });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn a_finished_reply_shows_its_time_author_and_a_copy_action() {
+        let mut message = Message::new(
+            Role::Assistant,
+            format!("**{}**", Uuid::new_v4().simple()),
+            1_700_000_000,
+            CodingBackend::Native,
+        );
+        let html = message_html(message.clone(), false);
+        assert!(html.contains("<time"), "{html}");
+        assert!(html.contains("aria-label=\"Copy message\""), "{html}");
+        assert!(html.contains(message.backend.label()), "{html}");
+        assert!(html.contains("data-fc-state=\"complete\""), "{html}");
+        assert!(html.contains("<strong>"), "rendered as Markdown: {html}");
+        // While the reply is still being written it has no actions yet.
+        let html = message_html(message.clone(), true);
+        assert!(html.contains("data-fc-state=\"streaming\""), "{html}");
+        assert!(!html.contains("Copy message"), "{html}");
+        // A message recorded without a time shows none.
+        message.at = 0;
+        assert!(!message_html(message, false).contains("<time"));
+    }
+
+    #[test]
+    fn what_a_person_typed_shows_as_typed() {
+        let text = format!("**{}**", Uuid::new_v4().simple());
+        let html = message_html(
+            Message::new(Role::User, text.clone(), 1, CodingBackend::Native),
+            false,
+        );
+        assert!(html.contains(&text), "{html}");
+        assert!(!html.contains("<strong>"), "{html}");
+    }
+
+    #[test]
+    fn only_the_newest_assistant_message_of_a_running_reply_is_streaming() {
+        let mut thread = Thread::new(Uuid::new_v4().to_string(), Mode::default());
+        let user = Message::new(Role::User, String::new(), 0, CodingBackend::Native);
+        let reply = Message::new(Role::Assistant, String::new(), 0, CodingBackend::Native);
+        thread.messages = vec![user.clone(), reply.clone()];
+        assert!(streaming(&thread, &reply, true));
+        assert!(!streaming(&thread, &reply, false));
+        assert!(!streaming(&thread, &user, true));
+        // A reply that asked for a tool is done, though the run goes on.
+        let mut asked = reply.clone();
+        asked.tool_calls = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "call", "tool": "tool", "arguments": "{}", "digest": "d", "state": "awaiting_approval",
+            }))
+            .unwrap(),
+        ];
+        thread.messages[1] = asked.clone();
+        assert!(!streaming(&thread, &asked, true));
+        thread.messages.push(user.clone());
+        assert!(!streaming(&thread, &reply, true));
+    }
+
+    #[test]
+    fn a_new_conversation_offers_the_commands_that_set_it_up() {
+        for name in STARTING {
+            assert!(
+                crate::slash::COMMANDS.iter().any(|spec| spec.name == name),
+                "{name} is a slash command"
+            );
+        }
+        fn root() -> Element {
+            rsx! { StartingCommands { thread: Uuid::nil() } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        for name in STARTING {
+            assert!(html.contains(&format!("/{name}")), "{html}");
+        }
+        assert!(
+            html.contains("Commands to set this conversation up"),
+            "{html}"
+        );
+        assert_eq!(fc_dioxus::testing::audit(&html).errors(), 0, "{html}");
+    }
+
+    #[test]
+    fn setup_commands_step_aside_once_a_draft_is_typed() {
+        fn root() -> Element {
+            let drafts = use_context_provider(super::super::Drafts::new);
+            let mut text = drafts.of(Uuid::nil()).text;
+            use_hook(move || text.set("A brief".to_owned()));
+            rsx! { StartingCommands { thread: Uuid::nil() } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("/mode"), "{html}");
     }
 
     #[test]
