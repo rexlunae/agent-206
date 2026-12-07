@@ -114,6 +114,8 @@ pub enum RemoteError {
     SshStart(#[source] std::io::Error),
     #[error("the ssh server sent more than {0} bytes, more than one call may receive")]
     SshTooLarge(usize),
+    #[error("the ssh server did not respond before the timeout")]
+    SshTimeout,
     #[error("the ssh connection closed before the request was sent")]
     SshClosed,
     #[error(
@@ -242,6 +244,7 @@ impl crate::error::Classified for RemoteError {
             | Self::SshDenied { .. } => ErrorKind::PermissionDenied,
             Self::SshStart(_) | Self::SshUnsupported => ErrorKind::Unavailable,
             Self::SshTooLarge(_) | Self::SshClosed => ErrorKind::Protocol,
+            Self::SshTimeout => ErrorKind::Timeout,
             Self::SshFailed { .. } => ErrorKind::Provider,
             Self::NoProject
             | Self::RemoteUrl

@@ -52,10 +52,25 @@ pub async fn serve<S: Signer>(listener: UnixListener, mut agent: Agent<S>) {
             return;
         };
         let expected = *agent.client.borrow();
-        let peer = stream.peer_cred().ok().and_then(|c| c.pid());
-        if expected.is_none() || peer.and_then(|p| u32::try_from(p).ok()) != expected {
+        let credentials = stream.peer_cred().ok();
+        let peer = credentials
+            .as_ref()
+            .and_then(|credentials| credentials.pid());
+        let peer_uid = credentials.as_ref().map(|credentials| credentials.uid());
+        let allowed = expected.is_some_and(|expected| {
+            credentials
+                .as_ref()
+                .is_some_and(|credentials| match credentials.pid() {
+                    Some(pid) => u32::try_from(pid).ok() == Some(expected),
+                    // macOS does not expose peer PIDs; its owner-only socket
+                    // directory limits the fallback to this user's processes.
+                    None => credentials.uid() == nix::unistd::geteuid().as_raw(),
+                })
+        });
+        if !allowed {
             tracing::warn!(
                 ?peer,
+                ?peer_uid,
                 "refused an SSH agent connection from another process"
             );
             continue;
@@ -111,14 +126,17 @@ async fn answer<S: Signer>(
 
 async fn sign<S: Signer>(body: &[u8], agent: &mut Agent<S>, signatures: &mut usize) -> Vec<u8> {
     let mut rest = body;
-    let (Some(key), Some(data), Some(_flags)) = (
+    let (Some(key), Some(data), Some(flags)) = (
         string(&mut rest),
         string(&mut rest),
-        rest.get(..4).filter(|_| rest.len() == 4),
+        rest.get(..4)
+            .filter(|_| rest.len() == 4)
+            .and_then(|flags| flags.try_into().ok()),
     ) else {
         return vec![FAILURE];
     };
-    if key != agent.key.as_slice() || *signatures >= MAX_SIGNATURES {
+    let flags = u32::from_be_bytes(flags);
+    if key != agent.key.as_slice() || flags != 0 || *signatures >= MAX_SIGNATURES {
         return vec![FAILURE];
     }
     *signatures += 1;
@@ -182,12 +200,15 @@ mod tests {
         reply
     }
 
-    fn sign_request(key: &[u8], data: &[u8]) -> Vec<u8> {
+    fn sign_request_with_flags(key: &[u8], data: &[u8], flags: u32) -> Vec<u8> {
         let mut message = vec![SIGN_REQUEST];
         put(&mut message, key);
         put(&mut message, data);
-        message.extend(0u32.to_be_bytes());
+        message.extend(flags.to_be_bytes());
         message
+    }
+    fn sign_request(key: &[u8], data: &[u8]) -> Vec<u8> {
+        sign_request_with_flags(key, data, 0)
     }
 
     #[tokio::test]
@@ -231,6 +252,14 @@ mod tests {
         assert_eq!(
             exchange(&mut stream, &sign_request(&key, data.as_bytes())).await,
             signed
+        );
+        assert_eq!(
+            exchange(
+                &mut stream,
+                &sign_request_with_flags(&key, data.as_bytes(), 2)
+            )
+            .await,
+            [FAILURE]
         );
         // Another key, a malformed request or another message is refused.
         assert_eq!(

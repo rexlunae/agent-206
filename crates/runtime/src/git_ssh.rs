@@ -32,6 +32,9 @@ const MAX_STDERR: usize = 16 * 1024;
 /// How long ssh may take to exit once the conversation is over.
 #[cfg(unix)]
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum time for an ssh git service to produce one response.
+#[cfg(unix)]
+const SSH_RESPONSE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A repository on an ssh server, as a remote's URL names it:
 /// `ssh://[user@]host[:port]/path` or `[user@]host:path`.
@@ -381,30 +384,53 @@ impl SshSession {
     /// The references the service advertises, up to its flush, as packets.
     /// Not cancel-safe: a dropped read loses the session's place.
     pub async fn advertisement(&mut self, limit: usize) -> Result<Vec<u8>, RemoteError> {
-        let mut body = vec![];
-        loop {
-            let mut length = [0; 4];
-            if self.stdout.read_exact(&mut length).await.is_err() {
-                return Err(self.failure().await);
+        let result = tokio::time::timeout(SSH_RESPONSE_WAIT, async {
+            let mut body = vec![];
+            loop {
+                let mut header = [0; 4];
+                if self.stdout.read_exact(&mut header).await.is_err() {
+                    return Err(self.failure().await);
+                }
+                let length = std::str::from_utf8(&header)
+                    .ok()
+                    .and_then(|length| usize::from_str_radix(length, 16).ok())
+                    .filter(|&length| length == 0 || length >= 4)
+                    .ok_or(RemoteError::Wire(a206_git_push::WireError::Malformed(
+                        "a packet length is not four hex digits",
+                    )))?;
+                if length == 0 {
+                    if body.len().saturating_add(4) > limit {
+                        return Err(RemoteError::SshTooLarge(limit));
+                    }
+                    body.extend(header);
+                    return Ok(body);
+                }
+                let with_flush = body
+                    .len()
+                    .checked_add(length)
+                    .and_then(|size| size.checked_add(4));
+                if with_flush.is_none_or(|size| size > limit) {
+                    return Err(RemoteError::SshTooLarge(limit));
+                }
+                body.extend(header);
+                let start = body.len();
+                body.resize(start + length - 4, 0);
+                if self.stdout.read_exact(&mut body[start..]).await.is_err() {
+                    return Err(self.failure().await);
+                }
             }
-            body.extend(length);
-            let length = std::str::from_utf8(&length)
-                .ok()
-                .and_then(|l| usize::from_str_radix(l, 16).ok())
-                .filter(|&l| l == 0 || l > 4)
-                .ok_or(RemoteError::Wire(a206_git_push::WireError::Malformed(
-                    "a packet length is not four hex digits",
-                )))?;
-            if length == 0 {
-                return Ok(body);
-            }
-            if body.len() + length > limit {
-                return Err(RemoteError::SshTooLarge(limit));
-            }
-            let start = body.len();
-            body.resize(start + length - 4, 0);
-            if self.stdout.read_exact(&mut body[start..]).await.is_err() {
-                return Err(self.failure().await);
+        })
+        .await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                if let Err(error) = self.child.kill().await {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not stop ssh after its response timed out"
+                    );
+                }
+                Err(RemoteError::SshTimeout)
             }
         }
     }
@@ -425,10 +451,25 @@ impl SshSession {
             return Err(self.failure().await);
         }
         let mut body = vec![];
-        let read = (&mut self.stdout)
-            .take(limit as u64 + 1)
-            .read_to_end(&mut body)
-            .await;
+        let read = match tokio::time::timeout(
+            SSH_RESPONSE_WAIT,
+            (&mut self.stdout)
+                .take(limit as u64 + 1)
+                .read_to_end(&mut body),
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(_) => {
+                if let Err(error) = self.child.kill().await {
+                    tracing::warn!(
+                        error = &error as &dyn std::error::Error,
+                        "could not stop ssh after its response timed out"
+                    );
+                }
+                return Err(RemoteError::SshTimeout);
+            }
+        };
         // Refused before waiting: ssh may be blocked writing the rest, and
         // dropping the session kills it.
         if body.len() > limit {
@@ -521,12 +562,11 @@ fn explain(remote: &SshRemote, code: Option<i32>, stderr: &[u8]) -> RemoteError 
     {
         return RemoteError::SshHostKey { host };
     }
-    if text.contains("Permission denied") {
+    if text.contains("Permission denied (") {
         return RemoteError::SshDenied { host };
     }
     if text.contains("does not appear to be a git repository")
         || text.contains("Repository not found")
-        || text.contains("not found")
     {
         return RemoteError::NoRepository;
     }
@@ -551,6 +591,22 @@ mod tests {
 
     fn name() -> String {
         uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    fn ssh_session(mut child: Child) -> SshSession {
+        let (_, failures) = mpsc::channel(1);
+        SshSession {
+            stdin: child.stdin.take(),
+            stdout: child.stdout.take().unwrap(),
+            stderr: tokio::spawn(tail(child.stderr.take().unwrap())),
+            agent: tokio::spawn(async {}),
+            failures,
+            remote: SshRemote::parse(&format!("{}.test:r", name()))
+                .unwrap()
+                .unwrap(),
+            _dir: tempfile::tempdir().unwrap(),
+            child,
+        }
     }
 
     #[test]
@@ -622,30 +678,77 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn an_oversized_answer_is_refused_without_waiting_for_ssh() {
-        let mut child = Command::new("yes")
+        let child = Command::new("yes")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let (_, failures) = mpsc::channel(1);
-        let session = SshSession {
-            stdin: child.stdin.take(),
-            stdout: child.stdout.take().unwrap(),
-            stderr: tokio::spawn(tail(child.stderr.take().unwrap())),
-            agent: tokio::spawn(async {}),
-            failures,
-            remote: SshRemote::parse(&format!("{}.test:r", name()))
-                .unwrap()
-                .unwrap(),
-            _dir: tempfile::tempdir().unwrap(),
-            child,
-        };
+        let session = ssh_session(child);
         let limit = 1024 + usize::from(uuid::Uuid::new_v4().as_bytes()[0]);
         assert!(matches!(
             session.finish(None, limit).await,
             Err(RemoteError::SshTooLarge(l)) if l == limit
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_empty_advertisement_packet_counts_as_a_valid_packet() {
+        let child = Command::new("printf")
+            .arg("00040000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut session = ssh_session(child);
+        assert!(matches!(
+            session.advertisement(7).await,
+            Err(RemoteError::SshTooLarge(7))
+        ));
+
+        let child = Command::new("printf")
+            .arg("00040000")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut session = ssh_session(child);
+        assert_eq!(session.advertisement(8).await.unwrap(), b"00040000");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_ssh_responses_time_out() {
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            ssh_session(child).advertisement(16).await,
+            Err(RemoteError::SshTimeout)
+        ));
+
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(matches!(
+            ssh_session(child).finish(None, 16).await,
+            Err(RemoteError::SshTimeout)
         ));
     }
 
@@ -790,6 +893,14 @@ mod tests {
         assert!(matches!(
             explained("fatal: 'r' does not appear to be a git repository\n"),
             RemoteError::NoRepository
+        ));
+        assert!(matches!(
+            explained("git-upload-pack: not found\n"),
+            RemoteError::SshFailed { .. }
+        ));
+        assert!(matches!(
+            explained("Permission denied while opening the remote repository\n"),
+            RemoteError::SshFailed { .. }
         ));
         let reason = name();
         match explained(&format!("\n{reason}\u{1b}[0m\n\n")) {
