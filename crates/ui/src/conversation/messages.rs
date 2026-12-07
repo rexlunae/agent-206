@@ -5,6 +5,7 @@ use a206_core::{
     Command, CompactionTrigger, ErrorKind, ErrorReport, ImageAttachment, Message, PlanStatus,
     PlanStep, Reply, Role, RunState, Thread,
 };
+use dioxus::html::geometry::PixelsVector2D;
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -13,7 +14,10 @@ use uuid::Uuid;
 #[component]
 pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) -> Element {
     let id = thread.id;
+    let follow = use_follow(&thread, target, running);
     rsx! { div { class: "a206-messages",
+        onmounted: move |event: MountedEvent| follow.mounted(event.data()),
+        onscroll: move |event: ScrollEvent| follow.scrolled(&event),
         if thread.messages.is_empty() {
             Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
                 EmptyState { compact: true, title: rsx! { "New conversation" },
@@ -37,6 +41,142 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
             crate::error::ErrorNotice { report, title: "Run failed".to_string() }
         }
     } }
+}
+
+/// Keeps the transcript at its newest content while the reader is at the
+/// end: a new message, a streamed token, an approval or the status line
+/// scrolls it into view. Scrolling up to read stops following until the
+/// reader returns to the end; opening a linked message does not follow.
+#[derive(Clone, Copy)]
+struct Follow {
+    /// The reader is at the end, so growth scrolls with it.
+    pinned: Signal<bool>,
+    node: Signal<Option<std::rc::Rc<MountedData>>>,
+}
+impl Follow {
+    fn mounted(mut self, node: std::rc::Rc<MountedData>) {
+        self.node.set(Some(node));
+        self.to_end();
+    }
+    fn scrolled(mut self, event: &ScrollEvent) {
+        let end = f64::from(event.scroll_height() - event.client_height());
+        // A pixel of slack: fractional scroll positions never quite reach the end.
+        let at_end = event.scroll_top() >= end - 1.0;
+        if *self.pinned.peek() != at_end {
+            self.pinned.set(at_end);
+        }
+    }
+    /// Scrolls to the end if the reader is there.
+    fn to_end(self) {
+        if !*self.pinned.peek() {
+            return;
+        }
+        let Some(node) = self.node.peek().clone() else {
+            return;
+        };
+        spawn(async move {
+            // Measured, not a huge constant: browsers do not all clamp an
+            // out-of-range offset to the end.
+            match node.get_scroll_size().await {
+                Ok(size) => {
+                    if let Err(error) = node
+                        .scroll(
+                            PixelsVector2D::new(0.0, size.height),
+                            ScrollBehavior::Instant,
+                        )
+                        .await
+                    {
+                        unscrollable(&error);
+                    }
+                }
+                Err(error) => unscrollable(&error),
+            }
+        });
+    }
+}
+
+/// The terminal renderer cannot scroll; it shows the end itself.
+fn unscrollable(error: &MountedError) {
+    if !matches!(error, MountedError::NotSupported) {
+        tracing::warn!(
+            error = error as &dyn std::error::Error,
+            "could not follow the transcript to its end"
+        );
+    }
+}
+
+/// What, when it changes, grows the transcript's end.
+#[derive(Clone, Copy, PartialEq)]
+struct Growth {
+    messages: usize,
+    last: usize,
+    waiting: usize,
+    plan: usize,
+    running: bool,
+}
+impl Growth {
+    fn of(thread: &Thread, running: bool) -> Self {
+        Self {
+            messages: thread.messages.len(),
+            last: thread.messages.last().map_or(0, |last| {
+                last.text.len()
+                    + last.reasoning.len()
+                    + last.tool_calls.len()
+                    + last
+                        .tool_calls
+                        .iter()
+                        .filter(|call| call.output.is_some())
+                        .count()
+            }),
+            waiting: thread.approvals.len() + thread.prompts.len(),
+            plan: thread.plan.len(),
+            running,
+        }
+    }
+}
+
+fn use_follow(thread: &Thread, target: Option<Uuid>, running: bool) -> Follow {
+    let follow = Follow {
+        pinned: use_signal(|| target.is_none()),
+        node: use_signal(|| None),
+    };
+    let id = thread.id;
+    // Another conversation, or a link to a message in this one, starts over.
+    use_effect(use_reactive!(|id, target| {
+        let _ = id;
+        let mut pinned = follow.pinned;
+        pinned.set(target.is_none());
+        follow.to_end();
+    }));
+    // A message the reader sends from this conversation's composer brings
+    // them back to the end. Counted at the composer, not read from the
+    // snapshot: a poll may first show the send with its reply, and a
+    // conversation can end in a user message nobody just sent.
+    let sends = try_use_context::<super::Drafts>().map(|drafts| drafts.of(id).sent);
+    let mut seen = use_signal(|| None::<(Uuid, u64)>);
+    use_effect(use_reactive!(|id, sends| {
+        let count = sends.map_or(0, |sends| *sends.read());
+        let before = seen.peek().to_owned();
+        seen.set(Some((id, count)));
+        if sent_again(before, id, count) {
+            let mut pinned = follow.pinned;
+            pinned.set(true);
+            follow.to_end();
+        }
+    }));
+    let growth = Growth::of(thread, running);
+    use_effect(use_reactive!(|growth| {
+        let _ = growth;
+        follow.to_end();
+    }));
+    follow
+}
+
+/// Whether the composer sent again since the transcript last counted: never
+/// on first sight of a conversation, which opening one (or a link into it)
+/// is not.
+fn sent_again(before: Option<(Uuid, u64)>, id: Uuid, count: u64) -> bool {
+    before.is_some_and(|(was, counted)| was == id && count > counted)
 }
 
 /// Commands that set a new conversation up, offered before its first
@@ -542,6 +682,62 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(!html.contains("/mode"), "{html}");
+    }
+
+    #[test]
+    fn the_transcript_grows_with_each_token_message_call_and_question() {
+        let mut thread = Thread::new(Uuid::new_v4().to_string(), Mode::default());
+        let mut seen = vec![Growth::of(&thread, false)];
+        let mut grew = |thread: &Thread, running: bool| {
+            let growth = Growth::of(thread, running);
+            assert!(!seen.contains(&growth), "unchanged after a change");
+            seen.push(growth);
+        };
+        grew(&thread, true);
+        thread.messages.push(Message::new(
+            Role::User,
+            "hi".into(),
+            1,
+            CodingBackend::Native,
+        ));
+        grew(&thread, true);
+        thread.messages.push(Message::new(
+            Role::Assistant,
+            String::new(),
+            2,
+            CodingBackend::Native,
+        ));
+        grew(&thread, true);
+        thread.messages[1].text.push_str(" token");
+        grew(&thread, true);
+        thread.messages[1].reasoning.push_str("thinking");
+        grew(&thread, true);
+        let mut call: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "call", "tool": "tool", "arguments": "{}", "digest": "d", "state": "running",
+        }))
+        .unwrap();
+        thread.messages[1].tool_calls.push(call.clone());
+        grew(&thread, true);
+        call.output = Some("done".into());
+        thread.messages[1].tool_calls[0] = call;
+        grew(&thread, true);
+        thread.plan.push(PlanStep {
+            text: "step".into(),
+            status: PlanStatus::Pending,
+        });
+        grew(&thread, true);
+        grew(&thread, false);
+    }
+
+    #[test]
+    fn only_a_send_seen_from_this_transcript_brings_the_reader_back() {
+        let [one, other] = [Uuid::new_v4(), Uuid::new_v4()];
+        // Opening a conversation, linked or not, is not a send.
+        assert!(!sent_again(None, one, 3));
+        assert!(sent_again(Some((one, 3)), one, 4));
+        assert!(!sent_again(Some((one, 3)), one, 3));
+        // Switching conversations counts the new one afresh.
+        assert!(!sent_again(Some((one, 3)), other, 7));
     }
 
     #[test]

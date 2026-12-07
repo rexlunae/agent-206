@@ -27,6 +27,9 @@ pub(crate) struct Draft {
     pub(crate) attachments: Signal<Vec<TextAttachment>>,
     /// Images the gateway has stored for this message.
     pub(crate) images: Signal<Vec<ImageAttachment>>,
+    /// How many messages this composer has sent or steered in, so the
+    /// transcript can bring the reader back to its end on each.
+    pub(crate) sent: Signal<u64>,
 }
 impl Draft {
     pub(crate) fn is_empty(&self) -> bool {
@@ -59,6 +62,7 @@ impl Drafts {
             text: Signal::new_in_scope(String::new(), self.owner),
             attachments: Signal::new_in_scope(Vec::new(), self.owner),
             images: Signal::new_in_scope(Vec::new(), self.owner),
+            sent: Signal::new_in_scope(0, self.owner),
         })
     }
     /// Empties and forgets every draft, including one a composer still shows.
@@ -70,6 +74,7 @@ impl Drafts {
                 mut text,
                 mut attachments,
                 mut images,
+                ..
             } = draft;
             text.set(String::new());
             attachments.set(Vec::new());
