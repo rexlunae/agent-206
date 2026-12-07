@@ -151,6 +151,52 @@ fn sent_at(at: u64) -> Option<SentAt> {
     })
 }
 
+/// Puts `text` on the clipboard: the browser's in the web client, the
+/// system's natively (WebKit withholds the web clipboard from the desktop
+/// app's custom origin). Says whether it worked; a failure is logged.
+#[cfg(target_arch = "wasm32")]
+async fn copy_text(text: &str) -> bool {
+    match fc_dioxus::core::platform::DomBridge.copy_text(text).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not copy a message"
+            );
+            false
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+async fn copy_text(text: &str) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    // Kept for the process: on Linux the clipboard's contents are served by
+    // the instance that set them, and would go with it.
+    static CLIPBOARD: OnceLock<Mutex<Option<arboard::Clipboard>>> = OnceLock::new();
+    let cell = CLIPBOARD.get_or_init(|| Mutex::new(None));
+    let mut held = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = match held.as_mut() {
+        Some(clipboard) => clipboard.set_text(text),
+        None => arboard::Clipboard::new().and_then(|mut clipboard| {
+            let set = clipboard.set_text(text);
+            *held = Some(clipboard);
+            set
+        }),
+    };
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not copy a message"
+            );
+            false
+        }
+    }
+}
+
 /// Copies a message's Markdown, saying whether it worked.
 #[component]
 fn CopyAction(text: String) -> Element {
@@ -158,14 +204,7 @@ fn CopyAction(text: String) -> Element {
     let copy = move |_| {
         let text = text.clone();
         async move {
-            let result = fc_dioxus::core::platform::DomBridge.copy_text(&text).await;
-            if let Err(error) = &result {
-                tracing::warn!(
-                    error = error as &dyn std::error::Error,
-                    "could not copy a message"
-                );
-            }
-            copied.set(Some(result.is_ok()));
+            copied.set(Some(copy_text(&text).await));
         }
     };
     let (icon, label) = match copied() {
@@ -280,10 +319,15 @@ fn MessageImage(image: ImageAttachment) -> Element {
     }
 }
 
-/// The running reply is still writing its newest assistant message.
+/// The running reply is still writing its newest assistant message. A
+/// message that asked for tools is finished: the run writes its calls only
+/// once the text is done, and may then wait on an approval or a question.
 fn streaming(thread: &Thread, message: &Message, running: bool) -> bool {
     running
         && message.role == Role::Assistant
+        && message.tool_calls.is_empty()
+        && thread.approvals.is_empty()
+        && thread.prompts.is_empty()
         && thread
             .messages
             .last()
@@ -442,6 +486,16 @@ mod tests {
         assert!(streaming(&thread, &reply, true));
         assert!(!streaming(&thread, &reply, false));
         assert!(!streaming(&thread, &user, true));
+        // A reply that asked for a tool is done, though the run goes on.
+        let mut asked = reply.clone();
+        asked.tool_calls = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "call", "tool": "tool", "arguments": "{}", "digest": "d", "state": "awaiting_approval",
+            }))
+            .unwrap(),
+        ];
+        thread.messages[1] = asked.clone();
+        assert!(!streaming(&thread, &asked, true));
         thread.messages.push(user.clone());
         assert!(!streaming(&thread, &reply, true));
     }

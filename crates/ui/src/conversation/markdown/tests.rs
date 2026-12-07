@@ -163,3 +163,15 @@ fn every_rendering_passes_the_accessibility_check() {
     let report = fc_dioxus::testing::audit(&html);
     assert_eq!(report.errors(), 0, "{report:?}\n{html}");
 }
+
+#[test]
+fn an_image_inside_a_link_keeps_the_outer_link_alone() {
+    let report = format!("https://example.invalid/{}", word());
+    let html = render(&format!(
+        "[![Build status](https://example.invalid/badge.svg)]({report})"
+    ));
+    assert_eq!(html.matches("<a ").count(), 1, "{html}");
+    assert!(html.contains(&format!("href=\"{report}\"")), "{html}");
+    assert!(!html.contains("badge.svg"), "{html}");
+    assert!(html.contains("Image: Build status"), "{html}");
+}

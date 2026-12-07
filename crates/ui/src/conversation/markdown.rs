@@ -13,7 +13,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Par
 #[component]
 pub(crate) fn Markdown(source: String) -> Element {
     let nodes = parse(&source);
-    rsx! { {nodes.iter().map(node)} }
+    children(&nodes, false)
 }
 
 /// What the parser read, as a tree.
@@ -171,7 +171,8 @@ pub(crate) fn followable(target: &str) -> Option<String> {
     matches!(scheme.as_str(), "http" | "https" | "mailto").then(|| target.to_owned())
 }
 
-fn node(node: &Node) -> Element {
+/// `in_link` while an ancestor is a link, so nothing inside makes a second one.
+fn node(node: &Node, in_link: bool) -> Element {
     match node {
         Node::Text(text) => rsx! { "{text}" },
         Node::Code(text) => rsx! { code { "{text}" } },
@@ -186,16 +187,16 @@ fn node(node: &Node) -> Element {
             rsx! { span { role: "img", aria_label: said, "{glyph} " } }
         }
         Node::CodeBlock { lang, text } => code_block(lang.as_deref(), text),
-        Node::Element { kind, children } => element(kind, children),
+        Node::Element { kind, children } => element(kind, children, in_link),
     }
 }
 
-fn children(nodes: &[Node]) -> Element {
-    rsx! { {nodes.iter().map(node)} }
+fn children(nodes: &[Node], in_link: bool) -> Element {
+    rsx! { {nodes.iter().map(|child| node(child, in_link))} }
 }
 
-fn element(kind: &Kind, nodes: &[Node]) -> Element {
-    let inner = children(nodes);
+fn element(kind: &Kind, nodes: &[Node], in_link: bool) -> Element {
+    let inner = children(nodes, in_link || matches!(kind, Kind::Link(Some(_))));
     match kind {
         Kind::Paragraph => rsx! { p { {inner} } },
         // A message sits under the page's and the conversation's headings.
@@ -213,10 +214,11 @@ fn element(kind: &Kind, nodes: &[Node]) -> Element {
         Kind::Link(Some(href)) => rsx! {
             a { href: "{href}", target: "_blank", rel: "noopener noreferrer", {inner} }
         },
-        Kind::Image(Some(href)) => rsx! {
+        // An image inside a link is that link's label: the outer target stays.
+        Kind::Image(Some(href)) if !in_link => rsx! {
             a { href: "{href}", target: "_blank", rel: "noopener noreferrer", "Image: " {inner} }
         },
-        Kind::Image(None) => rsx! { span { "Image: " {inner} } },
+        Kind::Image(_) => rsx! { span { "Image: " {inner} } },
         Kind::Table(numeric) => table(numeric, nodes),
         Kind::Link(None) | Kind::TableHead | Kind::TableRow | Kind::TableCell | Kind::Plain => {
             inner
@@ -290,7 +292,7 @@ fn table(numeric: &[bool], nodes: &[Node]) -> Element {
             key: index.to_string(),
             cells: cells
                 .into_iter()
-                .map(|cell| TableCell::rich(plain_text(cell), children(cell)))
+                .map(|cell| TableCell::rich(plain_text(cell), children(cell, false)))
                 .collect(),
             selected: false,
         })
