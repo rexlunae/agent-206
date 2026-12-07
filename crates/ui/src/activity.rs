@@ -375,9 +375,7 @@ fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
         ),
         EventKind::ExtensionChanged { id } => {
             let name = snapshot
-                .plugins
-                .iter()
-                .find(|plugin| plugin.id == *id)
+                .plugin(id)
                 .map_or(id.as_str(), |plugin| plugin.name.as_str());
             (
                 IconName::Plus,
