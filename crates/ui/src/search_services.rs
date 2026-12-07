@@ -1,11 +1,8 @@
 //! The web search services the native `web_search` tool may query, on the
 //! Connections page: added and removed through the same settings command as
 //! `agent206 search-services`.
-use crate::{State, dispatch};
-use a206_core::{
-    Command,
-    web_search::{SearchApi, SearchConfig},
-};
+use crate::State;
+use a206_core::web_search::{SearchApi, SearchConfig};
 use fc_dioxus::prelude::*;
 
 #[component]
@@ -46,11 +43,11 @@ pub fn SearchServices() -> Element {
             if let Some(chosen) = chosen { CardBody { Text { tone: TextTone::Muted, "{chosen.setup()}" } } }
             CardFooter { Button { variant: ButtonVariant::Primary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
-                let mut settings = state.data.read().settings.clone();
+                state.save_settings(|settings| {
                 let mut service = SearchConfig::new(label().trim().to_owned(), chosen, credential().trim().to_owned());
                 service.base_url = endpoint().trim().to_owned();
                 settings.search_services.push(service);
-                dispatch(state, Command::SaveSettings(Box::new(settings)));
+                });
             }, "Save search service" } }
         }
         for service in &snapshot.settings.search_services {
@@ -58,9 +55,9 @@ pub fn SearchServices() -> Element {
                 CardHeader { CardTitle { "{service.label}" } CardSubtitle { "{service.base_url}" } }
                 CardBody { Cluster { Badge { "{service.api.label()}" } Badge { "Vault credential: {service.credential}" } } }
                 CardFooter { Button { variant: ButtonVariant::Ghost, onclick: move |_| {
-                    let mut settings = state.data.read().settings.clone();
+                    state.save_settings(|settings| {
                     settings.search_services.retain(|s| s.id != id);
-                    dispatch(state, Command::SaveSettings(Box::new(settings)));
+                    });
                 }, "Remove search service" } }
             } } }
         }

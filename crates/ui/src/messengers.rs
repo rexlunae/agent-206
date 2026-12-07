@@ -206,7 +206,7 @@ fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> 
             } else {
                 Button { variant: ButtonVariant::Secondary, availability: if config.enabled { Availability::Enabled } else { Availability::Disabled }, onclick: { let name = name.clone(); move |_| dispatch(state, Command::ConnectMessenger { name: name.clone() }) }, "Connect" }
             }
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut settings = state.data.read().settings.clone(); settings.messengers.retain(|m| m.name != name); dispatch(state, Command::SaveSettings(Box::new(settings))); }, "Remove messenger" }
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { settings.messengers.retain(|m| m.name != name); }); }, "Remove messenger" }
         }
     } }
 }
@@ -476,9 +476,9 @@ fn AddMessenger() -> Element {
             entry.endpoint = Some(endpoint().trim().to_owned()).filter(|e| !e.is_empty());
             entry.login = Some(login().trim().to_owned()).filter(|l| service.needs_login() && !l.is_empty());
             entry.format = chosen_format;
-            let mut settings = state.data.read().settings.clone();
+            state.save_settings(|settings| {
             settings.messengers.push(entry);
-            dispatch(state, Command::SaveSettings(Box::new(settings)));
+            });
         }, "Add messenger" } }
     } }
 }

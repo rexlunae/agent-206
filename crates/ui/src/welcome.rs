@@ -5,10 +5,7 @@
 //! ones `agent206 setup` walks through, plus a provider and a first
 //! conversation; projects, messengers and skills follow as extras.
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{
-    Command, ErrorKind, ErrorReport, GatewayPhase, GatewayReport, MessengerKind, MessengerState,
-    Mode, Reply, SkillSummary, Snapshot,
-};
+use a206_core::{Command, ErrorKind, ErrorReport, GatewayPhase, Mode, Reply, SkillSummary};
 use fc_dioxus::prelude::*;
 
 /// What a vault card last read from its broker, in terms the checklist uses.
@@ -54,365 +51,26 @@ impl VaultProgress {
 /// a lock or unlock from another client or the CLI reaches the checklist.
 pub(crate) const VAULT_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Progress {
-    Done,
-    ToDo,
-    /// Recommended, not required.
-    Optional,
-    /// Nobody has reported it, or it is set up somewhere else.
-    Unknown,
-    Checking,
-    #[cfg(not(target_arch = "wasm32"))]
-    Unavailable,
-}
-impl Progress {
-    fn badge(self) -> (&'static str, BadgeTone, IconName) {
-        match self {
-            Self::Done => ("Done", BadgeTone::Success, IconName::Check),
-            Self::ToDo => ("To do", BadgeTone::Warning, IconName::ArrowEnd),
-            Self::Optional => ("Recommended", BadgeTone::Info, IconName::ArrowEnd),
-            Self::Unknown => ("Unknown", BadgeTone::Neutral, IconName::Info),
-            Self::Checking => ("Checking", BadgeTone::Neutral, IconName::Clock),
-            #[cfg(not(target_arch = "wasm32"))]
-            Self::Unavailable => ("Unavailable in TUI", BadgeTone::Warning, IconName::Info),
-        }
-    }
-}
+mod steps;
+pub(crate) use steps::unfinished;
+use steps::{Progress, Step, extras, steps};
+#[cfg(test)]
+use steps::{provider_step, vault_steps};
 
-#[derive(Clone, Debug, PartialEq)]
-struct Step {
-    title: &'static str,
-    detail: String,
-    progress: Progress,
-    /// The page where this step is done, when it is not on this one.
-    page: Option<Route>,
+/// The profile's skills as the gateway last listed them, and a way to list
+/// them again; `None` while a listing is pending.
+#[derive(Clone, Copy)]
+struct SkillListing {
+    skills: Signal<Option<Result<Vec<SkillSummary>, ErrorReport>>>,
+    /// Each read is numbered; only the latest may report, so a slow reply
+    /// from before an approval or a gateway switch never overwrites a newer one.
+    latest: Signal<u64>,
 }
-impl Step {
-    fn new(title: &'static str, progress: Progress, detail: impl Into<String>) -> Self {
-        Self {
-            title,
-            detail: detail.into(),
-            progress,
-            page: None,
-        }
-    }
-    fn on(mut self, page: Route) -> Self {
-        self.page = Some(page);
-        self
-    }
-}
-
-fn gateway_step(gateway: Option<&GatewayReport>) -> Step {
-    let step = match gateway {
-        None => Step::new(
-            "Choose and start a gateway",
-            Progress::Checking,
-            "Checking the configured gateway…",
-        ),
-        Some(report) => match report.phase {
-            GatewayPhase::Running => Step::new(
-                "Choose and start a gateway",
-                Progress::Done,
-                format!("Running: {}", report.target),
-            ),
-            GatewayPhase::Stopped => Step::new(
-                "Choose and start a gateway",
-                Progress::ToDo,
-                format!(
-                    "Stopped: {}. Start it from the Gateway page.",
-                    report.target
-                ),
-            ),
-            GatewayPhase::Offline => Step::new(
-                "Choose and start a gateway",
-                Progress::ToDo,
-                format!(
-                    "Not reachable: {}. The Gateway page shows why.",
-                    report.target
-                ),
-            ),
-        },
-    };
-    step.on(Route::Gateway {})
-}
-
-fn vault_steps(vault: Option<VaultSeen>, gateway: Option<&GatewayReport>) -> [Step; 3] {
-    const VAULT: &str = "Create and unlock the vault";
-    const TOTP: &str = "Enroll an authenticator";
-    const PAIR: &str = "Pair the gateway with the vault";
-    let unknown = |title, detail: &str| Step::new(title, Progress::Unknown, detail);
-    match vault {
-        None => [VAULT, TOTP, PAIR]
-            .map(|title| Step::new(title, Progress::Checking, "Checking the vault…")),
-        #[cfg(not(target_arch = "wasm32"))]
-        Some(VaultSeen::Unavailable) => [VAULT, TOTP, PAIR].map(|title| {
-            Step::new(title, Progress::Unavailable,
-                "Vault controls cannot keep secrets private in the TUI. Use the desktop client or run `agent206 vault --help` in a trusted terminal on the gateway host.")
-        }),
-        Some(VaultSeen::Remote) => {
-            let detail =
-                "This gateway runs on another computer. Run `agent206 setup` in a terminal there.";
-            [
-                unknown(VAULT, detail),
-                unknown(TOTP, detail),
-                unknown(PAIR, detail),
-            ]
-        }
-        Some(VaultSeen::Unreadable) => {
-            let detail = "The vault state could not be read. The vault card below shows why.";
-            [
-                unknown(VAULT, detail),
-                unknown(TOTP, detail),
-                unknown(PAIR, detail),
-            ]
-        }
-        Some(VaultSeen::Facts(facts)) => {
-            let vault = match (facts.exists, facts.unlocked) {
-                (false, _) => Step::new(
-                    VAULT,
-                    Progress::ToDo,
-                    "Choose a password below. It encrypts every credential and cannot be recovered.",
-                ),
-                (true, false) => Step::new(
-                    VAULT,
-                    Progress::ToDo,
-                    "The vault is locked. Unlock it below.",
-                ),
-                (true, true) => Step::new(VAULT, Progress::Done, "Created and unlocked."),
-            };
-            let totp = match facts.totp_enrolled {
-                Some(true) => Step::new(TOTP, Progress::Done, "Two-factor authentication is on."),
-                Some(false) => Step::new(
-                    TOTP,
-                    Progress::Optional,
-                    "Adds a code from your authenticator app to unlocking and sensitive changes.",
-                ),
-                None if !facts.exists => Step::new(TOTP, Progress::ToDo, "Create the vault first."),
-                None => unknown(TOTP, "Unknown while the vault is locked."),
-            };
-            // As in the doctor: the broker voids pairings on lock, so a token
-            // the gateway still holds counts only while the broker also
-            // reports a pairing for this unlock.
-            let held = gateway
-                .and_then(|report| report.info.as_ref())
-                .and_then(|info| info.vault_paired);
-            let running = gateway.is_some_and(|report| report.phase == GatewayPhase::Running);
-            let pair = match (held, facts.paired) {
-                _ if !facts.unlocked => Step::new(
-                    PAIR,
-                    Progress::ToDo,
-                    "Unlock the vault first; locking it ends every pairing.",
-                ),
-                _ if !running => {
-                    Step::new(PAIR, Progress::ToDo, "Start the gateway, then pair it.")
-                }
-                (Some(false), _) | (_, Some(false)) => Step::new(
-                    PAIR,
-                    Progress::ToDo,
-                    "Not paired. Pair it from the desktop vault card, or run `agent206 setup`.",
-                ),
-                (Some(true), Some(true)) => Step::new(
-                    PAIR,
-                    Progress::Done,
-                    "The gateway can make requests that use your credentials.",
-                ),
-                _ => unknown(
-                    PAIR,
-                    "The vault and the gateway have not both reported this pairing.",
-                ),
-            };
-            [vault, totp, pair]
-        }
-    }
-}
-
-/// Done once an unexpired catalog lists a model, since a conversation can
-/// only use one of those.
-fn provider_step(snapshot: &Snapshot, now: u64) -> Step {
-    const TITLE: &str = "Connect a model provider";
-    let connections = snapshot.settings.providers.len();
-    let models = crate::messengers::current_models(snapshot, now).count();
-    let step = match (connections, models) {
-        (0, _) => Step::new(
-            TITLE,
-            Progress::ToDo,
-            "Add a hosted API or a local server. Models come from the provider's own catalog.",
-        ),
-        (_, 0) => Step::new(
-            TITLE,
-            Progress::ToDo,
-            format!(
-                "Connections: {connections}. No current catalog lists a model; refresh one on Connections."
-            ),
-        ),
-        _ => Step::new(
-            TITLE,
-            Progress::Done,
-            format!("Connections: {connections}. Models listed by their APIs: {models}."),
-        ),
-    };
-    step.on(Route::Providers {})
-}
-
-fn conversation_step(snapshot: &Snapshot) -> Step {
-    const TITLE: &str = "Start a conversation";
-    match snapshot.threads.len() {
-        0 => Step::new(
-            TITLE,
-            Progress::ToDo,
-            "Start one below or from the workspace.",
-        ),
-        count => Step::new(TITLE, Progress::Done, format!("{count} so far.")),
-    }
-}
-
-fn steps(
-    gateway: Option<&GatewayReport>,
-    vault: Option<VaultSeen>,
-    snapshot: &Snapshot,
-    now: u64,
-) -> Vec<Step> {
-    let mut steps = vec![gateway_step(gateway)];
-    steps.extend(vault_steps(vault, gateway));
-    steps.push(provider_step(snapshot, now));
-    steps.push(conversation_step(snapshot));
-    steps
-}
-
-/// Steps that widen what Agent 206 can reach. None is needed to start, so they
-/// stay out of the checklist count.
-/// `skills` is the gateway's last skill listing: `None` until it answers.
-/// `running` is whether the gateway reports itself running now; otherwise the
-/// snapshot's messenger states are from before it stopped.
-fn extras(
-    snapshot: &Snapshot,
-    running: bool,
-    skills: Option<&Result<Vec<SkillSummary>, ErrorReport>>,
-) -> [Step; 3] {
-    let done_or = |done: bool, title, detail: String, hint: String| {
-        if done {
-            Step::new(title, Progress::Done, detail)
-        } else {
-            Step::new(title, Progress::Optional, hint)
-        }
-    };
-    let projects = snapshot.projects.len();
-    let messengers = &snapshot.settings.messengers;
-    let enabled: Vec<_> = messengers.iter().filter(|m| m.enabled).collect();
-    // What the gateway reports for a turned-on messenger; one it has not
-    // reported yet has not started.
-    let state = |name: &str| {
-        snapshot
-            .messengers
-            .iter()
-            .find(|status| status.name == name)
-            .map_or(MessengerState::Stopped, |status| status.state)
-    };
-    let connected = enabled
-        .iter()
-        .filter(|m| state(&m.name) == MessengerState::Connected)
-        .count();
-    const MESSENGER: &str = "Connect a messenger";
-    let messenger = if !running && !enabled.is_empty() {
-        Step::new(
-            MESSENGER,
-            Progress::Unknown,
-            "The gateway is not running, so whether a messenger is connected is unknown.",
-        )
-    } else {
-        done_or(
-            connected > 0,
-            MESSENGER,
-            format!("Connected: {connected} of {}.", messengers.len()),
-            if messengers.is_empty() {
-                let kinds: Vec<_> = MessengerKind::ALL.iter().map(|kind| kind.label()).collect();
-                let kinds = match kinds.split_last() {
-                    Some((last, rest)) if !rest.is_empty() => {
-                        format!("{} or {last}", rest.join(", "))
-                    }
-                    _ => kinds.concat(),
-                };
-                format!(
-                    "Reach your agent from {kinds}. Any token it signs in with stays in the vault."
-                )
-            } else if enabled.is_empty() {
-                "Configured but turned off; a messenger connects only once you turn it on.".into()
-            } else {
-                let states: Vec<_> = enabled
-                    .iter()
-                    .map(|m| format!("{}: {}", m.name, state(&m.name).label()))
-                    .collect();
-                format!(
-                    "Turned on but not connected ({}). The Messengers page shows why.",
-                    states.join(", ")
-                )
-            },
-        )
-    };
-    [
-        done_or(
-            projects > 0,
-            "Add a project",
-            format!("Projects: {projects}."),
-            "Point a project at a folder so its conversations share a root and a coordinator."
-                .into(),
-        )
-        .on(Route::Projects {}),
-        messenger.on(Route::Messengers {}),
-        skill_step(skills, done_or).on(Route::Extensions {}),
-    ]
-}
-
-/// Counts what the gateway offers now: an approval whose `SKILL.md` changed
-/// since, or that no longer exists, is not an enabled skill.
-fn skill_step(
-    skills: Option<&Result<Vec<SkillSummary>, ErrorReport>>,
-    done_or: impl Fn(bool, &'static str, String, String) -> Step,
-) -> Step {
-    const TITLE: &str = "Enable a skill";
-    match skills {
-        None => Step::new(TITLE, Progress::Checking, "Reading the gateway's skills…"),
-        Some(Err(_)) => Step::new(
-            TITLE,
-            Progress::Unknown,
-            "The gateway's skills could not be read; the error is shown below.",
-        ),
-        Some(Ok(list)) => {
-            let enabled = list.iter().filter(|skill| skill.enabled).count();
-            let changed = list.iter().filter(|skill| skill.changed).count();
-            let hint = if changed > 0 {
-                format!(
-                    "Changed since you approved them: {changed}. Review them again to turn them back on."
-                )
-            } else {
-                "Review a skill folder from your profile and turn it on. Skills never add permissions."
-                    .into()
-            };
-            done_or(enabled > 0, TITLE, format!("Enabled: {enabled}."), hint)
-        }
-    }
-}
-
-/// Whether the workspace should point at this page: the steps the snapshot
-/// alone can tell are unfinished.
-pub(crate) fn unfinished(snapshot: &Snapshot, now: u64) -> bool {
-    provider_step(snapshot, now).progress != Progress::Done || snapshot.threads.is_empty()
-}
-
-#[component]
-pub(crate) fn Welcome() -> Element {
-    let state = use_context::<State>();
-    let progress = use_context_provider(|| VaultProgress(Signal::new(None)));
-    let now = crate::messengers::use_catalog_clock(state)();
-    let mut skills = use_signal(|| None::<Result<Vec<SkillSummary>, ErrorReport>>);
-    // Each read is numbered; only the latest may report, so a slow reply
-    // from before an approval or a gateway switch never overwrites a newer one.
-    let mut latest = use_signal(|| 0_u64);
-    let mut reload = move || {
-        let request = latest.peek().wrapping_add(1);
-        latest.set(request);
-        skills.set(None);
+impl SkillListing {
+    fn reload(mut self) {
+        let request = self.latest.peek().wrapping_add(1);
+        self.latest.set(request);
+        self.skills.set(None);
         // Detached: the reply lands in this page's signals, and one that
         // outlives the page or a newer read is dropped by the check below.
         spawn(async move {
@@ -427,51 +85,50 @@ pub(crate) fn Welcome() -> Element {
                     Err(report)
                 }
             };
-            if *latest.peek() == request {
-                skills.set(Some(read));
+            if *self.latest.peek() == request {
+                self.skills.set(Some(read));
             }
         });
+    }
+}
+/// Lists the skills now and again whenever approvals made elsewhere arrive
+/// as settings revisions or another gateway is chosen; edits to a skill's
+/// files change neither, so the page also offers a refresh.
+fn use_skill_listing(state: State) -> SkillListing {
+    let listing = SkillListing {
+        skills: use_signal(|| None),
+        latest: use_signal(|| 0),
     };
-    // Approvals made elsewhere arrive as settings revisions, and a switch to
-    // another gateway changes its generation; edits to a skill's files change
-    // neither, so the card also offers a refresh.
     let revision = state.data.read().settings.revision;
     let gateway_generation = (state.gateway_generation)();
     use_effect(use_reactive!(|revision, gateway_generation| {
         let _ = (revision, gateway_generation);
-        reload();
+        listing.reload();
     }));
+    listing
+}
+
+#[component]
+pub(crate) fn Welcome() -> Element {
+    let state = use_context::<State>();
+    let progress = use_context_provider(|| VaultProgress(Signal::new(None)));
+    let now = crate::messengers::use_catalog_clock(state)();
+    let listing = use_skill_listing(state);
     let vault = initial_vault(progress);
     let snapshot = state.data.read();
     let gateway = state.gateway.read();
     let steps = steps(gateway.as_ref(), vault, &snapshot, now);
-    let done = steps
-        .iter()
-        .filter(|step| step.progress == Progress::Done)
-        .count();
-    let total = steps.len();
     let gateway_running = gateway
         .as_ref()
         .is_some_and(|report| report.phase == GatewayPhase::Running);
-    let extras = extras(&snapshot, gateway_running, skills.read().as_ref());
-    let skills_failed = skills
-        .read()
-        .as_ref()
-        .and_then(|read| read.as_ref().err().cloned());
+    let skills = (listing.skills)();
+    let extras = extras(&snapshot, gateway_running, skills.as_ref());
+    let skills_failed = skills.and_then(Result::err);
     rsx! { PageFrame { icon: IconName::Check, kicker: "Get started", title: "Set up Agent 206.", description: "Each step shows what your gateway and vault report now. Finish them in any order; this page updates as you go.", settings_child: true,
-        Card { variant: CardVariant::Feature,
-            CardHeader { CardTitle { "Setup checklist" }
-                Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" }
-            }
-            CardBody {
-                List { ordered: true, divided: true,
-                    for step in steps { StepItem { key: "{step.title}", step } }
-                }
-            }
-        }
+        SetupChecklist { steps }
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "When you're ready" }
-                Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| reload(), "Check skills again" }
+                Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| listing.reload(), "Check skills again" }
             }
             CardBody {
                 List { divided: true,
@@ -495,6 +152,26 @@ pub(crate) fn Welcome() -> Element {
         }
         Card { variant: CardVariant::Subtle,
             CardBody { Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." } }
+        }
+    } }
+}
+
+/// The first-run steps in order, with how many are done.
+#[component]
+fn SetupChecklist(steps: Vec<Step>) -> Element {
+    let done = steps
+        .iter()
+        .filter(|step| step.progress == Progress::Done)
+        .count();
+    let total = steps.len();
+    rsx! { Card { variant: CardVariant::Feature,
+        CardHeader { CardTitle { "Setup checklist" }
+            Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" }
+        }
+        CardBody {
+            List { ordered: true, divided: true,
+                for step in steps { StepItem { key: "{step.title}", step } }
+            }
         }
     } }
 }
@@ -537,7 +214,10 @@ fn native_vault(placement: crate::vault::Placement, terminal: bool) -> Option<Va
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Catalog, GatewayInfo, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
+    use a206_core::{
+        Catalog, GatewayInfo, GatewayReport, MessengerKind, MessengerState, ModelInfo, ModelKey,
+        ProviderApi, ProviderConfig, Snapshot,
+    };
     use uuid::Uuid;
 
     #[test]

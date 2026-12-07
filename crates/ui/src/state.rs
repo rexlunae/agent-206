@@ -25,6 +25,13 @@ pub(crate) struct State {
     pub sign_in: Signal<bool>,
 }
 impl State {
+    /// Save the gateway's settings with `change` applied to those of the
+    /// latest snapshot.
+    pub(crate) fn save_settings(self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = self.data.read().settings.clone();
+        change(&mut settings);
+        crate::dispatch(self, a206_core::Command::SaveSettings(Box::new(settings)));
+    }
     /// The gateway is connected and not starting, stopping or switching, so
     /// it takes commands that create work.
     pub(crate) fn ready(&self) -> bool {
