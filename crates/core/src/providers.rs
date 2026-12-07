@@ -222,7 +222,7 @@ impl ProviderPreset {
                 "Hosted",
                 OpenAi,
                 "https://openrouter.ai/api/v1",
-                "Public model discovery is available without an API key; inference needs the vault broker.",
+                "Model discovery is public and does not need a key. For inference, choose or add a vault credential for https://openrouter.ai.",
             ),
             (
                 "perplexity",

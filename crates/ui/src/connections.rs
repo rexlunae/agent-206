@@ -4,6 +4,10 @@ use crate::{State, error::ErrorNotice};
 use a206_core::{Command, ErrorKind, ErrorReport, Id, ProviderConfig, Reply, Settings};
 use fc_dioxus::prelude::*;
 
+pub(crate) fn credential_reference(reference: Option<String>) -> Option<String> {
+    reference.filter(|name| !name.is_empty())
+}
+
 fn update(base: &Settings, draft: &ProviderConfig) -> Result<Settings, ErrorReport> {
     let mut settings = base.clone();
     let account = settings
@@ -25,12 +29,7 @@ fn update(base: &Settings, draft: &ProviderConfig) -> Result<Settings, ErrorRepo
     *account = ProviderConfig {
         label: draft.label.trim().into(),
         base_url: draft.base_url.trim().into(),
-        credential: draft
-            .credential
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        credential: credential_reference(draft.credential.clone()),
         ..draft.clone()
     };
     Ok(settings)
@@ -80,13 +79,14 @@ pub(crate) fn ConnectionEditor(
     let mut draft = use_signal(|| initial.providers.iter().find(|p| p.id == provider).cloned());
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
+    let mut adding_key = use_signal(|| None::<crate::vault::ProviderKey>);
     let api = use_memo(move || draft().map(|p| p.api.label().to_owned()));
     let name = use_memo(move || draft().map(|p| p.label).unwrap_or_default());
     let url = use_memo(move || draft().map(|p| p.base_url).unwrap_or_default());
     let credential = use_memo(move || draft().and_then(|p| p.credential).unwrap_or_default());
     let stale = base.read().revision != state.data.read().settings.revision;
     let online = (state.connected)();
-    let disabled = busy() || !online;
+    let disabled = busy() || !online || adding_key().is_some();
     let availability = if disabled {
         Availability::Disabled
     } else {
@@ -97,24 +97,45 @@ pub(crate) fn ConnectionEditor(
         state.data.read().settings.revision,
         draft.read().as_ref(),
         online,
-        busy(),
+        busy() || adding_key().is_some(),
     )
     .is_some();
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         Divider {}
         h3 { "Edit connection" }
-        p { class: "a206-muted", "Changing a connection stops its active responses and clears its cached model catalog. Refresh models after saving. This does not grant access to a vault credential." }
+        p { class: "fc-u-text-muted", "Changing a connection stops its active responses and clears its cached model catalog. Refresh models after saving. This does not grant access to a vault credential." }
         if stale { Alert { tone: AlertTone::Warning, "Settings changed. Your draft is preserved. Reload before editing the current connection." } }
         if !online { p { "Gateway is disconnected. Reconnect before saving." } }
         if draft().is_none() { p { "Connection is unavailable. Close this editor and refresh connections." } }
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             Field { label: rsx! { "Connection name" }, Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.label = v; } } } }
             Field { label: rsx! { "API base URL" }, hint: rsx! { "HTTPS or loopback HTTP. No credentials or query parameters." }, Input { r#type: InputType::Url, availability: availability.clone(), value: ReadSignal::from(url), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.base_url = v; } } } }
             Field { label: rsx! { "Protocol" }, Select { label: name!("Connection API protocol"), availability: availability.clone(), value: ReadSignal::from(api), options: a206_core::ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |v| { if let Some(api) = a206_core::ProviderApi::ALL.into_iter().find(|a| a.label() == v) && let Some(p) = draft.write().as_mut() { p.api = api; } } } }
-            Field { label: rsx! { "Vault credential name" }, hint: rsx! { "Saved credential reference only. Never paste a key. Leave blank to remove the reference." }, Input { availability: availability.clone(), value: ReadSignal::from(credential), oninput: move |v: String| { if let Some(p) = draft.write().as_mut() { p.credential = (!v.is_empty()).then_some(v); } } } }
+        }
+        if credential().is_empty() { p { "No vault credential selected." } }
+        else {
+            p { "A vault credential is configured." }
+            Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| { if let Some(p) = draft.write().as_mut() { p.credential = None; } }, "Remove credential selection" }
+        }
+        Button { variant: ButtonVariant::Secondary,
+            availability: if !disabled && draft.read().as_ref().is_some_and(|p| !p.label.trim().is_empty() && a206_core::providers::base_url(p.base_url.trim()).is_ok()) { Availability::Enabled } else { Availability::Disabled },
+            onclick: move |_| {
+                if let Some(p) = draft.read().as_ref()
+                    && let Ok(url) = a206_core::providers::base_url(p.base_url.trim()) {
+                    adding_key.set(Some(crate::vault::ProviderKey { label: p.label.trim().to_owned(), origin: url.origin().ascii_serialization() }));
+                }
+            }, "Choose or add vault credential"
+        }
+        if let Some(provider) = adding_key() {
+            p { "Unlock the vault and choose a credential bound to this origin, or select Add API key. A new key remains in the vault even if connection changes are canceled." }
+            crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| {
+                if let Some(p) = draft.write().as_mut() { p.credential = Some(name); }
+                adding_key.set(None);
+            } }
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
         }
         if let Some(report) = failure() { ErrorNotice { report, title: "Connection not saved".to_string() } }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             Button { variant: ButtonVariant::Primary, availability: if can_save { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let Some(settings) = change(&base.read(), state.data.read().settings.revision, draft.read().as_ref(), (state.connected)(), busy()) else { return; };
                 busy.set(true); failure.set(None);
@@ -135,7 +156,7 @@ pub(crate) fn ConnectionEditor(
                 draft.set(settings.providers.iter().find(|p| p.id == provider).cloned());
                 base.set(settings); failure.set(None);
             }, "Reload saved values" }
-            Button { variant: ButtonVariant::Ghost, availability: if busy() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: if busy() || adding_key().is_some() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
         }
     } }
 }
@@ -168,7 +189,7 @@ mod tests {
         assert_eq!(next.providers[0].label, "Renamed");
         assert_eq!(
             next.providers[0].credential.as_deref(),
-            Some("saved-reference")
+            Some(" saved-reference ")
         );
         assert_eq!(base, untouched);
         let mut expected = base;
@@ -178,7 +199,7 @@ mod tests {
     #[test]
     fn empty_reference_removes_binding_and_removed_accounts_are_not_recreated() {
         let (mut base, mut account) = fixture();
-        account.credential = Some("  ".into());
+        account.credential = Some(String::new());
         assert_eq!(
             update(&base, &account).unwrap().providers[0].credential,
             None
@@ -188,6 +209,16 @@ mod tests {
             update(&base, &account).unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn credential_references_are_kept_verbatim() {
+        assert_eq!(
+            credential_reference(Some(" team-key ".into())).as_deref(),
+            Some(" team-key ")
+        );
+        assert_eq!(credential_reference(Some(String::new())), None);
+        assert_eq!(credential_reference(None), None);
     }
     #[test]
     fn missing_fields_and_unexpected_success_replies_are_refused() {

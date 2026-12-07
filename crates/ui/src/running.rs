@@ -133,7 +133,7 @@ pub fn Running() -> Element {
             .map(|t| t.title.clone())
     };
     rsx! { PageFrame { icon: IconName::Play, kicker: "Supervision", title: "Running work.", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
-        div { class: "a206-grid",
+        div { class: "fc-grid-auto",
             Metric { label: name!("Running responses"), title: rsx! { "Running" }, value: Some(responses as f64), display: responses.to_string(), meta: rsx! { "Including subagents" } }
             Metric { label: name!("Waiting on you"), title: rsx! { "Waiting on you" }, value: Some(waiting.len() as f64), display: waiting.len().to_string(), meta: rsx! { "Conversations with approvals or questions" } }
             Metric { label: name!("Paused"), title: rsx! { "Paused" }, value: Some(paused as f64), display: paused.to_string(), meta: rsx! { "Paused by you; their subagents wait too" } }
@@ -166,8 +166,8 @@ pub fn Running() -> Element {
                     for job in scheduled {
                         NavLink { key: "{job.id}", label: job.name.clone(), href: chat(job.thread),
                             meta: rsx! { match title(job.thread) {
-                                Some(title) => rsx! { span { class: "a206-muted", "In {title}" } },
-                                None => rsx! { span { class: "a206-muted", "In a conversation that no longer exists" } },
+                                Some(title) => rsx! { span { class: "fc-u-text-muted", "In {title}" } },
+                                None => rsx! { span { class: "fc-u-text-muted", "In a conversation that no longer exists" } },
                             } } }
                     }
                 } }
@@ -199,7 +199,7 @@ fn RunCard(node: Node, connected: bool) -> Element {
         }
         CardBody {
             AgentStatus { state: lifecycle, label: rsx! { "{status}" } }
-            div { class: "a206-row",
+            div { class: "fc-cluster",
                 if !thread.plan.is_empty() { Badge { tone: BadgeTone::Accent, "Plan {done} of {thread.plan.len()} done" } }
                 if !thread.steering.is_empty() { Badge { "{added} to answer" } }
             }

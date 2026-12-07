@@ -4,12 +4,13 @@ use crate::{
 };
 use a206_core::{
     Capability, CodingBackend, Command, CompactionTrigger, ErrorKind, ErrorReport, ImageAttachment,
-    ImageType, InstructionStatus, MAX_IMAGE_BYTES, MAX_IMAGES, Mode, ModelKey, PlanStatus, Reply,
-    Role, RunState, Tally, TextAttachment, Thread, UsageTotal,
+    ImageType, InstructionStatus, MAX_IMAGE_BYTES, MAX_IMAGES, Mode, PlanStatus, Reply, Role,
+    RunState, Tally, TextAttachment, Thread, UsageTotal,
 };
 use fc_dioxus::prelude::*;
 use std::collections::HashMap;
 use uuid::Uuid;
+mod model_selector;
 /// Scrolls a linked message into view where the renderer can scroll.
 async fn reveal(mounted: MountedEvent) {
     match mounted.data().scroll_to(ScrollBehavior::Instant).await {
@@ -60,9 +61,9 @@ pub fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Ele
     let can_add = shown.len() + 1 < Columns::MAX_VISIBLE;
     rsx! {
         if let Some(thread) = thread {
-            div { class: "a206-chat-header a206-row a206-between",
+            div { class: "a206-chat-header fc-cluster fc-cluster--between",
                 strong { "Conversations" }
-                div { class: "a206-row a206-chat-actions",
+                div { class: "fc-cluster a206-chat-actions",
                     if can_add {
                         NativeSelect { class: "a206-split-selector", size: InputSize::Sm, aria_label: "Open another conversation beside this one", value: String::new(),
                             onchange: {
@@ -239,7 +240,6 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
     let has_model = thread.model.is_some();
     let selected_model = thread.model.clone();
     let allowed_for_mode = thread.subagent_models.clone();
-    let allowed_for_model = thread.subagent_models.clone();
     let mode = thread.mode;
     let mode_value = use_memo(move || {
         state
@@ -249,16 +249,6 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
             .iter()
             .find(|t| t.id == id)
             .map(|t| t.mode.label().to_owned())
-    });
-    let model_value = use_memo(move || {
-        state
-            .data
-            .read()
-            .threads
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(|t| t.model.as_ref())
-            .map(|k| format!("{}:{}", k.provider, k.model))
     });
     let can_create = (state.connected)() && state.gateway_busy.read().is_none();
     let mut submit = move || {
@@ -366,23 +356,6 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
     };
     let snapshot = state.data.read();
     let models: Vec<_> = snapshot.catalogs.iter().flat_map(|c| &c.models).collect();
-    let model_options = models
-        .iter()
-        .map(|model| {
-            let provider = snapshot
-                .settings
-                .providers
-                .iter()
-                .find(|p| p.id == model.key.provider)
-                .map(|p| p.label.as_str())
-                .unwrap_or("Unavailable connection");
-            SelectChoice::new(
-                format!("{}:{}", model.key.provider, model.key.model),
-                &model.name,
-            )
-            .in_group(provider)
-        })
-        .collect::<Vec<_>>();
     let details = use_id();
     let model = thread
         .model
@@ -450,7 +423,6 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
             .chain(efforts.into_iter().map(|v| SelectChoice::new(v.clone(), v)))
             .collect()
     };
-    let effort_unavailable = effort_options.is_empty() || running;
     let commands = crate::slash::suggestions(&draft());
     // A command needs no model; Send runs it (or says why it cannot run).
     let typed_command = !matches!(
@@ -465,13 +437,12 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
         Availability::Enabled
     };
     rsx! { Card { as_: CardTag::Div, class: "a206-conversation", aria_label: "Conversation",
-        div { class: "a206-pane-title a206-row a206-between", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
+        div { class: "a206-pane-title fc-cluster fc-cluster--between", strong { "{thread.title}" } Badge { tone: BadgeTone::Accent, "{mode.label()} · {thread.backend.label()}" } }
         div { class: "a206-messages",
             if thread.messages.is_empty() {
                 Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
-                EmptyState { compact: true, title: rsx! { "Let's make something worthwhile." },
-                    body: rsx! { if selected_model.is_some() { "Your conversation is ready. Describe the work you have in mind." } else { "Choose a model from a connected provider to begin." } },
-                    actions: rsx! { if models.is_empty() { LinkButton { variant: ButtonVariant::Secondary, href: Route::Providers {}.to_string(), "Connect a provider" } } }
+                EmptyState { compact: true, title: rsx! { "New conversation" },
+                    body: rsx! { if selected_model.is_some() { "Write a message to begin." } else { "Choose a model below. Use Manage models… in the selector to set up a provider." } },
                 }
                 }
             }
@@ -626,23 +597,13 @@ fn Conversation(thread: Thread, target: Option<Uuid>) -> Element {
                             options: Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())).collect(),
                             onchange: move |value: String| { if let Some(mode) = Mode::ALL.into_iter().find(|m| m.label() == value) { dispatch(state, Command::ConfigureThread { id, mode, model: selected_model.clone(), subagent_models: allowed_for_mode.clone() }); } }
                         }
-                        if model_options.is_empty() {
-                            LinkButton { class: "a206-model-connect", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                href: Route::Providers {}.to_string(), "Connect model" Icon { name: IconName::ChevronDown, size: IconSize::Sm }
-                            }
-                        } else {
-                            Select { class: "a206-compose-select a206-model-select", label: name!("Provider and model"), value: ReadSignal::from(model_value), availability,
-                                options: model_options, placeholder: "Choose model",
-                                onchange: move |value: String| {
-                                    let model = value.split_once(':').and_then(|(provider, model)| Some(ModelKey { provider: Uuid::parse_str(provider).ok()?, model: model.into() }));
-                                    dispatch(state, Command::ConfigureThread { id, mode, model, subagent_models: allowed_for_model.clone() });
-                                }
-                            }
-                        }
+                        model_selector::ModelSelector { id: thread.id, model: thread.model.clone(), availability }
+                        if !effort_options.is_empty() {
                         Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
-                            options: effort_options, placeholder: "Effort —", title: if effort_unavailable { "Effort choices not reported by the selected model API" } else { "Reasoning effort" },
-                            availability: if effort_unavailable { Availability::Disabled } else { Availability::Enabled },
+                            options: effort_options, placeholder: "Reasoning effort", title: "Reasoning effort",
+                            availability: if running { Availability::Disabled } else { Availability::Enabled },
                             onchange: move |effort: String| dispatch(state, Command::SetEffort { thread: id, effort: (!effort.is_empty()).then_some(effort) })
+                        }
                         }
                     }
                     div { class: "a206-compose-widgets",
@@ -704,12 +665,12 @@ fn Inspector(thread: Thread) -> Element {
     let state = use_context::<State>();
     let snapshot = state.data.read();
     let id = thread.id;
-    rsx! { aside { class: "a206-inspector a206-stack", aria_label: "Conversation details",
+    rsx! { aside { class: "a206-inspector fc-stack", aria_label: "Conversation details",
         h3 { "Conversation details" }
         ThreadFacts { thread: thread.clone() }
         BackendControls { thread: thread.clone() }
         if thread.backend == CodingBackend::Native {
-            div { key: "{id}", class: "a206-stack",
+            div { key: "{id}", class: "fc-stack",
                 Divider {}
                 crate::budgets::RunBudgets { thread: id }
                 Divider {}
@@ -720,8 +681,8 @@ fn Inspector(thread: Thread) -> Element {
         crate::subagents::Subagents { thread: id }
         Divider {}
         h3 { "Subagent models" }
-        p { class: "a206-muted", "Choose which models this conversation may delegate to." }
-        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { p { class: "a206-number", "Connect a provider to discover models." } }
+        p { class: "fc-u-text-muted", "Choose which models this conversation may delegate to." }
+        if snapshot.catalogs.iter().all(|c| c.models.is_empty()) { p { class: "fc-u-mono fc-u-text-muted", "Connect a provider to discover models." } }
         for model in snapshot.catalogs.iter().flat_map(|c| &c.models) {
             SubagentModel { key: "{model.key.provider}:{model.key.model}", thread: id, model: model.clone() }
         }
@@ -796,7 +757,7 @@ fn BackendControls(thread: Thread) -> Element {
         Availability::Enabled
     };
     let grants = thread.grant.capabilities.clone();
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         h3 { "Agent engine" }
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
@@ -804,11 +765,11 @@ fn BackendControls(thread: Thread) -> Element {
         }
         LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: Route::Providers {}.to_string(), "Manage connections" }
         if thread.backend == CodingBackend::Native {
-            p { class: "a206-muted", "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
+            p { class: "fc-u-text-muted", "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
         } else {
-            p { class: "a206-muted", "Project tools are off until you grant them. External subagents and direct network access are disabled." }
+            p { class: "fc-u-text-muted", "Project tools are off until you grant them. External subagents and direct network access are disabled." }
         }
-        if thread.project.is_none() { p { class: "a206-muted", "Open a project coordinator to grant workspace and git tools." } }
+        if thread.project.is_none() { p { class: "fc-u-text-muted", "Open a project coordinator to grant workspace and git tools." } }
         for capability in thread.backend.grantable().iter().copied() {
             BackendGrant { key: "{capability:?}", thread: id, capability }
         }
@@ -937,7 +898,7 @@ fn ThreadFacts(thread: Thread) -> Element {
         p { class: "a206-fact-note", {totals_note(if has_subagents { &family } else { total })} }
         div { class: "a206-permissions",
             strong { "Tool permissions" }
-            if thread.grant.capabilities.is_empty() { span { class: "a206-muted", "None granted" } }
+            if thread.grant.capabilities.is_empty() { span { class: "fc-u-text-muted", "None granted" } }
             for grant in &thread.grant.capabilities { Badge { "{grant:?}" } }
         }
     } }
@@ -1012,14 +973,14 @@ fn ThreadPlan(thread: Thread) -> Element {
         .count();
     let total = thread.plan.len();
     rsx! { Card { as_: CardTag::Section, class: "a206-plan", aria_label: "Plan",
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             strong { "Plan" }
-            span { class: "a206-muted", {format!("{done} of {total} done")} }
+            span { class: "fc-u-text-muted", {format!("{done} of {total} done")} }
         }
         Progress { label: name!("Plan steps done"), value: ProgressValue::Of { value: done as f64, max: total as f64 } }
         ol { class: "a206-plan-steps",
             for (index, step) in thread.plan.iter().enumerate() {
-                li { key: "{index}", class: "a206-row",
+                li { key: "{index}", class: "fc-cluster",
                     Badge { tone: match step.status { PlanStatus::Done => BadgeTone::Success, PlanStatus::InProgress => BadgeTone::Accent, PlanStatus::Pending => BadgeTone::Neutral },
                         if step.status == PlanStatus::Done { Icon { name: IconName::Check, size: IconSize::Sm } }
                         "{step.status.label()}"
@@ -1047,31 +1008,31 @@ fn ContextControls(thread: Thread) -> Element {
     } else {
         Availability::Disabled
     };
-    rsx! { div { class: "a206-stack",
+    rsx! { div { class: "fc-stack",
         strong { "Context" }
         if native {
-            p { class: "a206-muted",
+            p { class: "fc-u-text-muted",
                 {format!("Earlier messages are summarized automatically when a request uses more than {}% of the context limit the model's API reports. With no reported limit, only you can compact.", a206_core::COMPACTION_THRESHOLD_PERCENT)}
             }
             p { class: "a206-fact-note", {format!("{summaries} summaries in this conversation")} }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability,
-                title: "Summarize all but the latest turn with this conversation's model",
+                title: "Summarize all but the latest turn, or all but the latest turn's request and last two steps, with this conversation's model",
                 onclick: move |_| dispatch(state, Command::CompactThread { thread: id }),
                 "Compact earlier messages"
             }
         }
         strong { "Project instructions" }
         if thread.instructions.is_empty() {
-            span { class: "a206-muted", "None loaded by the latest run" }
+            span { class: "fc-u-text-muted", "None loaded by the latest run" }
         }
         for file in &thread.instructions {
-            div { key: "{file.path}", class: "a206-row",
+            div { key: "{file.path}", class: "fc-cluster",
                 Badge { tone: match file.status { InstructionStatus::Included => BadgeTone::Success, InstructionStatus::Truncated => BadgeTone::Warning, InstructionStatus::Skipped => BadgeTone::Neutral },
                     {match file.status { InstructionStatus::Included => "Included", InstructionStatus::Truncated => "Truncated", InstructionStatus::Skipped => "Skipped" }}
                 }
                 span { "{file.path}" }
-                span { class: "a206-muted", {format!("{} bytes", file.bytes)} }
-                if let Some(report) = &file.error { span { class: "a206-muted", "{report.message}" } }
+                span { class: "fc-u-text-muted", {format!("{} bytes", file.bytes)} }
+                if let Some(report) = &file.error { span { class: "fc-u-text-muted", "{report.message}" } }
             }
         }
     } }

@@ -26,6 +26,13 @@ mod migration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+/// Provider setup supplies only non-secret details to the private vault panel.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ProviderKey {
+    pub label: String,
+    pub origin: String,
+}
+
 /// The account name shown in the authenticator app, as the CLI uses by default.
 const TOTP_ACCOUNT: &str = "agent206";
 
@@ -710,12 +717,20 @@ impl Panel {
 /// The Security page's vault section for this client.
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
-pub(crate) fn VaultSection() -> Element {
-    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode() } }
+pub(crate) fn VaultSection(
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
+    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode(), provider, onsaved } }
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
-fn VaultPlacement(placement: Placement, #[props(default)] terminal: bool) -> Element {
+fn VaultPlacement(
+    placement: Placement,
+    #[props(default)] terminal: bool,
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     // Refuse before mounting VaultPanel, including its broker session and all
     // password, authenticator, import and credential-entry state. Masking the
     // painted text alone would not fix the renderer's value-attribute handling.
@@ -731,13 +746,15 @@ fn VaultPlacement(placement: Placement, #[props(default)] terminal: bool) -> Ele
         };
     }
     match placement {
-        Placement::Local(root) => rsx! { VaultPanel { target: root, allow_totp_removal: true } },
+        Placement::Local(root) => {
+            rsx! { VaultPanel { target: root, allow_totp_removal: true, provider, onsaved } }
+        }
         Placement::Remote(endpoint) => rsx! {
             Card { variant: CardVariant::Subtle,
                 CardHeader { CardTitle { "Vault" } Badge { tone: BadgeTone::Neutral, "Remote gateway" } }
                 CardBody {
                     p { "This client uses the gateway at {endpoint}. Its vault broker runs on that host, and vault controls for a remote gateway are not available here yet." }
-                    p { class: "a206-muted", "Run `agent206 vault init`, `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
+                    p { class: "fc-u-text-muted", "Run `agent206 vault init`, `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
                 }
             }
         },
@@ -779,7 +796,12 @@ fn TotpRemoval(
     }
 }
 #[component]
-fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
+fn VaultPanel(
+    target: Target,
+    allow_totp_removal: bool,
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     let panel = Panel {
         allow_totp_removal,
         session: use_signal(|| Session::open(target.clone())),
@@ -878,7 +900,7 @@ fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
                     Alert { tone: AlertTone::Warning, title: rsx! { "Verify an authenticator next" }, "Your vault is encrypted. Set up two-factor authentication and confirm a code before considering enrollment complete. Agent credential access stays off by default." }
                 }
                 if status.unlocked && status.totp_enrolled == Some(true) && !allow_totp_removal {
-                    p { class: "a206-muted", "Network web sign-in needs an enrolled authenticator. Removal is available only through the desktop, a confirmed loopback web server or the trusted CLI after arranging access." }
+                    p { class: "fc-u-text-muted", "Network web sign-in needs an enrolled authenticator. Removal is available only through the desktop, a confirmed loopback web server or the trusted CLI after arranging access." }
                 }
                 if status.unlocked && status.totp_enrolled == Some(true) && status.gateway_paired == Some(true) {
                     Alert { tone: AlertTone::Success, title: rsx! { "Vault enrollment verified" }, "Encryption is active, an authenticator is enrolled, and the gateway holds a current pairing. Lock and unlock once to check your recovery workflow. Restarting the gateway requires pairing it again." }
@@ -897,13 +919,13 @@ fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
                     }
                 }
             } else if (panel.failure)().is_none() && (panel.poll_failure)().is_none() {
-                p { class: "a206-muted", role: "status", "Checking the vault…" }
+                p { class: "fc-u-text-muted", role: "status", "Checking the vault…" }
             }
             if let Some(message) = (panel.notice)() {
                 Alert { tone: AlertTone::Success, urgency: Urgency::Polite, "{message}" }
             }
             if let Some(applied) = (panel.import_result)() {
-                if let Some(path) = applied.receipt { p { class: "a206-muted", "Vault import receipt: {path.display()}" } }
+                if let Some(path) = applied.receipt { p { class: "fc-u-text-muted", "Vault import receipt: {path.display()}" } }
                 if let Some(report) = applied.receipt_error { ErrorNotice { report, title: "Vault imported; receipt not confirmed".to_string() } }
             }
             if let Some(Failure { title, report }) = (panel.failure)() {
@@ -929,11 +951,11 @@ fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
                 Flow::StepUp(task) => rsx! {
                     p { match &task { Task::Pair => "Confirm it is you before pairing the gateway.", Task::Enroll => "Confirm it is you before enrolling an authenticator.", Task::AddCredential => "Confirm it is you before adding an API key.", Task::DeleteCredential { .. } => "Confirm it is you before permanently deleting this credential.", Task::SetAgentAccess(true) => "Confirm it is you before enabling agent credential access.", Task::SetAgentAccess(false) => "Confirm it is you before disabling agent credential access.", Task::SetCredentialDisabled { disabled: true, .. } => "Confirm it is you before disabling this credential.", Task::SetCredentialDisabled { disabled: false, .. } => "Confirm it is you before enabling this credential.", Task::SetCredentialDestinations { .. } => "Confirm it is you before replacing this credential's permitted destinations.", Task::SetCredentialPolicy { .. } => "Confirm it is you before changing this credential's policy." } }
                     if let Task::SetCredentialPolicy { name, policy } = &task {
-                        code { class: "a206-policy-identifier", "{name:?}" }
+                        code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" }
                         credential_policy::PolicySummary { policy: policy.clone() }
                     }
                     if let Task::SetCredentialDisabled { name, .. } = &task { code { "{name}" } }
-                    if let Task::DeleteCredential { name } = &task { code { class: "a206-policy-identifier", "{name:?}" } }
+                    if let Task::DeleteCredential { name } = &task { code { class: "fc-u-prewrap fc-u-break-anywhere", "{name:?}" } }
                     if let Task::SetCredentialDestinations { name, destinations } = &task {
                         code { "{name}" }
                         p { "New permitted destinations:" }
@@ -1058,9 +1080,9 @@ fn VaultPanel(target: Target, allow_totp_removal: bool) -> Element {
         ErrorNotice { report, title }
     }
     if status.as_ref().is_some_and(|s| s.unlocked) {
-        credentials::Credentials { panel,
+        credentials::Credentials { panel, provider, onselect: onsaved,
             onread: move |after| panel.read_credentials(after),
-            onadd: move |input| panel.add_key(input),
+            onadd: move |input| panel.add_key(input, onsaved),
             onchange: move |(name, disabled)| panel.start(Task::SetCredentialDisabled { name, disabled }),
             ondestinations: move |(name, destinations)| panel.start(Task::SetCredentialDestinations { name, destinations }),
         }
@@ -1322,7 +1344,10 @@ mod tests {
 /// broker independently of the HTTP relay. Never trust an API-returned key alone.
 #[cfg(target_arch = "wasm32")]
 #[component]
-pub(crate) fn VaultSection() -> Element {
+pub(crate) fn VaultSection(
+    #[props(default)] provider: Option<ProviderKey>,
+    #[props(default)] onsaved: Option<EventHandler<String>>,
+) -> Element {
     let mut verified = use_signal(|| None::<Vec<u8>>);
     let mut key = use_signal(String::new);
     let mut problem = use_signal(|| None::<String>);
@@ -1332,7 +1357,7 @@ pub(crate) fn VaultSection() -> Element {
             Alert { tone: AlertTone::Success, title: rsx! { "Encrypted vault connection" },
                 "The broker key is verified for this panel. Passwords and authenticator setup travel encrypted directly to the vault broker."
             }
-            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback() }
+            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback(), provider, onsaved }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| verified.set(None), "Disconnect vault controls" }
         };
     }

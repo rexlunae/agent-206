@@ -590,6 +590,197 @@ async fn tool_calls_keep_their_results_after_compaction() {
 }
 
 #[tokio::test]
+async fn a_long_turn_is_compacted_between_its_rounds() {
+    for api in PROTOCOLS {
+        let limit = limit();
+        let tool = format!("echo_{}", nonce());
+        let host = EchoHost {
+            name: tool.clone(),
+            marker: nonce(),
+        };
+        let mut rig = rig(api, Some(limit), Some(host)).await;
+        // One turn whose third round of tool calls reports a context above
+        // the threshold: no earlier turn is left to summarize.
+        let asked = nonce();
+        let run = rig.send(rig.thread, &asked);
+        let values: Vec<String> = (0..3).map(|_| nonce()).collect();
+        let calls: Vec<Call> = values
+            .iter()
+            .map(|value| Call::new(&tool, json!({ "value": value })))
+            .collect();
+        for (round, call) in calls.iter().enumerate() {
+            let opened = rig.next().await;
+            if round > 0 {
+                assert!(result_for(api, &opened.body, &calls[round - 1].id).is_some());
+            }
+            let input = if round == 2 {
+                around_threshold(limit).1
+            } else {
+                1
+            };
+            opened
+                .respond(calls_response_reporting(
+                    api,
+                    std::slice::from_ref(call),
+                    &nonce(),
+                    input,
+                ))
+                .await;
+        }
+        // The first round is summarized; the request is shown for context.
+        let summary_request = rig.next().await;
+        assert!(offered(api, &summary_request.body).is_empty(), "{api:?}");
+        assert!(mentions(&summary_request.body, &asked), "{api:?}");
+        assert!(mentions(&summary_request.body, &values[0]), "{api:?}");
+        for kept in &values[1..] {
+            assert!(!mentions(&summary_request.body, kept), "{api:?}");
+        }
+        let summary = nonce();
+        summary_request.respond(text_response(api, &summary)).await;
+        // The request leads the history verbatim, with the summary after it,
+        // then the last two rounds with their results.
+        let compacted = rig.next().await;
+        assert_pairs(api, &compacted.body);
+        let history = history_of(api, &compacted.body);
+        let lead = usize::from(api == ProviderApi::OpenAi);
+        assert!(mentions(&history[lead], &asked) && mentions(&history[lead], &summary));
+        assert!(
+            result_for(api, &compacted.body, &calls[0].id).is_none(),
+            "{api:?}"
+        );
+        assert!(!mentions(&compacted.body, &values[0]), "{api:?}");
+        for kept in &calls[1..] {
+            assert!(
+                result_for(api, &compacted.body, &kept.id).is_some(),
+                "{api:?}"
+            );
+        }
+        compacted.respond(text_response(api, &nonce())).await;
+        let thread = finished(run).await;
+        assert_eq!(thread.state, RunState::Complete, "{api:?}");
+        let found = summaries(&thread);
+        assert_eq!(found.len(), 1, "{api:?}");
+        let record = found[0].compaction.as_ref().unwrap();
+        assert_eq!(record.messages, 1);
+        assert_eq!(record.request, Some(thread.messages[0].id));
+        assert_eq!(thread.messages[0].text, asked);
+        // The summary sits after the first round; nothing was lost.
+        let at = thread.messages.iter().position(|m| m.compaction.is_some());
+        assert_eq!(at, Some(2), "{api:?}");
+        assert_eq!(calls_of(&thread).len(), 3, "{api:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_discarded_summary_counts_toward_run_usage() {
+    for api in PROTOCOLS {
+        let context_limit = limit();
+        let tool = format!("echo_{}", nonce());
+        let host = EchoHost {
+            name: tool.clone(),
+            marker: nonce(),
+        };
+        let mut rig = rig(api, Some(context_limit), Some(host)).await;
+        let asked = nonce();
+        let run = rig.send(rig.thread, &asked);
+        let values: Vec<String> = (0..3).map(|_| nonce()).collect();
+        let calls: Vec<Call> = values
+            .iter()
+            .map(|value| Call::new(&tool, json!({ "value": value })))
+            .collect();
+        let (first_input, second_input) = (1, 2);
+        let third_input = around_threshold(context_limit).1;
+        for (round, call) in calls.iter().enumerate() {
+            let opened = rig.next().await;
+            let input = match round {
+                0 => first_input,
+                1 => second_input,
+                _ => third_input,
+            };
+            opened
+                .respond(calls_response_reporting(
+                    api,
+                    std::slice::from_ref(call),
+                    &nonce(),
+                    input,
+                ))
+                .await;
+        }
+
+        let summary_input = 11;
+        let summary_request = rig.next().await;
+        assert!(mentions(&summary_request.body, &asked), "{api:?}");
+        summary_request
+            .respond(text_response_reporting(
+                api,
+                &"s".repeat(4096),
+                summary_input,
+            ))
+            .await;
+        let final_input = 13;
+        let final_request = rig.next().await;
+        assert!(mentions(&final_request.body, &asked), "{api:?}");
+        final_request
+            .respond(text_response_reporting(api, &nonce(), final_input))
+            .await;
+
+        let thread = finished(run).await;
+        assert_eq!(thread.state, RunState::Complete, "{api:?}");
+        assert!(summaries(&thread).is_empty(), "{api:?}");
+        assert_eq!(
+            thread.run_usage.unwrap().input_tokens,
+            Some(first_input + second_input + third_input + summary_input + final_input),
+            "{api:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_larger_in_turn_summary_keeps_the_original_history() {
+    let api = ProviderApi::OpenAi;
+    let limit = limit();
+    let tool = format!("echo_{}", nonce());
+    let host = EchoHost {
+        name: tool.clone(),
+        marker: nonce(),
+    };
+    let mut rig = rig(api, Some(limit), Some(host)).await;
+    let asked = nonce();
+    let run = rig.send(rig.thread, &asked);
+    let calls: Vec<Call> = (0..3)
+        .map(|_| Call::new(&tool, json!({ "value": nonce() })))
+        .collect();
+    for (round, call) in calls.iter().enumerate() {
+        let opened = rig.next().await;
+        opened
+            .respond(calls_response_reporting(
+                api,
+                std::slice::from_ref(call),
+                &nonce(),
+                if round == 2 {
+                    around_threshold(limit).1
+                } else {
+                    1
+                },
+            ))
+            .await;
+    }
+
+    let summary_request = rig.next().await;
+    summary_request
+        .respond(text_response(api, &"unhelpfully long summary ".repeat(100)))
+        .await;
+    let continuation = rig.next().await;
+    assert!(mentions(&continuation.body, &asked));
+    for call in &calls {
+        assert!(result_for(api, &continuation.body, &call.id).is_some());
+    }
+    continuation.respond(text_response(api, &nonce())).await;
+    let thread = finished(run).await;
+    assert!(summaries(&thread).is_empty());
+}
+
+#[tokio::test]
 async fn compaction_is_refused_while_a_run_is_in_progress() {
     let mut rig = rig(ProviderApi::OpenAi, None, None).await;
     rig.turn(1).await;
@@ -686,6 +877,79 @@ async fn a_memory_flush_round_precedes_the_compaction_once() {
             }),
             "{api:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_memory_flush_precedes_compaction_inside_a_single_long_turn() {
+    for api in PROTOCOLS {
+        let limit = limit();
+        let over = around_threshold(limit).1;
+        let save = tool_name("agent206.memory", "memory_save");
+        let host = EchoHost {
+            name: save.clone(),
+            marker: nonce(),
+        };
+        let mut rig = rig(api, Some(limit), Some(host)).await;
+        let asked = nonce();
+        let run = rig.send(rig.thread, &asked);
+        let values: Vec<String> = (0..3).map(|_| nonce()).collect();
+        let calls: Vec<Call> = values
+            .iter()
+            .map(|value| Call::new(&save, json!({"path": "memory/n.md", "text": value})))
+            .collect();
+        for (round, call) in calls.iter().enumerate() {
+            let opened = rig.next().await;
+            if round > 0 {
+                assert!(result_for(api, &opened.body, &calls[round - 1].id).is_some());
+            }
+            opened
+                .respond(calls_response_reporting(
+                    api,
+                    std::slice::from_ref(call),
+                    &nonce(),
+                    if round == 2 { over } else { 1 },
+                ))
+                .await;
+        }
+
+        let flushing = rig.next().await;
+        assert!(system_of(api, &flushing.body).contains(FLUSH), "{api:?}");
+        assert!(offered(api, &flushing.body).contains(&save), "{api:?}");
+        let flush_call = Call::new(&save, json!({"path": "memory/n.md", "text": nonce()}));
+        flushing
+            .respond(calls_response(
+                api,
+                std::slice::from_ref(&flush_call),
+                &nonce(),
+            ))
+            .await;
+        let answering = rig.next().await;
+        assert!(!system_of(api, &answering.body).contains(FLUSH), "{api:?}");
+        assert!(
+            result_for(api, &answering.body, &flush_call.id).is_some(),
+            "{api:?}"
+        );
+        answering
+            .respond(text_response_reporting(api, &nonce(), over))
+            .await;
+        let thread = finished(run).await;
+        assert!(summaries(&thread).is_empty(), "{api:?}");
+        assert!(thread.memory_flush.is_some(), "{api:?}");
+
+        let next_asked = nonce();
+        let run = rig.send(rig.thread, &next_asked);
+        let summary = rig.next().await;
+        assert!(!system_of(api, &summary.body).contains(FLUSH), "{api:?}");
+        assert!(mentions(&summary.body, &asked), "{api:?}");
+        assert!(mentions(&summary.body, &values[0]), "{api:?}");
+        assert!(!mentions(&summary.body, &next_asked), "{api:?}");
+        summary.respond(text_response(api, &nonce())).await;
+        let compacted = rig.next().await;
+        assert!(mentions(&compacted.body, &next_asked), "{api:?}");
+        assert!(!mentions(&compacted.body, &values[0]), "{api:?}");
+        compacted.respond(text_response(api, &nonce())).await;
+        assert_eq!(finished(run).await.state, RunState::Complete, "{api:?}");
     }
 }
 
