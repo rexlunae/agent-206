@@ -148,6 +148,20 @@ attribution. Prefer a small replacement over carrying historical architecture.
   chrome, hardcoded colors and references to nonexistent design tokens.
 - Generic toolkit improvements belong upstream. Read fc-dioxus and future-css
   contributor rules before changing them. Never modify generated toolkit assets.
+- Styling goes through one chain: future-css owns every general-purpose class,
+  fc-dioxus wraps each one in a component, prop or typed helper (Stack, Cluster,
+  GridAuto, Text, Utility, ButtonLook, InputLook, ...), and this app uses those
+  wrappers. Never write an fc- class string in Rust. When you need a general
+  class or wrapper that does not exist, add the class to future-css, its wrapper
+  to fc-dioxus, then repin fc-dioxus here; do not work around it locally.
+  crates/ui/assets/app.css holds only app-specific rules under a206- classes.
+  crates/ui/tests/toolkit_rules.rs enforces both.
+- All text must be readable. crates/ui/src/readable_tests.rs renders every route
+  with a populated snapshot in light and dark, loads the real stylesheets in
+  headless Chrome (CHROME_PATH, or a standard install) and runs fc-dioxus's
+  readable-text check, failing below WCAG AA. A new route joins its list; a
+  failure is fixed in the styling (upstream when the class is upstream's), never
+  by weakening the check.
 - Keep product UI focused on useful actions; do not present implementation details
   or nonfunctional buttons as finished features. No fake activity or invented stats.
 - Write functional UI copy: name pages and actions directly, explain controls,

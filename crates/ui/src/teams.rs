@@ -68,13 +68,13 @@ pub(crate) fn AgentTeamsCard() -> Element {
             if let Some(report) = failure() { ErrorNotice { report, title: "Agent teams unavailable".to_string(), dismiss: move |_| failure.set(None) } }
             if let Some(report) = profiles_failure() { ErrorNotice { report, title: "Agent profiles unavailable for team editing".to_string(), dismiss: move |_| profiles_failure.set(None) } }
             if listed.teams.is_empty() && listed.problems.is_empty() && editing().is_none() {
-                p { class: "fc-u-text-muted", "No teams yet. Create one here to coordinate delegated conversations using your existing agent profiles." }
+                Text { tone: TextTone::Muted, "No teams yet. Create one here to coordinate delegated conversations using your existing agent profiles." }
             }
             for team in &listed.teams {
-                div { key: "{team.id}", class: "fc-stack",
-                    div { class: "fc-cluster", strong { "{team.name}" } code { "{team.id}" } }
-                    if let Some(description) = &team.description { p { class: "fc-u-text-muted", "{description}" } }
-                    div { class: "fc-cluster",
+                Stack { key: "{team.id}",
+                    Cluster { strong { "{team.name}" } code { "{team.id}" } }
+                    if let Some(description) = &team.description { Text { tone: TextTone::Muted, "{description}" } }
+                    Cluster {
                         Badge { tone: BadgeTone::Accent, "Coordinator: {team.coordinator}" }
                         for member in team.members.iter() { Badge { key: "{member}", tone: BadgeTone::Info, "{member}" } }
                     }
@@ -221,14 +221,14 @@ fn TeamEditor(
         CardBody {
             if let Some(report) = failure() {
                 ErrorNotice { report, title: "Team was not saved".to_string() }
-                p { class: "fc-u-text-muted", "If this is a conflict, refresh the list and reopen the latest version before editing." }
+                Text { tone: TextTone::Muted, "If this is a conflict, refresh the list and reopen the latest version before editing." }
             }
             if available_profiles.is_empty() {
                 Alert { title: rsx! { "Create agent profiles first" },
                     "A team needs a coordinator and at least one member profile. Create usable profiles in the Agent profiles section above, then refresh this section."
                 }
             }
-            div { class: "fc-grid-auto",
+            GridAuto {
                 if creating {
                     Field { label: rsx! { "Team ID" }, hint: rsx! { "Lowercase letters, digits, hyphens and underscores." },
                         Input { value: ReadSignal::from(id), oninput: move |value| id.set(value), placeholder: "e.g. research" }
@@ -250,7 +250,7 @@ fn TeamEditor(
                 }
             }
             Field { label: rsx! { "Member profiles" }, hint: rsx! { "Select at least one. The coordinator cannot also be a member; member profiles are passed to the coordinator as its delegation options." },
-                div { class: "fc-grid-auto",
+                GridAuto {
                     for (profile_id, profile_name, selected, at_limit, available) in member_choices {
                         TeamMemberToggle {
                             key: "{profile_id}",
@@ -279,7 +279,7 @@ fn TeamEditor(
                 Textarea { value: ReadSignal::from(instructions), oninput: move |value| instructions.set(value), rows: "5" }
             }
             if invalid {
-                p { class: "fc-u-text-muted", "Choose a valid team ID and name, an available coordinator, and between one and the supported maximum number of distinct member profiles." }
+                Text { tone: TextTone::Muted, "Choose a valid team ID and name, an available coordinator, and between one and the supported maximum number of distinct member profiles." }
             }
         }
         CardFooter {
@@ -382,14 +382,14 @@ pub(crate) fn StartTeam(thread: Uuid) -> Element {
                 .map(|t| SelectChoice::new(t.id.clone(), t.name.clone())),
         )
         .collect();
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         if let Some(report) = failure() { ErrorNotice { report, title: "Agent teams unavailable".to_string(), dismiss: move |_| failure.set(None) } }
         Field { label: rsx! { "Agent team" },
             Select { label: name!("Agent team to start from this conversation"), value: ReadSignal::from(chosen), options: choices,
                 onchange: move |id: String| chosen.set((!id.is_empty()).then_some(id)) }
         }
         if team.is_some() && request.is_none() {
-            p { class: "fc-u-text-muted", "This team's coordinator profile is unavailable, or does not match exactly one of this conversation's subagent models." }
+            Text { tone: TextTone::Muted, "This team's coordinator profile is unavailable, or does not match exactly one of this conversation's subagent models." }
         }
         Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, disabled: request.is_none(), onclick: move |_| {
             if let Some(command) = request.clone() {

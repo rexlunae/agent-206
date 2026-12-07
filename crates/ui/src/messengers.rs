@@ -145,9 +145,9 @@ fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> 
     rsx! { Card {
         CardHeader { CardTitle { "{config.name}" } CardSubtitle { "{config.kind.label()} · {endpoint}" } }
         CardBody {
-            div { class: "fc-cluster",
+            Cluster {
                 Badge { tone: tone(status.state), "{status.state.label()}" }
-                if let Some(account) = &status.account { span { class: "fc-u-text-muted", "Bot account {account}" } }
+                if let Some(account) = &status.account { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Bot account {account}" } }
             }
             if config.kind.needs_login() {
                 LoginRow { messenger: config.name.clone(), current: config.login.clone() }
@@ -161,7 +161,7 @@ fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> 
             Checkbox { label: rsx! { "Enabled" }, checked: ReadSignal::from(enabled), onchange: { let name = name.clone(); move |on: bool| save_messenger(state, &name, |m| m.enabled = on) } }
             if let Some(report) = status.failure.clone() { ErrorNotice { report, title: if send_only { "Last message failed".to_string() } else { "Messenger failed".to_string() } } }
             if send_only {
-                p { class: "fc-u-text-muted", "Models post here with send_message once you permit that tool in a conversation, and you approve each message. Nothing is received. Send test message posts \"{a206_core::messengers::TEST_MESSAGE}\" so you can check where messages arrive." }
+                Text { tone: TextTone::Muted, "Models post here with send_message once you permit that tool in a conversation, and you approve each message. Nothing is received. Send test message posts \"{a206_core::messengers::TEST_MESSAGE}\" so you can check where messages arrive." }
                 Field { label: rsx! { "Message format" },
                     Select { label: name!("Message format"), value: ReadSignal::from(format_selected),
                         options: WebhookFormat::ALL.into_iter().map(|f| SelectChoice::new(f.label(), f.label())).collect(),
@@ -169,10 +169,10 @@ fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> 
                     }
                 }
             } else {
-            div { class: "fc-grid-auto",
+            GridAuto {
                 Field { label: rsx! { "Model for new chats" }, hint: rsx! { "The only model a chat's conversation may use. Without one, chats are told no model is chosen." },
                     if models.is_empty() {
-                        p { class: "fc-u-text-muted", "Connect or refresh a provider to discover models." }
+                        Text { tone: TextTone::Muted, "Connect or refresh a provider to discover models." }
                     } else {
                         Select { label: name!("Model for new chats"), value: ReadSignal::from(model_selected), options: models, placeholder: "Choose model",
                             onchange: { let name = name.clone(); move |value: String| { let model = parse_model(&value); save_messenger(state, &name, |m| m.model = model) } }
@@ -191,7 +191,7 @@ fn MessengerCard(now: u64, config: MessengerConfig, status: MessengerStatus) -> 
             AllowList { messenger: config.name.clone(), title: "Allowed senders", hint: "User ids accepted in allowed chats. Group chats accept only these senders; once any is listed, private chats do too.", entries: config.allowed_users.iter().cloned().collect::<Vec<_>>(), senders: true, testable: false }
             if !status.refused.is_empty() {
                 h3 { "Refused recently" }
-                p { class: "fc-u-text-muted", "The latest {a206_core::messengers::MAX_REFUSED_CHATS} refused chats or senders are shown. Older entries are replaced; add other room IDs under Allowed chats. Titles come from the chat service and may be misleading. Allow only chats and people you recognize." }
+                Text { tone: TextTone::Muted, "The latest {a206_core::messengers::MAX_REFUSED_CHATS} refused chats or senders are shown. Older entries are replaced; add other room IDs under Allowed chats. Titles come from the chat service and may be misleading. Allow only chats and people you recognize." }
                 for refused in status.refused.iter().rev() {
                     RefusedRow { key: "{refused.chat}-{refused.sender:?}", messenger: config.name.clone(), refused: refused.clone(), offer: Offer::for_refused(&config, refused) }
                 }
@@ -230,8 +230,8 @@ fn CredentialRow(messenger: String, app: bool, current: Option<String>) -> Eleme
         "Vault credential"
     };
     rsx! {
-        p { class: "fc-u-text-muted", "{shown}" }
-        div { class: "fc-cluster",
+        Text { tone: TextTone::Muted, "{shown}" }
+        Cluster {
             Input { aria_label: label, value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Credential name" }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = Some(draft().trim().to_owned());
@@ -253,8 +253,8 @@ fn LoginRow(messenger: String, current: Option<String>) -> Element {
         None => "No login chosen; it cannot connect.".to_owned(),
     };
     rsx! {
-        p { class: "fc-u-text-muted", "{shown}" }
-        div { class: "fc-cluster",
+        Text { tone: TextTone::Muted, "{shown}" }
+        Cluster {
             Input { aria_label: "Login", value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: "Nickname" }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = Some(draft().trim().to_owned());
@@ -311,12 +311,12 @@ fn AllowList(
     let ready = !draft().trim().is_empty();
     rsx! {
         h3 { "{title}" }
-        p { class: "fc-u-text-muted", "{hint}" }
-        if entries.is_empty() { p { class: "fc-u-text-muted", "None." } }
+        Text { tone: TextTone::Muted, "{hint}" }
+        if entries.is_empty() { Text { tone: TextTone::Muted, "None." } }
         for entry in entries {
-            div { key: "{entry}", class: "fc-cluster fc-cluster--between",
+            Cluster { key: "{entry}", justify: ClusterJustify::Between,
                 code { "{entry}" }
-                div { class: "fc-cluster",
+                Cluster {
                     if !senders {
                         Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_label: format!("Send test message to {entry} using {messenger}"), availability: if testable { Availability::Enabled } else { Availability::Disabled }, onclick: { let destination = chat_destination(&messenger, &entry); move |_| dispatch(state, Command::SendTestMessage { destination: destination.clone() }) }, "Send test" }
                     }
@@ -324,7 +324,7 @@ fn AllowList(
                 }
             }
         }
-        div { class: "fc-cluster",
+        Cluster {
             Input { aria_label: if senders { "Sender id to allow" } else { "Chat id to allow" }, value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder: if senders { "Sender id" } else { "Chat id" } }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: if ready { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let value = draft().trim().to_owned();
@@ -382,7 +382,7 @@ fn RefusedRow(messenger: String, refused: RefusedChat, offer: Option<Offer>) -> 
     } else {
         format!("{} times", refused.count)
     };
-    rsx! { div { class: "fc-cluster fc-cluster--between",
+    rsx! { Cluster { justify: ClusterJustify::Between,
         span { "{who} · refused {times}" }
         if let Some(offer) = offer {
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, onclick: { let offer = offer.clone(); move |_| save_messenger(state, &messenger, |m| offer.apply(m)) }, "{offer.label()}" }
@@ -437,8 +437,8 @@ fn AddMessenger() -> Element {
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "Add a messenger" } CardSubtitle { "It stays off and allows no chat until you say so." } }
         CardBody {
-            if let Some(kind) = selected { p { class: "fc-u-text-muted", "{kind.credential_help()}." } }
-            div { class: "fc-grid-auto",
+            if let Some(kind) = selected { Text { tone: TextTone::Muted, "{kind.credential_help()}." } }
+            GridAuto {
                 Field { label: rsx! { "Name" }, hint: rsx! { "Lowercase letters, digits and hyphens." }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "team" } }
                 Field { label: rsx! { "Service" }, Select { label: name!("Chat service"), value: ReadSignal::from(kind),
                     options: MessengerKind::ALL.into_iter().map(|k| SelectChoice::new(k.label(), k.label())).collect(),

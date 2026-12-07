@@ -108,8 +108,8 @@ pub(super) fn PolicyForm(
     let oversized = scoped && current.scopes().len() > a206_vault_channel::MAX_POLICY_SCOPES;
     rsx! {
         h3 { "Edit credential policy" }
-        code { class: "fc-u-prewrap fc-u-break-anywhere", "{current.name:?}" }
-        p { class: "fc-u-text-muted", "Changes only the condition for agent use. Global agent access, enabled state and permitted destinations still apply. Saving a policy does not approve any use or authenticate an agent." }
+        Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{current.name:?}" }
+        Text { tone: TextTone::Muted, "Changes only the condition for agent use. Global agent access, enabled state and permitted destinations still apply. Saving a policy does not approve any use or authenticate an agent." }
         Field { label: rsx! { "New policy" },
             Select { label: name!("New policy"), value: ReadSignal::from(selected), availability: available.clone(),
                 options: PolicyKind::ALL.into_iter().map(|kind| SelectChoice::new(kind.key(), kind.label())).collect(),
@@ -146,7 +146,7 @@ pub(super) fn PolicySummary(policy: AccessPolicy) -> Element {
         p { "New policy: {draft.kind.label()}" }
         if matches!(draft.kind, PolicyKind::Skills | PolicyKind::Triggers) {
             if draft.scopes().is_empty() { p { "No identifiers: this policy permits no uses." } }
-            for identifier in draft.scopes() { p { code { class: "fc-u-prewrap fc-u-break-anywhere", "{identifier:?}" } } }
+            for identifier in draft.scopes() { p { Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{identifier:?}" } } }
         }
     }
 }
