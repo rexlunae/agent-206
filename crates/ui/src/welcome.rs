@@ -121,7 +121,7 @@ impl ProfileListing {
         self.latest.set(request);
         self.profiles.set(None);
         spawn(async move {
-            let result = crate::profiles::load().await;
+            let result = crate::agent_files::load_profiles().await;
             if let Err(report) = &result {
                 crate::error::record("agent_profiles", report);
             }
