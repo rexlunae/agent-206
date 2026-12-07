@@ -5,6 +5,9 @@
 //! `ButtonLook`, ...). Two things would quietly undo that, so both fail here:
 //! a Rust string literal that spells an `fc-` class, and an `app.css` rule
 //! that is not scoped to the app's own `a206-` namespace.
+//!
+//! Text fields come from fc-dioxus too, which writes their text only when its
+//! owner changes it, so a raw text field given `value:` fails here as well.
 
 use std::path::{Path, PathBuf};
 
@@ -150,5 +153,116 @@ fn app_css_defines_only_app_scoped_rules() {
         general.is_empty(),
         "app.css is for Agent 206's own a206- classes; a general-purpose class belongs \
          upstream in future-css with an fc-dioxus wrapper: {general:?}"
+    );
+}
+
+/// Whether `element` sets the attribute `name`: the name, or the name in
+/// quotes, after a `{` or `,` and before a `:`. A closure parameter such as
+/// `|value: String|` follows a `|`, so it is not one.
+fn sets(element: &str, name: &str) -> bool {
+    element.match_indices(name).any(|(at, _)| {
+        let before = element[..at].trim_end_matches('"').trim_end();
+        let after = element[at + name.len()..]
+            .trim_start_matches('"')
+            .trim_start();
+        (before.ends_with('{') || before.ends_with(',')) && after.starts_with(':')
+    })
+}
+
+/// Each raw `input` or `textarea` rsx element in `source`, outside
+/// `#[cfg(test)]` code, that sets `value` and is not a checkbox or radio
+/// button (those set `checked`, and their value is what they submit).
+fn valued_text_fields(source: &str) -> Vec<(usize, String)> {
+    let code = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+    let mut found = Vec::new();
+    for tag in ["input", "textarea"] {
+        for (at, _) in code.match_indices(tag) {
+            let joined = code[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let rest = &code[at + tag.len()..];
+            let body = rest.trim_start();
+            if joined || !body.starts_with('{') {
+                continue;
+            }
+            let open = code.len() - body.len();
+            let mut depth = 0_usize;
+            let mut close = code.len();
+            for (offset, c) in code[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = open + offset + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let element = &code[at..close];
+            if sets(element, "value") && !sets(element, "checked") {
+                let line = code[..at].matches('\n').count() + 1;
+                let first = element.lines().next().unwrap_or("").trim().to_string();
+                found.push((line, first));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn no_text_field_is_given_a_value_attribute() {
+    let mut files = Vec::new();
+    rust_sources(&workspace().join("crates"), &mut files);
+    assert!(!files.is_empty());
+    let mut offenders = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap();
+        for (line, text) in valued_text_fields(&source) {
+            offenders.push(format!("{}:{line}: {text}", file.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "Dioxus writes a text field's value: on every render, and on desktop that \
+         write lands a frame late, over whatever was typed since. Use an fc-dioxus \
+         text component (Input, Textarea, Search, Composer, ...) or, for a raw \
+         field, fc_dioxus::prelude::use_host_text with ..host.value(&text):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_check_finds_text_fields_given_a_value() {
+    let one = |source: &str| valued_text_fields(source).len();
+    assert_eq!(one(r#"input { class: "x", value: "{text}" }"#), 1);
+    assert_eq!(one("textarea {\n    \"value\": text,\n}"), 1);
+    assert_eq!(
+        one(r#"div { input { r#type: "search", value: query() } }"#),
+        1
+    );
+    // A checkbox's value is what it submits.
+    assert_eq!(
+        one(r#"input { r#type: "checkbox", checked: on, value: "a" }"#),
+        0
+    );
+    // fc-dioxus components, handler parameters and HostText are fine.
+    assert_eq!(one(r#"Input { value: ReadSignal::from(text) }"#), 0);
+    assert_eq!(
+        one(r#"input { onchange: move |value: String| save(value) }"#),
+        0
+    );
+    assert_eq!(
+        one(r#"input { oninput: host.report(save), ..host.value(&text) }"#),
+        0
+    );
+    assert_eq!(one(r#"oninput { value: 1 }"#), 0);
+    assert_eq!(
+        one("#[cfg(test)]\nmod tests { fn f() { input { value: x } } }"),
+        0
     );
 }

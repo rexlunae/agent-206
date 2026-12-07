@@ -196,8 +196,8 @@ pub(crate) async fn refresh(mut state: State) {
             // A running gateway or a deliberate stop clears it. Command errors
             // stay until dismissed.
             set_outage(state, report.failure_report());
-            state.connected.set(running);
-            state.gateway.set(Some(report));
+            set_changed(state.connected, running);
+            set_changed(state.gateway, Some(report));
             if !running {
                 return;
             }
@@ -217,11 +217,9 @@ pub(crate) async fn refresh(mut state: State) {
     }
     match snapshot {
         Ok(Reply::Snapshot(snapshot)) => {
-            if *state.data.peek() != *snapshot {
-                state.data.set(*snapshot);
-            }
-            state.loaded.set(true);
-            state.connected.set(true);
+            set_changed(state.data, *snapshot);
+            set_changed(state.loaded, true);
+            set_changed(state.connected, true);
         }
         Err(error) => {
             state.connected.set(false);
@@ -232,8 +230,14 @@ pub(crate) async fn refresh(mut state: State) {
 }
 /// Connection failures found by polling, kept apart from command failures so a
 /// later successful poll clears only what polling reported.
-fn set_outage(mut state: State, outage: Option<ErrorReport>) {
-    if *state.outage.peek() != outage {
-        state.outage.set(outage);
+fn set_outage(state: State, outage: Option<ErrorReport>) {
+    set_changed(state.outage, outage);
+}
+/// Sets `signal` only to a different value. Every poll reports the same state
+/// most of the time, and setting a signal re-renders its readers even when
+/// nothing changed.
+fn set_changed<T: PartialEq + 'static>(mut signal: Signal<T>, value: T) {
+    if *signal.peek() != value {
+        signal.set(value);
     }
 }

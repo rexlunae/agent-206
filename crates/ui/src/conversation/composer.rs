@@ -1,13 +1,9 @@
 //! The message composer: one growing text field with its toolbar of
 //! attachments, run settings, usage widgets and send controls.
-use super::{Drafts, Selected, Unsent, inspector};
+use super::{Draft, Drafts, Selected, inspector};
 use crate::{State, dispatch, route::Route};
-use a206_core::{
-    CodingBackend, Command, ErrorKind, ErrorReport, ImageAttachment, Reply, RunState,
-    TextAttachment, Thread,
-};
+use a206_core::{CodingBackend, Command, ErrorKind, ErrorReport, Reply, RunState, Thread};
 use fc_dioxus::prelude::*;
-use uuid::Uuid;
 mod attach;
 mod model_selector;
 mod usage;
@@ -50,45 +46,6 @@ fn primary(running: bool, typed_command: bool) -> Primary {
     }
 }
 
-/// A conversation's unsent draft, as signals kept in step with [`Drafts`] so
-/// it outlives this composer.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) struct Draft {
-    pub(super) text: Signal<String>,
-    pub(super) attachments: Signal<Vec<TextAttachment>>,
-    pub(super) images: Signal<Vec<ImageAttachment>>,
-}
-impl Draft {
-    fn is_empty(&self) -> bool {
-        self.text.read().trim().is_empty()
-            && self.attachments.read().is_empty()
-            && self.images.read().is_empty()
-    }
-}
-fn use_draft(id: Uuid) -> Draft {
-    let Drafts(mut drafts) = use_context::<Drafts>();
-    let saved = use_hook(|| drafts.peek().get(&id).cloned().unwrap_or_default());
-    let draft = Draft {
-        text: use_signal(|| saved.text.clone()),
-        attachments: use_signal(|| saved.attachments.clone()),
-        images: use_signal(|| saved.images.clone()),
-    };
-    use_effect(move || {
-        let unsent = Unsent {
-            text: (draft.text)(),
-            attachments: (draft.attachments)(),
-            images: (draft.images)(),
-        };
-        let mut all = drafts.write();
-        if unsent == Unsent::default() {
-            all.remove(&id);
-        } else {
-            all.insert(id, unsent);
-        }
-    });
-    draft
-}
-
 /// The composer of one conversation. `submitting` and `steering` belong to
 /// the conversation, whose transcript shows a pending send as running.
 #[component]
@@ -99,7 +56,7 @@ pub(super) fn Composer(
 ) -> Element {
     let mut state = use_context::<State>();
     let id = thread.id;
-    let draft = use_draft(id);
+    let draft = use_context::<Drafts>().of(id);
     let Draft {
         text: mut typed_text,
         mut attachments,
@@ -110,7 +67,9 @@ pub(super) fn Composer(
     let reading_files = use_signal(|| false);
     let Offers { running, steerable } = offers(&thread, submitting(), steering());
     let has_model = thread.model.is_some();
-    let mut submit = move || {
+    // Only handlers read what is typed here: a keystroke re-renders the field
+    // and the parts that show the draft, never the whole composer.
+    let submit = use_callback(move |()| {
         // A slash command runs instead of sending; anything else is a message.
         // A failed send restores what was typed, so `//new` stays escaped.
         let typed = typed_text().trim().to_owned();
@@ -200,24 +159,17 @@ pub(super) fn Composer(
                 crate::refresh(state).await;
             });
         }
-    };
+    });
     let image_input = Selected::of(&state.data.read(), &thread)
         .model
         .and_then(|m| m.image_input);
     let details = use_id();
-    // A command needs no model; Send runs it (or says why it cannot run).
-    let typed_command = !matches!(
-        crate::slash::parse(typed_text().trim()),
-        Ok(crate::slash::Typed::Send(_))
-    );
-    let primary = primary(running, typed_command);
-    let can_send = running || typed_command || (has_model && !reading_files() && !draft.is_empty());
     rsx! { div { class: "a206-composer",
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
             SlashSuggestions { draft: typed_text }
             if let Some(report) = command_error() { crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| command_error.set(None) } }
             div { class: "a206-compose-entry", onkeydown: move |event: KeyboardEvent| {
-                if event.key() == Key::Enter && !event.is_composing() && !event.modifiers().shift() { event.prevent_default(); submit(); }
+                if event.key() == Key::Enter && !event.is_composing() && !event.modifiers().shift() { event.prevent_default(); submit(()); }
                 // Tab completes a command once; with nothing left to add it moves focus as usual.
                 else if event.key() == Key::Tab && !event.modifiers().shift()
                     && let Some(completion) = crate::slash::suggestions(&typed_text()).first().map(|spec| spec.completion()).filter(|c| *c != typed_text()) {
@@ -244,14 +196,7 @@ pub(super) fn Composer(
                     usage::UsageWidgets { thread: thread.clone(), details: details.clone() }
                     LinkButton { icon_label: name!("Edit mode prompts"), title: "Edit mode prompts", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                         href: Route::Prompts {}.to_string(), Icon { name: IconName::Settings } }
-                    if steerable {
-                        IconButton { icon: IconName::Send, label: name!("Add to the running response"),
-                            title: "Add to the running response · Enter",
-                            size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                            availability: if typed_text().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
-                            onclick: move |_| submit(),
-                        }
-                    }
+                    if steerable { SteerButton { text: typed_text, submit } }
                     if crate::running::resumable(&thread) {
                         IconButton { icon: IconName::Play, label: name!("Resume response"), title: "Resume response",
                             size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
@@ -264,17 +209,50 @@ pub(super) fn Composer(
                             onclick: move |_| dispatch(state, Command::PauseRun { thread: id }),
                         }
                     }
-                    IconButton { icon: if primary == Primary::Stop { IconName::Stop } else { IconName::ArrowUp },
-                        label: match primary { Primary::Stop => name!("Stop response"), Primary::Run => name!("Run command"), Primary::Send => name!("Send message") },
-                        title: match primary { Primary::Stop => "Stop response", Primary::Run => "Run command · Enter", Primary::Send => "Send · Enter (Shift+Enter for a new line)" },
-                        class: "a206-compose-send", size: ButtonSize::Sm, variant: ButtonVariant::Primary,
-                        availability: if can_send { Availability::Enabled } else { Availability::Disabled },
-                        onclick: move |_| { if primary == Primary::Stop { dispatch(state, Command::CancelRun { thread: id }); } else { submit(); } }
-                    }
+                    PrimaryButton { draft, running, has_model, reading: reading_files, submit,
+                        stop: move |()| dispatch(state, Command::CancelRun { thread: id }) }
                 }
             }
             DetailsPopover { id: details, thread }
         }
+    } }
+}
+
+/// Send, or Run for a typed command, or Stop while a response runs. Its own
+/// component, since what it offers follows every keystroke.
+#[component]
+fn PrimaryButton(
+    draft: Draft,
+    running: bool,
+    has_model: bool,
+    reading: Signal<bool>,
+    submit: Callback<()>,
+    stop: Callback<()>,
+) -> Element {
+    // A command needs no model; Send runs it (or says why it cannot run).
+    let typed_command = !matches!(
+        crate::slash::parse(draft.text.read().trim()),
+        Ok(crate::slash::Typed::Send(_))
+    );
+    let primary = primary(running, typed_command);
+    let can_send = running || typed_command || (has_model && !reading() && !draft.is_empty());
+    rsx! { IconButton { icon: if primary == Primary::Stop { IconName::Stop } else { IconName::ArrowUp },
+        label: match primary { Primary::Stop => name!("Stop response"), Primary::Run => name!("Run command"), Primary::Send => name!("Send message") },
+        title: match primary { Primary::Stop => "Stop response", Primary::Run => "Run command · Enter", Primary::Send => "Send · Enter (Shift+Enter for a new line)" },
+        class: "a206-compose-send", size: ButtonSize::Sm, variant: ButtonVariant::Primary,
+        availability: if can_send { Availability::Enabled } else { Availability::Disabled },
+        onclick: move |_| if primary == Primary::Stop { stop(()) } else { submit(()) }
+    } }
+}
+
+/// Adds what is typed to the running response.
+#[component]
+fn SteerButton(text: Signal<String>, submit: Callback<()>) -> Element {
+    rsx! { IconButton { icon: IconName::Send, label: name!("Add to the running response"),
+        title: "Add to the running response · Enter",
+        size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+        availability: if text.read().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
+        onclick: move |_| submit(()),
     } }
 }
 
@@ -367,6 +345,7 @@ fn DetailsPopover(id: Id, thread: Thread) -> Element {
 mod tests {
     use super::*;
     use a206_core::Mode;
+    use uuid::Uuid;
 
     #[test]
     fn the_composer_steers_the_run_it_started_one_message_at_a_time() {

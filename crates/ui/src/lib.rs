@@ -122,6 +122,8 @@ pub fn App() -> Element {
         }
         FutureCss { theme: picked.theme(false), design: picked.design, palette: picked.palette,
             stylesheets: if terminal_mode() { Stylesheets::Inline } else { Stylesheets::Automatic },
+            // The terminal paints a field from its value attribute alone.
+            field_text: if terminal_mode() { FieldText::Echoed } else { FieldText::Host },
             Router::<Route> {}
         }
     }

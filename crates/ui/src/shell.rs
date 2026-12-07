@@ -43,7 +43,7 @@ fn use_state_provider() -> State {
         navigator: navigator(),
     };
     use_context_provider(|| state);
-    use_context_provider(|| conversation::Drafts(Signal::new(Default::default())));
+    use_context_provider(conversation::Drafts::new);
     state
 }
 
