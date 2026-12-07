@@ -1,0 +1,239 @@
+//! The connection to the gateway: which one this client talks to, commands
+//! and gateway control, and polling its state into [`State`].
+use crate::{State, error, route::Route};
+use a206_core::{
+    Command, ErrorKind, ErrorReport, GatewayAction, GatewayPhase, GatewayReport, Reply,
+};
+use fc_dioxus::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static CLIENT: std::sync::Mutex<Option<a206_runtime::control::GatewayController>> =
+    std::sync::Mutex::new(None);
+/// Profile root and any `--remote` override, kept for first-time setup.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static PROFILE: std::sync::Mutex<Option<(std::path::PathBuf, Option<String>)>> =
+    std::sync::Mutex::new(None);
+/// A saved setup that could not be loaded; the setup screen shows it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static SETUP_ERROR: std::sync::Mutex<Option<ErrorReport>> = std::sync::Mutex::new(None);
+/// Connect only to an explicit `--remote` or a saved setup. Without either, the
+/// desktop and terminal clients open first-time setup instead of launching a gateway.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn configure(root: std::path::PathBuf, remote: Option<String>) {
+    if let Ok(mut profile) = PROFILE.lock() {
+        *profile = Some((root.clone(), remote.clone()));
+    }
+    let pinned = remote.is_some();
+    match a206_runtime::connection::resolve(&root, remote) {
+        Ok(Some(target)) => connect(root, &target, pinned),
+        Ok(None) => {}
+        Err(error) => {
+            if let Ok(mut slot) = SETUP_ERROR.lock() {
+                // Traced where it occurred; kept structured for the setup screen.
+                *slot = Some(a206_runtime::error::report(&error));
+            }
+        }
+    }
+}
+/// The target `CLIENT` talks to, and whether it came from `--remote`, for the
+/// setup screen.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) static TARGET: std::sync::Mutex<Option<(a206_core::GatewayTarget, bool)>> =
+    std::sync::Mutex::new(None);
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarget, pinned: bool) {
+    if let Ok(mut client) = CLIENT.lock() {
+        *client = Some(a206_runtime::control::GatewayController::new(
+            root,
+            target.remote().map(str::to_owned),
+        ));
+    }
+    if let Ok(mut active) = TARGET.lock() {
+        *active = Some((target.clone(), pinned));
+    }
+}
+/// True until this client has a gateway to talk to.
+pub(crate) fn setup_required() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        CLIENT
+            .lock()
+            .map(|client| client.is_none())
+            .unwrap_or(false)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        // The bridge is asked once the shell mounts; see `Shell`.
+        false
+    }
+}
+
+/// Send a command; a gateway-reported failure arrives as `Err` with its causes.
+pub(crate) async fn call(command: Command) -> Result<Reply, ErrorReport> {
+    let operation = command.name();
+    let result = request(command).await.and_then(Reply::into_result);
+    if let Err(report) = &result {
+        error::record(operation, report);
+    }
+    result
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn controller() -> Result<a206_runtime::control::GatewayController, ErrorReport> {
+    CLIENT
+        .lock()
+        .map_err(|_| ErrorReport::new(ErrorKind::Internal, "connection lock poisoned"))?
+        .clone()
+        .ok_or_else(|| ErrorReport::new(ErrorKind::Unavailable, "gateway is not configured"))
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn request(command: Command) -> Result<Reply, ErrorReport> {
+    controller()?
+        .call(command)
+        .await
+        .map_err(|error| a206_runtime::error::report(&error))
+}
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn request(command: Command) -> Result<Reply, ErrorReport> {
+    crate::web_client::web_request("/api/command", command).await
+}
+pub(crate) async fn control(action: GatewayAction) -> Result<GatewayReport, ErrorReport> {
+    #[cfg(target_arch = "wasm32")]
+    let result = crate::web_client::web_request("/api/gateway", action).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = match controller() {
+        Ok(client) => client
+            .control(action)
+            .await
+            .map_err(|error| a206_runtime::error::report(&error)),
+        Err(report) => Err(report),
+    };
+    if let Err(report) = &result {
+        error::record(action.name(), report);
+    }
+    result
+}
+pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
+    if state.gateway_busy.peek().is_some() {
+        return;
+    }
+    state.gateway_busy.set(Some(action));
+    let generation = state.gateway_generation.peek().wrapping_add(1);
+    state.gateway_generation.set(generation);
+    spawn(async move {
+        match control(action).await {
+            Ok(report) => {
+                state.connected.set(report.phase == GatewayPhase::Running);
+                state.error.set(report.failure_report());
+                state.gateway.set(Some(report));
+            }
+            Err(error) => {
+                state.connected.set(false);
+                state.error.set(Some(error));
+            }
+        }
+        state.gateway_busy.set(None);
+        refresh(state).await;
+    });
+}
+pub(crate) fn dispatch(mut state: State, command: Command) {
+    let navigate = matches!(
+        command,
+        Command::CreateThread { .. }
+            | Command::CreateSubagent { .. }
+            | Command::CreateProfileSubagent { .. }
+            | Command::StartTeam { .. }
+    );
+    spawn(async move {
+        let mut destination = None;
+        let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
+        match call(command).await {
+            Ok(Reply::Thread(thread)) => {
+                if navigate {
+                    destination = Some(Route::Chat {
+                        id: thread.id,
+                        split: None,
+                        message: None,
+                    });
+                }
+                state.status.set(String::new());
+                state.error.set(None);
+            }
+            Ok(Reply::Text(text)) => {
+                state.status.set(text);
+                state.error.set(None);
+            }
+            Ok(_) => {
+                state.status.set(String::new());
+                state.error.set(None);
+            }
+            Err(error) => {
+                // A rejected command does not mean the gateway went away.
+                if unreachable(&error) {
+                    state.connected.set(false);
+                }
+                state.status.set(String::new());
+                state.error.set(Some(error));
+            }
+        }
+        refresh(state).await;
+        if let Some(route) = destination {
+            state.navigator.push(route);
+        }
+    });
+}
+pub(crate) async fn refresh(mut state: State) {
+    if state.gateway_busy.peek().is_some() {
+        return;
+    }
+    let generation = *state.gateway_generation.peek();
+    let report = control(GatewayAction::Status).await;
+    if generation != *state.gateway_generation.peek() {
+        return;
+    }
+    match report {
+        Ok(report) => {
+            let running = report.phase == GatewayPhase::Running;
+            // The controller answered; its probe's failure, if any, is the outage.
+            // A running gateway or a deliberate stop clears it. Command errors
+            // stay until dismissed.
+            set_outage(state, report.failure_report());
+            state.connected.set(running);
+            state.gateway.set(Some(report));
+            if !running {
+                return;
+            }
+        }
+        Err(error) => {
+            state.connected.set(false);
+            set_outage(state, Some(error));
+            return;
+        }
+    }
+    if state.gateway_busy.peek().is_some() {
+        return;
+    }
+    let snapshot = call(Command::Snapshot).await;
+    if generation != *state.gateway_generation.peek() {
+        return;
+    }
+    match snapshot {
+        Ok(Reply::Snapshot(snapshot)) => {
+            if *state.data.peek() != *snapshot {
+                state.data.set(*snapshot);
+            }
+            state.loaded.set(true);
+            state.connected.set(true);
+        }
+        Err(error) => {
+            state.connected.set(false);
+            set_outage(state, Some(error));
+        }
+        _ => {}
+    }
+}
+/// Connection failures found by polling, kept apart from command failures so a
+/// later successful poll clears only what polling reported.
+fn set_outage(mut state: State, outage: Option<ErrorReport>) {
+    if *state.outage.peek() != outage {
+        state.outage.set(outage);
+    }
+}
