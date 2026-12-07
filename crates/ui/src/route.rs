@@ -486,6 +486,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn welcome_checklist_has_settings_backlink() {
+        let (dom, history) = app_at("/welcome");
+        let html = dioxus_ssr::render(&dom);
+
+        assert_eq!(history.current_route(), "/welcome");
+        assert!(html.contains("<h1>Set up Agent 206.</h1>"));
+        assert!(html.contains("All settings"));
+        assert!(html.contains("href=\"/settings\""));
+    }
+
+    #[test]
     fn deep_links_wait_for_gateway_and_unknown_routes_offer_recovery() {
         let (dom, _) = app_at(&format!("/conversations/{}", Uuid::new_v4()));
         let html = dioxus_ssr::render(&dom);
