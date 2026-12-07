@@ -19,7 +19,7 @@ pub fn Providers() -> Element {
         .iter()
         .find(|p| Some(&p.id) == preset.read().as_ref());
     let snapshot = state.data.read();
-    rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.",
+    rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.", settings_child: true,
         Card { CardHeader { CardTitle { "Add a provider" } CardSubtitle { "Choose a connector. Models and account facts come from its API." } }
             CardBody { div { class: "a206-grid",
                 Field { label: rsx! { "Provider" }, Select { label: name!("Provider connector"), value: ReadSignal::from(preset), placeholder: "Choose provider",
@@ -514,7 +514,7 @@ mod appearance_tests {
 #[component]
 pub fn Prompts() -> Element {
     let state = use_context::<State>();
-    rsx! { PageFrame { icon: IconName::Edit, kicker: "Settings", title: "Agent modes", description: "Prompts guide behavior. Tool permissions are enforced separately at the gateway.",
+    rsx! { PageFrame { icon: IconName::Edit, kicker: "Settings", title: "Agent modes", description: "Prompts guide behavior. Tool permissions are enforced separately at the gateway.", settings_child: true,
         for mode in Mode::ALL { PromptEditor { key: "{mode.label()}", mode, initial: state.data.read().settings.prompts.iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() } }
         crate::profiles::AgentProfilesCard {}
         crate::teams::AgentTeamsCard {}

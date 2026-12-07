@@ -845,11 +845,11 @@ pub(crate) fn PageFrame(
     kicker: String,
     title: String,
     description: String,
+    #[props(default)] settings_child: bool,
     children: Element,
 ) -> Element {
-    let route = use_route::<Route>();
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
-        if route.is_settings() && route != (Route::Settings {}) {
+        if settings_child {
             nav { aria_label: "Settings navigation",
                 LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Settings {}.to_string(),
                     Icon { name: IconName::ArrowStart, size: IconSize::Sm } "All settings"
