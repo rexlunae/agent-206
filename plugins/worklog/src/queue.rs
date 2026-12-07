@@ -172,8 +172,11 @@ pub(crate) fn close_unfinished_fence(text: &str) -> String {
 }
 
 fn is_horizontal_rule(line: &str) -> bool {
-    let marks: Vec<_> = line
-        .trim()
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    if indent > 3 {
+        return false;
+    }
+    let marks: Vec<_> = line[indent..]
         .chars()
         .filter(|character| !character.is_whitespace())
         .collect();

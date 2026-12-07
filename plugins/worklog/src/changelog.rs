@@ -51,11 +51,8 @@ fn item(entry: &str, newline: &str) -> Result<String, QueueError> {
 }
 
 fn is_unreleased(line: &str) -> bool {
-    let title = line.trim_start_matches('#').trim_start();
-    let title = title
-        .split_once("<!--")
-        .map_or(title, |(title, _)| title)
-        .trim_end();
+    let title = without_html_comments(line.trim_start_matches('#').trim_start());
+    let title = title.trim_end();
     let without_closing = title.trim_end_matches('#');
     let title = if without_closing.len() < title.len()
         && without_closing
@@ -73,6 +70,21 @@ fn is_unreleased(line: &str) -> bool {
         .unwrap_or(title)
         .trim();
     title.eq_ignore_ascii_case("unreleased")
+}
+
+fn without_html_comments(mut text: &str) -> String {
+    let mut visible = String::new();
+    while let Some((before, comment)) = text.split_once("<!--") {
+        visible.push_str(before);
+        let Some((_, after)) = comment.split_once("-->") else {
+            visible.push_str("<!--");
+            visible.push_str(comment);
+            return visible;
+        };
+        text = after;
+    }
+    visible.push_str(text);
+    visible
 }
 
 /// The changelog with `entry` added under `## Unreleased` (and under

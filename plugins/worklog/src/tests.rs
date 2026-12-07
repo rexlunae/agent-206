@@ -369,6 +369,17 @@ fn adding_a_task_keeps_it_before_a_horizontal_rule() {
 }
 
 #[test]
+fn adding_a_task_keeps_indented_code_with_the_previous_task() {
+    let text = "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [x] first\n\n        ---\n";
+    let (updated, _) = queue::add(text, "A-001", "Evidence", "second").unwrap();
+
+    assert_eq!(
+        updated,
+        "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [x] first\n\n        ---\n  - [ ] second\n"
+    );
+}
+
+#[test]
 fn adding_a_task_keeps_the_previous_tasks_continuation_attached() {
     let text = "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] smoke test\n    output:\n    ```text\n    passed\n    ```\n\n### [ ] B-001 — b\n";
     let (updated, _) = queue::add(text, "A-001", "Evidence", "follow-up").unwrap();
@@ -733,6 +744,17 @@ fn changelog_matches_bumped_and_closed_hash_unreleased_headings() {
         "{added}"
     );
     assert_eq!(added.matches("Unreleased").count(), 1);
+}
+
+#[test]
+fn changelog_preserves_visible_heading_text_after_html_comments() {
+    let existing = "# Changelog\n\n## Unreleased <!-- API migration --> Notes\n\n- unrelated\n\n## Unreleased\n\n- current\n";
+    let added = changelog::add(Some(existing), "new", None).unwrap();
+
+    assert_eq!(
+        added,
+        "# Changelog\n\n## Unreleased <!-- API migration --> Notes\n\n- unrelated\n\n## Unreleased\n\n- current\n- new\n"
+    );
 }
 
 #[test]

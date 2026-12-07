@@ -160,7 +160,7 @@ fn adoption(directory: &cap_std::fs::Dir) -> Adoption {
 
 fn is_regular_file(directory: &cap_std::fs::Dir, path: &str) -> bool {
     directory
-        .symlink_metadata(path)
+        .metadata(path)
         .is_ok_and(|metadata| metadata.is_file())
 }
 
@@ -440,5 +440,21 @@ mod tests {
             cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
 
         assert_eq!(adoption(&directory), Adoption::None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adoption_follows_relative_literate_marker_inside_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = std::path::Path::new(LITERATE_PROJECT);
+        let parent = marker.parent().unwrap();
+        let marker_dir = root.path().join(parent);
+        std::fs::create_dir_all(&marker_dir).unwrap();
+        std::fs::write(marker_dir.join("linked-project.md"), "{}").unwrap();
+        std::os::unix::fs::symlink("linked-project.md", root.path().join(marker)).unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+
+        assert_eq!(adoption(&directory), Adoption::Literate);
     }
 }
