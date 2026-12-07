@@ -1,0 +1,235 @@
+//! Every page's text is readable in light and dark: each route is rendered with
+//! a loaded snapshot, styled with the real stylesheets, and measured in a
+//! headless Chrome by fc-dioxus's readable-text check (WCAG AA contrast against
+//! what is actually painted behind each text node).
+//!
+//! Chrome is required. The test fails, rather than skips, when it finds none:
+//! set `CHROME_PATH` to a Chrome or Chromium binary.
+
+use crate::route::Route;
+use crate::{Preloaded, empty_snapshot};
+use a206_core::{CodingBackend, Message, Mode, Project, Role, Snapshot, Thread};
+use dioxus::history::{History, MemoryHistory};
+use fc_dioxus::prelude::*;
+use fc_dioxus::testing::READABLE_TEXT_SCRIPT;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use uuid::Uuid;
+
+/// A workspace with a project, conversations and messages, so pages render
+/// their populated states and not only their empty ones.
+fn snapshot() -> (Snapshot, Uuid) {
+    let mut snapshot = empty_snapshot();
+    let project = Project {
+        id: Uuid::new_v4(),
+        name: "Readable project".to_string(),
+        root: "/tmp/readable".to_string(),
+        manager: Uuid::new_v4(),
+    };
+    let mut chat = Thread::new("Readable conversation".to_string(), Mode::Chat);
+    chat.project = Some(project.id);
+    chat.messages = vec![
+        Message::new(
+            Role::User,
+            "Summarise the open pull requests.".to_string(),
+            1,
+            CodingBackend::default(),
+        ),
+        Message::new(
+            Role::Assistant,
+            "Three are open; one is waiting on review.".to_string(),
+            2,
+            CodingBackend::default(),
+        ),
+    ];
+    let mut child = Thread::new("Delegated check".to_string(), Mode::Chat);
+    child.parent = Some(chat.id);
+    let id = chat.id;
+    snapshot.projects = vec![project];
+    snapshot.threads = vec![chat, child];
+    (snapshot, id)
+}
+
+#[derive(Clone)]
+struct Page {
+    snapshot: Snapshot,
+    theme: Theme,
+}
+
+#[component]
+fn Root() -> Element {
+    let page = use_context::<Page>();
+    let choice = use_signal(|| ThemeChoice::from_design(Design::Helix));
+    use_context_provider(|| choice);
+    rsx! {
+        style { {include_str!("../assets/app.css")} }
+        FutureCss { theme: page.theme, design: choice().design, palette: choice().palette,
+            stylesheets: Stylesheets::Inline,
+            Router::<Route> {}
+        }
+    }
+}
+
+fn render(path: &str, page: Page) -> String {
+    crate::route::tests::configured();
+    let mut dom = VirtualDom::new(Root);
+    dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
+    dom.provide_root_context(Preloaded(page.snapshot.clone()));
+    dom.provide_root_context(page);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// The theme attributes FutureCss puts on its root, which the running app
+/// copies to `<html>` so the page canvas follows the scheme too.
+fn root_theme_attributes(body: &str) -> &str {
+    let at = body.find("data-fc-version").unwrap_or(0);
+    let start = body[..at]
+        .rfind("<div")
+        .map_or(at, |open| open + "<div".len());
+    let end = body[at..].find('>').map_or(at, |close| at + close);
+    &body[start..end]
+}
+
+fn document(body: &str) -> String {
+    let theme = root_theme_attributes(body);
+    format!(
+        "<!DOCTYPE html><html lang=\"en\" {theme}><head><meta charset=\"utf-8\"></head><body>{body}\
+         <script>{READABLE_TEXT_SCRIPT}</script>\
+         <script>const out = document.createElement('pre'); out.id = 'readable-result'; \
+         out.textContent = JSON.stringify(window.fcReadableText(document.body)); \
+         out.hidden = true; document.body.append(out);</script></body></html>"
+    )
+}
+
+fn chrome() -> PathBuf {
+    let candidates = std::env::var_os("CHROME_PATH")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            [
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+                "/usr/bin/google-chrome",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/opt/pw-browsers/chromium/chrome-linux64/chrome",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+    let mut tried = Vec::new();
+    for candidate in candidates {
+        if candidate.is_file() {
+            return candidate;
+        }
+        tried.push(candidate);
+    }
+    panic!("no Chrome found for the readable-text check; set CHROME_PATH. Tried {tried:?}");
+}
+
+fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Value {
+    let file = dir.join(format!("{name}.html"));
+    std::fs::write(&file, html).unwrap();
+    let output = Command::new(chrome)
+        .args([
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--no-first-run",
+            "--window-size=1280,900",
+            "--virtual-time-budget=2000",
+            // Measure settled pages, not the opening frames of the entrance animation.
+            "--force-prefers-reduced-motion",
+        ])
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        .arg("--dump-dom")
+        .arg(format!("file://{}", file.display()))
+        .output()
+        .unwrap();
+    let dom = String::from_utf8_lossy(&output.stdout);
+    let start = dom
+        .find("id=\"readable-result\"")
+        .and_then(|at| dom[at..].find('>').map(|close| at + close + 1));
+    let Some(start) = start else {
+        panic!(
+            "{name}: the readable-text check did not run\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let end = dom[start..]
+        .find("</pre>")
+        .map_or(dom.len(), |close| start + close);
+    let text = dom[start..end]
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn every_page_is_readable_in_light_and_dark() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-readable-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let mut paths: Vec<String> = [
+        "/",
+        "/conversations",
+        "/projects",
+        "/work",
+        "/activity",
+        "/running",
+        "/waiting",
+        "/connections",
+        "/messengers",
+        "/downloads",
+        "/extensions",
+        "/documents",
+        "/memory",
+        "/schedules",
+        "/settings/appearance",
+        "/settings/modes",
+        "/settings/security",
+        "/settings/import",
+        "/joshua",
+        "/gateway",
+        "/welcome",
+        "/no-such-page",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    paths.push(format!("/conversations/{chat}"));
+    let mut failures = Vec::new();
+    for path in &paths {
+        for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let body = render(
+                path,
+                Page {
+                    snapshot: snapshot.clone(),
+                    theme,
+                },
+            );
+            let name = format!("{}-{scheme}", path.trim_matches('/').replace('/', "-"));
+            let result = measure(&chrome, &document(&body), &dir, &name);
+            let checked = result["checked"].as_u64().unwrap_or(0);
+            assert!(checked > 0, "{path} ({scheme}) measured no text");
+            for failure in result["failures"].as_array().into_iter().flatten() {
+                failures.push(format!("{path} ({scheme}): {failure}"));
+            }
+        }
+    }
+    // Leave the pages behind on failure so they can be opened and inspected.
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "unreadable text (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+}

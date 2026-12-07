@@ -44,16 +44,16 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
             }
         }
         if !call.redactions.is_empty() {
-            p { class: "fc-u-text-muted", {redaction_note(&call.redactions)} }
+            Text { tone: TextTone::Muted, {redaction_note(&call.redactions)} }
         }
         if !call.injection.is_empty() {
-            p { class: "fc-u-text-muted", {injection_note(&call.injection)} }
+            Text { tone: TextTone::Muted, {injection_note(&call.injection)} }
         }
         if let Some(count) = call.repeated {
-            p { class: "fc-u-text-muted", "Requested the same way {count} times in a row; the model was told." }
+            Text { tone: TextTone::Muted, "Requested the same way {count} times in a row; the model was told." }
         }
         if let Some(reduction) = call.reduction.as_ref() {
-            p { class: "fc-u-text-muted", {reduction_note(reduction)} }
+            Text { tone: TextTone::Muted, {reduction_note(reduction)} }
         }
     }
 }
@@ -196,20 +196,20 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
     let current = listing.read().clone();
     rsx! {
         h3 { "Tools" }
-        p { class: "fc-u-text-muted", "Unset tools are denied. Ask waits for your approval of each call." }
+        Text { tone: TextTone::Muted, "Unset tools are denied. Ask waits for your approval of each call." }
         match current {
             None => rsx! { AgentStatus { state: Lifecycle::Running, label: rsx! { "Loading tools…" } } },
             Some(Err(report)) => rsx! { ErrorNotice { report, title: "Tools unavailable".to_string() } },
             Some(Ok(list)) => rsx! {
-                if list.tools.is_empty() { p { class: "fc-u-mono fc-u-text-muted", "No tool sources are connected to this gateway." } }
+                if list.tools.is_empty() { Text { tone: TextTone::Muted, mono: true, "No tool sources are connected to this gateway." } }
                 for offer in list.tools {
-                    div { key: "{offer.name}", class: "fc-stack",
-                        div { class: "fc-cluster fc-cluster--between",
+                    Stack { key: "{offer.name}",
+                        Cluster { justify: ClusterJustify::Between,
                             strong { "{offer.name}" }
                             Badge { tone: match offer.effective { ToolPermission::Allow => BadgeTone::Success, ToolPermission::Ask => BadgeTone::Warning, ToolPermission::Deny => BadgeTone::Neutral }, "{offer.effective.label()}" }
                         }
-                        if !offer.description.is_empty() { p { class: "fc-u-text-muted", "{offer.description}" } }
-                        if !offer.missing.is_empty() { p { class: "fc-u-text-muted", "Needs a grant for: {capability_list(&offer.missing)}" } }
+                        if !offer.description.is_empty() { Text { tone: TextTone::Muted, "{offer.description}" } }
+                        if !offer.missing.is_empty() { Text { tone: TextTone::Muted, "Needs a grant for: {capability_list(&offer.missing)}" } }
                         NativeSelect { size: InputSize::Sm, aria_label: "Permission for {offer.name}",
                             value: offer.permission.map(|p| p.label().to_owned()).unwrap_or_default(),
                             onchange: move |value: String| {
