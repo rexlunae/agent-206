@@ -5,6 +5,7 @@
 //! holds what it reported. Each page area lives in its own module.
 #![forbid(unsafe_code)]
 mod activity;
+mod agent_files;
 mod appearance_navigation;
 mod audit;
 mod budgets;

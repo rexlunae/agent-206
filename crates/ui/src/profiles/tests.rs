@@ -1,4 +1,6 @@
 use super::*;
+use crate::agent_files::decode_profiles;
+use a206_core::Reply;
 use a206_core::{Mode, ModelKey};
 use std::collections::BTreeSet;
 
@@ -96,4 +98,27 @@ fn an_unexpected_reply_is_a_protocol_failure_rather_than_an_empty_listing() {
 fn a_profile_mode_can_be_cleared_after_selecting_a_fixed_mode() {
     assert_eq!(profile_mode(Mode::Review.label()), Some(Mode::Review));
     assert_eq!(profile_mode(""), None);
+}
+
+#[test]
+fn a_new_profile_editor_asks_for_an_id_and_waits_to_save() {
+    fn host() -> Element {
+        rsx! { ProfileEditor { initial: None, onclose: |_| {}, onsaved: |_| {} } }
+    }
+    let mut dom = VirtualDom::new(host);
+    dom.rebuild_in_place();
+    let html = dioxus_ssr::render(&dom);
+    for text in [
+        "Create agent profile",
+        "Profile ID",
+        "e.g. reviewer",
+        "Limit this profile",
+        "Save profile",
+        "Cancel",
+    ] {
+        assert!(html.contains(text), "{text}: {html}");
+    }
+    let save = html.find(">Save profile<").expect("save button");
+    let tag = &html[html[..save].rfind("<button").expect("button tag")..save];
+    assert!(tag.contains("disabled"), "{tag}");
 }
