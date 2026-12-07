@@ -556,6 +556,16 @@ impl Gateway {
                     }
                     // Only the current turns are in context; send them as they are.
                     Err(GatewayError::Compaction(CompactionError::NothingToCompact)) => {}
+                    Err(GatewayError::Compaction(CompactionError::NoReduction(usage))) => {
+                        total = Some(match total.take() {
+                            None => usage,
+                            Some(sum) => add_usage(sum, &usage),
+                        });
+                        let budget = effective_budget(&*self.lock()?, run.thread)?;
+                        if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
+                            return Ok(Ended::Failed(error.into()));
+                        }
+                    }
                     Err(GatewayError::Compaction(CompactionError::Cancelled)) => {
                         return Ok(Ended::Cancelled);
                     }

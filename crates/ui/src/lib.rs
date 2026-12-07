@@ -728,6 +728,7 @@ fn Shell() -> Element {
             Header { palette, navigable }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
+
             if !status().is_empty() { div { class: "a206-status", role: "status", "{status}" } }
             if let Some(report) = state.outage.read().clone() {
                 div { class: "a206-status", ErrorNotice { report, title: "Gateway unreachable".to_string() } }
@@ -780,7 +781,7 @@ fn Header(palette: Signal<bool>, navigable: bool) -> Element {
     let route = use_route::<Route>();
     rsx! { header { class: "a206-topbar",
         div { class: "a206-brand", img { src: asset!("/assets/agent206.svg"), alt: "", width: "34", height: "34" } "Agent 206" }
-        div { class: "a206-row",
+        div { class: "fc-cluster",
             IconButton { icon: IconName::ArrowStart, label: name!("Go back"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: if state.navigator.can_go_back() { Availability::Enabled } else { Availability::Disabled },
                 onclick: move |_| state.navigator.go_back() }
@@ -818,7 +819,7 @@ fn Sidebar() -> Element {
         }
         div { class: "a206-nav-group",
             NavHeading { "Conversations" }
-            if snapshot.threads.is_empty() { p { class: "a206-muted", "No conversations" } }
+            if snapshot.threads.is_empty() { p { class: "fc-u-text-muted", "No conversations" } }
             for thread in snapshot.threads.iter().rev().take(12) {
                 { let id = thread.id; rsx! {
                     LinkButton { key: "{id}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if matches!(route, Route::Chat { id: current, .. } if current == id) { "a206-nav-active" } else { "" }, href: Route::Chat { id, split: None, message: None }.to_string(),
@@ -854,9 +855,9 @@ pub(crate) fn PageFrame(
 ) -> Element {
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
         header {
-            p { class: "a206-eyebrow", "{kicker}" }
+            p { class: "fc-u-overline fc-u-text-muted", "{kicker}" }
             div { class: "a206-page-heading", PageIcon { name: icon } h1 { "{title}" } }
-            p { class: "a206-muted", "{description}" }
+            p { class: "fc-u-text-muted", "{description}" }
         }
         {children}
     } } }
