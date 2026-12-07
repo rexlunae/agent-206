@@ -624,6 +624,31 @@ mod tests {
         assert!(manual.transcript.contains(request.text.as_str()));
     }
     #[test]
+    fn a_fresh_in_turn_cut_repeats_the_previous_kept_request() {
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        let earlier_request = message(Role::User);
+        thread.messages.push(earlier_request.clone());
+        for _ in 0..=KEEP_ROUNDS {
+            thread.messages.push(message(Role::Assistant));
+        }
+        let first = plan(&thread, KEEP_DURING_RUN).unwrap();
+        let summary = insert(&mut thread, &first);
+
+        // The previous turn continues for exactly KEEP_ROUNDS rounds, then
+        // a fresh turn has enough rounds for the next in-turn cut.
+        let fresh_request = message(Role::User);
+        thread.messages.push(fresh_request.clone());
+        for _ in 0..=KEEP_ROUNDS {
+            thread.messages.push(message(Role::Assistant));
+        }
+
+        let next = plan(&thread, KEEP_DURING_RUN).unwrap();
+        assert_eq!(next.previous, Some(summary));
+        assert_eq!(next.request, Some(fresh_request.id));
+        assert!(next.transcript.contains(earlier_request.text.as_str()));
+        assert!(next.transcript.contains(fresh_request.text.as_str()));
+    }
+    #[test]
     fn a_larger_replacement_history_is_not_compacted() {
         let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
         let request = message(Role::User);
