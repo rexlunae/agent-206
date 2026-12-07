@@ -8,6 +8,7 @@ mod activity;
 mod appearance_navigation;
 mod audit;
 mod budgets;
+mod catalogs;
 mod client;
 mod connections;
 mod conversation;
