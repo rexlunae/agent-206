@@ -129,9 +129,8 @@ fn ModelSetupActions(
     let mut open = use_signal(|| false);
     rsx! {
         div { class: "a206-model-setup",
-            button {
-                r#type: "button",
-                class: "fc-btn a206-model-setup-toggle",
+            Button {
+                class: "a206-model-setup-toggle",
                 aria_expanded: "{open()}",
                 onclick: move |_| open.toggle(),
                 "Model setup"
@@ -139,16 +138,12 @@ fn ModelSetupActions(
             if open() {
                 div { class: "a206-model-setup-actions",
                     for (provider, label) in refreshes {
-                        button {
-                            r#type: "button",
-                            class: "fc-btn",
+                        Button {
                             onclick: move |_| on_refresh.call(provider),
                             "{label}"
                         }
                     }
-                    button {
-                        r#type: "button",
-                        class: "fc-btn",
+                    Button {
                         onclick: move |_| on_manage.call(()),
                         "Manage models…"
                     }

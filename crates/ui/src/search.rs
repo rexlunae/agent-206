@@ -50,18 +50,21 @@ pub(crate) fn MessageSearch() -> Element {
     };
     let searching = found() == Found::Searching;
     rsx! {
-        div { class: "fc-cluster", onkeydown: move |event: KeyboardEvent| {
+        // The key handler sits on a plain wrapper: layout components take no events.
+        div { onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Enter && !event.is_composing() {
                     event.prevent_default();
                     run();
                 }
             },
+          Cluster {
             Field { label: rsx! { "Search message text" }, hint: rsx! { "Finds messages containing every word, in any conversation." },
                 Input { value: ReadSignal::from(query), oninput: move |value| query.set(value), placeholder: "Words to find" }
             }
             Button { variant: ButtonVariant::Secondary, busy: searching,
                 availability: if query().trim().is_empty() { Availability::Disabled } else { Availability::Enabled },
                 onclick: move |_| run(), "Search" }
+          }
         }
         match found() {
             Found::Idle | Found::Searching => rsx! {},
@@ -75,11 +78,11 @@ pub(crate) fn MessageSearch() -> Element {
 #[component]
 fn SearchResults(query: String, hits: Vec<MessageHit>) -> Element {
     if hits.is_empty() {
-        return rsx! { p { class: "fc-u-text-muted", role: "status", "No messages contain “{query}”." } };
+        return rsx! { Text { tone: TextTone::Muted, role: "status", "No messages contain “{query}”." } };
     }
     let count = hits.len();
     rsx! {
-        p { class: "fc-u-text-muted", role: "status",
+        Text { tone: TextTone::Muted, role: "status",
             if u32::try_from(count).is_ok_and(|count| count >= MAX_HITS) { "Showing the newest {count} matching messages." } else if count == 1 { "1 matching message." } else { "{count} matching messages." }
         }
         div { class: "a206-nav-group", aria_label: "Matching messages",
@@ -89,7 +92,7 @@ fn SearchResults(query: String, hits: Vec<MessageHit>) -> Element {
                     Icon { name: IconName::Search, size: IconSize::Sm }
                     span { class: "a206-nav-title",
                         strong { "{hit.title}" }
-                        span { class: "fc-u-text-muted", "{role(&hit.role)}: {hit.before}" mark { "{hit.matched}" } "{hit.after}" }
+                        Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{role(&hit.role)}: {hit.before}" mark { "{hit.matched}" } "{hit.after}" }
                     }
                 }
             }

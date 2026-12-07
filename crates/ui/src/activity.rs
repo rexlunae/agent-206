@@ -157,7 +157,7 @@ pub fn Activity() -> Element {
             ErrorNotice { report, title: "Could not read activity".to_string() }
         }
         if !loaded() {
-            p { class: "fc-u-text-muted", role: "status", "Reading activity…" }
+            Text { tone: TextTone::Muted, role: "status", "Reading activity…" }
         } else if current.events.is_empty() && failure().is_none() {
             EmptyState { title: rsx! { "Nothing yet" }, icon: rsx! { Icon { name: IconName::Clock } },
                 body: rsx! { "Approvals, questions, downloads and configuration changes appear here as they happen." } }
@@ -166,7 +166,7 @@ pub fn Activity() -> Element {
             if current.more {
                 Button { variant: ButtonVariant::Secondary, busy: loading_older(), onclick: older, "Show older activity" }
             } else if !current.events.is_empty() {
-                p { class: "fc-u-text-muted", "This is the start of the retained log." }
+                Text { tone: TextTone::Muted, "This is the start of the retained log." }
             }
         }
     } }

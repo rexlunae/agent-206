@@ -100,14 +100,14 @@ pub(crate) fn ConnectionEditor(
         busy() || adding_key().is_some(),
     )
     .is_some();
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         Divider {}
         h3 { "Edit connection" }
-        p { class: "fc-u-text-muted", "Changing a connection stops its active responses and clears its cached model catalog. Refresh models after saving. This does not grant access to a vault credential." }
+        Text { tone: TextTone::Muted, "Changing a connection stops its active responses and clears its cached model catalog. Refresh models after saving. This does not grant access to a vault credential." }
         if stale { Alert { tone: AlertTone::Warning, "Settings changed. Your draft is preserved. Reload before editing the current connection." } }
         if !online { p { "Gateway is disconnected. Reconnect before saving." } }
         if draft().is_none() { p { "Connection is unavailable. Close this editor and refresh connections." } }
-        div { class: "fc-grid-auto",
+        GridAuto {
             Field { label: rsx! { "Connection name" }, Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.label = v; } } } }
             Field { label: rsx! { "API base URL" }, hint: rsx! { "HTTPS or loopback HTTP. No credentials or query parameters." }, Input { r#type: InputType::Url, availability: availability.clone(), value: ReadSignal::from(url), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.base_url = v; } } } }
             Field { label: rsx! { "Protocol" }, Select { label: name!("Connection API protocol"), availability: availability.clone(), value: ReadSignal::from(api), options: a206_core::ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |v| { if let Some(api) = a206_core::ProviderApi::ALL.into_iter().find(|a| a.label() == v) && let Some(p) = draft.write().as_mut() { p.api = api; } } } }
@@ -135,7 +135,7 @@ pub(crate) fn ConnectionEditor(
             Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
         }
         if let Some(report) = failure() { ErrorNotice { report, title: "Connection not saved".to_string() } }
-        div { class: "fc-cluster",
+        Cluster {
             Button { variant: ButtonVariant::Primary, availability: if can_save { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
                 let Some(settings) = change(&base.read(), state.data.read().settings.revision, draft.read().as_ref(), (state.connected)(), busy()) else { return; };
                 busy.set(true); failure.set(None);

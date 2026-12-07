@@ -104,22 +104,22 @@ pub fn Skills() -> Element {
     };
     rsx! {
         h2 { "Skills" }
-        p { class: "fc-u-text-muted", "Instruction folders in your profile's skills directory. Review one before enabling it; any later edit turns it off until you approve it again. Skills never add permissions." }
+        Text { tone: TextTone::Muted, "Instruction folders in your profile's skills directory. Review one before enabling it; any later edit turns it off until you approve it again. Skills never add permissions." }
         // Installing or editing a skill changes files, not settings, so the
         // list is re-read on request.
-        div { class: "fc-cluster", Button { variant: ButtonVariant::Secondary, onclick: move |_| reload(), "Refresh" } }
+        Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| reload(), "Refresh" } }
         if let Some(report) = failure() { ErrorNotice { report, title: "Skills unavailable".to_string(), dismiss: move |_| failure.set(None) } }
         if skills.read().is_empty() { EmptyState { compact: true, title: rsx! { "No skills installed" }, body: rsx! { "Copy a skill folder containing SKILL.md into the skills directory of the gateway's profile." } } }
-        div { class: "fc-grid-auto",
+        GridAuto {
             for skill in skills() {
                 Card { key: "{skill.name}",
                     CardHeader { CardTitle { {format!("{}{}", skill.emoji.clone().map(|e| e + " ").unwrap_or_default(), skill.name)} } CardSubtitle { {skill.description.clone().unwrap_or_default()} } }
                     CardBody {
-                        div { class: "fc-cluster",
+                        Cluster {
                             Badge { if skill.enabled { "Enabled" } else if skill.changed { "Changed since approval" } else { "Off" } }
                         }
-                        for unmet in &skill.unmet { p { class: "fc-u-text-muted", "Not available here: {unmet}" } }
-                        if !skill.expects_env.is_empty() { p { class: "fc-u-text-muted", {format!("Expects environment variables tools do not receive: {}", skill.expects_env.join(", "))} } }
+                        for unmet in &skill.unmet { Text { tone: TextTone::Muted, "Not available here: {unmet}" } }
+                        if !skill.expects_env.is_empty() { Text { tone: TextTone::Muted, {format!("Expects environment variables tools do not receive: {}", skill.expects_env.join(", "))} } }
                         if let Some(report) = skill.failure.clone() { ErrorNotice { report, title: "This skill cannot be read".to_string() } } else { AuditFindings { report: skill.audit.clone() } }
                     }
                     CardFooter {
@@ -134,7 +134,7 @@ pub fn Skills() -> Element {
             }
         }
         if review.read().selected.is_some() && review.read().text.is_none() {
-            p { class: "fc-u-text-muted", "Loading skill review…" }
+            Text { tone: TextTone::Muted, "Loading skill review…" }
         }
         if let Some(reviewed) = review.read().text.clone() {
             Card { variant: CardVariant::Elevated,

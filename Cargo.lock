@@ -360,6 +360,7 @@ dependencies = [
  "reqwest",
  "rqrr",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
@@ -3441,14 +3442,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fc-a11y"
+version = "0.1.4"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=c485f01e52670a66c536dd5781ea49fadd280631#c485f01e52670a66c536dd5781ea49fadd280631"
+dependencies = [
+ "fc-tokens",
+ "html5ever 0.35.0",
+ "markup5ever_rcdom",
+]
+
+[[package]]
 name = "fc-context-menu"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 
 [[package]]
 name = "fc-core"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 dependencies = [
  "serde",
 ]
@@ -3456,14 +3467,16 @@ dependencies = [
 [[package]]
 name = "fc-diff"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 
 [[package]]
 name = "fc-dioxus"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=7d35928dbbc12542ac7246c112f707e66acd44fb#7d35928dbbc12542ac7246c112f707e66acd44fb"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=c485f01e52670a66c536dd5781ea49fadd280631#c485f01e52670a66c536dd5781ea49fadd280631"
 dependencies = [
  "dioxus",
+ "dioxus-ssr",
+ "fc-a11y",
  "fc-context-menu",
  "fc-core",
  "fc-diff",
@@ -3480,12 +3493,12 @@ dependencies = [
 [[package]]
 name = "fc-git"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 
 [[package]]
 name = "fc-grid"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 dependencies = [
  "fc-core",
  "serde",
@@ -3494,12 +3507,12 @@ dependencies = [
 [[package]]
 name = "fc-highlight"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 
 [[package]]
 name = "fc-model"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 dependencies = [
  "fc-core",
  "serde",
@@ -3508,7 +3521,7 @@ dependencies = [
 [[package]]
 name = "fc-rich-text"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 dependencies = [
  "fc-core",
  "fc-model",
@@ -3518,12 +3531,12 @@ dependencies = [
 [[package]]
 name = "fc-select"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5#366fcb7eaedbd10cb7f4d6a7bf99e8e0f7bd25f5"
+source = "git+https://github.com/rexlunae/future-css?rev=f94e9a7a758dce4d112c8dffd7eaaf74c3209c24#f94e9a7a758dce4d112c8dffd7eaaf74c3209c24"
 
 [[package]]
 name = "fc-tokens"
 version = "0.1.4"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=7d35928dbbc12542ac7246c112f707e66acd44fb#7d35928dbbc12542ac7246c112f707e66acd44fb"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=c485f01e52670a66c536dd5781ea49fadd280631#c485f01e52670a66c536dd5781ea49fadd280631"
 
 [[package]]
 name = "fdeflate"
@@ -5424,7 +5437,18 @@ dependencies = [
  "log",
  "mac",
  "markup5ever 0.14.1",
- "match_token",
+ "match_token 0.1.0",
+]
+
+[[package]]
+name = "html5ever"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55d958c2f74b664487a2035fe1dadb032c48718a03b63f3ab0b8537db8549ed4"
+dependencies = [
+ "log",
+ "markup5ever 0.35.0",
+ "match_token 0.35.0",
 ]
 
 [[package]]
@@ -6109,7 +6133,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02cb977175687f33fa4afa0c95c112b987ea1443e5a51c8f8ff27dc618270cc2"
 dependencies = [
  "cssparser 0.29.6",
- "html5ever",
+ "html5ever 0.29.1",
  "indexmap 2.14.2",
  "selectors 0.24.0",
 ]
@@ -6471,10 +6495,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "markup5ever_rcdom"
+version = "0.35.0+unofficial"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8bcd53df4748257345b8bc156d620340ce0f015ec1c7ef1cff475543888a31d"
+dependencies = [
+ "html5ever 0.35.0",
+ "markup5ever 0.35.0",
+ "tendril",
+ "xml5ever",
+]
+
+[[package]]
 name = "match_token"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88a9689d8d44bf9964484516275f5cd4c9b59457a6940c1d5d0ecbb94510a36b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "match_token"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac84fd3f360fcc43dc5f5d186f02a94192761a080e8bc58621ad4d12296a58cf"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11834,7 +11881,7 @@ dependencies = [
  "dpi",
  "dunce",
  "gtk",
- "html5ever",
+ "html5ever 0.29.1",
  "http",
  "javascriptcore-rs",
  "jni 0.21.1",
@@ -11924,6 +11971,16 @@ name = "xkeysym"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+
+[[package]]
+name = "xml5ever"
+version = "0.35.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee3f1e41afb31a75aef076563b0ad3ecc24f5bd9d12a72b132222664eb76b494"
+dependencies = [
+ "log",
+ "markup5ever 0.35.0",
+]
 
 [[package]]
 name = "xmlwriter"

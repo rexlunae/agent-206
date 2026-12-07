@@ -148,7 +148,7 @@ pub(crate) fn WebVault() -> Element {
             CardHeader { CardTitle { "Vault" } Badge { tone: BadgeTone::Neutral, "Remote gateway" } }
             CardBody {
                 p { "This web server uses the gateway at {endpoint}. Its vault broker runs on that host." }
-                p { class: "fc-u-text-muted", "Run `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
+                Text { tone: TextTone::Muted, "Run `agent206 vault unlock` and `agent206 vault totp enroll` in a terminal on that host." }
                 if let Some((title, report)) = failure() {
                     ErrorNotice { report, title: title.to_string() }
                 }
@@ -182,7 +182,7 @@ pub(crate) fn WebVault() -> Element {
                     DescriptionItem { term: rsx! { "Agent credential access" }, "{known(state.agent_access)}" }
                 }
             } else if failure().is_none() && !locked {
-                p { class: "fc-u-text-muted", role: "status", "Checking the vault…" }
+                Text { tone: TextTone::Muted, role: "status", "Checking the vault…" }
             }
             if let Some(message) = notice() {
                 Alert { tone: AlertTone::Success, urgency: Urgency::Polite, "{message}" }
@@ -190,9 +190,9 @@ pub(crate) fn WebVault() -> Element {
             if let Some((title, report)) = failure() {
                 ErrorNotice { report, title: title.to_string() }
             }
-            p { class: "fc-u-text-muted", "Verify the broker public key below to create, unlock and pair the vault or enroll two-factor authentication through an encrypted connection. You can also use the desktop client, or run `agent206 vault` in a trusted terminal on the gateway host. Vault controls are unavailable in the TUI." }
+            Text { tone: TextTone::Muted, "Verify the broker public key below to create, unlock and pair the vault or enroll two-factor authentication through an encrypted connection. You can also use the desktop client, or run `agent206 vault` in a trusted terminal on the gateway host. Vault controls are unavailable in the TUI." }
             if unlocked && crate::sign_in::network() {
-                p { class: "fc-u-text-muted", "Locking also stops new sign-ins from other devices until the vault is unlocked." }
+                Text { tone: TextTone::Muted, "Locking also stops new sign-ins from other devices until the vault is unlocked." }
             }
         }
         CardFooter {

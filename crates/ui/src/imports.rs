@@ -97,9 +97,9 @@ fn ReviewPanel(review: Review) -> Element {
     let valid = selection().valid_for(preview);
     rsx! { Card {
         CardHeader { CardTitle { "Review import" } CardSubtitle { "{preview.source.display()}" } }
-        CardBody { div { class: "fc-stack",
+        CardBody { Stack {
             p { "Choose each item to add. Existing accounts are kept. Messenger entries stay disabled and require a new vault credential before connecting." }
-            p { class: "fc-u-text-muted", "Source labels, model text and credential references are omitted. Custom provider labels are generated. Providers have no credential reference; edit them on Connections before authenticated use." }
+            Text { tone: TextTone::Muted, "Source labels, model text and credential references are omitted. Custom provider labels are generated. Providers have no credential reference; edit them on Connections before authenticated use." }
             Disclosure { summary: rsx! { "Source and review record" },
                 p { "Source tool: {preview.tool.label()}" }
                 p { "Configuration SHA-256: {preview.config_sha256.as_deref().unwrap_or(\"No configuration file\")}" }
@@ -107,12 +107,12 @@ fn ReviewPanel(review: Review) -> Element {
                 p { "The gateway rereads the source and checks this revision before applying. A changed source or target requires a new preview." }
             }
             h3 { "Providers ({preview.providers.len()})" }
-            if preview.providers.is_empty() { p { class: "fc-u-text-muted", "No provider settings found." } }
+            if preview.providers.is_empty() { Text { tone: TextTone::Muted, "No provider settings found." } }
             for (index, provider) in preview.providers.iter().enumerate() {
                 ProviderRow { key: "provider-{index}", provider: provider.clone(), index, selection, enabled }
             }
             h3 { "Messengers ({preview.messengers.len()})" }
-            if preview.messengers.is_empty() { p { class: "fc-u-text-muted", "No messenger settings found." } }
+            if preview.messengers.is_empty() { Text { tone: TextTone::Muted, "No messenger settings found." } }
             for (index, messenger) in preview.messengers.iter().enumerate() {
                 MessengerRow { key: "messenger-{index}", messenger: messenger.clone(), index, selection, enabled }
             }
@@ -127,7 +127,7 @@ fn ReviewPanel(review: Review) -> Element {
             if let Some(applied) = result() {
                 Alert { title: rsx! { "Settings imported" }, "Providers added: {applied.receipt.providers_added.len()}. Disabled messengers added: {applied.receipt.messengers_added.len()}. The vault was not changed." }
                 if let Some(report) = applied.receipt_error { ErrorNotice { report, title: "Settings saved; import receipt failed".to_string() } }
-                else { p { class: "fc-u-text-muted", "Receipt: imports/{applied.receipt.id}.toml on the gateway host." } }
+                else { Text { tone: TextTone::Muted, "Receipt: imports/{applied.receipt.id}.toml on the gateway host." } }
             }
         } }
         CardFooter { Button { variant: ButtonVariant::Primary, availability: if enabled && valid { Availability::Enabled } else { Availability::Disabled }, onclick: move |_| {
@@ -159,10 +159,10 @@ fn ProviderRow(
         }
     });
     let available = provider.action == ProviderAction::Add;
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         Checkbox { label: rsx! { "{provider.label}" }, checked: ReadSignal::from(checked), availability: if enabled && available { Availability::Enabled } else { Availability::Disabled },
             onchange: move |on| { let mut value = selection.write(); if on { value.providers.insert(index); } else { value.providers.remove(&index); } } }
-        p { class: "fc-u-text-muted", "{provider.api.label()} · {provider.base_url}" }
+        Text { tone: TextTone::Muted, "{provider.api.label()} · {provider.base_url}" }
         if !available { Badge { {provider_status(&provider.action)} } }
     } }
 }
@@ -182,18 +182,18 @@ fn MessengerRow(
         }
     });
     let available = messenger.action == MessengerAction::Add;
-    rsx! { div { class: "fc-stack",
+    rsx! { Stack {
         Checkbox { label: rsx! { "{messenger.name} · {messenger.source_kind}" }, checked: ReadSignal::from(checked), availability: if enabled && available { Availability::Enabled } else { Availability::Disabled },
             onchange: move |on| { let mut value = selection.write(); if on { value.messengers.insert(index); } else { value.messengers.remove(&index); } } }
         if available { Badge { "Will be imported disabled" } }
         if !available { Badge { {messenger_status(&messenger.action)} } }
-        if let Some(endpoint) = &messenger.endpoint { p { class: "fc-u-text-muted", "{endpoint}" } }
-        if let Some(format) = messenger.format { p { class: "fc-u-text-muted", "Send-only webhook · posts as {format.label()}" } }
+        if let Some(endpoint) = &messenger.endpoint { Text { tone: TextTone::Muted, "{endpoint}" } }
+        if let Some(format) = messenger.format { Text { tone: TextTone::Muted, "Send-only webhook · posts as {format.label()}" } }
         if messenger.format.is_none() { Disclosure { summary: rsx! { "Source restrictions: {messenger.allowed_chats.len()} chats · {messenger.allowed_users.len()} senders" },
             p { "Allowed chats: {messenger.allowed_chats.iter().cloned().collect::<Vec<_>>().join(\", \")}" }
             p { "Allowed senders: {messenger.allowed_users.iter().cloned().collect::<Vec<_>>().join(\", \")}" }
         } }
-        if messenger.token_left_behind { p { class: "fc-u-text-muted", "Plaintext source credentials are not copied. Imported entries need a vault credential before connecting; existing credentials stay unchanged." } }
+        if messenger.token_left_behind { Text { tone: TextTone::Muted, "Plaintext source credentials are not copied. Imported entries need a vault credential before connecting; existing credentials stay unchanged." } }
     } }
 }
 

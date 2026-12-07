@@ -291,7 +291,7 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
         Dialog { open: open(), onclose: move |_| close(), class: "a206-palette", size: DialogSize::Md,
             title: rsx! { "Go to or run" },
             description: rsx! { "Type to filter. Up and down choose, Enter runs, Escape closes." },
-            div { class: "fc-stack",
+            Stack {
                 // Only the filter field's keys: a focused result button keeps
                 // its own Enter.
                 div { onkeydown: move |event: KeyboardEvent| match keyed(&event.key(), event.is_composing(), count, current) {
@@ -307,7 +307,7 @@ pub(crate) fn CommandPalette(open: Signal<bool>, route: Route) -> Element {
                         "autofocus": "true", autocomplete: "off", "spellcheck": "false",
                         aria_controls: "{list}", aria_describedby: "{status}" }
                 }
-                p { id: "{status}", class: "fc-u-text-muted", role: "status",
+                Text { id: "{status}", tone: TextTone::Muted, role: "status",
                     match &highlighted { Some(title) => format!("{count} matches. Enter chooses {title}."), None => "Nothing matches.".to_string() }
                 }
                 List { id: "{list}", class: "a206-palette-results", aria_label: "Matches",

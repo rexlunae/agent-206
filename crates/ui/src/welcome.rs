@@ -489,12 +489,12 @@ pub(crate) fn Welcome() -> Element {
         if snapshot.threads.is_empty() {
             Card { variant: CardVariant::Elevated,
                 CardHeader { CardTitle { "Your first conversation" } }
-                CardBody { p { class: "fc-u-text-muted", "A new conversation starts without tool grants. Choose its model and mode in the composer." } }
+                CardBody { Text { tone: TextTone::Muted, "A new conversation starts without tool grants. Choose its model and mode in the composer." } }
                 CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), "Start a conversation" } }
             }
         }
         Card { variant: CardVariant::Subtle,
-            CardBody { p { class: "fc-u-text-muted", "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." } }
+            CardBody { Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." } }
         }
     } }
 }
