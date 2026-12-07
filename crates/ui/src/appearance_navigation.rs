@@ -18,10 +18,15 @@ pub(crate) fn use_navigation() {
     let mut pending = use_signal(|| false);
     // The renderer's own history callbacks wake this loop. A reactive
     // context's receiver is a futures channel, so it works on every
-    // renderer with no async runtime and no `tokio`.
-    let (host_navigation, host_events) = dioxus::dioxus_core::ReactiveContext::new();
-    let host_events = use_hook(|| Arc::new(std::sync::Mutex::new(Some(host_events))));
-    let host_navigation = Arc::new(host_navigation);
+    // renderer with no async runtime and no `tokio`. Both halves are made
+    // once: a rerender must not leave an orphaned channel behind.
+    let (host_navigation, host_events) = use_hook(|| {
+        let (context, events) = dioxus::dioxus_core::ReactiveContext::new();
+        (
+            Arc::new(context),
+            Arc::new(std::sync::Mutex::new(Some(events))),
+        )
+    });
     let open_loop = open;
     use_future(move || {
         let mut open = open_loop;

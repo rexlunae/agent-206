@@ -108,7 +108,8 @@ pub(crate) fn ConnectionEditor(
             // closing a dialog cannot roll back a command already received.
             if !busy() { onclose.call(()); }
         },
-        div { class: "fc-stack a206-connection-editor-shortcut-guard",
+        Stack {
+        div { class: "a206-connection-editor-shortcut-guard",
         onkeydown: move |event: KeyboardEvent| {
             if crate::palette::opens(&event) {
                 event.prevent_default();
@@ -170,7 +171,7 @@ pub(crate) fn ConnectionEditor(
             }, "Reload saved values" }
             Button { variant: ButtonVariant::Ghost, availability: if busy() || adding_key().is_some() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
         }
-    } } }
+    } } } }
 }
 
 #[cfg(test)]
