@@ -19,6 +19,8 @@ mod pages;
 mod palette;
 mod profiles;
 mod prompts;
+#[cfg(test)]
+mod readable_tests;
 mod route;
 mod running;
 mod schedules;
@@ -587,15 +589,30 @@ pub fn App() -> Element {
     }
 }
 
+/// A snapshot that tests render pages with, as if the gateway had sent it.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Preloaded(pub(crate) Snapshot);
+#[cfg(test)]
+fn preloaded() -> Option<Snapshot> {
+    try_consume_context::<Preloaded>().map(|preloaded| preloaded.0)
+}
+#[cfg(not(test))]
+fn preloaded() -> Option<Snapshot> {
+    None
+}
+
 /// Persistent route layout: navigation does not restart the gateway connection or polling.
 #[component]
 fn Shell() -> Element {
-    let data = use_signal(empty_snapshot);
+    let preloaded = preloaded();
+    let shown = preloaded.is_some();
+    let data = use_signal(|| preloaded.unwrap_or_else(empty_snapshot));
     let status = use_signal(String::new);
     let error = use_signal(|| None);
     let outage = use_signal(|| None);
-    let connected = use_signal(|| false);
-    let loaded = use_signal(|| false);
+    let connected = use_signal(|| shown);
+    let loaded = use_signal(|| shown);
     let gateway = use_signal(|| None);
     let gateway_busy = use_signal(|| None);
     let gateway_generation = use_signal(|| 0);
@@ -762,7 +779,7 @@ fn Header(palette: Signal<bool>, navigable: bool) -> Element {
     let route = use_route::<Route>();
     rsx! { header { class: "a206-topbar",
         div { class: "a206-brand", img { src: asset!("/assets/agent206.svg"), alt: "", width: "34", height: "34" } "Agent 206" }
-        div { class: "fc-cluster",
+        Cluster {
             IconButton { icon: IconName::ArrowStart, label: name!("Go back"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: if state.navigator.can_go_back() { Availability::Enabled } else { Availability::Disabled },
                 onclick: move |_| state.navigator.go_back() }
@@ -798,7 +815,7 @@ fn Sidebar() -> Element {
         }
         div { class: "a206-nav-group",
             NavHeading { "Conversations" }
-            if snapshot.threads.is_empty() { p { class: "fc-u-text-muted", "No conversations" } }
+            if snapshot.threads.is_empty() { Text { tone: TextTone::Muted, "No conversations" } }
             for thread in snapshot.threads.iter().rev().take(12) {
                 { let id = thread.id; rsx! {
                     LinkButton { key: "{id}", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, class: if matches!(route, Route::Chat { id: current, .. } if current == id) { "a206-nav-active" } else { "" }, href: Route::Chat { id, split: None, message: None }.to_string(),
@@ -834,9 +851,9 @@ pub(crate) fn PageFrame(
 ) -> Element {
     rsx! { section { class: "a206-page", div { class: "a206-page-inner",
         header {
-            p { class: "fc-u-overline fc-u-text-muted", "{kicker}" }
+            Text { overline: true, tone: TextTone::Muted, "{kicker}" }
             div { class: "a206-page-heading", PageIcon { name: icon } h1 { "{title}" } }
-            p { class: "fc-u-text-muted", "{description}" }
+            Text { tone: TextTone::Muted, "{description}" }
         }
         {children}
     } } }

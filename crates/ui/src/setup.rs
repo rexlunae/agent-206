@@ -267,7 +267,7 @@ fn SetupForm(current: SetupStatus) -> Element {
                 }
                 match step() {
                     Step::Choosing => rsx! {},
-                    Step::Checking => rsx! { p { class: "fc-u-text-muted", role: "status", "Checking the connection…" } },
+                    Step::Checking => rsx! { Text { tone: TextTone::Muted, role: "status", "Checking the connection…" } },
                     Step::Ready(version) => rsx! { Alert { tone: AlertTone::Success, title: rsx! { "Gateway reachable" }, "Host key verified. Remote reports: {version}" } },
                     Step::Failed(report) => rsx! { ErrorNotice { report, title: "Could not use this gateway".to_string() } },
                     Step::ReviewKeys(keys) => rsx! {

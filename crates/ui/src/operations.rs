@@ -212,7 +212,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                         dismiss: move |_| failure.set(None) }
                 }
 
-                div { class: "fc-grid-auto",
+                GridAuto {
                     Metric {
                         label: name!("Goals"),
                         title: rsx! { "Active goals" },
@@ -243,7 +243,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                     }
                     CardBody {
                         if goals.is_empty() {
-                            p { class: "fc-u-text-muted", "No goals for this project yet." }
+                            Text { tone: TextTone::Muted, "No goals for this project yet." }
                         }
                         for goal in &goals {
                             GoalCard { key: "{goal.id}:{goal.revision}", goal: goal.clone(), goals: goals.clone() }
@@ -251,7 +251,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                     }
                     CardBody {
                         h3 { "Add a goal" }
-                        div { class: "fc-grid-auto",
+                        GridAuto {
                             Field {
                                 label: rsx! { "Goal title" },
                                 Input { value: ReadSignal::from(goal_title), oninput: move |value| goal_title.set(value), placeholder: "A measurable outcome" }
@@ -314,7 +314,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                         CardSubtitle { "Each item can be assigned to an agent profile or team. Starting it creates a child conversation beneath the project coordinator and sends the task brief." }
                     }
                     CardBody {
-                        div { class: "fc-grid-auto",
+                        GridAuto {
                             for status in WorkStatus::ALL {
                                 { let lane_items: Vec<_> = items.iter().filter(|item| item.status == status).cloned().collect();
                                   rsx! {
@@ -322,7 +322,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                                         CardHeader { CardTitle { "{status.label()}" } CardSubtitle { "{lane_items.len()} items" } }
                                         CardBody {
                                             if lane_items.is_empty() {
-                                                p { class: "fc-u-text-muted", "No work in this state." }
+                                                Text { tone: TextTone::Muted, "No work in this state." }
                                             }
                                             for item in lane_items {
                                                 WorkItemCard {
@@ -350,9 +350,9 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                     CardBody {
                         h3 { "Add work item" }
                         if profile_list.profiles.is_empty() && team_list.teams.is_empty() {
-                            p { class: "fc-u-text-muted", "You can create unassigned items now. Create agent profiles and teams in Agent modes to delegate work." }
+                            Text { tone: TextTone::Muted, "You can create unassigned items now. Create agent profiles and teams in Agent modes to delegate work." }
                         }
-                        div { class: "fc-grid-auto",
+                        GridAuto {
                             Field {
                                 label: rsx! { "Title" },
                                 Input { value: ReadSignal::from(task_title), oninput: move |value| task_title.set(value), placeholder: "A concrete task" }
@@ -419,7 +419,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                             Field {
                                 label: rsx! { "Capabilities requested for this task" },
                                 hint: rsx! { "The gateway intersects these with the coordinator's current grants, the agent profile, and the selected mode. Tool calls still follow the normal approval policy." },
-                                div { class: "fc-grid-auto",
+                                GridAuto {
                                     for capability in manager_grants.iter().copied() {
                                         {
                                             let selected = task_capabilities().contains(&capability);
@@ -499,7 +499,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                                 body: rsx! { "Open the project to create or restore its coordinator conversation." }
                             }
                         }
-                        div { class: "fc-stack",
+                        Stack {
                             for thread in &roster {
                                 {
                                     let parent = thread.parent.and_then(|id| roster.iter().find(|candidate| candidate.id == id));
@@ -509,16 +509,16 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                                     rsx! {
                                         Card { key: "{thread.id}", variant: CardVariant::Subtle,
                                             CardBody {
-                                                div { class: "fc-cluster fc-cluster--between",
-                                                    div { class: "fc-stack",
+                                                Cluster { justify: ClusterJustify::Between,
+                                                    Stack {
                                                         strong { "{thread.title}" }
-                                                        div { class: "fc-cluster",
+                                                        Cluster {
                                                             if is_manager { Badge { tone: BadgeTone::Accent, "Project coordinator" } }
                                                             if let Some(profile) = profile { Badge { tone: BadgeTone::Info, "{profile}" } }
                                                             if let Some(team) = team { Badge { tone: BadgeTone::Accent, "{team}" } }
                                                             Badge { tone: if thread.state == a206_core::RunState::Failed { BadgeTone::Danger } else { BadgeTone::Neutral }, "{thread.state:?}" }
                                                         }
-                                                        p { class: "fc-u-text-muted",
+                                                        Text { tone: TextTone::Muted,
                                                             if let Some(parent) = parent { "Reports to {parent.title}" } else { "Top-level conversation" }
                                                         }
                                                     }
@@ -552,13 +552,13 @@ fn GoalCard(goal: Goal, goals: Vec<Goal>) -> Element {
     rsx! {
         Card { variant: CardVariant::Subtle,
             CardBody {
-                div { class: "fc-cluster fc-cluster--between",
-                    div { class: "fc-stack",
+                Cluster { justify: ClusterJustify::Between,
+                    Stack {
                         strong { "{goal.title}" }
-                        if let Some(parent) = parent { p { class: "fc-u-text-muted", "Part of {parent.title}" } }
+                        if let Some(parent) = parent { Text { tone: TextTone::Muted, "Part of {parent.title}" } }
                         p { "{goal.outcome}" }
                     }
-                    div { class: "fc-cluster",
+                    Cluster {
                         NativeSelect {
                             value: status(),
                             onchange: move |value| status.set(value),
@@ -632,8 +632,8 @@ fn WorkItemCard(
             CardBody {
                 if !item.description.is_empty() { p { "{item.description}" } }
                 if let Some(goal) = &goal { Badge { tone: BadgeTone::Info, "Goal: {goal.title}" } }
-                if let Some(reason) = &item.blocked_reason { p { class: "fc-u-text-muted", "Blocker: {reason}" } }
-                div { class: "fc-grid-auto",
+                if let Some(reason) = &item.blocked_reason { Text { tone: TextTone::Muted, "Blocker: {reason}" } }
+                GridAuto {
                     Field {
                         label: rsx! { "Status" },
                         NativeSelect {
@@ -654,8 +654,8 @@ fn WorkItemCard(
                 if let Some(report) = failure() { ErrorNotice { report, title: "Work item was not updated".to_string() } }
                 if let Some(report) = launch_failure { ErrorNotice { report, title: "Assigned work could not start".to_string() } }
                 if let Some(thread) = linked_thread {
-                    div { class: "fc-stack",
-                        p { class: "fc-u-text-muted", "Assigned conversation: {thread.state:?}" }
+                    Stack {
+                        Text { tone: TextTone::Muted, "Assigned conversation: {thread.state:?}" }
                         LinkButton {
                             variant: ButtonVariant::Secondary,
                             href: Route::Chat { id: thread.id, split: None, message: None }.to_string(),
@@ -677,7 +677,7 @@ fn WorkItemCard(
                         Icon { name: IconName::Play, size: IconSize::Sm } "Start assigned work"
                     }
                 } else if item.assignee.is_none() {
-                    p { class: "fc-u-text-muted", "Assign a profile or team before starting this item." }
+                    Text { tone: TextTone::Muted, "Assign a profile or team before starting this item." }
                 }
                 Button {
                     variant: ButtonVariant::Secondary,
