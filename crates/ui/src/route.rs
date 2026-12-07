@@ -549,7 +549,7 @@ pub(crate) mod tests {
     }
     #[derive(Clone, Debug, PartialEq, Routable)]
     enum SetupRoute {
-        #[route("/")]
+        #[route("/settings/security")]
         SetupView {},
     }
     #[test]
@@ -559,7 +559,9 @@ pub(crate) mod tests {
             rsx! { Router::<SetupRoute> {} }
         }
         let mut dom = VirtualDom::new(setup_app);
-        dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+        dom.provide_root_context(
+            Rc::new(MemoryHistory::with_initial_path("/settings/security")) as Rc<dyn History>,
+        );
         dom.rebuild_in_place();
         // Let the setup status resource resolve, then render what it shows.
         tokio::runtime::Builder::new_current_thread()
@@ -576,6 +578,7 @@ pub(crate) mod tests {
         assert!(html.contains("Use this computer"));
         // A configured client may leave setup without changing its gateway.
         assert!(html.contains("Keep current gateway"));
+        assert!(!html.contains("All settings"), "{html}");
     }
 
     /// Loaded, connected client state showing `snapshot`.
