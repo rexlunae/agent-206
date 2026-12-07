@@ -301,7 +301,7 @@ async fn a_permitted_extension_tool_runs_in_a_native_run() {
     // Available, and allowed by default because it only reads.
     let offer = rig.offer().await.expect("the extension tool is listed");
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.default, ToolPermission::Allow);
+    assert_eq!(offer.default, Some(ToolPermission::Allow));
     assert_eq!(offer.effective, ToolPermission::Allow);
     assert_eq!(offer.capabilities, [Capability::ReadWorkspace].into());
     assert!(offer.missing.is_empty());
@@ -1002,7 +1002,7 @@ async fn an_agent_prepared_package_waits_for_the_user() {
     // extension, so the tool asks first by default; refused once this
     // conversation denies it.
     let offer = rig.offer().await.expect("the propose tool is listed");
-    assert_eq!(offer.default, ToolPermission::Ask);
+    assert_eq!(offer.default, Some(ToolPermission::Ask));
     rig.permit(ToolPermission::Deny).await;
     let update = rig.prepared(package(&id, "2.0.0"));
     let (thread, _) = rig.round_trip(std::slice::from_ref(&update)).await;

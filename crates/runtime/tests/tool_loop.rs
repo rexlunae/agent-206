@@ -395,7 +395,7 @@ async fn denied_tools_are_not_offered_and_calls_to_them_are_refused() {
     };
     let offer = |name: &str| list.tools.iter().find(|t| t.name == name).unwrap().clone();
     assert_eq!(offer(&refused).effective, ToolPermission::Deny);
-    assert_eq!(offer(&refused).default, ToolPermission::Allow);
+    assert_eq!(offer(&refused).default, Some(ToolPermission::Allow));
     assert_eq!(offer(&ungranted).effective, ToolPermission::Deny);
     assert_eq!(offer(&ungranted).missing, [Capability::Network].into());
     assert_eq!(offer(&revoked).effective, ToolPermission::Allow);

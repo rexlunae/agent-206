@@ -118,7 +118,7 @@ async fn the_tool_is_offered_until_the_user_denies_it() {
     // Asking the user a question changes nothing outside the conversation.
     let offer = listed().await;
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.default, ToolPermission::Allow);
+    assert_eq!(offer.default, Some(ToolPermission::Allow));
     assert_eq!(offer.effective, ToolPermission::Allow);
     assert!(offer.missing.is_empty());
     assert_eq!(

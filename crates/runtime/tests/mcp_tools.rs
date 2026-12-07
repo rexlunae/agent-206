@@ -221,7 +221,7 @@ async fn mcp_tools_ask_by_default_and_are_refused_once_the_user_denies_them() {
     // The server entry's policy (Ask by default) is the tool's default.
     assert_eq!(offer.permission, None);
     assert_eq!(offer.host_permission, ToolPermission::Ask);
-    assert_eq!(offer.default, ToolPermission::Ask);
+    assert_eq!(offer.default, Some(ToolPermission::Ask));
     assert_eq!(offer.effective, ToolPermission::Ask);
     assert_eq!(offer.capabilities, [AUTHORITY].into());
     rig.permit("echo", ToolPermission::Deny).await;

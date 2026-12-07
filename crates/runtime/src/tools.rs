@@ -323,7 +323,7 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     capabilities: routed.spec.capabilities.clone(),
                     host_permission: routed.spec.permission,
                     permission: thread.tool_permissions.get(&routed.spec.name).copied(),
-                    default: unset_permission(&routed.spec, thread, ancestors),
+                    default: Some(unset_permission(&routed.spec, thread, ancestors)),
                     effective,
                     missing,
                 }

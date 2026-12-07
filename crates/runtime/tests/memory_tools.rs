@@ -289,7 +289,7 @@ async fn search_and_get_reach_only_memory_files() {
     assert!(names.contains(&search().as_str()) && names.contains(&get().as_str()));
     for offer in &offers {
         // Allowed by default, because they only read.
-        assert_eq!(offer.default, ToolPermission::Allow);
+        assert_eq!(offer.default, Some(ToolPermission::Allow));
         assert_eq!(offer.effective, ToolPermission::Allow);
         assert_eq!(offer.capabilities, [Capability::ReadWorkspace].into());
     }
@@ -407,7 +407,7 @@ async fn saving_needs_the_separate_write_grant() {
         .into_iter()
         .find(|o| o.name == save())
         .unwrap();
-    assert_eq!(offer.default, ToolPermission::Ask);
+    assert_eq!(offer.default, Some(ToolPermission::Ask));
     rig.permit(&[search()]).await;
     let memory = read(&rig.path("MEMORY.md")).unwrap();
     let (outside, _) = rig.outside.clone();

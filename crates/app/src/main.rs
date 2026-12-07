@@ -618,6 +618,37 @@ mod native {
         Ok(Command::SaveSettings(Box::new(settings)))
     }
     /// Store each image with the gateway, which checks its format and size.
+    /// The command that returns `tool` to its default. A gateway from before
+    /// defaults lists tools without one and clears a setting with
+    /// `SetToolPermission { permission: None }`; a current gateway reads that
+    /// as Deny and resets with `ResetToolPermission`.
+    async fn reset_tool(
+        client: &a206_runtime::client::Client,
+        thread: a206_core::Id,
+        tool: String,
+    ) -> anyhow::Result<Command> {
+        let older = match client
+            .call(Command::ListTools { thread })
+            .await?
+            .into_result()?
+        {
+            Reply::Tools(list) => list
+                .tools
+                .iter()
+                .find(|offer| offer.name == tool)
+                .is_some_and(|offer| offer.default.is_none()),
+            _ => false,
+        };
+        Ok(if older {
+            Command::SetToolPermission {
+                thread,
+                tool,
+                permission: None,
+            }
+        } else {
+            Command::ResetToolPermission { thread, tool }
+        })
+    }
     async fn stage_images(
         client: &a206_runtime::client::Client,
         paths: &[PathBuf],
@@ -1257,7 +1288,7 @@ mod native {
                                 tool,
                                 permission: Some(permission),
                             },
-                            None => Command::ResetToolPermission { thread, tool },
+                            None => reset_tool(&client, thread, tool).await?,
                         },
                         ToolAction::Budget {
                             thread,

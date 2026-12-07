@@ -228,9 +228,11 @@ pub struct ToolOffer {
     pub permission: Option<ToolPermission>,
     /// What the tool gets while the user has not set it: Allow for a tool
     /// that only reads, Ask for one that changes something, never above the
-    /// host's policy. A gateway from before defaults existed denied it.
+    /// host's policy. `None` from a gateway from before defaults existed,
+    /// which denied an unset tool and has no `ResetToolPermission`: clear a
+    /// setting there with `SetToolPermission { permission: None }`.
     #[serde(default)]
-    pub default: ToolPermission,
+    pub default: Option<ToolPermission>,
     /// What the gateway enforces: the most restrictive of the above, the
     /// parent conversation's and the capability grant.
     pub effective: ToolPermission,

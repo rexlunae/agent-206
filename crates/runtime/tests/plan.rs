@@ -123,7 +123,7 @@ async fn the_tool_runs_by_default_and_is_refused_once_the_user_denies_it() {
     // Keeping the plan changes nothing outside the conversation.
     let offer = list.tools.iter().find(|t| t.name == TOOL).unwrap();
     assert_eq!(offer.permission, None);
-    assert_eq!(offer.default, ToolPermission::Allow);
+    assert_eq!(offer.default, Some(ToolPermission::Allow));
     assert_eq!(offer.effective, ToolPermission::Allow);
     // `None` from a client denies, as it always did; resetting returns the
     // tool to its default.
