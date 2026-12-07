@@ -61,6 +61,7 @@ pub(super) fn Composer(
         text: mut typed_text,
         mut attachments,
         mut images,
+        mut sent,
     } = draft;
     let mut attachment_error = use_signal(|| None::<ErrorReport>);
     let mut command_error = use_signal(|| None::<ErrorReport>);
@@ -107,6 +108,7 @@ pub(super) fn Composer(
         };
         if steerable && !text.is_empty() {
             steering.set(true);
+            *sent.write() += 1;
             typed_text.set(String::new());
             spawn(async move {
                 match crate::call(Command::Steer { thread: id, text }).await {
@@ -129,6 +131,7 @@ pub(super) fn Composer(
                 return;
             }
             submitting.set(true);
+            *sent.write() += 1;
             typed_text.set(String::new());
             attachments.set(vec![]);
             images.set(vec![]);

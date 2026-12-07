@@ -148,14 +148,17 @@ fn use_follow(thread: &Thread, target: Option<Uuid>, running: bool) -> Follow {
         pinned.set(target.is_none());
         follow.to_end();
     }));
-    // A message the reader sends brings them back to the end.
-    let sent = thread
-        .messages
-        .last()
-        .filter(|last| last.role == Role::User)
-        .map(|last| last.id);
-    use_effect(use_reactive!(|sent| {
-        if sent.is_some() {
+    // A message the reader sends from this conversation's composer brings
+    // them back to the end. Counted at the composer, not read from the
+    // snapshot: a poll may first show the send with its reply, and a
+    // conversation can end in a user message nobody just sent.
+    let sends = try_use_context::<super::Drafts>().map(|drafts| drafts.of(id).sent);
+    let mut seen = use_signal(|| None::<(Uuid, u64)>);
+    use_effect(use_reactive!(|id, sends| {
+        let count = sends.map_or(0, |sends| *sends.read());
+        let before = seen.peek().to_owned();
+        seen.set(Some((id, count)));
+        if sent_again(before, id, count) {
             let mut pinned = follow.pinned;
             pinned.set(true);
             follow.to_end();
@@ -167,6 +170,13 @@ fn use_follow(thread: &Thread, target: Option<Uuid>, running: bool) -> Follow {
         follow.to_end();
     }));
     follow
+}
+
+/// Whether the composer sent again since the transcript last counted: never
+/// on first sight of a conversation, which opening one (or a link into it)
+/// is not.
+fn sent_again(before: Option<(Uuid, u64)>, id: Uuid, count: u64) -> bool {
+    before.is_some_and(|(was, counted)| was == id && count > counted)
 }
 
 /// Commands that set a new conversation up, offered before its first
@@ -717,6 +727,17 @@ mod tests {
         });
         grew(&thread, true);
         grew(&thread, false);
+    }
+
+    #[test]
+    fn only_a_send_seen_from_this_transcript_brings_the_reader_back() {
+        let [one, other] = [Uuid::new_v4(), Uuid::new_v4()];
+        // Opening a conversation, linked or not, is not a send.
+        assert!(!sent_again(None, one, 3));
+        assert!(sent_again(Some((one, 3)), one, 4));
+        assert!(!sent_again(Some((one, 3)), one, 3));
+        // Switching conversations counts the new one afresh.
+        assert!(!sent_again(Some((one, 3)), other, 7));
     }
 
     #[test]
