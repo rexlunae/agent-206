@@ -149,13 +149,19 @@ pub fn process(mode: Mode, adoption: Adoption) -> Option<String> {
 /// Which process markers the project at `directory` has. A marker that
 /// cannot be inspected (a link out of the project, say) counts as absent.
 fn adoption(directory: &cap_std::fs::Dir) -> Adoption {
-    if directory.is_file(LITERATE_PROJECT) {
+    if is_regular_file(directory, LITERATE_PROJECT) {
         Adoption::Literate
-    } else if directory.is_file("PROJECT.md") || directory.is_file(QUEUE) {
+    } else if is_regular_file(directory, "PROJECT.md") || is_regular_file(directory, QUEUE) {
         Adoption::Queue
     } else {
         Adoption::None
     }
+}
+
+fn is_regular_file(directory: &cap_std::fs::Dir, path: &str) -> bool {
+    directory
+        .symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.is_file())
 }
 
 /// Whether a conversation with these effective capabilities may read its
@@ -417,5 +423,22 @@ mod tests {
         assert_eq!(adoption(&open()), Adoption::Queue);
         std::fs::write(root.path().join(LITERATE_PROJECT), "{}").unwrap();
         assert_eq!(adoption(&open()), Adoption::Literate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adoption_does_not_follow_project_markers_outside_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("PROJECT.md"), "# Goals\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("PROJECT.md"),
+            root.path().join("PROJECT.md"),
+        )
+        .unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+
+        assert_eq!(adoption(&directory), Adoption::None);
     }
 }

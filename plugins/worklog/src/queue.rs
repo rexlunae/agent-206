@@ -622,7 +622,8 @@ pub fn add(text: &str, id: &str, group: &str, task: &str) -> Result<(String, boo
         Some(&(_, at)) => updated.insert_str(at, &line),
         None => {
             // A new `- **Label:**` group at the end of the item's own lines.
-            let at = text[..item.end].trim_end().len().max(item.mark_at);
+            let item_text = &text[item.start..item.end];
+            let at = item.start + item_text.trim_end().len();
             let label = capitalize(&group);
             updated.insert_str(at, &format!("\n- **{label}:**{line}"));
         }

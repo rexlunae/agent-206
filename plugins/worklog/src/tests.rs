@@ -334,6 +334,16 @@ fn adding_to_a_missing_group_creates_it_inside_the_item() {
 }
 
 #[test]
+fn adding_a_group_to_the_final_item_without_a_newline_keeps_it_inside() {
+    let text = "# Q\n\n### [ ] A-001 — a";
+    let (updated, _) = queue::add(text, "A-001", "Evidence", "proof").unwrap();
+    assert_eq!(
+        updated,
+        "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] proof"
+    );
+}
+
+#[test]
 fn adding_a_task_keeps_the_previous_tasks_continuation_attached() {
     let text = "# Q\n\n### [ ] A-001 — a\n- **Evidence:**\n  - [ ] smoke test\n    output:\n    ```text\n    passed\n    ```\n\n### [ ] B-001 — b\n";
     let (updated, _) = queue::add(text, "A-001", "Evidence", "follow-up").unwrap();
