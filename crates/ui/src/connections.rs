@@ -80,13 +80,14 @@ pub(crate) fn ConnectionEditor(
     let mut draft = use_signal(|| initial.providers.iter().find(|p| p.id == provider).cloned());
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
+    let mut adding_key = use_signal(|| None::<crate::vault::ProviderKey>);
     let api = use_memo(move || draft().map(|p| p.api.label().to_owned()));
     let name = use_memo(move || draft().map(|p| p.label).unwrap_or_default());
     let url = use_memo(move || draft().map(|p| p.base_url).unwrap_or_default());
     let credential = use_memo(move || draft().and_then(|p| p.credential).unwrap_or_default());
     let stale = base.read().revision != state.data.read().settings.revision;
     let online = (state.connected)();
-    let disabled = busy() || !online;
+    let disabled = busy() || !online || adding_key().is_some();
     let availability = if disabled {
         Availability::Disabled
     } else {
@@ -97,7 +98,7 @@ pub(crate) fn ConnectionEditor(
         state.data.read().settings.revision,
         draft.read().as_ref(),
         online,
-        busy(),
+        busy() || adding_key().is_some(),
     )
     .is_some();
     rsx! { div { class: "a206-stack",
@@ -111,7 +112,28 @@ pub(crate) fn ConnectionEditor(
             Field { label: rsx! { "Connection name" }, Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.label = v; } } } }
             Field { label: rsx! { "API base URL" }, hint: rsx! { "HTTPS or loopback HTTP. No credentials or query parameters." }, Input { r#type: InputType::Url, availability: availability.clone(), value: ReadSignal::from(url), oninput: move |v| { if let Some(p) = draft.write().as_mut() { p.base_url = v; } } } }
             Field { label: rsx! { "Protocol" }, Select { label: name!("Connection API protocol"), availability: availability.clone(), value: ReadSignal::from(api), options: a206_core::ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |v| { if let Some(api) = a206_core::ProviderApi::ALL.into_iter().find(|a| a.label() == v) && let Some(p) = draft.write().as_mut() { p.api = api; } } } }
-            Field { label: rsx! { "Vault credential name" }, hint: rsx! { "Saved credential reference only. Never paste a key. Leave blank to remove the reference." }, Input { availability: availability.clone(), value: ReadSignal::from(credential), oninput: move |v: String| { if let Some(p) = draft.write().as_mut() { p.credential = (!v.is_empty()).then_some(v); } } } }
+        }
+        if credential().is_empty() { p { "No vault credential selected." } }
+        else {
+            p { "A vault credential is configured." }
+            Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| { if let Some(p) = draft.write().as_mut() { p.credential = None; } }, "Remove credential selection" }
+        }
+        Button { variant: ButtonVariant::Secondary,
+            availability: if !disabled && draft.read().as_ref().is_some_and(|p| !p.label.trim().is_empty() && a206_core::providers::base_url(p.base_url.trim()).is_ok()) { Availability::Enabled } else { Availability::Disabled },
+            onclick: move |_| {
+                if let Some(p) = draft.read().as_ref()
+                    && let Ok(url) = a206_core::providers::base_url(p.base_url.trim()) {
+                    adding_key.set(Some(crate::vault::ProviderKey { label: p.label.trim().to_owned(), origin: url.origin().ascii_serialization() }));
+                }
+            }, "Choose or add vault credential"
+        }
+        if let Some(provider) = adding_key() {
+            p { "Unlock the vault and choose a credential bound to this origin, or select Add API key. A new key remains in the vault even if connection changes are canceled." }
+            crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| {
+                if let Some(p) = draft.write().as_mut() { p.credential = Some(name); }
+                adding_key.set(None);
+            } }
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
         }
         if let Some(report) = failure() { ErrorNotice { report, title: "Connection not saved".to_string() } }
         div { class: "a206-row",
@@ -135,7 +157,7 @@ pub(crate) fn ConnectionEditor(
                 draft.set(settings.providers.iter().find(|p| p.id == provider).cloned());
                 base.set(settings); failure.set(None);
             }, "Reload saved values" }
-            Button { variant: ButtonVariant::Ghost, availability: if busy() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: if busy() || adding_key().is_some() { Availability::Disabled } else { Availability::Enabled }, onclick: move |_| onclose.call(()), "Cancel" }
         }
     } }
 }
