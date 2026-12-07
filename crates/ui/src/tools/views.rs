@@ -48,9 +48,12 @@ pub(crate) fn ToolView(call: ToolCall) -> Element {
                 .map(|patch| patch_files(&patch))
                 .unwrap_or_default();
             rsx! {
-                for (index, file) in files.into_iter().enumerate() {
-                    DiffView { key: "{index}", before: file.before, after: file.after, context: Some(3),
-                        scroll: AccessibleName::try_from(format!("Changes to {}", file.path)).ok() }
+                for (index, hunk) in files.into_iter().enumerate() {
+                    DiffView { key: "{index}", before: hunk.before, after: hunk.after, context: Some(3),
+                        scroll: AccessibleName::try_from(match hunk.line {
+                            Some(line) => format!("Changes to {} at line {line}", hunk.path),
+                            None => format!("Changes to {}", hunk.path),
+                        }).ok() }
                 }
             }
         }
@@ -121,10 +124,12 @@ fn text_arg(args: &Map<String, Value>, name: &str) -> Option<String> {
     args.get(name)?.as_str().map(str::to_owned)
 }
 
-/// One file's text before and after a change.
+/// Part of a file's text before and after a change; `line` is where it
+/// starts in the old file, when known.
 #[derive(Debug, Clone, PartialEq)]
 struct FileChange {
     path: String,
+    line: Option<usize>,
     before: String,
     after: String,
 }
@@ -133,6 +138,7 @@ fn edit(arguments_text: &str) -> Option<FileChange> {
     let args = arguments(arguments_text)?;
     Some(FileChange {
         path: text_arg(&args, "path")?,
+        line: None,
         before: text_arg(&args, "old_text")?,
         after: text_arg(&args, "new_text")?,
     })
@@ -151,66 +157,86 @@ fn language(path: &str) -> Option<&str> {
         .filter(|extension| CodeSource::supports(extension))
 }
 
-/// The changed lines of each file in a unified diff, hunk after hunk. Lines
-/// between hunks are not in the patch, so they are not shown.
+/// Each hunk of a unified diff, file by file. A hunk stands alone: lines
+/// between hunks are not in the patch, and joining hunks could make a moved
+/// line look unchanged.
 fn patch_files(patch: &str) -> Vec<FileChange> {
-    let mut files: Vec<FileChange> = Vec::new();
+    let mut hunks: Vec<FileChange> = Vec::new();
     let mut old_path: Option<String> = None;
+    let mut path: Option<String> = None;
     // Lines still due in the current hunk, old side and new side, as its
     // header counts them: a removed line that reads "--- x" is not a header.
     let mut due = (0_usize, 0_usize);
+    // Which sides the hunk's last line went to, for a "\ No newline" marker.
+    let mut last = (false, false);
     for line in patch.lines() {
-        if due != (0, 0) {
-            let Some(file) = files.last_mut() else { break };
-            let (before, after) = match line.chars().next() {
+        if line.starts_with('\\') {
+            // The line before has no newline at the end of the file.
+            if let Some(hunk) = hunks.last_mut() {
+                if last.0 && hunk.before.ends_with('\n') {
+                    hunk.before.pop();
+                }
+                if last.1 && hunk.after.ends_with('\n') {
+                    hunk.after.pop();
+                }
+            }
+        } else if due != (0, 0) {
+            let Some(hunk) = hunks.last_mut() else { break };
+            last = match line.chars().next() {
                 Some('+') => (false, true),
                 Some('-') => (true, false),
-                Some('\\') => continue,
                 _ => (true, true),
             };
             let text = line.get(1..).unwrap_or_default();
-            if before {
-                file.before.push_str(text);
-                file.before.push('\n');
+            if last.0 {
+                hunk.before.push_str(text);
+                hunk.before.push('\n');
                 due.0 = due.0.saturating_sub(1);
             }
-            if after {
-                file.after.push_str(text);
-                file.after.push('\n');
+            if last.1 {
+                hunk.after.push_str(text);
+                hunk.after.push('\n');
                 due.1 = due.1.saturating_sub(1);
             }
-        } else if let Some(path) = line.strip_prefix("--- ") {
-            old_path = Some(header_path(path));
-        } else if let Some(path) = line.strip_prefix("+++ ") {
-            let new_path = header_path(path);
-            let path = match (old_path.take(), new_path.as_str()) {
+        } else if let Some(header) = line.strip_prefix("--- ") {
+            old_path = Some(header_path(header));
+        } else if let Some(header) = line.strip_prefix("+++ ") {
+            let new_path = header_path(header);
+            path = Some(match (old_path.take(), new_path.as_str()) {
                 (Some(old), "/dev/null") => old,
                 _ => new_path,
-            };
-            files.push(FileChange {
-                path,
+            });
+        } else if line.starts_with("@@")
+            && let Some(path) = &path
+            && let Some((start, counts)) = hunk_header(line)
+        {
+            due = counts;
+            last = (false, false);
+            hunks.push(FileChange {
+                path: path.clone(),
+                line: Some(start),
                 before: String::new(),
                 after: String::new(),
             });
-        } else if line.starts_with("@@") && !files.is_empty() {
-            due = hunk_counts(line).unwrap_or_default();
         }
     }
-    files.retain(|file| file.before != file.after);
-    files
+    hunks.retain(|hunk| hunk.before != hunk.after);
+    hunks
 }
 
-/// The old and new line counts of a `@@ -a,b +c,d @@` header; a count left
-/// out is one.
-fn hunk_counts(header: &str) -> Option<(usize, usize)> {
+/// Where a `@@ -a,b +c,d @@` header starts in the old file, and its old and
+/// new line counts; a count left out is one.
+fn hunk_header(header: &str) -> Option<(usize, (usize, usize))> {
     let mut ranges = header.trim_start_matches('@').split_whitespace();
-    let count = |range: &str| match range.split_once(',') {
-        Some((_, count)) => count.parse().ok(),
-        None => Some(1),
+    let range = |range: &str| -> Option<(usize, usize)> {
+        match range.split_once(',') {
+            Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+            None => Some((range.parse().ok()?, 1)),
+        }
     };
-    let old = count(ranges.next()?.strip_prefix('-')?)?;
-    let new = count(ranges.next()?.strip_prefix('+')?)?;
-    Some((old, new))
+    let (start, old) = range(ranges.next()?.strip_prefix('-')?)?;
+    let (_, new) = range(ranges.next()?.strip_prefix('+')?)?;
+    Some((start, (old, new)))
 }
 
 /// A path from a `---`/`+++` header, without git's `a/`/`b/` and any timestamp.

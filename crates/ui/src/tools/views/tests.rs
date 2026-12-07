@@ -130,30 +130,70 @@ fn a_written_file_shows_its_contents_highlighted_by_its_extension() {
 }
 
 #[test]
-fn a_patch_shows_each_file_it_changes() {
+fn a_patch_shows_each_hunk_it_changes() {
     let [first, second, removed, added, dashes] = std::array::from_fn(|_| word());
     let patch = format!(
         "diff --git a/{first} b/{first}\n--- a/{first}\n+++ b/{first}\n@@ -1,3 +1,2 @@\n same\n-{removed}\n+{added}\n--- {dashes}\n\
          --- a/{second}\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
     );
-    let files = patch_files(&patch);
-    assert_eq!(files.len(), 2, "{files:?}");
-    assert_eq!(files[0].path, first);
-    assert_eq!(files[0].before, format!("same\n{removed}\n-- {dashes}\n"));
-    assert_eq!(files[0].after, format!("same\n{added}\n"));
-    assert_eq!(files[1].path, second);
+    let hunks = patch_files(&patch);
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
     assert_eq!(
-        (files[1].before.as_str(), files[1].after.as_str()),
+        (hunks[0].path.as_str(), hunks[0].line),
+        (first.as_str(), Some(1))
+    );
+    assert_eq!(hunks[0].before, format!("same\n{removed}\n-- {dashes}\n"));
+    assert_eq!(hunks[0].after, format!("same\n{added}\n"));
+    assert_eq!(hunks[1].path, second);
+    assert_eq!(
+        (hunks[1].before.as_str(), hunks[1].after.as_str()),
         ("gone\n", "")
     );
     let html = render(call(APPLY_PATCH, json!({"patch": patch}), None));
-    assert!(html.contains(&format!("Changes to {first}")), "{html}");
-    assert!(html.contains(&format!("Changes to {second}")), "{html}");
+    assert!(
+        html.contains(&format!("Changes to {first} at line 1")),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!("Changes to {second} at line 1")),
+        "{html}"
+    );
 }
 
 #[test]
-fn hunk_headers_give_their_line_counts() {
-    assert_eq!(hunk_counts("@@ -3,4 +3,5 @@ fn x"), Some((4, 5)));
-    assert_eq!(hunk_counts("@@ -3 +3 @@"), Some((1, 1)));
-    assert_eq!(hunk_counts("@@ nonsense"), None);
+fn a_line_moved_between_hunks_still_shows_both_changes() {
+    let moved = word();
+    let patch =
+        format!("--- a/f\n+++ b/f\n@@ -2,1 +1,0 @@\n-{moved}\n@@ -40,0 +40,1 @@\n+{moved}\n");
+    let hunks = patch_files(&patch);
+    assert_eq!(hunks.len(), 2, "{hunks:?}");
+    assert_eq!(hunks[0].line, Some(2));
+    assert_eq!(hunks[1].line, Some(40));
+}
+
+#[test]
+fn a_change_to_the_final_newline_is_a_change() {
+    let added = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-hello\n\\ No newline at end of file\n+hello\n";
+    let hunks = patch_files(added);
+    assert_eq!(hunks.len(), 1, "{hunks:?}");
+    assert_eq!(
+        (hunks[0].before.as_str(), hunks[0].after.as_str()),
+        ("hello", "hello\n")
+    );
+    let removed = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-hello\n+hello\n\\ No newline at end of file\n";
+    let hunks = patch_files(removed);
+    assert_eq!(
+        (hunks[0].before.as_str(), hunks[0].after.as_str()),
+        ("hello\n", "hello")
+    );
+    // Unchanged on both sides: the marker after a context line leaves no change.
+    let neither = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n end\n\\ No newline at end of file\n";
+    assert_eq!(patch_files(neither)[0].after, "b\nend");
+}
+
+#[test]
+fn hunk_headers_give_their_start_and_line_counts() {
+    assert_eq!(hunk_header("@@ -3,4 +3,5 @@ fn x"), Some((3, (4, 5))));
+    assert_eq!(hunk_header("@@ -3 +3 @@"), Some((3, (1, 1))));
+    assert_eq!(hunk_header("@@ nonsense"), None);
 }

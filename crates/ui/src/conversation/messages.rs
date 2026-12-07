@@ -40,10 +40,16 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
 }
 
 /// Commands that set a new conversation up, offered before its first
-/// message; choosing one puts it in the composer to finish.
+/// message while its composer is empty; choosing one puts it there to
+/// finish. Once something is typed they step aside rather than replace it.
 #[component]
 fn StartingCommands(thread: Uuid) -> Element {
-    let drafts = try_use_context::<super::Drafts>();
+    let draft = try_use_context::<super::Drafts>().map(|drafts| drafts.of(thread).text);
+    // Changes only when the draft empties or fills, not with each key.
+    let empty = use_memo(move || draft.is_none_or(|text| text.read().is_empty()));
+    if !empty() {
+        return rsx! {};
+    }
     let commands = STARTING.iter().filter_map(|name| {
         crate::slash::COMMANDS
             .iter()
@@ -54,8 +60,8 @@ fn StartingCommands(thread: Uuid) -> Element {
             for spec in commands.copied() {
                 Suggestion { key: "{spec.name}", hint: rsx! { "{spec.about}" },
                     onclick: move |_| {
-                        if let Some(drafts) = drafts {
-                            drafts.of(thread).text.set(spec.completion());
+                        if let Some(mut text) = draft && text.peek().is_empty() {
+                            text.set(spec.completion());
                         }
                     },
                     "{spec.usage()}"
@@ -522,6 +528,20 @@ mod tests {
             "{html}"
         );
         assert_eq!(fc_dioxus::testing::audit(&html).errors(), 0, "{html}");
+    }
+
+    #[test]
+    fn setup_commands_step_aside_once_a_draft_is_typed() {
+        fn root() -> Element {
+            let drafts = use_context_provider(super::super::Drafts::new);
+            let mut text = drafts.of(Uuid::nil()).text;
+            use_hook(move || text.set("A brief".to_owned()));
+            rsx! { StartingCommands { thread: Uuid::nil() } }
+        }
+        let mut dom = VirtualDom::new(root);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(!html.contains("/mode"), "{html}");
     }
 
     #[test]
