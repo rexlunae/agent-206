@@ -124,7 +124,10 @@ impl Process {
         } else {
             None
         };
+        #[cfg(unix)]
         let mut hidden = a206_sandbox::hidden_home_paths();
+        #[cfg(not(unix))]
+        let mut hidden = Vec::new();
         hidden.push(state_root.clone());
         // Checked again as the runtime starts: a directory may have changed
         // since it was saved. Without Execute nothing in them could run.
@@ -172,9 +175,12 @@ impl Process {
         ))?;
         // `validate` refused program directories containing a separator.
         let mut path = std::ffi::OsString::from(bin);
-        for directory in a206_sandbox::program_search_path(&programs) {
-            path.push(":");
-            path.push(directory);
+        #[cfg(unix)]
+        {
+            for directory in a206_sandbox::program_search_path(&programs) {
+                path.push(":");
+                path.push(directory);
+            }
         }
 
         path.push(":/usr/bin:/bin");
