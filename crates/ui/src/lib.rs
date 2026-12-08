@@ -20,6 +20,7 @@ mod forms;
 mod health;
 mod imports;
 mod inbox;
+mod joshua;
 mod mcp;
 mod memory;
 mod messengers;
