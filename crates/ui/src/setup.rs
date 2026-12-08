@@ -234,9 +234,26 @@ impl Part {
         let parts = Self::all(ssh);
         let index = |part| parts.iter().position(|own| *own == part);
         match (index(self), index(at)) {
-            (Some(own), Some(shown)) => own < shown || self.state(at, check) == StepState::Complete,
+            (Some(own), Some(shown)) => {
+                own < shown
+                    || self.state(at, check) == StepState::Complete
+                    // A successful check still holds until the address or kind changes.
+                    || (self == Self::Connect && matches!(check, Check::Ready(_)))
+            }
             _ => false,
         }
+    }
+    /// The part Back opens from this one. A host that was already known was
+    /// never shown for review, so Back passes over it.
+    fn back(self, ssh: bool, reviewed: bool) -> Part {
+        let parts = Self::all(ssh);
+        let index = parts.iter().position(|part| *part == self).unwrap_or(0);
+        parts[..index]
+            .iter()
+            .rev()
+            .copied()
+            .find(|part| *part != Self::Host || reviewed)
+            .unwrap_or(Self::Place)
     }
 }
 
@@ -286,6 +303,9 @@ fn SetupForm(current: SetupStatus) -> Element {
     let mut endpoint = use_signal(|| saved_ssh.clone().unwrap_or_default());
     let mut at = use_signal(|| Part::Place);
     let mut check = use_signal(|| Check::Idle);
+    // Whether this address's host key had to be reviewed: Back passes over
+    // a host that was already known.
+    let mut reviewed = use_signal(|| false);
     // Why the saved gateway could not be used, until someone tries again.
     let mut problem = use_signal(|| current.problem.clone());
     let radios = use_id();
@@ -302,6 +322,9 @@ fn SetupForm(current: SetupStatus) -> Element {
         check.set(Check::Checking);
         spawn(async move {
             let result = work.await;
+            if matches!(result, Check::ReviewKeys(_)) {
+                reviewed.set(true);
+            }
             at.set(result.next_part(from));
             check.set(result);
         });
@@ -338,7 +361,7 @@ fn SetupForm(current: SetupStatus) -> Element {
                 Steps { label: name!("Gateway setup steps"),
                     for part in parts.iter().copied() {
                         PartStep { key: "{part:?}", part, current: part == shown, state: part.state(shown, &check()),
-                            hint: part_hint(part, ssh, &endpoint(), &check()),
+                            hint: part_hint(part, ssh, &endpoint(), &check(), reviewed()),
                             reachable: part != shown && part.reachable(shown, &check(), ssh), onchoose: choose }
                     }
                 }
@@ -346,14 +369,14 @@ fn SetupForm(current: SetupStatus) -> Element {
                 match shown {
                     Part::Place => rsx! {
                         CheckGroup { legend: rsx! { "Where should Agent 206 connect?" },
-                            radios: RadioChoice { name: radios, value: Some(kind()), onchange: Some(EventHandler::new(move |value: String| { kind.set(value); check.set(Check::Idle); })) },
+                            radios: RadioChoice { name: radios, value: Some(kind()), onchange: Some(EventHandler::new(move |value: String| { kind.set(value); check.set(Check::Idle); reviewed.set(false); })) },
                             Radio { value: "local", availability: availability.clone(), label: rsx! { if cfg!(target_arch = "wasm32") { "The computer running the web server" } else { "This computer" } }, hint: rsx! { "Start a gateway there with this profile when needed." } }
                             Radio { value: "ssh", availability: availability.clone(), label: rsx! { "A remote gateway over SSH" }, hint: rsx! { "Use an installed agent206 on another machine through OpenSSH, with strict host key checking." } }
                         }
                     },
                     Part::Address => rsx! {
                         Field { label: rsx! { "SSH endpoint" }, hint: rsx! { "ssh://user@host or ssh://user@host:port. OpenSSH keys and agent are used; passwords are not stored." },
-                            Input { value: ReadSignal::from(endpoint), placeholder: "ssh://user@host", oninput: move |v: String| { endpoint.set(v); check.set(Check::Idle); } }
+                            Input { value: ReadSignal::from(endpoint), placeholder: "ssh://user@host", oninput: move |v: String| { endpoint.set(v); check.set(Check::Idle); reviewed.set(false); } }
                         }
                         CheckOutcome { check: check(), doing: "Checking the connection…", failed: "Could not reach this gateway" }
                     },
@@ -396,11 +419,7 @@ fn SetupForm(current: SetupStatus) -> Element {
             } }
             CardFooter {
                 Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy && index > 0),
-                    onclick: move |_| {
-                        // Back from connecting to a known host skips the host it never had to verify.
-                        let back = parts[..index].iter().rev().copied().find(|part| *part != Part::Host || matches!(check(), Check::ReviewKeys(_)) || matches!(check(), Check::Ready(_)));
-                        at.set(back.unwrap_or(Part::Place));
-                    },
+                    onclick: move |_| at.set(shown.back(ssh, reviewed())),
                     "Back" }
                 match shown {
                     Part::Place => rsx! {
@@ -418,7 +437,10 @@ fn SetupForm(current: SetupStatus) -> Element {
                     Part::Host => rsx! {
                         if let Check::ReviewKeys(_) = check() {
                             Button { variant: ButtonVariant::Ghost, availability: availability.clone(),
-                                onclick: move |_| { check.set(Check::Idle); at.set(Part::Address); }, "None match" }
+                                onclick: move |_| { check.set(Check::Idle); reviewed.set(false); at.set(Part::Address); }, "None match" }
+                        } else if let Check::Ready(_) = check() {
+                            Button { variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| at.set(Part::Connect), "Next" }
                         }
                     },
                     Part::Connect => rsx! {
@@ -442,12 +464,19 @@ fn SetupForm(current: SetupStatus) -> Element {
 }
 
 /// What a step says under its title.
-fn part_hint(part: Part, ssh: bool, endpoint: &str, check: &Check) -> Option<String> {
+fn part_hint(
+    part: Part,
+    ssh: bool,
+    endpoint: &str,
+    check: &Check,
+    reviewed: bool,
+) -> Option<String> {
     match part {
         Part::Place => Some(if ssh { "Over SSH" } else { "This computer" }.to_owned()),
         Part::Address => (!endpoint.trim().is_empty()).then(|| endpoint.trim().to_owned()),
         Part::Host => match check {
-            Check::Ready(_) => Some("Verified".to_owned()),
+            Check::Ready(_) if reviewed => Some("Verified".to_owned()),
+            Check::Ready(_) => Some("Already known".to_owned()),
             Check::ReviewKeys(_) => Some("Needs your check".to_owned()),
             _ => None,
         },
@@ -531,6 +560,20 @@ mod tests {
     }
 
     #[test]
+    fn back_passes_over_a_host_that_was_already_known() {
+        assert_eq!(Part::Connect.back(true, false), Part::Address);
+        assert_eq!(Part::Connect.back(true, true), Part::Host);
+        assert_eq!(Part::Host.back(true, true), Part::Address);
+        assert_eq!(Part::Address.back(true, false), Part::Place);
+        assert_eq!(Part::Connect.back(false, false), Part::Place);
+        assert_eq!(Part::Place.back(true, true), Part::Place);
+        assert_eq!(
+            part_hint(Part::Host, true, "", &Check::Ready("1".into()), false).as_deref(),
+            Some("Already known")
+        );
+    }
+
+    #[test]
     fn a_check_moves_on_to_the_part_it_settles() {
         assert_eq!(keys().next_part(Part::Address), Part::Host);
         assert_eq!(
@@ -578,6 +621,10 @@ mod tests {
         assert!(Part::Place.reachable(Part::Address, &Check::Idle, true));
         assert!(!Part::Host.reachable(Part::Address, &Check::Idle, true));
         assert!(!Part::Connect.reachable(Part::Place, &Check::Idle, false));
+        // Connecting can be reopened while the check behind it still holds.
+        let ready = Check::Ready("1".into());
+        assert!(Part::Connect.reachable(Part::Address, &ready, true));
+        assert!(!Part::Connect.reachable(Part::Address, &Check::Idle, true));
         // A local gateway has no address or host to check.
         assert_eq!(Part::all(false), &[Part::Place, Part::Connect]);
     }
