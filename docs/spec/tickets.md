@@ -5,10 +5,15 @@ agents, triggers and other gateways open tickets; agents work them in their own
 conversations, hand them to each other, send them for review and close them
 with evidence. The ticket board is how the user sees what the staff is doing.
 
-Tickets are the gateway's record of who is doing what. A code project's
-literate-ai work queue (`docs/roadmap/active-work.md`) is a separate record of
-the development process; tickets link to its items by ID and are never synced
-with it (decision D-02).
+Tickets are **work orders**: they record which agent is assigned to do what,
+and track that assignment until it is done. They are not the project's record
+of its work. In the literate-ai process, the progress of work on a project is
+tracked as **work items**: issues in the project's tracker, kept in the repo's
+work queue (`docs/roadmap/active-work.md`) or an external issue tracker. A work
+item says what the project needs and how far it has got; a ticket says which
+agent is assigned to a piece of it now. The two are related and agents must
+understand both, but they are different records, never synced (decision D-02).
+See [Work items and tickets](#work-items-and-tickets).
 
 Tickets replace project goals and work items (the operations board).
 
@@ -191,14 +196,35 @@ Ask or Deny per staffing.
 - **TKT-092** The gateway MUST keep at most 4,096 open tickets per project and
   page history and closed tickets rather than hold them in the snapshot.
 
-## Literate-ai work queue
+## Work items and tickets
 
-- **TKT-100** A ticket MAY link a literate-ai queue item by its ID (for example
-  `API-012`). Clients MUST show the link; the gateway MUST NOT read or write the
-  queue file on the ticket's behalf.
-- **TKT-101** In a project with a work queue, the Code function's process
-  section MUST tell the agent to record a queue item for a ticket's code change
-  and to link it with `ticket_update`.
+| | Work item (literate-ai) | Ticket (Agent 206) |
+| --- | --- | --- |
+| Records | Progress of work on the project | Assignment of an agent to work |
+| Lives in | The project's tracker: repo work queue or external issue tracker | The gateway |
+| Answers | What does the project need, and how far has it got? | Who is doing what now, and is it done? |
+| Closed when | Its evidence passes and the change lands | The assigned agent's part is done |
+| Changed by | The development process (`work_*` tools, `litai`, the tracker) | Ticket tools and commands |
+
+One work item can have several tickets over time (implement it, review it,
+research a question it raised), and one ticket can touch several work items.
+
+- **TKT-100** A ticket MAY link work items: a literate-ai queue item by its ID
+  (for example `API-012`) or an issue in an external tracker by URL. Clients
+  MUST show the links. The gateway MUST NOT read or write the queue or the
+  tracker on the ticket's behalf; agents change work items only through the
+  development process's own tools, under their grants.
+- **TKT-101** In a project with a work queue or tracker, the process section of
+  an agent's prompt MUST explain the difference above and tell the agent: find
+  or record the work item a ticket serves before changing code, link it with
+  `ticket_update`, keep the work item's progress current as the process
+  requires, and close the ticket when its own assignment is done, which does
+  not by itself close the work item.
+- **TKT-102** A ticket's brief (TKT-021) MUST list its linked work items, so the
+  assigned agent knows which records of progress to read and update.
+- **TKT-103** Closing a work item MUST NOT close tickets, and closing a ticket
+  MUST NOT close work items. A client MAY show, beside a work item link, the
+  linked tickets' statuses.
 
 ## Migration from goals and work items
 

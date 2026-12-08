@@ -23,7 +23,7 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 2 | 0 | 0 |
 | Agents | 5 | 13 | 20 | 4 |
-| Tickets | 2 | 12 | 22 | 2 |
+| Tickets | 2 | 12 | 24 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 23 | 8 | 1 | 1 |
 | Authority | 15 | 4 | 10 | 0 |
@@ -46,7 +46,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | Delivery becomes watchers | Missing for tickets; send-message delivery conforms (TRG-083) |
 | Subagents become helpers | Partial: behavior matches; names (`subagent_*`) and the profile-borrowing rule differ |
 | `SOUL.md`/`IDENTITY.md` become personality | Conflicts: both are read as instruction files (`crates/runtime/src/instructions.rs`) |
-| Literate-ai queue kept separate | Conforms: the worklog extension is independent of the operations board |
+| Literate-ai work items kept separate from tickets | Conforms: the worklog extension is independent of the operations board; nothing explains the difference to agents yet (TKT-101) |
 | One client, many gateways | Missing: a profile saves one gateway target (`connection.toml`); `--remote` overrides it for one CLI invocation |
 
 ## Invariants and concepts
@@ -139,7 +139,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-090 | Partial | Work board per project with status lanes; no ticket page or agent inbox |
 | TKT-091 | Partial | `agent206 work item add|status|assign|start` |
 | TKT-092 | Partial | 1,024 items per project, all in the snapshot |
-| TKT-100, TKT-101 | Missing | |
+| TKT-100 – TKT-103 | Missing | |
 | TKT-110 – TKT-112 | Missing | |
 
 ## Triggers

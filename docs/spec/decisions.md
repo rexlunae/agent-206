@@ -7,7 +7,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | ID | Question | Decision | Decided |
 | --- | --- | --- | --- |
 | D-01 | What is an "agent"? | Persistent named agents with role, personality, function, ticket inbox and memory. Agent profiles, agent teams and per-conversation modes fold into the agent definition. | 2026-12-08 |
-| D-02 | Where do tickets live, given the literate-ai work queue? | Two systems kept apart. Gateway tickets route work between agents; the in-repo literate-ai queue stays the coding-process record. Tickets link queue items by ID; nothing is synced. | 2026-12-08 |
+| D-02 | Where do tickets live, given the literate-ai work queue? | Two systems kept apart. Literate-ai work items (repo queue or external tracker) track the progress of work on the project; gateway tickets are work orders that assign agents to that work. They are related and agents must understand both; tickets link work items by ID or URL, and nothing is synced. | 2026-12-08 |
 | D-03 | What does a trigger do when it fires? | Either open/update a ticket or send a message to a conversation, chosen per trigger. | 2026-12-08 |
 | D-04 | Which agents may an agent hand tickets to? | *Open.* Drafted on the recommendation: only agents its definition's `routes` (and `reviewers`) list, plus the requester and the user. Alternatives: any agent in the project; only via a coordinator. | Pending |
 | D-05 | Should subagent delegation become child tickets? | Keep both. Subagents stay as helpers inside a run, untracked on the board; tickets are for handoffs that need an owner and history. | 2026-12-08 |

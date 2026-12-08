@@ -111,7 +111,7 @@ structural change; its conformance status is in
 | Scheduled reply delivery to a messenger | A **watcher** on a ticket or conversation | Delivery is a subscription to outcomes, not part of a schedule |
 | Subagents | **Helpers** inside a run (D-05) | Kept for quick parallel work that does not need an owner on the board |
 | `SOUL.md`, `IDENTITY.md` project files | An agent's **personality** | Identity belongs to an agent; the files are imported into one |
-| Literate-ai work queue (`docs/roadmap/active-work.md`) | Kept **separate**; tickets link to queue item IDs | Decision D-02: the repo queue is the coding-process record, tickets route work |
+| Literate-ai work queue (`docs/roadmap/active-work.md`) | Kept **separate**: work items track the project's progress; tickets are work orders that assign agents to it, and link the work items they serve | Decision D-02 |
 | One gateway per client profile | A client holds **several gateway connections** | Decision D-06 |
 
 Nothing in the table is removed before its replacement conforms and existing
