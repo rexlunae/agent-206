@@ -484,6 +484,83 @@ fn every_design_is_readable_in_light_and_dark() {
     );
 }
 
+/// Gateway setup takes the place of every page until a gateway is chosen, so
+/// it stays readable in every design too. With `A206_CAPTURE_DIR` set, each
+/// rendering is also written there for review.
+#[test]
+fn gateway_setup_is_readable_in_every_design() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-setup-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let capture = std::env::var_os("A206_CAPTURE_DIR").map(PathBuf::from);
+    let mut failures = Vec::new();
+    for design in Design::ALL {
+        for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            crate::route::tests::configured();
+            let mut dom = VirtualDom::new(Root);
+            dom.provide_root_context(
+                Rc::new(MemoryHistory::with_initial_path("/")) as Rc<dyn History>
+            );
+            dom.provide_root_context(Preloaded(empty_snapshot()));
+            dom.provide_root_context(Page {
+                snapshot: empty_snapshot(),
+                theme,
+                design: *design,
+            });
+            dom.rebuild_in_place();
+            let state =
+                crate::state::provided::<crate::State>(&dom).expect("the shell provides its state");
+            dom.in_scope(ScopeId::ROOT, || {
+                let mut setup = state.setup;
+                setup.set(true);
+            });
+            // Let setup learn how this client is configured, then show it.
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let _settled = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        dom.wait_for_work(),
+                    )
+                    .await;
+                });
+            for _ in 0..3 {
+                dom.render_immediate(&mut dioxus::core::NoOpMutations);
+            }
+            let body = dioxus_ssr::render(&dom);
+            assert!(
+                body.contains("Gateway setup steps"),
+                "setup did not show: {body}"
+            );
+            let name = format!("setup-{}-{scheme}", design.as_str());
+            let page = document(&body);
+            if let Some(capture) = &capture {
+                std::fs::create_dir_all(capture).unwrap();
+                std::fs::write(capture.join(format!("{name}.html")), &page).unwrap();
+            }
+            let result = measure(&chrome, &page, &dir, &name);
+            assert!(
+                result["checked"].as_u64().unwrap_or(0) > 0,
+                "{name} measured no text"
+            );
+            for failure in result["failures"].as_array().into_iter().flatten() {
+                failures.push(format!("{name}: {failure}"));
+            }
+        }
+    }
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "unreadable text (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+}
+
 /// Writes every page, in light and dark, as a self-contained HTML file in the
 /// directory named by `A206_CAPTURE_DIR`, for reviewing layout changes by eye
 /// in a browser. `A206_CAPTURE_DESIGN` names a design other than Helix. Not a

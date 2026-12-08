@@ -1060,7 +1060,14 @@ pub(crate) mod tests {
         assert!(html.contains("This computer"));
         assert!(html.contains("A remote gateway over SSH"));
         assert!(html.contains("value=\"local\" checked"), "{html}");
-        assert!(html.contains("Use this computer"));
+        // Setup walks its steps one at a time: a local gateway only has to be chosen.
+        assert!(
+            html.contains("aria-label=\"Gateway setup steps\""),
+            "{html}"
+        );
+        assert!(html.contains("Step 1 of 2: Where it runs"), "{html}");
+        assert!(html.contains(">Next<"), "{html}");
+        assert!(!html.contains("Use this computer"), "{html}");
         // A configured client may leave setup without changing its gateway.
         assert!(html.contains("Keep current gateway"));
         assert!(!html.contains(SETTINGS_PANE), "{html}");
