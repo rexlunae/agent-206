@@ -97,6 +97,7 @@ fn snapshot() -> (Snapshot, Uuid) {
 struct Page {
     snapshot: Snapshot,
     theme: Theme,
+    design: Design,
 }
 
 #[component]
@@ -104,7 +105,7 @@ fn Root() -> Element {
     let page = use_context::<Page>();
     // As in `App`: the shell reads the appearance dialog's open state.
     crate::appearance_navigation::use_navigation();
-    let choice = use_signal(|| ThemeChoice::from_design(Design::Helix));
+    let choice = use_signal(|| ThemeChoice::from_design(page.design));
     use_context_provider(|| choice);
     rsx! {
         style { {include_str!("../assets/app.css")} }
@@ -257,6 +258,7 @@ fn every_page_is_readable_in_light_and_dark() {
                 Page {
                     snapshot: snapshot.clone(),
                     theme,
+                    design: Design::Helix,
                 },
             );
             let name = format!("{}-{scheme}", path.trim_matches('/').replace('/', "-"));
@@ -269,6 +271,61 @@ fn every_page_is_readable_in_light_and_dark() {
         }
     }
     // Leave the pages behind on failure so they can be opened and inspected.
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "unreadable text (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+}
+
+/// Every design and its palette keeps the main pages readable: the workspace,
+/// a conversation with every Markdown construct and tool view, and the setup
+/// checklist on its feature card.
+#[test]
+fn every_design_is_readable_in_light_and_dark() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-designs-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let paths = [
+        "/".to_string(),
+        format!("/conversations/{chat}"),
+        "/welcome".to_string(),
+    ];
+    let mut failures = Vec::new();
+    for design in Design::ALL {
+        for path in &paths {
+            for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                let body = render(
+                    path,
+                    Page {
+                        snapshot: snapshot.clone(),
+                        theme,
+                        design: *design,
+                    },
+                );
+                let name = format!(
+                    "{}-{}-{scheme}",
+                    design.as_str(),
+                    path.trim_matches('/').replace('/', "-")
+                );
+                let result = measure(&chrome, &document(&body), &dir, &name);
+                let checked = result["checked"].as_u64().unwrap_or(0);
+                assert!(
+                    checked > 0,
+                    "{path} ({}, {scheme}) measured no text",
+                    design.as_str()
+                );
+                for failure in result["failures"].as_array().into_iter().flatten() {
+                    failures.push(format!("{path} ({}, {scheme}): {failure}", design.as_str()));
+                }
+            }
+        }
+    }
     if failures.is_empty() {
         std::fs::remove_dir_all(&dir).ok();
     }
