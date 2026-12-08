@@ -22,8 +22,6 @@ pub(super) fn BackendRuntimes() -> Element {
         })
         .collect();
     rsx! {
-        h2 { "Coding-agent backends" }
-        Text { tone: TextTone::Muted, "Configure optional Codex or Claude Agent runtimes separately from model providers." }
         for (kind, initial, key) in editors {
             BackendEditor { key: "{key}", kind, initial }
         }
@@ -55,9 +53,12 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
     });
     let mut programs = use_signal(|| initial.as_ref().is_some_and(|c| c.program_directories));
     let programs_on = use_memo(move || CheckState::from(programs()));
-    rsx! { Card { variant: CardVariant::Elevated,
-        CardHeader { CardTitle { "{kind.label()}" } CardSubtitle { if kind == CodingBackend::Codex { "Codex app-server · isolated stdio" } else { "Claude Agent SDK · ACP adapter · isolated stdio" } } }
-        CardBody { GridAuto {
+    rsx! { Disclosure { boxed: true,
+        summary: rsx! { Cluster { strong { "{kind.label()}" }
+            if enabled { Badge { tone: BadgeTone::Success, "Configured" } } else { Badge { "Not configured" } }
+            Text { tag: HtmlTag::Span, tone: TextTone::Muted, if kind == CodingBackend::Codex { "Codex app-server · isolated stdio" } else { "Claude Agent SDK · ACP adapter · isolated stdio" } }
+        } },
+        Stack { GridAuto {
             Field { label: rsx! { if kind == CodingBackend::Codex { "Codex executable" } else { "Node executable" } }, Input { value: ReadSignal::from(executable), oninput: move |v| executable.set(v), placeholder: "Absolute executable path" } }
             Field { label: rsx! { "Runtime installation directory" }, hint: rsx! { "Contains the executable, libraries and adapter. Do not select your home, project or private state directory." }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute installation directory" } }
             if kind == CodingBackend::ClaudeAgent {
@@ -65,11 +66,10 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
             }
         }
         Checkbox { label: rsx! { "Use program directories" }, checked: ReadSignal::from(programs_on), onchange: move |on: bool| programs.set(on) }
-        Text { tone: TextTone::Muted, "When a thread grants Execute, mounts the program directories chosen in Modes settings read-only, with their programs on the runtime's PATH. Changing them stops a running turn." }
+        Text { tone: TextTone::Muted, "When a thread grants Execute, mounts the program directories chosen in Settings, Commands & git, read-only, with their programs on the runtime's PATH. Changing them stops a running turn." }
         Text { tone: TextTone::Muted, if kind == CodingBackend::Codex { "Requires a provider with the Responses API. Uses the exact API-discovered model you select." } else { "Requires the Anthropic Messages API. Uses API-key authentication through the future broker; subscription login is not offered." } }
         Text { tone: TextTone::Muted, "Experimental · macOS and Linux isolation only · authenticated dispatch and external delegation remain disabled." }
-        }
-        CardFooter {
+        Cluster {
             Button { variant: ButtonVariant::Primary, onclick: move |_| {
                 state.save_settings(|settings| {
                 settings.backends.retain(|b| b.kind != kind);
@@ -77,6 +77,7 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
                 });
             }, if enabled { "Save runtime" } else { "Configure runtime" } }
             if enabled { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { settings.backends.retain(|b| b.kind != kind); }); }, "Disconnect runtime" } }
+        }
         }
     } }
 }

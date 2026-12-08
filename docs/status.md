@@ -87,14 +87,19 @@ Agents (Agents, Schedules); Library (Extensions, Memory, Files & git,
 Downloads); and, at its foot, the gateway's connection state and one Settings
 entry. It lists no conversations, so it never grows, and it collapses to an
 icon rail. There is no application-wide top bar or status bar: each view has
-one title bar with Back/Forward, its name and its own actions. The `/settings`
-page groups connections and services, preferences, and security and setup.
-Agents (`/agents`, formerly Agent modes under Settings) is a page of its own.
-Settings addresses and command-palette entries remain available; child pages
-link back to Settings in their title bar, and the sidebar identifies Settings
-as their current section.
-Appearance still opens a modal over the settings page. Router/SSR tests cover the
-hub, child navigation and history, and preservation of palette destinations.
+one title bar with Back/Forward, its name and its own actions. Settings is an area
+of its own: a pane lists its pages (General; Connections, Messengers and Joshua;
+Commands & git; Security, Import and Get started) beside the one that is open,
+and the sidebar marks Settings as the current section. Gateway opens from the
+sidebar's footer and from General. Agents (`/agents`, formerly Agent modes under
+Settings) is a page of its own with a tab each for profiles, teams and mode
+prompts. Pages list what exists; adding to a list (a provider, a search service,
+a program directory, a git credential) is a form in a dialog, and the provider
+library opens in one. Settings addresses and command-palette entries remain
+available. Appearance still opens a modal over the page it was opened from.
+Router/SSR tests cover the area's pane, child navigation and history, and
+preservation of palette destinations; the dialogs' forms are rendered in tests
+but not yet clicked through in a running app.
 Disposable browser checks verified keyboard navigation, Back/Forward and deep-link
 reloads, direct palette access, theme-dialog focus return and light/dark surfaces,
 and a single-column layout without horizontal overflow at 600px. Native desktop

@@ -16,6 +16,7 @@ mod conversation;
 mod error;
 mod extensions;
 mod files;
+mod forms;
 mod health;
 mod imports;
 mod inbox;

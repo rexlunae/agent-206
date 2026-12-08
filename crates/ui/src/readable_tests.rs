@@ -270,6 +270,7 @@ fn page_paths() -> Vec<String> {
         "/settings/appearance",
         "/agents",
         "/settings",
+        "/settings/tools",
         "/settings/security",
         "/settings/import",
         "/joshua",

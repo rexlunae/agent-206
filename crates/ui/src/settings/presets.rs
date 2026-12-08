@@ -38,16 +38,14 @@ pub(super) fn PresetLibrary() -> Element {
             .in_group(p.group.clone())
         })
         .collect();
-    rsx! { Card { variant: CardVariant::Elevated,
-        CardHeader { CardTitle { "Provider library" } CardSubtitle { "{library.effective().len()} visible presets · stored overrides never change existing accounts" } }
-        CardBody {
+    rsx! { Stack {
+            Text { tone: TextTone::Muted, "{library.effective().len()} visible presets" }
             Checkbox { label: rsx! { "Include bundled providers" }, checked: ReadSignal::from(builtins), onchange: move |include| { state.save_settings(|settings| { settings.provider_presets.include_builtins = include; }); } }
             Cluster {
                 Select { label: name!("Edit provider preset"), value: ReadSignal::from(selected), options, placeholder: "Choose a preset to edit", onchange: move |value| { selected.set(Some(value)); editing.set(true); } }
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| { selected.set(None); generation.set(generation().wrapping_add(1)); editing.set(true); }, "New preset" }
             }
             if editing() { PresetEditor { key: "{editor_key}", initial } }
-        }
     } }
 }
 #[component]

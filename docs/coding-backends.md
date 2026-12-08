@@ -80,7 +80,7 @@ agent206 backend configure codex --executable "$CODEX_BINARY" --runtime-root "$C
 agent206 backend configure claude-agent --executable "$NODE_BINARY" --runtime-root "$CLAUDE_INSTALLATION" --adapter-script "$CLAUDE_ACP_ENTRY"
 ```
 
-A runtime can also be given the program directories chosen in Modes settings
+A runtime can also be given the program directories chosen in Settings, Commands & git
 (Homebrew, toolchains), so the commands it runs can find them. Turn on "Use
 program directories" for that runtime, or add `--program-directories` to
 `backend configure`; it is off by default. The directories are given only when

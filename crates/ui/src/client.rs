@@ -140,6 +140,9 @@ pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
         refresh(state).await;
     });
 }
+/// Sends `command` to the gateway and takes in what it answers. The command
+/// is the app's, not the caller's: it is seen through even when the
+/// component that sent it is gone, as a dialog is once its form is submitted.
 pub(crate) fn dispatch(mut state: State, command: Command) {
     let navigate = matches!(
         command,
@@ -148,7 +151,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateProfileSubagent { .. }
             | Command::StartTeam { .. }
     );
-    spawn(async move {
+    dioxus::core::spawn_forever(async move {
         let mut destination = None;
         let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
         match call(command).await {

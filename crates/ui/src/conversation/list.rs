@@ -114,7 +114,7 @@ fn ConversationPane() -> Element {
     };
     rsx! { aside { class: "a206-list-pane", aria_label: "Conversations",
         div { class: "a206-list-head",
-            strong { "Conversations" }
+            h2 { class: "a206-list-heading", "Conversations" }
             IconButton { icon: IconName::Plus, label: name!("New chat"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: Availability::enabled_when(state.ready()),
                 onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }) }

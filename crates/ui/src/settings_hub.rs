@@ -1,97 +1,93 @@
-//! Settings navigation shared by the hub, sidebar ancestry and command palette.
+//! The Settings area: its pages listed in a pane beside the one that is
+//! open, the way the Chat area lists conversations.
 use crate::{PageFrame, State, route::Route};
 use fc_dioxus::prelude::*;
 
+/// A titled group of settings pages.
 pub(crate) struct SettingsSection {
-    id: &'static str,
     title: &'static str,
-    pub(crate) items: Vec<SettingsItem>,
+    pub(crate) items: Vec<Route>,
 }
 
-pub(crate) struct SettingsItem {
-    pub(crate) route: Route,
-    description: &'static str,
-}
-
+/// The settings pages in their groups, as the pane, the command palette and
+/// the page checks list them. The area's own page, General, comes first in
+/// the pane and is not among them.
 pub(crate) fn sections() -> [SettingsSection; 3] {
     use Route::*;
-    let item = |route, description| SettingsItem { route, description };
     [
         SettingsSection {
-            id: "settings-connections",
             title: "Connections & services",
-            items: vec![
-                item(
-                    Providers {},
-                    "Model providers, available models, web search and coding-agent backends.",
-                ),
-                item(
-                    Messengers {},
-                    "Messaging accounts, delivery and channel bindings.",
-                ),
-                item(Joshua {}, "Manage local and remote model services."),
-                item(
-                    Gateway {},
-                    "Gateway connection, process controls and service health.",
-                ),
-            ],
+            items: vec![Providers {}, Messengers {}, Joshua {}],
         },
         SettingsSection {
-            id: "settings-preferences",
-            title: "Preferences",
-            items: vec![item(
-                Appearance {},
-                "Theme, palette, color scheme and contrast.",
-            )],
+            title: "Agents",
+            items: vec![Tools {}],
         },
         SettingsSection {
-            id: "settings-security",
             title: "Security & setup",
-            items: vec![
-                item(
-                    Security {},
-                    "Vault authentication, credential policies and gateway access.",
-                ),
-                item(
-                    Imports {},
-                    "Preview settings and credential migrations from other tools.",
-                ),
-                item(
-                    Welcome {},
-                    "Review the setup checklist and remaining steps.",
-                ),
-            ],
+            items: vec![Security {}, Imports {}, Welcome {}],
         },
     ]
 }
 
+/// The Settings area's layout: the pane of settings pages, then the page.
 #[component]
-pub(crate) fn Settings() -> Element {
-    let state = use_context::<State>();
-    rsx! { PageFrame { icon: IconName::Settings, title: "Settings",
-        description: "Manage your connections, preferences and security.",
-        for section in sections() {
-            Stack { key: "{section.id}", tag: HtmlTag::Section, aria_labelledby: section.id,
-                h2 { id: section.id, "{section.title}" }
-                GridAuto {
-                    for item in section.items {
-                        Card { key: "{item.route}", CardBody { Stack { gap: StackGap::S2,
-                            if item.route == (Route::Appearance {}) {
-                                Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
-                                    onclick: move |_| { let mut open = state.appearance; open.set(true); },
-                                    Icon { name: item.route.icon(), size: IconSize::Sm } "{item.route.label()}"
-                                }
-                            } else {
-                                LinkButton { variant: ButtonVariant::Ghost, href: item.route.to_string(),
-                                    Icon { name: item.route.icon(), size: IconSize::Sm } "{item.route.label()}"
-                                    Icon { name: IconName::ArrowEnd, size: IconSize::Sm }
-                                }
-                            }
-                            Text { tone: TextTone::Muted, "{item.description}" }
-                        } } }
+pub(crate) fn SettingsArea() -> Element {
+    let shown = use_route::<Route>();
+    let link = |route: Route, label: &'static str| {
+        let current = if route == shown {
+            NavCurrent::Page
+        } else {
+            NavCurrent::No
+        };
+        rsx! { NavLink { key: "{route}", label, href: route.to_string(), current,
+            icon: rsx! { Icon { name: route.icon(), size: IconSize::Sm } },
+        } }
+    };
+    rsx! { div { class: "a206-settings-area",
+        aside { class: "a206-list-pane a206-settings-pane", aria_label: "Settings pages",
+            div { class: "a206-list-head", h2 { class: "a206-list-heading", "Settings" } }
+            div { class: "a206-list-scroll a206-settings-nav",
+                NavList { {link(Route::Settings {}, "General")} }
+                for section in sections() {
+                    div { key: "{section.title}", class: "a206-nav-section",
+                        NavHeading { "{section.title}" }
+                        NavList { for route in section.items { {link(route.clone(), route.label())} } }
                     }
                 }
             }
         }
+        div { class: "a206-chat-main", Outlet::<Route> {} }
+    } }
+}
+
+/// General settings: what applies to this app as a whole, and the way to
+/// the pages that are not settings but are looked for here.
+#[component]
+pub(crate) fn Settings() -> Element {
+    let state = use_context::<State>();
+    rsx! { PageFrame { icon: IconName::Settings, title: "General",
+        description: "How this app looks, and the gateway it is connected to.",
+        GridAuto {
+            Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| { let mut open = state.appearance; open.set(true); },
+                    "Change appearance"
+                }
+            }
+            Shortcut { icon: Route::Gateway {}.icon(), title: "Gateway", note: "The gateway's connection, process and service health.",
+                LinkButton { variant: ButtonVariant::Secondary, href: Route::Gateway {}.to_string(), "Open Gateway" }
+            }
+        }
+    } }
+}
+
+/// One thing General offers: what it is, and the control that opens it.
+#[component]
+fn Shortcut(icon: IconName, title: &'static str, note: &'static str, children: Element) -> Element {
+    rsx! { Card {
+        CardHeader { CardTitle { Cluster { Icon { name: icon, size: IconSize::Sm } "{title}" } } }
+        CardBody { Text { tone: TextTone::Muted, "{note}" } }
+        CardFooter { {children} }
     } }
 }

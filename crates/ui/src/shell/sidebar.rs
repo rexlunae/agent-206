@@ -79,7 +79,7 @@ pub(super) fn Sidebar(palette: Signal<bool>) -> Element {
             }
             NavLink { label: Route::Settings {}.label(), href: Route::Settings {}.to_string(),
                 icon: rsx! { Icon { name: Route::Settings {}.icon(), size: IconSize::Sm } },
-                current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() && route != (Route::Gateway {}) { NavCurrent::Section } else { NavCurrent::No }
+                current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
             }
         }
         SignOut {}

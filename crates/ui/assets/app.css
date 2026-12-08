@@ -131,6 +131,16 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-list-pane { block-size: 100%; display: flex; flex-direction: column; gap: var(--fc-space-2); padding: var(--fc-space-2); overflow: hidden; background: var(--fc-color-bg-subtle); border-inline-end: 1px solid var(--fc-color-border-subtle); }
 .a206-list-head { display: flex; align-items: center; justify-content: space-between; gap: var(--fc-space-2); min-block-size: 2.25rem; padding-inline-start: var(--fc-space-2); }
 .a206-list-scroll { flex: 1; min-block-size: 0; overflow: auto; }
+.a206-settings-area { block-size: 100%; min-block-size: 0; display: flex; }
+.a206-settings-area > .a206-chat-main { flex: 1; }
+.a206-list-heading { margin: 0; font-size: 1rem; font-weight: var(--fc-font-weight-semibold, 600); color: inherit; }
+.a206-settings-pane { --fc-size-target-comfortable: 2.125rem; flex: none; inline-size: 15rem; font-size: .9rem; }
+.a206-settings-nav { display: flex; flex-direction: column; gap: var(--fc-space-3); }
+.a206-page-section { gap: var(--fc-space-3); }
+.a206-page-section + .a206-page-section { margin-block-start: var(--fc-space-4); }
+.a206-page-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fc-space-3); padding-block-end: var(--fc-space-3); border-block-end: 1px solid var(--fc-color-border-subtle); }
+.a206-page-section-lead { flex: 1 1 18rem; min-inline-size: 0; }
+.a206-page-section-title { margin: 0; font-size: 1.05rem; }
 .a206-list-filters { display: flex; flex-wrap: wrap; gap: var(--fc-space-1); }
 .a206-list-title { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .a206-chat-layout { flex: 1; min-block-size: 0; overflow: hidden; }

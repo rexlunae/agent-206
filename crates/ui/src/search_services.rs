@@ -1,12 +1,36 @@
 //! The web search services the native `web_search` tool may query, on the
 //! Connections page: added and removed through the same settings command as
 //! `agent206 search-services`.
-use crate::State;
+use crate::{State, forms::FormDialog};
 use a206_core::web_search::{SearchApi, SearchConfig};
 use fc_dioxus::prelude::*;
 
+/// The configured search services, each removable.
 #[component]
 pub(crate) fn SearchServices() -> Element {
+    let state = use_context::<State>();
+    let services = crate::use_snapshot(|snapshot| snapshot.settings.search_services.clone());
+    rsx! {
+        if services.read().is_empty() {
+            Text { tone: TextTone::Muted, "No search services yet. Without one, the web_search tool has nowhere to send a query." }
+        }
+        for service in services.read().iter() {
+            { let id = service.id; rsx! { Card { key: "{id}",
+                CardHeader { CardTitle { "{service.label}" } CardSubtitle { "{service.base_url}" } }
+                CardBody { Cluster { Badge { "{service.api.label()}" } Badge { "Vault credential: {service.credential}" } } }
+                CardFooter { Button { variant: ButtonVariant::Ghost, onclick: move |_| {
+                    state.save_settings(|settings| {
+                    settings.search_services.retain(|s| s.id != id);
+                    });
+                }, Icon { name: IconName::Trash, size: IconSize::Sm } "Remove search service" } }
+            } } }
+        }
+    }
+}
+
+/// Adding a search service, in a dialog.
+#[component]
+pub(crate) fn AddSearchService(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut api = use_signal(|| None::<String>);
     let mut label = use_signal(String::new);
@@ -15,53 +39,37 @@ pub(crate) fn SearchServices() -> Element {
     let chosen = SearchApi::ALL
         .into_iter()
         .find(|a| Some(a.label()) == api.read().as_deref());
-    let snapshot = state.data.read();
     let ready = chosen.is_some()
         && !label().trim().is_empty()
         && !endpoint().trim().is_empty()
         && !credential().trim().is_empty();
-    rsx! {
-        h2 { "Web search" }
-        Text { tone: TextTone::Muted, "Services the web_search tool sends queries to. A conversation can use one once it has the network grant and permits the tool." }
-        Card {
-            CardHeader { CardTitle { "Add a search service" } CardSubtitle { "The key stays in the vault; the broker sends it only to the endpoint it is bound to." } }
-            CardBody { GridAuto {
-                Field { label: rsx! { "Service" }, Select { label: name!("Search service"), value: ReadSignal::from(api), placeholder: "Choose a service",
-                    options: SearchApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(),
-                    onchange: move |value: String| {
-                        if let Some(chosen) = SearchApi::ALL.into_iter().find(|a| a.label() == value) {
-                            endpoint.set(chosen.default_base_url().to_owned());
-                            if label().trim().is_empty() { label.set(chosen.label().to_owned()); }
-                        }
-                        api.set(Some(value));
-                    }
-                } }
-                Field { label: rsx! { "Name" }, hint: rsx! { "The model picks a service by this name." }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v), placeholder: "A name you recognize" } }
-                Field { label: rsx! { "API endpoint" }, hint: rsx! { "HTTPS or loopback HTTP." }, Input { r#type: InputType::Url, value: ReadSignal::from(endpoint), oninput: move |v| endpoint.set(v), placeholder: "The service's API endpoint" } }
-                Field { label: rsx! { "Vault credential name" }, hint: rsx! { "A reference only. Never paste an API key here." }, Input { value: ReadSignal::from(credential), oninput: move |v| credential.set(v), placeholder: "Saved credential name" } }
-            } }
-            if let Some(chosen) = chosen { CardBody { Text { tone: TextTone::Muted, "{chosen.setup()}" } } }
-            CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
-                let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
-                state.save_settings(|settings| {
+    rsx! { FormDialog { title: "Add a search service", submit: "Save search service", size: DialogSize::Lg, onclose, ready,
+        description: "The key stays in the vault; the broker sends it only to the endpoint it is bound to.",
+        onsubmit: move |_| {
+            let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
+            state.save_settings(|settings| {
                 let mut service = SearchConfig::new(label().trim().to_owned(), chosen, credential().trim().to_owned());
                 service.base_url = endpoint().trim().to_owned();
                 settings.search_services.push(service);
-                });
-            }, "Save search service" } }
+            });
+        },
+        GridAuto {
+            Field { label: rsx! { "Service" }, Select { label: name!("Search service"), value: ReadSignal::from(api), placeholder: "Choose a service",
+                options: SearchApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(),
+                onchange: move |value: String| {
+                    if let Some(chosen) = SearchApi::ALL.into_iter().find(|a| a.label() == value) {
+                        endpoint.set(chosen.default_base_url().to_owned());
+                        if label().trim().is_empty() { label.set(chosen.label().to_owned()); }
+                    }
+                    api.set(Some(value));
+                }
+            } }
+            Field { label: rsx! { "Name" }, hint: rsx! { "The model picks a service by this name." }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v), placeholder: "A name you recognize" } }
+            Field { label: rsx! { "API endpoint" }, hint: rsx! { "HTTPS or loopback HTTP." }, Input { r#type: InputType::Url, value: ReadSignal::from(endpoint), oninput: move |v| endpoint.set(v), placeholder: "The service's API endpoint" } }
+            Field { label: rsx! { "Vault credential name" }, hint: rsx! { "A reference only. Never paste an API key here." }, Input { value: ReadSignal::from(credential), oninput: move |v| credential.set(v), placeholder: "Saved credential name" } }
         }
-        for service in &snapshot.settings.search_services {
-            { let id = service.id; rsx! { Card { key: "{id}",
-                CardHeader { CardTitle { "{service.label}" } CardSubtitle { "{service.base_url}" } }
-                CardBody { Cluster { Badge { "{service.api.label()}" } Badge { "Vault credential: {service.credential}" } } }
-                CardFooter { Button { variant: ButtonVariant::Ghost, onclick: move |_| {
-                    state.save_settings(|settings| {
-                    settings.search_services.retain(|s| s.id != id);
-                    });
-                }, "Remove search service" } }
-            } } }
-        }
-    }
+        if let Some(chosen) = chosen { Text { tone: TextTone::Muted, "{chosen.setup()}" } }
+    } }
 }
 
 #[cfg(test)]

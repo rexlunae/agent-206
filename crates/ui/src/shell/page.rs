@@ -6,26 +6,18 @@ use fc_dioxus::prelude::*;
 
 /// A view's only title bar: history, what the view is, and its actions.
 ///
-/// `parent` names the page this one belongs under, as a link back to it.
 /// `detail` sits after the title, for state such as a badge; `actions` are
 /// the view's own commands at the far end.
 #[component]
 pub(crate) fn PageBar(
     icon: IconName,
     title: String,
-    #[props(default)] parent: Option<Route>,
     #[props(default)] detail: Option<Element>,
     #[props(default)] actions: Option<Element>,
 ) -> Element {
     rsx! { header { class: "a206-bar",
         History {}
         div { class: "a206-bar-lead",
-            if let Some(parent) = parent {
-                nav { class: "a206-bar-parent", aria_label: "Parent page",
-                    LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: parent.to_string(), "{parent.label()}" }
-                    Icon { name: IconName::ChevronEnd, size: IconSize::Sm }
-                }
-            }
             span { class: "a206-bar-icon", Icon { name: icon, size: IconSize::Sm } }
             h1 { class: "a206-bar-title", "{title}" }
             {detail}
@@ -52,18 +44,16 @@ fn History() -> Element {
 }
 
 /// A page: its bar, a line saying what the page is for, and its content.
-/// A settings page names Settings as its parent.
 #[component]
 pub(crate) fn PageFrame(
     icon: IconName,
     title: String,
     description: String,
-    #[props(default)] settings_child: bool,
     #[props(default)] actions: Option<Element>,
     children: Element,
 ) -> Element {
     rsx! { section { class: "a206-page",
-        PageBar { icon, title, parent: settings_child.then_some(Route::Settings {}), actions }
+        PageBar { icon, title, actions }
         div { class: "a206-page-scroll", div { class: "a206-page-inner",
             Text { class: "a206-page-lead", tone: TextTone::Muted, "{description}" }
             {children}

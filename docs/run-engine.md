@@ -280,7 +280,7 @@ background sessions.
   `/usr/bin:/bin`) and `LANG`; a foreground command's stdin is empty.
 - **Program directories** (`exec_tool/programs.rs`). The user lists extra
   directories, such as a Homebrew prefix or a toolchain, in the gateway
-  setting `program_directories` (the Modes settings page or
+  setting `program_directories` (Settings, Commands & git, or
   `agent206 settings --apply`). Saving checks each is an absolute, existing
   directory, not inside gateway state or a hidden credential store, not
   containing the home directory or gateway state, without `:` (it separates
@@ -628,7 +628,7 @@ listing, the result or the conversation. See
 ## Pushing git branches (`git_push`)
 
 `runtime/src/git_remote.rs` offers `git_push` in conversations with a project
-once the user has set at least one git credential (Settings, Git credentials,
+once the user has set at least one git credential (Settings, Commands & git,
 or `git_credentials` in `settings --apply`). Each entry names a forge origin
 (`https://host[:port]`), the username the forge expects with a token
 (`x-access-token` for GitHub, `oauth2` for GitLab, or the account name) and a

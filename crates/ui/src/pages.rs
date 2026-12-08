@@ -221,7 +221,7 @@ pub(crate) fn Documents() -> Element {
 }
 #[component]
 pub(crate) fn Security() -> Element {
-    rsx! { PageFrame { icon: IconName::Lock, title: "Security", description: "Manage vault authentication and gateway access.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Lock, title: "Security", description: "Manage vault authentication and gateway access.",
         GridAuto {
             Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
             Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
@@ -252,7 +252,7 @@ pub(crate) fn Joshua() -> Element {
     let mut remote = use_signal(String::new);
     let mut service_status =
         use_signal(|| "Check status to inspect the managed process.".to_owned());
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models locally or over SSH.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models locally or over SSH.",
         Card { CardHeader { CardTitle { "Managed inference" } } CardBody { GridAuto {
             Field { label: rsx! { "Connection name" }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
             Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
@@ -277,7 +277,7 @@ pub(crate) fn Gateway() -> Element {
     let state = use_context::<State>();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Terminal, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
