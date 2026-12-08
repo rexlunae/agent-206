@@ -1474,9 +1474,11 @@ async fn calls_that_do_not_fit_in_storage_are_settled_and_the_run_goes_on() {
         (0..n)
             .map(|_| {
                 // The margin leaves the first batch room for the rest of the
-                // stored state, such as bundled extension manifests, and for
-                // the reasoning the next round may stream.
+                // stored state, such as bundled extension manifests and
+                // settings that grow by a field now and then, and for the
+                // reasoning the next round may stream.
                 let margin = 9 * 1024
+                    + 64
                     + a206_runtime::provider::MAX_REASONING_TEXT
                         / a206_runtime::tool_calls::MAX_CALLS;
                 let filler = "a".repeat(a206_runtime::tool_calls::MAX_ARGUMENTS - margin);
