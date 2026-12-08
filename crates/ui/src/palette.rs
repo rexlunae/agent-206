@@ -395,12 +395,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for page in Route::navigation().into_iter().flatten().chain([
+        let navigation = Route::navigation()
+            .into_iter()
+            .flat_map(|section| section.items);
+        for page in navigation.chain([
+            Route::Settings {},
             Route::Providers {},
             Route::Messengers {},
             Route::Joshua {},
             Route::Gateway {},
-            Route::Prompts {},
             Route::Security {},
             Route::Imports {},
             Route::Welcome {},

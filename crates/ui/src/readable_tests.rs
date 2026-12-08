@@ -116,13 +116,24 @@ fn Root() -> Element {
     }
 }
 
-fn render(path: &str, page: Page) -> String {
+/// The page at `path`. `details` opens the details pane beside a
+/// conversation, which is closed until asked for.
+fn render(path: &str, page: Page, details: bool) -> String {
     crate::route::tests::configured();
     let mut dom = VirtualDom::new(Root);
     dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     dom.provide_root_context(page);
     dom.rebuild_in_place();
+    if details
+        && let Some(details) = crate::state::provided::<crate::conversation::DetailsOpen>(&dom)
+    {
+        dom.in_scope(ScopeId::ROOT, || {
+            let mut open = details.0;
+            open.set(true);
+        });
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+    }
     dioxus_ssr::render(&dom)
 }
 
@@ -214,13 +225,9 @@ fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Val
     serde_json::from_str(&text).unwrap()
 }
 
-#[test]
-fn every_page_is_readable_in_light_and_dark() {
-    let chrome = chrome();
-    let dir = std::env::temp_dir().join(format!("a206-readable-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (snapshot, chat) = snapshot();
-    let mut paths: Vec<String> = [
+/// Every page that needs no conversation id.
+fn page_paths() -> Vec<String> {
+    [
         "/",
         "/conversations",
         "/projects",
@@ -236,7 +243,8 @@ fn every_page_is_readable_in_light_and_dark() {
         "/memory",
         "/schedules",
         "/settings/appearance",
-        "/settings/modes",
+        "/agents",
+        "/settings",
         "/settings/security",
         "/settings/import",
         "/joshua",
@@ -246,7 +254,16 @@ fn every_page_is_readable_in_light_and_dark() {
     ]
     .into_iter()
     .map(String::from)
-    .collect();
+    .collect()
+}
+
+#[test]
+fn every_page_is_readable_in_light_and_dark() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-readable-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let mut paths = page_paths();
     paths.push(format!("/conversations/{chat}"));
     // A conversation with no messages yet shows its welcome and commands.
     paths.push(format!("/conversations/{}", snapshot.threads[1].id));
@@ -260,6 +277,8 @@ fn every_page_is_readable_in_light_and_dark() {
                     theme,
                     design: Design::Helix,
                 },
+                // Measured open, so the pane's text is checked as well.
+                true,
             );
             let name = format!("{}-{scheme}", path.trim_matches('/').replace('/', "-"));
             let result = measure(&chrome, &document(&body), &dir, &name);
@@ -307,6 +326,7 @@ fn every_design_is_readable_in_light_and_dark() {
                         theme,
                         design: *design,
                     },
+                    true,
                 );
                 let name = format!(
                     "{}-{}-{scheme}",
@@ -335,4 +355,61 @@ fn every_design_is_readable_in_light_and_dark() {
         dir.display(),
         failures.join("\n")
     );
+}
+
+/// Writes every page, in light and dark, as a self-contained HTML file in the
+/// directory named by `A206_CAPTURE_DIR`, for reviewing layout changes by eye
+/// in a browser. `A206_CAPTURE_DESIGN` names a design other than Helix. Not a
+/// check: run it with `cargo test -p a206-ui capture_every_page -- --ignored`.
+#[test]
+#[ignore = "writes pages for review; needs A206_CAPTURE_DIR"]
+fn capture_every_page() {
+    let out = PathBuf::from(
+        std::env::var_os("A206_CAPTURE_DIR").expect("set A206_CAPTURE_DIR to a directory"),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let design = std::env::var("A206_CAPTURE_DESIGN")
+        .ok()
+        .and_then(|name| Design::ALL.iter().copied().find(|d| d.as_str() == name))
+        .unwrap_or(Design::Helix);
+    let (snapshot, chat) = snapshot();
+    let mut paths = page_paths();
+    paths.push(format!("/conversations/{chat}"));
+    paths.push(format!("/conversations/{}", snapshot.threads[1].id));
+    paths.push(format!(
+        "/conversations/{chat}?split={}",
+        snapshot.threads[1].id
+    ));
+    // The open conversation is captured again with its details pane open.
+    let open = format!("/conversations/{chat}");
+    let pages = paths
+        .iter()
+        .map(|path| (path, false))
+        .chain([(&open, true)]);
+    for (path, details) in pages {
+        for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let body = render(
+                path,
+                Page {
+                    snapshot: snapshot.clone(),
+                    theme,
+                    design,
+                },
+                details,
+            );
+            let name = match path.trim_matches('/') {
+                "" => "home".to_string(),
+                other => other
+                    .replace(&chat.to_string(), "chat")
+                    .replace(&snapshot.threads[1].id.to_string(), "empty")
+                    .replace(['/', '?', '='], "-"),
+            };
+            let name = if details {
+                format!("{name}-details")
+            } else {
+                name
+            };
+            std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();
+        }
+    }
 }

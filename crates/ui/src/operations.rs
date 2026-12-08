@@ -89,7 +89,6 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
     let page = |body: Element| {
         rsx! { PageFrame {
             icon: IconName::Check,
-            kicker: "Projects",
             title: "Work board",
             description: "Connect project outcomes to assigned agent work, track blockers, and see the project's delegation tree.",
             {body}

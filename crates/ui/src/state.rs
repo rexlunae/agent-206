@@ -149,3 +149,13 @@ pub(crate) fn gateway_stand_in() -> bool {
 pub(crate) fn gateway_stand_in() -> bool {
     false
 }
+/// The context of type `T` that a component of `dom` provides, for a test to
+/// read or change what a page shares below the root, such as the shell's
+/// state.
+#[cfg(test)]
+pub(crate) fn provided<T: Clone + 'static>(dom: &VirtualDom) -> Option<T> {
+    (0..10_000)
+        .map(ScopeId)
+        .filter(|scope| dom.get_scope(*scope).is_some())
+        .find_map(|scope| dom.in_scope(scope, try_consume_context::<T>))
+}

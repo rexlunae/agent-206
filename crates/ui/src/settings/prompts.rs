@@ -1,4 +1,4 @@
-//! The Agent modes page: mode prompts, profiles, teams, command programs
+//! The Agents page: mode prompts, profiles, teams, command programs
 //! and git credentials.
 use crate::{PageFrame, State};
 use a206_core::Mode;
@@ -7,7 +7,7 @@ use fc_dioxus::prelude::*;
 #[component]
 pub(crate) fn Prompts() -> Element {
     let state = use_context::<State>();
-    rsx! { PageFrame { icon: IconName::Edit, kicker: "Settings", title: "Agent modes", description: "Prompts guide behavior. Tool permissions are enforced separately at the gateway.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Edit, title: "Agents", description: "Mode prompts, agent profiles and teams. Prompts guide behavior; tool permissions are enforced separately at the gateway.",
         for mode in Mode::ALL { PromptEditor { key: "{mode.label()}", mode, initial: state.data.read().settings.prompts.iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() } }
         crate::profiles::AgentProfilesCard {}
         crate::teams::AgentTeamsCard {}

@@ -150,9 +150,8 @@ pub(crate) fn Memory(project: Option<Uuid>) -> Element {
 
     rsx! {
         PageFrame {
-            icon: IconName::File,
-            kicker: "Workspace",
-            title: "Project memory",
+            icon: IconName::Bookmark,
+            title: "Memory",
             description: "Search and read project notes, or append a new note. Memory stays in the selected project and is never added to a conversation automatically.",
             ProjectPicker { project }
             if project.is_some() && !project_exists {

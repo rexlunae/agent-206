@@ -6,16 +6,13 @@ use crate::pages::Gateway;
 use crate::{
     PageFrame, Shell,
     activity::Activity,
-    conversation::Workspace as Chat,
+    conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
     imports::Imports,
     inbox::Inbox,
     memory::Memory,
     messengers::Messengers,
     operations::Work,
-    pages::{
-        Conversations, Documents, Downloads, Extensions, Joshua, Overview as Workspace, Projects,
-        Security,
-    },
+    pages::{Documents, Downloads, Extensions, Joshua, Overview as Workspace, Projects, Security},
     running::Running,
     schedules::Schedules,
     settings::{Appearance, Prompts, Providers},
@@ -30,6 +27,8 @@ pub(crate) enum Route {
     #[layout(Shell)]
     #[route("/")]
     Workspace {},
+    /// The Chat area lists every conversation beside the one that is open.
+    #[layout(ChatArea)]
     #[route("/conversations")]
     Conversations {},
     /// `message` asks the first column to show one message, for example a
@@ -40,6 +39,7 @@ pub(crate) enum Route {
         split: Option<Columns>,
         message: Option<Uuid>,
     },
+    #[end_layout]
     #[route("/projects")]
     Projects {},
     #[route("/work?:project")]
@@ -68,7 +68,7 @@ pub(crate) enum Route {
     Settings {},
     #[route("/settings/appearance")]
     Appearance {},
-    #[route("/settings/modes")]
+    #[route("/agents")]
     Prompts {},
     #[route("/settings/security")]
     Security {},
@@ -105,50 +105,73 @@ impl Route {
             Self::Providers {} => IconName::Link,
             Self::Messengers {} => IconName::Send,
             Self::Downloads {} => IconName::Download,
-            Self::Extensions {} => IconName::Plus,
+            Self::Extensions {} => IconName::Code,
             Self::Documents {} => IconName::File,
-            Self::Memory { .. } => IconName::File,
-            Self::Schedules {} => IconName::Clock,
+            Self::Memory { .. } => IconName::Bookmark,
+            Self::Schedules {} => IconName::Calendar,
             Self::Settings {} | Self::Appearance {} => IconName::Settings,
-            Self::Prompts {} => IconName::Edit,
+            Self::Prompts {} => IconName::User,
             Self::Security {} => IconName::Lock,
             Self::Imports {} => IconName::Download,
-            Self::Joshua {} | Self::Gateway {} => IconName::Terminal,
+            Self::Joshua {} => IconName::Terminal,
+            Self::Gateway {} => IconName::Globe,
             Self::Welcome {} => IconName::Check,
         }
     }
-    /// The sidebar's page groups. Settings children stay in the page and palette.
-    pub(crate) fn navigation() -> [Vec<Self>; 3] {
-        [
-            vec![
-                Self::Workspace {},
-                Self::Projects {},
-                Self::Work { project: None },
-                Self::Conversations {},
-                Self::Running {},
-                Self::Inbox {},
-                Self::Activity {},
-            ],
-            vec![
-                Self::Documents {},
-                Self::Memory { project: None },
-                Self::Downloads {},
-                Self::Schedules {},
-                Self::Extensions {},
-            ],
-            vec![Self::Settings {}],
+    /// The sidebar's pages in their groups, following the spec's model:
+    /// what needs the user first, then the work, who does it, and what they
+    /// use. Settings and its pages stay in the sidebar's footer and the hub.
+    pub(crate) fn navigation() -> Vec<NavSection> {
+        let section = |heading, items| NavSection { heading, items };
+        vec![
+            section(
+                None,
+                vec![Self::Workspace {}, Self::Conversations {}, Self::Inbox {}],
+            ),
+            section(
+                Some("Work"),
+                vec![
+                    Self::Projects {},
+                    Self::Work { project: None },
+                    Self::Running {},
+                    Self::Activity {},
+                ],
+            ),
+            section(Some("Agents"), vec![Self::Prompts {}, Self::Schedules {}]),
+            section(
+                Some("Library"),
+                vec![
+                    Self::Extensions {},
+                    Self::Memory { project: None },
+                    Self::Documents {},
+                    Self::Downloads {},
+                ],
+            ),
         ]
+    }
+    /// How a sidebar link to this page relates to the page being `shown`:
+    /// the page itself, or the area it is part of.
+    pub(crate) fn current_for(&self, shown: &Self) -> NavCurrent {
+        match (self, shown) {
+            (Self::Conversations {}, Self::Chat { .. }) => NavCurrent::Section,
+            _ if self.is_current(shown) => NavCurrent::Page,
+            _ => NavCurrent::No,
+        }
     }
     /// Keep individual settings pages discoverable without crowding the sidebar.
     pub(crate) fn pages() -> impl Iterator<Item = Self> {
-        Self::navigation().into_iter().flatten().chain(
-            crate::settings_hub::sections()
-                .into_iter()
-                .flat_map(|section| section.items)
-                .map(|item| item.route)
-                // Appearance is a palette action that opens the shell dialog.
-                .filter(|route| *route != Self::Appearance {}),
-        )
+        Self::navigation()
+            .into_iter()
+            .flat_map(|section| section.items)
+            .chain([Self::Settings {}])
+            .chain(
+                crate::settings_hub::sections()
+                    .into_iter()
+                    .flat_map(|section| section.items)
+                    .map(|item| item.route)
+                    // Appearance is a palette action that opens the shell dialog.
+                    .filter(|route| *route != Self::Appearance {}),
+            )
     }
     pub(crate) fn is_settings(&self) -> bool {
         *self == Self::Settings {}
@@ -159,24 +182,24 @@ impl Route {
     }
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Workspace {} => "Workspace",
+            Self::Workspace {} => "Home",
             Self::Chat { .. } => "Conversation",
-            Self::Conversations {} => "Conversations",
+            Self::Conversations {} => "Chat",
             Self::Projects {} => "Projects",
             Self::Work { .. } => "Work board",
             Self::Activity {} => "Activity",
-            Self::Running {} => "Running work",
-            Self::Inbox {} => "Waiting on you",
+            Self::Running {} => "Running",
+            Self::Inbox {} => "Inbox",
             Self::Providers {} => "Connections",
             Self::Messengers {} => "Messengers",
             Self::Downloads {} => "Downloads",
             Self::Extensions {} => "Extensions",
-            Self::Documents {} => "Documents & git",
-            Self::Memory { .. } => "Project memory",
+            Self::Documents {} => "Files & git",
+            Self::Memory { .. } => "Memory",
             Self::Schedules {} => "Schedules",
             Self::Settings {} => "Settings",
             Self::Appearance {} => "Appearance",
-            Self::Prompts {} => "Agent modes",
+            Self::Prompts {} => "Agents",
             Self::Security {} => "Security",
             Self::Imports {} => "Import",
             Self::Joshua {} => "Joshua",
@@ -185,6 +208,12 @@ impl Route {
             Self::NotFound { .. } => "Page not found",
         }
     }
+}
+
+/// A group of sidebar pages; the first group has no heading.
+pub(crate) struct NavSection {
+    pub(crate) heading: Option<&'static str>,
+    pub(crate) items: Vec<Route>,
 }
 
 /// Conversations open beside the first, in order. In an address they are
@@ -241,8 +270,8 @@ impl std::str::FromStr for Columns {
 #[component]
 fn NotFound(segments: Vec<String>) -> Element {
     rsx! {
-        PageFrame { icon: IconName::Help, kicker: "Navigation", title: "Page not found.", description: "This address does not point to an Agent 206 page.",
-            LinkButton { href: Route::Workspace {}.to_string(), variant: ButtonVariant::Primary, "Return to workspace" }
+        PageFrame { icon: IconName::Help, title: "Page not found", description: "This address does not point to an Agent 206 page.",
+            LinkButton { href: Route::Workspace {}.to_string(), variant: ButtonVariant::Primary, "Return to Home" }
         }
     }
 }
@@ -252,6 +281,9 @@ pub(crate) mod tests {
     use super::*;
     use dioxus::history::{History, MemoryHistory};
     use std::rc::Rc;
+
+    /// A settings page's link back to Settings, in its title bar.
+    const PARENT_LINK: &str = "aria-label=\"Parent page\"";
 
     #[test]
     fn settings_pages_exclude_the_appearance_dialog_and_cover_every_section() {
@@ -334,7 +366,7 @@ pub(crate) mod tests {
         assert!(
             Route::navigation()
                 .into_iter()
-                .flatten()
+                .flat_map(|section| section.items)
                 .any(|route| route == Route::Memory { project: None })
         );
         let routes = [
@@ -358,7 +390,7 @@ pub(crate) mod tests {
             history.current_route(),
             format!("/memory?project={project}")
         );
-        assert!(html.contains("<h1>Project memory</h1>"));
+        assert!(html.contains(">Memory</h1>"));
         assert!(html.contains("never added to a conversation automatically"));
     }
 
@@ -369,7 +401,7 @@ pub(crate) mod tests {
         let (dom, history) = app_at(&path);
         let html = dioxus_ssr::render(&dom);
         assert_eq!(history.current_route(), path);
-        assert!(html.contains("<h1>Work board</h1>"));
+        assert!(html.contains(">Work board</h1>"));
         assert!(html.contains("Create a project to organize work"));
     }
 
@@ -399,12 +431,78 @@ pub(crate) mod tests {
         (dom, history)
     }
 
+    /// The app at `path`, showing `snapshot` as if the gateway had sent it.
+    fn app_showing(path: &str, snapshot: a206_core::Snapshot) -> String {
+        configured();
+        let mut dom = VirtualDom::new(crate::App);
+        dom.provide_root_context(
+            Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>
+        );
+        dom.provide_root_context(crate::Preloaded(snapshot));
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn every_view_has_one_title_bar_and_the_sidebar_lists_no_conversations() {
+        let threads: Vec<_> = (0..30)
+            .map(|_| a206_core::Thread::new(Uuid::new_v4().to_string(), a206_core::Mode::Chat))
+            .collect();
+        let open = threads[7].clone();
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = threads.clone();
+        let chat = format!("/conversations/{}", open.id);
+        let split = format!("{chat}?split={}", threads[3].id);
+        for path in [
+            "/",
+            "/conversations",
+            &chat,
+            &split,
+            "/projects",
+            "/settings",
+            "/gateway",
+        ] {
+            let html = app_showing(path, snapshot.clone());
+            assert_eq!(html.matches("class=\"a206-bar\"").count(), 1, "{path}");
+            assert_eq!(html.matches("<h1").count(), 1, "{path}");
+            // However many conversations there are, the sidebar stays the
+            // same list of areas.
+            let sidebar = html
+                .split("aria-label=\"Workspace navigation\"")
+                .nth(1)
+                .unwrap()
+                .split("</nav>")
+                .next()
+                .unwrap();
+            assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
+            assert_eq!(sidebar.matches("<li").count(), 15, "{path}: {sidebar}");
+        }
+        // The Chat area lists them instead, beside the open conversation,
+        // whose title is the bar's.
+        let html = app_showing(&chat, snapshot);
+        let list = html
+            .split("aria-label=\"Conversations\"")
+            .nth(1)
+            .unwrap()
+            .split("</aside>")
+            .next()
+            .unwrap();
+        for thread in &threads {
+            assert!(
+                list.contains(&thread.title),
+                "{} is not listed",
+                thread.title
+            );
+        }
+        assert!(html.contains(&format!(">{}</h1>", open.title)), "{html}");
+    }
+
     #[test]
     fn import_deep_link_offers_the_review_action() {
         let (dom, history) = app_at("/settings/import");
         let html = dioxus_ssr::render(&dom);
         assert_eq!(history.current_route(), "/settings/import");
-        assert!(html.contains("<h1>Import</h1>"));
+        assert!(html.contains(">Import</h1>"));
         assert!(html.contains("Preview import"));
         assert!(html.contains("Settings directory"));
         assert!(html.contains("Import source tool"));
@@ -416,8 +514,8 @@ pub(crate) mod tests {
     fn shared_router_renders_initial_page_and_back_forward_history() {
         let (mut dom, history) = app_at("/connections");
         let initial = dioxus_ssr::render(&dom);
-        assert!(initial.contains("<h1>Connections</h1>"));
-        assert!(initial.contains("All settings"));
+        assert!(initial.contains(">Connections</h1>"));
+        assert!(initial.contains(PARENT_LINK));
         assert!(initial.contains("href=\"/settings\" aria-current=\"true\""));
         let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
         dom.in_scope(ScopeId::ROOT, || {
@@ -425,15 +523,15 @@ pub(crate) mod tests {
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/projects");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Projects</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/connections");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Connections</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Connections</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_forward());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/projects");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Projects</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
         // The shell remains mounted: existing navigation history survives another page.
         dom.in_scope(ScopeId::ROOT, || {
             router.push(Route::Appearance {});
@@ -441,7 +539,7 @@ pub(crate) mod tests {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("<dialog") && html.contains("Close appearance"));
-        assert!(!html.contains("<h1>Appearance</h1>"));
+        assert!(!html.contains(">Appearance</h1>"));
         assert!(history.can_go_back());
         assert!(!history.can_go_forward());
     }
@@ -450,12 +548,8 @@ pub(crate) mod tests {
     fn settings_hub_replaces_sidebar_controls_and_preserves_child_history() {
         let (mut dom, history) = app_at("/settings");
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("<h1>Settings</h1>"));
-        for title in [
-            "Connections & services",
-            "Agents & appearance",
-            "Security & setup",
-        ] {
+        assert!(html.contains(">Settings</h1>"));
+        for title in ["Connections & services", "Preferences", "Security & setup"] {
             assert!(
                 html.replace("&amp;", "&")
                     .replace("&#38;", "&")
@@ -473,12 +567,17 @@ pub(crate) mod tests {
             .next()
             .unwrap();
         assert_eq!(sidebar.matches("href=\"/settings\"").count(), 1);
+        // The gateway's status sits beside Settings, where its page opens from.
+        assert_eq!(sidebar.matches("href=\"/gateway\"").count(), 1);
+        assert!(
+            html.matches("href=\"/gateway\"").count() > 1,
+            "missing hub link"
+        );
+        assert!("/gateway".parse::<Route>().unwrap().is_settings());
         for path in [
             "/connections",
             "/messengers",
             "/joshua",
-            "/gateway",
-            "/settings/modes",
             "/settings/security",
             "/settings/import",
             "/welcome",
@@ -497,16 +596,16 @@ pub(crate) mod tests {
         assert!(html.contains("aria-haspopup=\"dialog\""));
         let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
         dom.in_scope(ScopeId::ROOT, || {
-            router.push(Route::Prompts {});
+            router.push(Route::Security {});
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         let child = dioxus_ssr::render(&dom);
-        assert!(child.contains("<h1>Agent modes</h1>") && child.contains("All settings"));
+        assert!(child.contains(">Security</h1>") && child.contains(PARENT_LINK));
         assert!(child.contains("href=\"/settings\" aria-current=\"true\""));
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/settings");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Settings</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Settings</h1>"));
         assert!(!Route::Projects {}.is_settings());
     }
 
@@ -516,8 +615,8 @@ pub(crate) mod tests {
         let html = dioxus_ssr::render(&dom);
 
         assert_eq!(history.current_route(), "/welcome");
-        assert!(html.contains("<h1>Set up Agent 206.</h1>"));
-        assert!(html.contains("All settings"));
+        assert!(html.contains(">Get started</h1>"));
+        assert!(html.contains(PARENT_LINK));
         assert!(html.contains("href=\"/settings\""));
     }
 
@@ -529,8 +628,8 @@ pub(crate) mod tests {
         assert!(!html.contains("Conversation unavailable"));
         let (dom, _) = app_at("/conversations/invalid");
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("Page not found."));
-        assert!(html.contains("Return to workspace"));
+        assert!(html.contains(">Page not found</h1>"));
+        assert!(html.contains("Return to Home"));
     }
 
     #[test]
@@ -545,7 +644,7 @@ pub(crate) mod tests {
             "/browser".parse::<Route>().unwrap(),
             Route::NotFound { .. }
         ));
-        assert!(html.contains("Page not found.") && html.contains("Return to workspace"));
+        assert!(html.contains(">Page not found</h1>") && html.contains("Return to Home"));
         assert!(!html.contains("<iframe") && !html.contains("Preview URL"));
     }
 
@@ -607,14 +706,14 @@ pub(crate) mod tests {
             .block_on(dom.wait_for_work());
         dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("Choose your gateway."));
+        assert!(html.contains(">Choose your gateway</h1>"));
         assert!(html.contains("This computer"));
         assert!(html.contains("A remote gateway over SSH"));
         assert!(html.contains("value=\"local\" checked"), "{html}");
         assert!(html.contains("Use this computer"));
         // A configured client may leave setup without changing its gateway.
         assert!(html.contains("Keep current gateway"));
-        assert!(!html.contains("All settings"), "{html}");
+        assert!(!html.contains(PARENT_LINK), "{html}");
     }
 
     /// What a [`render_page`] test renders.

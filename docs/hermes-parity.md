@@ -45,7 +45,7 @@ Reviewed 2026-12-03 against the [Hermes Agent feature overview](https://hermes-a
 | Prompt caching | Not implemented as an application feature | Provider-side behavior is not presented as a control or guarantee. |
 | OpenAI-compatible API server | Not implemented | The gateway exposes its versioned command API, not a public OpenAI-compatible inference endpoint. |
 | ACP/IDE integration | Official ACP v1 agent adapter bound to a user-selected existing thread; optional isolated Codex and Claude Agent ACP clients | `agent206 acp THREAD_UUID` exposes session, text prompt and cancellation over stdio. The adapter cannot install MCP servers or accept non-text prompts, and does not bypass gateway policy. |
-| Personality and customization | Editable mode prompts, per-thread modes, project `SOUL.md` instructions and shared future-css themes | Agent modes and Appearance. Hermes-specific personality packs and user-importable skins are not bundled. |
+| Personality and customization | Editable mode prompts, per-thread modes, project `SOUL.md` instructions and shared future-css themes | Agents and Appearance. Hermes-specific personality packs and user-importable skins are not bundled. |
 | Plugins | Versioned WASM extension ABI, reviewed installation/proposals, typed panels, grants and scheduled triggers | Extensions. Third-party registry discovery and signing are not implemented. |
 
 ## Practical coverage summary

@@ -12,7 +12,7 @@ pub(crate) fn Providers() -> Element {
     // One connection editor is open at a time.
     let editing = use_signal(|| None::<Uuid>);
     let providers = state.data.read().settings.providers.clone();
-    rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.", settings_child: true,
         NewConnection {}
         for provider in providers {
             ProviderCard { key: "{provider.id}", provider, editing }

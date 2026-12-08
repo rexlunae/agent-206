@@ -138,7 +138,7 @@ fn NewWorkItem(
         CardBody {
             h3 { "Add work item" }
             if profiles.profiles.is_empty() && teams.teams.is_empty() {
-                Text { tone: TextTone::Muted, "You can create unassigned items now. Create agent profiles and teams in Agent modes to delegate work." }
+                Text { tone: TextTone::Muted, "You can create unassigned items now. Create agent profiles and teams in Agents to delegate work." }
             }
             GridAuto {
                 Field {

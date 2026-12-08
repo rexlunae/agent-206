@@ -69,7 +69,7 @@ pub(crate) use client::{PROFILE, SETUP_ERROR, TARGET, connect};
 pub(crate) use client::{call, control_gateway, dispatch, refresh};
 use fc_dioxus::prelude::*;
 use route::Route;
-pub(crate) use shell::{PageFrame, PageIcon, Shell};
+pub(crate) use shell::{PageBar, PageFrame, Shell};
 #[cfg(test)]
 pub(crate) use state::Preloaded;
 pub(crate) use state::{
@@ -169,11 +169,10 @@ mod surface_theme_tests {
     #[test]
     fn workspace_chrome_is_painted_from_theme_tokens() {
         for selector in [
-            ".a206-topbar",
             ".a206-sidebar",
-            ".a206-chat-header",
-            ".a206-statusbar",
-            ".a206-sidebar .a206-nav-active, .a206-sidebar .fc-btn[aria-pressed=\"true\"]",
+            ".a206-bar",
+            ".a206-list-pane",
+            ".a206-pane-title",
         ] {
             let block = rule(APP_CSS, selector);
             let values = values(&block);

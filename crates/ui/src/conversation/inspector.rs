@@ -15,7 +15,7 @@ pub(super) use facts::ThreadFacts;
 pub(super) fn Inspector(thread: Thread) -> Element {
     let models = use_snapshot(|snapshot| snapshot.models().cloned().collect::<Vec<_>>());
     let id = thread.id;
-    rsx! { Stack { tag: HtmlTag::Aside, class: "a206-inspector", aria_label: "Conversation details",
+    rsx! { Stack { tag: HtmlTag::Aside, class: "a206-inspector", id: "conversation-details", aria_label: "Conversation details",
         h3 { "Conversation details" }
         ThreadFacts { thread: thread.clone() }
         BackendControls { thread: thread.clone() }

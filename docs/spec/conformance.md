@@ -96,7 +96,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-043 | Missing | |
 | AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
 | AGT-050 | Partial | A team coordinator may only spawn member profiles; nothing else routes |
-| AGT-051 | Partial | Teams are shown with members in the Agent Modes page |
+| AGT-051 | Partial | Teams are shown with members in the Agents page |
 | AGT-052 | Missing | |
 | AGT-053 | Partial | The user assigns work items to any profile or team |
 | AGT-060 | Missing | Memory is project-wide only |

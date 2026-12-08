@@ -38,11 +38,11 @@ pub(crate) fn sections() -> [SettingsSection; 3] {
         },
         SettingsSection {
             id: "settings-preferences",
-            title: "Agents & appearance",
-            items: vec![
-                item(Prompts {}, "Edit mode prompts and delegated-work limits."),
-                item(Appearance {}, "Theme, palette, color scheme and contrast."),
-            ],
+            title: "Preferences",
+            items: vec![item(
+                Appearance {},
+                "Theme, palette, color scheme and contrast.",
+            )],
         },
         SettingsSection {
             id: "settings-security",
@@ -68,14 +68,14 @@ pub(crate) fn sections() -> [SettingsSection; 3] {
 #[component]
 pub(crate) fn Settings() -> Element {
     let state = use_context::<State>();
-    rsx! { PageFrame { icon: IconName::Settings, kicker: "Workspace", title: "Settings",
+    rsx! { PageFrame { icon: IconName::Settings, title: "Settings",
         description: "Manage your connections, preferences and security.",
         for section in sections() {
-            section { key: "{section.id}", class: "a206-stack", aria_labelledby: section.id,
+            Stack { key: "{section.id}", tag: HtmlTag::Section, aria_labelledby: section.id,
                 h2 { id: section.id, "{section.title}" }
-                div { class: "a206-grid",
+                GridAuto {
                     for item in section.items {
-                        Card { key: "{item.route}", CardBody { div { class: "a206-stack",
+                        Card { key: "{item.route}", CardBody { Stack { gap: StackGap::S2,
                             if item.route == (Route::Appearance {}) {
                                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
                                     onclick: move |_| { let mut open = state.appearance; open.set(true); },
@@ -87,7 +87,7 @@ pub(crate) fn Settings() -> Element {
                                     Icon { name: IconName::ArrowEnd, size: IconSize::Sm }
                                 }
                             }
-                            p { class: "a206-muted", "{item.description}" }
+                            Text { tone: TextTone::Muted, "{item.description}" }
                         } } }
                     }
                 }
