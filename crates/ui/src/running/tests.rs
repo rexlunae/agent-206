@@ -202,15 +202,15 @@ fn what_waits_on_the_user_and_scheduled_runs_are_listed() {
         html.contains(&job.name) && html.contains(&format!("In {}", idle.title)),
         "{html}"
     );
-    // A long destination title cannot take the job name's room: the name is the
-    // row's link, and the destination is clamped under it with its full text kept.
+    // The name is the row's link, and the destination sits under it whole, never
+    // clamped: hover on a stretched link cannot reach a tooltip on the text below.
     assert!(
         html.contains(&format!(">{}</a>", job.name)),
         "the job's name is the row's link: {html}"
     );
     assert!(
         html.contains(&format!(
-            "class=\"fc-list__supporting\" data-fc-truncated=\"true\" title=\"In {}\"",
+            "class=\"fc-list__supporting\">In {}</span>",
             idle.title
         )),
         "{html}"
