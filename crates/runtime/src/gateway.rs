@@ -852,6 +852,7 @@ impl Gateway {
                 | Command::AgentProfiles
                 | Command::AgentTeams
                 | Command::Agents
+                | Command::Agent { .. }
                 | Command::PreviewImport { .. }
                 | Command::PreviewSourceImport { .. }
                 | Command::ReadSkill { .. }
@@ -2059,6 +2060,7 @@ impl Gateway {
             Command::AgentProfiles => Ok(Reply::AgentProfiles(self.agent_profiles().await?)),
             Command::AgentTeams => Ok(Reply::AgentTeams(self.agent_teams().await?)),
             Command::Agents => Ok(Reply::Agents(self.agents().await?)),
+            Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,
                 expected_digest,

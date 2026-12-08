@@ -30,6 +30,10 @@ impl Gateway {
         let root = self.state_dir(a206_core::agents::DIRECTORY)?;
         Ok(tokio::task::spawn_blocking(move || crate::agents::load(&root)).await??)
     }
+    pub(super) async fn agent(&self, id: String) -> Result<a206_core::Agent> {
+        let root = self.state_dir(a206_core::agents::DIRECTORY)?;
+        Ok(tokio::task::spawn_blocking(move || crate::agents::find(&root, &id)).await??)
+    }
     pub(super) async fn save_agent(
         &self,
         draft: a206_core::AgentDraft,

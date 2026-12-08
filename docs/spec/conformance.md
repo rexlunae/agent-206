@@ -76,7 +76,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
-| AGT-005 | Partial | Typed `Agents`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
 | AGT-007 | Missing | |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |

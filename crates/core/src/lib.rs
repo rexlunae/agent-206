@@ -19,7 +19,7 @@ pub mod ssh_host;
 pub mod teams;
 pub mod tools;
 pub mod web_search;
-pub use agents::{Agent, AgentDraft, AgentModel, Agents, Function};
+pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function};
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
@@ -1555,9 +1555,13 @@ pub enum Command {
     AgentProfiles,
     /// The agent teams in the gateway's team directory.
     AgentTeams,
-    /// The agents in the gateway's `agents` directory, with the files that
-    /// could not be used (AGT-003).
+    /// The agents in the gateway's `agents` directory, summarized, with the
+    /// files that could not be used (AGT-003).
     Agents,
+    /// One agent's full definition and digest.
+    Agent {
+        id: String,
+    },
     /// Create or update an agent file. `expected_digest` is absent only for a
     /// new agent and names the version the user opened otherwise; a stale
     /// one fails with a conflict (AGT-005). Disabling an agent is an update.
@@ -1746,6 +1750,7 @@ impl Command {
             Self::AgentProfiles => "agent_profiles",
             Self::AgentTeams => "agent_teams",
             Self::Agents => "agents",
+            Self::Agent { .. } => "agent",
             Self::SaveAgent { .. } => "save_agent",
             Self::DeleteAgent { .. } => "delete_agent",
             Self::SaveAgentProfile { .. } => "save_agent_profile",
@@ -1788,6 +1793,7 @@ pub enum Reply {
     AgentProfiles(AgentProfiles),
     AgentTeams(AgentTeams),
     Agents(Agents),
+    Agent(Box<Agent>),
     ImportPreview(Box<imports::Review>),
     ImportApplied(Box<imports::Applied>),
     Skill(SkillText),

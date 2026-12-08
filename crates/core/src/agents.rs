@@ -29,7 +29,8 @@ pub const MAX_SKILLS: usize = 32;
 pub const MAX_ACCEPTS_FROM: usize = 32;
 /// Most models its helpers may use.
 pub const MAX_HELPER_MODELS: usize = 32;
-/// Longest skill, gateway, model or connection name it lists, in bytes.
+/// Longest skill, gateway or connection name it lists, in bytes. Model
+/// names take the catalog's bound, [`crate::providers::MAX_MODEL_ID`].
 pub const MAX_LISTED_NAME: usize = 128;
 /// The most tickets an agent may work at once.
 pub const MAX_ACTIVE: u8 = 16;
@@ -174,16 +175,42 @@ impl Agent {
     }
 }
 
+/// What a listing shows of one agent; the full definition, with its long
+/// text, is read one agent at a time, so a listing stays one small reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub id: String,
+    pub name: String,
+    pub function: Function,
+    pub avatar: Option<String>,
+    pub disabled: bool,
+    /// SHA-256 of the file, hex encoded.
+    pub digest: String,
+}
+impl From<&Agent> for AgentSummary {
+    fn from(agent: &Agent) -> Self {
+        let d = &agent.definition;
+        Self {
+            id: d.id.clone(),
+            name: d.name.clone(),
+            function: d.function,
+            avatar: d.avatar.clone(),
+            disabled: d.disabled,
+            digest: agent.digest.clone(),
+        }
+    }
+}
+
 /// Every agent the gateway could read, and every file it could not (AGT-003).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agents {
     /// In ID order.
-    pub agents: Vec<Agent>,
+    pub agents: Vec<AgentSummary>,
     pub problems: Vec<ProfileProblem>,
 }
 impl Agents {
-    pub fn get(&self, id: &str) -> Option<&Agent> {
-        self.agents.iter().find(|a| a.id() == id)
+    pub fn get(&self, id: &str) -> Option<&AgentSummary> {
+        self.agents.iter().find(|a| a.id == id)
     }
 }
 

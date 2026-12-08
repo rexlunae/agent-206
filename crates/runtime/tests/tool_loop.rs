@@ -3227,8 +3227,12 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         })
     };
     assert_eq!(save(draft.clone(), None).await, Reply::Ok);
-    let saved = list().await.agents.remove(0);
+    let listed = list().await.agents.remove(0);
+    let Reply::Agent(saved) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
     assert_eq!(saved.definition, draft);
+    assert_eq!(listed.digest, saved.digest);
     // A stale or missing digest conflicts; the current one updates.
     let mut disabled = draft.clone();
     disabled.disabled = true;
@@ -3242,7 +3246,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         Reply::Ok
     );
     let updated = list().await.agents.remove(0);
-    assert!(updated.definition.disabled);
+    assert!(updated.disabled);
     // A capability outside the function's ceiling is refused with its reason.
     let mut wider = disabled;
     wider.capabilities = Some([Capability::Execute].into());

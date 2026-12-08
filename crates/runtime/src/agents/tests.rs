@@ -161,7 +161,7 @@ fn an_agent_file_refuses_what_it_cannot_use() {
         AgentError::Parse(_)
     ));
     assert!(matches!(
-        refused(&format!("model = \"{}\"", "m".repeat(MAX_LISTED_NAME + 1))),
+        refused(&format!("model = \"{}\"", "m".repeat(MAX_MODEL_ID + 1))),
         AgentError::Model
     ));
     assert!(matches!(
@@ -194,7 +194,7 @@ fn agents_are_saved_behind_the_digest_the_user_opened() {
         AgentError::File(ProfileError::Conflict)
     ));
     // Saving reads back what it wrote.
-    assert_eq!(load(&dir).unwrap().agents, std::slice::from_ref(&updated));
+    assert_eq!(load(&dir).unwrap().agents, [AgentSummary::from(&updated)]);
     // An invalid draft writes nothing.
     let mut bad = draft("other");
     bad.max_active = 0;
@@ -234,26 +234,24 @@ fn one_unusable_agent_file_does_not_hide_the_rest() {
     assert!(load(&state.path().join("none")).unwrap().agents.is_empty());
 }
 
-#[test]
-fn an_agent_with_every_field_at_its_limit_round_trips() {
-    let state = tempfile::tempdir().unwrap();
-    let dir = state.path().join(a206_core::agents::DIRECTORY);
+/// A draft named `id` with every field at its limit.
+fn full(id: &str) -> AgentDraft {
     let name = |prefix: &str, i: usize, len: usize| {
         let base = format!("{prefix}{i}-");
         format!("{base}{}", "x".repeat(len - base.len()))
     };
-    let mut full = draft("full");
+    let mut full = draft(id);
     full.name = "n".repeat(MAX_NAME);
     full.role = "r".repeat(MAX_ROLE);
     full.personality = Some("p".repeat(MAX_PERSONALITY));
     full.instructions = "i".repeat(MAX_INSTRUCTIONS);
     full.model = Some(AgentModel {
-        model: "m".repeat(MAX_LISTED_NAME),
+        model: "m".repeat(MAX_MODEL_ID),
         connection: Some("c".repeat(MAX_LISTED_NAME)),
     });
     full.helper_models = (0..MAX_HELPER_MODELS)
         .map(|i| AgentModel {
-            model: name("m", i, MAX_LISTED_NAME),
+            model: name("m", i, MAX_MODEL_ID),
             connection: Some("c".repeat(MAX_LISTED_NAME)),
         })
         .collect();
@@ -266,8 +264,33 @@ fn an_agent_with_every_field_at_its_limit_round_trips() {
         .map(|i| name("g", i, MAX_LISTED_NAME))
         .collect();
     full.avatar = Some("v".repeat(MAX_AVATAR));
+    full
+}
+
+#[test]
+fn an_agent_with_every_field_at_its_limit_round_trips() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join(a206_core::agents::DIRECTORY);
+    let full = full("full");
     let saved = save(&dir, full.clone(), None).unwrap();
     assert_eq!(saved.definition, full);
     assert_eq!(find(&dir, "full").unwrap(), saved);
     delete(&dir, "full", &saved.digest).unwrap();
+}
+
+#[test]
+fn the_largest_directory_lists_in_one_frame_and_each_agent_reads_in_one() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join(a206_core::agents::DIRECTORY);
+    for i in 0..MAX_AGENTS {
+        save(&dir, full(&format!("{}{i}", "a".repeat(60))), None).unwrap();
+    }
+    let listed = load(&dir).unwrap();
+    assert_eq!(listed.agents.len(), MAX_AGENTS);
+    a206_protocol::encode(&a206_core::Reply::Agents(listed.clone())).unwrap();
+    for summary in &listed.agents {
+        let agent = find(&dir, &summary.id).unwrap();
+        assert_eq!(agent.digest, summary.digest);
+        a206_protocol::encode(&a206_core::Reply::Agent(Box::new(agent))).unwrap();
+    }
 }

@@ -5,13 +5,14 @@
 //! unusable file reported beside the agents that can be used.
 use crate::agent_profiles::{self, ProfileError, Source};
 use a206_core::{
-    Agent, AgentDraft, AgentModel, Agents, Capability, ErrorKind, Function,
+    Agent, AgentDraft, AgentModel, AgentSummary, Agents, Capability, ErrorKind, Function,
     agents::{
         MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_FILE, MAX_HELPER_MODELS,
         MAX_INSTRUCTIONS, MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS, MAX_ROLE,
         MAX_ROUTES, MAX_SKILLS,
     },
     profiles::valid_id,
+    providers::MAX_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -45,7 +46,7 @@ pub enum AgentError {
     #[error("an agent cannot route to or review itself")]
     Itself,
     #[error(
-        "a model needs a name of at most {MAX_LISTED_NAME} bytes, and `connection` names which connection lists it"
+        "a model needs a name of at most {MAX_MODEL_ID} bytes, and `connection` (at most {MAX_LISTED_NAME} bytes) names which connection lists it"
     )]
     Model,
     #[error("`max_active` must be 1–{MAX_ACTIVE}")]
@@ -139,8 +140,13 @@ struct File {
 /// Every agent in `dir`, by ID, with the files that could not be used. A
 /// missing directory holds no agents.
 pub fn load(dir: &Path) -> Result<Agents, AgentError> {
-    let (agents, problems) =
-        agent_profiles::load_dir(dir, MAX_FILE, MAX_AGENTS, "Additional agent files", parse)?;
+    let (agents, problems) = agent_profiles::load_dir(
+        dir,
+        MAX_FILE,
+        MAX_AGENTS,
+        "Additional agent files",
+        |source| parse(source).map(|agent| AgentSummary::from(&agent)),
+    )?;
     Ok(Agents { agents, problems })
 }
 
@@ -245,11 +251,14 @@ fn list(
     Ok(names)
 }
 
-/// A model by its name and connection label, each at most
-/// [`MAX_LISTED_NAME`] bytes.
+/// A model by its name, at most the catalog's [`MAX_MODEL_ID`] bytes, and
+/// its connection label, at most [`MAX_LISTED_NAME`].
 fn model_named(model: String, connection: Option<String>) -> Result<AgentModel, AgentError> {
-    let long = |name: &str| name.len() > MAX_LISTED_NAME;
-    if long(&model) || connection.as_deref().is_some_and(long) {
+    if model.len() > MAX_MODEL_ID
+        || connection
+            .as_deref()
+            .is_some_and(|c| c.len() > MAX_LISTED_NAME)
+    {
         return Err(AgentError::Model);
     }
     Ok(AgentModel { model, connection })
