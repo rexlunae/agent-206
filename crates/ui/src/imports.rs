@@ -45,6 +45,42 @@ async fn finish_application(
     Ok(value)
 }
 
+/// The parts of an import, shown one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Source,
+    Choose,
+    Done,
+}
+impl Part {
+    const ALL: [Part; 3] = [Self::Source, Self::Choose, Self::Done];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Source => "Source",
+            Self::Choose => "Choose what to add",
+            Self::Done => "Import",
+        }
+    }
+    /// How this part stands, given whether a review exists and how applying it went.
+    fn state(self, reviewed: bool, outcome: Option<bool>) -> StepState {
+        match (self, outcome) {
+            (Self::Done, Some(false)) => StepState::Failed,
+            (Self::Done, Some(true)) | (Self::Choose, Some(_)) => StepState::Complete,
+            (Self::Source, _) if reviewed => StepState::Complete,
+            _ => StepState::Upcoming,
+        }
+    }
+    /// Whether this part can be opened: a source can always be chosen again,
+    /// and the review once there is one.
+    fn reachable(self, reviewed: bool, outcome: Option<bool>) -> bool {
+        match self {
+            Self::Source => true,
+            Self::Choose => reviewed,
+            Self::Done => outcome.is_some(),
+        }
+    }
+}
+
 #[component]
 pub(crate) fn Imports() -> Element {
     let mut source = use_signal(String::new);
@@ -52,39 +88,94 @@ pub(crate) fn Imports() -> Element {
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut busy = use_signal(|| false);
     let mut tool = use_signal(|| Tool::RustyClaw);
+    let mut at = use_signal(|| Part::Source);
+    // How applying the current review went: nothing yet, confirmed or refused.
+    let mut outcome = use_signal(|| None::<bool>);
     let tool_value = use_memo(move || Some(tool().label().to_owned()));
+    let shown = at();
+    let has_review = review.read().is_some();
+    let choose = use_callback(move |part: Part| at.set(part));
+    let mut forget = move || {
+        review.set(None);
+        failure.set(None);
+        outcome.set(None);
+    };
     rsx! { PageFrame { icon: IconName::Download, title: "Import", description: "Review settings from another installation before adding them.",
         Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { "Source settings" } CardSubtitle { "The path is on the gateway host, including when you connect remotely." } }
-            CardBody {
-                Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: Availability::enabled_when(!busy()), options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); review.set(None); failure.set(None); } } }
-                Field { label: rsx! { "Settings directory" }, hint: rsx! { {source_hint(tool())} },
-                    Input { value: ReadSignal::from(source), availability: Availability::enabled_when(!busy()), placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); review.set(None); failure.set(None); } }
+            CardHeader { CardTitle { "Import settings" } }
+            CardBody { Stack {
+                Steps { label: name!("Import steps"),
+                    for part in Part::ALL {
+                        ImportStep { key: "{part:?}", part, current: part == shown, state: part.state(has_review, outcome()),
+                            reachable: part.reachable(has_review, outcome()), onchoose: choose }
+                    }
+                }
+                if shown == Part::Source {
+                    CardSubtitle { "The path is on the gateway host, including when you connect remotely." }
+                    Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: Availability::enabled_when(!busy()), options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); forget(); } } }
+                    Field { label: rsx! { "Settings directory" }, hint: rsx! { {source_hint(tool())} },
+                        Input { value: ReadSignal::from(source), availability: Availability::enabled_when(!busy()), placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); forget(); } }
+                    }
+                    if let Some(report) = failure() { ErrorNotice { report, title: "Import preview unavailable".to_string() } }
+                }
+                // The review stays mounted while the source is shown again, so
+                // what was ticked is still ticked on the way back.
+                if let Some(value) = review() {
+                    div { hidden: shown == Part::Source,
+                        ReviewPanel { key: "{value.id}", review: value, outcome, onsettled: move |_| at.set(Part::Done) }
+                    }
+                }
+            } }
+            if shown == Part::Source {
+                // The gateway validates its own host's path syntax. A web/TUI/
+                // desktop client must not apply its platform's filesystem rules.
+                CardFooter {
+                    if has_review {
+                        Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(Part::Choose), "Back to the review" }
+                    }
+                    Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy() || source().trim().is_empty())), onclick: move |_| {
+                        busy.set(true); forget();
+                        let source = source();
+                        let tool = tool();
+                        spawn(async move {
+                            let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
+                            match call(command).await.and_then(|reply| reviewed(reply, tool)) {
+                                Ok(result) => { review.set(Some(result)); at.set(Part::Choose); }
+                                Err(error) => failure.set(Some(error)),
+                            }
+                            busy.set(false);
+                        });
+                    }, if busy() { "Reading source…" } else { "Preview import" } }
                 }
             }
-            // The gateway validates its own host's path syntax. A web/TUI/
-            // desktop client must not apply its platform's filesystem rules.
-            CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy() || source().trim().is_empty())), onclick: move |_| {
-                busy.set(true); failure.set(None); review.set(None);
-                let source = source();
-                let tool = tool();
-                spawn(async move {
-                    let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
-                    match call(command).await.and_then(|reply| reviewed(reply, tool)) {
-                        Ok(result) => review.set(Some(result)), Err(error) => failure.set(Some(error)),
-                    }
-                    busy.set(false);
-                });
-            }, if busy() { "Reading source…" } else { "Preview import" } } }
         }
-        if let Some(report) = failure() { ErrorNotice { report, title: "Import preview unavailable".to_string() } }
-        if let Some(value) = review() { ReviewPanel { key: "{value.id}", review: value } }
-        Alert { title: rsx! { "Credentials and other tools" }, "This screen imports selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
+        Disclosure { summary: rsx! { "What import leaves out" }, hint: rsx! { "Credentials, vaults and other tools" }, boxed: true,
+            p { "This screen imports selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
+        }
     } }
 }
 
+/// One part in the list of import steps.
 #[component]
-fn ReviewPanel(review: Review) -> Element {
+fn ImportStep(
+    part: Part,
+    current: bool,
+    state: StepState,
+    reachable: bool,
+    onchoose: Callback<Part>,
+) -> Element {
+    let choose = use_callback(move |()| onchoose.call(part));
+    rsx! { Step { state, current,
+    action: if reachable { StepAction::Button(choose) } else { StepAction::None },
+    "{part.title()}" } }
+}
+
+#[component]
+fn ReviewPanel(
+    review: Review,
+    outcome: Signal<Option<bool>>,
+    onsettled: EventHandler<()>,
+) -> Element {
     let state = use_context::<crate::State>();
     let selection = use_signal(Selection::default);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -95,52 +186,56 @@ fn ReviewPanel(review: Review) -> Element {
     let review_id = review.id;
     let enabled = !busy() && !attempted();
     let valid = selection().valid_for(preview);
-    rsx! { Card {
-        CardHeader { CardTitle { "Review import" } CardSubtitle { "{preview.source.display()}" } }
-        CardBody { Stack {
-            p { "Choose each item to add. Existing accounts are kept. Messenger entries stay disabled and require a new vault credential before connecting." }
-            Text { tone: TextTone::Muted, "Source labels, model text and credential references are omitted. Custom provider labels are generated. Providers have no credential reference; edit them on Connections before authenticated use." }
-            Disclosure { summary: rsx! { "Source and review record" },
-                p { "Source tool: {preview.tool.label()}" }
-                p { "Configuration SHA-256: {preview.config_sha256.as_deref().unwrap_or(\"No configuration file\")}" }
-                p { "Target settings revision: {review.settings_revision}" }
-                p { "The gateway rereads the source and checks this revision before applying. A changed source or target requires a new preview." }
+    rsx! { Stack {
+        Cluster { Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Review import" } Text { tone: TextTone::Muted, utilities: vec![Utility::BreakAnywhere], "{preview.source.display()}" } }
+        p { "Choose each item to add. Existing accounts are kept. Messenger entries stay disabled and require a new vault credential before connecting." }
+        Text { tone: TextTone::Muted, "Source labels, model text and credential references are omitted. Custom provider labels are generated. Providers have no credential reference; edit them on Connections before authenticated use." }
+        Disclosure { summary: rsx! { "Source and review record" },
+            p { "Source tool: {preview.tool.label()}" }
+            p { "Configuration SHA-256: {preview.config_sha256.as_deref().unwrap_or(\"No configuration file\")}" }
+            p { "Target settings revision: {review.settings_revision}" }
+            p { "The gateway rereads the source and checks this revision before applying. A changed source or target requires a new preview." }
+        }
+        h3 { "Providers ({preview.providers.len()})" }
+        if preview.providers.is_empty() { Text { tone: TextTone::Muted, "No provider settings found." } }
+        for (index, provider) in preview.providers.iter().enumerate() {
+            ProviderRow { key: "provider-{index}", provider: provider.clone(), index, selection, enabled }
+        }
+        h3 { "Messengers ({preview.messengers.len()})" }
+        if preview.messengers.is_empty() { Text { tone: TextTone::Muted, "No messenger settings found." } }
+        for (index, messenger) in preview.messengers.iter().enumerate() {
+            MessengerRow { key: "messenger-{index}", messenger: messenger.clone(), index, selection, enabled }
+        }
+        if preview.vault.is_some() { Alert { title: rsx! { "Vault left unchanged" }, "An encrypted vault was found. Review it separately on Security or with `agent206 vault import`. This settings selection does not copy or unlock it." } }
+        if !preview.inactive.is_empty() || !preview.unsupported.is_empty() {
+            Disclosure { summary: rsx! { "Other data left behind" },
+                for item in &preview.inactive { p { "{inactive_label(item.category)}: {item.count}" } }
+                for item in &preview.unsupported { p { "{unsupported_label(*item)}" } }
             }
-            h3 { "Providers ({preview.providers.len()})" }
-            if preview.providers.is_empty() { Text { tone: TextTone::Muted, "No provider settings found." } }
-            for (index, provider) in preview.providers.iter().enumerate() {
-                ProviderRow { key: "provider-{index}", provider: provider.clone(), index, selection, enabled }
-            }
-            h3 { "Messengers ({preview.messengers.len()})" }
-            if preview.messengers.is_empty() { Text { tone: TextTone::Muted, "No messenger settings found." } }
-            for (index, messenger) in preview.messengers.iter().enumerate() {
-                MessengerRow { key: "messenger-{index}", messenger: messenger.clone(), index, selection, enabled }
-            }
-            if preview.vault.is_some() { Alert { title: rsx! { "Vault left unchanged" }, "An encrypted vault was found. Review it separately on Security or with `agent206 vault import`. This settings selection does not copy or unlock it." } }
-            if !preview.inactive.is_empty() || !preview.unsupported.is_empty() {
-                Disclosure { summary: rsx! { "Other data left behind" },
-                    for item in &preview.inactive { p { "{inactive_label(item.category)}: {item.count}" } }
-                    for item in &preview.unsupported { p { "{unsupported_label(*item)}" } }
-                }
-            }
-            if let Some(report) = failure() { ErrorNotice { report, title: "Import not confirmed".to_string() } p { "Preview the source again before retrying." } }
-            if let Some(applied) = result() {
-                Alert { title: rsx! { "Settings imported" }, "Providers added: {applied.receipt.providers_added.len()}. Disabled messengers added: {applied.receipt.messengers_added.len()}. The vault was not changed." }
-                if let Some(report) = applied.receipt_error { ErrorNotice { report, title: "Settings saved; import receipt failed".to_string() } }
-                else { Text { tone: TextTone::Muted, "Receipt: imports/{applied.receipt.id}.toml on the gateway host." } }
-            }
-        } }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled && valid), onclick: move |_| {
-            busy.set(true); attempted.set(true); failure.set(None);
-            let chosen = selection();
-            spawn(async move {
-                let response = call(Command::ApplyImport { review: review_id, selection: chosen }).await;
-                match finish_application(response, crate::refresh(state)).await {
-                    Ok(value) => result.set(Some(value)), Err(error) => failure.set(Some(error)),
-                }
-                busy.set(false);
-            });
-        }, if busy() { "Applying…" } else { "Import selected settings" } } }
+        }
+        if let Some(report) = failure() { ErrorNotice { report, title: "Import not confirmed".to_string() } p { "Preview the source again before retrying." } }
+        if let Some(applied) = result() {
+            Alert { tone: AlertTone::Success, title: rsx! { "Settings imported" }, "Providers added: {applied.receipt.providers_added.len()}. Disabled messengers added: {applied.receipt.messengers_added.len()}. The vault was not changed." }
+            if let Some(report) = applied.receipt_error { ErrorNotice { report, title: "Settings saved; import receipt failed".to_string() } }
+            else { Text { tone: TextTone::Muted, "Receipt: imports/{applied.receipt.id}.toml on the gateway host." } }
+        }
+        if !attempted() {
+            Cluster { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled && valid), onclick: move |_| {
+                busy.set(true); attempted.set(true); failure.set(None);
+                let chosen = selection();
+                spawn(async move {
+                    let response = call(Command::ApplyImport { review: review_id, selection: chosen }).await;
+                    match finish_application(response, crate::refresh(state)).await {
+                        Ok(value) => { result.set(Some(value)); outcome.set(Some(true)); }
+                        Err(error) => { failure.set(Some(error)); outcome.set(Some(false)); }
+                    }
+                    busy.set(false);
+                    onsettled.call(());
+                });
+            }, "Import selected settings" } }
+        } else if busy() {
+            Text { tone: TextTone::Muted, role: "status", "Applying…" }
+        }
     } }
 }
 
@@ -258,6 +353,25 @@ fn unsupported_label(item: Unsupported) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn import_steps_follow_the_review_and_its_outcome() {
+        use fc_dioxus::prelude::StepState;
+        // Before a preview, only the source can be opened.
+        assert_eq!(Part::Source.state(false, None), StepState::Upcoming);
+        assert!(Part::Source.reachable(false, None));
+        assert!(!Part::Choose.reachable(false, None));
+        assert!(!Part::Done.reachable(false, None));
+        // A preview finishes the source and opens the choice.
+        assert_eq!(Part::Source.state(true, None), StepState::Complete);
+        assert_eq!(Part::Choose.state(true, None), StepState::Upcoming);
+        assert!(Part::Choose.reachable(true, None));
+        // Applying finishes the choice; a refusal marks the import step.
+        assert_eq!(Part::Choose.state(true, Some(false)), StepState::Complete);
+        assert_eq!(Part::Done.state(true, Some(false)), StepState::Failed);
+        assert_eq!(Part::Done.state(true, Some(true)), StepState::Complete);
+        assert!(Part::Done.reachable(true, Some(true)));
+    }
+
     #[test]
     fn unexpected_replies_preserve_failure_instead_of_claiming_an_import() {
         assert_eq!(
