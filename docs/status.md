@@ -100,10 +100,13 @@ a program directory, a git credential) is a form in a dialog, and the provider
 library opens in one. Get started is a step flow: the setup steps are listed in
 order beside the one on screen (its state, what it needs and a link to finish it,
 with Back and Next), and it opens on the first step not yet done; the vault card,
-optional extras and other ways to set up are folded below it. Import is a step
-flow too: the source, then choosing what to add from the gateway's review, then
-the import's outcome; the source can be changed again without losing what was
-ticked, and what import leaves out is folded below. Settings addresses and command-palette entries remain
+optional extras and other ways to set up are folded below it. Choosing a gateway
+is a step flow too: where it runs, then for SSH the address, verifying an unknown
+host's key and connecting, each check moving on to the step it settles; the setup
+screen is covered by the readable-text test in every design. So is Import: the
+source, then choosing what to add from the gateway's review, then the import's
+outcome; the source can be changed again without losing what was ticked, and
+what import leaves out is folded below. Settings addresses and command-palette entries remain
 available. Appearance still opens a modal over the page it was opened from.
 Router/SSR tests cover the area's pane, child navigation and history, and
 preservation of palette destinations; the dialogs' forms are rendered in tests
