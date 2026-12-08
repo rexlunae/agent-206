@@ -60,6 +60,8 @@ pub(crate) enum Route {
     Memory { project: Option<Uuid> },
     #[route("/schedules")]
     Schedules {},
+    /// Where this page lived as "Agent modes"; saved links still open it.
+    #[redirect("/settings/modes", || Route::Prompts {})]
     #[route("/agents")]
     Prompts {},
     #[route("/gateway")]
@@ -498,6 +500,87 @@ pub(crate) mod tests {
         assert!(!html.contains(pane), "{html}");
     }
 
+    /// A conversation as the shell shows it: with drafts and a details pane
+    /// that starts closed.
+    #[component]
+    fn Conversing(id: Uuid) -> Element {
+        use_context_provider(crate::conversation::Drafts::new);
+        let details = crate::conversation::Details::use_new();
+        use_context_provider(|| details);
+        rsx! { Chat { id, split: None::<Columns>, message: None::<Uuid> } }
+    }
+
+    #[test]
+    fn opening_and_closing_details_keeps_an_answer_being_typed() {
+        let mut thread = a206_core::Thread::new("Asked".to_string(), a206_core::Mode::Chat);
+        thread.prompts = vec![a206_core::UserPrompt {
+            id: Uuid::new_v4(),
+            call: "call".to_string(),
+            question: "Which branch should this go to?".to_string(),
+            choices: Vec::new(),
+            other: true,
+            requested_at: 1,
+        }];
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        let pane = "id=\"conversation-details\"";
+        page.type_into(
+            "fc-input--autosize !a206-compose-input",
+            "The release branch",
+        );
+        page.written();
+
+        page.click_named("Conversation details");
+        assert!(page.html().contains(pane), "the details opened");
+        page.click_named("Conversation details");
+        assert!(!page.html().contains(pane), "the details closed");
+        // The conversation was there throughout: none of it was written again.
+        let written = page.written();
+        assert!(
+            !written.iter().any(|text| text.contains("Which branch")),
+            "the conversation was built again: {written:?}"
+        );
+
+        // The answer is still in its field, so it is what gets sent. An empty
+        // field would be refused here, before anything is sent.
+        page.click("fc-btn--primary !fc-btn--icon !fc-btn--sm");
+        let html = page.html();
+        assert!(!html.contains("an answer cannot be empty"), "{html}");
+        assert!(
+            html.contains("snapshot stands in for the gateway"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn opening_every_section_builds_none_of_them_again() {
+        let thread = a206_core::Thread::new("Limits".to_string(), a206_core::Mode::Chat);
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        page.click_named("Conversation details");
+        page.written();
+        // What the run limits editor writes when it is built.
+        let limits = |written: &[String]| written.iter().any(|text| text.contains("Saved here:"));
+
+        page.click_named("Open every section");
+        assert!(page.html().contains("Save limits"));
+        assert!(limits(&page.written()), "opening a section builds it");
+        // Closed and opened again, in bulk, each section is the one it was:
+        // a limit being edited is still in its field.
+        page.click_named("Close every section");
+        assert!(page.html().contains("Save limits"), "a built section stays");
+        page.click_named("Open every section");
+        let written = page.written();
+        assert!(
+            !limits(&written),
+            "run limits were built again: {written:?}"
+        );
+    }
+
     #[test]
     fn every_view_has_one_title_bar_and_the_sidebar_lists_no_conversations() {
         let threads: Vec<_> = (0..30)
@@ -554,6 +637,19 @@ pub(crate) mod tests {
             );
         }
         assert!(html.contains(&format!(">{}</h1>", open.title)), "{html}");
+    }
+
+    /// The Agents page was "Agent modes" at `/settings/modes`. A link saved
+    /// then still opens it, at the address it has now.
+    #[test]
+    fn the_old_agent_modes_address_opens_the_agents_page() {
+        for path in ["/agents", "/settings/modes"] {
+            let (dom, history) = app_at(path);
+            let html = dioxus_ssr::render(&dom);
+            assert_eq!(history.current_route(), "/agents", "{path}");
+            assert!(html.contains(">Agents</h1>"), "{path}: {html}");
+            assert!(!html.contains("Page not found"), "{path}");
+        }
     }
 
     #[test]
@@ -825,6 +921,260 @@ pub(crate) mod tests {
         dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    /// A page a test can click and type in, as a desktop host would: it keeps
+    /// the attributes each element was given, finds an element by them, and
+    /// sends it the event. A test's snapshot stands in for the gateway, so
+    /// every command the page sends is refused at once.
+    pub(crate) struct Live {
+        dom: VirtualDom,
+        /// The attributes of each element in the document.
+        elements:
+            std::collections::BTreeMap<usize, std::collections::BTreeMap<&'static str, String>>,
+        /// The node each node is inside, so what leaves with a removed node
+        /// is forgotten with it.
+        inside: std::collections::BTreeMap<usize, usize>,
+        /// The nodes the edits have made and not placed yet.
+        stack: Vec<usize>,
+        written: Vec<String>,
+    }
+    impl Live {
+        /// `page` mounted under a router and loaded state showing `snapshot`.
+        pub(crate) fn page(
+            snapshot: a206_core::Snapshot,
+            page: impl Fn() -> Element + 'static,
+        ) -> Self {
+            use dioxus::history::{History, MemoryHistory};
+            use std::rc::Rc;
+            fn app() -> Element {
+                rsx! { Router::<PageRoute> {} }
+            }
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let mut dom = VirtualDom::new(app);
+            dom.provide_root_context(snapshot.clone());
+            dom.provide_root_context(crate::Preloaded(snapshot));
+            dom.provide_root_context(PageUnderTest(Rc::new(page)));
+            dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+            let mut live = Self {
+                elements: std::collections::BTreeMap::new(),
+                inside: std::collections::BTreeMap::new(),
+                stack: Vec::new(),
+                written: Vec::new(),
+                dom: VirtualDom::new(app),
+            };
+            let first = dom.rebuild_to_vec();
+            live.record(&first.edits);
+            live.dom = dom;
+            live.settle();
+            live
+        }
+        /// A node the edits made: an id is used again once its node is gone.
+        fn made(&mut self, id: usize) {
+            self.elements.remove(&id);
+            self.inside.remove(&id);
+            self.stack.push(id);
+        }
+        /// Take the newest `count` nodes off the stack and put them in `inside`.
+        fn place(&mut self, count: usize, inside: Option<usize>) {
+            let from = self.stack.len().saturating_sub(count);
+            for id in self.stack.split_off(from) {
+                match inside {
+                    Some(inside) => self.inside.insert(id, inside),
+                    None => self.inside.remove(&id),
+                };
+            }
+        }
+        /// Forget `id` and everything inside it.
+        fn gone(&mut self, id: usize) {
+            let within = |mut node: usize, inside: &std::collections::BTreeMap<usize, usize>| {
+                // A chain is as long as the document is deep.
+                for _ in 0..inside.len() {
+                    match inside.get(&node) {
+                        Some(outer) if *outer == id => return true,
+                        Some(outer) => node = *outer,
+                        None => return false,
+                    }
+                }
+                false
+            };
+            let leaving: Vec<usize> = self
+                .inside
+                .keys()
+                .copied()
+                .filter(|node| within(*node, &self.inside))
+                .chain([id])
+                .collect();
+            for node in leaving {
+                self.elements.remove(&node);
+                self.inside.remove(&node);
+            }
+        }
+        /// Follow the edits a host would apply, far enough to know which
+        /// elements are in the document and what attributes they have.
+        fn record(&mut self, edits: &[dioxus::core::Mutation]) {
+            use dioxus::core::{AttributeValue, Mutation};
+            for edit in edits {
+                match edit {
+                    Mutation::LoadTemplate { id, .. } | Mutation::CreatePlaceholder { id } => {
+                        self.made(id.0);
+                    }
+                    Mutation::CreateTextNode { value, id } => {
+                        self.made(id.0);
+                        self.written.push(value.clone());
+                    }
+                    Mutation::SetText { value, .. } => self.written.push(value.clone()),
+                    Mutation::PushRoot { id } => self.stack.push(id.0),
+                    // A node inside a template belongs to the template's root,
+                    // which is on top while the template is filled in.
+                    Mutation::AssignId { id, .. } => {
+                        self.elements.remove(&id.0);
+                        match self.stack.last() {
+                            Some(root) => self.inside.insert(id.0, *root),
+                            None => self.inside.remove(&id.0),
+                        };
+                    }
+                    Mutation::AppendChildren { id, m } => self.place(*m, Some(id.0)),
+                    Mutation::ReplacePlaceholder { m, .. } => {
+                        let root = self
+                            .stack
+                            .len()
+                            .checked_sub(*m + 1)
+                            .map(|at| self.stack[at]);
+                        self.place(*m, root);
+                    }
+                    Mutation::InsertAfter { id, m } | Mutation::InsertBefore { id, m } => {
+                        self.place(*m, self.inside.get(&id.0).copied());
+                    }
+                    Mutation::ReplaceWith { id, m } => {
+                        self.place(*m, self.inside.get(&id.0).copied());
+                        self.gone(id.0);
+                    }
+                    Mutation::Remove { id } => self.gone(id.0),
+                    Mutation::SetAttribute {
+                        name, value, id, ..
+                    } => {
+                        let element = self.elements.entry(id.0).or_default();
+                        match value {
+                            AttributeValue::Text(value) => {
+                                element.insert(name, value.clone());
+                            }
+                            _ => {
+                                element.remove(name);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        /// Run what is waiting, tasks included, until nothing more renders.
+        pub(crate) fn settle(&mut self) {
+            for _ in 0..32 {
+                let edits = self.dom.render_immediate_to_vec().edits;
+                if edits.is_empty() {
+                    return;
+                }
+                self.record(&edits);
+            }
+            panic!("the page never stops rendering");
+        }
+        pub(crate) fn html(&self) -> String {
+            dioxus_ssr::render(&self.dom)
+        }
+        /// The text the page has put into the document since this was last
+        /// asked. Text that is already there is not written again, so what a
+        /// change builds anew shows here.
+        pub(crate) fn written(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.written)
+        }
+        /// The elements `pick` accepts, in the order they were made.
+        fn found(
+            &self,
+            pick: impl Fn(&std::collections::BTreeMap<&'static str, String>) -> bool,
+        ) -> Vec<dioxus::core::ElementId> {
+            self.elements
+                .iter()
+                .filter(|(_, attributes)| pick(attributes))
+                .map(|(id, _)| dioxus::core::ElementId(*id))
+                .collect()
+        }
+        /// The elements whose classes hold every word of `classes` and none
+        /// of its words that start with `!`.
+        fn classed(&self, classes: &str) -> Vec<dioxus::core::ElementId> {
+            self.found(|attributes| {
+                let own: Vec<&str> = attributes
+                    .get("class")
+                    .map(|class| class.split_whitespace().collect())
+                    .unwrap_or_default();
+                classes
+                    .split_whitespace()
+                    .all(|word| match word.strip_prefix('!') {
+                        Some(absent) => !own.contains(&absent),
+                        None => own.contains(&word),
+                    })
+            })
+        }
+        fn one(&self, what: &str, found: Vec<dioxus::core::ElementId>) -> dioxus::core::ElementId {
+            let matching: Vec<_> = found.iter().map(|id| self.elements.get(&id.0)).collect();
+            assert_eq!(found.len(), 1, "elements for {what}: {matching:?}");
+            found[0]
+        }
+        fn send(&mut self, name: &str, data: Box<dyn std::any::Any>, id: dioxus::core::ElementId) {
+            let data = std::rc::Rc::new(dioxus::html::PlatformEventData::new(data))
+                as std::rc::Rc<dyn std::any::Any>;
+            self.dom
+                .runtime()
+                .handle_event(name, Event::new(data, true), id);
+            self.settle();
+        }
+        fn click_on(&mut self, id: dioxus::core::ElementId) {
+            self.send(
+                "click",
+                Box::new(dioxus::html::SerializedMouseData::default()),
+                id,
+            );
+        }
+        fn type_on(&mut self, id: dioxus::core::ElementId, text: &str) {
+            self.send(
+                "input",
+                Box::new(dioxus::html::SerializedFormData::new(
+                    text.to_owned(),
+                    Vec::new(),
+                )),
+                id,
+            );
+        }
+        /// Click the one element with `classes`; a word after `!` is a class
+        /// it must not have.
+        pub(crate) fn click(&mut self, classes: &str) {
+            self.click_on(self.one(classes, self.classed(classes)));
+        }
+        /// Click the one element whose accessible name is `label`.
+        pub(crate) fn click_named(&mut self, label: &str) {
+            let found = self
+                .found(|attributes| attributes.get("aria-label").is_some_and(|own| own == label));
+            self.click_on(self.one(label, found));
+        }
+        /// Click the one element whose id ends with `ending`.
+        pub(crate) fn click_id(&mut self, ending: &str) {
+            let found = self.found(|attributes| {
+                attributes
+                    .get("id")
+                    .is_some_and(|own| own.ends_with(ending))
+            });
+            self.click_on(self.one(ending, found));
+        }
+        /// Type `text` into the one field with `classes`.
+        pub(crate) fn type_into(&mut self, classes: &str, text: &str) {
+            self.type_on(self.one(classes, self.classed(classes)), text);
+        }
+        /// Type `text` into the first field made with `classes`.
+        pub(crate) fn type_into_first(&mut self, classes: &str, text: &str) {
+            let found = self.classed(classes);
+            assert!(!found.is_empty(), "no field with {classes}");
+            self.type_on(found[0], text);
+        }
     }
 
     /// Loaded, connected client state showing `snapshot`.

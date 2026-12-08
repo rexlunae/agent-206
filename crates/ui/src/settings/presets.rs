@@ -1,5 +1,5 @@
 //! The provider preset library: bundled presets and the user's overrides.
-use crate::State;
+use crate::{Saving, State};
 use a206_core::{ProviderApi, ProviderPreset};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -12,6 +12,9 @@ pub(super) fn PresetLibrary() -> Element {
     let mut selected = use_signal(|| None::<String>);
     let mut editing = use_signal(|| false);
     let mut generation = use_signal(|| 0_u64);
+    // The library is in a dialog, which covers the shell's notices: what the
+    // gateway refuses is shown here, and the editor keeps its draft.
+    let saving = Saving::use_new();
     let builtins = use_memo(move || {
         CheckState::from(state.data.read().settings.provider_presets.include_builtins)
     });
@@ -39,17 +42,20 @@ pub(super) fn PresetLibrary() -> Element {
         })
         .collect();
     rsx! { Stack {
+            if let Some(report) = saving.rejected() {
+                crate::error::ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| saving.dismiss() }
+            }
             Text { tone: TextTone::Muted, "{library.effective().len()} visible presets" }
-            Checkbox { label: rsx! { "Include bundled providers" }, checked: ReadSignal::from(builtins), onchange: move |include| { state.save_settings(|settings| { settings.provider_presets.include_builtins = include; }); } }
+            Checkbox { label: rsx! { "Include bundled providers" }, checked: ReadSignal::from(builtins), onchange: move |include| { state.save_settings_for(saving, |settings| { settings.provider_presets.include_builtins = include; }); } }
             Cluster {
                 Select { label: name!("Edit provider preset"), value: ReadSignal::from(selected), options, placeholder: "Choose a preset to edit", onchange: move |value| { selected.set(Some(value)); editing.set(true); } }
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| { selected.set(None); generation.set(generation().wrapping_add(1)); editing.set(true); }, "New preset" }
             }
-            if editing() { PresetEditor { key: "{editor_key}", initial } }
+            if editing() { PresetEditor { key: "{editor_key}", initial, saving } }
     } }
 }
 #[component]
-fn PresetEditor(initial: Option<ProviderPreset>) -> Element {
+fn PresetEditor(initial: Option<ProviderPreset>, saving: Saving) -> Element {
     let state = use_context::<State>();
     let new_id = Uuid::new_v4().to_string();
     let original = initial.as_ref().map(|p| p.id.clone());
@@ -107,16 +113,16 @@ fn PresetEditor(initial: Option<ProviderPreset>) -> Element {
         }
         Field { label: rsx! { "Setup instructions · no secrets" }, Textarea { rows: "2", value: ReadSignal::from(setup), oninput: move |v| setup.set(v) } }
         Cluster {
-            Button { variant: ButtonVariant::Primary, onclick: move |_| {
-                state.save_settings(|settings| {
+            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!saving.sending()), onclick: move |_| {
+                state.save_settings_for(saving, |settings| {
                 let entry = ProviderPreset { id: id().trim().to_owned(), name: name().trim().to_owned(), group: group().trim().to_owned(), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default(), base_url: url().trim().to_owned(), setup: setup() };
                 settings.provider_presets.entries.retain(|p| p.id != entry.id);
                 settings.provider_presets.disabled.remove(&entry.id);
                 settings.provider_presets.entries.push(entry);
                 });
             }, "Save preset" }
-            if let Some(target) = hide_id { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { if hidden { settings.provider_presets.disabled.remove(&target); } else { settings.provider_presets.disabled.insert(target.clone()); } }); }, if hidden { "Show preset" } else { "Hide preset" } } }
-            if let Some(target) = reset_id { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { settings.provider_presets.entries.retain(|p| p.id != target); settings.provider_presets.disabled.remove(&target); }); }, if is_builtin { "Restore bundled version" } else { "Delete custom preset" } } }
+            if let Some(target) = hide_id { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings_for(saving, |settings| { if hidden { settings.provider_presets.disabled.remove(&target); } else { settings.provider_presets.disabled.insert(target.clone()); } }); }, if hidden { "Show preset" } else { "Hide preset" } } }
+            if let Some(target) = reset_id { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings_for(saving, |settings| { settings.provider_presets.entries.retain(|p| p.id != target); settings.provider_presets.disabled.remove(&target); }); }, if is_builtin { "Restore bundled version" } else { "Delete custom preset" } } }
         }
     } }
 }

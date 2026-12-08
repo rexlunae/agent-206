@@ -1,7 +1,7 @@
 //! The Connections page: model provider connections, the preset library,
 //! search services and coding-agent runtimes.
 use super::{backends::BackendRuntimes, presets::PresetLibrary};
-use crate::{PageFrame, State, dispatch, forms::PageSection};
+use crate::{PageFrame, Saving, State, dispatch, forms::PageSection};
 use a206_core::{Catalog, Command, ProviderApi, ProviderConfig};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -83,18 +83,29 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
     let selected = presets
         .iter()
         .find(|p| Some(&p.id) == preset.read().as_ref());
+    // The dialog closes once the gateway has taken the connection; one it
+    // refuses is shown here, with the fields as they were.
+    let saving = Saving::use_new();
+    use_effect(move || {
+        if saving.saved() {
+            onclose.call(());
+        }
+    });
+    let sending = saving.sending();
     rsx! { Dialog { open: true, onclose, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
         description: rsx! { "Choose a connector. Its models and account facts come from its API." },
         footer: rsx! {
             Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
-            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
-                state.save_settings(|settings| {
+            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || sending || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
+                state.save_settings_for(saving, |settings| {
                     settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
                 });
-                onclose.call(());
-            }, "Save connection" }
+            }, if sending { "Saving…" } else { "Save connection" } }
         },
         Stack {
+            if let Some(report) = saving.rejected() {
+                crate::error::ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| saving.dismiss() }
+            }
             GridAuto {
                 Field { label: rsx! { "Provider" }, Select { label: name!("Provider connector"), availability: edit_availability.clone(), value: ReadSignal::from(preset), placeholder: "Choose provider",
                     options: presets.iter().map(|p| SelectChoice::new(p.id.clone(), p.name.clone()).in_group(p.group.clone())).collect(),

@@ -45,9 +45,9 @@ pub(crate) fn AddSearchService(onclose: EventHandler<()>) -> Element {
         && !credential().trim().is_empty();
     rsx! { FormDialog { title: "Add a search service", submit: "Save search service", size: DialogSize::Lg, onclose, ready,
         description: "The key stays in the vault; the broker sends it only to the endpoint it is bound to.",
-        onsubmit: move |_| {
+        onsubmit: move |saving| {
             let Some(chosen) = SearchApi::ALL.into_iter().find(|a| Some(a.label()) == api.read().as_deref()) else { return };
-            state.save_settings(|settings| {
+            state.save_settings_for(saving, |settings| {
                 let mut service = SearchConfig::new(label().trim().to_owned(), chosen, credential().trim().to_owned());
                 service.base_url = endpoint().trim().to_owned();
                 settings.search_services.push(service);

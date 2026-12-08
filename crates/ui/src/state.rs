@@ -32,6 +32,21 @@ impl State {
         change(&mut settings);
         crate::dispatch(self, a206_core::Command::SaveSettings(Box::new(settings)));
     }
+    /// The same for a form that waits for the answer: `saving` tells the form
+    /// whether the gateway took the change or why it did not.
+    pub(crate) fn save_settings_for(
+        self,
+        saving: crate::Saving,
+        change: impl FnOnce(&mut Settings),
+    ) {
+        let mut settings = self.data.read().settings.clone();
+        change(&mut settings);
+        crate::submit(
+            self,
+            a206_core::Command::SaveSettings(Box::new(settings)),
+            saving,
+        );
+    }
     /// The gateway is connected and not starting, stopping or switching, so
     /// it takes commands that create work.
     pub(crate) fn ready(&self) -> bool {

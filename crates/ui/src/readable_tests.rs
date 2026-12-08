@@ -210,9 +210,9 @@ fn chrome() -> PathBuf {
     panic!("no Chrome found for the readable-text check; set CHROME_PATH. Tried {tried:?}");
 }
 
-fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Value {
-    let file = dir.join(format!("{name}.html"));
-    std::fs::write(&file, html).unwrap();
+/// The JSON a page's script left in the element with `id`, read from the
+/// document Chrome ends up with.
+fn result(chrome: &Path, file: &Path, dir: &Path, id: &str, name: &str) -> serde_json::Value {
     let output = Command::new(chrome)
         .args([
             "--headless=new",
@@ -231,11 +231,11 @@ fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Val
         .unwrap();
     let dom = String::from_utf8_lossy(&output.stdout);
     let start = dom
-        .find("id=\"readable-result\"")
+        .find(&format!("id=\"{id}\""))
         .and_then(|at| dom[at..].find('>').map(|close| at + close + 1));
     let Some(start) = start else {
         panic!(
-            "{name}: the readable-text check did not run\n{}",
+            "{name}: the check did not run\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     };
@@ -247,7 +247,61 @@ fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Val
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&");
-    serde_json::from_str(&text).unwrap()
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name}: {error}: {text}"))
+}
+
+fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Value {
+    let file = dir.join(format!("{name}.html"));
+    std::fs::write(&file, html).unwrap();
+    result(chrome, &file, dir, "readable-result", name)
+}
+
+/// What a page shows in a window `width` wide: whether it scrolls sideways,
+/// and where its title, its body and the first control in the body are. The
+/// page is loaded in a frame of that size, so the styles see a window that
+/// narrow, and reports to the document around it.
+fn narrow(
+    chrome: &Path,
+    body: &str,
+    dir: &Path,
+    name: &str,
+    (width, height): (u32, u32),
+) -> serde_json::Value {
+    const MEASURE: &str = r#"addEventListener('load', () => {
+        const box = e => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+        const title = document.querySelector('h1');
+        const page = title && document.querySelector('[aria-labelledby="' + title.id + '"]');
+        const header = page && page.querySelector('header');
+        const body = header && header.nextElementSibling;
+        const control = body && body.querySelector('button, select, input, textarea, a[href]');
+        parent.postMessage(JSON.stringify({
+            window: { width: innerWidth, height: innerHeight },
+            scroll: document.documentElement.scrollWidth,
+            title: title && box(title), body: body && box(body), control: control && box(control),
+        }), '*');
+    });"#;
+    let theme = root_theme_attributes(body);
+    let page = dir.join(format!("{name}.html"));
+    std::fs::write(
+        &page,
+        format!(
+            "<!DOCTYPE html><html lang=\"en\" {theme}><head><meta charset=\"utf-8\"></head>\
+             <body style=\"margin:0\">{body}<script>{MEASURE}</script></body></html>"
+        ),
+    )
+    .unwrap();
+    let outer = dir.join(format!("{name}-window.html"));
+    std::fs::write(
+        &outer,
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>\
+             <script>addEventListener('message', event => {{ const out = document.createElement('pre'); \
+             out.id = 'narrow-result'; out.hidden = true; out.textContent = event.data; document.body.append(out); }});</script>\
+             <iframe src=\"{name}.html\" width=\"{width}\" height=\"{height}\" style=\"border:0\"></iframe></body></html>"
+        ),
+    )
+    .unwrap();
+    result(chrome, &outer, dir, "narrow-result", name)
 }
 
 /// Every page that needs no conversation id.
@@ -439,4 +493,76 @@ fn capture_every_page() {
             std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();
         }
     }
+}
+
+/// A phone-width window with the sidebar open still shows each page: its
+/// title, its body and a control in it keep a usable width inside the window,
+/// and nothing scrolls sideways. Settings and Chat have a list of their own
+/// beside the page, which lies across the top when there is no room beside.
+#[test]
+fn pages_stay_usable_in_a_narrow_window() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-narrow-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let paths = [
+        "/".to_string(),
+        "/settings".to_string(),
+        "/settings/tools".to_string(),
+        "/agents".to_string(),
+        format!("/conversations/{chat}"),
+    ];
+    let mut failures = Vec::new();
+    for path in &paths {
+        let body = render(
+            path,
+            Page {
+                snapshot: snapshot.clone(),
+                theme: Theme::Light,
+                design: Design::Helix,
+            },
+            Details::Closed,
+        );
+        for size in [(390, 844), (320, 700)] {
+            let name = format!("{}-{}", path.trim_matches('/').replace('/', "-"), size.0);
+            let seen = narrow(&chrome, &body, &dir, &name, size);
+            let width = seen["window"]["width"].as_f64().unwrap_or(0.0);
+            let mut check = |ok: bool, what: &str| {
+                if !ok {
+                    failures.push(format!("{path} at {}px: {what}: {seen}", size.0));
+                }
+            };
+            check(
+                (width - f64::from(size.0)).abs() < 1.0,
+                "the window is not the width asked for",
+            );
+            check(
+                seen["scroll"]
+                    .as_f64()
+                    .is_some_and(|scroll| scroll <= width + 0.5),
+                "the page scrolls sideways",
+            );
+            for (part, least) in [("title", 32.0), ("body", 150.0), ("control", 24.0)] {
+                let at = |edge: &str| seen[part][edge].as_f64();
+                let fits = matches!(
+                    (at("left"), at("right"), at("width"), at("height")),
+                    (Some(left), Some(right), Some(wide), Some(tall))
+                        if left >= -0.5 && right <= width + 0.5 && wide >= least && tall > 0.0
+                );
+                check(
+                    fits,
+                    &format!("the page's {part} has no usable room in the window"),
+                );
+            }
+        }
+    }
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "pages unusable in a narrow window (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
 }

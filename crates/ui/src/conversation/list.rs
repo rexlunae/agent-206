@@ -86,9 +86,11 @@ fn matching(all: &[Listed], query: &str, delegated: bool) -> Vec<Listed> {
 /// conversation, or none, the address names.
 #[component]
 pub(crate) fn Area() -> Element {
-    rsx! { Split { fill: true, label: name!("Conversation list width"), default_value: 24.0, min: 14.0, max: 42.0,
-        primary: rsx! { ConversationPane {} },
-        secondary: rsx! { Outlet::<Route> {} }
+    // Columns, as in Settings: in a narrow window the list lies across the
+    // top and the conversation keeps the full width under it.
+    rsx! { AppColumns {
+        ConversationPane {}
+        AppMain { Outlet::<Route> {} }
     } }
 }
 
@@ -110,7 +112,7 @@ fn ConversationPane() -> Element {
         Route::Chat { id, .. } => Some(id),
         _ => None,
     };
-    rsx! { Pane { title: "Conversations",
+    rsx! { Pane { title: "Conversations", fixed: true,
         actions: rsx! {
             IconButton { icon: IconName::Plus, label: name!("New chat"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: Availability::enabled_when(state.ready()),

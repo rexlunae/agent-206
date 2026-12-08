@@ -61,7 +61,7 @@ fn AddDirectory(onclose: EventHandler<()>) -> Element {
     rsx! { FormDialog { title: "Add a program directory", submit: "Add directory", onclose,
         description: "Its bin directory goes on the PATH of sandboxed commands, read-only.",
         ready: !entry.read().trim().is_empty(),
-        onsubmit: move |_| state.save_settings(|settings| settings.program_directories.push(entry().trim().into())),
+        onsubmit: move |saving| state.save_settings_for(saving, |settings| settings.program_directories.push(entry().trim().into())),
         Field { label: rsx! { "Directory" }, hint: rsx! { "An absolute path. Not your home, a writable project or private state; programs there can read what commands are granted." },
             Input { value: ReadSignal::from(entry), oninput: move |v| entry.set(v), placeholder: "Absolute directory path" } }
     } }
@@ -105,7 +105,7 @@ fn AddGitCredential(onclose: EventHandler<()>) -> Element {
         .all(|field| !field.read().trim().is_empty());
     rsx! { FormDialog { title: "Add a git credential", submit: "Add credential", onclose, ready,
         description: "Names a credential already in the vault. The token itself is never entered here.",
-        onsubmit: move |_| state.save_settings(|settings| settings.git_credentials.push(a206_core::GitCredential {
+        onsubmit: move |saving| state.save_settings_for(saving, |settings| settings.git_credentials.push(a206_core::GitCredential {
             origin: origin().trim().into(), username: username().trim().into(), credential: credential().trim().into(), forge: None,
         })),
         Field { label: rsx! { "Origin" }, hint: rsx! { "The forge's https:// origin, such as https://github.com, or its ssh:// server, such as ssh://github.com, without a path." },
@@ -120,7 +120,47 @@ fn AddGitCredential(onclose: EventHandler<()>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::route::tests::Live;
     use crate::route::tests::render_page;
+
+    /// The gateway checks a directory after the form is sent. One it refuses
+    /// comes back to the dialog that sent it, which keeps what was typed.
+    #[test]
+    fn a_refused_directory_stays_in_its_dialog_with_the_reason() {
+        thread_local! { static CLOSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        let mut page = Live::page(crate::empty_snapshot(), || {
+            rsx! { AddDirectory { onclose: move |()| CLOSED.with(|closed| closed.set(true)) } }
+        });
+        let submit = |html: &str| -> String {
+            html.split("<button")
+                .find(|button| button.contains("fc-btn--primary"))
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        assert!(
+            submit(&page.html()).contains("disabled"),
+            "nothing to send yet"
+        );
+        page.type_into("fc-input", "/opt/tools");
+        assert!(!submit(&page.html()).contains("disabled"));
+        page.click("fc-btn--primary");
+        let html = page.html();
+        assert!(
+            html.contains("Add a program directory"),
+            "the dialog is still open: {html}"
+        );
+        assert!(html.contains("Not saved"), "{html}");
+        assert!(
+            html.contains("snapshot stands in for the gateway"),
+            "{html}"
+        );
+        // The field kept its text: the form can be sent again as it is.
+        assert!(!submit(&html).contains("disabled"), "{html}");
+        assert!(
+            !CLOSED.with(std::cell::Cell::get),
+            "a refused save does not close the form"
+        );
+    }
 
     #[test]
     fn the_page_lists_what_is_configured_and_keeps_its_forms_in_dialogs() {

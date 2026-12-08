@@ -254,13 +254,15 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
         }
         if !shown.is_empty() {
             SideBySide { first: thread, target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
-        } else if details() {
+        } else {
+            // One split whether the details are open or not: opening them
+            // leaves the conversation mounted, so an answer being typed and
+            // the place the reader scrolled to stay.
             Split { key: "inspector:{thread.id}", fill: true, label: name!("Conversation and details"), default_value: 66.0, min: 40.0, max: 85.0,
+                primary_only: !details(),
                 primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
                 secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
             }
-        } else {
-            Conversation { key: "{thread.id}", thread: thread.clone(), target: message }
         }
     }
 }

@@ -41,7 +41,6 @@ pub(super) fn Inspector(thread: Thread) -> Element {
 /// section per subject.
 #[component]
 pub(super) fn Sections(thread: Thread) -> Element {
-    let expanded = Details::use_shared().expanded;
     let id = thread.id;
     let native = thread.backend == CodingBackend::Native;
     let grants = match thread.grant.capabilities.len() {
@@ -60,38 +59,36 @@ pub(super) fn Sections(thread: Thread) -> Element {
     };
     rsx! {
         facts::Overview { thread: thread.clone() }
-        // Whether a section is open is the browser's to keep. Opening or
-        // closing all of them at once starts each one again.
         Divider {}
-        {std::iter::once(expanded()).map(|all| rsx! { div { key: "{all}",
-            Section { icon: IconName::Info, title: "Usage and cost", open: true,
-                facts::Usage { thread: thread.clone() }
+        Section { icon: IconName::Info, title: "Usage and cost", open: true,
+            facts::Usage { thread: thread.clone() }
+        }
+        Section { icon: IconName::File, title: "Context", hint: instructions,
+            facts::ContextWindow { thread: thread.clone() }
+            ContextControls { thread: thread.clone() }
+        }
+        Section { icon: IconName::Lock, title: "Engine and grants", hint: grants,
+            BackendControls { thread: thread.clone() }
+        }
+        if native {
+            Section { icon: IconName::Terminal, title: "Tools",
+                crate::tools::ToolPermissions { thread: id }
             }
-            Section { icon: IconName::File, title: "Context", hint: instructions.clone(),
-                facts::ContextWindow { thread: thread.clone() }
-                ContextControls { thread: thread.clone() }
+            Section { icon: IconName::Clock, title: "Run limits",
+                crate::budgets::RunBudgets { key: "{id}", thread: id }
             }
-            Section { icon: IconName::Lock, title: "Engine and grants", hint: grants.clone(),
-                BackendControls { thread: thread.clone() }
-            }
-            if native {
-                Section { icon: IconName::Terminal, title: "Tools",
-                    crate::tools::ToolPermissions { thread: id }
-                }
-                Section { icon: IconName::Clock, title: "Run limits",
-                    crate::budgets::RunBudgets { key: "{id}", thread: id }
-                }
-            }
-            Section { icon: IconName::User, title: "Delegation", hint: delegation.clone(),
-                Delegation { thread: id, delegates: !thread.subagent_models.is_empty() }
-            }
-        } })}
+        }
+        Section { icon: IconName::User, title: "Delegation", hint: delegation,
+            Delegation { thread: id, delegates: !thread.subagent_models.is_empty() }
+        }
     }
 }
 
 /// One section of the details. Closed, it holds nothing: what is inside is
 /// built when the section first opens, so a closed section reads nothing and
-/// asks the gateway for nothing.
+/// asks the gateway for nothing. Once built it stays, open or closed, so a
+/// field being edited keeps its text when every section is opened or closed
+/// at once.
 #[component]
 fn Section(
     icon: IconName,
@@ -99,22 +96,25 @@ fn Section(
     /// What is inside, in a few words, shown beside the title.
     #[props(default)]
     hint: Option<String>,
-    /// Whether the section starts open.
+    /// Whether the section is open before anyone asks.
     #[props(default)]
     open: bool,
     children: Element,
 ) -> Element {
-    let expanded = Details::use_shared().expanded;
-    let starts_open = use_hook(|| open || *expanded.peek());
-    let mut built = use_signal(|| starts_open);
-    rsx! { Disclosure { open: starts_open, hint: hint.map(|hint| rsx! { "{hint}" }),
-        // The browser reports each change, and may report the opening it
-        // started with: all that is kept is that the section has been open.
-        ontoggle: move |()| if !*built.peek() { built.set(true); },
+    // "Open every section" changes what this asks of its disclosure, which
+    // opens or closes in place and keeps what the reader did until then.
+    let wanted = open || (Details::use_shared().expanded)();
+    let mut opened = use_signal(|| false);
+    let mut built = use_hook(|| CopyValue::new(false));
+    if wanted || opened() {
+        built.set(true);
+    }
+    rsx! { Disclosure { open: wanted, hint: hint.map(|hint| rsx! { "{hint}" }),
+        onopenchange: move |now: bool| if now && !*opened.peek() { opened.set(true); },
         summary: rsx! {
             Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, Icon { name: icon, size: IconSize::Sm } "{title}" }
         },
-        if built() { Stack { {children} } }
+        if *built.peek() { Stack { {children} } }
     } }
 }
 
