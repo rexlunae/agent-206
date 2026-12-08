@@ -91,22 +91,26 @@ how it starts beside the Chat and Settings areas' own lists; each of the two
 widths is remembered. New chat and Search are above the conversation list, whose rows are one line each with a state badge. There is no application-wide top bar or status bar: each view has
 one title bar with Back/Forward, its name and its own actions. Settings is an area
 of its own: a pane lists its pages (General; Connections, Messengers and Joshua;
-Commands & git; Security, Import and Get started) beside the one that is open,
-and the sidebar marks Settings as the current section. Gateway opens from the
-sidebar's footer and from General. Agents (`/agents`, formerly Agent modes under
-Settings) is a page of its own with a tab each for profiles, teams and mode
-prompts. Pages list what exists; adding to a list (a provider, a search service,
-a program directory, a git credential) is a form in a dialog, and the provider
-library opens in one. Get started is a step flow: the setup steps are listed in
-order beside the one on screen (its state, what it needs and a link to finish it,
-with Back and Next), and it opens on the first step not yet done; the vault card,
-optional extras and other ways to set up are folded below it. Choosing a gateway
-is a step flow too: where it runs, then for SSH the address, verifying an unknown
-host's key and connecting, each check moving on to the step it settles; the setup
-screen is covered by the readable-text test in every design. So is Import: the
-source, then choosing what to add from the gateway's review, then the import's
-outcome; the source can be changed again without losing what was ticked, and
-what import leaves out is folded below. Settings addresses and command-palette entries remain
+Commands & git and Security) beside the one that is open, and the sidebar marks
+Settings as the current section. Gateway opens from the sidebar's footer and from
+General. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
+own with a tab each for profiles, teams and mode prompts. Pages list what exists;
+adding to a list (a provider, a search service, a program directory, a git
+credential) is a form in a dialog, and the provider library opens in one.
+Occasional, multi-step tasks are dialogs over the page they are opened from, not
+menu entries (`tasks.rs`). Get started opens by itself once per run when a
+connected gateway has no model provider, and from Home's setup banner, General
+and the command palette; its steps are listed beside the one on screen (its
+state, what it needs and a link to finish it, with Back and Next), it opens on
+the first step not yet done, and following a link to a page closes it. Choosing a
+gateway is a dialog over the gateway page: where it runs, then for SSH the
+address, verifying an unknown host's key and connecting, each check moving on to
+the step it settles; the setup screen is covered by the readable-text test in
+every design. Import is a dialog opened from Connections, General, Get started
+and the palette: the source, then choosing what to add from the gateway's review,
+then the import's outcome; the source can be changed again without losing what
+was ticked. The old `/welcome` and `/settings/import` addresses open those
+dialogs over Home and Connections. Settings addresses and command-palette entries remain
 available. Appearance still opens a modal over the page it was opened from.
 Router/SSR tests cover the area's pane, child navigation and history, and
 preservation of palette destinations; the dialogs' forms are rendered in tests

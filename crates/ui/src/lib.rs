@@ -49,6 +49,7 @@ mod state;
 #[cfg(test)]
 mod streaming_tests;
 mod subagents;
+mod tasks;
 mod teams;
 mod tools;
 mod totp_enrollment;

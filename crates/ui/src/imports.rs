@@ -1,5 +1,5 @@
 //! Shared user review of a gateway-host installation. No secret inputs.
-use crate::{PageFrame, call, error::ErrorNotice};
+use crate::{call, error::ErrorNotice};
 use a206_core::{Command, ErrorKind, ErrorReport, Reply, imports::*};
 use fc_dioxus::prelude::*;
 
@@ -71,8 +71,13 @@ impl Part {
         }
     }
     /// Whether this part can be opened: a source can always be chosen again,
-    /// and the review once there is one.
-    fn reachable(self, reviewed: bool, outcome: Option<bool>) -> bool {
+    /// and the review once there is one. While the gateway applies the
+    /// review none can, so the review (and the task waiting for the
+    /// gateway's answer) stays mounted until the answer arrives.
+    fn reachable(self, reviewed: bool, outcome: Option<bool>, applying: bool) -> bool {
+        if applying {
+            return false;
+        }
         match self {
             Self::Source => true,
             Self::Choose => reviewed,
@@ -81,37 +86,64 @@ impl Part {
     }
 }
 
+/// The old address of Import: the import dialog over Connections.
 #[component]
 pub(crate) fn Imports() -> Element {
+    rsx! { crate::tasks::OpenOver { task: crate::tasks::Task::Import, over: crate::route::Route::Providers {} } }
+}
+
+/// The import, one step at a time, in a dialog over the page it was opened
+/// from. What import leaves out is folded at the end.
+#[component]
+pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
     let mut source = use_signal(String::new);
     let mut review = use_signal(|| None::<Review>);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut busy = use_signal(|| false);
     let mut tool = use_signal(|| Tool::RustyClaw);
     let mut at = use_signal(|| Part::Source);
+    // While the gateway applies the import, the dialog stays: its answer
+    // (the receipt, or why it failed) is shown nowhere else.
+    let applying = use_signal(|| false);
     // How applying the current review went: nothing yet, confirmed or refused.
     let mut outcome = use_signal(|| None::<bool>);
     let tool_value = use_memo(move || Some(tool().label().to_owned()));
     let shown = at();
     let has_review = review.read().is_some();
-    let choose = use_callback(move |part: Part| at.set(part));
+    let choose = use_callback(move |part: Part| {
+        if part.reachable(review.peek().is_some(), *outcome.peek(), *applying.peek()) {
+            at.set(part);
+        }
+    });
     let mut forget = move || {
         review.set(None);
         failure.set(None);
         outcome.set(None);
     };
-    rsx! { PageFrame { icon: IconName::Download, title: "Import", description: "Review settings from another installation before adding them.",
-        Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { "Import settings" } }
-            CardBody { Stack {
+    rsx! { Dialog { open: true, onclose: move |_| if !applying() { onclose.call(()) }, title: rsx! { "Import settings" }, size: DialogSize::Lg, scrollable: true,
+        footer: rsx! { ImportFooter { shown, has_review, busy: busy(), applying: applying(), ready: !source().trim().is_empty(), onchoose: choose, onclose,
+            onpreview: move |_| {
+                busy.set(true); forget();
+                let source = source();
+                let tool = tool();
+                spawn(async move {
+                    let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
+                    match call(command).await.and_then(|reply| reviewed(reply, tool)) {
+                        Ok(result) => { review.set(Some(result)); at.set(Part::Choose); }
+                        Err(error) => failure.set(Some(error)),
+                    }
+                    busy.set(false);
+                });
+            } } },
+            Stack {
                 Steps { label: name!("Import steps"),
                     for part in Part::ALL {
                         ImportStep { key: "{part:?}", part, current: part == shown, state: part.state(has_review, outcome()),
-                            reachable: part.reachable(has_review, outcome()), onchoose: choose }
+                            reachable: part.reachable(has_review, outcome(), applying()), onchoose: choose }
                     }
                 }
                 if shown == Part::Source {
-                    CardSubtitle { "The path is on the gateway host, including when you connect remotely." }
+                    Text { tone: TextTone::Muted, "The path is on the gateway host, including when you connect remotely." }
                     Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: Availability::enabled_when(!busy()), options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); forget(); } } }
                     Field { label: rsx! { "Settings directory" }, hint: rsx! { {source_hint(tool())} },
                         Input { value: ReadSignal::from(source), availability: Availability::enabled_when(!busy()), placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); forget(); } }
@@ -122,37 +154,53 @@ pub(crate) fn Imports() -> Element {
                 // what was ticked is still ticked on the way back.
                 if let Some(value) = review() {
                     div { hidden: shown == Part::Source,
-                        ReviewPanel { key: "{value.id}", review: value, outcome, onsettled: move |_| at.set(Part::Done) }
+                        ReviewPanel { key: "{value.id}", review: value, outcome, applying, onsettled: move |_| at.set(Part::Done) }
                     }
                 }
-            } }
-            if shown == Part::Source {
-                // The gateway validates its own host's path syntax. A web/TUI/
-                // desktop client must not apply its platform's filesystem rules.
-                CardFooter {
-                    if has_review {
-                        Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(Part::Choose), "Back to the review" }
+                if shown == Part::Source {
+                    Disclosure { summary: rsx! { "What import leaves out" }, hint: rsx! { "Credentials, vaults and other tools" },
+                        p { "Import adds selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
                     }
-                    Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy() || source().trim().is_empty())), onclick: move |_| {
-                        busy.set(true); forget();
-                        let source = source();
-                        let tool = tool();
-                        spawn(async move {
-                            let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
-                            match call(command).await.and_then(|reply| reviewed(reply, tool)) {
-                                Ok(result) => { review.set(Some(result)); at.set(Part::Choose); }
-                                Err(error) => failure.set(Some(error)),
-                            }
-                            busy.set(false);
-                        });
-                    }, if busy() { "Reading source…" } else { "Preview import" } }
                 }
             }
-        }
-        Disclosure { summary: rsx! { "What import leaves out" }, hint: rsx! { "Credentials, vaults and other tools" }, boxed: true,
-            p { "This screen imports selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
-        }
     } }
+}
+
+/// The dialog's buttons for the step on screen.
+#[component]
+fn ImportFooter(
+    shown: Part,
+    has_review: bool,
+    busy: bool,
+    /// The gateway is applying the import: its answer must arrive here.
+    applying: bool,
+    ready: bool,
+    onchoose: Callback<Part>,
+    onclose: EventHandler<()>,
+    onpreview: EventHandler<()>,
+) -> Element {
+    rsx! {
+        match shown {
+            Part::Source => rsx! {
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+                if has_review {
+                    Button { variant: ButtonVariant::Secondary, onclick: move |_| onchoose.call(Part::Choose), "Back to the review" }
+                }
+                // The gateway validates its own host's path syntax. A web/TUI/
+                // desktop client must not apply its platform's filesystem rules.
+                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!busy && ready),
+                    onclick: move |_| onpreview.call(()),
+                    if busy { "Reading source…" } else { "Preview import" } }
+            },
+            Part::Choose => rsx! {
+                Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!applying), onclick: move |_| onclose.call(()), "Cancel" }
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!applying), onclick: move |_| onchoose.call(Part::Source), "Back" }
+            },
+            Part::Done => rsx! {
+                Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" }
+            },
+        }
+    }
 }
 
 /// One part in the list of import steps.
@@ -174,6 +222,7 @@ fn ImportStep(
 fn ReviewPanel(
     review: Review,
     outcome: Signal<Option<bool>>,
+    mut applying: Signal<bool>,
     onsettled: EventHandler<()>,
 ) -> Element {
     let state = use_context::<crate::State>();
@@ -221,7 +270,7 @@ fn ReviewPanel(
         }
         if !attempted() {
             Cluster { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled && valid), onclick: move |_| {
-                busy.set(true); attempted.set(true); failure.set(None);
+                busy.set(true); applying.set(true); attempted.set(true); failure.set(None);
                 let chosen = selection();
                 spawn(async move {
                     let response = call(Command::ApplyImport { review: review_id, selection: chosen }).await;
@@ -230,6 +279,7 @@ fn ReviewPanel(
                         Err(error) => { failure.set(Some(error)); outcome.set(Some(false)); }
                     }
                     busy.set(false);
+                    applying.set(false);
                     onsettled.call(());
                 });
             }, "Import selected settings" } }
@@ -358,18 +408,23 @@ mod tests {
         use fc_dioxus::prelude::StepState;
         // Before a preview, only the source can be opened.
         assert_eq!(Part::Source.state(false, None), StepState::Upcoming);
-        assert!(Part::Source.reachable(false, None));
-        assert!(!Part::Choose.reachable(false, None));
-        assert!(!Part::Done.reachable(false, None));
+        assert!(Part::Source.reachable(false, None, false));
+        assert!(!Part::Choose.reachable(false, None, false));
+        assert!(!Part::Done.reachable(false, None, false));
         // A preview finishes the source and opens the choice.
         assert_eq!(Part::Source.state(true, None), StepState::Complete);
         assert_eq!(Part::Choose.state(true, None), StepState::Upcoming);
-        assert!(Part::Choose.reachable(true, None));
+        assert!(Part::Choose.reachable(true, None, false));
+        // While the gateway applies it, no step can be opened: going back to
+        // the source would drop the review waiting for the answer.
+        for part in Part::ALL {
+            assert!(!part.reachable(true, None, true), "{part:?}");
+        }
         // Applying finishes the choice; a refusal marks the import step.
         assert_eq!(Part::Choose.state(true, Some(false)), StepState::Complete);
         assert_eq!(Part::Done.state(true, Some(false)), StepState::Failed);
         assert_eq!(Part::Done.state(true, Some(true)), StepState::Complete);
-        assert!(Part::Done.reachable(true, Some(true)));
+        assert!(Part::Done.reachable(true, Some(true), false));
     }
 
     #[test]

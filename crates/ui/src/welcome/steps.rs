@@ -385,6 +385,12 @@ pub(super) fn skill_step(
     }
 }
 
+/// Whether setup should open by itself: a gateway with no model provider
+/// has nothing to run a conversation with yet.
+pub(crate) fn needs_setup(snapshot: &Snapshot) -> bool {
+    snapshot.settings.providers.is_empty()
+}
+
 /// Whether the workspace should point at this page: the steps the snapshot
 /// alone can tell are unfinished.
 pub(crate) fn unfinished(snapshot: &Snapshot, now: u64) -> bool {

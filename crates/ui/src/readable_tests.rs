@@ -21,6 +21,15 @@ use uuid::Uuid;
 /// their populated states and not only their empty ones.
 fn snapshot() -> (Snapshot, Uuid) {
     let mut snapshot = empty_snapshot();
+    // A workspace already set up, so setup does not open over every page;
+    // `/welcome` opens it on purpose.
+    snapshot.settings.providers.push(a206_core::ProviderConfig {
+        id: Uuid::new_v4(),
+        label: "Readable provider".to_string(),
+        base_url: "http://127.0.0.1:11434".to_string(),
+        credential: None,
+        api: Default::default(),
+    });
     let project = Project {
         id: Uuid::new_v4(),
         name: "Readable project".to_string(),
@@ -176,6 +185,11 @@ fn render(path: &str, page: Page, details: Details) -> String {
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     dom.provide_root_context(page);
     dom.rebuild_in_place();
+    // An old task address opens its dialog and moves to the page under it;
+    // a dialog then learns it opens in place here.
+    for _ in 0..4 {
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+    }
     if details != Details::Closed
         && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
     {

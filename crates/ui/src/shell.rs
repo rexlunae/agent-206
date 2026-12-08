@@ -120,6 +120,7 @@ pub(crate) fn Shell() -> Element {
     let setup = (state.setup)();
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
+    use_context_provider(|| crate::tasks::Tasks(Signal::new(None)));
     let route = use_route::<Route>();
     use_context::<conversation::Details>().use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
@@ -164,6 +165,7 @@ pub(crate) fn Shell() -> Element {
             },
             if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
+            if navigable { crate::tasks::TaskDialog {} }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             AppMain {
                 Notices {}

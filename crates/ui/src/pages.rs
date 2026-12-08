@@ -67,6 +67,7 @@ pub(crate) fn Overview() -> Element {
     let now = crate::catalogs::use_catalog_clock(state);
     let summary = use_memo(move || summary(&state.data.read(), now()));
     let summary = summary.read();
+    let tasks = crate::tasks::Tasks::listener();
     rsx! { View { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
         actions: rsx! {
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
@@ -76,7 +77,9 @@ pub(crate) fn Overview() -> Element {
         PageColumn {
             if summary.setup_unfinished {
                 Alert { tone: AlertTone::Warning, title: rsx! { "Setup is not finished" },
-                    actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Primary, href: Route::Welcome {}.to_string(), "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
+                    actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog",
+                        onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::GetStarted),
+                        "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
                     "Some steps of the setup checklist remain."
                 }
             }

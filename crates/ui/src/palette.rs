@@ -15,6 +15,8 @@ pub(crate) struct Open(pub(crate) Signal<bool>);
 pub(crate) enum Action {
     Open(Route),
     Appearance,
+    /// A task's dialog, over the page where the palette was opened.
+    Task(crate::tasks::Task),
     NewConversation,
     Compact(Id),
     Stop(Id),
@@ -150,6 +152,24 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
         IconName::Settings,
         Action::Appearance,
     ));
+    entries.push(
+        Entry::new(
+            "Get started",
+            "Actions",
+            IconName::Check,
+            Action::Task(crate::tasks::Task::GetStarted),
+        )
+        .detail("The vault, an authenticator and a model provider"),
+    );
+    entries.push(
+        Entry::new(
+            "Import settings",
+            "Actions",
+            IconName::Download,
+            Action::Task(crate::tasks::Task::Import),
+        )
+        .detail("From RustyClaw, Claude Code or Codex"),
+    );
     for thread in snapshot.threads.iter().rev() {
         let open = Route::Chat {
             id: thread.id,
@@ -230,6 +250,7 @@ pub(crate) fn run(mut state: State, action: Action) {
             state.navigator.push(route);
         }
         Action::Appearance => state.appearance.set(true),
+        Action::Task(task) => crate::tasks::open(try_consume_context(), task),
         Action::NewConversation => dispatch(
             state,
             Command::CreateThread {
@@ -410,8 +431,6 @@ mod tests {
             Route::Joshua {},
             Route::Gateway {},
             Route::Security {},
-            Route::Imports {},
-            Route::Welcome {},
         ]) {
             assert_eq!(
                 opened.contains(&page),
@@ -420,6 +439,18 @@ mod tests {
             );
         }
         assert!(!opened.contains(&Route::Appearance {}));
+        // Occasional tasks are dialogs, offered as actions rather than pages.
+        for page in [Route::Welcome {}, Route::Imports {}] {
+            assert!(!opened.contains(&page), "{page:?}");
+        }
+        for task in [crate::tasks::Task::GetStarted, crate::tasks::Task::Import] {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.action == Action::Task(task)),
+                "{task:?}"
+            );
+        }
         assert!(
             entries
                 .iter()
