@@ -283,9 +283,10 @@ pub(crate) fn unset_permission(
 /// restrictive of the user's setting, every ancestor's setting, the host's
 /// policy, and deny if any capability is missing from the grant of the
 /// thread or of any ancestor. A tool the user has not set gets its own
-/// default ([`unset_permission`]): tools that only read run, the others ask.
-/// Capabilities still have to be granted, so an unset tool never reaches
-/// beyond the conversation's grants.
+/// default ([`unset_permission`]): tools that only read run, the others ask,
+/// except in a helper (or under one) whose delegator named its tools: there
+/// an unset tool it did not name is denied. Capabilities still have to be
+/// granted, so an unset tool never reaches beyond the conversation's grants.
 pub(crate) fn decide(
     spec: &ToolSpec,
     thread: &Thread,
@@ -297,7 +298,11 @@ pub(crate) fn decide(
         t.tool_permissions
             .get(&spec.name)
             .copied()
-            .unwrap_or_else(|| unset_permission(spec, thread, ancestors))
+            .unwrap_or_else(|| match &t.named_tools {
+                // A helper gets only the tools its delegator named (INV-011).
+                Some(named) if !named.contains(&spec.name) => ToolPermission::Deny,
+                _ => unset_permission(spec, thread, ancestors),
+            })
     };
     let mut effective = spec.permission.min(setting(thread));
     for ancestor in ancestors {
@@ -340,15 +345,22 @@ const WITHHELD_NAMES: usize = 48;
 /// conversation may not use only because it lacks a grant they need.
 /// Without it a model sent few or no tools concludes it has none, rather
 /// than telling the user which one would help. Tools the user (or an
-/// ancestor's user setting) set to Deny, and tools their host denies, are
-/// left out, so the model is not invited to ask again. Only names and the
-/// gateway's own capability labels are included, never host-written
-/// descriptions. Empty when nothing is withheld.
+/// ancestor's user setting) set to Deny, tools a helper's delegator did not
+/// name, and tools their host denies, are left out, so the model is not
+/// invited to ask again. Only names and the gateway's own capability labels
+/// are included, never host-written descriptions. Empty when nothing is
+/// withheld.
 pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) -> String {
     let denied_by_user = |name: &str| {
         std::iter::once(thread)
             .chain(ancestors.iter().copied())
-            .any(|t| t.tool_permissions.get(name) == Some(&ToolPermission::Deny))
+            .any(|t| match t.tool_permissions.get(name) {
+                Some(permission) => *permission == ToolPermission::Deny,
+                None => t
+                    .named_tools
+                    .as_ref()
+                    .is_some_and(|named| !named.contains(name)),
+            })
     };
     let mut ungranted: BTreeMap<BTreeSet<Capability>, Vec<&str>> = BTreeMap::new();
     for routed in catalog.tools.values() {
@@ -486,6 +498,47 @@ mod tests {
         thread.grant.capabilities.insert(Capability::Network);
         let network = spec(&name, Allow, &[Capability::Network]);
         assert_eq!(decide(&network, &thread, &[]).0, Deny);
+    }
+    #[test]
+    fn a_helper_gets_only_the_tools_its_delegator_named() {
+        use ToolPermission::*;
+        let (named, other) = (
+            Id::new_v4().simple().to_string(),
+            Id::new_v4().simple().to_string(),
+        );
+        let reads = |name: &str| spec(name, Allow, &[]);
+        let mut acting = spec(&named, Allow, &[]);
+        acting.side_effects = true;
+        let mut helper = Thread::new(String::new(), Mode::Plan);
+        helper.named_tools = Some([named.clone()].into());
+        // A named tool keeps its own default; one not named is denied,
+        // even one that only reads (INV-011, RUN-056).
+        assert_eq!(decide(&reads(&named), &helper, &[]).0, Allow);
+        assert_eq!(decide(&acting, &helper, &[]).0, Ask);
+        assert_eq!(decide(&reads(&other), &helper, &[]).0, Deny);
+        // So does a conversation under the helper.
+        let below = Thread::new(String::new(), Mode::Plan);
+        assert_eq!(decide(&reads(&other), &below, &[&helper]).0, Deny);
+        assert_eq!(decide(&reads(&named), &below, &[&helper]).0, Allow);
+        // A tool the helper was not given stays out of the withheld note,
+        // even one that lacks a grant, so the model does not ask for it.
+        let host: Arc<dyn ToolHost> = Arc::new(Fixed(vec![]));
+        let mut catalog = Catalog::default();
+        let networked = spec(&other, Allow, &[Capability::Network]);
+        catalog.tools.insert(
+            other.clone(),
+            Routed {
+                spec: networked.clone(),
+                host,
+            },
+        );
+        assert!(withheld(&catalog, &Thread::new(String::new(), Mode::Plan), &[]).contains(&other));
+        assert_eq!(withheld(&catalog, &helper, &[]), "");
+        // The user's own setting on the helper still decides there.
+        helper.tool_permissions.insert(other.clone(), Allow);
+        assert_eq!(decide(&reads(&other), &helper, &[]).0, Allow);
+        helper.tool_permissions.insert(named.clone(), Deny);
+        assert_eq!(decide(&reads(&named), &helper, &[]).0, Deny);
     }
     #[test]
     fn a_child_loses_every_capability_an_ancestor_loses() {
