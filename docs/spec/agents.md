@@ -63,7 +63,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
 
 A function is a kind of work. It fixes the agent's base instructions and the
 capability ceiling no grant can exceed. Functions are today's modes, plus
-Manage, and Operate for business work outside code *(pending D-10)*.
+Manage, and Operate for business work outside code (D-10).
 
 | Function | For | Ceiling |
 | --- | --- | --- |
