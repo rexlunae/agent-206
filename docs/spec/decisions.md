@@ -34,6 +34,6 @@ later decision can change.
 | `SOUL.md` and `IDENTITY.md` stop being instruction files and import as personality | AGT-024, RUN-061 | Identity belongs to an agent; a project file would give every agent the same voice |
 | Scheduled reply delivery becomes ticket **watchers** for ticket actions; send-message triggers keep their own destination | TKT-080, TRG-083 | A ticket's outcome is the natural thing to report |
 | Handoff loops stop after 16 handoffs; ticket-event chains after 4 steps | TKT-053, TRG-041 | Agents and triggers cannot ping-pong work forever |
-| Stored values are captured from redacted tool output where possible | AUTH-099 | Keeps the value out of model context (INV-004) |
+| Stored values come only from redacted tool output, through an opaque handle | AUTH-099 | Keeps the value out of model context (INV-004); a value a model saw is entered by the user instead |
 | Deleting an agent transfers its credentials to the user | AUTH-095 | Keys registered with outside services stay recoverable |
 | Gateway-to-gateway transport is SSH with a peer role | FED-002 | Keeps the SSH-based gateway protocol chosen 2026-10-16 |

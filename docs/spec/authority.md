@@ -158,15 +158,16 @@ replace it.
   broker generate them, an SSH key pair (whose public key it receives) or a
   random token or password of a requested length and alphabet (which it never
   receives), or by storing a value it obtained elsewhere, such as an API key
-  issued when signing up for a service. Agents without ManageCredentials get
+  issued when signing up for a service, as AUTH-099 allows. Agents without ManageCredentials get
   credentials only from the user or a manager.
-- **AUTH-099** Storing an obtained value SHOULD take it from text the gateway
-  removed from a tool result as credential-shaped (RUN-030), named by the
-  removal's marker, so the value goes from the tool result to the broker
-  without entering model context. The gateway MUST hold removed values only in
-  memory, for the run that produced them, and discard them when it ends. A
-  value the model supplies directly MUST be recorded with provenance "seen by
-  model" and shown to the user that way.
+- **AUTH-099** Storing an obtained value MUST take it from text the gateway
+  removed from a tool result as credential-shaped (RUN-030), named by an
+  opaque handle in the removal's marker, so the value goes from the tool result
+  to the broker without entering model context (INV-004). The gateway MUST
+  hold removed values only in memory, for the run that produced them, and
+  discard them when it ends. `credential_store` MUST NOT accept a raw value
+  from the model; a value the model has already seen is not stored by an
+  agent, and the user enters it through the vault instead.
 - **AUTH-100** A stored credential MUST start with no destinations; the storing
   agent sets them (AUTH-093) before it can be used, and the user sees each new
   stored credential, its owner, provenance and destinations in the vault.
