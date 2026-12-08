@@ -97,7 +97,10 @@ sidebar's footer and from General. Agents (`/agents`, formerly Agent modes under
 Settings) is a page of its own with a tab each for profiles, teams and mode
 prompts. Pages list what exists; adding to a list (a provider, a search service,
 a program directory, a git credential) is a form in a dialog, and the provider
-library opens in one. Settings addresses and command-palette entries remain
+library opens in one. Get started is a step flow: the setup steps are listed in
+order beside the one on screen (its state, what it needs and a link to finish it,
+with Back and Next), and it opens on the first step not yet done; the vault card,
+optional extras and other ways to set up are folded below it. Settings addresses and command-palette entries remain
 available. Appearance still opens a modal over the page it was opened from.
 Router/SSR tests cover the area's pane, child navigation and history, and
 preservation of palette destinations; the dialogs' forms are rendered in tests

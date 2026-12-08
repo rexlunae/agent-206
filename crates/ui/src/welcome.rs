@@ -169,43 +169,54 @@ pub(crate) fn Welcome() -> Element {
     let skills = (listing.skills)();
     let extras = extras(&snapshot, gateway_running, skills.as_ref());
     let skills_failed = skills.and_then(Result::err);
-    rsx! { PageFrame { icon: IconName::Check, title: "Get started", description: "Each step shows what your gateway and vault report now. Finish them in any order; this page updates as you go.",
-        SetupChecklist { steps }
+    // The step on screen: the one chosen, or else the first not yet done, so the flow
+    // moves on by itself as the gateway and vault report progress.
+    let mut chosen = use_signal(|| None::<usize>);
+    let first_open = steps
+        .iter()
+        .position(|step| step.progress != Progress::Done)
+        .unwrap_or(0);
+    let shown = chosen()
+        .filter(|&index| index < steps.len())
+        .unwrap_or(first_open);
+    let on_vault = steps
+        .get(shown)
+        .is_some_and(|step| VAULT_STEPS.contains(&step.title));
+    let no_conversations = snapshot.threads.is_empty();
+    rsx! { PageFrame { icon: IconName::Check, title: "Get started", description: "Set up Agent 206 one step at a time. Each step shows what your gateway and vault report now, so you can also do them in any order.",
+        SetupFlow { steps, shown, onchoose: move |index| chosen.set(Some(index)), no_conversations,
+            onrecheck: move |()| profiles.reload() }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
         } else if let Some(Ok(list)) = profile_result {
             ProfileProblems { problems: list.problems }
         }
-        Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| profiles.reload(), "Check agent profiles again" }
-        Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { "When you're ready" }
-                Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| listing.reload(), "Check skills again" }
-            }
-            CardBody {
+        // One place for the vault card whichever step is shown, so typing in it survives
+        // moving between steps; it opens itself on the vault's steps.
+        Disclosure { summary: rsx! { "Vault" }, hint: rsx! { "Create, unlock, enroll and pair" }, open: on_vault,
+            crate::pages::VaultControls {}
+        }
+        Disclosure { summary: rsx! { "When you're ready" }, hint: rsx! { "Projects, messengers and skills" },
+            Stack {
                 List { divided: true,
                     for step in extras { StepItem { key: "{step.title}", step } }
                 }
                 if let Some(report) = skills_failed { ErrorNotice { report, title: "Skills could not be read".to_owned() } }
+                Cluster { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| listing.reload(), "Check skills again" } }
             }
         }
-        crate::pages::VaultControls {}
-        Card { variant: CardVariant::Subtle,
-            CardHeader { CardTitle { "Import existing settings" } }
-            CardBody { p { "Review a RustyClaw installation and select connections or disabled messengers to add. Credentials and tool permissions stay unchanged." } }
-            CardFooter { LinkButton { href: Route::Imports {}.to_string(), variant: ButtonVariant::Secondary, "Review import" } }
-        }
-        if snapshot.threads.is_empty() {
-            Card { variant: CardVariant::Elevated,
-                CardHeader { CardTitle { "Your first conversation" } }
-                CardBody { Text { tone: TextTone::Muted, "A new conversation starts without tool grants. Choose its model and mode in the composer." } }
-                CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), "Start a conversation" } }
+        Disclosure { summary: rsx! { "Other ways to set up" }, hint: rsx! { "Import, or the terminal" },
+            Stack {
+                p { "Review a RustyClaw installation and select connections or disabled messengers to add. Credentials and tool permissions stay unchanged." }
+                Cluster { LinkButton { href: Route::Imports {}.to_string(), variant: ButtonVariant::Secondary, "Review import" } }
+                Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." }
             }
-        }
-        Card { variant: CardVariant::Subtle,
-            CardBody { Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." } }
         }
     } }
 }
+
+/// The titles of the steps done with the vault card.
+const VAULT_STEPS: [&str; 3] = [steps::VAULT, steps::TOTP, steps::PAIR];
 
 #[component]
 fn ProfileProblems(problems: Vec<a206_core::ProfileProblem>) -> Element {
@@ -216,24 +227,91 @@ fn ProfileProblems(problems: Vec<a206_core::ProfileProblem>) -> Element {
     }
 }
 
-/// The first-run steps in order, with how many are done.
+/// The first-run steps in order beside the one on screen, with how many are done.
 #[component]
-fn SetupChecklist(steps: Vec<Step>) -> Element {
+fn SetupFlow(
+    steps: Vec<Step>,
+    shown: usize,
+    onchoose: EventHandler<usize>,
+    no_conversations: bool,
+    onrecheck: EventHandler<()>,
+) -> Element {
+    let state = use_context::<State>();
     let done = steps
         .iter()
         .filter(|step| step.progress == Progress::Done)
         .count();
     let total = steps.len();
-    rsx! { Card { variant: CardVariant::Feature,
-        CardHeader { CardTitle { "Setup checklist" }
+    let current = steps.get(shown).cloned();
+    rsx! { Card { variant: CardVariant::Elevated,
+        CardHeader { CardTitle { "Setup" }
             Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" }
         }
-        CardBody {
-            List { ordered: true, divided: true,
-                for step in steps { StepItem { key: "{step.title}", step } }
+        CardBody { Sidebar {
+            Steps { label: name!("Setup steps"), vertical: true,
+                for (index, step) in steps.iter().enumerate() {
+                    SetupStep { key: "{step.title}", step: step.clone(), index, current: index == shown, onchoose }
+                }
             }
-        }
+            SidebarMain { if let Some(step) = current {
+                Stack {
+                    {
+                        let (label, tone, icon) = step.progress.badge();
+                        rsx! { Cluster {
+                            Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {shown + 1} of {total}: {step.title}" }
+                            Badge { tone, Icon { name: icon, size: IconSize::Sm } "{label}" }
+                        } }
+                    }
+                    p { "{step.detail}" }
+                    Cluster {
+                        if let Some(page) = step.page {
+                            LinkButton { href: page.to_string(), variant: ButtonVariant::Primary, "Open {page.label()}" }
+                        }
+                        if VAULT_STEPS.contains(&step.title) {
+                            Text { tone: TextTone::Muted, "Use the vault controls below." }
+                        }
+                        if step.title == steps::CONVERSATION && no_conversations {
+                            Button { variant: ButtonVariant::Primary,
+                                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                                "Start a conversation" }
+                        }
+                        if step.title == steps::PROFILES {
+                            Button { variant: ButtonVariant::Ghost, onclick: move |_| onrecheck.call(()), "Check agent profiles again" }
+                        }
+                    }
+                    Cluster {
+                        Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(shown > 0),
+                            onclick: move |_| onchoose.call(shown.saturating_sub(1)), "Back" }
+                        Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(shown + 1 < total),
+                            onclick: move |_| onchoose.call(shown + 1), "Next step" }
+                    }
+                }
+            } }
+        } }
     } }
+}
+
+/// One step in the list. Its button keeps one handler for as long as the row
+/// lives, so the page re-rendering on every snapshot allocates none.
+#[component]
+fn SetupStep(step: Step, index: usize, current: bool, onchoose: EventHandler<usize>) -> Element {
+    let choose = use_callback(move |()| onchoose.call(index));
+    rsx! {
+        Step { state: step_state(step.progress), current, action: StepAction::Button(choose),
+            hint: (step.progress != Progress::Done).then(|| rsx! { "{step.progress.badge().0}" }),
+            "{step.title}" }
+    }
+}
+
+/// How a step's progress reads in the step list: only a finished step is complete,
+/// and one this client cannot do here needs attention.
+fn step_state(progress: Progress) -> StepState {
+    match progress {
+        Progress::Done => StepState::Complete,
+        #[cfg(not(target_arch = "wasm32"))]
+        Progress::Unavailable => StepState::Failed,
+        _ => StepState::Upcoming,
+    }
 }
 
 #[component]
@@ -658,30 +736,87 @@ mod tests {
     }
 
     #[test]
-    fn the_page_shows_the_checklist_vault_card_and_first_conversation() {
+    fn the_page_walks_the_setup_steps_one_at_a_time() {
         crate::route::tests::configured();
         let html =
             crate::route::tests::render_page(crate::empty_snapshot(), || rsx! { Welcome {} });
-        assert!(html.contains("Setup checklist"), "{html}");
         // Nothing has reported yet, so nothing is counted as done.
         assert!(html.contains("0 of 7 done"), "{html}");
+        // Every step is listed in order, and the first not yet done is on screen.
+        let list = html
+            .split("class=\"fc-steps fc-steps--vertical\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</ol>").next())
+            .unwrap_or_default();
+        for title in [
+            "Choose and start a gateway",
+            steps::VAULT,
+            steps::TOTP,
+            steps::PAIR,
+            "Connect a model provider",
+            steps::PROFILES,
+            steps::CONVERSATION,
+        ] {
+            assert!(list.contains(title), "{title} is listed: {list}");
+        }
+        assert_eq!(list.matches("aria-current=\"step\"").count(), 1, "{list}");
+        // The gateway, first in the list, is the step on screen.
+        assert!(
+            list.starts_with("><li aria-current=\"step\" class=\"fc-steps__step\"><button"),
+            "{list}"
+        );
+        assert!(
+            html.contains("Step 1 of 7: Choose and start a gateway"),
+            "{html}"
+        );
         assert!(html.contains("Checking the configured gateway"), "{html}");
-        assert!(html.contains("Checking the vault"), "{html}");
         assert!(
-            html.contains(&format!("href=\"{}\"", Route::Providers {})),
+            html.contains(&format!("href=\"{}\"", Route::Gateway {})),
             "{html}"
         );
-        assert!(html.contains("Configure agent profiles"), "{html}");
-        assert!(
-            html.contains(&format!("href=\"{}\"", Route::Prompts {})),
-            "{html}"
-        );
-        assert!(html.contains("Start a conversation"), "{html}");
-        // Extras link to their pages and stay out of the count.
+        // The vault card and the extras stay on the page, folded away.
+        assert!(html.contains(">Vault<"), "{html}");
         assert!(html.contains("Connect a messenger"), "{html}");
         assert!(
             html.contains(&format!("href=\"{}\"", Route::Messengers {})),
             "{html}"
         );
+    }
+
+    #[component]
+    fn Flow(shown: usize) -> Element {
+        let snapshot = crate::empty_snapshot();
+        let steps = steps(None, None, &snapshot, 0, None);
+        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {} } }
+    }
+
+    #[test]
+    fn each_step_offers_what_finishes_it() {
+        crate::route::tests::configured();
+        let provider = crate::route::tests::render_page(crate::empty_snapshot(), || {
+            rsx! { Flow { shown: 4 } }
+        });
+        assert!(
+            provider.contains("Step 5 of 7: Connect a model provider"),
+            "{provider}"
+        );
+        assert!(
+            provider.contains(&format!("href=\"{}\"", Route::Providers {})),
+            "{provider}"
+        );
+        assert!(
+            !provider.contains("disabled"),
+            "Back and Next both work midway: {provider}"
+        );
+        let vault = crate::route::tests::render_page(crate::empty_snapshot(), || {
+            rsx! { Flow { shown: 1 } }
+        });
+        assert!(vault.contains("Use the vault controls below."), "{vault}");
+        let last = crate::route::tests::render_page(crate::empty_snapshot(), || {
+            rsx! { Flow { shown: 6 } }
+        });
+        assert!(last.contains(">Start a conversation</button>"), "{last}");
+        // The last step has no next one.
+        assert_eq!(last.matches(" disabled").count(), 1, "{last}");
     }
 }
