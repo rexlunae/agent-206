@@ -176,6 +176,7 @@ fn Notice(failure: Option<Failure>) -> Element {
 /// vault or its connections.
 #[component]
 fn VaultState(panel: Panel, forms: Forms) -> Element {
+    let tasks = crate::tasks::Tasks::listener();
     let Some(status) = (panel.status)() else {
         if (panel.failure)().is_none() && (panel.poll_failure)().is_none() {
             return rsx! { Text { tone: TextTone::Muted, role: "status", "Checking the vault…" } };
@@ -208,7 +209,8 @@ fn VaultState(panel: Panel, forms: Forms) -> Element {
         } else if enrolled {
             Alert { title: rsx! { "Optional: bring over your connections" },
                 p { "Preview RustyClaw provider and messenger settings separately. Choose each item before importing." }
-                Link { to: crate::Route::Imports {}, "Review connection settings" }
+                Cluster { Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Review connection settings" } }
                 p { "Migration does not activate foreign hooks, extensions, permissions, or model choices." }
             }
         }

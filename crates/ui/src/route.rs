@@ -987,6 +987,44 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn setup_waits_for_the_gateway_and_stays_closed_once_dismissed() {
+        let setup_open = |html: &str| html.contains("aria-label=\"Setup steps\"");
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id: Uuid::new_v4(),
+            label: "Local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        let mut app = Live::app("/", snapshot);
+        app.settle();
+        let state = crate::state::provided::<crate::State>(&app.dom).expect("the shell's state");
+        let tasks =
+            crate::state::provided::<crate::tasks::Tasks>(&app.dom).expect("the shell's tasks");
+        let change = |app: &mut Live, change: &dyn Fn(crate::State, crate::tasks::Tasks)| {
+            app.dom
+                .in_scope(dioxus::core::ScopeId::ROOT, || change(state, tasks));
+            app.settle();
+            setup_open(&app.html())
+        };
+        // The gateway goes away and comes back without a provider: setup
+        // waits until it is connected again, then opens by itself.
+        let waiting = change(&mut app, &|mut state, _| {
+            state.connected.set(false);
+            state.data.write().settings.providers.clear();
+        });
+        assert!(!waiting, "setup opened before the gateway was back");
+        assert!(change(&mut app, &|mut state, _| state.connected.set(true)));
+        // Not now: it does not come back by itself while the app runs.
+        assert!(!change(&mut app, &|_, crate::tasks::Tasks(mut open)| open.set(None)));
+        assert!(!change(&mut app, &|mut state, _| state
+            .connected
+            .set(false)));
+        assert!(!change(&mut app, &|mut state, _| state.connected.set(true)));
+    }
+
+    #[test]
     fn deep_links_wait_for_gateway_and_unknown_routes_offer_recovery() {
         let (dom, _) = app_at(&format!("/conversations/{}", Uuid::new_v4()));
         let html = dioxus_ssr::render(&dom);

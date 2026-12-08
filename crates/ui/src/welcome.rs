@@ -194,12 +194,17 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
         .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     let no_conversations = snapshot.threads.is_empty();
     let all_done = steps.iter().all(|step| step.progress == Progress::Done);
+    let navigator = use_navigator();
+    let follow = use_callback(move |page: Route| {
+        onclose.call(());
+        navigator.push(page);
+    });
     rsx! { Dialog { open: true, onclose, title: rsx! { "Get started" }, size: DialogSize::Lg, scrollable: true,
         description: rsx! { "Set up Agent 206 one step at a time. Each step shows what your gateway and vault report now, so you can also do them in any order." },
         footer: rsx! { Button { variant: if all_done { ButtonVariant::Primary } else { ButtonVariant::Ghost }, onclick: move |_| onclose.call(()), if all_done { "Done" } else { "Not now" } } },
         Stack {
         SetupFlow { steps, shown, onchoose: move |index| chosen.set(Some(index)), no_conversations,
-            onrecheck: move |()| profiles.reload() }
+            onrecheck: move |()| profiles.reload(), onfollow: follow }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
         } else if let Some(Ok(list)) = profile_result {
@@ -213,7 +218,7 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
         Disclosure { summary: rsx! { "When you're ready" }, hint: rsx! { "Projects, messengers and skills" },
             Stack {
                 List { divided: true,
-                    for step in extras { StepItem { key: "{step.title}", step } }
+                    for step in extras { StepItem { key: "{step.title}", step, onfollow: follow } }
                 }
                 if let Some(report) = skills_failed { ErrorNotice { report, title: "Skills could not be read".to_owned() } }
                 Cluster { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, onclick: move |_| listing.reload(), "Check skills again" } }
@@ -250,6 +255,8 @@ fn SetupFlow(
     onchoose: EventHandler<usize>,
     no_conversations: bool,
     onrecheck: EventHandler<()>,
+    /// Go to a page: setup closes first, since the page may be the one under it.
+    onfollow: EventHandler<Route>,
 ) -> Element {
     let state = use_context::<State>();
     let done = steps
@@ -278,7 +285,10 @@ fn SetupFlow(
                     p { "{step.detail}" }
                     Cluster {
                         if let Some(page) = step.page {
-                            LinkButton { href: page.to_string(), variant: ButtonVariant::Primary, "Open {page.label()}" }
+                            Button { variant: ButtonVariant::Primary, onclick: {
+                                    let page = page.clone();
+                                    move |_| onfollow.call(page.clone())
+                                }, "Open {page.label()}" }
                         }
                         if VAULT_STEPS.contains(&step.title) {
                             Text { tone: TextTone::Muted, "Use the vault controls below." }
@@ -328,14 +338,20 @@ fn step_state(progress: Progress) -> StepState {
 }
 
 #[component]
-fn StepItem(step: Step) -> Element {
+fn StepItem(step: Step, onfollow: EventHandler<Route>) -> Element {
     let (label, tone, icon) = step.progress.badge();
+    let page = step.page.clone();
+    let follow = use_callback(move |()| {
+        if let Some(page) = page.clone() {
+            onfollow.call(page);
+        }
+    });
     rsx! { ListItem {
         leading: rsx! { Icon { name: icon, size: IconSize::Sm } },
         headline: rsx! { "{step.title}" },
         supporting: rsx! { "{step.detail}" },
         trailing: rsx! { Badge { tone, "{label}" } },
-        action: step.page.map_or(ListAction::None, |page| ListAction::Link(page.to_string())),
+        action: if step.page.is_some() { ListAction::Button(follow) } else { ListAction::None },
     } }
 }
 
@@ -374,6 +390,10 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn terminal_vault_checklist_is_unavailable_instead_of_checking_forever() {
+        #[component]
+        fn Item(step: Step) -> Element {
+            rsx! { StepItem { step, onfollow: |_| {} } }
+        }
         use crate::vault::Placement;
         let local = Placement::Local(std::env::temp_dir().join(text()));
         assert_eq!(native_vault(local.clone(), false), None);
@@ -384,7 +404,7 @@ mod tests {
             assert_eq!(step.progress.badge().0, "Unavailable in TUI");
             assert!(step.detail.contains("agent206 vault --help"));
             assert_eq!(step.page, None);
-            let mut dom = VirtualDom::new_with_props(StepItem, StepItemProps { step });
+            let mut dom = VirtualDom::new_with_props(Item, ItemProps { step });
             dom.rebuild_in_place();
             let html = dioxus_ssr::render(&dom);
             assert!(html.contains("Unavailable in TUI"), "{html}");
@@ -784,24 +804,20 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("Checking the configured gateway"), "{html}");
-        assert!(
-            html.contains(&format!("href=\"{}\"", Route::Gateway {})),
-            "{html}"
-        );
+        // Pages open from a button: setup closes first, since the page may
+        // be the one under it.
+        assert!(html.contains(">Open Gateway</button>"), "{html}");
         // The vault card and the extras stay on the page, folded away.
         assert!(html.contains(">Vault<"), "{html}");
         assert!(html.contains("Connect a messenger"), "{html}");
-        assert!(
-            html.contains(&format!("href=\"{}\"", Route::Messengers {})),
-            "{html}"
-        );
+        assert!(html.contains(">Connect a messenger</button>"), "{html}");
     }
 
     #[component]
     fn Flow(shown: usize) -> Element {
         let snapshot = crate::empty_snapshot();
         let steps = steps(None, None, &snapshot, 0, None);
-        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {} } }
+        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {}, onfollow: |_| {} } }
     }
 
     #[test]
@@ -815,7 +831,7 @@ mod tests {
             "{provider}"
         );
         assert!(
-            provider.contains(&format!("href=\"{}\"", Route::Providers {})),
+            provider.contains(&format!(">Open {}</button>", Route::Providers {}.label())),
             "{provider}"
         );
         assert!(

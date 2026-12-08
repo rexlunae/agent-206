@@ -97,6 +97,9 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
     let mut busy = use_signal(|| false);
     let mut tool = use_signal(|| Tool::RustyClaw);
     let mut at = use_signal(|| Part::Source);
+    // While the gateway applies the import, the dialog stays: its answer
+    // (the receipt, or why it failed) is shown nowhere else.
+    let applying = use_signal(|| false);
     // How applying the current review went: nothing yet, confirmed or refused.
     let mut outcome = use_signal(|| None::<bool>);
     let tool_value = use_memo(move || Some(tool().label().to_owned()));
@@ -108,8 +111,8 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
         failure.set(None);
         outcome.set(None);
     };
-    rsx! { Dialog { open: true, onclose, title: rsx! { "Import settings" }, size: DialogSize::Lg, scrollable: true,
-        footer: rsx! { ImportFooter { shown, has_review, busy: busy(), ready: !source().trim().is_empty(), onchoose: choose, onclose,
+    rsx! { Dialog { open: true, onclose: move |_| if !applying() { onclose.call(()) }, title: rsx! { "Import settings" }, size: DialogSize::Lg, scrollable: true,
+        footer: rsx! { ImportFooter { shown, has_review, busy: busy(), applying: applying(), ready: !source().trim().is_empty(), onchoose: choose, onclose,
             onpreview: move |_| {
                 busy.set(true); forget();
                 let source = source();
@@ -142,7 +145,7 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
                 // what was ticked is still ticked on the way back.
                 if let Some(value) = review() {
                     div { hidden: shown == Part::Source,
-                        ReviewPanel { key: "{value.id}", review: value, outcome, onsettled: move |_| at.set(Part::Done) }
+                        ReviewPanel { key: "{value.id}", review: value, outcome, applying, onsettled: move |_| at.set(Part::Done) }
                     }
                 }
                 if shown == Part::Source {
@@ -160,6 +163,8 @@ fn ImportFooter(
     shown: Part,
     has_review: bool,
     busy: bool,
+    /// The gateway is applying the import: its answer must arrive here.
+    applying: bool,
     ready: bool,
     onchoose: Callback<Part>,
     onclose: EventHandler<()>,
@@ -179,8 +184,8 @@ fn ImportFooter(
                     if busy { "Reading source…" } else { "Preview import" } }
             },
             Part::Choose => rsx! {
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
-                Button { variant: ButtonVariant::Secondary, onclick: move |_| onchoose.call(Part::Source), "Back" }
+                Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!applying), onclick: move |_| onclose.call(()), "Cancel" }
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!applying), onclick: move |_| onchoose.call(Part::Source), "Back" }
             },
             Part::Done => rsx! {
                 Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" }
@@ -208,6 +213,7 @@ fn ImportStep(
 fn ReviewPanel(
     review: Review,
     outcome: Signal<Option<bool>>,
+    mut applying: Signal<bool>,
     onsettled: EventHandler<()>,
 ) -> Element {
     let state = use_context::<crate::State>();
@@ -255,7 +261,7 @@ fn ReviewPanel(
         }
         if !attempted() {
             Cluster { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(enabled && valid), onclick: move |_| {
-                busy.set(true); attempted.set(true); failure.set(None);
+                busy.set(true); applying.set(true); attempted.set(true); failure.set(None);
                 let chosen = selection();
                 spawn(async move {
                     let response = call(Command::ApplyImport { review: review_id, selection: chosen }).await;
@@ -264,6 +270,7 @@ fn ReviewPanel(
                         Err(error) => { failure.set(Some(error)); outcome.set(Some(false)); }
                     }
                     busy.set(false);
+                    applying.set(false);
                     onsettled.call(());
                 });
             }, "Import selected settings" } }

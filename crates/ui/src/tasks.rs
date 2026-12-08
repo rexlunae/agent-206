@@ -41,8 +41,9 @@ pub(crate) fn TaskDialog() -> Element {
     // Once per run: closing it means "not now", and the workspace's own
     // banner and the palette reach it again.
     let mut offered = use_signal(|| false);
-    let ready = (state.loaded)() && (state.connected)();
     use_effect(move || {
+        // Read here, so the first snapshot and a gateway coming up wake it.
+        let ready = (state.loaded)() && (state.connected)();
         if ready && needs_setup() && !*offered.peek() {
             offered.set(true);
             if open.peek().is_none() {
@@ -50,17 +51,22 @@ pub(crate) fn TaskDialog() -> Element {
             }
         }
     });
-    // A link inside the dialog leads to a page: the dialog closes as it goes.
+    // Navigation from outside a task dialog closes it. Each task records the
+    // page it opened over, so a task opened by moving to its page (an old
+    // address) replaces the one before instead of being closed with it.
     let route = use_route::<Route>();
-    let mut opened_at = use_signal(|| None::<Route>);
+    let mut opened_at = use_signal(|| None::<(Task, Route)>);
     use_effect(use_reactive!(|route| {
-        let at = opened_at.peek().clone();
-        match (open(), at) {
-            (Some(_), None) => opened_at.set(Some(route)),
-            (Some(_), Some(at)) if at != route => {
+        let recorded = opened_at.peek().clone();
+        match (open(), recorded) {
+            (Some(task), Some((at_task, at))) if at_task == task && at != route => {
                 open.set(None);
                 opened_at.set(None);
             }
+            (Some(task), Some((at_task, _))) if at_task != task => {
+                opened_at.set(Some((task, route)));
+            }
+            (Some(task), None) => opened_at.set(Some((task, route))),
             (None, Some(_)) => opened_at.set(None),
             _ => {}
         }
