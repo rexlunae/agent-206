@@ -39,6 +39,23 @@ impl Details {
             expanded: use_signal(|| false),
         }
     }
+    /// Closes the dialog once its conversation is no longer on screen, so
+    /// following a link out of it, or opening another conversation, never
+    /// brings it back unasked. `route` is the page being shown.
+    pub(crate) fn use_closed_when_hidden(self, route: &Route) {
+        let mut open = self.open;
+        let shown: Vec<Uuid> = match route {
+            Route::Chat { id, split, .. } => std::iter::once(*id)
+                .chain(split.as_ref().map(|c| c.beside(*id)).unwrap_or_default())
+                .collect(),
+            _ => Vec::new(),
+        };
+        use_effect(use_reactive!(|shown| {
+            if open.peek().is_some_and(|asked| !shown.contains(&asked)) {
+                open.set(None);
+            }
+        }));
+    }
     /// The shell's choices, or this component's own where no shell provides
     /// them.
     fn use_shared() -> Self {
@@ -261,8 +278,8 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
         }
         // Over the conversations, which stay as they are underneath: an
         // answer being typed and the place the reader scrolled to are kept.
-        if let Some(detailed) = std::iter::once(&thread).chain(shown).find(|shown| Some(shown.id) == details()) {
-            inspector::Inspector { key: "{detailed.id}", thread: without_messages(detailed) }
+        inspector::Inspector {
+            thread: std::iter::once(&thread).chain(shown).find(|shown| Some(shown.id) == details()).map(without_messages)
         }
     }
 }

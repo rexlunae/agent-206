@@ -11,26 +11,37 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 mod facts;
 
-/// The dialog: what the conversation runs on at a glance, then its sections.
-/// It is rendered only while it is open, so a closed one reads nothing.
+/// The dialog: what `thread` runs on at a glance, then its sections. It
+/// stays in the page while closed, so closing it is the platform's own and
+/// focus goes back to the control that opened it; closed, it holds nothing
+/// and reads nothing. A command it runs that the gateway refuses says why
+/// inside it, where the reader is.
 #[component]
-pub(super) fn Inspector(thread: Thread) -> Element {
+pub(super) fn Inspector(thread: Option<Thread>) -> Element {
+    let mut state = use_context::<State>();
     let Details {
         mut open,
         mut expanded,
     } = Details::use_shared();
     let all = expanded();
-    rsx! { Dialog { open: true, onclose: move |_| open.set(None), size: DialogSize::Lg, scrollable: true,
-        title: rsx! { "Conversation details" }, description: rsx! { "{thread.title}" },
+    let shown = thread.is_some();
+    rsx! { Dialog { open: shown, onclose: move |_| open.set(None), size: DialogSize::Lg, scrollable: true,
+        title: rsx! { "Conversation details" },
+        description: thread.as_ref().map(|thread| rsx! { "{thread.title}" }),
         close_label: name!("Close details"),
-        footer: rsx! {
+        footer: shown.then(|| rsx! {
             Button { variant: ButtonVariant::Ghost, onclick: move |_| expanded.set(!all),
                 Icon { name: if all { IconName::Minus } else { IconName::Maximize }, size: IconSize::Sm }
                 if all { "Close every section" } else { "Open every section" }
             }
             Button { variant: ButtonVariant::Primary, onclick: move |_| open.set(None), "Done" }
-        },
-        Sections { thread }
+        }),
+        if shown && let Some(report) = state.error.read().clone() {
+            crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| state.error.set(None) }
+        }
+        if let Some(thread) = thread {
+            Sections { key: "{thread.id}", thread }
+        }
     } }
 }
 

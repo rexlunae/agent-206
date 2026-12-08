@@ -121,6 +121,7 @@ pub(crate) fn Shell() -> Element {
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     let route = use_route::<Route>();
+    use_context::<conversation::Details>().use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup;

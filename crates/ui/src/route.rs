@@ -543,6 +543,12 @@ pub(crate) mod tests {
         assert!(page.html().contains(pane), "the details opened");
         page.click_named("Close details");
         assert!(!page.html().contains(pane), "the details closed");
+        // Closed, the dialog is still there, so it is the platform that
+        // closes it and focus goes back to the control that opened it.
+        assert!(
+            page.html().contains("Conversation details</h2>"),
+            "the dialog left the page instead of closing"
+        );
         // The composer's usage figures open the same dialog.
         page.click("a206-context-widget");
         assert!(page.html().contains(pane), "the details opened again");
@@ -564,6 +570,49 @@ pub(crate) mod tests {
             html.contains("snapshot stands in for the gateway"),
             "{html}"
         );
+    }
+
+    #[test]
+    fn a_refused_command_in_the_details_says_why_inside_them() {
+        let mut thread = a206_core::Thread::new("Short".to_string(), a206_core::Mode::Chat);
+        thread.model = Some(a206_core::ModelKey {
+            provider: Uuid::new_v4(),
+            model: "model".to_string(),
+        });
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        page.click_named("Conversation details");
+        page.click("fc-btn--ghost !fc-btn--sm");
+        // Compact earlier messages, which the stand-in gateway refuses.
+        page.click("fc-btn--secondary fc-btn--sm");
+        let html = page.html();
+        let dialog = html.split("<dialog").nth(1).expect("the details are open");
+        assert!(
+            dialog.contains("snapshot stands in for the gateway"),
+            "the refusal is not in the dialog: {dialog}"
+        );
+    }
+
+    #[test]
+    fn details_left_by_a_link_stay_closed_when_their_conversation_opens_again() {
+        let thread = a206_core::Thread::new("Linked".to_string(), a206_core::Mode::Chat);
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut app = Live::app(&format!("/conversations/{id}"), snapshot);
+        let open = "Open every section";
+        app.click_named("Conversation details");
+        assert!(app.html().contains(open));
+        // As Manage connections in the dialog does.
+        app.go(Route::Providers {});
+        app.go(Route::Chat {
+            id,
+            split: None,
+            message: None,
+        });
+        assert!(!app.html().contains(open), "the details opened unasked");
     }
 
     #[test]
