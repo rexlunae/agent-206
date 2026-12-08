@@ -77,7 +77,10 @@ sign-in program (the preset's `login_program` from the same directory, or the
 agent itself) in your terminal, with its home pointed at the agent's profile.
 The program runs in a sandbox too: it can write only its profile, sees none of
 Agent 206's state, your home or your other credential stores, and cannot start
-other programs, but it has the network so the vendor's sign-in can complete.
+other programs, but it has the network so the vendor's sign-in can complete,
+including a browser page that answers on a loopback port. Run from a terminal,
+it gets a terminal of its own relayed to yours, so prompts for hidden input
+work.
 That matters because the agent can change files in its own profile during
 runs, and the sign-in program reads them. The browser page, device code or API
 key prompt is the vendor's. Agent 206 does not read, copy or store what it

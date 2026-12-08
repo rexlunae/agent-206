@@ -63,6 +63,8 @@ pub enum BackendError {
     Unsupported,
     #[error("could not start isolated backend")]
     Spawn(#[source] std::io::Error),
+    #[error("could not give the sign-in program a terminal")]
+    Terminal(#[source] std::io::Error),
     #[error("could not locate this executable to run the sandbox helper")]
     Helper(#[source] std::io::Error),
     #[error("could not prepare the backend's OS isolation")]
@@ -141,6 +143,7 @@ impl crate::error::Classified for BackendError {
             Self::Programs(error) => return crate::error::classify(error),
             Self::Helper(_) => ErrorKind::Internal,
             Self::Setup(_)
+            | Self::Terminal(_)
             | Self::Configuration(_)
             | Self::ProcessId
             | Self::Proxy(_)

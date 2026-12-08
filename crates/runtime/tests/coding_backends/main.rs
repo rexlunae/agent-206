@@ -19,6 +19,10 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if std::env::args().nth(1).as_deref() == Some(acp_agents::LOGIN) {
+        return acp_agents::sign_in();
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(sandboxed::drives_both_agent_protocols_in_the_real_os_sandbox());

@@ -59,8 +59,20 @@ fn main() {
     assert!(std::env::args().nth(1).unwrap().ends_with("entry.js"));
     let home = std::env::var("HOME").unwrap();
     if std::env::args().any(|arg| arg == "--fixture-login") {
-        // The vendor's own sign-in, run in the user's terminal.
-        std::fs::write(format!("{home}/credential"), CREDENTIAL).unwrap();
+        // The vendor's own sign-in, asking on its controlling terminal as
+        // hidden-input prompts do, and saving what the user typed.
+        // A browser sign-in's answer arrives on a loopback port it listens on.
+        let callback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = callback.local_addr().unwrap().port();
+        let mut tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
+        write!(tty, "callback {port} code: ").unwrap();
+        tty.flush().unwrap();
+        let mut typed = String::new();
+        io::BufReader::new(&tty).read_line(&mut typed).unwrap();
+        let mut answer = [0u8; 2];
+        callback.accept().unwrap().0.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"ok");
+        std::fs::write(format!("{home}/credential"), typed.trim()).unwrap();
         return;
     }
     // The sign-in is found where the login put it.
@@ -164,9 +176,13 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
     std::fs::create_dir(&installation).unwrap();
     let project_root = directory.path().join("project");
     std::fs::create_dir(&project_root).unwrap();
-    let state = directory.path().join("state");
-    std::fs::create_dir(&state).unwrap();
-    std::fs::write(state.join("private-marker"), Id::new_v4().to_string()).unwrap();
+    let real_state = directory.path().join("state");
+    std::fs::create_dir(&real_state).unwrap();
+    std::fs::write(real_state.join("private-marker"), Id::new_v4().to_string()).unwrap();
+    // The data directory is a symbolic link: the sign-in must land where
+    // runs look, both named from the path as given.
+    let state = directory.path().join("state-link");
+    std::os::unix::fs::symlink(&real_state, &state).unwrap();
     let outside = directory.path().join("ungranted-file");
     std::fs::write(&outside, Id::new_v4().to_string()).unwrap();
     let text = Id::new_v4().to_string();
@@ -178,7 +194,7 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
         Fixture {
             text: &text,
             credential: &credential,
-            state: &state,
+            state: &real_state,
             outside: &outside,
             refused_host: &refused_host,
         },
@@ -202,12 +218,10 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
             hosts: vec![allowed_host.clone()],
         }),
     };
-    // The vendor sign-in, as `agent206 backend login` runs it.
-    // It runs in the agent's sandbox, as the gateway's own binary does.
-    let status = a206_runtime::backends::login(&state, &backend)
-        .await
-        .unwrap();
-    assert!(status.success());
+    // The vendor sign-in, as `agent206 backend login` runs it from a
+    // terminal: in the agent's sandbox, with a terminal of its own that the
+    // user types the code into.
+    sign_in_from_a_terminal(&state, &backend, &credential);
     let profile = a206_runtime::backends::acp_profile(&state, &id);
     assert!(!profile.starts_with(&state));
 
@@ -309,4 +323,107 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
             .unwrap();
         assert_eq!(answer.text, text);
     }
+}
+
+/// The argument that makes this binary run a sign-in, as the CLI does.
+pub const LOGIN: &str = "--fixture-sign-in";
+
+/// Run [`a206_runtime::backends::login`] for the backend this process was
+/// given, as `agent206 backend login` does; the exit status is the sign-in's.
+pub fn sign_in() -> std::process::ExitCode {
+    let state = std::env::var_os("A206_FIXTURE_STATE").unwrap();
+    let backend: BackendConfig =
+        serde_json::from_str(&std::env::var("A206_FIXTURE_BACKEND").unwrap()).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let status = runtime
+        .block_on(a206_runtime::backends::login(Path::new(&state), &backend))
+        .unwrap();
+    if status.success() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
+/// Run the sign-in in a new terminal, answer its prompt with `code` once it
+/// asks, and wait for it to succeed.
+fn sign_in_from_a_terminal(state: &Path, backend: &BackendConfig, code: &str) {
+    use rustix::{fs::OFlags, pty::OpenptFlags};
+    use std::io::{Read, Write};
+    let controller = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    rustix::pty::grantpt(&controller).unwrap();
+    rustix::pty::unlockpt(&controller).unwrap();
+    let name = rustix::pty::ptsname(&controller, Vec::new()).unwrap();
+    let device = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg(LOGIN)
+        .env("A206_FIXTURE_STATE", state)
+        .env(
+            "A206_FIXTURE_BACKEND",
+            serde_json::to_string(backend).unwrap(),
+        )
+        .stdin(device.try_clone().unwrap())
+        .stdout(device.try_clone().unwrap())
+        .stderr(device)
+        .spawn()
+        .unwrap();
+    let mut terminal = std::fs::File::from(controller);
+    let (shown, seen) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let mut terminal = terminal.try_clone().unwrap();
+        move || {
+            let mut buffer = [0u8; 1024];
+            // Linux ends a terminal whose other side closed with EIO.
+            while let Ok(read @ 1..) = terminal.read(&mut buffer) {
+                if shown.send(buffer[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut output = Vec::new();
+    while !String::from_utf8_lossy(&output).contains("code: ") {
+        let more = seen
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the sign-in never asked: {}",
+                    String::from_utf8_lossy(&output)
+                )
+            });
+        output.extend(more);
+    }
+    // The browser's answer, from outside the sandbox, then the typed code.
+    let shown = String::from_utf8_lossy(&output);
+    let port: u16 = shown
+        .split("callback ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no callback port in {shown}"));
+    std::net::TcpStream::connect(("127.0.0.1", port))
+        .unwrap()
+        .write_all(b"ok")
+        .unwrap();
+    write!(terminal, "{code}\r").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sign-in did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    while let Ok(more) = seen.try_recv() {
+        output.extend(more);
+    }
+    assert!(status.success(), "{}", String::from_utf8_lossy(&output));
 }
