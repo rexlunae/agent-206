@@ -159,20 +159,83 @@ mod backend {
     }
 }
 
-#[derive(Clone, PartialEq)]
-enum Step {
-    Choosing,
+/// Where the last check, trust or save stands.
+#[derive(Clone, PartialEq, Debug)]
+enum Check {
+    Idle,
     Checking,
     ReviewKeys(Vec<HostKey>),
     Ready(String),
     Failed(ErrorReport),
 }
-impl Step {
+impl Check {
     fn from(result: Result<GatewayProbe, ErrorReport>) -> Self {
         match result {
             Ok(GatewayProbe::Reachable { version }) => Self::Ready(version),
             Ok(GatewayProbe::Unverified { keys }) => Self::ReviewKeys(keys),
             Err(report) => Self::Failed(report),
+        }
+    }
+    /// The part a finished check moves on to, from the part that started it.
+    fn next_part(&self, from: Part) -> Part {
+        match self {
+            Self::ReviewKeys(_) => Part::Host,
+            Self::Ready(_) => Part::Connect,
+            Self::Idle | Self::Checking | Self::Failed(_) => from,
+        }
+    }
+}
+
+/// The parts of gateway setup, shown one at a time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Place,
+    Address,
+    Host,
+    Connect,
+}
+impl Part {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Place => "Where it runs",
+            Self::Address => "SSH address",
+            Self::Host => "Verify the host",
+            Self::Connect => "Connect",
+        }
+    }
+    /// The parts a gateway of this kind goes through, in order.
+    fn all(ssh: bool) -> &'static [Part] {
+        if ssh {
+            &[Self::Place, Self::Address, Self::Host, Self::Connect]
+        } else {
+            &[Self::Place, Self::Connect]
+        }
+    }
+    /// How this part stands while `at` is on screen and `check` is the last result.
+    fn state(self, at: Part, check: &Check) -> StepState {
+        if self == at && matches!(check, Check::Failed(_)) {
+            return StepState::Failed;
+        }
+        let done = match self {
+            Self::Place => at != Self::Place,
+            Self::Address => matches!(check, Check::ReviewKeys(_) | Check::Ready(_)),
+            Self::Host => matches!(check, Check::Ready(_)),
+            // Connecting leaves setup, so it is never shown finished.
+            Self::Connect => false,
+        };
+        if done {
+            StepState::Complete
+        } else {
+            StepState::Upcoming
+        }
+    }
+    /// Whether someone may go back to this part from `at`.
+    fn reachable(self, at: Part, check: &Check, ssh: bool) -> bool {
+        let parts = Self::all(ssh);
+        let index = |part| parts.iter().position(|own| *own == part);
+        match (index(self), index(at)) {
+            (Some(own), Some(shown)) => own < shown || self.state(at, check) == StepState::Complete,
+            _ => false,
         }
     }
 }
@@ -221,26 +284,44 @@ fn SetupForm(current: SetupStatus) -> Element {
     };
     let mut kind = use_signal(|| if saved_ssh.is_some() { "ssh" } else { "local" }.to_owned());
     let mut endpoint = use_signal(|| saved_ssh.clone().unwrap_or_default());
-    let mut step = use_signal(|| match &current.problem {
-        Some(problem) => Step::Failed(problem.clone()),
-        None => Step::Choosing,
-    });
+    let mut at = use_signal(|| Part::Place);
+    let mut check = use_signal(|| Check::Idle);
+    // Why the saved gateway could not be used, until someone tries again.
+    let mut problem = use_signal(|| current.problem.clone());
     let radios = use_id();
     // Leaving setup is only possible once a gateway is configured.
     let can_cancel = !current.required();
     let ssh = kind() == "ssh";
-    let busy = matches!(step(), Step::Checking);
+    let parts = Part::all(ssh);
+    let shown = at();
+    let index = parts.iter().position(|part| *part == shown).unwrap_or(0);
+    let busy = matches!(check(), Check::Checking);
     let availability = Availability::enabled_when(!busy);
+    let mut run = move |from: Part, work: std::pin::Pin<Box<dyn Future<Output = Check>>>| {
+        problem.set(None);
+        check.set(Check::Checking);
+        spawn(async move {
+            let result = work.await;
+            at.set(result.next_part(from));
+            check.set(result);
+        });
+    };
     let mut save = move |target: GatewayTarget| {
-        step.set(Step::Checking);
+        problem.set(None);
+        check.set(Check::Checking);
         spawn(async move {
             if let Err(report) = finish(state, target).await {
-                step.set(Step::Failed(report));
+                check.set(Check::Failed(report));
             } else {
                 navigator.push(crate::route::Route::Security {});
             }
         });
     };
+    let choose = use_callback(move |part: Part| {
+        if !matches!(*check.peek(), Check::Checking) {
+            at.set(part);
+        }
+    });
     rsx! { PageFrame { icon: IconName::Terminal, title: "Choose your gateway", description: "The gateway runs your agents and holds their policy. Pick where it lives before this client connects to anything.",
         if let (true, Some(GatewayTarget::Ssh { endpoint })) = (current.pinned, current.active.clone()) {
             Alert { title: rsx! { "Started with --remote" }, "This session uses {endpoint}. Saving here replaces it and sets the default for later sessions." }
@@ -248,76 +329,256 @@ fn SetupForm(current: SetupStatus) -> Element {
         if cfg!(target_arch = "wasm32") {
             Alert { title: rsx! { "Set up through the web server" }, "The Agent 206 web server makes the SSH connection, with its own OpenSSH keys and known hosts. This browser never receives a key." }
         }
-        Card { variant: CardVariant::Feature,
-            CardHeader { CardTitle { "Gateway location" } }
-            CardBody {
-                CheckGroup { legend: rsx! { "Where should Agent 206 connect?" },
-                    radios: RadioChoice { name: radios, value: Some(kind()), onchange: Some(EventHandler::new(move |value: String| { kind.set(value); step.set(Step::Choosing); })) },
-                    Radio { value: "local", availability: availability.clone(), label: rsx! { if cfg!(target_arch = "wasm32") { "The computer running the web server" } else { "This computer" } }, hint: rsx! { "Start a gateway there with this profile when needed." } }
-                    Radio { value: "ssh", availability: availability.clone(), label: rsx! { "A remote gateway over SSH" }, hint: rsx! { "Use an installed agent206 on another machine through OpenSSH, with strict host key checking." } }
-                }
-                if ssh {
-                    Field { label: rsx! { "SSH endpoint" }, hint: rsx! { "ssh://user@host or ssh://user@host:port. OpenSSH keys and agent are used; passwords are not stored." },
-                        Input { value: ReadSignal::from(endpoint), placeholder: "ssh://user@host", oninput: move |v: String| { endpoint.set(v); step.set(Step::Choosing); } }
+        if let Some(report) = problem() {
+            ErrorNotice { report, title: "The saved gateway could not be used".to_string() }
+        }
+        Card { variant: CardVariant::Elevated,
+            CardHeader { CardTitle { "Gateway setup" } }
+            CardBody { Stack {
+                Steps { label: name!("Gateway setup steps"),
+                    for part in parts.iter().copied() {
+                        PartStep { key: "{part:?}", part, current: part == shown, state: part.state(shown, &check()),
+                            hint: part_hint(part, ssh, &endpoint(), &check()),
+                            reachable: part != shown && part.reachable(shown, &check(), ssh), onchoose: choose }
                     }
                 }
-                match step() {
-                    Step::Choosing => rsx! {},
-                    Step::Checking => rsx! { Text { tone: TextTone::Muted, role: "status", "Checking the connection…" } },
-                    Step::Ready(version) => rsx! { Alert { tone: AlertTone::Success, title: rsx! { "Gateway reachable" }, "Host key verified. Remote reports: {version}" } },
-                    Step::Failed(report) => rsx! { ErrorNotice { report, title: "Could not use this gateway".to_string() } },
-                    Step::ReviewKeys(keys) => rsx! {
-                        Alert { tone: AlertTone::Warning, title: rsx! { "Verify this host before trusting it" },
-                            p { "This host is not in your known hosts. Compare a fingerprint with one obtained from the server's administrator or console (for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Trust it only if they match." }
-                            dl { class: "a206-fact-grid",
-                                for key in keys.iter() {
-                                    dt { key: "{key.fingerprint}", "{key.algorithm}" }
-                                    dd { code { "{key.fingerprint}" }
-                                        // Trust only the key the user verified, never the whole scan.
-                                        {
-                                            let fingerprint = key.fingerprint.clone();
-                                            rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
-                                                onclick: move |_| {
-                                                    let (endpoint, fingerprint) = (endpoint().trim().to_owned(), fingerprint.clone());
-                                                    step.set(Step::Checking);
-                                                    spawn(async move { step.set(Step::from(backend::trust(endpoint, fingerprint).await)); });
-                                                },
-                                                "This fingerprint matches" } }
+                Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {index + 1} of {parts.len()}: {shown.title()}" }
+                match shown {
+                    Part::Place => rsx! {
+                        CheckGroup { legend: rsx! { "Where should Agent 206 connect?" },
+                            radios: RadioChoice { name: radios, value: Some(kind()), onchange: Some(EventHandler::new(move |value: String| { kind.set(value); check.set(Check::Idle); })) },
+                            Radio { value: "local", availability: availability.clone(), label: rsx! { if cfg!(target_arch = "wasm32") { "The computer running the web server" } else { "This computer" } }, hint: rsx! { "Start a gateway there with this profile when needed." } }
+                            Radio { value: "ssh", availability: availability.clone(), label: rsx! { "A remote gateway over SSH" }, hint: rsx! { "Use an installed agent206 on another machine through OpenSSH, with strict host key checking." } }
+                        }
+                    },
+                    Part::Address => rsx! {
+                        Field { label: rsx! { "SSH endpoint" }, hint: rsx! { "ssh://user@host or ssh://user@host:port. OpenSSH keys and agent are used; passwords are not stored." },
+                            Input { value: ReadSignal::from(endpoint), placeholder: "ssh://user@host", oninput: move |v: String| { endpoint.set(v); check.set(Check::Idle); } }
+                        }
+                        CheckOutcome { check: check(), doing: "Checking the connection…", failed: "Could not reach this gateway" }
+                    },
+                    Part::Host => rsx! {
+                        match check() {
+                            Check::ReviewKeys(keys) => rsx! {
+                                Alert { tone: AlertTone::Warning, title: rsx! { "Verify this host before trusting it" },
+                                    p { "This host is not in your known hosts. Compare a fingerprint with one obtained from the server's administrator or console (for example `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Trust it only if they match." }
+                                }
+                                DescriptionList { layout: DlLayout::Stacked, divided: true,
+                                    for key in keys.iter() {
+                                        DescriptionItem { key: "{key.fingerprint}", term: rsx! { "{key.algorithm}" },
+                                            Stack {
+                                                Text { utilities: vec![Utility::Mono, Utility::BreakAnywhere], "{key.fingerprint}" }
+                                                // Trust only the key the user verified, never the whole scan.
+                                                TrustKey { fingerprint: key.fingerprint.clone(), availability: availability.clone(),
+                                                    ontrust: move |fingerprint: String| {
+                                                        let endpoint = endpoint().trim().to_owned();
+                                                        run(Part::Host, Box::pin(async move { Check::from(backend::trust(endpoint, fingerprint).await) }));
+                                                    } }
+                                            }
                                         }
                                     }
                                 }
-                            }
+                            },
+                            Check::Ready(_) => rsx! { Text { tone: TextTone::Muted, "This host's key is verified." } },
+                            other => rsx! { CheckOutcome { check: other, doing: "Trusting this host…", failed: "Could not trust this host" } },
                         }
                     },
+                    Part::Connect => rsx! {
+                        if let (true, Check::Ready(version)) = (ssh, check()) {
+                            Alert { tone: AlertTone::Success, title: rsx! { "Gateway reachable" }, "Host key verified. Remote reports: {version}" }
+                        } else if !ssh {
+                            p { if cfg!(target_arch = "wasm32") { "The web server's computer starts a gateway with its profile when one is needed." } else { "This computer starts a gateway with this profile when one is needed." } }
+                        }
+                        CheckOutcome { check: if matches!(check(), Check::Ready(_)) { Check::Idle } else { check() }, doing: "Connecting…", failed: "Could not use this gateway" }
+                        Text { tone: TextTone::Muted, "Next, Security creates or unlocks the gateway's encrypted vault, verifies an authenticator and pairs the gateway. Choosing a location alone does not secure it." }
+                    },
                 }
-            }
+            } }
             CardFooter {
-                if ssh {
-                    if let Step::ReviewKeys(_) = step() {
-                        Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| step.set(Step::Choosing), "None match" }
-                    } else if let Step::Ready(_) = step() {
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy && index > 0),
+                    onclick: move |_| {
+                        // Back from connecting to a known host skips the host it never had to verify.
+                        let back = parts[..index].iter().rev().copied().find(|part| *part != Part::Host || matches!(check(), Check::ReviewKeys(_)) || matches!(check(), Check::Ready(_)));
+                        at.set(back.unwrap_or(Part::Place));
+                    },
+                    "Back" }
+                match shown {
+                    Part::Place => rsx! {
                         Button { variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| save(GatewayTarget::Ssh { endpoint: endpoint().trim().to_owned() }),
-                            "Save and connect" }
-                    } else {
+                            onclick: move |_| at.set(if ssh { Part::Address } else { Part::Connect }), "Next" }
+                    },
+                    Part::Address => rsx! {
                         Button { variant: ButtonVariant::Primary, availability: if endpoint().trim().is_empty() { Availability::Disabled } else { availability.clone() }, busy,
                             onclick: move |_| {
                                 let endpoint = endpoint().trim().to_owned();
-                                step.set(Step::Checking);
-                                spawn(async move { step.set(Step::from(backend::probe(endpoint).await)); });
+                                run(Part::Address, Box::pin(async move { Check::from(backend::probe(endpoint).await) }));
                             },
                             "Check connection" }
-                    }
-                } else {
-                    Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
-                        onclick: move |_| save(GatewayTarget::Local),
-                        if cfg!(target_arch = "wasm32") { "Use the web server's computer" } else { "Use this computer" } }
+                    },
+                    Part::Host => rsx! {
+                        if let Check::ReviewKeys(_) = check() {
+                            Button { variant: ButtonVariant::Ghost, availability: availability.clone(),
+                                onclick: move |_| { check.set(Check::Idle); at.set(Part::Address); }, "None match" }
+                        }
+                    },
+                    Part::Connect => rsx! {
+                        if ssh {
+                            Button { variant: ButtonVariant::Primary, availability: if matches!(check(), Check::Ready(_)) { availability.clone() } else { Availability::Disabled }, busy,
+                                onclick: move |_| save(GatewayTarget::Ssh { endpoint: endpoint().trim().to_owned() }),
+                                "Save and connect" }
+                        } else {
+                            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
+                                onclick: move |_| save(GatewayTarget::Local),
+                                if cfg!(target_arch = "wasm32") { "Use the web server's computer" } else { "Use this computer" } }
+                        }
+                    },
                 }
                 if can_cancel {
                     Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut setup = state.setup; setup.set(false); }, "Keep current gateway" }
                 }
             }
         }
-        Alert { title: rsx! { "Next: secure your gateway" }, "After choosing a gateway, continue to Security to create or unlock its encrypted vault, verify an authenticator, and pair the gateway. Choosing a location alone does not complete security setup." }
     } }
+}
+
+/// What a step says under its title.
+fn part_hint(part: Part, ssh: bool, endpoint: &str, check: &Check) -> Option<String> {
+    match part {
+        Part::Place => Some(if ssh { "Over SSH" } else { "This computer" }.to_owned()),
+        Part::Address => (!endpoint.trim().is_empty()).then(|| endpoint.trim().to_owned()),
+        Part::Host => match check {
+            Check::Ready(_) => Some("Verified".to_owned()),
+            Check::ReviewKeys(_) => Some("Needs your check".to_owned()),
+            _ => None,
+        },
+        Part::Connect => None,
+    }
+}
+
+/// One part in the list of steps; a part already passed can be opened again.
+#[component]
+fn PartStep(
+    part: Part,
+    current: bool,
+    state: StepState,
+    hint: Option<String>,
+    reachable: bool,
+    onchoose: Callback<Part>,
+) -> Element {
+    let choose = use_callback(move |()| onchoose.call(part));
+    rsx! { Step { state, current,
+    action: if reachable || current { StepAction::Button(choose) } else { StepAction::None },
+    hint: hint.map(|hint| rsx! { "{hint}" }),
+    "{part.title()}" } }
+}
+
+/// A button that trusts one host key; its handler is made once, not per render.
+#[component]
+fn TrustKey(
+    fingerprint: String,
+    availability: Availability,
+    ontrust: EventHandler<String>,
+) -> Element {
+    rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability,
+    onclick: move |_| ontrust.call(fingerprint.clone()),
+    "This fingerprint matches" } }
+}
+
+/// The progress or failure of the last check, if there is one to show.
+#[component]
+fn CheckOutcome(check: Check, doing: &'static str, failed: &'static str) -> Element {
+    match check {
+        Check::Checking => rsx! { Text { tone: TextTone::Muted, role: "status", "{doing}" } },
+        Check::Failed(report) => rsx! { ErrorNotice { report, title: failed.to_string() } },
+        Check::Idle | Check::ReviewKeys(_) | Check::Ready(_) => rsx! {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys() -> Check {
+        Check::ReviewKeys(vec![HostKey {
+            algorithm: "ssh-ed25519".into(),
+            fingerprint: "SHA256:abc".into(),
+            entry: "host ssh-ed25519 AAAA".into(),
+        }])
+    }
+
+    #[test]
+    fn a_remote_gateway_takes_four_steps_and_says_why_the_saved_one_failed() {
+        crate::route::tests::configured();
+        let html = crate::route::tests::render_page(crate::empty_snapshot(), || {
+            rsx! { SetupForm { current: SetupStatus {
+                active: Some(GatewayTarget::Ssh { endpoint: "ssh://me@gateway".into() }),
+                pinned: false,
+                problem: Some(ErrorReport::new(a206_core::ErrorKind::Internal, "the host went away")),
+            } } }
+        });
+        assert!(html.contains("value=\"ssh\" checked"), "{html}");
+        assert!(html.contains("Step 1 of 4: Where it runs"), "{html}");
+        for title in ["SSH address", "Verify the host", "Connect"] {
+            assert!(html.contains(title), "{title} is listed: {html}");
+        }
+        // The address already saved is shown under its step.
+        assert!(html.contains("ssh://me@gateway"), "{html}");
+        assert!(
+            html.contains("The saved gateway could not be used"),
+            "{html}"
+        );
+        assert!(html.contains("Keep current gateway"), "{html}");
+    }
+
+    #[test]
+    fn a_check_moves_on_to_the_part_it_settles() {
+        assert_eq!(keys().next_part(Part::Address), Part::Host);
+        assert_eq!(
+            Check::Ready("1".into()).next_part(Part::Address),
+            Part::Connect
+        );
+        assert_eq!(
+            Check::Ready("1".into()).next_part(Part::Host),
+            Part::Connect
+        );
+        let failed = Check::Failed(ErrorReport::new(a206_core::ErrorKind::Internal, "no"));
+        assert_eq!(failed.next_part(Part::Address), Part::Address);
+        assert_eq!(failed.next_part(Part::Host), Part::Host);
+    }
+
+    #[test]
+    fn steps_show_what_is_finished_and_what_failed() {
+        let failed = Check::Failed(ErrorReport::new(a206_core::ErrorKind::Internal, "no"));
+        assert_eq!(
+            Part::Place.state(Part::Place, &Check::Idle),
+            StepState::Upcoming
+        );
+        assert_eq!(
+            Part::Place.state(Part::Address, &Check::Idle),
+            StepState::Complete
+        );
+        assert_eq!(
+            Part::Address.state(Part::Address, &failed),
+            StepState::Failed
+        );
+        assert_eq!(
+            Part::Address.state(Part::Host, &keys()),
+            StepState::Complete
+        );
+        assert_eq!(Part::Host.state(Part::Host, &keys()), StepState::Upcoming);
+        assert_eq!(
+            Part::Host.state(Part::Connect, &Check::Ready("1".into())),
+            StepState::Complete
+        );
+        assert_eq!(
+            Part::Connect.state(Part::Connect, &Check::Ready("1".into())),
+            StepState::Upcoming
+        );
+        // Only parts already passed, or finished, can be opened again.
+        assert!(Part::Place.reachable(Part::Address, &Check::Idle, true));
+        assert!(!Part::Host.reachable(Part::Address, &Check::Idle, true));
+        assert!(!Part::Connect.reachable(Part::Place, &Check::Idle, false));
+        // A local gateway has no address or host to check.
+        assert_eq!(Part::all(false), &[Part::Place, Part::Connect]);
+    }
 }
