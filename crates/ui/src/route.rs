@@ -893,6 +893,18 @@ pub(crate) mod tests {
                 ">New download</h2>",
                 &["Download URL", "Filename", "Expected SHA-256"][..],
             ),
+            (
+                Route::Messengers {},
+                "Add messenger",
+                ">Add a messenger</h2>",
+                &["Vault credential"][..],
+            ),
+            (
+                Route::Schedules {},
+                "Schedule a message",
+                ">Schedule a message</h2>",
+                &["How the message repeats"][..],
+            ),
         ] {
             let mut app = Live::app(&page.to_string(), set_up());
             app.settle();
