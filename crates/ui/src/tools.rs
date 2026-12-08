@@ -205,7 +205,6 @@ pub(crate) fn ToolPermissions(thread: Uuid) -> Element {
     });
     let current = listing.read().clone();
     rsx! {
-        h3 { "Tools" }
         Text { tone: TextTone::Muted, "A tool you have not set uses its default: tools that only read are allowed, tools that change something ask first. Ask waits for your approval of each call." }
         match current {
             None => rsx! { AgentStatus { state: Lifecycle::Running, label: rsx! { "Loading tools…" } } },

@@ -1,110 +1,136 @@
 pub(crate) use crate::extensions::Extensions;
 use crate::health::HealthChecks;
-use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply};
+use crate::{PageColumn, PageFrame, State, View, call, dispatch, error::ErrorNotice, route::Route};
+use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply, Snapshot};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
+/// What Home shows from the snapshot. Home renders again only when one of
+/// these changes, not with every reply that streams into a conversation.
+#[derive(Debug, PartialEq)]
+struct Summary {
+    /// Approvals and questions waiting on the user.
+    waiting: usize,
+    /// Conversations whose reply is running.
+    running: usize,
+    projects: usize,
+    providers: usize,
+    conversations: usize,
+    /// The newest conversations a person started, newest first.
+    recent: Vec<Recent>,
+    setup_unfinished: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct Recent {
+    id: Uuid,
+    title: String,
+    mode: &'static str,
+    state: a206_core::RunState,
+}
+
+/// How many recent conversations Home lists.
+const RECENT: usize = 6;
+
+fn summary(snapshot: &Snapshot, now: u64) -> Summary {
+    Summary {
+        waiting: crate::inbox::count(snapshot),
+        running: snapshot
+            .threads
+            .iter()
+            .filter(|thread| thread.state == a206_core::RunState::Running)
+            .count(),
+        projects: snapshot.projects.len(),
+        providers: snapshot.settings.providers.len(),
+        conversations: snapshot.threads.len(),
+        recent: snapshot
+            .threads
+            .iter()
+            .rev()
+            .filter(|thread| thread.parent.is_none())
+            .take(RECENT)
+            .map(|thread| Recent {
+                id: thread.id,
+                title: thread.title.clone(),
+                mode: thread.mode.label(),
+                state: thread.state.clone(),
+            })
+            .collect(),
+        setup_unfinished: crate::welcome::unfinished(snapshot, now),
+    }
+}
+
+/// Home: what needs the user, what is running, and the way back into
+/// recent work.
 #[component]
 pub(crate) fn Overview() -> Element {
     let state = use_context::<State>();
-    let now = crate::catalogs::use_catalog_clock(state)();
-    let snapshot = state.data.read();
-    rsx! { section { class: "a206-page", div { class: "a206-page-inner",
-        Card { variant: CardVariant::Feature, as_: CardTag::Div, class: "a206-hero",
-            div { class: "a206-hero-copy",
-                div { class: "a206-page-heading", crate::PageIcon { name: IconName::Home } h1 { "Workspace" } }
-                Text { tone: TextTone::Muted, "Conversations, projects, and local services." }
-                Cluster {
-                    Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }), Icon { name: IconName::Plus, size: IconSize::Sm } "Start a conversation" }
-                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Projects {}.to_string(), Icon { name: IconName::Folder, size: IconSize::Sm } "Open a project" }
-                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Gateway {}.to_string(), Icon { name: IconName::Terminal, size: IconSize::Sm } "Manage gateway" }
+    let now = crate::catalogs::use_catalog_clock(state);
+    let summary = use_memo(move || summary(&state.data.read(), now()));
+    let summary = summary.read();
+    rsx! { View { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
+        actions: rsx! {
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
+                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
+        },
+        PageColumn {
+            if summary.setup_unfinished {
+                Alert { tone: AlertTone::Warning, title: rsx! { "Setup is not finished" },
+                    actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Primary, href: Route::Welcome {}.to_string(), "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
+                    "Some steps of the setup checklist remain."
                 }
             }
-            LinkButton { variant: ButtonVariant::Ghost, href: Route::Running {}.to_string(),
-                Badge { tone: BadgeTone::Accent, Icon { name: IconName::Play, size: IconSize::Sm } "{snapshot.threads.iter().filter(|t| t.state == a206_core::RunState::Running).count()} active responses" } }
-        }
-        if crate::welcome::unfinished(&snapshot, now) {
-            Card { variant: CardVariant::Subtle, CardBody { Cluster { justify: ClusterJustify::Between,
-                div { Cluster { tag: HtmlTag::Strong, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Warning, size: IconSize::Sm } "Setup incomplete" } Text { tone: TextTone::Muted, "Open the setup checklist to see the remaining steps." } }
-                LinkButton { variant: ButtonVariant::Primary, href: Route::Welcome {}.to_string(), Icon { name: IconName::ArrowEnd, size: IconSize::Sm } "Get started" }
-            } } }
-        }
-        GridAuto {
-            Metric { label: name!("Conversations"), title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Conversations" } }, value: Some(snapshot.threads.len() as f64), display: snapshot.threads.len().to_string(), meta: rsx! {} }
-            Metric { label: name!("Projects"), title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Folder, size: IconSize::Sm } "Projects" } }, value: Some(snapshot.projects.len() as f64), display: snapshot.projects.len().to_string(), meta: rsx! { "Coordinator conversations" } }
-            Metric { label: name!("Configured providers"), title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Link, size: IconSize::Sm } "Providers" } }, value: Some(snapshot.settings.providers.len() as f64), display: snapshot.settings.providers.len().to_string(), meta: rsx! { "Configured connections" } }
-        }
-        Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Recent conversations" } } }
-            CardBody {
-                ConversationList { limit: 8 }
+            GridAuto {
+                Glance { route: Route::Inbox {}, label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
+                    note: if summary.waiting == 0 { "No approvals or questions" } else { "Approvals and questions to answer" }, urgent: summary.waiting > 0 }
+                Glance { route: Route::Running {}, label: name!("Running"), title: "Running", count: summary.running,
+                    note: "Responses in progress", urgent: false }
+                Glance { route: Route::Projects {}, label: name!("Projects"), title: "Projects", count: summary.projects,
+                    note: "Workspaces with a board and memory", urgent: false }
+                Glance { route: Route::Providers {}, label: name!("Connections"), title: "Connections", count: summary.providers,
+                    note: "Model providers configured", urgent: false }
             }
-            CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Conversations {}.to_string(), "All conversations ({snapshot.threads.len()})" } }
-        }
-        h2 { "Shortcuts" }
-        GridAuto {
-            for (title, body, target) in [
-                ("Connections", "Configure providers and refresh available models.", Route::Providers {}),
-                ("Projects", "Create a project or open its coordinator.", Route::Projects {}),
-                ("Appearance", "Set the theme, color scheme and contrast.", Route::Appearance {}),
-            ] {
-                Card { variant: CardVariant::Elevated, CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: target.icon(), size: IconSize::Sm } "{title}" } } }
-                    CardBody { Text { tone: TextTone::Muted, "{body}" } }
-                    CardFooter {
-                        if target == (Route::Appearance {}) {
-                            Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| { let mut open = state.appearance; open.set(true); }, "Open {title}" Icon { name: IconName::Settings, size: IconSize::Sm } }
-                        } else {
-                            LinkButton { variant: ButtonVariant::Ghost, href: target.to_string(), "Open {title}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }
+            Card { variant: CardVariant::Elevated,
+                CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Recent conversations" } } }
+                CardBody {
+                    if summary.recent.is_empty() { Text { tone: TextTone::Muted, "Start a conversation to begin." } }
+                    List { divided: true,
+                        for thread in &summary.recent {
+                            ListItem { key: "{thread.id}",
+                                action: ListAction::Link(Route::Chat { id: thread.id, split: None, message: None }.to_string()),
+                                leading: rsx! { Icon { name: IconName::Sparkles, size: IconSize::Sm } },
+                                headline: rsx! { "{thread.title}" },
+                                supporting: rsx! { "{thread.mode}" },
+                                trailing: match thread.state {
+                                    a206_core::RunState::Running => Some(rsx! { Badge { tone: BadgeTone::Accent, dot: true, "Running" } }),
+                                    a206_core::RunState::Failed => Some(rsx! { Badge { tone: BadgeTone::Danger, dot: true, "Failed" } }),
+                                    _ => None,
+                                }
+                            }
                         }
                     }
                 }
+                CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Conversations {}.to_string(), "All conversations ({summary.conversations})" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
             }
         }
-        Card { variant: CardVariant::Subtle, CardBody { Cluster { justify: ClusterJustify::Between, div { Cluster { tag: HtmlTag::Strong, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Lock, size: IconSize::Sm } "Tool permissions" } Text { tone: TextTone::Muted, "Agents begin without tool grants. Modes and delegated tasks can narrow access further." } } LinkButton { variant: ButtonVariant::Secondary, href: Route::Security {}.to_string(), "Security details" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } } } }
-    } } }
-}
-#[component]
-pub(crate) fn Conversations() -> Element {
-    let mut query = use_signal(String::new);
-    rsx! { PageFrame { icon: IconName::Sparkles, kicker: "Workspace", title: "Conversations", description: "Find and reopen any conversation, including project coordinators and delegated work.",
-        Card {
-            CardBody {
-                Field { label: rsx! { "Search conversation titles" }, Input { value: ReadSignal::from(query), oninput: move |value| query.set(value), placeholder: "Search by title" } }
-                ConversationList { query: query() }
-            }
-        }
-        Card { CardHeader { CardTitle { "Search messages" } } CardBody { crate::search::MessageSearch {} } }
     } }
 }
+
+/// One count on Home, linking to the page that holds what it counts.
 #[component]
-fn ConversationList(
-    #[props(default)] query: String,
-    #[props(default)] limit: Option<usize>,
+fn Glance(
+    route: Route,
+    label: AccessibleName,
+    title: &'static str,
+    count: usize,
+    note: String,
+    urgent: bool,
 ) -> Element {
-    let state = use_context::<State>();
-    let snapshot = state.data.read();
-    let query = query.trim().to_lowercase();
-    let threads: Vec<_> = snapshot
-        .threads
-        .iter()
-        .rev()
-        .filter(|thread| thread.title.to_lowercase().contains(&query))
-        .take(limit.unwrap_or(usize::MAX))
-        .collect();
-    rsx! { div { class: "a206-nav-group",
-        if threads.is_empty() { Text { tone: TextTone::Muted, if snapshot.threads.is_empty() { "Start a conversation to begin." } else { "No conversations match this title." } } }
-        for thread in threads {
-            { let id = thread.id;
-              let model = thread.model.as_ref().and_then(|key| snapshot.models().find(|m| &m.key == key)).map(|m| m.name.as_str()).unwrap_or("Choose a model");
-              rsx! { LinkButton { key: "{id}", class: "a206-recent-thread", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                  href: Route::Chat { id, split: None, message: None }.to_string(),
-                  Icon { name: IconName::Sparkles, size: IconSize::Sm }
-                  span { class: "a206-nav-title", strong { "{thread.title}" } Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{model} · {thread.messages.len()} messages" } }
-                  Badge { tone: BadgeTone::Accent, "{thread.mode.label()}" }
-                  Badge { tone: if thread.state == a206_core::RunState::Failed { BadgeTone::Danger } else { BadgeTone::Neutral }, "{thread.state:?}" }
-              } }
-            }
-        }
+    rsx! { Metric { label,
+        status: urgent.then(|| rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Needs you" } }),
+        title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: route.icon(), size: IconSize::Sm } "{title}" } },
+        value: Some(count as f64), display: count.to_string(), meta: rsx! { "{note}" },
+        actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: route.to_string(), "Open {route.label()}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
     } }
 }
 #[component]
@@ -112,7 +138,7 @@ pub(crate) fn Projects() -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut root = use_signal(String::new);
-    rsx! { PageFrame { icon: IconName::Folder, kicker: "Workspace", title: "Projects", description: "Create a project with a workspace directory and coordinator conversation.",
+    rsx! { PageFrame { icon: IconName::Folder, title: "Projects", description: "Create a project with a workspace directory and coordinator conversation.",
         Card { CardBody { GridAuto {
             Field { label: rsx! { "Project name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
             Field { label: rsx! { "Workspace directory" }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute path on the gateway host" } }
@@ -136,7 +162,7 @@ pub(crate) fn Downloads() -> Element {
     let mut name = use_signal(String::new);
     let mut hash = use_signal(String::new);
     let mut models_directory = use_signal(|| false);
-    rsx! { PageFrame { icon: IconName::Download, kicker: "Workbench", title: "Downloads", description: "Start, monitor or cancel downloads. Supply a SHA-256 hash to verify the file.",
+    rsx! { PageFrame { icon: IconName::Download, title: "Downloads", description: "Start, monitor or cancel downloads. Supply a SHA-256 hash to verify the file.",
         Card { CardBody { GridAuto {
             Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), r#type: InputType::Url } }
             Field { label: rsx! { "Filename" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
@@ -178,7 +204,7 @@ pub(crate) fn Documents() -> Element {
             }
         });
     };
-    rsx! { PageFrame { icon: IconName::File, kicker: "Workbench", title: "Documents & Git", description: "Read a project file or inspect its Git status.",
+    rsx! { PageFrame { icon: IconName::File, title: "Files & git", description: "Read a project file or inspect its Git status.",
         GridAuto {
             Field { label: rsx! { "Project" }, NativeSelect { value: project(), onchange: move |v| project.set(v), option { value: "", "Select a project…" } for p in &state.data.read().projects { option { value: "{p.id}", "{p.name}" } } } }
             Field { label: rsx! { "Document path" }, Input { value: ReadSignal::from(path), oninput: move |v| path.set(v), placeholder: "Path relative to your project" } }
@@ -193,7 +219,7 @@ pub(crate) fn Documents() -> Element {
 }
 #[component]
 pub(crate) fn Security() -> Element {
-    rsx! { PageFrame { icon: IconName::Lock, kicker: "Settings", title: "Security", description: "Manage vault authentication and gateway access.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Lock, title: "Security", description: "Manage vault authentication and gateway access.",
         GridAuto {
             Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
             Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
@@ -224,7 +250,7 @@ pub(crate) fn Joshua() -> Element {
     let mut remote = use_signal(String::new);
     let mut service_status =
         use_signal(|| "Check status to inspect the managed process.".to_owned());
-    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Joshua", description: "Run a model from ~/models locally or over SSH.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models locally or over SSH.",
         Card { CardHeader { CardTitle { "Managed inference" } } CardBody { GridAuto {
             Field { label: rsx! { "Connection name" }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
             Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
@@ -249,7 +275,7 @@ pub(crate) fn Gateway() -> Element {
     let state = use_context::<State>();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
-    rsx! { PageFrame { icon: IconName::Terminal, kicker: "Services", title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Terminal, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }

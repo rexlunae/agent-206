@@ -1,5 +1,6 @@
-//! The persistent route layout: header, sidebar, notices, the page outlet
-//! and the status bar. Navigation does not restart the gateway connection or
+//! The persistent route layout: the navigation sidebar beside notices and
+//! the page outlet. Each page brings its own title bar; the shell adds no bar
+//! above or below it. Navigation does not restart the gateway connection or
 //! its polling.
 use crate::{
     State, appearance_navigation,
@@ -12,11 +13,9 @@ use crate::{
     state::{preloaded, theme_from},
 };
 use fc_dioxus::prelude::*;
-mod header;
 mod page;
 mod sidebar;
-use header::Header;
-pub(crate) use page::{PageFrame, PageIcon};
+pub(crate) use page::{PageColumn, PageFrame, View};
 use sidebar::Sidebar;
 
 /// The shell's [`State`], provided to every page, starting from a test's
@@ -44,6 +43,8 @@ fn use_state_provider() -> State {
     };
     use_context_provider(|| state);
     use_context_provider(conversation::Drafts::new);
+    let details = conversation::Details::use_new();
+    use_context_provider(|| details);
     state
 }
 
@@ -117,8 +118,10 @@ pub(crate) fn Shell() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let signing_in = false;
     let setup = (state.setup)();
-    let mut palette = use_signal(|| false);
+    // Shared, so the conversation list can offer the palette as Search.
+    let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     let route = use_route::<Route>();
+    use_context::<conversation::Details>().use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup;
@@ -139,7 +142,7 @@ pub(crate) fn Shell() -> Element {
     });
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
-        div { class: "a206-shell a206-app", tabindex: "-1",
+        AppFrame { class: "a206-shell", tabindex: "-1",
             onmounted: move |mounted: MountedEvent| async move {
                 match mounted.data().set_focus(true).await {
                     Ok(()) => {}
@@ -159,19 +162,15 @@ pub(crate) fn Shell() -> Element {
                     }
                 }
             },
-            Header { palette, navigable }
+            if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
-            Notices {}
-            div { class: "a206-workspace",
-                Split { label: name!("Workspace navigation width"), default_value: 18.0, min: 12.0, max: 32.0,
-                    primary: rsx! { Sidebar {} },
-                    secondary: rsx! { main { class: "a206-main", id: "workspace-main",
-                        if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
-                    } }
+            AppMain {
+                Notices {}
+                AppView { id: "workspace-main",
+                    if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
                 }
             }
-            StatusBar {}
         }
     }
 }
@@ -195,22 +194,6 @@ fn Notices() -> Element {
             div { class: "a206-status", ErrorNotice { report, dismiss: move |_| { let mut error = state.error; error.set(None); } } }
         }
     }
-}
-
-/// The gateway's connection and what the workspace holds.
-#[component]
-fn StatusBar() -> Element {
-    let state = use_context::<State>();
-    let connected = (state.connected)();
-    let counts = crate::use_snapshot(|snapshot| (snapshot.threads.len(), snapshot.projects.len()));
-    let (conversations, projects) = counts();
-    rsx! { footer { class: "a206-statusbar",
-        LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Gateway {}.to_string(),
-            Badge { tone: if connected { BadgeTone::Success } else { BadgeTone::Warning }, dot: true, if connected { "Gateway connected" } else { "Gateway offline" } }
-        }
-        span { "{conversations} conversations · {projects} projects" }
-        span { "Agent 206 / development preview" }
-    } }
 }
 
 #[component]

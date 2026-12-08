@@ -1,111 +1,103 @@
-//! Workspace navigation: primary pages, recent conversations, the
-//! workbench and control pages.
-use crate::{route::Route, use_snapshot};
-use a206_core::Snapshot;
+//! Workspace navigation: the areas of the app, grouped, with what needs the
+//! user counted beside them. Its length is fixed: conversations are listed
+//! in the Chat area, never here, so no link moves as work accumulates.
+use crate::{State, route::Route, use_snapshot};
+use a206_core::{RunState, Snapshot};
 use fc_dioxus::prelude::*;
-use uuid::Uuid;
 
-/// How many recent conversations the sidebar lists.
-const RECENT: usize = 12;
+#[cfg(target_arch = "wasm32")]
+use crate::sign_in::SignOut;
+/// Signing out is offered only by web servers that sign browsers in.
+#[cfg(not(target_arch = "wasm32"))]
+#[component]
+fn SignOut() -> Element {
+    rsx! {}
+}
 
-/// What the sidebar shows from the snapshot. It renders again only when this
-/// changes, not with every reply that streams into a conversation.
+/// What the sidebar counts from the snapshot. It renders again only when a
+/// count changes, not with every reply that streams into a conversation.
 #[derive(Debug, PartialEq)]
-struct Listed {
+struct Counts {
     /// Approvals and questions waiting on the user.
     waiting: usize,
-    /// The newest conversations, newest first.
-    recent: Vec<Recent>,
-    /// How many conversations there are.
-    total: usize,
+    /// Conversations whose reply is running.
+    running: usize,
 }
 
-#[derive(Debug, PartialEq)]
-struct Recent {
-    id: Uuid,
-    title: String,
-    mode: &'static str,
-    /// A subagent's conversation, which its delegator started.
-    delegated: bool,
-}
-
-fn listed(snapshot: &Snapshot) -> Listed {
-    Listed {
+fn counts(snapshot: &Snapshot) -> Counts {
+    Counts {
         waiting: crate::inbox::count(snapshot),
-        recent: snapshot
+        running: snapshot
             .threads
             .iter()
-            .rev()
-            .take(RECENT)
-            .map(|thread| Recent {
-                id: thread.id,
-                title: thread.title.clone(),
-                mode: thread.mode.label(),
-                delegated: thread.parent.is_some(),
-            })
-            .collect(),
-        total: snapshot.threads.len(),
+            .filter(|thread| thread.state == RunState::Running)
+            .count(),
     }
 }
 
+/// The main menu. Beside an area that brings a list of its own, Chat and
+/// Settings, it starts as its icon rail, so that list is the only wide
+/// column on the left; everywhere else it starts wide. The toggle changes
+/// the width for the kind of area being shown, and each is remembered.
 #[component]
 pub(super) fn Sidebar() -> Element {
+    let state = use_context::<State>();
     let route = use_route::<Route>();
-    let listed = use_snapshot(listed);
-    let listed = listed.read();
-    let Listed {
-        waiting,
-        recent,
-        total,
-    } = &*listed;
-    let waiting = *waiting;
-    let [primary, workbench, control] = Route::navigation();
-    rsx! { NavSidebar { class: "a206-sidebar", label: name!("Workspace navigation"), title: rsx! { "Workspace" }, collapsible: false,
-        div { class: "a206-nav-group",
-            for item in primary {
-                NavItem { current: item.is_current(&route), href: item.to_string(), icon: item.icon(), "{item.label()}"
-                    if item == (Route::Inbox {}) && waiting > 0 { Badge { tone: BadgeTone::Warning, "{waiting}" } }
-                }
-            }
-        }
-        div { class: "a206-nav-group",
-            NavHeading { "Conversations" }
-            if *total == 0 { Text { tone: TextTone::Muted, "No conversations" } }
-            for thread in recent {
-                { let id = thread.id; rsx! {
-                    NavItem { key: "{id}", current: matches!(route, Route::Chat { id: current, .. } if current == id),
-                        href: Route::Chat { id, split: None, message: None }.to_string(),
-                        icon: if thread.delegated { IconName::ArrowEnd } else { IconName::Sparkles },
-                        span { class: "a206-nav-title", "{thread.title}" } Badge { tone: BadgeTone::Accent, "{thread.mode}" }
+    let counts = use_snapshot(counts);
+    let Counts { waiting, running } = *counts.read();
+    let connected = (state.connected)();
+    let wide = use_signal(|| true);
+    let beside_a_list = use_signal(|| false);
+    let mut expanded = if route.brings_a_list() {
+        beside_a_list
+    } else {
+        wide
+    };
+    let rail = !expanded();
+    let on_gateway = route == (Route::Gateway {});
+    let gateway = if connected {
+        "Gateway connected"
+    } else {
+        "Gateway offline"
+    };
+    rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
+        expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),
+        title: rsx! { Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, img { src: asset!("/assets/agent206.svg"), alt: "", width: "26", height: "26" } "Agent 206" } },
+        for section in Route::navigation() {
+            Stack { key: "{section.heading:?}", gap: StackGap::S0,
+                if let Some(heading) = section.heading { NavHeading { "{heading}" } }
+                NavList { for item in section.items {
+                    NavLink { key: "{item}", label: item.label(), href: item.to_string(),
+                        icon: rsx! { Icon { name: item.icon(), size: IconSize::Sm } },
+                        current: item.current_for(&route),
+                        meta: match item {
+                            Route::Inbox {} if waiting > 0 => Some(rsx! { "{waiting}" }),
+                            Route::Running {} if running > 0 => Some(rsx! { "{running}" }),
+                            _ => None,
+                        }
                     }
                 } }
             }
-            if *total > RECENT {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Conversations {}.to_string(), "View all {total} conversations" }
+        }
+        NavFooter {
+            NavLink { label: Route::Settings {}.label(), href: Route::Settings {}.to_string(),
+                icon: rsx! { Icon { name: Route::Settings {}.icon(), size: IconSize::Sm } },
+                current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
             }
         }
-        div { class: "a206-nav-group",
-            NavHeading { "Workbench" }
-            for item in workbench {
-                NavItem { current: item.is_current(&route), href: item.to_string(), icon: item.icon(), "{item.label()}" }
-            }
-        }
-        div { class: "a206-sidebar-footer a206-nav-group",
-            NavList { for item in control {
-                NavLink { label: item.label(), href: item.to_string(), icon: rsx! { Icon { name: item.icon(), size: IconSize::Sm } },
-                    current: if route == item { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
+        // The way to the gateway's page says whether the gateway answers, in
+        // color wherever the user is: green while it does. In the rail the
+        // dot alone says it.
+        Cluster { justify: if rail { ClusterJustify::Center } else { ClusterJustify::Start },
+            LinkButton { size: ButtonSize::Sm, href: Route::Gateway {}.to_string(),
+                variant: if on_gateway { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                aria_current: on_gateway.then_some("page"),
+                aria_label: rail.then_some(gateway), title: rail.then_some(gateway),
+                Badge { tone: if connected { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
+                    if !rail { "{gateway}" }
                 }
-            } }
+            }
         }
+        SignOut {}
     } }
-}
-
-/// One sidebar link with its icon, marked while `current`.
-#[component]
-fn NavItem(current: bool, href: String, icon: IconName, children: Element) -> Element {
-    rsx! {
-        LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, class: if current { "a206-nav-active" } else { "" }, href,
-            Icon { name: icon, size: IconSize::Sm } {children}
-        }
-    }
 }

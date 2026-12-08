@@ -1,6 +1,7 @@
-//! The details beside a conversation: usage, engine and grants, context,
-//! budgets and delegation. The composer's details popover shows the parts
-//! that split view, which has no inspector, still needs.
+//! A conversation's details, in a dialog over it, as sections that open one
+//! at a time: usage and cost, context, the engine and its grants, tools, run
+//! limits and delegation.
+use super::Details;
 use crate::{State, dispatch, use_snapshot, use_thread};
 use a206_core::{
     Capability, CodingBackend, Command, InstructionStatus, ModelInfo, RunState, Thread,
@@ -9,38 +10,142 @@ use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 mod facts;
-pub(super) use facts::ThreadFacts;
 
+/// The dialog: what `thread` runs on at a glance, then its sections. It
+/// stays in the page while closed, so closing it is the platform's own and
+/// focus goes back to the control that opened it; closed, it holds nothing
+/// and reads nothing. A command it runs that the gateway refuses says why
+/// inside it, where the reader is.
 #[component]
-pub(super) fn Inspector(thread: Thread) -> Element {
-    let models = use_snapshot(|snapshot| snapshot.models().cloned().collect::<Vec<_>>());
-    let id = thread.id;
-    rsx! { Stack { tag: HtmlTag::Aside, class: "a206-inspector", aria_label: "Conversation details",
-        h3 { "Conversation details" }
-        ThreadFacts { thread: thread.clone() }
-        BackendControls { thread: thread.clone() }
-        if thread.backend == CodingBackend::Native {
-            Stack { key: "{id}",
-                Divider {}
-                crate::budgets::RunBudgets { thread: id }
-                Divider {}
-                crate::tools::ToolPermissions { thread: id }
+pub(super) fn Inspector(thread: Option<Thread>) -> Element {
+    let mut state = use_context::<State>();
+    let Details {
+        mut open,
+        mut expanded,
+    } = Details::use_shared();
+    let all = expanded();
+    let shown = thread.is_some();
+    rsx! { Dialog { open: shown, onclose: move |_| open.set(None), size: DialogSize::Lg, scrollable: true,
+        title: rsx! { "Conversation details" },
+        description: thread.as_ref().map(|thread| rsx! { "{thread.title}" }),
+        close_label: name!("Close details"),
+        footer: shown.then(|| rsx! {
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| expanded.set(!all),
+                Icon { name: if all { IconName::Minus } else { IconName::Maximize }, size: IconSize::Sm }
+                if all { "Close every section" } else { "Open every section" }
             }
+            Button { variant: ButtonVariant::Primary, onclick: move |_| open.set(None), "Done" }
+        }),
+        if shown && let Some(report) = state.error.read().clone() {
+            crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| state.error.set(None) }
         }
-        Divider {}
-        crate::subagents::Subagents { thread: id }
-        Divider {}
-        h3 { "Subagent models" }
-        Text { tone: TextTone::Muted, "Choose which models this conversation may delegate to." }
-        if models.read().is_empty() { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
-        for model in models.read().iter() {
-            SubagentModel { key: "{model.key.provider}:{model.key.model}", thread: id, model: model.clone() }
-        }
-        if !thread.subagent_models.is_empty() {
-            crate::profiles::Delegate { thread: id }
-            crate::teams::StartTeam { thread: id }
+        if let Some(thread) = thread {
+            Sections { key: "{thread.id}", thread }
         }
     } }
+}
+
+/// A conversation's details: an overview that is always shown, and one
+/// section per subject.
+#[component]
+pub(super) fn Sections(thread: Thread) -> Element {
+    let id = thread.id;
+    let native = thread.backend == CodingBackend::Native;
+    let grants = match thread.grant.capabilities.len() {
+        0 => None,
+        count => Some(format!("{count} on")),
+    };
+    let instructions = match thread.instructions.len() {
+        0 => None,
+        1 => Some("1 instruction file".to_owned()),
+        count => Some(format!("{count} instruction files")),
+    };
+    let delegation = match thread.subagent_models.len() {
+        0 => None,
+        1 => Some("1 model allowed".to_owned()),
+        count => Some(format!("{count} models allowed")),
+    };
+    rsx! {
+        facts::Overview { thread: thread.clone() }
+        Divider {}
+        Section { icon: IconName::Info, title: "Usage and cost", open: true,
+            facts::Usage { thread: thread.clone() }
+        }
+        Section { icon: IconName::File, title: "Context", hint: instructions,
+            facts::ContextWindow { thread: thread.clone() }
+            ContextControls { thread: thread.clone() }
+        }
+        Section { icon: IconName::Lock, title: "Engine and grants", hint: grants,
+            BackendControls { thread: thread.clone() }
+        }
+        if native {
+            Section { icon: IconName::Terminal, title: "Tools",
+                crate::tools::ToolPermissions { thread: id }
+            }
+            Section { icon: IconName::Clock, title: "Run limits",
+                crate::budgets::RunBudgets { key: "{id}", thread: id }
+            }
+        }
+        Section { icon: IconName::User, title: "Delegation", hint: delegation,
+            Delegation { thread: id, delegates: !thread.subagent_models.is_empty() }
+        }
+    }
+}
+
+/// One section of the details. Closed, it holds nothing: what is inside is
+/// built when the section first opens, so a closed section reads nothing and
+/// asks the gateway for nothing. Once built it stays, open or closed, so a
+/// field being edited keeps its text when every section is opened or closed
+/// at once.
+#[component]
+fn Section(
+    icon: IconName,
+    title: &'static str,
+    /// What is inside, in a few words, shown beside the title.
+    #[props(default)]
+    hint: Option<String>,
+    /// Whether the section is open before anyone asks.
+    #[props(default)]
+    open: bool,
+    children: Element,
+) -> Element {
+    // "Open every section" changes what this asks of its disclosure, which
+    // opens or closes in place and keeps what the reader did until then.
+    let wanted = open || (Details::use_shared().expanded)();
+    let mut opened = use_signal(|| false);
+    let mut built = use_hook(|| CopyValue::new(false));
+    if wanted || opened() {
+        built.set(true);
+    }
+    rsx! { Disclosure { open: wanted, hint: hint.map(|hint| rsx! { "{hint}" }),
+        onopenchange: move |now: bool| if now && !*opened.peek() { opened.set(true); },
+        summary: rsx! {
+            Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, Icon { name: icon, size: IconSize::Sm } "{title}" }
+        },
+        if *built.peek() { Stack { {children} } }
+    } }
+}
+
+/// The conversation's subagents, the models it may delegate to and, once it
+/// may delegate, the profiles and teams it can start.
+#[component]
+fn Delegation(thread: Uuid, delegates: bool) -> Element {
+    let models = use_snapshot(|snapshot| snapshot.models().cloned().collect::<Vec<_>>());
+    rsx! {
+        crate::subagents::Subagents { thread }
+        Stack {
+            Text { tag: HtmlTag::H3, type_role: Some(TypeRole::Label), "Subagent models" }
+            Text { tone: TextTone::Muted, "Choose which models this conversation may delegate to." }
+            if models.read().is_empty() { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
+            for model in models.read().iter() {
+                SubagentModel { key: "{model.key.provider}:{model.key.model}", thread, model: model.clone() }
+            }
+        }
+        if delegates {
+            crate::profiles::Delegate { thread }
+            crate::teams::StartTeam { thread }
+        }
+    }
 }
 
 /// Whether this conversation may delegate to `model`.
@@ -68,7 +173,7 @@ fn check_state(on: bool) -> CheckState {
 
 /// The coding-agent backend and the tools it is granted.
 #[component]
-pub(super) fn BackendControls(thread: Thread) -> Element {
+fn BackendControls(thread: Thread) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
     let selected = use_thread(id, |t| t.backend.label().to_owned());
@@ -87,7 +192,6 @@ pub(super) fn BackendControls(thread: Thread) -> Element {
         Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
     let grants = thread.grant.capabilities.clone();
     rsx! { Stack {
-        h3 { "Agent engine" }
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
             onchange: move |value: String| { if let Some(backend) = CodingBackend::ALL.into_iter().find(|kind| kind.label() == value) { dispatch(state, Command::SetBackend { thread: id, backend, capabilities: grants.iter().copied().filter(|c| backend.grantable().contains(c)).collect() }); } }
@@ -164,7 +268,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
 
 /// Compaction and the project instruction files of the latest run.
 #[component]
-pub(super) fn ContextControls(thread: Thread) -> Element {
+fn ContextControls(thread: Thread) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
     let native = thread.backend == CodingBackend::Native;
@@ -178,19 +282,18 @@ pub(super) fn ContextControls(thread: Thread) -> Element {
         native && thread.state != RunState::Running && thread.model.is_some(),
     );
     rsx! { Stack {
-        strong { "Context" }
         if native {
             Text { tone: TextTone::Muted,
                 {format!("Earlier messages are summarized automatically when a request uses more than {}% of the context limit the model's API reports. With no reported limit, only you can compact.", a206_core::COMPACTION_THRESHOLD_PERCENT)}
             }
-            p { class: "a206-fact-note", {format!("{summaries} summaries in this conversation")} }
+            Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), {format!("{summaries} summaries in this conversation")} }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability,
                 title: "Summarize all but the latest turn, or all but the latest turn's request and last two steps, with this conversation's model",
                 onclick: move |_| dispatch(state, Command::CompactThread { thread: id }),
                 "Compact earlier messages"
             }
         }
-        strong { "Project instructions" }
+        Text { tag: HtmlTag::H3, type_role: Some(TypeRole::Label), "Project instructions" }
         if thread.instructions.is_empty() {
             Text { tag: HtmlTag::Span, tone: TextTone::Muted, "None loaded by the latest run" }
         }

@@ -29,7 +29,7 @@ struct Running {
     state: State,
     /// The conversation on screen.
     open: Uuid,
-    /// A conversation the sidebar lists but that is not open.
+    /// A conversation the list shows but that is not open.
     other: Uuid,
 }
 
@@ -113,7 +113,7 @@ fn running() -> Running {
     let others: Vec<Thread> = (0..20)
         .map(|_| conversation(Uuid::new_v4().to_string(), 4))
         .collect();
-    // The newest conversation, which the sidebar lists.
+    // The newest conversation, at the top of the conversation list.
     let other = others.last().map(|t| t.id).expect("other conversations");
     let id = open.id;
     let mut snapshot = empty_snapshot();
@@ -138,22 +138,32 @@ fn running() -> Running {
     let settled =
         (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
     assert!(settled, "the app never stops rendering");
-    let state = shell_state(&dom);
+    let state = crate::state::provided::<State>(&dom).expect("the shell provides the app's state");
+    // The details and their sections are closed until asked for. Open them
+    // all, so everything they show is on screen while the reply streams.
+    let details = crate::state::provided::<crate::conversation::Details>(&dom)
+        .expect("the shell provides the state of the details");
+    dom.in_scope(ScopeId::ROOT, || {
+        let crate::conversation::Details {
+            mut open,
+            mut expanded,
+        } = details;
+        open.set(Some(id));
+        expanded.set(true);
+    });
+    let settled =
+        (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
+    assert!(settled, "the app never stops rendering with details open");
+    assert!(
+        dioxus_ssr::render(&dom).contains("Close every section"),
+        "the details did not open"
+    );
     Running {
         dom,
         state,
         open: id,
         other,
     }
-}
-
-/// The [`State`] the shell provides, from the first component below it.
-fn shell_state(dom: &VirtualDom) -> State {
-    (0..10_000)
-        .map(ScopeId)
-        .filter(|scope| dom.get_scope(*scope).is_some())
-        .find_map(|scope| dom.in_scope(scope, try_consume_context::<State>))
-        .expect("the shell provides the app's state")
 }
 
 impl Running {
@@ -216,23 +226,32 @@ fn a_reply_streaming_into_the_open_conversation_renders_its_message_alone() {
     // Nothing around the transcript shows its messages.
     for around in [
         "Sidebar",
-        "NavItem",
-        "StatusBar",
+        "NavLink",
+        "ConversationPane",
+        "ConversationRow",
+        "View",
+        "Page",
+        "History",
         "CommandPalette",
         "PaletteRow",
-        "WorkspaceHeader",
+        "Workspace",
+        "WorkspaceActions",
         "ThreadPlan",
         "Composer",
         "RunSettings",
         "ModelSelector",
         "UsageWidgets",
-        "DetailsPopover",
         "Inspector",
-        "ThreadFacts",
+        "Sections",
+        "Section",
+        "Overview",
+        "Usage",
+        "ContextWindow",
         "ContextControls",
         "BackendControls",
         "BackendGrant",
         "SubagentModel",
+        "Delegation",
         "Subagents",
         "RunBudgets",
         "ToolPermissions",
@@ -262,12 +281,14 @@ fn what_the_parts_around_a_transcript_show_still_follows_the_snapshot() {
         }
     });
     let html = dioxus_ssr::render(&app.dom);
-    // The sidebar lists the new title, and the finished reply's Stop button
-    // is Send again.
-    assert!(
-        rendered.iter().any(|name| name == "Sidebar"),
-        "{rendered:?}"
-    );
+    // The conversation list shows the new title, the sidebar stops counting
+    // the finished reply as running, and its Stop button is Send again.
+    for follows in ["ConversationPane", "Sidebar"] {
+        assert!(
+            rendered.iter().any(|name| name == follows),
+            "{follows} did not follow the snapshot: {rendered:?}"
+        );
+    }
     assert!(html.contains(&renamed), "{html}");
     assert!(
         html.contains("Send message") && !html.contains("Stop response"),

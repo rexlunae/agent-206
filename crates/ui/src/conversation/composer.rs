@@ -1,6 +1,6 @@
 //! The message composer: one growing text field with its toolbar of
 //! attachments, run settings, usage widgets and send controls.
-use super::{Draft, Drafts, Selected, inspector};
+use super::{Draft, Drafts, Selected};
 use crate::{State, dispatch, route::Route};
 use a206_core::{CodingBackend, Command, ErrorKind, ErrorReport, Reply, RunState, Thread};
 use fc_dioxus::prelude::*;
@@ -170,7 +170,6 @@ pub(super) fn Composer(
             .and_then(|m| m.image_input)
     })()
     .flatten();
-    let details = use_id();
     rsx! { div { class: "a206-composer",
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
             SlashSuggestions { draft: typed_text }
@@ -200,7 +199,7 @@ pub(super) fn Composer(
                     RunSettings { thread: thread.clone(), running }
                 }
                 div { class: "a206-compose-widgets",
-                    usage::UsageWidgets { thread: thread.clone(), details: details.clone() }
+                    usage::UsageWidgets { thread: thread.clone() }
                     LinkButton { icon_label: name!("Edit mode prompts"), title: "Edit mode prompts", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                         href: Route::Prompts {}.to_string(), Icon { name: IconName::Settings } }
                     if steerable { SteerButton { text: typed_text, submit } }
@@ -220,7 +219,6 @@ pub(super) fn Composer(
                         stop: move |()| dispatch(state, Command::CancelRun { thread: id }) }
                 }
             }
-            DetailsPopover { id: details, thread }
         }
     } }
 }
@@ -329,22 +327,6 @@ fn RunSettings(thread: Thread, running: bool) -> Element {
             }
         }
     }
-}
-
-/// What the composer's usage widgets open: the inspector parts split view
-/// still needs, since it has no inspector.
-#[component]
-fn DetailsPopover(id: Id, thread: Thread) -> Element {
-    let thread_id = thread.id;
-    rsx! { Popover { id, class: "a206-chat-popover", title: rsx! { "Conversation details" },
-        inspector::ThreadFacts { thread: thread.clone() }
-        inspector::ContextControls { thread: thread.clone() }
-        inspector::BackendControls { thread: thread.clone() }
-        if thread.backend == CodingBackend::Native {
-            crate::budgets::RunBudgets { key: "{thread_id}", thread: thread_id }
-        }
-        crate::subagents::Subagents { thread: thread_id }
-    } }
 }
 
 #[cfg(test)]

@@ -1,28 +1,57 @@
 //! The Connections page: model provider connections, the preset library,
 //! search services and coding-agent runtimes.
 use super::{backends::BackendRuntimes, presets::PresetLibrary};
-use crate::{PageFrame, State, dispatch, route::Route};
+use crate::{PageFrame, Saving, State, dispatch, forms::PageSection};
 use a206_core::{Catalog, Command, ProviderApi, ProviderConfig};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
+/// What the page's dialog holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Opened {
+    NewProvider,
+    Library,
+    NewSearch,
+}
+
 #[component]
 pub(crate) fn Providers() -> Element {
-    let state = use_context::<State>();
     // One connection editor is open at a time.
     let editing = use_signal(|| None::<Uuid>);
-    let providers = state.data.read().settings.providers.clone();
-    rsx! { PageFrame { icon: IconName::Link, kicker: "Settings", title: "Connections", description: "Connect an API endpoint. Its available models and reported limits are discovered live.", settings_child: true,
-        NewConnection {}
-        for provider in providers {
-            ProviderCard { key: "{provider.id}", provider, editing }
+    let mut opened = use_signal(|| None::<Opened>);
+    let providers = crate::use_snapshot(|snapshot| snapshot.settings.providers.clone());
+    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
+        PageSection { title: "Model providers", note: "An API endpoint and its vault credential. Its models and reported limits are discovered live.",
+            actions: rsx! {
+                Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::Library)), "Provider library" }
+                Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
+                    Icon { name: IconName::Plus, size: IconSize::Sm } "Add provider" }
+            },
+            if providers.read().is_empty() {
+                Text { tone: TextTone::Muted, "No providers yet. Add one to choose its models in a conversation." }
+            }
+            for provider in providers.read().iter().cloned() {
+                ProviderCard { key: "{provider.id}", provider, editing }
+            }
         }
-        PresetLibrary {}
-        crate::search_services::SearchServices {}
-        BackendRuntimes {}
-        Alert { title: rsx! { "Credentialed providers" },
-            p { "Choose or add a vault credential for the provider's exact origin. Unlock the vault and pair the gateway before use. You can disable the credential or change its permitted destinations in Security. Agent-use policies do not govern requests made by a configured provider." }
-            LinkButton { href: Route::Security {}.to_string(), variant: ButtonVariant::Secondary, "Open Security" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }
+        PageSection { title: "Web search", note: "Services the web_search tool sends queries to. A conversation can use one once it has the network grant and permits the tool.",
+            actions: rsx! { Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewSearch)),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "Add search service" } },
+            crate::search_services::SearchServices {}
+        }
+        PageSection { title: "Coding-agent backends", note: "Optional Codex or Claude Agent runtimes, configured separately from model providers.",
+            BackendRuntimes {}
+        }
+        match opened() {
+            Some(Opened::NewProvider) => rsx! { NewConnection { onclose: move |_| opened.set(None) } },
+            Some(Opened::Library) => rsx! {
+                Dialog { open: true, onclose: move |_| opened.set(None), title: rsx! { "Provider library" }, size: DialogSize::Lg, scrollable: true,
+                    description: rsx! { "The presets Add provider offers. Stored overrides never change existing connections." },
+                    PresetLibrary {}
+                }
+            },
+            Some(Opened::NewSearch) => rsx! { crate::search_services::AddSearchService { onclose: move |_| opened.set(None) } },
+            None => rsx! {},
         }
     } }
 }
@@ -35,9 +64,9 @@ fn key_origin(endpoint: &str) -> Option<String> {
 }
 
 /// Adding a connection from a preset or by hand, with a vault credential
-/// chosen or added for its origin.
+/// chosen or added for its origin, in a dialog.
 #[component]
-fn NewConnection() -> Element {
+fn NewConnection(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut label = use_signal(String::new);
     let mut endpoint = use_signal(String::new);
@@ -49,13 +78,35 @@ fn NewConnection() -> Element {
     let adding = adding_key().is_some();
     let edit_availability = Availability::enabled_when(!adding);
     let origin = key_origin(&endpoint());
-    let presets = state.data.read().settings.provider_presets.effective();
+    let presets = use_snapshot_presets();
+    let presets = presets.read();
     let selected = presets
         .iter()
         .find(|p| Some(&p.id) == preset.read().as_ref());
-    rsx! {
-        Card { CardHeader { CardTitle { "Add a provider" } CardSubtitle { "Choose a connector. Models and account facts come from its API." } }
-            CardBody { GridAuto {
+    // The dialog closes once the gateway has taken the connection; one it
+    // refuses is shown here, with the fields as they were.
+    let saving = Saving::use_new();
+    use_effect(move || {
+        if saving.saved() {
+            onclose.call(());
+        }
+    });
+    let sending = saving.sending();
+    rsx! { Dialog { open: true, onclose, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
+        description: rsx! { "Choose a connector. Its models and account facts come from its API." },
+        footer: rsx! {
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || sending || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
+                state.save_settings_for(saving, |settings| {
+                    settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
+                });
+            }, if sending { "Saving…" } else { "Save connection" } }
+        },
+        Stack {
+            if let Some(report) = saving.rejected() {
+                crate::error::ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| saving.dismiss() }
+            }
+            GridAuto {
                 Field { label: rsx! { "Provider" }, Select { label: name!("Provider connector"), availability: edit_availability.clone(), value: ReadSignal::from(preset), placeholder: "Choose provider",
                     options: presets.iter().map(|p| SelectChoice::new(p.id.clone(), p.name.clone()).in_group(p.group.clone())).collect(),
                     onchange: move |value: String| { if let Some(p) = state.data.read().settings.provider_presets.effective().into_iter().find(|p| p.id == value) { preset.set(Some(value)); label.set(p.name); endpoint.set(p.base_url); api.set(p.api.label().into()); credential.set(None); } }
@@ -65,35 +116,35 @@ fn NewConnection() -> Element {
                 Field { label: rsx! { "Protocol" }, Select { label: name!("Provider API protocol"), availability: edit_availability.clone(), value: ReadSignal::from(api_value),
                     options: ProviderApi::ALL.into_iter().map(|a| SelectChoice::new(a.label(), a.label())).collect(), onchange: move |value| api.set(value)
                 } }
-            } }
-            CardBody { Text { tone: TextTone::Muted, {selected.map(|p| p.setup.clone()).unwrap_or_else(|| "Select a provider, or enter a custom connection below. No accounts are activated by the preset library.".into())} } }
-            CardBody {
-                if credential().is_none() {
-                    p { "No vault credential selected." }
-                } else {
-                    p { "Vault credential selected." }
-                    Button { variant: ButtonVariant::Ghost, availability: edit_availability.clone(), onclick: move |_| credential.set(None), "Remove credential selection" }
-                }
             }
-            CardFooter {
-                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || origin.is_none())), onclick: move |_| {
+            Text { tone: TextTone::Muted, {selected.map(|p| p.setup.clone()).unwrap_or_else(|| "Choose a provider, or enter a custom connection. The preset library activates no accounts.".into())} }
+            Cluster {
+                if credential().is_none() {
+                    Badge { "No vault credential" }
+                } else {
+                    Badge { tone: BadgeTone::Success, "Vault credential selected" }
+                    Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, availability: edit_availability.clone(), onclick: move |_| credential.set(None), "Remove credential selection" }
+                }
+                Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || origin.is_none())), onclick: move |_| {
                     if let Some(origin) = key_origin(&endpoint()) {
                         adding_key.set(Some(crate::vault::ProviderKey { label: label().trim().to_owned(), origin }));
                     }
                 }, "Choose or add vault credential" }
-                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
-                    state.save_settings(|settings| {
-                        settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
-                    });
-                }, "Save connection" }
+            }
+            if let Some(provider) = adding_key() {
+                Text { tone: TextTone::Muted, "Unlock the vault and choose a credential bound to this origin, or select Add API key. A new key is saved separately before the connection; canceling setup does not delete it." }
+                crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| { credential.set(Some(name)); adding_key.set(None); } }
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
+            } else {
+                Text { tone: TextTone::Muted, "A credential is bound to the provider's exact origin. Unlock the vault and pair the gateway before use; Security disables a credential or changes where it may be sent." }
             }
         }
-        if let Some(provider) = adding_key() {
-            p { "Unlock the vault and choose a credential bound to this origin, or select Add API key. A new key is saved separately before the connection; canceling setup does not delete it." }
-            crate::vault::VaultSection { provider: Some(provider), onsaved: move |name: String| { credential.set(Some(name)); adding_key.set(None); } }
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| adding_key.set(None), "Close vault setup" }
-        }
-    }
+    } }
+}
+
+/// The provider presets the library currently offers.
+fn use_snapshot_presets() -> Memo<Vec<a206_core::ProviderPreset>> {
+    crate::use_snapshot(|snapshot| snapshot.settings.provider_presets.effective())
 }
 
 /// One connection, its catalog, and editing, refreshing or removing it.
@@ -142,11 +193,12 @@ fn CatalogDetails(catalog: Catalog) -> Element {
             .unwrap_or_else(|| "not reported".into())
     };
     rsx! {
-        Cluster { Badge { "{catalog.models.len()} models" } Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Last refreshed: {catalog.fetched_at} · expires: {catalog.expires_at}" } }
-        for model in &catalog.models {
-            Cluster { justify: ClusterJustify::Between, span { "{model.name}" } Text { tag: HtmlTag::Span, tone: TextTone::Muted, mono: true, {model.context_limit.map(|v| format!("{v} context")).unwrap_or_else(|| "Context not reported".into())} } }
-            Text { tone: TextTone::Muted, mono: true, {format!("Input: {} · Output: {}", per_token(model.input_cost_per_token), per_token(model.output_cost_per_token))} }
+        Text { tone: TextTone::Muted, "Refreshed {catalog.fetched_at} · expires {catalog.expires_at} · account balance: {catalog.balance.map(|v| v.to_string()).unwrap_or_else(|| \"not reported by this API\".into())}" }
+        Disclosure { summary: rsx! { "{catalog.models.len()} models" },
+            for model in &catalog.models {
+                Cluster { justify: ClusterJustify::Between, span { "{model.name}" } Text { tag: HtmlTag::Span, tone: TextTone::Muted, mono: true, {model.context_limit.map(|v| format!("{v} context")).unwrap_or_else(|| "Context not reported".into())} } }
+                Text { tone: TextTone::Muted, mono: true, {format!("Input: {} · Output: {}", per_token(model.input_cost_per_token), per_token(model.output_cost_per_token))} }
+            }
         }
-        Text { tone: TextTone::Muted, "Account balance: {catalog.balance.map(|v| v.to_string()).unwrap_or_else(|| \"not reported by this API\".into())}" }
     }
 }

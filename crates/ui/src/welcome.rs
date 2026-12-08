@@ -169,7 +169,7 @@ pub(crate) fn Welcome() -> Element {
     let skills = (listing.skills)();
     let extras = extras(&snapshot, gateway_running, skills.as_ref());
     let skills_failed = skills.and_then(Result::err);
-    rsx! { PageFrame { icon: IconName::Check, kicker: "Get started", title: "Set up Agent 206.", description: "Each step shows what your gateway and vault report now. Finish them in any order; this page updates as you go.", settings_child: true,
+    rsx! { PageFrame { icon: IconName::Check, title: "Get started", description: "Each step shows what your gateway and vault report now. Finish them in any order; this page updates as you go.",
         SetupChecklist { steps }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }

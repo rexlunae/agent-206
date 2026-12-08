@@ -1,46 +1,18 @@
 /* Product layout and compact chat composition, using future-css theme tokens. */
 html, body, #main { margin: 0; min-block-size: 100%; }
 body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--fc-color-bg-canvas); }
-.a206-app { min-block-size: 100dvh; color: var(--fc-color-text-default); background-color: var(--fc-color-bg-canvas); background-image: var(--fc-theme-canvas-image, none); }
-.a206-shell { block-size: 100dvh; display: flex; flex-direction: column; overflow: hidden; }
-.a206-topbar { display: flex; align-items: center; justify-content: space-between; gap: var(--fc-space-4); padding: var(--fc-space-2) var(--fc-space-4); border-block-end: 1px solid var(--fc-color-accent-border); background: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); --fc-content-fg: var(--fc-color-accent-text); box-shadow: var(--fc-shadow-raised); }
-.a206-brand { display: flex; align-items: center; gap: var(--fc-space-3); font-weight: 700; letter-spacing: -.035em; font-size: 1.2rem; }
-.a206-brand img { inline-size: 34px; block-size: 34px; }
-.a206-brand span { letter-spacing: .12em; font-size: .65rem; font-weight: 500; color: var(--fc-color-text-muted); }
-.a206-workspace { flex: 1; min-block-size: 0; overflow: hidden; }
-.a206-workspace > .fc-split { block-size: 100%; }
-.a206-sidebar { block-size: 100%; display: flex; flex-direction: column; padding: var(--fc-space-3); gap: var(--fc-space-3); overflow: auto; inline-size: 100%; min-inline-size: 0; border: 0; border-radius: 0; color: var(--fc-color-selected-fg, var(--fc-color-text-default)); background: var(--fc-color-selected-bg, var(--fc-color-bg-muted)); }
-.a206-sidebar .fc-btn { justify-content: flex-start; inline-size: 100%; min-block-size: 1.875rem; }
-.a206-sidebar .fc-u-overline { margin-block: var(--fc-space-2) var(--fc-space-1); }
-.a206-nav-group { display: flex; flex-direction: column; gap: 0; }
-.a206-sidebar-footer { margin-block-start: auto; padding-block-start: var(--fc-space-4); border-block-start: 1px solid var(--fc-color-border-subtle); }
-.a206-main { block-size: 100%; display: flex; flex-direction: column; min-inline-size: 0; overflow: hidden; }
-.a206-page { overflow: auto; padding: clamp(1rem, 2vw, 1.75rem); block-size: 100%; }
-.a206-page-inner { max-inline-size: 1100px; margin-inline: auto; display: flex; flex-direction: column; gap: var(--fc-space-4); }
-.a206-page h1 { font-size: clamp(1.8rem, 3vw, 3.1rem); letter-spacing: -.055em; font-weight: 500; line-height: 1.1; margin: .5rem 0; }
 .a206-page h2 { font-size: 1.2rem; font-weight: 550; letter-spacing: -.025em; color: var(--fc-color-accent-text); }
 .a206-page .fc-card h2 { color: inherit; }
 .a206-page .fc-card--feature { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); --fc-content-fg: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-page .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
-.a206-page-heading { display: flex; align-items: center; gap: var(--fc-space-3); margin-block: var(--fc-space-2); }
-.a206-page-heading h1 { margin-block: 0; min-inline-size: 0; overflow-wrap: anywhere; }
-.a206-page-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; padding: var(--fc-space-3); border: 1px solid var(--fc-color-border-subtle); border-radius: var(--fc-radius-lg); background: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); }
 .a206-field-controls { display: flex; gap: var(--fc-space-3); align-items: center; flex-wrap: wrap; }
 .a206-field-controls > .fc-input { flex: 1 1 14rem; inline-size: auto; min-inline-size: 0; }
 .a206-field-controls > .fc-btn { flex: none; }
 .a206-plan { display: flex; flex-direction: column; gap: var(--fc-space-2); }
 .a206-plan-steps { display: flex; flex-direction: column; gap: var(--fc-space-2); margin: 0; padding-inline-start: 0; list-style: none; }
-.a206-hero { padding-block: var(--fc-space-6); display: grid; gap: var(--fc-space-6); align-items: center; padding: var(--fc-space-5); grid-template-columns: 1fr auto; }
-.a206-hero-copy { max-inline-size: 540px; }
-.a206-hero-copy p { font-size: .85rem; line-height: 1.5; margin-block: var(--fc-space-2) var(--fc-space-3); }
 .a206-number { font-family: var(--fc-font-family-mono, monospace); font-size: .7rem; color: var(--fc-content-muted, var(--fc-color-text-muted)); }
 .a206-card-action { inline-size: 100%; }
-.a206-chat-header { padding: var(--fc-space-1) var(--fc-space-4); min-block-size: 2.5rem; flex: none; border-block-end: 1px solid var(--fc-color-accent-border); font-size: .8rem; background: var(--fc-color-accent-bg-subtle); }
 .a206-chat-actions { flex-wrap: nowrap; gap: var(--fc-space-1); }
-.a206-split-selector { inline-size: 12rem; max-inline-size: 32vw; border-color: transparent; background-color: transparent; font-size: .75rem; }
-.a206-chat-layout { flex: 1; min-block-size: 0; overflow: hidden; padding: var(--fc-space-2); }
-.a206-chat-layout > .fc-split { block-size: 100%; }
-.a206-conversation { display: flex; flex-direction: column; block-size: 100%; min-inline-size: 0; overflow: hidden; border-radius: min(var(--fc-radius-xl), 1rem); background: var(--fc-color-bg-surface); }
 .a206-messages { flex: 1; min-block-size: 100px; overflow: auto; padding: var(--fc-space-3) var(--fc-space-4); }
 .a206-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .a206-message-reasoning { overflow-wrap: anywhere; line-height: 1.55; color: var(--fc-color-text-muted); margin: 0; }
@@ -69,17 +41,9 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-context-widget { white-space: nowrap; color: var(--fc-color-text-muted); gap: var(--fc-space-1); font-variant-numeric: tabular-nums; }
 .a206-context-dot { inline-size: .5rem; block-size: .5rem; border: 1.5px solid currentColor; border-radius: 50%; opacity: .7; }
 .a206-compose-toolbar .a206-compose-send { inline-size: 1.875rem; padding: 0; border-radius: 50%; }
-.a206-chat-popover { inline-size: min(22rem, 90vw); }
-.a206-thread-facts { font-size: .75rem; }
 .a206-fact-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); align-items: baseline; gap: var(--fc-space-2) var(--fc-space-3); margin: 0; }
 .a206-fact-grid dt { color: var(--fc-content-muted, var(--fc-color-text-muted)); }
 .a206-fact-grid dd { overflow-wrap: anywhere; margin: 0; text-align: end; font-variant-numeric: tabular-nums; }
-.a206-fact-note { font-size: .65rem; color: var(--fc-content-muted, var(--fc-color-text-muted)); margin-block: var(--fc-space-2) var(--fc-space-3); }
-.a206-permissions { display: flex; flex-wrap: wrap; gap: var(--fc-space-2); align-items: center; }
-.a206-inspector { padding: var(--fc-space-3) var(--fc-space-4); gap: var(--fc-space-3); overflow: auto; block-size: 100%; font-size: .8rem; margin-inline-start: var(--fc-space-2); border-radius: min(var(--fc-radius-xl), 1rem); background: var(--fc-color-bg-raised); }
-.a206-inspector h3 { font-size: .8rem; margin-block: var(--fc-space-1); }
-.a206-inspector p { margin-block: var(--fc-space-1); }
-.a206-statusbar { display: flex; justify-content: space-between; padding: var(--fc-space-2) var(--fc-space-5); font-size: .7rem; color: var(--fc-color-selected-fg, var(--fc-color-text-default)); border-block-start: 1px solid var(--fc-color-border-subtle); gap: var(--fc-space-3); align-items: center; padding-block: var(--fc-space-1); background: var(--fc-color-selected-bg, var(--fc-color-bg-muted)); }
 .a206-status { padding: var(--fc-space-2) var(--fc-space-4); background: var(--fc-color-bg-muted); font-size: .8rem; }
 .a206-error-causes { margin-block: var(--fc-space-1) 0; padding-inline-start: var(--fc-space-4); }
 .a206-document { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--fc-font-family-mono, monospace); font-size: .85rem; line-height: 1.7; }
@@ -87,7 +51,6 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-tool-output { margin: 0; max-block-size: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; padding: var(--fc-space-2); border: 1px solid var(--fc-color-border-subtle); border-radius: var(--fc-radius-md, .375rem); background: var(--fc-color-bg-muted); font-family: var(--fc-font-family-mono, monospace); font-size: .8rem; }
 .a206-gateway-copy { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 
-.a206-pane-title { padding: var(--fc-space-2) var(--fc-space-4); flex: none; border-block-end: 1px solid var(--fc-color-border-subtle); font-size: .75rem; background: var(--fc-color-accent-bg-subtle); }
 
 /* The input covers the label so it still takes clicks and file drops. Native file inputs
    paint their picker beyond their own box (WebKit), so the label clips its contents;
@@ -103,32 +66,17 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-message-image figcaption { font-size: .7rem; color: var(--fc-color-text-muted); overflow-wrap: anywhere; }
 .a206-account-widget { white-space: nowrap; color: var(--fc-color-text-muted); font-variant-numeric: tabular-nums; }
 
-.a206-sidebar .fc-nav__header { padding: var(--fc-space-1) var(--fc-space-2); }
-.a206-sidebar .fc-nav__title { color: var(--fc-color-accent-text); font-size: .7rem; text-transform: uppercase; letter-spacing: .1em; }
-.a206-sidebar .fc-nav__heading { padding-inline: var(--fc-space-2); margin-block: var(--fc-space-2) var(--fc-space-1); font-size: .6rem; }
-.a206-sidebar .a206-nav-active, .a206-sidebar .fc-btn[aria-pressed="true"] { background: var(--fc-nav-selected-bg, var(--fc-color-accent-bg-subtle)); color: var(--fc-nav-selected-fg, var(--fc-color-accent-text)); }
-.a206-nav-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
-.a206-sidebar .fc-badge { font-size: .6rem; padding: 0 var(--fc-space-1-5); }
-.a206-statusbar .fc-badge { font-size: .65rem; }
-.a206-hero .fc-u-text-muted { color: inherit; }
 
 .a206-messages .fc-chat { --fc-chat-bg: transparent; --fc-chat-gap: var(--fc-space-3); block-size: auto; padding: 0; overflow: visible; }
 .a206-chat-welcome { padding: var(--fc-space-3); border-radius: min(var(--fc-radius-xl), 1rem); }
 .a206-chat-welcome .fc-empty { padding: var(--fc-space-3); color: inherit; }
 .a206-chat-welcome .fc-empty__body { color: inherit; opacity: .85; }
 .a206-chat-welcome .fc-empty__title { color: inherit; font-size: .95rem; }
-.a206-inspector .fc-divider { margin-block: var(--fc-space-2); }
 
 @container (max-width: 560px) { .a206-tools-count { display: none; } .a206-compose-select { max-inline-size: 10rem; } }
 @container (max-width: 380px) { .a206-compose-selectors { flex-basis: 100%; } .a206-compose-widgets { inline-size: 100%; justify-content: flex-end; } .a206-context-widget { margin-inline-end: auto; } .a206-tools-count { display: inline; } }
-@media (prefers-reduced-motion: no-preference) { .a206-page-inner { animation: enter .25s ease-out; } @keyframes enter { from { opacity: .2; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } } }
-@media (max-width: 760px) { .a206-hero { grid-template-columns: 1fr; } .a206-brand span { display: none; } .a206-page { padding: var(--fc-space-4); } }
 @container (max-width: 700px) { .a206-compose-widgets { inline-size: 100%; } .a206-context-widget { margin-inline-end: auto; } }
-@media (forced-colors: active) { .a206-pane-title { background: Canvas; } .a206-compose-surface { border-color: ButtonText; } }
 
-.a206-recent-thread { inline-size: 100%; justify-content: flex-start; gap: var(--fc-space-3); padding-block: var(--fc-space-2); }
-.a206-recent-thread .a206-nav-title { display: flex; flex-direction: column; gap: var(--fc-space-1); font-size: .75rem; }
-.a206-recent-thread .fc-u-text-muted { font-size: .7rem; }
 /* Authenticator QR data stays black on white for scanners in every theme. */
 .a206-totp-qr { display: block; inline-size: min(16rem, 100%); block-size: auto; aspect-ratio: 1; margin-block: var(--fc-space-4); shape-rendering: crispEdges; forced-color-adjust: none; }
 .a206-quote { margin: 0; padding-inline-start: var(--fc-space-3); border-inline-start: 2px solid var(--fc-color-border-subtle); white-space: pre-wrap; }
@@ -137,3 +85,5 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-palette-results { max-block-size: min(60vh, 28rem); overflow-y: auto; }
 .a206-palette-current { background: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); border-radius: var(--fc-radius-md); }
 .a206-slash-commands { max-block-size: 14rem; overflow-y: auto; }
+
+@media (forced-colors: active) { .a206-compose-surface { border-color: ButtonText; } }

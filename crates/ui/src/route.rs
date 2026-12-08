@@ -6,20 +6,17 @@ use crate::pages::Gateway;
 use crate::{
     PageFrame, Shell,
     activity::Activity,
-    conversation::Workspace as Chat,
+    conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
     imports::Imports,
     inbox::Inbox,
     memory::Memory,
     messengers::Messengers,
     operations::Work,
-    pages::{
-        Conversations, Documents, Downloads, Extensions, Joshua, Overview as Workspace, Projects,
-        Security,
-    },
+    pages::{Documents, Downloads, Extensions, Joshua, Overview as Workspace, Projects, Security},
     running::Running,
     schedules::Schedules,
-    settings::{Appearance, Prompts, Providers},
-    settings_hub::Settings,
+    settings::{Appearance, Prompts, Providers, Tools},
+    settings_hub::{Settings, SettingsArea},
     welcome::Welcome,
 };
 use fc_dioxus::prelude::*;
@@ -30,6 +27,8 @@ pub(crate) enum Route {
     #[layout(Shell)]
     #[route("/")]
     Workspace {},
+    /// The Chat area lists every conversation beside the one that is open.
+    #[layout(ChatArea)]
     #[route("/conversations")]
     Conversations {},
     /// `message` asks the first column to show one message, for example a
@@ -40,6 +39,7 @@ pub(crate) enum Route {
         split: Option<Columns>,
         message: Option<Uuid>,
     },
+    #[end_layout]
     #[route("/projects")]
     Projects {},
     #[route("/work?:project")]
@@ -50,10 +50,6 @@ pub(crate) enum Route {
     Running {},
     #[route("/waiting")]
     Inbox {},
-    #[route("/connections")]
-    Providers {},
-    #[route("/messengers")]
-    Messengers {},
     #[route("/downloads")]
     Downloads {},
     #[route("/extensions")]
@@ -64,22 +60,34 @@ pub(crate) enum Route {
     Memory { project: Option<Uuid> },
     #[route("/schedules")]
     Schedules {},
-    #[route("/settings")]
-    Settings {},
+    /// Where this page lived as "Agent modes"; saved links still open it.
+    #[redirect("/settings/modes", || Route::Prompts {})]
+    #[route("/agents")]
+    Prompts {},
+    #[route("/gateway")]
+    Gateway {},
+    /// A dialog over the page it was opened from, not a page of its own.
     #[route("/settings/appearance")]
     Appearance {},
-    #[route("/settings/modes")]
-    Prompts {},
+    /// The Settings area lists its pages beside the one that is open.
+    #[layout(SettingsArea)]
+    #[route("/settings")]
+    Settings {},
+    #[route("/connections")]
+    Providers {},
+    #[route("/messengers")]
+    Messengers {},
+    #[route("/joshua")]
+    Joshua {},
+    #[route("/settings/tools")]
+    Tools {},
     #[route("/settings/security")]
     Security {},
     #[route("/settings/import")]
     Imports {},
-    #[route("/joshua")]
-    Joshua {},
-    #[route("/gateway")]
-    Gateway {},
     #[route("/welcome")]
     Welcome {},
+    #[end_layout]
     #[route("/:..segments")]
     NotFound { segments: Vec<String> },
 }
@@ -105,86 +113,120 @@ impl Route {
             Self::Providers {} => IconName::Link,
             Self::Messengers {} => IconName::Send,
             Self::Downloads {} => IconName::Download,
-            Self::Extensions {} => IconName::Plus,
+            Self::Extensions {} => IconName::Code,
             Self::Documents {} => IconName::File,
-            Self::Memory { .. } => IconName::File,
-            Self::Schedules {} => IconName::Clock,
+            Self::Memory { .. } => IconName::Bookmark,
+            Self::Schedules {} => IconName::Calendar,
             Self::Settings {} | Self::Appearance {} => IconName::Settings,
-            Self::Prompts {} => IconName::Edit,
+            Self::Prompts {} => IconName::User,
             Self::Security {} => IconName::Lock,
             Self::Imports {} => IconName::Download,
-            Self::Joshua {} | Self::Gateway {} => IconName::Terminal,
+            Self::Joshua {} => IconName::Terminal,
+            Self::Tools {} => IconName::GitBranch,
+            Self::Gateway {} => IconName::Globe,
             Self::Welcome {} => IconName::Check,
         }
     }
-    /// The sidebar's page groups. Settings children stay in the page and palette.
-    pub(crate) fn navigation() -> [Vec<Self>; 3] {
-        [
-            vec![
-                Self::Workspace {},
-                Self::Projects {},
-                Self::Work { project: None },
-                Self::Conversations {},
-                Self::Running {},
-                Self::Inbox {},
-                Self::Activity {},
-            ],
-            vec![
-                Self::Documents {},
-                Self::Memory { project: None },
-                Self::Downloads {},
-                Self::Schedules {},
-                Self::Extensions {},
-            ],
-            vec![Self::Settings {}],
+    /// The sidebar's pages in their groups, following the spec's model:
+    /// what needs the user first, then the work, who does it, and what they
+    /// use. Gateway and Settings are in the sidebar's footer.
+    pub(crate) fn navigation() -> Vec<NavSection> {
+        let section = |heading, items| NavSection { heading, items };
+        vec![
+            section(
+                None,
+                vec![Self::Workspace {}, Self::Conversations {}, Self::Inbox {}],
+            ),
+            section(
+                Some("Work"),
+                vec![
+                    Self::Projects {},
+                    Self::Work { project: None },
+                    Self::Running {},
+                    Self::Activity {},
+                ],
+            ),
+            section(Some("Agents"), vec![Self::Prompts {}, Self::Schedules {}]),
+            section(
+                Some("Library"),
+                vec![
+                    Self::Extensions {},
+                    Self::Memory { project: None },
+                    Self::Documents {},
+                    Self::Downloads {},
+                ],
+            ),
         ]
     }
-    /// Keep individual settings pages discoverable without crowding the sidebar.
-    pub(crate) fn pages() -> impl Iterator<Item = Self> {
-        Self::navigation().into_iter().flatten().chain(
-            crate::settings_hub::sections()
-                .into_iter()
-                .flat_map(|section| section.items)
-                .map(|item| item.route)
-                // Appearance is a palette action that opens the shell dialog.
-                .filter(|route| *route != Self::Appearance {}),
-        )
+    /// How a sidebar link to this page relates to the page being `shown`:
+    /// the page itself, or the area it is part of.
+    pub(crate) fn current_for(&self, shown: &Self) -> NavCurrent {
+        match (self, shown) {
+            (Self::Conversations {}, Self::Chat { .. }) => NavCurrent::Section,
+            _ if self.is_current(shown) => NavCurrent::Page,
+            _ => NavCurrent::No,
+        }
     }
+    /// Every page: the sidebar's, then Gateway and Settings from its footer,
+    /// then the pages of the Settings area.
+    pub(crate) fn pages() -> impl Iterator<Item = Self> {
+        Self::navigation()
+            .into_iter()
+            .flat_map(|section| section.items)
+            .chain([Self::Gateway {}, Self::Settings {}])
+            .chain(
+                crate::settings_hub::sections()
+                    .into_iter()
+                    .flat_map(|section| section.items),
+            )
+    }
+    /// Whether this page is shown beside a list of its own: the
+    /// conversations of the Chat area or the pages of the Settings area.
+    pub(crate) fn brings_a_list(&self) -> bool {
+        matches!(self, Self::Conversations {} | Self::Chat { .. }) || self.is_settings()
+    }
+    /// Whether this page is part of the Settings area.
     pub(crate) fn is_settings(&self) -> bool {
         *self == Self::Settings {}
             || crate::settings_hub::sections()
                 .into_iter()
-                .flat_map(|section| section.items)
-                .any(|item| item.route == *self)
+                .any(|section| section.items.contains(self))
     }
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            Self::Workspace {} => "Workspace",
+            Self::Workspace {} => "Home",
             Self::Chat { .. } => "Conversation",
-            Self::Conversations {} => "Conversations",
+            Self::Conversations {} => "Chat",
             Self::Projects {} => "Projects",
             Self::Work { .. } => "Work board",
             Self::Activity {} => "Activity",
-            Self::Running {} => "Running work",
-            Self::Inbox {} => "Waiting on you",
+            Self::Running {} => "Running",
+            Self::Inbox {} => "Inbox",
             Self::Providers {} => "Connections",
             Self::Messengers {} => "Messengers",
             Self::Downloads {} => "Downloads",
             Self::Extensions {} => "Extensions",
-            Self::Documents {} => "Documents & git",
-            Self::Memory { .. } => "Project memory",
+            Self::Documents {} => "Files & git",
+            Self::Memory { .. } => "Memory",
             Self::Schedules {} => "Schedules",
             Self::Settings {} => "Settings",
             Self::Appearance {} => "Appearance",
-            Self::Prompts {} => "Agent modes",
+            Self::Prompts {} => "Agents",
             Self::Security {} => "Security",
             Self::Imports {} => "Import",
             Self::Joshua {} => "Joshua",
+            Self::Tools {} => "Commands & git",
             Self::Gateway {} => "Gateway",
             Self::Welcome {} => "Get started",
             Self::NotFound { .. } => "Page not found",
         }
     }
+}
+
+/// A group of sidebar pages; the first group has no heading.
+pub(crate) struct NavSection {
+    pub(crate) heading: Option<&'static str>,
+    pub(crate) items: Vec<Route>,
 }
 
 /// Conversations open beside the first, in order. In an address they are
@@ -241,8 +283,8 @@ impl std::str::FromStr for Columns {
 #[component]
 fn NotFound(segments: Vec<String>) -> Element {
     rsx! {
-        PageFrame { icon: IconName::Help, kicker: "Navigation", title: "Page not found.", description: "This address does not point to an Agent 206 page.",
-            LinkButton { href: Route::Workspace {}.to_string(), variant: ButtonVariant::Primary, "Return to workspace" }
+        PageFrame { icon: IconName::Help, title: "Page not found", description: "This address does not point to an Agent 206 page.",
+            LinkButton { href: Route::Workspace {}.to_string(), variant: ButtonVariant::Primary, "Return to Home" }
         }
     }
 }
@@ -253,28 +295,29 @@ pub(crate) mod tests {
     use dioxus::history::{History, MemoryHistory};
     use std::rc::Rc;
 
+    /// The pane that lists the Settings area's pages beside the one open.
+    const SETTINGS_PANE: &str = "aria-label=\"Settings pages\"";
+
     #[test]
     fn settings_pages_exclude_the_appearance_dialog_and_cover_every_section() {
         let pages: Vec<Route> = Route::pages().collect();
-        // Appearance is a shell dialog opened from the hub, so it is never a
-        // navigable page even though the hub lists it as an entry.
+        // Appearance is a dialog over the page it was opened from, so it is
+        // never a page of its own, in Settings or anywhere else.
         assert!(
             !pages.contains(&Route::Appearance {}),
             "Appearance must not be a page: {pages:?}"
         );
-        // Every other hub entry is a page and a settings page. Appearance is
-        // the exception by design: the hub opens it as a shell dialog.
-        for (index, section) in crate::settings_hub::sections().into_iter().enumerate() {
-            for item in section.items {
-                if matches!(item.route, Route::Appearance {}) {
-                    assert!(item.route.is_settings(), "section {index}");
-                    continue;
-                }
-                assert!(pages.contains(&item.route), "{} is not a page", item.route);
-                assert!(item.route.is_settings(), "{} is not settings", item.route);
+        assert!(!Route::Appearance {}.is_settings());
+        for section in crate::settings_hub::sections() {
+            for route in section.items {
+                assert!(pages.contains(&route), "{route} is not a page");
+                assert!(route.is_settings(), "{route} is not settings");
             }
         }
         assert!(Route::Settings {}.is_settings());
+        // Gateway is reached from the sidebar's footer, not from Settings.
+        assert!(pages.contains(&Route::Gateway {}));
+        assert!(!Route::Gateway {}.is_settings());
         assert!(!Route::Workspace {}.is_settings());
     }
 
@@ -334,7 +377,7 @@ pub(crate) mod tests {
         assert!(
             Route::navigation()
                 .into_iter()
-                .flatten()
+                .flat_map(|section| section.items)
                 .any(|route| route == Route::Memory { project: None })
         );
         let routes = [
@@ -358,7 +401,7 @@ pub(crate) mod tests {
             history.current_route(),
             format!("/memory?project={project}")
         );
-        assert!(html.contains("<h1>Project memory</h1>"));
+        assert!(html.contains(">Memory</h1>"));
         assert!(html.contains("never added to a conversation automatically"));
     }
 
@@ -369,7 +412,7 @@ pub(crate) mod tests {
         let (dom, history) = app_at(&path);
         let html = dioxus_ssr::render(&dom);
         assert_eq!(history.current_route(), path);
-        assert!(html.contains("<h1>Work board</h1>"));
+        assert!(html.contains(">Work board</h1>"));
         assert!(html.contains("Create a project to organize work"));
     }
 
@@ -399,12 +442,398 @@ pub(crate) mod tests {
         (dom, history)
     }
 
+    /// The app at `path`, with `snapshot` as if the gateway had sent it.
+    fn app_with(path: &str, snapshot: a206_core::Snapshot) -> VirtualDom {
+        configured();
+        let mut dom = VirtualDom::new(crate::App);
+        dom.provide_root_context(
+            Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>
+        );
+        dom.provide_root_context(crate::Preloaded(snapshot));
+        dom.rebuild_in_place();
+        dom
+    }
+
+    /// What the app at `path` shows of `snapshot`.
+    fn app_showing(path: &str, snapshot: a206_core::Snapshot) -> String {
+        dioxus_ssr::render(&app_with(path, snapshot))
+    }
+
+    #[test]
+    fn details_open_when_asked_for_and_a_closed_section_holds_nothing() {
+        let thread = a206_core::Thread::new("Details".to_string(), a206_core::Mode::Chat);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread.clone()];
+        let mut dom = app_with(&format!("/conversations/{}", thread.id), snapshot);
+        // The dialog's own button; the title bar's only names the details.
+        let pane = "Open every section";
+        assert!(!dioxus_ssr::render(&dom).contains(pane));
+
+        let crate::conversation::Details {
+            mut open,
+            mut expanded,
+        } = crate::state::provided(&dom).expect("the shell provides the state of the details");
+        let mut shown = |change: &mut dyn FnMut()| {
+            dom.in_scope(dioxus::core::ScopeId::ROOT, change);
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+            dioxus_ssr::render(&dom)
+        };
+        // What each section other than the first holds once it is open.
+        let inside = [
+            "Compact earlier messages",
+            "Manage connections",
+            "Save limits",
+            "Subagent models",
+        ];
+        let html = shown(&mut || open.set(Some(thread.id)));
+        assert!(html.contains(pane), "{html}");
+        // Usage starts open. Every other section is named and holds nothing.
+        assert!(html.contains("Nothing reported yet"), "{html}");
+        for title in ["Context", "Engine and grants", "Run limits", "Delegation"] {
+            assert!(html.contains(title), "{title} is missing: {html}");
+        }
+        for text in inside {
+            assert!(
+                !html.contains(text),
+                "a closed section holds {text}: {html}"
+            );
+        }
+        let html = shown(&mut || expanded.set(true));
+        for text in inside {
+            assert!(html.contains(text), "no open section holds {text}: {html}");
+        }
+        let html = shown(&mut || open.set(None));
+        assert!(!html.contains(pane), "{html}");
+    }
+
+    /// A conversation as the shell shows it: with drafts and no details
+    /// open.
+    #[component]
+    fn Conversing(id: Uuid) -> Element {
+        use_context_provider(crate::conversation::Drafts::new);
+        let details = crate::conversation::Details::use_new();
+        use_context_provider(|| details);
+        rsx! { Chat { id, split: None::<Columns>, message: None::<Uuid> } }
+    }
+
+    #[test]
+    fn opening_and_closing_details_keeps_an_answer_being_typed() {
+        let mut thread = a206_core::Thread::new("Asked".to_string(), a206_core::Mode::Chat);
+        thread.prompts = vec![a206_core::UserPrompt {
+            id: Uuid::new_v4(),
+            call: "call".to_string(),
+            question: "Which branch should this go to?".to_string(),
+            choices: Vec::new(),
+            other: true,
+            requested_at: 1,
+        }];
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        // The dialog's own button; the title bar's only names the details.
+        let pane = "Open every section";
+        page.type_into(
+            "fc-input--autosize !a206-compose-input",
+            "The release branch",
+        );
+        page.written();
+
+        page.click_named("Conversation details");
+        assert!(page.html().contains(pane), "the details opened");
+        page.click_named("Close details");
+        assert!(!page.html().contains(pane), "the details closed");
+        // Closed, the dialog is still there, so it is the platform that
+        // closes it and focus goes back to the control that opened it.
+        assert!(
+            page.html().contains("Conversation details</h2>"),
+            "the dialog left the page instead of closing"
+        );
+        // The composer's usage figures open the same dialog.
+        page.click("a206-context-widget");
+        assert!(page.html().contains(pane), "the details opened again");
+        page.click_named("Close details");
+        assert!(!page.html().contains(pane));
+        // The conversation was there throughout: none of it was written again.
+        let written = page.written();
+        assert!(
+            !written.iter().any(|text| text.contains("Which branch")),
+            "the conversation was built again: {written:?}"
+        );
+
+        // The answer is still in its field, so it is what gets sent. An empty
+        // field would be refused here, before anything is sent.
+        page.click("fc-btn--primary !fc-btn--icon !fc-btn--sm");
+        let html = page.html();
+        assert!(!html.contains("an answer cannot be empty"), "{html}");
+        assert!(
+            html.contains("snapshot stands in for the gateway"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_refused_command_in_the_details_says_why_inside_them() {
+        let mut thread = a206_core::Thread::new("Short".to_string(), a206_core::Mode::Chat);
+        thread.model = Some(a206_core::ModelKey {
+            provider: Uuid::new_v4(),
+            model: "model".to_string(),
+        });
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        page.click_named("Conversation details");
+        page.click("fc-btn--ghost !fc-btn--sm");
+        // Compact earlier messages, which the stand-in gateway refuses.
+        page.click("fc-btn--secondary fc-btn--sm");
+        let html = page.html();
+        let dialog = html.split("<dialog").nth(1).expect("the details are open");
+        assert!(
+            dialog.contains("snapshot stands in for the gateway"),
+            "the refusal is not in the dialog: {dialog}"
+        );
+    }
+
+    #[test]
+    fn details_left_by_a_link_stay_closed_when_their_conversation_opens_again() {
+        let thread = a206_core::Thread::new("Linked".to_string(), a206_core::Mode::Chat);
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut app = Live::app(&format!("/conversations/{id}"), snapshot);
+        let open = "Open every section";
+        app.click_named("Conversation details");
+        assert!(app.html().contains(open));
+        // As Manage connections in the dialog does.
+        app.go(Route::Providers {});
+        app.go(Route::Chat {
+            id,
+            split: None,
+            message: None,
+        });
+        assert!(!app.html().contains(open), "the details opened unasked");
+    }
+
+    #[test]
+    fn opening_every_section_builds_none_of_them_again() {
+        let thread = a206_core::Thread::new("Limits".to_string(), a206_core::Mode::Chat);
+        let id = thread.id;
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
+        page.click_named("Conversation details");
+        page.written();
+        // What the run limits editor writes when it is built.
+        let limits = |written: &[String]| written.iter().any(|text| text.contains("Saved here:"));
+
+        // The dialog's one plain button opens every section, then closes them.
+        let every_section = "fc-btn--ghost !fc-btn--sm";
+        page.click(every_section);
+        assert!(page.html().contains("Save limits"));
+        assert!(limits(&page.written()), "opening a section builds it");
+        // Closed and opened again, in bulk, each section is the one it was:
+        // a limit being edited is still in its field.
+        assert!(page.html().contains("Close every section"));
+        page.click(every_section);
+        assert!(page.html().contains("Save limits"), "a built section stays");
+        page.click(every_section);
+        let written = page.written();
+        assert!(
+            !limits(&written),
+            "run limits were built again: {written:?}"
+        );
+    }
+
+    /// Whether the main menu is wide, from its toggle: `false` is the rail.
+    fn menu_is_wide(html: &str) -> bool {
+        let toggle = "aria-label=\"Navigation sidebar\" aria-expanded=\"";
+        let state = html.split(toggle).nth(1).expect("the menu has a toggle");
+        state.starts_with("true")
+    }
+
+    #[test]
+    fn the_main_menu_is_its_rail_beside_a_list_and_each_width_is_remembered() {
+        let thread = a206_core::Thread::new("Listed".to_string(), a206_core::Mode::Chat);
+        let chat = format!("/conversations/{}", thread.id);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        // Chat and Settings bring a list of their own, which is then the
+        // only wide column on the left.
+        for (path, wide) in [
+            ("/", true),
+            ("/projects", true),
+            ("/agents", true),
+            ("/gateway", true),
+            ("/conversations", false),
+            (chat.as_str(), false),
+            ("/settings", false),
+            ("/settings/tools", false),
+            ("/welcome", false),
+        ] {
+            let html = app_showing(path, snapshot.clone());
+            assert_eq!(menu_is_wide(&html), wide, "{path}");
+        }
+
+        // The toggle changes the width for the kind of area on screen.
+        let mut app = Live::app("/", snapshot);
+        app.click_named("Navigation sidebar");
+        assert!(!menu_is_wide(&app.html()), "Home's menu folds");
+        app.go(Route::Conversations {});
+        assert!(!menu_is_wide(&app.html()));
+        app.click_named("Navigation sidebar");
+        assert!(menu_is_wide(&app.html()), "the menu opens beside the list");
+        app.go(Route::Settings {});
+        assert!(menu_is_wide(&app.html()), "Settings is beside a list too");
+        app.go(Route::Workspace {});
+        assert!(!menu_is_wide(&app.html()), "Home's menu is as it was left");
+        app.go(Route::Conversations {});
+        assert!(menu_is_wide(&app.html()), "and so is the one beside a list");
+    }
+
+    #[test]
+    fn the_main_menu_shows_the_gateways_state_in_color() {
+        let sidebar = |html: &str| {
+            html.split("aria-label=\"Workspace navigation\"")
+                .nth(1)
+                .unwrap()
+                .split("</nav>")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        // A snapshot means the gateway answered.
+        let connected = sidebar(&app_showing("/", crate::empty_snapshot()));
+        assert!(connected.contains("fc-badge--success"), "{connected}");
+        assert!(connected.contains("Gateway connected"), "{connected}");
+        let (dom, _) = app_at("/");
+        let offline = sidebar(&dioxus_ssr::render(&dom));
+        assert!(offline.contains("fc-badge--warning"), "{offline}");
+        assert!(offline.contains("Gateway offline"), "{offline}");
+        // The rail has no room for the words: the dot keeps its color, and
+        // the link keeps its name.
+        let rail = sidebar(&app_showing("/settings", crate::empty_snapshot()));
+        assert!(rail.contains("fc-badge--success"), "{rail}");
+        assert!(rail.contains("aria-label=\"Gateway connected\""), "{rail}");
+        assert!(!rail.contains(">Gateway connected<"), "{rail}");
+        // On the gateway's own page the link is the current one.
+        let own = sidebar(&app_showing("/gateway", crate::empty_snapshot()));
+        assert!(own.contains("aria-current=\"page\""), "{own}");
+    }
+
+    #[test]
+    fn new_chat_and_search_are_above_the_conversation_list() {
+        let html = app_showing("/conversations", crate::empty_snapshot());
+        let menu = html
+            .split("aria-label=\"Workspace navigation\"")
+            .nth(1)
+            .unwrap()
+            .split("</nav>")
+            .next()
+            .unwrap();
+        assert!(
+            !menu.contains("New chat") && !menu.contains("Search"),
+            "{menu}"
+        );
+        let list = html
+            .split(">Conversations</h2>")
+            .nth(1)
+            .unwrap()
+            .split("</aside>")
+            .next()
+            .unwrap();
+        assert!(list.contains("New chat"), "{list}");
+        assert!(list.contains("Search"), "{list}");
+
+        // Search opens the palette, as Ctrl+K does anywhere.
+        let palette_open = |html: &str| {
+            html.split("<dialog")
+                .filter_map(|dialog| dialog.split('>').next())
+                .any(|tag| tag.contains("a206-palette") && tag.contains("open=true"))
+        };
+        let mut app = Live::app("/conversations", crate::empty_snapshot());
+        assert!(!palette_open(&app.html()));
+        app.click("fc-btn--secondary fc-btn--sm !fc-btn--icon");
+        assert!(palette_open(&app.html()), "{}", app.html());
+    }
+
+    #[test]
+    fn every_view_has_one_title_bar_and_the_sidebar_lists_no_conversations() {
+        let threads: Vec<_> = (0..30)
+            .map(|_| a206_core::Thread::new(Uuid::new_v4().to_string(), a206_core::Mode::Chat))
+            .collect();
+        let open = threads[7].clone();
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = threads.clone();
+        let chat = format!("/conversations/{}", open.id);
+        let split = format!("{chat}?split={}", threads[3].id);
+        for path in [
+            "/",
+            "/conversations",
+            &chat,
+            &split,
+            "/projects",
+            "/settings",
+            "/gateway",
+        ] {
+            let html = app_showing(path, snapshot.clone());
+            assert_eq!(
+                html.matches("<header class=\"fc-page__header").count(),
+                1,
+                "{path}"
+            );
+            assert_eq!(html.matches("<h1").count(), 1, "{path}");
+            // However many conversations there are, the sidebar stays the
+            // same list of areas.
+            let sidebar = html
+                .split("aria-label=\"Workspace navigation\"")
+                .nth(1)
+                .unwrap()
+                .split("</nav>")
+                .next()
+                .unwrap();
+            assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
+            assert_eq!(sidebar.matches("<li").count(), 14, "{path}: {sidebar}");
+        }
+        // The Chat area lists them instead, beside the open conversation,
+        // whose title is the bar's.
+        let html = app_showing(&chat, snapshot);
+        let list = html
+            .split(">Conversations</h2>")
+            .nth(1)
+            .unwrap()
+            .split("</aside>")
+            .next()
+            .unwrap();
+        for thread in &threads {
+            assert!(
+                list.contains(&thread.title),
+                "{} is not listed",
+                thread.title
+            );
+        }
+        assert!(html.contains(&format!(">{}</h1>", open.title)), "{html}");
+    }
+
+    /// The Agents page was "Agent modes" at `/settings/modes`. A link saved
+    /// then still opens it, at the address it has now.
+    #[test]
+    fn the_old_agent_modes_address_opens_the_agents_page() {
+        for path in ["/agents", "/settings/modes"] {
+            let (dom, history) = app_at(path);
+            let html = dioxus_ssr::render(&dom);
+            assert_eq!(history.current_route(), "/agents", "{path}");
+            assert!(html.contains(">Agents</h1>"), "{path}: {html}");
+            assert!(!html.contains("Page not found"), "{path}");
+        }
+    }
+
     #[test]
     fn import_deep_link_offers_the_review_action() {
         let (dom, history) = app_at("/settings/import");
         let html = dioxus_ssr::render(&dom);
         assert_eq!(history.current_route(), "/settings/import");
-        assert!(html.contains("<h1>Import</h1>"));
+        assert!(html.contains(">Import</h1>"));
         assert!(html.contains("Preview import"));
         assert!(html.contains("Settings directory"));
         assert!(html.contains("Import source tool"));
@@ -416,8 +845,10 @@ pub(crate) mod tests {
     fn shared_router_renders_initial_page_and_back_forward_history() {
         let (mut dom, history) = app_at("/connections");
         let initial = dioxus_ssr::render(&dom);
-        assert!(initial.contains("<h1>Connections</h1>"));
-        assert!(initial.contains("All settings"));
+        assert!(initial.contains(">Connections</h1>"));
+        // The pane marks the page; the sidebar marks the area it is part of.
+        assert!(initial.contains(SETTINGS_PANE));
+        assert!(initial.contains("href=\"/connections\" aria-current=\"page\""));
         assert!(initial.contains("href=\"/settings\" aria-current=\"true\""));
         let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
         dom.in_scope(ScopeId::ROOT, || {
@@ -425,15 +856,15 @@ pub(crate) mod tests {
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/projects");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Projects</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/connections");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Connections</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Connections</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_forward());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/projects");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Projects</h1>"));
+        assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
         // The shell remains mounted: existing navigation history survives another page.
         dom.in_scope(ScopeId::ROOT, || {
             router.push(Route::Appearance {});
@@ -441,30 +872,32 @@ pub(crate) mod tests {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("<dialog") && html.contains("Close appearance"));
-        assert!(!html.contains("<h1>Appearance</h1>"));
+        assert!(!html.contains(">Appearance</h1>"));
         assert!(history.can_go_back());
         assert!(!history.can_go_forward());
     }
 
     #[test]
-    fn settings_hub_replaces_sidebar_controls_and_preserves_child_history() {
+    fn the_settings_area_lists_its_pages_beside_the_one_open() {
         let (mut dom, history) = app_at("/settings");
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("<h1>Settings</h1>"));
-        for title in [
-            "Connections & services",
-            "Agents & appearance",
-            "Security & setup",
-        ] {
+        assert!(html.contains(">General</h1>"));
+        let pane = html
+            .split(SETTINGS_PANE)
+            .nth(1)
+            .unwrap()
+            .split("</aside>")
+            .next()
+            .unwrap();
+        for title in ["Connections & services", "Agents", "Security & setup"] {
             assert!(
-                html.replace("&amp;", "&")
+                pane.replace("&amp;", "&")
                     .replace("&#38;", "&")
                     .contains(title),
                 "missing section {title}"
             );
         }
-        assert!(!html.contains("Control center"));
-        // The main page offers all settings, but only the hub is in the sidebar.
+        // The sidebar offers Settings and the gateway's status, not the pages.
         let sidebar = html
             .split("aria-label=\"Workspace navigation\"")
             .nth(1)
@@ -473,19 +906,20 @@ pub(crate) mod tests {
             .next()
             .unwrap();
         assert_eq!(sidebar.matches("href=\"/settings\"").count(), 1);
+        assert_eq!(sidebar.matches("href=\"/gateway\"").count(), 1);
+        assert!(pane.contains("href=\"/settings\" aria-current=\"page\""));
         for path in [
             "/connections",
             "/messengers",
             "/joshua",
-            "/gateway",
-            "/settings/modes",
+            "/settings/tools",
             "/settings/security",
             "/settings/import",
             "/welcome",
         ] {
             assert!(
-                html.contains(&format!("href=\"{path}\"")),
-                "missing hub link {path}"
+                pane.contains(&format!("href=\"{path}\"")),
+                "the pane does not list {path}"
             );
             assert!(
                 !sidebar.contains(&format!("href=\"{path}\"")),
@@ -493,32 +927,45 @@ pub(crate) mod tests {
             );
             assert!(path.parse::<Route>().unwrap().is_settings());
         }
+        // Appearance opens as a dialog from General, never as a page.
         assert!(!html.contains("href=\"/settings/appearance\""));
         assert!(html.contains("aria-haspopup=\"dialog\""));
         let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
         dom.in_scope(ScopeId::ROOT, || {
-            router.push(Route::Prompts {});
+            router.push(Route::Security {});
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         let child = dioxus_ssr::render(&dom);
-        assert!(child.contains("<h1>Agent modes</h1>") && child.contains("All settings"));
+        assert!(child.contains(">Security</h1>") && child.contains(SETTINGS_PANE));
+        assert!(child.contains("href=\"/settings/security\" aria-current=\"page\""));
         assert!(child.contains("href=\"/settings\" aria-current=\"true\""));
+        assert_eq!(
+            child.matches("<header class=\"fc-page__header").count(),
+            1,
+            "{child}"
+        );
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/settings");
-        assert!(dioxus_ssr::render(&dom).contains("<h1>Settings</h1>"));
-        assert!(!Route::Projects {}.is_settings());
+        assert!(dioxus_ssr::render(&dom).contains(">General</h1>"));
+        // Leaving the area leaves its pane behind.
+        dom.in_scope(ScopeId::ROOT, || {
+            router.push(Route::Gateway {});
+        });
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        let gateway = dioxus_ssr::render(&dom);
+        assert!(gateway.contains(">Gateway</h1>") && !gateway.contains(SETTINGS_PANE));
     }
 
     #[test]
-    fn welcome_checklist_has_settings_backlink() {
+    fn the_setup_checklist_is_a_settings_page() {
         let (dom, history) = app_at("/welcome");
         let html = dioxus_ssr::render(&dom);
 
         assert_eq!(history.current_route(), "/welcome");
-        assert!(html.contains("<h1>Set up Agent 206.</h1>"));
-        assert!(html.contains("All settings"));
-        assert!(html.contains("href=\"/settings\""));
+        assert!(html.contains(">Get started</h1>"));
+        assert!(html.contains(SETTINGS_PANE));
+        assert!(html.contains("href=\"/welcome\" aria-current=\"page\""));
     }
 
     #[test]
@@ -529,8 +976,8 @@ pub(crate) mod tests {
         assert!(!html.contains("Conversation unavailable"));
         let (dom, _) = app_at("/conversations/invalid");
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("Page not found."));
-        assert!(html.contains("Return to workspace"));
+        assert!(html.contains(">Page not found</h1>"));
+        assert!(html.contains("Return to Home"));
     }
 
     #[test]
@@ -545,7 +992,7 @@ pub(crate) mod tests {
             "/browser".parse::<Route>().unwrap(),
             Route::NotFound { .. }
         ));
-        assert!(html.contains("Page not found.") && html.contains("Return to workspace"));
+        assert!(html.contains(">Page not found</h1>") && html.contains("Return to Home"));
         assert!(!html.contains("<iframe") && !html.contains("Preview URL"));
     }
 
@@ -555,6 +1002,8 @@ pub(crate) mod tests {
         id: Uuid,
         split: Option<Columns>,
         message: Option<Uuid>,
+        /// The conversation whose details are open.
+        details: Option<Uuid>,
     }
 
     #[derive(Clone, Debug, PartialEq, Routable)]
@@ -607,14 +1056,14 @@ pub(crate) mod tests {
             .block_on(dom.wait_for_work());
         dom.render_immediate(&mut dioxus::dioxus_core::NoOpMutations);
         let html = dioxus_ssr::render(&dom);
-        assert!(html.contains("Choose your gateway."));
+        assert!(html.contains(">Choose your gateway</h1>"));
         assert!(html.contains("This computer"));
         assert!(html.contains("A remote gateway over SSH"));
         assert!(html.contains("value=\"local\" checked"), "{html}");
         assert!(html.contains("Use this computer"));
         // A configured client may leave setup without changing its gateway.
         assert!(html.contains("Keep current gateway"));
-        assert!(!html.contains("All settings"), "{html}");
+        assert!(!html.contains(SETTINGS_PANE), "{html}");
     }
 
     /// What a [`render_page`] test renders.
@@ -652,6 +1101,290 @@ pub(crate) mod tests {
         dioxus_ssr::render(&dom)
     }
 
+    /// A page a test can click and type in, as a desktop host would: it keeps
+    /// the attributes each element was given, finds an element by them, and
+    /// sends it the event. A test's snapshot stands in for the gateway, so
+    /// every command the page sends is refused at once.
+    pub(crate) struct Live {
+        dom: VirtualDom,
+        /// The attributes of each element in the document.
+        elements:
+            std::collections::BTreeMap<usize, std::collections::BTreeMap<&'static str, String>>,
+        /// The node each node is inside, so what leaves with a removed node
+        /// is forgotten with it.
+        inside: std::collections::BTreeMap<usize, usize>,
+        /// The nodes the edits have made and not placed yet.
+        stack: Vec<usize>,
+        written: Vec<String>,
+    }
+    impl Live {
+        /// `page` mounted under a router and loaded state showing `snapshot`.
+        pub(crate) fn page(
+            snapshot: a206_core::Snapshot,
+            page: impl Fn() -> Element + 'static,
+        ) -> Self {
+            use dioxus::history::{History, MemoryHistory};
+            use std::rc::Rc;
+            fn app() -> Element {
+                rsx! { Router::<PageRoute> {} }
+            }
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let dom = VirtualDom::new(app);
+            dom.provide_root_context(snapshot.clone());
+            dom.provide_root_context(crate::Preloaded(snapshot));
+            dom.provide_root_context(PageUnderTest(Rc::new(page)));
+            dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+            Self::mounted(dom)
+        }
+        /// The whole app at `path`, showing `snapshot` as if the gateway had
+        /// sent it.
+        pub(crate) fn app(path: &str, snapshot: a206_core::Snapshot) -> Self {
+            use dioxus::history::{History, MemoryHistory};
+            use std::rc::Rc;
+            configured();
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let dom = VirtualDom::new(crate::App);
+            dom.provide_root_context(
+                Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>
+            );
+            dom.provide_root_context(crate::Preloaded(snapshot));
+            Self::mounted(dom)
+        }
+        /// Go to `route`, as a link to it would.
+        pub(crate) fn go(&mut self, route: Route) {
+            self.dom.in_scope(dioxus::core::ScopeId::ROOT, || {
+                dioxus::router::root_router()
+                    .expect("the app has a router")
+                    .push(route);
+            });
+            self.settle();
+        }
+        /// Build `dom` and follow it from its first edits.
+        fn mounted(mut dom: VirtualDom) -> Self {
+            fn nothing() -> Element {
+                rsx! {}
+            }
+            let mut live = Self {
+                elements: std::collections::BTreeMap::new(),
+                inside: std::collections::BTreeMap::new(),
+                stack: Vec::new(),
+                written: Vec::new(),
+                dom: VirtualDom::new(nothing),
+            };
+            let first = dom.rebuild_to_vec();
+            live.record(&first.edits);
+            live.dom = dom;
+            live.settle();
+            live
+        }
+        /// A node the edits made: an id is used again once its node is gone.
+        fn made(&mut self, id: usize) {
+            self.elements.remove(&id);
+            self.inside.remove(&id);
+            self.stack.push(id);
+        }
+        /// Take the newest `count` nodes off the stack and put them in `inside`.
+        fn place(&mut self, count: usize, inside: Option<usize>) {
+            let from = self.stack.len().saturating_sub(count);
+            for id in self.stack.split_off(from) {
+                match inside {
+                    Some(inside) => self.inside.insert(id, inside),
+                    None => self.inside.remove(&id),
+                };
+            }
+        }
+        /// Forget `id` and everything inside it.
+        fn gone(&mut self, id: usize) {
+            let within = |mut node: usize, inside: &std::collections::BTreeMap<usize, usize>| {
+                // A chain is as long as the document is deep.
+                for _ in 0..inside.len() {
+                    match inside.get(&node) {
+                        Some(outer) if *outer == id => return true,
+                        Some(outer) => node = *outer,
+                        None => return false,
+                    }
+                }
+                false
+            };
+            let leaving: Vec<usize> = self
+                .inside
+                .keys()
+                .copied()
+                .filter(|node| within(*node, &self.inside))
+                .chain([id])
+                .collect();
+            for node in leaving {
+                self.elements.remove(&node);
+                self.inside.remove(&node);
+            }
+        }
+        /// Follow the edits a host would apply, far enough to know which
+        /// elements are in the document and what attributes they have.
+        fn record(&mut self, edits: &[dioxus::core::Mutation]) {
+            use dioxus::core::{AttributeValue, Mutation};
+            for edit in edits {
+                match edit {
+                    Mutation::LoadTemplate { id, .. } | Mutation::CreatePlaceholder { id } => {
+                        self.made(id.0);
+                    }
+                    Mutation::CreateTextNode { value, id } => {
+                        self.made(id.0);
+                        self.written.push(value.clone());
+                    }
+                    Mutation::SetText { value, .. } => self.written.push(value.clone()),
+                    Mutation::PushRoot { id } => self.stack.push(id.0),
+                    // A node inside a template belongs to the template's root,
+                    // which is on top while the template is filled in.
+                    Mutation::AssignId { id, .. } => {
+                        self.elements.remove(&id.0);
+                        match self.stack.last() {
+                            Some(root) => self.inside.insert(id.0, *root),
+                            None => self.inside.remove(&id.0),
+                        };
+                    }
+                    Mutation::AppendChildren { id, m } => self.place(*m, Some(id.0)),
+                    Mutation::ReplacePlaceholder { m, .. } => {
+                        let root = self
+                            .stack
+                            .len()
+                            .checked_sub(*m + 1)
+                            .map(|at| self.stack[at]);
+                        self.place(*m, root);
+                    }
+                    Mutation::InsertAfter { id, m } | Mutation::InsertBefore { id, m } => {
+                        self.place(*m, self.inside.get(&id.0).copied());
+                    }
+                    Mutation::ReplaceWith { id, m } => {
+                        self.place(*m, self.inside.get(&id.0).copied());
+                        self.gone(id.0);
+                    }
+                    Mutation::Remove { id } => self.gone(id.0),
+                    Mutation::SetAttribute {
+                        name, value, id, ..
+                    } => {
+                        let element = self.elements.entry(id.0).or_default();
+                        match value {
+                            AttributeValue::Text(value) => {
+                                element.insert(name, value.clone());
+                            }
+                            _ => {
+                                element.remove(name);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        /// Run what is waiting, tasks included, until nothing more renders.
+        pub(crate) fn settle(&mut self) {
+            for _ in 0..32 {
+                let edits = self.dom.render_immediate_to_vec().edits;
+                if edits.is_empty() {
+                    return;
+                }
+                self.record(&edits);
+            }
+            panic!("the page never stops rendering");
+        }
+        pub(crate) fn html(&self) -> String {
+            dioxus_ssr::render(&self.dom)
+        }
+        /// The text the page has put into the document since this was last
+        /// asked. Text that is already there is not written again, so what a
+        /// change builds anew shows here.
+        pub(crate) fn written(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.written)
+        }
+        /// The elements `pick` accepts, in the order they were made.
+        fn found(
+            &self,
+            pick: impl Fn(&std::collections::BTreeMap<&'static str, String>) -> bool,
+        ) -> Vec<dioxus::core::ElementId> {
+            self.elements
+                .iter()
+                .filter(|(_, attributes)| pick(attributes))
+                .map(|(id, _)| dioxus::core::ElementId(*id))
+                .collect()
+        }
+        /// The elements whose classes hold every word of `classes` and none
+        /// of its words that start with `!`.
+        fn classed(&self, classes: &str) -> Vec<dioxus::core::ElementId> {
+            self.found(|attributes| {
+                let own: Vec<&str> = attributes
+                    .get("class")
+                    .map(|class| class.split_whitespace().collect())
+                    .unwrap_or_default();
+                classes
+                    .split_whitespace()
+                    .all(|word| match word.strip_prefix('!') {
+                        Some(absent) => !own.contains(&absent),
+                        None => own.contains(&word),
+                    })
+            })
+        }
+        fn one(&self, what: &str, found: Vec<dioxus::core::ElementId>) -> dioxus::core::ElementId {
+            let matching: Vec<_> = found.iter().map(|id| self.elements.get(&id.0)).collect();
+            assert_eq!(found.len(), 1, "elements for {what}: {matching:?}");
+            found[0]
+        }
+        fn send(&mut self, name: &str, data: Box<dyn std::any::Any>, id: dioxus::core::ElementId) {
+            let data = std::rc::Rc::new(dioxus::html::PlatformEventData::new(data))
+                as std::rc::Rc<dyn std::any::Any>;
+            self.dom
+                .runtime()
+                .handle_event(name, Event::new(data, true), id);
+            self.settle();
+        }
+        fn click_on(&mut self, id: dioxus::core::ElementId) {
+            self.send(
+                "click",
+                Box::new(dioxus::html::SerializedMouseData::default()),
+                id,
+            );
+        }
+        fn type_on(&mut self, id: dioxus::core::ElementId, text: &str) {
+            self.send(
+                "input",
+                Box::new(dioxus::html::SerializedFormData::new(
+                    text.to_owned(),
+                    Vec::new(),
+                )),
+                id,
+            );
+        }
+        /// Click the one element with `classes`; a word after `!` is a class
+        /// it must not have.
+        pub(crate) fn click(&mut self, classes: &str) {
+            self.click_on(self.one(classes, self.classed(classes)));
+        }
+        /// Click the one element whose accessible name is `label`.
+        pub(crate) fn click_named(&mut self, label: &str) {
+            let found = self
+                .found(|attributes| attributes.get("aria-label").is_some_and(|own| own == label));
+            self.click_on(self.one(label, found));
+        }
+        /// Click the one element whose id ends with `ending`.
+        pub(crate) fn click_id(&mut self, ending: &str) {
+            let found = self.found(|attributes| {
+                attributes
+                    .get("id")
+                    .is_some_and(|own| own.ends_with(ending))
+            });
+            self.click_on(self.one(ending, found));
+        }
+        /// Type `text` into the one field with `classes`.
+        pub(crate) fn type_into(&mut self, classes: &str, text: &str) {
+            self.type_on(self.one(classes, self.classed(classes)), text);
+        }
+        /// Type `text` into the first field made with `classes`.
+        pub(crate) fn type_into_first(&mut self, classes: &str, text: &str) {
+            let found = self.classed(classes);
+            assert!(!found.is_empty(), "no field with {classes}");
+            self.type_on(found[0], text);
+        }
+    }
+
     /// Loaded, connected client state showing `snapshot`.
     pub(crate) fn loaded_state(snapshot: a206_core::Snapshot) -> crate::State {
         crate::State {
@@ -677,6 +1410,13 @@ pub(crate) mod tests {
         let state = loaded_state(fixture.snapshot.clone());
         use_context_provider(|| state);
         use_context_provider(crate::conversation::Drafts::new);
+        // The details of the fixture's choice are open with every section
+        // open, so a test reads what is inside.
+        let details = crate::conversation::Details {
+            open: use_signal(|| fixture.details),
+            expanded: use_signal(|| true),
+        };
+        use_context_provider(|| details);
         rsx! { Chat { id: fixture.id, split: fixture.split, message: fixture.message } }
     }
 
@@ -724,15 +1464,28 @@ pub(crate) mod tests {
         child.parent = Some(parent.id);
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![parent.clone(), child.clone()];
-        let html = render_thread(ThreadFixture {
+        let fixture = ThreadFixture {
             snapshot,
             id: parent.id,
             split: Columns::of([child.id]),
             message: None,
+            details: Some(parent.id),
+        };
+        // One dialog, for the conversation that was asked about.
+        let html = render_thread(fixture.clone());
+        let dialog = |html: &str| html.split("<dialog").nth(1).map(str::to_owned);
+        let details = dialog(&html).expect("the parent's details are open");
+        assert_eq!(details.matches(">Subagents<").count(), 1);
+        assert!(details.contains(&child.title), "its subagent is listed");
+        assert!(!details.contains("No subagents yet"));
+        let html = render_thread(ThreadFixture {
+            details: Some(child.id),
+            ..fixture
         });
-        assert_eq!(html.matches(">Subagents<").count(), 2, "{html}");
-        assert!(html.contains("Delegated from"), "{html}");
-        assert!(html.contains("No subagents yet"), "{html}");
+        let details = dialog(&html).expect("the child's details are open");
+        assert_eq!(details.matches(">Subagents<").count(), 1);
+        assert!(details.contains("Delegated from"));
+        assert!(details.contains("No subagents yet"));
     }
 
     #[test]
@@ -746,6 +1499,7 @@ pub(crate) mod tests {
             id: first.id,
             split: Columns::of([second.id]),
             message: None,
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert_eq!(html.matches("aria-label=\"Message your agent\"").count(), 2);
@@ -785,6 +1539,7 @@ pub(crate) mod tests {
             id: first,
             split: Columns::of(threads[1..3].iter().map(|t| t.id)),
             message: None,
+            details: None,
         });
         assert_eq!(html.matches("aria-label=\"Message your agent\"").count(), 3);
         // Each column beside the first can be closed, and one more added.
@@ -798,6 +1553,7 @@ pub(crate) mod tests {
             id: first,
             split: Columns::of(threads[1..].iter().map(|t| t.id)),
             message: None,
+            details: None,
         });
         assert_eq!(
             html.matches("aria-label=\"Message your agent\"").count(),
@@ -911,6 +1667,7 @@ pub(crate) mod tests {
             id: thread.id,
             split: None,
             message: Some(linked.id),
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert_eq!(html.matches("Linked message").count(), 1);
@@ -952,6 +1709,7 @@ pub(crate) mod tests {
             id: thread.id,
             split: None,
             message: None,
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert!(html.contains("Add to the running response"), "{html}");

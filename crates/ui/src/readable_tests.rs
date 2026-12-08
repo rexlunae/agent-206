@@ -8,7 +8,7 @@
 
 use crate::route::Route;
 use crate::{Preloaded, empty_snapshot};
-use a206_core::{CodingBackend, Message, Mode, Project, Role, Snapshot, Thread};
+use a206_core::{CodingBackend, Message, Mode, Project, Role, RunState, Snapshot, Thread};
 use dioxus::history::{History, MemoryHistory};
 use fc_dioxus::prelude::*;
 use fc_dioxus::testing::READABLE_TEXT_SCRIPT;
@@ -85,11 +85,52 @@ fn snapshot() -> (Snapshot, Uuid) {
         call
     })
     .collect();
+    // Usage the details list, beside figures no provider reported.
+    let last = a206_core::Usage {
+        input_tokens: Some(18_420),
+        output_tokens: Some(612),
+        cost: None,
+    };
+    chat.usage = Some(last.clone());
+    chat.run_usage = Some(last);
+    chat.usage_total.reports = 3;
+    chat.usage_total.input_tokens.sum = 41_250;
+    chat.usage_total.output_tokens.sum = 1_930;
     let mut child = Thread::new("Delegated check".to_string(), Mode::Chat);
     child.parent = Some(chat.id);
     let id = chat.id;
     snapshot.projects = vec![project];
+    // One conversation in each other state, so every state's badge in the
+    // conversation list is checked too.
+    let mut others: Vec<Thread> = [
+        ("Release notes draft", RunState::Complete),
+        ("Stopped refactor", RunState::Cancelled),
+        (
+            "Failed import with a title long enough to be cut at the end of its line",
+            RunState::Failed,
+        ),
+        ("Running tests", RunState::Running),
+        ("Which branch?", RunState::Running),
+    ]
+    .into_iter()
+    .map(|(title, state)| {
+        let mut thread = Thread::new(title.to_string(), Mode::Chat);
+        thread.state = state;
+        thread
+    })
+    .collect();
+    if let Some(asking) = others.last_mut() {
+        asking.prompts = vec![a206_core::UserPrompt {
+            id: Uuid::new_v4(),
+            call: Uuid::new_v4().to_string(),
+            question: "Which branch?".to_string(),
+            choices: vec![],
+            other: true,
+            requested_at: 1,
+        }];
+    }
     snapshot.threads = vec![chat, child];
+    snapshot.threads.extend(others);
     (snapshot, id)
 }
 
@@ -116,13 +157,55 @@ fn Root() -> Element {
     }
 }
 
-fn render(path: &str, page: Page) -> String {
+/// How much of a conversation's details a page shows. They are closed until
+/// asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Details {
+    Closed,
+    /// The dialog, with its sections as they start.
+    Dialog,
+    /// The dialog with every section open.
+    Sections,
+}
+
+/// The page at `path`, showing as much of a conversation's `details`.
+fn render(path: &str, page: Page, details: Details) -> String {
     crate::route::tests::configured();
     let mut dom = VirtualDom::new(Root);
     dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     dom.provide_root_context(page);
     dom.rebuild_in_place();
+    if details != Details::Closed
+        && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
+    {
+        // The details are those of the conversation the address names.
+        let conversation = path
+            .rsplit('/')
+            .next()
+            .and_then(|last| last.split('?').next())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        dom.in_scope(ScopeId::ROOT, || {
+            let crate::conversation::Details {
+                mut open,
+                mut expanded,
+            } = shared;
+            open.set(conversation);
+            expanded.set(details == Details::Sections);
+        });
+        // Twice: a dialog finds out that nothing here can show it as a modal
+        // one, and then opens in place, where its text can be measured.
+        for _ in 0..3 {
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        }
+        // Only a conversation's page has details to open.
+        let html = dioxus_ssr::render(&dom);
+        assert!(
+            conversation.is_none()
+                || html.contains("Conversation details</h2>") && html.contains(" open=true"),
+            "the details of {path} did not open"
+        );
+    }
     dioxus_ssr::render(&dom)
 }
 
@@ -174,9 +257,9 @@ fn chrome() -> PathBuf {
     panic!("no Chrome found for the readable-text check; set CHROME_PATH. Tried {tried:?}");
 }
 
-fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Value {
-    let file = dir.join(format!("{name}.html"));
-    std::fs::write(&file, html).unwrap();
+/// The JSON a page's script left in the element with `id`, read from the
+/// document Chrome ends up with.
+fn result(chrome: &Path, file: &Path, dir: &Path, id: &str, name: &str) -> serde_json::Value {
     let output = Command::new(chrome)
         .args([
             "--headless=new",
@@ -195,11 +278,11 @@ fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Val
         .unwrap();
     let dom = String::from_utf8_lossy(&output.stdout);
     let start = dom
-        .find("id=\"readable-result\"")
+        .find(&format!("id=\"{id}\""))
         .and_then(|at| dom[at..].find('>').map(|close| at + close + 1));
     let Some(start) = start else {
         panic!(
-            "{name}: the readable-text check did not run\n{}",
+            "{name}: the check did not run\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     };
@@ -211,16 +294,66 @@ fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Val
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&");
-    serde_json::from_str(&text).unwrap()
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{name}: {error}: {text}"))
 }
 
-#[test]
-fn every_page_is_readable_in_light_and_dark() {
-    let chrome = chrome();
-    let dir = std::env::temp_dir().join(format!("a206-readable-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let (snapshot, chat) = snapshot();
-    let mut paths: Vec<String> = [
+fn measure(chrome: &Path, html: &str, dir: &Path, name: &str) -> serde_json::Value {
+    let file = dir.join(format!("{name}.html"));
+    std::fs::write(&file, html).unwrap();
+    result(chrome, &file, dir, "readable-result", name)
+}
+
+/// What a page shows in a window `width` wide: whether it scrolls sideways,
+/// and where its title, its body and the first control in the body are. The
+/// page is loaded in a frame of that size, so the styles see a window that
+/// narrow, and reports to the document around it.
+fn narrow(
+    chrome: &Path,
+    body: &str,
+    dir: &Path,
+    name: &str,
+    (width, height): (u32, u32),
+) -> serde_json::Value {
+    const MEASURE: &str = r#"addEventListener('load', () => {
+        const box = e => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
+        const title = document.querySelector('h1');
+        const page = title && document.querySelector('[aria-labelledby="' + title.id + '"]');
+        const header = page && page.querySelector('header');
+        const body = header && header.nextElementSibling;
+        const control = body && body.querySelector('button, select, input, textarea, a[href]');
+        parent.postMessage(JSON.stringify({
+            window: { width: innerWidth, height: innerHeight },
+            scroll: document.documentElement.scrollWidth,
+            title: title && box(title), body: body && box(body), control: control && box(control),
+        }), '*');
+    });"#;
+    let theme = root_theme_attributes(body);
+    let page = dir.join(format!("{name}.html"));
+    std::fs::write(
+        &page,
+        format!(
+            "<!DOCTYPE html><html lang=\"en\" {theme}><head><meta charset=\"utf-8\"></head>\
+             <body style=\"margin:0\">{body}<script>{MEASURE}</script></body></html>"
+        ),
+    )
+    .unwrap();
+    let outer = dir.join(format!("{name}-window.html"));
+    std::fs::write(
+        &outer,
+        format!(
+            "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>\
+             <script>addEventListener('message', event => {{ const out = document.createElement('pre'); \
+             out.id = 'narrow-result'; out.hidden = true; out.textContent = event.data; document.body.append(out); }});</script>\
+             <iframe src=\"{name}.html\" width=\"{width}\" height=\"{height}\" style=\"border:0\"></iframe></body></html>"
+        ),
+    )
+    .unwrap();
+    result(chrome, &outer, dir, "narrow-result", name)
+}
+
+/// Every page that needs no conversation id.
+fn page_paths() -> Vec<String> {
+    [
         "/",
         "/conversations",
         "/projects",
@@ -236,7 +369,9 @@ fn every_page_is_readable_in_light_and_dark() {
         "/memory",
         "/schedules",
         "/settings/appearance",
-        "/settings/modes",
+        "/agents",
+        "/settings",
+        "/settings/tools",
         "/settings/security",
         "/settings/import",
         "/joshua",
@@ -246,7 +381,16 @@ fn every_page_is_readable_in_light_and_dark() {
     ]
     .into_iter()
     .map(String::from)
-    .collect();
+    .collect()
+}
+
+#[test]
+fn every_page_is_readable_in_light_and_dark() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-readable-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let mut paths = page_paths();
     paths.push(format!("/conversations/{chat}"));
     // A conversation with no messages yet shows its welcome and commands.
     paths.push(format!("/conversations/{}", snapshot.threads[1].id));
@@ -260,6 +404,8 @@ fn every_page_is_readable_in_light_and_dark() {
                     theme,
                     design: Design::Helix,
                 },
+                // Measured open, so the text of every section is checked.
+                Details::Sections,
             );
             let name = format!("{}-{scheme}", path.trim_matches('/').replace('/', "-"));
             let result = measure(&chrome, &document(&body), &dir, &name);
@@ -307,6 +453,7 @@ fn every_design_is_readable_in_light_and_dark() {
                         theme,
                         design: *design,
                     },
+                    Details::Sections,
                 );
                 let name = format!(
                     "{}-{}-{scheme}",
@@ -332,6 +479,136 @@ fn every_design_is_readable_in_light_and_dark() {
     assert!(
         failures.is_empty(),
         "unreadable text (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+}
+
+/// Writes every page, in light and dark, as a self-contained HTML file in the
+/// directory named by `A206_CAPTURE_DIR`, for reviewing layout changes by eye
+/// in a browser. `A206_CAPTURE_DESIGN` names a design other than Helix. Not a
+/// check: run it with `cargo test -p a206-ui capture_every_page -- --ignored`.
+#[test]
+#[ignore = "writes pages for review; needs A206_CAPTURE_DIR"]
+fn capture_every_page() {
+    let out = PathBuf::from(
+        std::env::var_os("A206_CAPTURE_DIR").expect("set A206_CAPTURE_DIR to a directory"),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let design = std::env::var("A206_CAPTURE_DESIGN")
+        .ok()
+        .and_then(|name| Design::ALL.iter().copied().find(|d| d.as_str() == name))
+        .unwrap_or(Design::Helix);
+    let (snapshot, chat) = snapshot();
+    let mut paths = page_paths();
+    paths.push(format!("/conversations/{chat}"));
+    paths.push(format!("/conversations/{}", snapshot.threads[1].id));
+    paths.push(format!(
+        "/conversations/{chat}?split={}",
+        snapshot.threads[1].id
+    ));
+    // The open conversation is captured again with its details open,
+    // and once more with every section of it open.
+    let open = format!("/conversations/{chat}");
+    let pages = paths
+        .iter()
+        .map(|path| (path, Details::Closed))
+        .chain([(&open, Details::Dialog), (&open, Details::Sections)]);
+    for (path, details) in pages {
+        for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let body = render(
+                path,
+                Page {
+                    snapshot: snapshot.clone(),
+                    theme,
+                    design,
+                },
+                details,
+            );
+            let name = match path.trim_matches('/') {
+                "" => "home".to_string(),
+                other => other
+                    .replace(&chat.to_string(), "chat")
+                    .replace(&snapshot.threads[1].id.to_string(), "empty")
+                    .replace(['/', '?', '='], "-"),
+            };
+            let name = match details {
+                Details::Closed => name,
+                Details::Dialog => format!("{name}-details"),
+                Details::Sections => format!("{name}-details-open"),
+            };
+            std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();
+        }
+    }
+}
+
+/// A phone-width window with the sidebar open still shows each page: its
+/// title, its body and a control in it keep a usable width inside the window,
+/// and nothing scrolls sideways. Settings and Chat have a list of their own
+/// beside the page, which lies across the top when there is no room beside.
+#[test]
+fn pages_stay_usable_in_a_narrow_window() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-narrow-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (snapshot, chat) = snapshot();
+    let paths = [
+        "/".to_string(),
+        "/settings".to_string(),
+        "/settings/tools".to_string(),
+        "/agents".to_string(),
+        format!("/conversations/{chat}"),
+    ];
+    let mut failures = Vec::new();
+    for path in &paths {
+        let body = render(
+            path,
+            Page {
+                snapshot: snapshot.clone(),
+                theme: Theme::Light,
+                design: Design::Helix,
+            },
+            Details::Closed,
+        );
+        for size in [(390, 844), (320, 700)] {
+            let name = format!("{}-{}", path.trim_matches('/').replace('/', "-"), size.0);
+            let seen = narrow(&chrome, &body, &dir, &name, size);
+            let width = seen["window"]["width"].as_f64().unwrap_or(0.0);
+            let mut check = |ok: bool, what: &str| {
+                if !ok {
+                    failures.push(format!("{path} at {}px: {what}: {seen}", size.0));
+                }
+            };
+            check(
+                (width - f64::from(size.0)).abs() < 1.0,
+                "the window is not the width asked for",
+            );
+            check(
+                seen["scroll"]
+                    .as_f64()
+                    .is_some_and(|scroll| scroll <= width + 0.5),
+                "the page scrolls sideways",
+            );
+            for (part, least) in [("title", 32.0), ("body", 150.0), ("control", 24.0)] {
+                let at = |edge: &str| seen[part][edge].as_f64();
+                let fits = matches!(
+                    (at("left"), at("right"), at("width"), at("height")),
+                    (Some(left), Some(right), Some(wide), Some(tall))
+                        if left >= -0.5 && right <= width + 0.5 && wide >= least && tall > 0.0
+                );
+                check(
+                    fits,
+                    &format!("the page's {part} has no usable room in the window"),
+                );
+            }
+        }
+    }
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "pages unusable in a narrow window (pages in {}):\n{}",
         dir.display(),
         failures.join("\n")
     );

@@ -197,7 +197,7 @@ pub(crate) fn Activity() -> Element {
     let now = use_age_clock()();
     let current = (feed.shown)();
     let failure = (feed.failure)();
-    rsx! { PageFrame { icon: IconName::Clock, kicker: "Activity", title: "What happened, newest first.", description: "Approvals, questions, downloads and changes to extensions, connections and settings, from the gateway's event log.",
+    rsx! { PageFrame { icon: IconName::Clock, title: "Activity", description: "Approvals, questions, downloads and changes to extensions, connections and settings, from the gateway's event log.",
         if let Some(report) = failure.clone() {
             ErrorNotice { report, title: "Could not read activity".to_string() }
         }

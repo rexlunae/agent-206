@@ -202,6 +202,19 @@ fn what_waits_on_the_user_and_scheduled_runs_are_listed() {
         html.contains(&job.name) && html.contains(&format!("In {}", idle.title)),
         "{html}"
     );
+    // The name is the row's link, and the destination sits under it whole, never
+    // clamped: hover on a stretched link cannot reach a tooltip on the text below.
+    assert!(
+        html.contains(&format!(">{}</a>", job.name)),
+        "the job's name is the row's link: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "class=\"fc-list__supporting\">In {}</span>",
+            idle.title
+        )),
+        "{html}"
+    );
 
     let quiet = render(vec![idle], vec![]);
     assert!(quiet.contains("Nothing is running"), "{quiet}");

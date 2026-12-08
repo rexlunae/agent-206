@@ -82,15 +82,13 @@ fn SearchResults(query: String, hits: Vec<MessageHit>) -> Element {
         Text { tone: TextTone::Muted, role: "status",
             if u32::try_from(count).is_ok_and(|count| count >= MAX_HITS) { "Showing the newest {count} matching messages." } else if count == 1 { "1 matching message." } else { "{count} matching messages." }
         }
-        div { class: "a206-nav-group", aria_label: "Matching messages",
+        List { divided: true, aria_label: "Matching messages",
             for hit in hits {
-                LinkButton { key: "{hit.message}", class: "a206-recent-thread", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                    href: Route::Chat { id: hit.thread, split: None, message: Some(hit.message) }.to_string(),
-                    Icon { name: IconName::Search, size: IconSize::Sm }
-                    span { class: "a206-nav-title",
-                        strong { "{hit.title}" }
-                        Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{role(&hit.role)}: {hit.before}" mark { "{hit.matched}" } "{hit.after}" }
-                    }
+                ListItem { key: "{hit.message}",
+                    action: ListAction::Link(Route::Chat { id: hit.thread, split: None, message: Some(hit.message) }.to_string()),
+                    leading: rsx! { Icon { name: IconName::Search, size: IconSize::Sm } },
+                    headline: rsx! { "{hit.title}" },
+                    supporting: rsx! { "{role(&hit.role)}: {hit.before}" mark { "{hit.matched}" } "{hit.after}" },
                 }
             }
         }

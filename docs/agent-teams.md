@@ -28,7 +28,7 @@ member listed twice. Files follow the profile directory's limits (regular files
 of at most 32 KiB, at most 64 read in name order) and are in protected gateway
 state: agents cannot create or edit teams. A file that cannot be used is listed
 with its reason beside the teams that can. The user can create or edit teams in
-the Agent Modes page; the client sends typed commands to the gateway, which
+the Agents page; the client sends typed commands to the gateway, which
 validates referenced profiles and writes the protected file.
 
 ## Starting a team
@@ -75,8 +75,8 @@ A member's prompt adds the team's shared instructions and its coordinator's
 name. Members start with the coordinator's tool permissions except the subagent
 tools, as every tool-started subagent does, so they do not delegate further.
 
-Stopping the coordinator's run (Stop, `agent206 cancel`, the Running work page)
-stops its members' runs; pausing it holds theirs. The Running work page and
+Stopping the coordinator's run (Stop, `agent206 cancel`, the Running page)
+stops its members' runs; pausing it holds theirs. The Running page and
 conversation details show the team as the coordinator's subagent tree, and
 details name each conversation's team and role.
 
@@ -89,7 +89,7 @@ details name each conversation's team and role.
   conversation, and flows between members are not modeled; members do not
   delegate to each other.
 - No separate send/status/stop/delete tools: the coordinator's subagent tools,
-  the Running work page and ordinary conversation commands cover them.
+  the Running page and ordinary conversation commands cover them.
 
 ## Not yet
 

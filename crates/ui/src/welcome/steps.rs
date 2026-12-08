@@ -228,13 +228,13 @@ pub(super) fn agent_step(profiles: Option<&Result<AgentProfiles, ErrorReport>>) 
         Some(Err(_)) => Step::new(
             TITLE,
             Progress::Unknown,
-            "Agent profiles could not be read. Refresh or open Agent modes for details.",
+            "Agent profiles could not be read. Refresh or open Agents for details.",
         ),
         Some(Ok(list)) if !list.problems.is_empty() => Step::new(
             TITLE,
             Progress::ToDo,
             format!(
-                "Usable delegated-agent profiles: {}. Profile files with errors: {}. Open Agent modes to fix them.",
+                "Usable delegated-agent profiles: {}. Profile files with errors: {}. Open Agents to fix them.",
                 list.profiles.len(),
                 list.problems.len()
             ),
@@ -247,7 +247,7 @@ pub(super) fn agent_step(profiles: Option<&Result<AgentProfiles, ErrorReport>>) 
         Some(Ok(_)) => Step::new(
             TITLE,
             Progress::Optional,
-            "Create a reusable preset for delegated agents in Agent modes. Conversations can also run without one.",
+            "Create a reusable preset for delegated agents in Agents. Conversations can also run without one.",
         ),
     };
     step.on(Route::Prompts {})

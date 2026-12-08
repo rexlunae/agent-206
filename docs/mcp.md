@@ -56,7 +56,7 @@ private scratch directory, and nothing else unless the entry holds:
 | `network` | outbound network, DNS and system trust store |
 
 With `program_directories = true` the server also gets the user's
-`program_directories` setting (the Modes settings page; Homebrew,
+`program_directories` setting (Settings, Commands & git; Homebrew,
 toolchains): each directory mounted read-only and executable, and its `bin`
 (or the directory itself) on `PATH` after the server's own directory. The
 directories are checked again when the server starts, as for commands, so one

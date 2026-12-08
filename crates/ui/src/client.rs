@@ -140,6 +140,84 @@ pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
         refresh(state).await;
     });
 }
+/// How a save that a form sent went. The form stays open, with what was
+/// typed, until the gateway has answered: a rejected save is shown in the
+/// form, where it can be corrected, and only a saved one closes it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Saving(Signal<Save>);
+
+#[derive(Clone, PartialEq, Default)]
+enum Save {
+    #[default]
+    Idle,
+    Sending,
+    Rejected(ErrorReport),
+    Saved,
+}
+
+impl Saving {
+    pub(crate) fn use_new() -> Self {
+        Self(use_signal(Save::default))
+    }
+    /// The gateway has not answered yet.
+    pub(crate) fn sending(self) -> bool {
+        *self.0.read() == Save::Sending
+    }
+    /// The gateway took the save.
+    pub(crate) fn saved(self) -> bool {
+        *self.0.read() == Save::Saved
+    }
+    /// Why the gateway refused the save, until the next one is sent.
+    pub(crate) fn rejected(self) -> Option<ErrorReport> {
+        match &*self.0.read() {
+            Save::Rejected(report) => Some(report.clone()),
+            _ => None,
+        }
+    }
+    /// Put the refusal away.
+    pub(crate) fn dismiss(mut self) {
+        self.0.set(Save::Idle);
+    }
+    /// Record how it went. False once the form is gone, so the caller can
+    /// report it somewhere that is still shown.
+    fn settle(mut self, save: Save) -> bool {
+        self.0.try_write().map(|mut slot| *slot = save).is_ok()
+    }
+}
+
+/// Sends a form's `command` and tells the form how it went, instead of the
+/// shell: a dialog covers the shell's notices, and a form that closed before
+/// the answer came would have lost what was typed.
+pub(crate) fn submit(mut state: State, command: Command, saving: Saving) {
+    if !saving.settle(Save::Sending) {
+        return;
+    }
+    dioxus::core::spawn_forever(async move {
+        let outcome = call(command).await.map(|_| ());
+        state.status.set(String::new());
+        match &outcome {
+            Ok(()) => state.error.set(None),
+            // A rejected command does not mean the gateway went away.
+            Err(error) if error.kind == ErrorKind::Unavailable => state.connected.set(false),
+            Err(_) => {}
+        }
+        refresh(state).await;
+        match outcome {
+            Ok(()) => {
+                saving.settle(Save::Saved);
+            }
+            Err(error) => {
+                if !saving.settle(Save::Rejected(error.clone())) {
+                    state.error.set(Some(error));
+                }
+            }
+        }
+    });
+}
+
+/// Sends `command` to the gateway and takes in what it answers. The command
+/// is the app's, not the caller's: it is seen through even when the
+/// component that sent it is gone, as a dialog is once its form is submitted.
 pub(crate) fn dispatch(mut state: State, command: Command) {
     let navigate = matches!(
         command,
@@ -148,7 +226,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateProfileSubagent { .. }
             | Command::StartTeam { .. }
     );
-    spawn(async move {
+    dioxus::core::spawn_forever(async move {
         let mut destination = None;
         let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
         match call(command).await {

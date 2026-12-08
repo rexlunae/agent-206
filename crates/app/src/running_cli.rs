@@ -1,5 +1,5 @@
 //! `agent206 running`: every conversation with a response in progress, and
-//! what each is waiting on, as the desktop's Running work page shows it.
+//! what each is waiting on, as the desktop's Running page shows it.
 use a206_core::{Command, Reply, RunState, Snapshot};
 use a206_runtime::client::Client;
 use anyhow::{Result, bail};

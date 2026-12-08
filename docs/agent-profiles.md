@@ -71,7 +71,7 @@ enforces is the file as it is then.
 - Conversation details (desktop, web, TUI) offer an agent profile choice before
   creating a delegated conversation, and show the profile a subagent started
   from.
-- The Modes settings page lists every profile and every unusable file, and lets
+- The Agents page's Profiles tab lists every profile and every unusable file, and lets
   the user create or edit a profile. Its capability choices are derived from
   the modes' existing ceilings; leaving capabilities unrestricted never adds
   authority. Model and connection names are entered by the user, not chosen

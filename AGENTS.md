@@ -164,7 +164,7 @@ attribution. Prefer a small replacement over carrying historical architecture.
 - Chat composers stay compact: one growing text field with borderless, keyboard-
   accessible controls inside its bottom toolbar. Include attachment staging,
   model/mode/advertised effort selection, context used/limit and API cost/balance
-  widgets; details expand in popovers. Never fabricate an unsupported control.
+  widgets; they open the conversation's details dialog. Never fabricate an unsupported control.
 - Use theme-owned feature/raised/subtle surfaces, accent/status badges and icons
   to express hierarchy. Honor light/dark/high-contrast settings; avoid flat black
   chrome, hardcoded colors and references to nonexistent design tokens.

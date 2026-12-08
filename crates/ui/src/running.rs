@@ -126,7 +126,7 @@ pub(crate) fn Running() -> Element {
     let responses: usize = trees.iter().map(count).sum();
     let paused = snapshot.threads.iter().filter(|t| resumable(t)).count();
     let title = |id: Uuid| snapshot.thread(id).map(|t| t.title.clone());
-    rsx! { PageFrame { icon: IconName::Play, kicker: "Supervision", title: "Running work.", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
+    rsx! { PageFrame { icon: IconName::Play, title: "Running", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
         GridAuto {
             Metric { label: name!("Running responses"), title: rsx! { "Running" }, value: Some(responses as f64), display: responses.to_string(), meta: rsx! { "Including subagents" } }
             Metric { label: name!("Waiting on you"), title: rsx! { "Waiting on you" }, value: Some(waiting.len() as f64), display: waiting.len().to_string(), meta: rsx! { "Conversations with approvals or questions" } }
@@ -138,10 +138,11 @@ pub(crate) fn Running() -> Element {
         if !waiting.is_empty() {
             Card { variant: CardVariant::Feature,
                 CardHeader { CardTitle { "Waiting on you" } }
-                CardBody { NavList {
+                CardBody { List { dense: true,
                     for thread in waiting {
-                        NavLink { key: "{thread.id}", label: thread.title.clone(), href: chat(thread.id),
-                            meta: rsx! { Badge { tone: BadgeTone::Warning, "{asks(&thread)}" } } }
+                        ListItem { key: "{thread.id}", headline_clipped: Clipped::lines(thread.title.clone(), 1),
+                            action: ListAction::Link(chat(thread.id)),
+                            trailing: rsx! { Badge { tone: BadgeTone::Warning, "{asks(&thread)}" } } }
                     }
                 } }
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Inbox {}.to_string(), "Answer them all on one page" } }
@@ -156,13 +157,16 @@ pub(crate) fn Running() -> Element {
         if !scheduled.is_empty() {
             Card {
                 CardHeader { CardTitle { "Scheduled messages being answered" } }
-                CardBody { NavList {
+                CardBody { List {
                     for job in scheduled {
-                        NavLink { key: "{job.id}", label: job.name.clone(), href: chat(job.thread),
-                            meta: rsx! { match title(job.thread) {
-                                Some(title) => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "In {title}" } },
-                                None => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "In a conversation that no longer exists" } },
-                            } } }
+                        // The destination goes under the job's name and wraps there whole:
+                        // the word that tells two conversations apart may come last.
+                        ListItem { key: "{job.id}", headline: rsx! { "{job.name}" },
+                            action: ListAction::Link(chat(job.thread)),
+                            supporting: match title(job.thread) {
+                                Some(title) => rsx! { "In {title}" },
+                                None => rsx! { "In a conversation that no longer exists" },
+                            } }
                     }
                 } }
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Schedules {}.to_string(), "All schedules" } }

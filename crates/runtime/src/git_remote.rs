@@ -145,7 +145,7 @@ pub enum RemoteError {
     )]
     UnsupportedSshServiceOverride { setting: &'static str },
     #[error(
-        "no git credential is set for {origin}; add one in Settings, Git credentials, and bind the vault credential to {origin}"
+        "no git credential is set for {origin}; add one in Settings, Commands & git, and bind the vault credential to {origin}"
     )]
     NoCredential { origin: String },
     #[error("the vault broker could not be reached")]

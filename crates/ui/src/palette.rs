@@ -4,6 +4,11 @@ use crate::{State, dispatch, route::Route};
 use a206_core::{CodingBackend, Command, Id, Mode, RunState, Snapshot, Thread};
 use fc_dioxus::prelude::*;
 
+/// Whether the palette is open. The shell provides it, so a page can offer
+/// the palette as a visible Search button.
+#[derive(Clone, Copy)]
+pub(crate) struct Open(pub(crate) Signal<bool>);
+
 /// What choosing an entry does. Each one is something a visible control on a
 /// page already does; the palette never offers an action the gateway refuses.
 #[derive(Debug, Clone, PartialEq)]
@@ -395,12 +400,15 @@ mod tests {
                 _ => None,
             })
             .collect();
-        for page in Route::navigation().into_iter().flatten().chain([
+        let navigation = Route::navigation()
+            .into_iter()
+            .flat_map(|section| section.items);
+        for page in navigation.chain([
+            Route::Settings {},
             Route::Providers {},
             Route::Messengers {},
             Route::Joshua {},
             Route::Gateway {},
-            Route::Prompts {},
             Route::Security {},
             Route::Imports {},
             Route::Welcome {},
