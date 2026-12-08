@@ -3481,7 +3481,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fc-a11y"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=20897690a10e6d0eaf1eebfc71a100de5a2fc10f#20897690a10e6d0eaf1eebfc71a100de5a2fc10f"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=491940f32136ee747bdb2f5f4c00bf7532dcba6e#491940f32136ee747bdb2f5f4c00bf7532dcba6e"
 dependencies = [
  "fc-tokens",
  "html5ever 0.35.0",
@@ -3509,7 +3509,7 @@ source = "git+https://github.com/rexlunae/future-css?rev=878515d04dca93319806a9b
 [[package]]
 name = "fc-dioxus"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=20897690a10e6d0eaf1eebfc71a100de5a2fc10f#20897690a10e6d0eaf1eebfc71a100de5a2fc10f"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=491940f32136ee747bdb2f5f4c00bf7532dcba6e#491940f32136ee747bdb2f5f4c00bf7532dcba6e"
 dependencies = [
  "dioxus",
  "dioxus-html",
@@ -3574,7 +3574,7 @@ source = "git+https://github.com/rexlunae/future-css?rev=878515d04dca93319806a9b
 [[package]]
 name = "fc-tokens"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=20897690a10e6d0eaf1eebfc71a100de5a2fc10f#20897690a10e6d0eaf1eebfc71a100de5a2fc10f"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=491940f32136ee747bdb2f5f4c00bf7532dcba6e#491940f32136ee747bdb2f5f4c00bf7532dcba6e"
 
 [[package]]
 name = "fdeflate"
