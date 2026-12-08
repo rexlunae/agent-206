@@ -280,9 +280,13 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     .unwrap_or(false);
     let label = capability.label();
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled), onchange: move |allowed| {
-        let current = state.data.read().thread(thread).map(|t| (t.backend, t.grant.capabilities.clone()));
-        if let Some((backend, capabilities)) = current {
-            dispatch(state, Command::SetBackend { thread, backend, capabilities: regranted(capabilities, capability, allowed) });
+        let current = state.data.read().thread(thread).map(|t| (t.backend, t.acp_agent.clone(), t.grant.capabilities.clone()));
+        if let Some((backend, agent, capabilities)) = current {
+            let capabilities = regranted(capabilities, capability, allowed);
+            match (backend, agent) {
+                (CodingBackend::Acp, Some(agent)) => dispatch(state, Command::SetAcpAgent { thread, agent, capabilities }),
+                (backend, _) => dispatch(state, Command::SetBackend { thread, backend, capabilities }),
+            }
         }
     } } }
 }

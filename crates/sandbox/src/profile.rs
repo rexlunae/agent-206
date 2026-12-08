@@ -82,6 +82,9 @@ const NETWORK_ETC: &[&str] = &[
     "/etc/ca-certificates",
     "/etc/pki",
 ];
+/// The system trust store, for a runtime that makes its own TLS connections
+/// through a tunnel.
+const TRUST_ETC: &[&str] = &["/etc/ssl", "/etc/ca-certificates", "/etc/pki"];
 /// Extra configuration that system tools expect once Execute is granted.
 const EXECUTE_ETC: &[&str] = &["/etc/alternatives", "/etc/passwd", "/etc/group"];
 /// Directories whose programs the Execute capability allows.
@@ -100,6 +103,9 @@ pub struct Profile<'a> {
     pub root: &'a Path,
     /// Private, writable home, temporary and working directories.
     pub scratch: &'a Path,
+    /// A further private, writable directory that outlives the run, such as
+    /// an agent's own sign-in profile. The same rules as `scratch` apply.
+    pub home: Option<&'a Path>,
     /// The helper's sockets, inside `scratch` but read-only to the runtime.
     pub control: &'a Path,
     /// The granted project and whether it is writable.
@@ -130,11 +136,24 @@ pub enum NetworkAccess {
     None,
     /// Only its credential proxy on this loopback port.
     Proxy(u16),
+    /// Only a tunnel proxy on this loopback port, through which the runtime
+    /// makes its own TLS connections: as `Proxy`, with the system trust
+    /// store readable.
+    Tunnel(u16),
     /// The host's network, which only the user can grant.
     Host,
 }
 
 impl Profile<'_> {
+    /// The files under `/etc` its network needs: name resolution and
+    /// certificates for the host network, certificates for a tunnel.
+    fn network_etc(&self) -> &'static [&'static str] {
+        match self.network {
+            NetworkAccess::Host => NETWORK_ETC,
+            NetworkAccess::Tunnel(_) => TRUST_ETC,
+            NetworkAccess::None | NetworkAccess::Proxy(_) => &[],
+        }
+    }
     pub fn proxy_socket(&self) -> PathBuf {
         self.control.join("proxy.sock")
     }
@@ -182,6 +201,9 @@ impl Profile<'_> {
             add(loader, Access::Execute);
         }
         add(self.scratch.to_path_buf(), Access::Write);
+        if let Some(home) = self.home {
+            add(home.to_path_buf(), Access::Write);
+        }
         if let Some((workspace, writable)) = self.workspace {
             add(
                 workspace.to_path_buf(),
@@ -195,14 +217,12 @@ impl Profile<'_> {
         for program in self.programs {
             add(program.clone(), Access::Execute);
         }
-        if self.network == NetworkAccess::Host {
-            for path in NETWORK_ETC {
-                let path = Path::new(path);
-                match std::fs::metadata(path) {
-                    Ok(_) => add(path.to_path_buf(), Access::Read),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(inspect(path, source)),
-                }
+        for path in self.network_etc() {
+            let path = Path::new(path);
+            match std::fs::metadata(path) {
+                Ok(_) => add(path.to_path_buf(), Access::Read),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(inspect(path, source)),
             }
         }
         if self.execute {
@@ -228,7 +248,7 @@ impl Profile<'_> {
     /// it could be rewritten.
     pub fn check_programs(&self) -> Result<(), SandboxError> {
         let private_proc = Path::new("/proc");
-        let writable = std::iter::once(self.scratch).chain(
+        let writable = std::iter::once(self.scratch).chain(self.home).chain(
             self.workspace
                 .filter(|(_, write)| *write)
                 .map(|(workspace, _)| workspace),
@@ -271,10 +291,12 @@ impl Profile<'_> {
             executable: self.executable.to_path_buf(),
             network: match self.network {
                 NetworkAccess::None => Network::None,
-                NetworkAccess::Proxy(port) => Network::Proxy(crate::Proxy {
-                    port,
-                    socket: self.proxy_socket(),
-                }),
+                NetworkAccess::Proxy(port) | NetworkAccess::Tunnel(port) => {
+                    Network::Proxy(crate::Proxy {
+                        port,
+                        socket: self.proxy_socket(),
+                    })
+                }
                 NetworkAccess::Host => Network::Host,
             },
             status: self.status_socket(),
@@ -326,12 +348,7 @@ impl Profile<'_> {
         let etc = SYSTEM_ETC
             .iter()
             .chain(if self.execute { EXECUTE_ETC } else { &[] });
-        let network_etc: &[&str] = if self.network == NetworkAccess::Host {
-            NETWORK_ETC
-        } else {
-            &[]
-        };
-        for path in etc.chain(network_etc) {
+        for path in etc.chain(self.network_etc()) {
             bind(&mut args, "--ro-bind-try", Path::new(path));
         }
         // First, so the grants below stay visible inside a broader one.
@@ -341,8 +358,11 @@ impl Profile<'_> {
         bind(&mut args, "--ro-bind", self.root);
         bind(&mut args, "--ro-bind", self.helper);
         bind(&mut args, "--bind", self.scratch);
+        if let Some(home) = self.home {
+            bind(&mut args, "--bind", home);
+        }
         bind(&mut args, "--ro-bind", self.control);
-        let mut writable = vec![self.scratch];
+        let mut writable: Vec<&Path> = std::iter::once(self.scratch).chain(self.home).collect();
         if let Some((workspace, write)) = self.workspace {
             bind(
                 &mut args,
@@ -355,6 +375,7 @@ impl Profile<'_> {
         }
         let mounted: Vec<&Path> = [self.root, self.scratch]
             .into_iter()
+            .chain(self.home)
             .chain(self.workspace.map(|(w, _)| w))
             .chain(self.programs.iter().map(PathBuf::as_path))
             .collect();
@@ -497,6 +518,7 @@ mod tests {
                 executable: &self.executable,
                 root: &self.root,
                 scratch: &self.scratch,
+                home: None,
                 control: &self.control,
                 workspace,
                 execute,

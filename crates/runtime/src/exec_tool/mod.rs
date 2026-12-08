@@ -877,6 +877,7 @@ impl ExecHost {
             // Only the shell itself; other programs come with `execute`.
             root: &shell,
             scratch: &root,
+            home: None,
             control: &control,
             workspace: workspace
                 .as_deref()

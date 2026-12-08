@@ -7,7 +7,7 @@ mod claude;
 mod codex;
 mod isolation;
 mod login;
-pub use login::login_command;
+pub use login::login;
 pub(crate) mod proxy;
 mod rpc;
 pub(crate) mod vendor_proxy;
@@ -23,7 +23,7 @@ pub enum BackendError {
     Native,
     #[error("backend paths must be absolute and contain no control characters")]
     Path,
-    #[error("Claude Agent needs a JavaScript ACP adapter entry point; Codex does not")]
+    #[error("Claude Agent needs a JavaScript ACP adapter entry point; Codex takes none")]
     Adapter,
     #[error("wrong coding backend configuration")]
     WrongBackend,
@@ -104,6 +104,8 @@ pub enum BackendError {
         "{agent} is not signed in; run `agent206 backend login` for it on the gateway's computer"
     )]
     SignInRequired { agent: String },
+    #[error("an ACP agent runs on your own sign-in, so a messenger conversation cannot use it")]
+    SharedSignIn,
     #[error("ACP agent configuration is invalid")]
     Agent(#[from] AcpAgentError),
     #[error("ACP agent {0:?} is not configured")]
@@ -152,6 +154,7 @@ impl crate::error::Classified for BackendError {
             | Self::Acp { .. } => ErrorKind::Protocol,
             Self::SignInRequired { .. } => ErrorKind::Unavailable,
             Self::Agent(_) | Self::UnknownAgent(_) => ErrorKind::InvalidRequest,
+            Self::SharedSignIn => ErrorKind::PermissionDenied,
             Self::Incomplete { .. } | Self::Empty { .. } | Self::MessageTooLarge => {
                 ErrorKind::Provider
             }
@@ -193,8 +196,16 @@ pub fn validate_config(config: &BackendConfig) -> Result<()> {
             BackendError::Path,
         )?;
     }
+    // Claude Agent runs its adapter's entry script with Node; an ACP agent
+    // may name one for its executable to run, so an npm agent starts from
+    // the Node in its installation rather than a `#!/usr/bin/env` launcher,
+    // which the sandbox cannot run without command access.
     check(
-        (config.kind == CodingBackend::ClaudeAgent) == config.adapter_script.is_some(),
+        match config.kind {
+            CodingBackend::ClaudeAgent => config.adapter_script.is_some(),
+            CodingBackend::Acp => true,
+            _ => config.adapter_script.is_none(),
+        },
         BackendError::Adapter,
     )?;
     match (&config.agent, config.kind) {
@@ -220,6 +231,8 @@ pub fn validate_acp_selection<'a>(
         .ok_or_else(|| BackendError::UnknownAgent(agent.to_owned()))?;
     validate_config(backend)?;
     check(thread.parent.is_none(), BackendError::Delegation)?;
+    // A sign-in serves only its owner, never the people in a chat.
+    check(thread.chat.is_none(), BackendError::SharedSignIn)?;
     Ok(backend)
 }
 /// Where the ACP agent `agent` keeps its own sign-in and settings: beside
@@ -451,4 +464,57 @@ fn transcript(thread: &Thread) -> Result<String> {
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_backend(id: &str) -> BackendConfig {
+        BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/agent/bin/agent".into(),
+            runtime_root: "/opt/agent".into(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: id.into(),
+                label: Id::new_v4().to_string(),
+                args: vec![],
+                login_program: None,
+                login_args: vec![],
+                hosts: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn an_acp_agent_serves_only_its_owner_and_its_own_conversations() {
+        let id = "fixture";
+        let backends = [agent_backend(id)];
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(id.into());
+        assert!(validate_acp_selection(&backends, &thread).is_ok());
+        thread.acp_agent = Some("other".into());
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::UnknownAgent(_))
+        ));
+        thread.acp_agent = Some(id.into());
+        thread.chat = Some(Box::new(ChatBinding {
+            messenger: Id::new_v4().to_string(),
+            chat: Id::new_v4().to_string(),
+        }));
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::SharedSignIn)
+        ));
+        thread.chat = None;
+        thread.parent = Some(Id::new_v4());
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::Delegation)
+        ));
+    }
 }

@@ -86,6 +86,13 @@ impl Profile<'_> {
         rule(format!("(allow process-exec (subpath {root}))\n"));
         rule(format!("(allow file-write* (subpath {scratch}))\n"));
         let mut traversed: Vec<&Path> = vec![self.root, self.scratch, self.cwd];
+        if let Some(home) = self.home {
+            let quoted = quote(home)?;
+            rule(format!(
+                "(allow file-read* file-write* (subpath {quoted}))\n"
+            ));
+            traversed.push(home);
+        }
         traversed.extend(SYSTEM.iter().map(Path::new));
         if let Some((workspace, writable)) = self.workspace {
             let quoted = quote(workspace)?;
@@ -126,6 +133,11 @@ impl Profile<'_> {
             NetworkAccess::None => {}
             NetworkAccess::Proxy(port) => rule(format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            )),
+            // The tunnel, and what verifying its TLS needs: the trust
+            // daemon and the system certificates.
+            NetworkAccess::Tunnel(port) => rule(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n(allow file-read* (subpath \"/private/etc/ssl\"))\n"
             )),
             // IP networks and the system resolver only: a blanket
             // network-outbound would also reach every filesystem socket on
@@ -205,6 +217,7 @@ mod tests {
                 executable: &self.root,
                 root: &self.root,
                 scratch: &self.scratch,
+                home: None,
                 control: &self.control,
                 workspace,
                 execute,

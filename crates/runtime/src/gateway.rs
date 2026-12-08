@@ -895,6 +895,9 @@ impl Gateway {
             thread.parent.is_none(),
             GatewayError::Denied("delegated threads cannot change backend grants"),
         )?;
+        if backend == CodingBackend::Acp && thread.chat.is_some() {
+            return Err(crate::backends::BackendError::SharedSignIn.into());
+        }
         check(
             capabilities.iter().all(|c| backend.grantable().contains(c))
                 && capabilities.is_subset(&thread.mode.ceiling()),

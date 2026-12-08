@@ -131,8 +131,36 @@ async fn tunnel(
             .ignore();
         return;
     }
-    let upstream =
-        tokio::time::timeout(SETUP_TIMEOUT, tokio::net::TcpStream::connect((host, 443))).await;
+    // Only public addresses: a listed name that resolves to loopback or a
+    // private network would reach a service no vendor host grant covers.
+    // The checked addresses are the ones connected to, so a second lookup
+    // cannot answer differently.
+    let resolved = tokio::time::timeout(SETUP_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
+    let Ok(Ok(addresses)) = resolved else {
+        client
+            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+            .await
+            .ignore();
+        return;
+    };
+    let addresses: Vec<_> = addresses.collect();
+    if addresses.is_empty()
+        || !addresses
+            .iter()
+            .all(|address| crate::network::public_address(address.ip()))
+    {
+        report.try_send(host.to_owned()).ignore();
+        client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .await
+            .ignore();
+        return;
+    }
+    let upstream = tokio::time::timeout(
+        SETUP_TIMEOUT,
+        tokio::net::TcpStream::connect(addresses.as_slice()),
+    )
+    .await;
     let Ok(Ok(mut upstream)) = upstream else {
         client
             .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
@@ -213,6 +241,18 @@ mod tests {
         let mut reply = vec![0u8; 64];
         let read = stream.read(&mut reply).await.unwrap();
         String::from_utf8_lossy(&reply[..read]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_listed_name_for_a_private_address_is_refused() {
+        let (sender, mut refused) = mpsc::channel(4);
+        // Resolved from the hosts file, without the network.
+        let proxy = VendorProxy::start(vec!["localhost".into()], sender)
+            .await
+            .unwrap();
+        let reply = request(proxy.port(), "CONNECT localhost:443 HTTP/1.1\r\n\r\n").await;
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+        assert_eq!(refused.recv().await.as_deref(), Some("localhost"));
     }
 
     #[tokio::test]

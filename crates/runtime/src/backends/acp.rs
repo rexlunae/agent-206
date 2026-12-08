@@ -62,6 +62,15 @@ fn decide(
         .unwrap_or(RequestPermissionOutcome::Cancelled)
 }
 
+/// An activity line for a tool call: the agent's title for it, with
+/// credential-shaped text removed and its length bounded, since it is kept
+/// in the conversation's activity history.
+fn activity(label: &str, title: &str) -> String {
+    let title = a206_leak_scan::redact(title).map_or_else(|| title.to_owned(), |r| r.text);
+    let title: String = title.chars().take(200).collect();
+    format!("{label}: {title}")
+}
+
 #[derive(Default)]
 struct Output {
     session: Option<SessionId>,
@@ -146,10 +155,7 @@ pub async fn run(
                     SessionUpdate::ToolCall(tool) => {
                         // Progress is advisory: a full or closed channel only drops an update.
                         progress
-                            .try_send(Progress::Activity(format!(
-                                "{activity_label}: {}",
-                                tool.title
-                            )))
+                            .try_send(Progress::Activity(activity(&activity_label, &tool.title)))
                             .ignore();
                     }
                     SessionUpdate::UsageUpdate(usage) => {

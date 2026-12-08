@@ -43,8 +43,11 @@ the contract; the feature documents linked give the current detail.
   let one sign-in serve anyone but its owner. The vendor's terms for each bundled
   agent MUST be summarized in [acp-agents.md](../acp-agents.md).
 - **INT-016** An ACP agent MUST reach only its listed vendor hosts, through a
-  tunnel proxy that refuses every other destination and reports what it refused;
-  its permission requests MUST be decided by the agent's grants.
+  tunnel proxy that refuses every other destination, and every address that is
+  not public, and reports what it refused; its permission requests MUST be
+  decided by the agent's grants. Its sign-in program MUST run sandboxed, writing
+  only the profile. A conversation bound to a messenger chat or delegated from
+  another MUST NOT run on an ACP agent's sign-in.
 - **INT-017** `agent206 acp` SHOULD let an ACP client such as an editor drive one
   conversation, streaming the reply and tool activity and forwarding approvals,
   within that conversation's grants.

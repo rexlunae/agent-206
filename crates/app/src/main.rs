@@ -1258,11 +1258,7 @@ mod native {
                             .ok_or_else(|| {
                                 anyhow::anyhow!("configure {agent} first: backend configure acp")
                             })?;
-                        let status = tokio::process::Command::from(
-                            a206_runtime::backends::login_command(&root, backend)?,
-                        )
-                        .status()
-                        .await?;
+                        let status = a206_runtime::backends::login(&root, backend).await?;
                         anyhow::ensure!(status.success(), "the agent's sign-in ended with {status}");
                         println!("{agent} sign-in finished");
                         return Ok(());

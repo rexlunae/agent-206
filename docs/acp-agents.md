@@ -27,7 +27,9 @@ There are two ways to run an outside agent, chosen per agent:
    agent starts without your existing settings, hooks, plugins or MCP servers.
 3. The sandbox has no network except a loopback tunnel proxy. The proxy opens
    HTTPS `CONNECT` tunnels only to the agent's listed hosts on port 443, so the
-   agent talks to its vendor end to end encrypted and nothing else. Commands the
+   agent talks to its vendor end to end encrypted and nothing else. A listed
+   name that resolves to a loopback, private or link-local address is refused
+   too, so a host entry cannot open a way into your own network. Commands the
    agent runs share that limit. A host it was refused is shown as backend
    activity, so you can see what it tried to reach and add a host it needs.
 4. Agent 206 sends the conversation (the mode prompt, then the transcript and
@@ -41,7 +43,9 @@ There are two ways to run an outside agent, chosen per agent:
    never the security boundary.
 
 Each turn uses a fresh ACP session; the ten-minute limit and output bounds of
-the other backends apply. Delegated conversations cannot use outside agents.
+the other backends apply. Delegated conversations cannot use outside agents,
+and neither can conversations bound to a messenger chat, since other people can
+write there and the agent runs on your personal sign-in.
 
 ## Set up an agent
 
@@ -61,11 +65,23 @@ agent206 backend select "$THREAD_ID" acp --agent gemini --read --write
 values; an ID that is not a preset needs `--label`. Hosts are DNS names; an
 entry with a leading dot (`.example.com`) also allows names under it.
 
+An agent installed with npm starts from a script whose first line is
+`#!/usr/bin/env node`; the sandbox cannot follow that line without letting the
+agent run commands. Point `--executable` at the installation's own `node` and
+`--adapter-script` at the package's entry script instead, for example
+`--executable "$PREFIX/bin/node" --adapter-script "$PREFIX/lib/node_modules/@google/gemini-cli/dist/index.js"`.
+A native binary needs no entry script.
+
 `backend login` must run on the gateway's computer. It runs the agent's own
-sign-in program (the preset's `login_program`, or the agent itself) in your
-terminal, outside the sandbox, exactly as if you ran it, but with its home
-pointed at the agent's profile. The browser page, device code or API key
-prompt is the vendor's. Agent 206 does not read, copy or store what it saves.
+sign-in program (the preset's `login_program` from the same directory, or the
+agent itself) in your terminal, with its home pointed at the agent's profile.
+The program runs in a sandbox too: it can write only its profile, sees none of
+Agent 206's state, your home or your other credential stores, and cannot start
+other programs, but it has the network so the vendor's sign-in can complete.
+That matters because the agent can change files in its own profile during
+runs, and the sign-in program reads them. The browser page, device code or API
+key prompt is the vendor's. Agent 206 does not read, copy or store what it
+saves.
 
 In the desktop app, the conversation details' backend picker lists each
 configured agent by name.
@@ -108,6 +124,9 @@ can be configured with its own ID, label, arguments and hosts.
 - Clients that ignore `HTTPS_PROXY` cannot reach their vendor. Agent 206 sets the
   usual proxy variables and `NODE_USE_ENV_PROXY=1` for Node.
 - Permission requests are decided by the grants, not shown to you; questions an
-  agent asks are not mapped to Agent 206's prompts yet.
+  agent asks are not mapped to Agent 206's prompts yet. Titles the agent gives
+  its requests are shown as activity with credentials redacted.
+- A sign-in program that opens your browser itself may not manage to from
+  inside the sandbox; copy the address it prints instead.
 - Usage and cost are the vendor's to report and are not counted as Agent 206
   provider spending.

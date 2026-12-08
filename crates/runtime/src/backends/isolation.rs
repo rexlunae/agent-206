@@ -60,8 +60,9 @@ impl Process {
         programs: &[PathBuf],
         access: Access<'_>,
     ) -> Result<Self> {
-        // An agent under its own sign-in keeps its home in its profile; each
-        // run still gets a fresh directory there for its scratch files.
+        // An agent under its own sign-in keeps its home in its profile,
+        // mounted beside the run's own short-lived scratch directory, which
+        // holds the control sockets and so must keep a short path.
         let profile = match access {
             Access::OwnSignIn { profile, .. } => {
                 std::fs::create_dir_all(profile.join("home")).map_err(BackendError::Setup)?;
@@ -70,17 +71,13 @@ impl Process {
             }
             Access::Proxy { .. } => None,
         };
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("a206-backend-");
-        let scratch = match &profile {
-            Some(profile) => builder.tempdir_in(profile),
-            None => builder.tempdir(),
-        }
-        .map_err(BackendError::Setup)?;
+        let scratch = tempfile::Builder::new()
+            .prefix("a206-backend-")
+            .tempdir()
+            .map_err(BackendError::Setup)?;
         private(scratch.path())?;
         let scratch_root = std::fs::canonicalize(scratch.path()).map_err(BackendError::Setup)?;
-        // What the sandbox mounts writable besides the project.
-        let writable = profile.clone().unwrap_or_else(|| scratch_root.clone());
+        let profile_home = profile.as_ref().map(|profile| profile.join("home"));
         let missing = |what| move |source| BackendError::Missing { what, source };
         let root = std::fs::canonicalize(&config.runtime_root)
             .map_err(missing("backend installation directory"))?;
@@ -121,7 +118,7 @@ impl Process {
             .as_ref()
             .map(std::fs::canonicalize)
             .transpose()
-            .map_err(missing("Claude ACP adapter entry point"))?;
+            .map_err(missing("adapter entry point"))?;
         if let Some(script) = &script {
             check(
                 script.is_file() && script.starts_with(&root),
@@ -188,8 +185,8 @@ impl Process {
         // settings, hooks, plugins or MCP servers during their own initialization.
         let cwd = scratch_root.join("workspace");
         std::fs::create_dir(&cwd).map_err(BackendError::Setup)?;
-        let home = match &profile {
-            Some(profile) => profile.join("home"),
+        let home = match &profile_home {
+            Some(home) => home.clone(),
             None => {
                 let home = scratch_root.join("home");
                 std::fs::create_dir(&home).map_err(BackendError::Setup)?;
@@ -216,7 +213,7 @@ impl Process {
         let mounts = Mounts {
             root: &root,
             scratch: &scratch_root,
-            writable: &writable,
+            home: profile_home.as_deref(),
             workspace: workspace.as_deref().unwrap_or(&cwd),
             hidden: &hidden,
             programs: &programs,
@@ -282,7 +279,8 @@ impl Process {
             (CodingBackend::Acp, Access::OwnSignIn { port, .. }) => {
                 let agent = config.agent.as_ref().ok_or(BackendError::WrongBackend)?;
                 let proxy = format!("http://127.0.0.1:{port}");
-                command.args(&agent.args);
+                // Checked above to lie inside the installation.
+                command.args(script.iter()).args(&agent.args);
                 // Every common HTTP stack reads one of these; Node's own
                 // fetch reads them only when told to.
                 for name in [
@@ -373,8 +371,8 @@ struct Mounts<'a> {
     root: &'a Path,
     /// This run's own directory: control socket and starting directory.
     scratch: &'a Path,
-    /// Mounted writable: `scratch`, or the agent profile holding it.
-    writable: &'a Path,
+    /// An agent's persistent home, mounted writable beside `scratch`.
+    home: Option<&'a Path>,
     /// The project, when the thread may read it.
     workspace: &'a Path,
     hidden: &'a [PathBuf],
@@ -392,7 +390,7 @@ fn sandbox_command(
     let Mounts {
         root,
         scratch,
-        writable,
+        home,
         workspace: cwd,
         hidden,
         programs,
@@ -407,7 +405,8 @@ fn sandbox_command(
         helper: &helper,
         executable,
         root,
-        scratch: writable,
+        scratch,
+        home,
         control: &control,
         workspace: capabilities
             .contains(&Capability::ReadWorkspace)
@@ -417,9 +416,9 @@ fn sandbox_command(
         hidden,
         cwd: &start,
         network: match access {
-            Access::Proxy { port, .. } | Access::OwnSignIn { port, .. } => {
-                a206_sandbox::NetworkAccess::Proxy(port)
-            }
+            Access::Proxy { port, .. } => a206_sandbox::NetworkAccess::Proxy(port),
+            // The agent makes its own TLS connections through the tunnel.
+            Access::OwnSignIn { port, .. } => a206_sandbox::NetworkAccess::Tunnel(port),
         },
         stderr: false,
         terminal: None,

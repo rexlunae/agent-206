@@ -257,6 +257,7 @@ fn sandbox_command(
         executable: &placement.executable,
         root: &placement.root,
         scratch,
+        home: None,
         control: &control,
         workspace: placement
             .workspace

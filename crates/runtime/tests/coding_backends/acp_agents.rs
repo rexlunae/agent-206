@@ -55,6 +55,8 @@ fn tunnel(host: &str) -> String {
     String::from_utf8_lossy(&reply).into_owned()
 }
 fn main() {
+    // The entry script comes first, for the sign-in and the agent alike.
+    assert!(std::env::args().nth(1).unwrap().ends_with("entry.js"));
     let home = std::env::var("HOME").unwrap();
     if std::env::args().any(|arg| arg == "--fixture-login") {
         // The vendor's own sign-in, run in the user's terminal.
@@ -181,12 +183,15 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
             refused_host: &refused_host,
         },
     );
+    let entry = installation.join("entry.js");
+    std::fs::write(&entry, "").unwrap();
     let id = format!("fixture-{}", &Id::new_v4().simple().to_string()[..8]);
     let backend = BackendConfig {
         kind: CodingBackend::Acp,
         executable: executable.to_string_lossy().into(),
         runtime_root: installation.to_string_lossy().into(),
-        adapter_script: None,
+        // An entry script the executable runs, as Node runs an npm agent's.
+        adapter_script: Some(entry.to_string_lossy().into()),
         program_directories: false,
         agent: Some(AcpAgent {
             id: id.clone(),
@@ -198,9 +203,9 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
         }),
     };
     // The vendor sign-in, as `agent206 backend login` runs it.
-    let status = a206_runtime::backends::login_command(&state, &backend)
-        .unwrap()
-        .status()
+    // It runs in the agent's sandbox, as the gateway's own binary does.
+    let status = a206_runtime::backends::login(&state, &backend)
+        .await
         .unwrap();
     assert!(status.success());
     let profile = a206_runtime::backends::acp_profile(&state, &id);
