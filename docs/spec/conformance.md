@@ -22,11 +22,11 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 2 | 0 | 0 |
-| Agents | 5 | 13 | 20 | 4 |
+| Agents | 5 | 13 | 21 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 23 | 8 | 1 | 1 |
-| Authority | 15 | 4 | 10 | 0 |
+| Authority | 15 | 7 | 15 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 24 | 8 | 5 | 0 |
@@ -110,7 +110,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-083 | Missing | |
 | AGT-090 | Partial | A team's coordinator is shown with its members |
 | AGT-091 | Conforms | No agent tool creates profiles or teams |
-| AGT-092 – AGT-094 | Missing | |
+| AGT-092 – AGT-095 | Missing | |
 
 ## Tickets
 
@@ -214,6 +214,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-083 | Partial | Policies and destinations change only through the broker; no agent lists exist |
 | AUTH-084 | Missing | |
 | AUTH-085 – AUTH-090 | Missing | No leases |
+| AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
+| AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one |
+| AUTH-093 – AUTH-095 | Missing | |
+| AUTH-096 | Partial | One credential can serve several conversations; no per-agent list |
+| AUTH-097, AUTH-098 | Missing | |
 
 ## Gateways and clients
 
@@ -282,8 +287,9 @@ replacement works. Each step is one or more pull requests.
    sources; watchers (TKT-080–TKT-082).
 8. **Helpers** (RUN-050–RUN-055): rename subagent tools, helper models on the
    agent, borrowing limited to routes.
-9. **Per-agent credentials and leases** (AUTH-080–AUTH-090, AGT-093): agent
-   lists in the vault, agent identity on brokered requests, then leases.
+9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
+   lists and enable flags in the vault, agent identity on brokered requests,
+   agent-generated keys, then leases and managers switching access.
 10. **Many gateways in one client** (GW-020–GW-026): named connections, gateway
    in routes, combined inbox and Running page.
 11. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the

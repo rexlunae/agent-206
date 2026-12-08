@@ -183,6 +183,9 @@ follows the work to done.
   destinations the work uses, and the shortest expiry that covers it.
 - **AGT-094** A manager SHOULD be woken when a ticket it handed out changes
   status (AGT-042), so it can follow up without polling.
+- **AGT-095** A manager MAY switch its agents' credential access on and off
+  ([AUTH-097](authority.md#managers-switching-access)), for example to cut an
+  agent off while its ticket is paused, but MUST NOT widen it.
 
 ## Memory
 

@@ -137,10 +137,52 @@ replace it.
 - **AUTH-089** Every lease, approval, revocation and leased use MUST be recorded
   in the vault's audit log with the business case, and the user MUST be able to
   see live leases per credential, per agent and per ticket.
-- **AUTH-090** Agents MUST reach leases through native tools that declare side
-  effects: `credential_list` (what it may use or lend), `credential_lend`,
-  `credential_leases` (its own, given and received) and `credential_revoke`
-  (leases it gave).
+- **AUTH-090** Agents MUST reach credentials through native tools that declare
+  side effects: `credential_list` (what it may use, lend or owns),
+  `credential_lend`, `credential_leases` (its own, given and received),
+  `credential_revoke` (leases it gave), `credential_generate`, `credential_rotate`
+  and `credential_delete` (credentials it owns), and `credential_access`
+  (a manager enabling or disabling its agents' entries).
+
+### Credentials agents own
+
+- **AUTH-091** Every credential MUST have an owner: the user, for shared
+  credentials, or one agent. The user MUST have full access to every
+  credential, whoever owns it: see, edit, disable, delete, change its access
+  list, transfer its ownership, and reveal its value with the vault's step-up.
+- **AUTH-092** An agent MAY create credentials it owns only by having the broker
+  generate them: an SSH key pair (whose public key it receives), or a random
+  token or password of a requested length and alphabet (which it never
+  receives; the broker spends it). An agent MUST NOT store a value it read
+  elsewhere, since that value has already passed through model context.
+- **AUTH-093** An agent MAY set and change the destinations of credentials it
+  owns, use them as if listed `lend` for itself, rotate (regenerate) and delete
+  them. It MUST NOT change their policy, add other agents to their access list,
+  or reveal their values; sharing them with others is by lease (AUTH-085) or by
+  the user.
+- **AUTH-094** Each agent MAY own at most 32 credentials. Creating, rotating and
+  deleting one MUST declare side effects and be recorded in the vault's audit
+  log.
+- **AUTH-095** Deleting or disabling an agent MUST disable the credentials it
+  owns, and deleting it MUST transfer them to the user, never delete them, so
+  keys the agent registered with outside services stay recoverable.
+
+### Shared credentials
+
+- **AUTH-096** A shared credential is a user-owned credential whose access list
+  names several agents (AUTH-080). The vault MUST let the user add the same
+  credential to many agents at once, for example every agent of a manager's
+  team, and show, per credential, which agents hold it at which level.
+
+### Managers switching access
+
+- **AUTH-097** Each access list entry MUST have an enabled flag. A manager MAY
+  disable or re-enable the entries of agents it manages (its routes), on shared
+  credentials and on credentials those agents own, with a reason that is
+  recorded. A disabled entry MUST refuse uses and end leases it gave.
+- **AUTH-098** A manager MUST NOT add entries, raise levels, change policies or
+  destinations, or re-enable an entry the user disabled. The user's enable or
+  disable always wins and is shown as the user's.
 
 ## Isolation
 
