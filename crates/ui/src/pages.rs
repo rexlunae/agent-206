@@ -161,16 +161,17 @@ fn Glance(
 }
 #[component]
 pub(crate) fn Projects() -> Element {
-    let state = use_context::<State>();
-    let mut name = use_signal(String::new);
-    let mut root = use_signal(String::new);
-    rsx! { PageFrame { icon: IconName::Folder, title: "Projects", description: "Create a project with a workspace directory and coordinator conversation.",
-        Card { CardBody { GridAuto {
-            Field { label: rsx! { "Project name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
-            Field { label: rsx! { "Workspace directory" }, Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute path on the gateway host" } }
-        } } CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::CreateProject { name: name(), root: root() }), Icon { name: IconName::Plus, size: IconSize::Sm } "Create project" } } }
-        GridAuto { for project in &state.data.read().projects {
-            { let manager = project.manager; let project_id = project.id; rsx! { Card {
+    let projects = crate::use_snapshot(|snapshot| snapshot.projects.clone());
+    let mut adding = use_signal(|| false);
+    rsx! { PageFrame { icon: IconName::Folder, title: "Projects", description: "Each project has a workspace directory, a coordinator conversation, a work board and memory.",
+        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } },
+        if projects.read().is_empty() {
+            EmptyState { title: rsx! { "No projects yet" }, icon: rsx! { Icon { name: IconName::Folder } },
+                body: rsx! { "A project points at a folder on the gateway host and gets a coordinator conversation of its own." } }
+        }
+        GridAuto { for project in projects.read().iter() {
+            { let manager = project.manager; let project_id = project.id; rsx! { Card { key: "{project_id}",
                 CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
                 CardFooter {
                     LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" }
@@ -179,33 +180,79 @@ pub(crate) fn Projects() -> Element {
                 }
             } } }
         } }
+        if adding() { NewProject { onclose: move |_| adding.set(false) } }
     } }
 }
+
+/// The new-project form. It closes once the gateway created the project.
+#[component]
+fn NewProject(onclose: EventHandler<()>) -> Element {
+    let state = use_context::<State>();
+    let mut name = use_signal(String::new);
+    let mut root = use_signal(String::new);
+    let ready = !name().trim().is_empty() && !root().trim().is_empty();
+    rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
+        description: "The coordinator conversation starts in the workspace directory.",
+        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root().trim().to_owned() }, saving),
+        Field { label: rsx! { "Project name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
+        Field { label: rsx! { "Workspace directory" }, hint: rsx! { "An absolute path on the gateway host." },
+            Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "/home/me/project" } }
+    } }
+}
+
 #[component]
 pub(crate) fn Downloads() -> Element {
     let state = use_context::<State>();
-    let mut url = use_signal(String::new);
-    let mut name = use_signal(String::new);
-    let mut hash = use_signal(String::new);
-    let mut models_directory = use_signal(|| false);
-    rsx! { PageFrame { icon: IconName::Download, title: "Downloads", description: "Start, monitor or cancel downloads. Supply a SHA-256 hash to verify the file.",
-        Card { CardBody { GridAuto {
-            Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), r#type: InputType::Url } }
-            Field { label: rsx! { "Filename" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
-            Field { label: rsx! { "Expected SHA-256 (optional)" }, Input { value: ReadSignal::from(hash), oninput: move |v| hash.set(v) } }
-        } Checkbox { label: rsx! { "Save in ~/models for Joshua" }, onchange: move |v| models_directory.set(v) } } CardFooter { Button { variant: ButtonVariant::Primary, onclick: move |_| dispatch(state, Command::Download { url: url(), name: name(), sha256: (!hash().is_empty()).then_some(hash()), models_directory: models_directory() }), "Start download" } } }
-        if state.data.read().downloads.is_empty() { EmptyState { compact: true, title: rsx! { "No downloads" }, body: rsx! { "Your downloads will appear here." } } }
-        for download in &state.data.read().downloads {
+    let downloads = crate::use_snapshot(|snapshot| snapshot.downloads.clone());
+    let mut adding = use_signal(|| false);
+    rsx! { PageFrame { icon: IconName::Download, title: "Downloads", description: "Files the gateway downloads, such as models for Joshua, with their progress.",
+        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "New download" } },
+        if downloads.read().is_empty() {
+            EmptyState { title: rsx! { "No downloads" }, icon: rsx! { Icon { name: IconName::Download } },
+                body: rsx! { "Downloads you start appear here with their progress." } }
+        }
+        for download in downloads.read().iter() {
             { let id = download.id; let running = matches!(download.state, DownloadState::Queued | DownloadState::Running);
+              let (tone, state_label) = match download.state {
+                  DownloadState::Queued => (BadgeTone::Neutral, "Queued"),
+                  DownloadState::Running => (BadgeTone::Accent, "Downloading"),
+                  DownloadState::Complete => (BadgeTone::Success, "Done"),
+                  DownloadState::Failed => (BadgeTone::Danger, "Failed"),
+                  DownloadState::Cancelled => (BadgeTone::Warning, "Cancelled"),
+              };
               rsx! { Transfer { key: "{id}", label: name!("Download progress"), title: rsx! { "{download.name}" },
                   meta: rsx! { "{download.received} bytes received" },
                   progress: download.total.filter(|t| *t > 0).map(|total| ProgressValue::Of { value: download.received as f64, max: total as f64 }),
-                  status: rsx! { Badge { "{download.state:?}" } },
+                  status: rsx! { Badge { tone, dot: true, "{state_label}" } },
                   actions: rsx! { if running { Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::CancelDownload { id }), "Cancel" } } },
                   if let Some(error) = download.failure_report() { ErrorNotice { report: error, title: "Download failed".to_string() } }
               } }
             }
         }
+        if adding() { NewDownload { onclose: move |_| adding.set(false) } }
+    } }
+}
+
+/// The download form. It closes once the gateway queued the download.
+#[component]
+fn NewDownload(onclose: EventHandler<()>) -> Element {
+    let state = use_context::<State>();
+    let mut url = use_signal(String::new);
+    let mut name = use_signal(String::new);
+    let mut hash = use_signal(String::new);
+    let mut models_directory = use_signal(|| false);
+    let ready = !url().trim().is_empty() && !name().trim().is_empty();
+    rsx! { crate::forms::FormDialog { title: "New download", submit: "Start download", onclose, ready,
+        onsubmit: move |saving| {
+            let hash = hash().trim().to_owned();
+            crate::submit(state, Command::Download { url: url().trim().to_owned(), name: name().trim().to_owned(), sha256: (!hash.is_empty()).then_some(hash), models_directory: models_directory() }, saving)
+        },
+        Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), r#type: InputType::Url } }
+        Field { label: rsx! { "Filename" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
+        Field { label: rsx! { "Expected SHA-256" }, hint: rsx! { "Optional. The file is checked against it once downloaded." },
+            Input { value: ReadSignal::from(hash), oninput: move |v| hash.set(v) } }
+        Checkbox { label: rsx! { "Save in ~/models for Joshua" }, onchange: move |v| models_directory.set(v) }
     } }
 }
 #[component]
