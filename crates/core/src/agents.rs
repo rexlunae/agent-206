@@ -29,12 +29,15 @@ pub const MAX_SKILLS: usize = 32;
 pub const MAX_ACCEPTS_FROM: usize = 32;
 /// Most models its helpers may use.
 pub const MAX_HELPER_MODELS: usize = 32;
-/// Longest skill or gateway name it lists, in bytes.
+/// Longest skill, gateway, model or connection name it lists, in bytes.
 pub const MAX_LISTED_NAME: usize = 128;
 /// The most tickets an agent may work at once.
 pub const MAX_ACTIVE: u8 = 16;
 /// Longest avatar, in bytes.
 pub const MAX_AVATAR: usize = 16;
+/// Largest agent file read or written, in bytes: room for every field at
+/// its limit (AGT-002) with TOML's quoting.
+pub const MAX_FILE: u64 = 128 * 1024;
 /// Most agent files read from the directory.
 pub const MAX_AGENTS: usize = 128;
 

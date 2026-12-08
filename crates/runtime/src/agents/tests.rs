@@ -155,6 +155,15 @@ fn an_agent_file_refuses_what_it_cannot_use() {
         refused("helper_models = [{ model = \" \" }]"),
         AgentError::Model
     ));
+    // A misspelled key inside a helper model is refused too.
+    assert!(matches!(
+        refused("helper_models = [{ model = \"m\", conection = \"c\" }]"),
+        AgentError::Parse(_)
+    ));
+    assert!(matches!(
+        refused(&format!("model = \"{}\"", "m".repeat(MAX_LISTED_NAME + 1))),
+        AgentError::Model
+    ));
     assert!(matches!(
         refused(&format!("avatar = \"{}\"", "x".repeat(MAX_AVATAR + 1))),
         AgentError::Avatar
@@ -223,4 +232,42 @@ fn one_unusable_agent_file_does_not_hide_the_rest() {
     ));
     // A missing directory holds no agents.
     assert!(load(&state.path().join("none")).unwrap().agents.is_empty());
+}
+
+#[test]
+fn an_agent_with_every_field_at_its_limit_round_trips() {
+    let state = tempfile::tempdir().unwrap();
+    let dir = state.path().join(a206_core::agents::DIRECTORY);
+    let name = |prefix: &str, i: usize, len: usize| {
+        let base = format!("{prefix}{i}-");
+        format!("{base}{}", "x".repeat(len - base.len()))
+    };
+    let mut full = draft("full");
+    full.name = "n".repeat(MAX_NAME);
+    full.role = "r".repeat(MAX_ROLE);
+    full.personality = Some("p".repeat(MAX_PERSONALITY));
+    full.instructions = "i".repeat(MAX_INSTRUCTIONS);
+    full.model = Some(AgentModel {
+        model: "m".repeat(MAX_LISTED_NAME),
+        connection: Some("c".repeat(MAX_LISTED_NAME)),
+    });
+    full.helper_models = (0..MAX_HELPER_MODELS)
+        .map(|i| AgentModel {
+            model: name("m", i, MAX_LISTED_NAME),
+            connection: Some("c".repeat(MAX_LISTED_NAME)),
+        })
+        .collect();
+    full.routes = (0..MAX_ROUTES).map(|i| name("a", i, 64)).collect();
+    full.reviewers = (0..MAX_REVIEWERS).map(|i| name("b", i, 64)).collect();
+    full.skills = (0..MAX_SKILLS)
+        .map(|i| name("s", i, MAX_LISTED_NAME))
+        .collect();
+    full.accepts_from = (0..MAX_ACCEPTS_FROM)
+        .map(|i| name("g", i, MAX_LISTED_NAME))
+        .collect();
+    full.avatar = Some("v".repeat(MAX_AVATAR));
+    let saved = save(&dir, full.clone(), None).unwrap();
+    assert_eq!(saved.definition, full);
+    assert_eq!(find(&dir, "full").unwrap(), saved);
+    delete(&dir, "full", &saved.digest).unwrap();
 }

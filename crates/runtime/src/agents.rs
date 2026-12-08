@@ -7,9 +7,9 @@ use crate::agent_profiles::{self, ProfileError, Source};
 use a206_core::{
     Agent, AgentDraft, AgentModel, Agents, Capability, ErrorKind, Function,
     agents::{
-        MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_HELPER_MODELS, MAX_INSTRUCTIONS,
-        MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS, MAX_ROLE, MAX_ROUTES,
-        MAX_SKILLS,
+        MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_FILE, MAX_HELPER_MODELS,
+        MAX_INSTRUCTIONS, MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS, MAX_ROLE,
+        MAX_ROUTES, MAX_SKILLS,
     },
     profiles::valid_id,
 };
@@ -44,7 +44,9 @@ pub enum AgentError {
     ListedName { field: &'static str },
     #[error("an agent cannot route to or review itself")]
     Itself,
-    #[error("a model needs its name, and `connection` names which connection lists it")]
+    #[error(
+        "a model needs a name of at most {MAX_LISTED_NAME} bytes, and `connection` names which connection lists it"
+    )]
     Model,
     #[error("`max_active` must be 1–{MAX_ACTIVE}")]
     MaxActive,
@@ -89,6 +91,15 @@ fn is_one(n: &u8) -> bool {
     *n == 1
 }
 
+/// A helper model as the user writes it; unknown keys are refused.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileModel {
+    model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection: Option<String>,
+}
+
 /// An agent file's fields, as the user writes them (AGT-002). Unknown keys
 /// are refused rather than ignored.
 #[derive(Deserialize, Serialize)]
@@ -106,7 +117,7 @@ struct File {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connection: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    helper_models: Vec<AgentModel>,
+    helper_models: Vec<FileModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capabilities: Option<BTreeSet<Capability>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,13 +140,13 @@ struct File {
 /// missing directory holds no agents.
 pub fn load(dir: &Path) -> Result<Agents, AgentError> {
     let (agents, problems) =
-        agent_profiles::load_dir(dir, MAX_AGENTS, "Additional agent files", parse)?;
+        agent_profiles::load_dir(dir, MAX_FILE, MAX_AGENTS, "Additional agent files", parse)?;
     Ok(Agents { agents, problems })
 }
 
 /// The agent named `id` in `dir`.
 pub fn find(dir: &Path, id: &str) -> Result<Agent, AgentError> {
-    match agent_profiles::source(dir, id) {
+    match agent_profiles::source(dir, id, MAX_FILE) {
         Ok(None) => return Err(AgentError::Unknown(id.into())),
         Ok(Some(source)) => parse(source),
         Err(error) => Err(error.into()),
@@ -164,7 +175,14 @@ pub fn save(
         instructions: draft.instructions,
         model,
         connection,
-        helper_models: draft.helper_models,
+        helper_models: draft
+            .helper_models
+            .into_iter()
+            .map(|m| FileModel {
+                model: m.model,
+                connection: m.connection,
+            })
+            .collect(),
         capabilities: draft.capabilities,
         routes: draft.routes,
         reviewers: draft.reviewers,
@@ -181,14 +199,26 @@ pub fn save(
         text: text.clone(),
         digest,
     })?;
-    agent_profiles::write_file(dir, &id, text.as_bytes(), expected_digest, MAX_AGENTS)?;
+    agent_profiles::write_file(
+        dir,
+        &id,
+        text.as_bytes(),
+        expected_digest,
+        MAX_FILE,
+        MAX_AGENTS,
+    )?;
     Ok(agent)
 }
 
 /// Delete agent `id`, only when its file is still the version the user
 /// reviewed. Agents hold no tickets yet, so nothing else is checked.
 pub fn delete(dir: &Path, id: &str, expected_digest: &str) -> Result<(), AgentError> {
-    Ok(agent_profiles::remove_file(dir, id, expected_digest)?)
+    Ok(agent_profiles::remove_file(
+        dir,
+        id,
+        expected_digest,
+        MAX_FILE,
+    )?)
 }
 
 /// `names` checked as `field`: at most `limit`, none repeated, each passing
@@ -213,6 +243,16 @@ fn list(
         }
     }
     Ok(names)
+}
+
+/// A model by its name and connection label, each at most
+/// [`MAX_LISTED_NAME`] bytes.
+fn model_named(model: String, connection: Option<String>) -> Result<AgentModel, AgentError> {
+    let long = |name: &str| name.len() > MAX_LISTED_NAME;
+    if long(&model) || connection.as_deref().is_some_and(long) {
+        return Err(AgentError::Model);
+    }
+    Ok(AgentModel { model, connection })
 }
 
 fn trimmed(text: Option<String>) -> Option<String> {
@@ -244,7 +284,7 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
         return Err(AgentError::Instructions);
     }
     let model = match (trimmed(file.model), trimmed(file.connection)) {
-        (Some(model), connection) => Some(AgentModel { model, connection }),
+        (Some(model), connection) => Some(model_named(model, connection)?),
         (None, None) => None,
         (None, Some(_)) => return Err(AgentError::Model),
     };
@@ -257,10 +297,7 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
     let mut helper_models = Vec::with_capacity(file.helper_models.len());
     for m in file.helper_models {
         let model = trimmed(Some(m.model)).ok_or(AgentError::Model)?;
-        let entry = AgentModel {
-            model,
-            connection: trimmed(m.connection),
-        };
+        let entry = model_named(model, trimmed(m.connection))?;
         if helper_models.contains(&entry) {
             return Err(AgentError::Duplicate {
                 field: "helper_models",
