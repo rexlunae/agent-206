@@ -1,6 +1,8 @@
-//! Choosing a model stays in chat; setup is an explicit choice in the list.
+//! Choosing where a conversation's replies come from, in two steps: the
+//! connection (provider), then one of its models. Switching the provider loads
+//! that provider's model list afresh before the model selector offers it.
 use crate::{State, dispatch, route::Route};
-use a206_core::{Command, ModelKey, Snapshot};
+use a206_core::{Command, ErrorReport, ModelKey, Reply, Snapshot};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -14,78 +16,129 @@ fn connection_origin(provider: &a206_core::ProviderConfig) -> Option<String> {
         .map(|url| url.origin().ascii_serialization())
 }
 
-fn refresh_actions(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
-    snapshot
-        .settings
-        .providers
+/// Each connection's name, told apart from others with the same name by its
+/// address, or by its id where the address is shared too.
+fn provider_names(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
+    let providers = &snapshot.settings.providers;
+    providers
         .iter()
         .map(|provider| {
-            let duplicates: Vec<_> = snapshot
-                .settings
-                .providers
+            let duplicates: Vec<_> = providers
                 .iter()
                 .filter(|other| other.label == provider.label)
                 .collect();
-            let label = if duplicates.len() == 1 {
-                format!("Refresh {} models", provider.label)
-            } else {
-                let origin = connection_origin(provider);
-                let same_origin = origin.as_ref().is_some_and(|origin| {
-                    duplicates
-                        .iter()
-                        .filter(|other| connection_origin(other) == Some(origin.clone()))
-                        .count()
-                        > 1
-                });
-                let suffix = match origin {
-                    Some(origin) if !same_origin => origin,
-                    _ => format!(
-                        "connection {}",
-                        provider
-                            .id
-                            .simple()
-                            .to_string()
-                            .chars()
-                            .take(8)
-                            .collect::<String>()
-                    ),
-                };
-                format!("Refresh {} models ({suffix})", provider.label)
+            if duplicates.len() == 1 {
+                return (provider.id, provider.label.clone());
+            }
+            let origin = connection_origin(provider);
+            let same_origin = origin.as_ref().is_some_and(|origin| {
+                duplicates
+                    .iter()
+                    .filter(|other| connection_origin(other) == Some(origin.clone()))
+                    .count()
+                    > 1
+            });
+            let suffix = match origin {
+                Some(origin) if !same_origin => origin,
+                _ => format!(
+                    "connection {}",
+                    provider
+                        .id
+                        .simple()
+                        .to_string()
+                        .chars()
+                        .take(8)
+                        .collect::<String>()
+                ),
             };
-            (provider.id, label)
+            (provider.id, format!("{} ({suffix})", provider.label))
         })
         .collect()
 }
 
-fn choices(snapshot: &Snapshot, selected: Option<&ModelKey>) -> Vec<SelectChoice> {
-    let mut choices: Vec<_> = snapshot
+fn provider_choices(snapshot: &Snapshot) -> Vec<SelectChoice> {
+    let mut choices: Vec<_> = provider_names(snapshot)
+        .into_iter()
+        .map(|(id, name)| SelectChoice::new(id.to_string(), name))
+        .collect();
+    if choices.is_empty() {
+        choices.push(SelectChoice::new("no-providers", "No connections").disabled());
+    }
+    choices
+}
+
+/// Where the shown provider's model list is in being loaded afresh.
+#[derive(Debug, Clone, PartialEq)]
+enum Load {
+    /// Nothing asked for: the list the gateway has is shown.
+    Settled,
+    /// Asked for this provider's list.
+    Loading(Uuid),
+    /// The gateway fetched this provider's list at this time; until the
+    /// snapshot carries it, the list is still loading.
+    Fetched(Uuid, u64),
+    /// The provider's list could not be loaded.
+    Failed(Uuid, ErrorReport),
+}
+
+impl Load {
+    /// Whether the fresh list for `provider` is still on its way.
+    fn pending(&self, snapshot: &Snapshot, provider: Uuid) -> bool {
+        match self {
+            Self::Loading(asked) => *asked == provider,
+            Self::Fetched(asked, at) => {
+                *asked == provider
+                    && !snapshot
+                        .catalogs
+                        .iter()
+                        .any(|catalog| catalog.provider == provider && catalog.fetched_at >= *at)
+            }
+            Self::Settled | Self::Failed(..) => false,
+        }
+    }
+}
+
+fn model_choices(
+    snapshot: &Snapshot,
+    provider: Option<Uuid>,
+    selected: Option<&ModelKey>,
+    load: &Load,
+) -> Vec<SelectChoice> {
+    let Some(provider) = provider else {
+        return vec![SelectChoice::new("no-models", "Add a connection first").disabled()];
+    };
+    if load.pending(snapshot, provider) {
+        return vec![SelectChoice::new("loading", "Loading models…").disabled()];
+    }
+    let mut choices = Vec::new();
+    if let Load::Failed(failed, report) = load
+        && *failed == provider
+    {
+        choices.push(
+            SelectChoice::new("load-failed", "Couldn't load the model list")
+                .describe(&report.message)
+                .disabled(),
+        );
+    }
+    let catalog = snapshot
         .catalogs
         .iter()
-        .flat_map(|catalog| &catalog.models)
-        .map(|model| {
-            let provider = snapshot
-                .settings
-                .providers
-                .iter()
-                .find(|p| p.id == model.key.provider)
-                .map(|p| p.label.as_str())
-                .unwrap_or("Unavailable connection");
-            SelectChoice::new(value(&model.key), &model.name).in_group(provider)
-        })
-        .collect();
-    if let Some(selected) = selected
+        .find(|catalog| catalog.provider == provider);
+    choices.extend(
+        catalog
+            .into_iter()
+            .flat_map(|catalog| &catalog.models)
+            .map(|model| SelectChoice::new(value(&model.key), &model.name)),
+    );
+    if let Some(selected) = selected.filter(|selected| selected.provider == provider)
         && !choices.iter().any(|choice| choice.value == value(selected))
     {
-        // Keep the thread's explicit selection visible without inventing API
-        // facts or selecting another model while its catalog is unavailable.
-        let description = if snapshot
-            .catalogs
-            .iter()
-            .any(|catalog| catalog.provider == selected.provider)
-        {
+        // Keep the conversation's explicit choice visible without selecting
+        // another model while it is not offered.
+        let description = if catalog.is_some() {
             "This model is no longer offered · choose another model"
         } else {
-            "Catalog unavailable · refresh models to check availability"
+            "Model list unavailable · refresh it to check"
         };
         choices.insert(
             0,
@@ -122,70 +175,117 @@ fn configure(snapshot: &Snapshot, id: Uuid, model: ModelKey) -> Option<Command> 
         })
 }
 
-#[component]
-fn ModelSetupActions(
-    refreshes: Vec<(Uuid, String)>,
-    on_refresh: EventHandler<Uuid>,
-    on_manage: EventHandler<()>,
-) -> Element {
-    let mut open = use_signal(|| false);
-    rsx! {
-        div { class: "a206-model-setup",
-            Button {
-                class: "a206-model-setup-toggle",
-                aria_expanded: "{open()}",
-                onclick: move |_| open.toggle(),
-                "Model setup"
-            }
-            if open() {
-                div { class: "a206-model-setup-actions",
-                    for (provider, label) in refreshes {
-                        Button {
-                            onclick: move |_| on_refresh.call(provider),
-                            "{label}"
-                        }
-                    }
-                    Button {
-                        onclick: move |_| on_manage.call(()),
-                        "Manage models…"
-                    }
-                }
-            }
-        }
-    }
+/// A provider chosen in the composer before one of its models is: until a
+/// model is chosen, the conversation still replies through `from`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Switch {
+    conversation: Uuid,
+    provider: Uuid,
+    from: Option<ModelKey>,
 }
+
+/// The provider `switch` shows instead of the conversation's own, while the
+/// conversation `id` has not taken a model from it. Any change to the
+/// conversation's model (chosen here, by `/model` or elsewhere) ends it.
+pub(super) fn switched_to(
+    switch: Option<&Switch>,
+    id: Uuid,
+    model: Option<&ModelKey>,
+) -> Option<Uuid> {
+    let switch = switch?;
+    (switch.conversation == id
+        && switch.from.as_ref() == model
+        && Some(switch.provider) != model.map(|model| model.provider))
+    .then_some(switch.provider)
+}
+
+/// The composer's provider switch, shared so it can hold back a message
+/// that would go to a provider no longer shown.
+pub(super) type Switching = Signal<Option<Switch>>;
 
 #[component]
 pub(super) fn ModelSelector(
     id: Uuid,
     model: Option<ModelKey>,
     availability: Availability,
+    switching: Switching,
 ) -> Element {
-    let state = use_context::<State>();
-    let selected = use_memo(move || {
-        state
-            .data
-            .read()
-            .thread(id)
-            .and_then(|thread| thread.model.as_ref())
-            .map(value)
-    });
-    // The catalogs' models and the connections to refresh, recomputed when the
-    // snapshot changes and rendered again only when they do.
-    let listed = use_memo(use_reactive!(|model| {
-        let snapshot = state.data.read();
-        (
-            choices(&snapshot, model.as_ref()),
-            refresh_actions(&snapshot),
-        )
+    let mut state = use_context::<State>();
+    let mut load = use_signal(|| Load::Settled);
+    let providers = use_memo(move || provider_choices(&state.data.read()));
+    // The provider the user switched to in this conversation; until then,
+    // and in another conversation, the conversation's own.
+    let provider = use_memo(use_reactive!(|model, id| {
+        switched_to(switching.read().as_ref(), id, model.as_ref())
+            .or(model.as_ref().map(|model| model.provider))
+            .or_else(|| {
+                state
+                    .data
+                    .read()
+                    .settings
+                    .providers
+                    .first()
+                    .map(|provider| provider.id)
+            })
     }));
-    let (options, refreshes) = listed();
+    let shown_provider = use_memo(move || provider().map(|provider| provider.to_string()));
+    let selected = use_memo(use_reactive!(|model| {
+        model
+            .as_ref()
+            .filter(|model| Some(model.provider) == provider())
+            .map(value)
+    }));
+    let models = use_memo(use_reactive!(|model| {
+        model_choices(&state.data.read(), provider(), model.as_ref(), &load())
+    }));
+    // Loads the provider's model list afresh; a reply for a provider no longer
+    // shown changes nothing.
+    let reload = use_callback(move |provider: Uuid| {
+        load.set(Load::Loading(provider));
+        spawn(async move {
+            let outcome = crate::call(Command::RefreshCatalog { provider }).await;
+            if *load.peek() != Load::Loading(provider) {
+                return;
+            }
+            load.set(match outcome {
+                Ok(Reply::Catalog(catalog)) => Load::Fetched(provider, catalog.fetched_at),
+                Ok(_) => Load::Settled,
+                Err(report) => {
+                    crate::error::record("refresh_catalog", &report);
+                    // The whole report, causes included, goes where every
+                    // failed request shows; the list keeps a short note.
+                    state.error.set(Some(report.clone()));
+                    Load::Failed(provider, report)
+                }
+            });
+        });
+    });
+    let busy = use_memo(move || {
+        provider().is_some_and(|provider| load.read().pending(&state.data.read(), provider))
+    });
+    let current = provider();
     rsx! {
         div { class: "a206-model-picker",
             Select {
-                class: "a206-compose-select a206-model-select", label: name!("Provider and model"),
-                value: ReadSignal::from(selected), availability,
-                options, placeholder: "Choose model",
+                class: "a206-compose-select a206-provider-select", label: name!("Provider"),
+                value: ReadSignal::from(shown_provider), availability: availability.clone(),
+                options: providers(), placeholder: "Choose provider",
+                onchange: move |chosen: String| {
+                    let Ok(chosen) = chosen.parse::<Uuid>() else { return };
+                    if Some(chosen) != provider() {
+                        switching.set(Some(Switch {
+                            conversation: id,
+                            provider: chosen,
+                            from: model.clone(),
+                        }));
+                        reload.call(chosen);
+                    }
+                }
+            }
+            Select {
+                class: "a206-compose-select a206-model-select", label: name!("Model"),
+                value: ReadSignal::from(selected), availability: availability.clone(),
+                options: models(), placeholder: "Choose model",
                 onchange: move |chosen: String| {
                     // Read current state at activation, preserving concurrent mode
                     // and subagent scope changes and refusing stale catalog choices.
@@ -195,12 +295,16 @@ pub(super) fn ModelSelector(
                     }
                 }
             }
-            ModelSetupActions {
-                refreshes,
-                on_refresh: move |provider| dispatch(state, Command::RefreshCatalog { provider }),
-                on_manage: move |_| {
-                    state.navigator.push(Route::Providers {});
-                },
+            if let Some(current) = current {
+                IconButton { icon: IconName::Refresh, label: name!("Reload the model list"),
+                    variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
+                    availability: Availability::enabled_when(!busy()),
+                    onclick: move |_| reload.call(current),
+                }
+            }
+            IconButton { icon: IconName::Settings, label: name!("Connection settings"),
+                variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
+                onclick: move |_| { state.navigator.push(Route::Providers {}); },
             }
         }
     }
@@ -249,9 +353,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_models_and_setup_actions_are_distinct_choices() {
-        let (snapshot, key) = fixture();
-        let options = choices(&snapshot, Some(&key));
+    fn the_model_list_holds_only_the_shown_providers_models() {
+        let (mut snapshot, key) = fixture();
+        let options = model_choices(&snapshot, Some(key.provider), Some(&key), &Load::Settled);
         assert!(
             options
                 .iter()
@@ -260,29 +364,160 @@ mod tests {
         assert_eq!(selection(&snapshot, &value(&key)), Some(key.clone()));
         assert_eq!(selection(&snapshot, "no-models"), None);
         assert_eq!(selection(&snapshot, &Uuid::new_v4().to_string()), None);
-        assert!(options.iter().all(|option| option.value != "manage-models"));
-        assert_eq!(refresh_actions(&snapshot).len(), 1);
+        // Another provider's list does not include this one's model, nor the
+        // conversation's choice from this one.
+        let other = Uuid::new_v4();
+        let mut catalog = snapshot.catalogs[0].clone();
+        catalog.provider = other;
+        catalog.models[0].key = ModelKey {
+            provider: other,
+            model: "other-model".into(),
+        };
+        snapshot.catalogs.push(catalog);
+        let options = model_choices(&snapshot, Some(other), Some(&key), &Load::Settled);
+        assert_eq!(options.len(), 1, "{options:?}");
+        assert_eq!(options[0].value, format!("{other}:other-model"));
+        assert_eq!(provider_choices(&snapshot).len(), 1);
     }
 
     #[test]
-    fn missing_catalog_keeps_selection_visible_and_setup_reachable() {
+    fn a_switched_provider_offers_no_model_until_its_fresh_list_arrives() {
+        let (mut snapshot, key) = fixture();
+        let provider = key.provider;
+        let loading = model_choices(&snapshot, Some(provider), None, &Load::Loading(provider));
+        assert_eq!(loading.len(), 1);
+        assert!(loading[0].disabled && loading[0].label.contains("Loading"));
+        // The gateway answered with a list fetched later than the one the
+        // snapshot still holds: loading until the snapshot catches up.
+        let fetched = Load::Fetched(provider, 2);
+        assert!(fetched.pending(&snapshot, provider));
+        assert!(model_choices(&snapshot, Some(provider), None, &fetched)[0].disabled);
+        snapshot.catalogs[0].fetched_at = 2;
+        assert!(!fetched.pending(&snapshot, provider));
+        assert!(
+            model_choices(&snapshot, Some(provider), None, &fetched)
+                .iter()
+                .any(|option| option.value == value(&key) && !option.disabled)
+        );
+        // Loading another provider's list leaves this one's alone.
+        assert!(!Load::Loading(Uuid::new_v4()).pending(&snapshot, provider));
+    }
+
+    /// Choosing another provider asks for its list afresh and the model
+    /// selector then offers that provider's models alone; here the test
+    /// gateway refuses, so the list says it could not load.
+    #[test]
+    fn switching_the_provider_reloads_and_shows_only_its_models() {
+        let (mut snapshot, key) = fixture();
+        let key_provider = key.provider;
+        let first_model = snapshot.catalogs[0].models[0].name.clone();
+        let mut second = snapshot.settings.providers[0].clone();
+        second.id = Uuid::new_v4();
+        second.label = "Second connection".into();
+        let mut catalog = snapshot.catalogs[0].clone();
+        catalog.provider = second.id;
+        catalog.models[0].key = ModelKey {
+            provider: second.id,
+            model: "second-model".into(),
+        };
+        catalog.models[0].name = "Second model".into();
+        snapshot.settings.providers.push(second.clone());
+        snapshot.catalogs.push(catalog);
+        let mut thread = Thread::new("chat".into(), Mode::Code);
+        thread.model = Some(key.clone());
+        let id = thread.id;
+        snapshot.threads.push(thread);
+
+        let model = Some(key);
+        let mut page = crate::route::tests::Live::page(snapshot, move || {
+            let switching = use_signal(|| None);
+            // What the composer reads to hold back a message.
+            let held = switched_to(switching.read().as_ref(), id, model.as_ref()).is_some();
+            rsx! {
+                ModelSelector { id, model: model.clone(), availability: Availability::Enabled, switching }
+                if held { "Sending held" }
+            }
+        });
+        let html = page.html();
+        assert!(html.contains(&first_model) && !html.contains("Second model"));
+        assert!(!html.contains("Sending held"));
+
+        page.choose("Provider", &second.id.to_string());
+        let html = page.html();
+        assert!(
+            html.contains("Couldn&#39;t load the model list")
+                || html.contains("Couldn't load the model list"),
+            "{html}"
+        );
+        assert!(html.contains("Second model"), "{html}");
+        assert!(!html.contains(&first_model), "{html}");
+        // No model of the second provider is chosen: a message would still
+        // go to the first, so none is sent.
+        assert!(html.contains("Sending held"), "{html}");
+        // Back on the conversation's own provider, sending goes on.
+        page.choose("Provider", &key_provider.to_string());
+        assert!(!page.html().contains("Sending held"));
+    }
+
+    /// A switch lasts only until the conversation's model changes, wherever
+    /// it was changed from, and only in the conversation it was made in.
+    #[test]
+    fn a_provider_switch_ends_when_the_model_changes() {
+        let (_, key) = fixture();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let switch = Switch {
+            conversation: id,
+            provider: other,
+            from: Some(key.clone()),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&key)), Some(other));
+        assert_eq!(switched_to(Some(&switch), Uuid::new_v4(), Some(&key)), None);
+        // Chosen from the new provider, or set by `/model` to any model.
+        let chosen = ModelKey {
+            provider: other,
+            model: "chosen".into(),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&chosen)), None);
+        let elsewhere = ModelKey {
+            provider: key.provider,
+            model: "elsewhere".into(),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&elsewhere)), None);
+        // A conversation without a model shows the switched-to provider.
+        let unset = Switch {
+            from: None,
+            ..switch
+        };
+        assert_eq!(switched_to(Some(&unset), id, None), Some(other));
+    }
+
+    #[test]
+    fn a_failed_load_says_so_and_keeps_the_last_list() {
+        let (snapshot, key) = fixture();
+        let failed = Load::Failed(
+            key.provider,
+            ErrorReport::new(a206_core::ErrorKind::Provider, "HTTP 503"),
+        );
+        let options = model_choices(&snapshot, Some(key.provider), None, &failed);
+        assert!(options[0].disabled && options[0].label.contains("Couldn't load"));
+        assert!(options.iter().any(|option| option.value == value(&key)));
+    }
+
+    #[test]
+    fn missing_catalog_keeps_selection_visible() {
         let (mut snapshot, key) = fixture();
         snapshot.catalogs.clear();
-        let options = choices(&snapshot, Some(&key));
-        assert!(
-            options
-                .iter()
-                .any(|option| option.value == value(&key) && option.disabled)
-        );
+        let options = model_choices(&snapshot, Some(key.provider), Some(&key), &Load::Settled);
         assert!(
             options
                 .iter()
                 .any(|option| option.value == value(&key) && option.disabled)
         );
         assert_eq!(selection(&snapshot, &value(&key)), None);
-        let empty = choices(&crate::empty_snapshot(), None);
-        assert!(empty.iter().all(|option| option.value != "manage-models"));
-        assert!(refresh_actions(&crate::empty_snapshot()).is_empty());
+        let empty = crate::empty_snapshot();
+        assert!(model_choices(&empty, None, None, &Load::Settled)[0].disabled);
+        assert!(provider_choices(&empty)[0].disabled);
     }
 
     #[test]
@@ -299,7 +534,7 @@ mod tests {
         snapshot.threads.push(thread);
 
         snapshot.catalogs[0].models.clear();
-        let options = choices(&snapshot, Some(&key));
+        let options = model_choices(&snapshot, Some(key.provider), Some(&key), &Load::Settled);
         assert!(options.iter().any(|option| option.value == value(&key)));
 
         let Some(Command::ConfigureThread {
@@ -319,57 +554,22 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_connection_names_get_distinct_refresh_labels() {
+    fn duplicate_connection_names_are_told_apart() {
         let (mut snapshot, _) = fixture();
         let mut second = snapshot.settings.providers[0].clone();
         second.id = Uuid::new_v4();
         second.base_url = "https://other.example/v1".into();
         snapshot.settings.providers.push(second);
 
-        let actions = refresh_actions(&snapshot);
-        assert!(actions[0].1.contains("https://example.test"));
-        assert!(actions[1].1.contains("https://other.example"));
-        assert_ne!(actions[0].1, actions[1].1);
+        let names = provider_names(&snapshot);
+        assert!(names[0].1.contains("https://example.test"));
+        assert!(names[1].1.contains("https://other.example"));
+        assert_ne!(names[0].1, names[1].1);
 
         snapshot.settings.providers[1].base_url = snapshot.settings.providers[0].base_url.clone();
-        let actions = refresh_actions(&snapshot);
-        assert!(actions[0].1.contains("connection "));
-        assert!(actions[1].1.contains("connection "));
-        assert_ne!(actions[0].1, actions[1].1);
-    }
-
-    #[test]
-    fn setup_toggle_is_a_native_button_and_actions_start_closed() {
-        fn render(refreshes: Vec<(Uuid, String)>) -> String {
-            #[derive(Props, Clone, PartialEq)]
-            struct Shown {
-                refreshes: Vec<(Uuid, String)>,
-            }
-            fn root(props: Shown) -> Element {
-                rsx! {
-                    ModelSetupActions {
-                        refreshes: props.refreshes,
-                        on_refresh: |_| {},
-                        on_manage: |_| {},
-                    }
-                }
-            }
-            let mut dom = VirtualDom::new_with_props(root, Shown { refreshes });
-            dom.rebuild_in_place();
-            dioxus_ssr::render(&dom)
-        }
-
-        let empty = render(vec![]);
-        assert!(empty.contains("Model setup"));
-        assert!(empty.contains("aria-expanded=\"false\""));
-        assert!(empty.contains("type=\"button\""));
-        assert!(!empty.contains("a206-model-setup-actions"));
-        assert!(!empty.contains("Refresh"));
-
-        let configured_but_unloaded =
-            render(vec![(Uuid::new_v4(), "Refresh Example models".into())]);
-        assert!(configured_but_unloaded.contains("<button"));
-        assert!(configured_but_unloaded.contains("aria-expanded=\"false\""));
-        assert!(!configured_but_unloaded.contains("a206-model-setup-actions"));
+        let names = provider_names(&snapshot);
+        assert!(names[0].1.contains("connection "));
+        assert!(names[1].1.contains("connection "));
+        assert_ne!(names[0].1, names[1].1);
     }
 }

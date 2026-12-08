@@ -1548,6 +1548,21 @@ pub(crate) mod tests {
             });
             self.click_on(self.one(ending, found));
         }
+        /// Open the selector named `label` and choose its option `value`.
+        pub(crate) fn choose(&mut self, label: &str, value: &str) {
+            let selector = self.found(|attributes| {
+                attributes.get("aria-label").is_some_and(|own| own == label)
+                    && attributes.contains_key("aria-expanded")
+            });
+            self.click_on(self.one(label, selector));
+            let option = self.found(|attributes| {
+                attributes
+                    .get("data-fc-value")
+                    .is_some_and(|own| own == value)
+                    && !attributes.contains_key("aria-expanded")
+            });
+            self.click_on(self.one(value, option));
+        }
         /// Type `text` into the one field with `classes`.
         pub(crate) fn type_into(&mut self, classes: &str, text: &str) {
             self.type_on(self.one(classes, self.classed(classes)), text);
