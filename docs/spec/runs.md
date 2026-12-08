@@ -55,6 +55,10 @@ current engine is in [run-engine.md](../run-engine.md).
   fifth.
 - **RUN-024** Tool-call markup a model writes in reply text MUST be removed from
   the reply outside code.
+- **RUN-025** A tool needing a capability that the agent's function ceiling or
+  `capabilities` excludes MUST NOT be offered or named in the prompt, since no
+  grant could enable it for that agent; only tools a grant could enable are
+  named by RUN-022.
 
 ### Tool results
 
@@ -101,6 +105,13 @@ today's subagents, kept separate from tickets (decision D-05).
   personality, function and instructions, but only an agent in its routes
   (AGT-050). Borrowing MUST only narrow (RUN-051) and MUST NOT touch the
   borrowed agent's inbox or memory.
+- **RUN-056** Starting a helper MUST name the capabilities and tools it needs
+  (INV-011). Omitted means none: a helper MUST NOT receive the parent's
+  capabilities or tool permissions by default. It gets the named ones,
+  narrowed by RUN-051, each at the parent's permission or narrower.
+- **RUN-057** The helper tool's description MUST tell the model to request the
+  least the task needs, and clients MUST show, for each helper, what it was
+  given beside what its parent held.
 - **RUN-054** Helper tools (`helper_spawn`, `helper_send`, `helper_wait`,
   `helper_status`, `helper_cancel`, `helper_list`) MUST address only the
   calling conversation's direct helpers. Starting, steering and cancelling
