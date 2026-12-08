@@ -70,7 +70,7 @@ pub(crate) use client::{PROFILE, SETUP_ERROR, TARGET, connect};
 pub(crate) use client::{call, control_gateway, dispatch, refresh};
 use fc_dioxus::prelude::*;
 use route::Route;
-pub(crate) use shell::{PageBar, PageFrame, Shell};
+pub(crate) use shell::{PageColumn, PageFrame, Shell, View};
 #[cfg(test)]
 pub(crate) use state::Preloaded;
 pub(crate) use state::{
@@ -153,43 +153,6 @@ mod surface_theme_tests {
             .find('}')
             .unwrap_or_else(|| panic!("`{selector}` never closes"));
         body[..end].to_owned()
-    }
-
-    /// The declared values only, so a test does not reject a selector or a
-    /// property name that happens to contain a color word.
-    fn values(block: &str) -> Vec<String> {
-        block
-            .split(';')
-            .filter_map(|declaration| declaration.split_once(':'))
-            .map(|(_, value)| value.trim().to_owned())
-            .collect()
-    }
-
-    /// Workspace chrome must be painted from theme tokens, so a theme switch
-    /// changes it. A hardcoded color would not follow the palette.
-    #[test]
-    fn workspace_chrome_is_painted_from_theme_tokens() {
-        for selector in [
-            ".a206-sidebar",
-            ".a206-bar",
-            ".a206-list-pane",
-            ".a206-pane-title",
-        ] {
-            let block = rule(APP_CSS, selector);
-            let values = values(&block);
-            assert!(
-                values.iter().any(|value| value.contains("var(--fc-")),
-                "{selector} does not use a theme token: {block}"
-            );
-            for value in &values {
-                for hardcoded in ["#", "rgb(", "hsl(", "white", "black"] {
-                    assert!(
-                        !value.starts_with(hardcoded),
-                        "{selector} hardcodes `{hardcoded}`: {value}"
-                    );
-                }
-            }
-        }
     }
 
     /// A card heading keeps the card's own foreground, so accent text chosen

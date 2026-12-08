@@ -1,6 +1,6 @@
 pub(crate) use crate::extensions::Extensions;
 use crate::health::HealthChecks;
-use crate::{PageBar, PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
+use crate::{PageColumn, PageFrame, State, View, call, dispatch, error::ErrorNotice, route::Route};
 use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply, Snapshot};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -67,15 +67,13 @@ pub(crate) fn Overview() -> Element {
     let now = crate::catalogs::use_catalog_clock(state);
     let summary = use_memo(move || summary(&state.data.read(), now()));
     let summary = summary.read();
-    rsx! { section { class: "a206-page",
-        PageBar { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
-            actions: rsx! {
-                Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
-                    onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
-                    Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
-            }
-        }
-        div { class: "a206-page-scroll", div { class: "a206-page-inner",
+    rsx! { View { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
+        actions: rsx! {
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
+                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
+        },
+        PageColumn {
             if summary.setup_unfinished {
                 Alert { tone: AlertTone::Warning, title: rsx! { "Setup is not finished" },
                     actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Primary, href: Route::Welcome {}.to_string(), "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
@@ -114,7 +112,7 @@ pub(crate) fn Overview() -> Element {
                 }
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Conversations {}.to_string(), "All conversations ({summary.conversations})" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
             }
-        } }
+        }
     } }
 }
 

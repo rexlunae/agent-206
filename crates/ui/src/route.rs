@@ -518,7 +518,11 @@ pub(crate) mod tests {
             "/gateway",
         ] {
             let html = app_showing(path, snapshot.clone());
-            assert_eq!(html.matches("class=\"a206-bar\"").count(), 1, "{path}");
+            assert_eq!(
+                html.matches("<header class=\"fc-page__header").count(),
+                1,
+                "{path}"
+            );
             assert_eq!(html.matches("<h1").count(), 1, "{path}");
             // However many conversations there are, the sidebar stays the
             // same list of areas.
@@ -536,7 +540,7 @@ pub(crate) mod tests {
         // whose title is the bar's.
         let html = app_showing(&chat, snapshot);
         let list = html
-            .split("aria-label=\"Conversations\"")
+            .split(">Conversations</h2>")
             .nth(1)
             .unwrap()
             .split("</aside>")
@@ -663,7 +667,11 @@ pub(crate) mod tests {
         assert!(child.contains(">Security</h1>") && child.contains(SETTINGS_PANE));
         assert!(child.contains("href=\"/settings/security\" aria-current=\"page\""));
         assert!(child.contains("href=\"/settings\" aria-current=\"true\""));
-        assert_eq!(child.matches("class=\"a206-bar\"").count(), 1, "{child}");
+        assert_eq!(
+            child.matches("<header class=\"fc-page__header").count(),
+            1,
+            "{child}"
+        );
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/settings");

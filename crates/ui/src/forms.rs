@@ -42,14 +42,14 @@ pub(crate) fn PageSection(
     children: Element,
 ) -> Element {
     let id = use_id();
-    rsx! { Stack { tag: HtmlTag::Section, class: "a206-page-section", aria_labelledby: "{id}",
-        header { class: "a206-page-section-head",
-            div { class: "a206-page-section-lead",
-                h2 { id: "{id}", class: "a206-page-section-title", "{title}" }
-                if let Some(note) = note { Text { tone: TextTone::Muted, "{note}" } }
+    rsx! { Card { as_: CardTag::Section, aria_labelledby: "{id}",
+        CardHeader {
+            CardHeading {
+                CardTitle { level: HeadingLevel::H2, id: "{id}", "{title}" }
+                if let Some(note) = note { CardSubtitle { "{note}" } }
             }
-            if let Some(actions) = actions { Cluster { class: "a206-page-section-actions", {actions} } }
+            if let Some(actions) = actions { Cluster { {actions} } }
         }
-        {children}
+        CardBody { Stack { {children} } }
     } }
 }

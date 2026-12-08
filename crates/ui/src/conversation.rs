@@ -2,7 +2,7 @@
 //! with its transcript and composer, under one title bar. A single
 //! conversation can show its details in a pane beside it.
 use crate::{
-    PageBar, State, dispatch,
+    State, View, dispatch,
     route::{Columns, Route},
     use_snapshot, without_messages,
 };
@@ -152,10 +152,64 @@ struct Shown {
     missing: usize,
 }
 
+/// What the title bar says about the open conversation. It changes with the
+/// conversation's title, engine or columns, never with a streamed token, so
+/// the bar and the view around the transcript are not rendered again while a
+/// reply streams.
+#[derive(Clone, PartialEq)]
+struct Heading {
+    title: String,
+    kind: String,
+    delegated: bool,
+    /// The id and title of each conversation shown beside this one.
+    beside: Vec<(Uuid, String)>,
+}
+
 /// The conversation `id`, with the conversations `split` names beside it
 /// and `message` marked.
 #[component]
 pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
+    let state = use_context::<State>();
+    let heading = use_memo(use_reactive!(|id, split| {
+        let snapshot = state.data.read();
+        snapshot.thread(id).map(|thread| Heading {
+            title: thread.title.clone(),
+            kind: format!("{} · {}", thread.mode.label(), thread.backend.label()),
+            delegated: thread.parent.is_some(),
+            beside: split
+                .as_ref()
+                .map(|columns| columns.beside(id))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|other| snapshot.thread(other))
+                .map(|other| (other.id, other.title.clone()))
+                .collect(),
+        })
+    }));
+    let Some(heading) = heading.read().clone() else {
+        return rsx! { MissingConversation {} };
+    };
+    let details = Details::use_shared().open;
+    let split_view = !heading.beside.is_empty();
+    rsx! { View { fill: true,
+        icon: if heading.delegated { IconName::ArrowEnd } else { IconName::Sparkles },
+        title: if split_view { format!("{} conversations side by side", heading.beside.len() + 1) } else { heading.title.clone() },
+        detail: (!split_view).then(|| rsx! {
+            Badge { tone: BadgeTone::Accent, "{heading.kind}" }
+            // Keyed so a new title remounts the field; a key must open its block.
+            for title in [heading.title.clone()] {
+                RenameTitle { key: "{id}:{title}", id, initial: title }
+            }
+        }),
+        actions: rsx! { WorkspaceActions { id, beside: heading.beside.iter().map(|(id, _)| *id).collect::<Vec<_>>(), details } },
+        Columned { id, split, message }
+    } }
+}
+
+/// The body of a workspace: notices about what could not be shown, then the
+/// conversation, alone, beside its details, or in columns.
+#[component]
+fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
     let state = use_context::<State>();
     // Only the conversations on screen: a reply streaming into any other
     // conversation renders nothing here.
@@ -179,16 +233,14 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
         beside: shown,
         missing,
     } = &*shown;
+    // The workspace shows this body only while the conversation exists.
     let Some(thread) = thread.clone() else {
-        return rsx! { MissingConversation {} };
+        return rsx! {};
     };
     let missing = *missing;
     let details = Details::use_shared().open;
     let shown_ids: Vec<Uuid> = shown.iter().map(|t| t.id).collect();
-    let titles: Vec<(Uuid, String)> = shown.iter().map(|t| (t.id, t.title.clone())).collect();
-    rsx! { section { class: "a206-chat-view",
-        WorkspaceHeader { id, title: thread.title.clone(), kind: format!("{} · {}", thread.mode.label(), thread.backend.label()),
-            delegated: thread.parent.is_some(), beside: titles, details }
+    rsx! {
         if missing > 0 {
             Alert { title: rsx! { if missing == 1 { "A conversation beside this one is unavailable" } else { "{missing} conversations beside this one are unavailable" } },
                 "It may have been removed or belong to another gateway.",
@@ -200,19 +252,17 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
                 LinkButton { href: Route::Chat { id, split: split.clone(), message: None }.to_string(), variant: ButtonVariant::Ghost, "Show the whole conversation" }
             }
         }
-        div { class: "a206-chat-layout",
-            if !shown.is_empty() {
-                SideBySide { first: thread, target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
-            } else if details() {
-                Split { key: "inspector:{thread.id}", label: name!("Conversation and details"), default_value: 66.0, min: 40.0, max: 85.0,
-                    primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
-                    secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
-                }
-            } else {
-                Conversation { key: "{thread.id}", thread: thread.clone(), target: message }
+        if !shown.is_empty() {
+            SideBySide { first: thread, target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
+        } else if details() {
+            Split { key: "inspector:{thread.id}", fill: true, label: name!("Conversation and details"), default_value: 66.0, min: 40.0, max: 85.0,
+                primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
+                secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
             }
+        } else {
+            Conversation { key: "{thread.id}", thread: thread.clone(), target: message }
         }
-    } }
+    }
 }
 
 /// The workspace with exactly `beside` next to conversation `id`.
@@ -236,21 +286,12 @@ fn MissingConversation() -> Element {
     } }
 }
 
-/// The workspace's title bar: conversation `id`, titled `title`, its `kind`
-/// (mode and engine), and its actions: renaming it, opening others beside it
-/// (`beside` holds the id and title of each already there), and showing its
-/// `details`.
+/// The commands in a workspace's title bar: opening other conversations
+/// beside conversation `id` (`beside` holds each already there), and showing
+/// its `details`.
 #[component]
-fn WorkspaceHeader(
-    id: Uuid,
-    title: String,
-    kind: String,
-    delegated: bool,
-    beside: Vec<(Uuid, String)>,
-    details: Signal<bool>,
-) -> Element {
+fn WorkspaceActions(id: Uuid, beside: Vec<Uuid>, details: Signal<bool>) -> Element {
     let state = use_context::<State>();
-    let shown_ids: Vec<Uuid> = beside.iter().map(|(id, _)| *id).collect();
     let can_add = beside.len() + 1 < Columns::MAX_VISIBLE;
     // Every conversation's title, for opening one beside this one.
     let listed = use_snapshot(|snapshot| {
@@ -260,45 +301,39 @@ fn WorkspaceHeader(
             .map(|t| (t.id, t.title.clone()))
             .collect::<Vec<_>>()
     });
-    let listed = listed.read();
+    let others: Vec<MenuEntry> = listed
+        .read()
+        .iter()
+        .filter(|(other, _)| *other != id && !beside.contains(other))
+        .map(|(other, title)| MenuEntry::item(other.to_string(), title.clone()))
+        .collect();
     let split = !beside.is_empty();
-    rsx! { PageBar { icon: if delegated { IconName::ArrowEnd } else { IconName::Sparkles },
-        title: if split { format!("{} conversations side by side", beside.len() + 1) } else { title.clone() },
-        detail: rsx! {
-            if !split {
-                Badge { tone: BadgeTone::Accent, "{kind}" }
-                // Keyed so a new title remounts the field; a key must open its block.
-                for title in [title.clone()] {
-                    RenameTitle { key: "{id}:{title}", id, initial: title }
-                }
-            }
-        },
-        actions: rsx! {
-            if can_add {
-                NativeSelect { class: "a206-split-selector", size: InputSize::Sm, aria_label: "Open another conversation beside this one", value: String::new(),
-                    onchange: {
-                        let shown_ids = shown_ids.clone();
-                        move |value: String| {
-                            if let Ok(added) = Uuid::parse_str(&value) {
-                                let mut ids = shown_ids.clone();
-                                ids.push(added);
-                                state.navigator.push(columns(id, ids));
-                            }
+    rsx! {
+        if can_add && !others.is_empty() {
+            MenuButton { label: name!("Open another conversation beside this one"), entries: others,
+                size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                onselect: {
+                    let beside = beside.clone();
+                    move |chosen: String| {
+                        if let Ok(added) = Uuid::parse_str(&chosen) {
+                            let mut ids = beside.clone();
+                            ids.push(added);
+                            state.navigator.push(columns(id, ids));
                         }
-                    },
-                    option { value: "", selected: true, if beside.is_empty() { "Split view…" } else { "Add a column…" } }
-                    for (other, other_title) in listed.iter().filter(|(other, _)| *other != id && !shown_ids.contains(other)) { option { value: "{other}", "{other_title}" } }
-                }
-            }
-            if split {
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: columns(id, vec![]).to_string(), "Close split view" }
-            } else {
-                IconButton { icon: IconName::Sidebar, label: name!("Conversation details"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                    pressed: details(), aria_controls: "conversation-details",
-                    onclick: move |_| details.toggle() }
+                    }
+                },
+                if split { "Add a column" } else { "Split view" }
+                Icon { name: IconName::ChevronDown, size: IconSize::Sm }
             }
         }
-    } }
+        if split {
+            LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: columns(id, vec![]).to_string(), "Close split view" }
+        } else {
+            IconButton { icon: IconName::Sidebar, label: name!("Conversation details"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                pressed: details(), aria_controls: "conversation-details",
+                onclick: move |_| details.toggle() }
+        }
+    }
 }
 
 /// `first` and then each of `rest`, side by side in resizable columns that
@@ -313,7 +348,7 @@ fn SideBySide(first: Thread, target: Option<Uuid>, rest: Vec<Thread>, all: Vec<U
     // Columns are few, so the count converts to f64 exactly.
     let share = 100.0 / (rest.len() + 1) as f64;
     rsx! {
-        Split { key: "columns:{first.id}:{rest.len()}", label: name!("Conversation columns"), default_value: share, min: 15.0, max: 85.0,
+        Split { key: "columns:{first.id}:{rest.len()}", fill: true, label: name!("Conversation columns"), default_value: share, min: 15.0, max: 85.0,
             primary: rsx! { Conversation { key: "{first.id}", thread: first.clone(), target, close } },
             secondary: rsx! { SideBySide { first: next.clone(), target: None, rest: after.to_vec(), all } }
         }
@@ -342,17 +377,14 @@ fn Conversation(
     let submitting = use_signal(|| false);
     let steering = use_signal(|| false);
     let running = composer::offers(&thread, submitting(), steering()).running;
-    rsx! { div { class: "a206-conversation", role: "group", aria_label: "Conversation",
-        if let Some(close) = close {
-            Cluster { justify: ClusterJustify::Between, class: "a206-pane-title",
-                strong { "{thread.title}" }
-                Cluster { gap: ClusterGap::S1,
-                    Badge { tone: BadgeTone::Accent, "{thread.mode.label()} · {thread.backend.label()}" }
-                    LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: close.to_string(), aria_label: "Close {thread.title}", title: "Close this column",
-                        Icon { name: IconName::Close, size: IconSize::Sm } }
-                }
-            }
-        }
+    let mode = format!("{} · {}", thread.mode.label(), thread.backend.label());
+    rsx! { Pane { plain: true, tag: HtmlTag::Section, label: name!("Conversation"),
+        title: close.is_some().then(|| thread.title.clone()), compact: true,
+        actions: close.map(|close| rsx! {
+            Badge { tone: BadgeTone::Accent, "{mode}" }
+            LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: close.to_string(), aria_label: "Close {thread.title}", title: "Close this column",
+                Icon { name: IconName::Close, size: IconSize::Sm } }
+        }),
         messages::Transcript { thread: thread.clone(), target, running }
         composer::Composer { thread: without_messages(&thread), submitting, steering }
     } }

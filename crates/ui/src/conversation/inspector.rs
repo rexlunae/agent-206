@@ -20,9 +20,8 @@ pub(super) fn Inspector(thread: Thread) -> Element {
         mut expanded,
     } = Details::use_shared();
     let all = expanded();
-    rsx! { aside { class: "a206-inspector", id: "conversation-details", aria_label: "Conversation details",
-        header { class: "a206-inspector-head",
-            h2 { class: "a206-inspector-title", "Details" }
+    rsx! { Pane { title: "Details", side: PaneSide::End, id: "conversation-details",
+        actions: rsx! {
             IconButton { icon: if all { IconName::Minus } else { IconName::Maximize },
                 label: if all { name!("Close every section") } else { name!("Open every section") },
                 title: if all { "Close every section" } else { "Open every section" },
@@ -33,8 +32,8 @@ pub(super) fn Inspector(thread: Thread) -> Element {
                 size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 onclick: move |_| open.set(false),
             }
-        }
-        div { class: "a206-inspector-scroll", Sections { thread } }
+        },
+        PaneBody { Sections { thread } }
     } }
 }
 
@@ -46,8 +45,8 @@ pub(super) fn Sections(thread: Thread) -> Element {
     let id = thread.id;
     let native = thread.backend == CodingBackend::Native;
     let grants = match thread.grant.capabilities.len() {
-        0 => "None granted".to_owned(),
-        count => format!("{count} granted"),
+        0 => None,
+        count => Some(format!("{count} on")),
     };
     let instructions = match thread.instructions.len() {
         0 => None,
@@ -63,7 +62,8 @@ pub(super) fn Sections(thread: Thread) -> Element {
         facts::Overview { thread: thread.clone() }
         // Whether a section is open is the browser's to keep. Opening or
         // closing all of them at once starts each one again.
-        {std::iter::once(expanded()).map(|all| rsx! { div { key: "{all}", class: "a206-sections",
+        Divider {}
+        {std::iter::once(expanded()).map(|all| rsx! { div { key: "{all}",
             Section { icon: IconName::Info, title: "Usage and cost", open: true,
                 facts::Usage { thread: thread.clone() }
             }
@@ -107,15 +107,14 @@ fn Section(
     let expanded = Details::use_shared().expanded;
     let starts_open = use_hook(|| open || *expanded.peek());
     let mut built = use_signal(|| starts_open);
-    rsx! { Disclosure { class: "a206-section", open: starts_open,
+    rsx! { Disclosure { open: starts_open, hint: hint.map(|hint| rsx! { "{hint}" }),
         // The browser reports each change, and may report the opening it
         // started with: all that is kept is that the section has been open.
         ontoggle: move |()| if !*built.peek() { built.set(true); },
         summary: rsx! {
-            span { class: "a206-section-title", Icon { name: icon, size: IconSize::Sm } "{title}" }
-            if let Some(hint) = hint { Text { tag: HtmlTag::Span, class: "a206-section-hint", tone: TextTone::Muted, "{hint}" } }
+            Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, Icon { name: icon, size: IconSize::Sm } "{title}" }
         },
-        if built() { Stack { class: "a206-section-body", {children} } }
+        if built() { Stack { {children} } }
     } }
 }
 
@@ -127,7 +126,7 @@ fn Delegation(thread: Uuid, delegates: bool) -> Element {
     rsx! {
         crate::subagents::Subagents { thread }
         Stack {
-            h3 { "Subagent models" }
+            Text { tag: HtmlTag::H3, type_role: Some(TypeRole::Label), "Subagent models" }
             Text { tone: TextTone::Muted, "Choose which models this conversation may delegate to." }
             if models.read().is_empty() { Text { tone: TextTone::Muted, mono: true, "Connect a provider to discover models." } }
             for model in models.read().iter() {
@@ -279,14 +278,14 @@ fn ContextControls(thread: Thread) -> Element {
             Text { tone: TextTone::Muted,
                 {format!("Earlier messages are summarized automatically when a request uses more than {}% of the context limit the model's API reports. With no reported limit, only you can compact.", a206_core::COMPACTION_THRESHOLD_PERCENT)}
             }
-            p { class: "a206-fact-note", {format!("{summaries} summaries in this conversation")} }
+            Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), {format!("{summaries} summaries in this conversation")} }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability,
                 title: "Summarize all but the latest turn, or all but the latest turn's request and last two steps, with this conversation's model",
                 onclick: move |_| dispatch(state, Command::CompactThread { thread: id }),
                 "Compact earlier messages"
             }
         }
-        h3 { "Project instructions" }
+        Text { tag: HtmlTag::H3, type_role: Some(TypeRole::Label), "Project instructions" }
         if thread.instructions.is_empty() {
             Text { tag: HtmlTag::Span, tone: TextTone::Muted, "None loaded by the latest run" }
         }

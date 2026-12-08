@@ -31,13 +31,13 @@ impl Facts {
             .join(", ");
         rsx! {
             if !self.reported.is_empty() {
-                DescriptionList { class: "a206-facts",
+                DescriptionList { layout: DlLayout::Compact,
                     for (term, value) in &self.reported {
                         DescriptionItem { key: "{term}", term: rsx! { "{term}" }, numeric: true, "{value}" }
                     }
                 }
             }
-            if !missing.is_empty() { p { class: "a206-fact-note", "Not reported: {missing}." } }
+            if !missing.is_empty() { Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), "Not reported: {missing}." } }
         }
     }
 }
@@ -82,8 +82,8 @@ pub(super) fn Overview(thread: Thread) -> Element {
         a206_core::TeamRole::Coordinator => format!("{}, coordinating", team.name),
         a206_core::TeamRole::Member => format!("{}, member", team.name),
     });
-    rsx! { div { class: "a206-details-overview",
-        DescriptionList { class: "a206-facts",
+    rsx! { Stack { gap: StackGap::S2,
+        DescriptionList { layout: DlLayout::Compact,
             DescriptionItem { term: rsx! { "Model" },
                 match &model {
                     Some((name, _)) => rsx! { "{name}" },
@@ -97,7 +97,7 @@ pub(super) fn Overview(thread: Thread) -> Element {
         }
         if let Some(percent) = used {
             Progress { label: name!("Context window used"), value: ProgressValue::Of { value: percent.min(100.0), max: 100.0 } }
-            p { class: "a206-fact-note", {format!("{percent:.1}% of the context window used")} }
+            Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), {format!("{percent:.1}% of the context window used")} }
         }
     } }
 }
@@ -232,7 +232,7 @@ pub(super) fn Usage(thread: Thread) -> Element {
     }
     rsx! {
         {facts.list()}
-        p { class: "a206-fact-note", {totals_note(family.as_ref().map_or(total, |(family, _)| family))} }
+        Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), {totals_note(family.as_ref().map_or(total, |(family, _)| family))} }
     }
 }
 

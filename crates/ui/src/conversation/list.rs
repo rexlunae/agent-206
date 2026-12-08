@@ -1,6 +1,6 @@
 //! The Chat area: every conversation listed in its own pane beside the one
 //! that is open, and the page shown before one is chosen.
-use crate::{PageBar, State, dispatch, route::Route, use_snapshot};
+use crate::{PageColumn, State, View, dispatch, route::Route, use_snapshot};
 use a206_core::{Command, Mode, RunState, Snapshot};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -86,11 +86,9 @@ fn matching(all: &[Listed], query: &str, delegated: bool) -> Vec<Listed> {
 /// conversation, or none, the address names.
 #[component]
 pub(crate) fn Area() -> Element {
-    rsx! { div { class: "a206-chat-area",
-        Split { label: name!("Conversation list width"), default_value: 24.0, min: 14.0, max: 42.0,
-            primary: rsx! { ConversationPane {} },
-            secondary: rsx! { div { class: "a206-chat-main", Outlet::<Route> {} } }
-        }
+    rsx! { Split { fill: true, label: name!("Conversation list width"), default_value: 24.0, min: 14.0, max: 42.0,
+        primary: rsx! { ConversationPane {} },
+        secondary: rsx! { Outlet::<Route> {} }
     } }
 }
 
@@ -112,21 +110,22 @@ fn ConversationPane() -> Element {
         Route::Chat { id, .. } => Some(id),
         _ => None,
     };
-    rsx! { aside { class: "a206-list-pane", aria_label: "Conversations",
-        div { class: "a206-list-head",
-            h2 { class: "a206-list-heading", "Conversations" }
+    rsx! { Pane { title: "Conversations",
+        actions: rsx! {
             IconButton { icon: IconName::Plus, label: name!("New chat"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                 availability: Availability::enabled_when(state.ready()),
                 onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }) }
-        }
-        Search { label: name!("Filter conversations by title"), placeholder: "Filter by title",
-            value: ReadSignal::from(query), oninput: move |typed| query.set(typed) }
-        if hidden > 0 {
-            div { class: "a206-list-filters",
-                Tag { pressed: delegated(), onchange: move |on| delegated.set(on), "Show delegated ({hidden})" }
+        },
+        tools: rsx! {
+            Search { label: name!("Filter conversations by title"), placeholder: "Filter by title",
+                value: ReadSignal::from(query), oninput: move |typed| query.set(typed) }
+            if hidden > 0 {
+                Cluster { gap: ClusterGap::S1,
+                    Tag { pressed: delegated(), onchange: move |on| delegated.set(on), "Show delegated ({hidden})" }
+                }
             }
-        }
-        div { class: "a206-list-scroll",
+        },
+        PaneBody {
             if rows.is_empty() {
                 Text { tone: TextTone::Muted, if all.is_empty() { "No conversations yet. Start one with New chat." } else { "No conversation matches this title." } }
             }
@@ -154,7 +153,7 @@ fn ConversationRow(row: Listed, current: bool) -> Element {
     rsx! { ListItem { current,
         action: ListAction::Link(Route::Chat { id: row.id, split: None, message: None }.to_string()),
         leading: rsx! { Icon { name: if row.delegated_from.is_some() { IconName::ArrowEnd } else { IconName::Sparkles }, size: IconSize::Sm } },
-        headline: rsx! { span { class: "a206-list-title", "{row.title}" } },
+        headline: rsx! { Clamp { text: row.title.clone(), tag: HtmlTag::Span } },
         supporting: rsx! { "{place}{helpers}" },
         trailing: match row.status {
             Status::Waiting => Some(rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Needs you" } }),
@@ -170,9 +169,8 @@ fn ConversationRow(row: Listed, current: bool) -> Element {
 #[component]
 pub(crate) fn Start() -> Element {
     let state = use_context::<State>();
-    rsx! { section { class: "a206-page",
-        PageBar { icon: Route::Conversations {}.icon(), title: Route::Conversations {}.label().to_string() }
-        div { class: "a206-page-scroll", div { class: "a206-page-inner",
+    rsx! { View { icon: Route::Conversations {}.icon(), title: Route::Conversations {}.label().to_string(),
+        PageColumn {
             EmptyState { title: rsx! { "Choose a conversation" },
                 body: rsx! { "Pick one from the list, or start a new one. Each conversation keeps its own model, mode and tool grants." },
                 icon: rsx! { Icon { name: IconName::Sparkles } },
@@ -184,7 +182,7 @@ pub(crate) fn Start() -> Element {
             }
             Card { CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Search, size: IconSize::Sm } "Search messages" } } }
                 CardBody { crate::search::MessageSearch {} } }
-        } }
+        }
     } }
 }
 

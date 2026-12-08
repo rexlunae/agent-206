@@ -122,9 +122,9 @@ fn BudgetEditor(
     );
     rsx! {
         Text { tone: TextTone::Muted, "Limits per response; token counts include summaries. Ancestor ceilings still apply. The gateway stops a token-limited run if the provider does not report usage. Changes apply at the next step." }
-        p { class: "a206-fact-note", "Saved here: {description(current)}" }
+        Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), "Saved here: {description(current)}" }
         match inherited {
-            Some(budget) => rsx! { p { class: "a206-fact-note", "Effective with ancestors: {description(budget)}" } },
+            Some(budget) => rsx! { Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), "Effective with ancestors: {description(budget)}" } },
             None => rsx! { Text { tone: TextTone::Muted, "Inherited limits are unavailable in this snapshot. The gateway still enforces them." } },
         }
         Field { label: rsx! { "Model rounds" }, hint: rsx! { "Includes the first model request." },

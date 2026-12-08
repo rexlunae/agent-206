@@ -15,7 +15,7 @@ use crate::{
 use fc_dioxus::prelude::*;
 mod page;
 mod sidebar;
-pub(crate) use page::{PageBar, PageFrame};
+pub(crate) use page::{PageColumn, PageFrame, View};
 use sidebar::Sidebar;
 
 /// The shell's [`State`], provided to every page, starting from a test's
@@ -140,7 +140,7 @@ pub(crate) fn Shell() -> Element {
     });
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
-        div { class: "a206-shell a206-app", tabindex: "-1",
+        AppFrame { class: "a206-shell", tabindex: "-1",
             onmounted: move |mounted: MountedEvent| async move {
                 match mounted.data().set_focus(true).await {
                     Ok(()) => {}
@@ -163,9 +163,9 @@ pub(crate) fn Shell() -> Element {
             if navigable { Sidebar { palette } }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
-            div { class: "a206-workspace",
+            AppMain {
                 Notices {}
-                main { class: "a206-main", id: "workspace-main",
+                AppView { id: "workspace-main",
                     if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
                 }
             }

@@ -44,20 +44,17 @@ pub(crate) fn SettingsArea() -> Element {
             icon: rsx! { Icon { name: route.icon(), size: IconSize::Sm } },
         } }
     };
-    rsx! { div { class: "a206-settings-area",
-        aside { class: "a206-list-pane a206-settings-pane", aria_label: "Settings pages",
-            div { class: "a206-list-head", h2 { class: "a206-list-heading", "Settings" } }
-            div { class: "a206-list-scroll a206-settings-nav",
-                NavList { {link(Route::Settings {}, "General")} }
-                for section in sections() {
-                    div { key: "{section.title}", class: "a206-nav-section",
-                        NavHeading { "{section.title}" }
-                        NavList { for route in section.items { {link(route.clone(), route.label())} } }
-                    }
+    rsx! { AppColumns {
+        NavSidebar { label: name!("Settings pages"), title: rsx! { "Settings" }, collapsible: false, compact: true,
+            NavList { {link(Route::Settings {}, "General")} }
+            for section in sections() {
+                Stack { key: "{section.title}", gap: StackGap::S0,
+                    NavHeading { "{section.title}" }
+                    NavList { for route in section.items { {link(route.clone(), route.label())} } }
                 }
             }
         }
-        div { class: "a206-chat-main", Outlet::<Route> {} }
+        AppMain { Outlet::<Route> {} }
     } }
 }
 
