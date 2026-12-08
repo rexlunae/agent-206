@@ -25,8 +25,8 @@ structure:
 | Agents | 5 | 13 | 21 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
-| Runs | 23 | 8 | 1 | 1 |
-| Authority | 15 | 7 | 15 | 0 |
+| Runs | 23 | 8 | 1 | 2 |
+| Authority | 14 | 8 | 17 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 24 | 8 | 5 | 0 |
@@ -180,6 +180,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-010 | Conforms | |
 | RUN-011 – RUN-015 | Conforms | [run-engine.md](../run-engine.md); not tested against real vendor APIs |
 | RUN-020 – RUN-024 | Conforms | |
+| RUN-025 | Conflicts | The withheld-tools note (`tools::withheld`) names tools whose missing grant the mode ceiling excludes |
 | RUN-030, RUN-031 | Conforms | Output rules, `leak-scan`, `injection-scan` |
 | RUN-040 – RUN-043 | Conforms | |
 | RUN-050 | Partial | Subagents are delegated conversations; no agent attached |
@@ -198,7 +199,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| AUTH-001 | Conforms | `Capability::changes_things` |
+| AUTH-001 | Partial | `Capability::changes_things`; ManageCredentials does not exist |
 | AUTH-002 | Partial | Intersection exists per conversation and ancestor; staffing and agent terms missing |
 | AUTH-003, AUTH-004 | Conforms | |
 | AUTH-030 – AUTH-032 | Conforms | Defaults since #214; withdrawal stops calls |
@@ -215,7 +216,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-084 | Missing | |
 | AUTH-085 – AUTH-090 | Missing | No leases |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
-| AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one |
+| AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
+| AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
 | AUTH-096 | Partial | One credential can serve several conversations; no per-agent list |
 | AUTH-097, AUTH-098 | Missing | |

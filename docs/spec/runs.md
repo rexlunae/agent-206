@@ -55,6 +55,10 @@ current engine is in [run-engine.md](../run-engine.md).
   fifth.
 - **RUN-024** Tool-call markup a model writes in reply text MUST be removed from
   the reply outside code.
+- **RUN-025** A tool needing a capability that the agent's function ceiling or
+  `capabilities` excludes MUST NOT be offered or named in the prompt, since no
+  grant could enable it for that agent; only tools a grant could enable are
+  named by RUN-022.
 
 ### Tool results
 

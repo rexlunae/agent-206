@@ -7,12 +7,12 @@ This document states the rules every other part of the spec relies on.
 
 Capabilities: ReadHarness, ReadWorkspace, WriteWorkspace, Execute, Network,
 GitRead, GitWrite, ReviewPullRequests, Download, Browser, UseSecret,
-SpawnAgent. A grant is a set of capabilities and a set of models. Neither has
+ManageCredentials, SpawnAgent. A grant is a set of capabilities and a set of models. Neither has
 wildcards; empty means none.
 
 - **AUTH-001** A capability MUST be declared as reading or changing things.
   WriteWorkspace, Execute, GitWrite, ReviewPullRequests, Download, Browser,
-  UseSecret and SpawnAgent change things; the rest read.
+  UseSecret, ManageCredentials and SpawnAgent change things; the rest read.
 - **AUTH-002** The capabilities a call may use MUST be:
 
   ```
@@ -138,11 +138,14 @@ replace it.
   in the vault's audit log with the business case, and the user MUST be able to
   see live leases per credential, per agent and per ticket.
 - **AUTH-090** Agents MUST reach credentials through native tools that declare
-  side effects: `credential_list` (what it may use, lend or owns),
-  `credential_lend`, `credential_leases` (its own, given and received),
-  `credential_revoke` (leases it gave), `credential_generate`, `credential_rotate`
-  and `credential_delete` (credentials it owns), and `credential_access`
-  (a manager enabling or disabling its agents' entries).
+  side effects. `credential_list` (what it may use, lend or owns) needs
+  UseSecret. Every tool that changes credentials needs ManageCredentials:
+  `credential_lend`, `credential_leases` (given and received),
+  `credential_revoke` (leases it gave), `credential_generate`,
+  `credential_store`, `credential_rotate`, `credential_delete` and
+  `credential_access` (a manager enabling or disabling its agents' entries).
+  Agents without ManageCredentials, such as coders, MUST NOT be offered these
+  tools or see them named (RUN-025), so their context carries none of them.
 
 ### Credentials agents own
 
@@ -150,14 +153,27 @@ replace it.
   credentials, or one agent. The user MUST have full access to every
   credential, whoever owns it: see, edit, disable, delete, change its access
   list, transfer its ownership, and reveal its value with the vault's step-up.
-- **AUTH-092** An agent MAY create credentials it owns only by having the broker
-  generate them: an SSH key pair (whose public key it receives), or a random
-  token or password of a requested length and alphabet (which it never
-  receives; the broker spends it). An agent MUST NOT store a value it read
-  elsewhere, since that value has already passed through model context.
-- **AUTH-093** An agent MAY set and change the destinations of credentials it
-  owns, use them as if listed `lend` for itself, rotate (regenerate) and delete
-  them. It MUST NOT change their policy, add other agents to their access list,
+- **AUTH-092** An agent holding ManageCredentials MAY create credentials owned
+  by itself or by an agent it manages (decision D-11), either by having the
+  broker generate them, an SSH key pair (whose public key it receives) or a
+  random token or password of a requested length and alphabet (which it never
+  receives), or by storing a value it obtained elsewhere, such as an API key
+  issued when signing up for a service. Agents without ManageCredentials get
+  credentials only from the user or a manager.
+- **AUTH-099** Storing an obtained value SHOULD take it from text the gateway
+  removed from a tool result as credential-shaped (RUN-030), named by the
+  removal's marker, so the value goes from the tool result to the broker
+  without entering model context. The gateway MUST hold removed values only in
+  memory, for the run that produced them, and discard them when it ends. A
+  value the model supplies directly MUST be recorded with provenance "seen by
+  model" and shown to the user that way.
+- **AUTH-100** A stored credential MUST start with no destinations; the storing
+  agent sets them (AUTH-093) before it can be used, and the user sees each new
+  stored credential, its owner, provenance and destinations in the vault.
+- **AUTH-093** An agent MAY use credentials it owns as if listed `lend` for
+  itself. With ManageCredentials it MAY also set and change the destinations of
+  credentials it or its agents own, and rotate (regenerate) and delete them.
+  It MUST NOT change their policy, add other agents to their access list,
   or reveal their values; sharing them with others is by lease (AUTH-085) or by
   the user.
 - **AUTH-094** Each agent MAY own at most 32 credentials. Creating, rotating and

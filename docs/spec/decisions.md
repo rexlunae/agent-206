@@ -16,6 +16,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-08 | When a manager "spawns other agents", what does it create? | Helpers only: a manager starts helpers and hands tickets to existing agents; only the user creates agents. | 2026-12-08 |
 | D-09 | May a manager lend a credential to an agent the vault does not list? | Yes, with the user's approval of that lend, its business case shown; listed agents get it on the manager's say. | 2026-12-08 |
 | D-10 | How do functions fit business roles (accountants, marketers)? | Add a fixed Operate function for business work (documents, network, credentials, messages; no commands or git). Roles differ by role, personality, tools and credentials. | 2026-12-08 |
+| D-11 | May agents store secrets they obtained elsewhere (for example an API key from a signup)? | Yes, but as a permission (ManageCredentials) that managers hold and specialists such as coders do not, so specialists' context carries no credential-management tools. | 2026-12-08 |
 
 ## Choices made while drafting
 
@@ -32,6 +33,6 @@ later decision can change.
 | `SOUL.md` and `IDENTITY.md` stop being instruction files and import as personality | AGT-024, RUN-061 | Identity belongs to an agent; a project file would give every agent the same voice |
 | Scheduled reply delivery becomes ticket **watchers** for ticket actions; send-message triggers keep their own destination | TKT-080, TRG-083 | A ticket's outcome is the natural thing to report |
 | Handoff loops stop after 16 handoffs; ticket-event chains after 4 steps | TKT-053, TRG-041 | Agents and triggers cannot ping-pong work forever |
-| Agents may only have the broker **generate** credentials they own; they cannot store values they read elsewhere | AUTH-092 | A value an agent read has already passed through model context (INV-004) |
+| Stored values are captured from redacted tool output where possible | AUTH-099 | Keeps the value out of model context (INV-004) |
 | Deleting an agent transfers its credentials to the user | AUTH-095 | Keys registered with outside services stay recoverable |
 | Gateway-to-gateway transport is SSH with a peer role | FED-002 | Keeps the SSH-based gateway protocol chosen 2026-10-16 |
