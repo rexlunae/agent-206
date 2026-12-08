@@ -24,14 +24,30 @@ the contract; the feature documents linked give the current detail.
   as the engine that runs its Code-function conversations, separate from model
   providers.
 - **INT-011** A backend MUST run per turn as an isolated child (AUTH-070) with a
-  private home, cleared environment and a loopback proxy that accepts only the
-  run's capability and the agent's model; it MUST NOT inherit the user's
-  settings, hooks, plugins or credentials.
+  private home and cleared environment; it MUST NOT inherit the user's settings,
+  hooks, plugins or credentials. A backend on an Agent 206 provider MUST reach
+  only a loopback proxy that accepts the run's capability and the agent's model.
 - **INT-012** A backend run MUST be bounded by the agent's grants on the
   project; its own approval logic MUST NOT be treated as the security boundary.
 - **INT-013** Backend runs SHOULD receive the ticket brief, the agent's prompt
   (AGT-020) and the ticket tools through scoped MCP, so tickets work the same
   whichever engine runs the agent.
+
+- **INT-014** ACP agents the user installed (Claude Code, Codex, Gemini CLI,
+  Antigravity, Copilot CLI, Cline, OpenCode and others) MAY be configured as
+  backends that run under their vendor's own sign-in (D-13), launched unmodified
+  from their installation in ACP mode, with the application as the ACP client.
+- **INT-015** An ACP agent's sign-in MUST complete in the vendor's own program and
+  live in a private profile only that agent's sandbox mounts; the application
+  MUST NOT read, copy, store or forward it, offer the vendor's login itself, or
+  let one sign-in serve anyone but its owner. The vendor's terms for each bundled
+  agent MUST be summarized in [acp-agents.md](../acp-agents.md).
+- **INT-016** An ACP agent MUST reach only its listed vendor hosts, through a
+  tunnel proxy that refuses every other destination and reports what it refused;
+  its permission requests MUST be decided by the agent's grants.
+- **INT-017** `agent206 acp` SHOULD let an ACP client such as an editor drive one
+  conversation, streaming the reply and tool activity and forwarding approvals,
+  within that conversation's grants.
 
 ## Extensions ([plugin-api.md](../plugin-api.md))
 

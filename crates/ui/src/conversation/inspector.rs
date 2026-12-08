@@ -176,17 +176,31 @@ fn check_state(on: bool) -> CheckState {
 fn BackendControls(thread: Thread) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
-    let selected = use_thread(id, |t| t.backend.label().to_owned());
-    // Native, and each external backend the settings configure.
+    let selected = use_thread(id, |t| match (&t.backend, &t.acp_agent) {
+        (CodingBackend::Acp, Some(agent)) => format!("acp:{agent}"),
+        (backend, _) => backend.label().to_owned(),
+    });
+    // Native, each external backend the settings configure, and each
+    // configured ACP agent by name.
     let options = use_snapshot(|snapshot| {
-        CodingBackend::ALL
+        let mut options: Vec<_> = CodingBackend::ALL
             .into_iter()
             .filter(|kind| {
                 *kind == CodingBackend::Native
-                    || snapshot.settings.backends.iter().any(|b| b.kind == *kind)
+                    || (*kind != CodingBackend::Acp
+                        && snapshot.settings.backends.iter().any(|b| b.kind == *kind))
             })
             .map(|kind| SelectChoice::new(kind.label(), kind.label()))
-            .collect::<Vec<_>>()
+            .collect();
+        options.extend(
+            snapshot
+                .settings
+                .backends
+                .iter()
+                .filter_map(|b| b.agent.as_ref())
+                .map(|agent| SelectChoice::new(format!("acp:{}", agent.id), agent.label.clone())),
+        );
+        options
     })();
     let availability =
         Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
@@ -194,7 +208,14 @@ fn BackendControls(thread: Thread) -> Element {
     rsx! { Stack {
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
-            onchange: move |value: String| { if let Some(backend) = CodingBackend::ALL.into_iter().find(|kind| kind.label() == value) { dispatch(state, Command::SetBackend { thread: id, backend, capabilities: grants.iter().copied().filter(|c| backend.grantable().contains(c)).collect() }); } }
+            onchange: move |value: String| {
+                let keep = |backend: CodingBackend| grants.iter().copied().filter(|c| backend.grantable().contains(c)).collect();
+                if let Some(agent) = value.strip_prefix("acp:") {
+                    dispatch(state, Command::SetAcpAgent { thread: id, agent: agent.to_owned(), capabilities: keep(CodingBackend::Acp) });
+                } else if let Some(backend) = CodingBackend::ALL.into_iter().find(|kind| kind.label() == value) {
+                    dispatch(state, Command::SetBackend { thread: id, backend, capabilities: keep(backend) });
+                }
+            }
         }
         LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: crate::route::Route::Providers {}.to_string(), "Manage connections" }
         if thread.backend == CodingBackend::Native {

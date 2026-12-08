@@ -200,8 +200,10 @@ pub struct ModelKey {
     pub model: String,
 }
 
+pub mod acp_agents;
 pub mod messengers;
 pub mod providers;
+pub use acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 pub use messengers::{
     ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus, RefusedChat,
     WebhookFormat,
@@ -221,14 +223,18 @@ pub enum CodingBackend {
     Native,
     Codex,
     ClaudeAgent,
+    /// An ACP agent the user installed and signed in to themselves; which
+    /// one is the thread's `acp_agent`.
+    Acp,
 }
 impl CodingBackend {
-    pub const ALL: [Self; 3] = [Self::Native, Self::Codex, Self::ClaudeAgent];
+    pub const ALL: [Self; 4] = [Self::Native, Self::Codex, Self::ClaudeAgent, Self::Acp];
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Agent 206",
             Self::Codex => "Codex",
             Self::ClaudeAgent => "Claude Agent",
+            Self::Acp => "ACP agent",
         }
     }
     /// What the user can grant a conversation on this backend, in display
@@ -246,7 +252,11 @@ impl CodingBackend {
                 GitWrite,
                 Network,
             ],
-            Self::Codex | Self::ClaudeAgent => &[ReadWorkspace, WriteWorkspace, Execute],
+            // An ACP agent reaches only its vendor's hosts, through a
+            // tunnel proxy, whatever it is granted.
+            Self::Codex | Self::ClaudeAgent | Self::Acp => {
+                &[ReadWorkspace, WriteWorkspace, Execute]
+            }
         }
     }
 }
@@ -263,6 +273,19 @@ pub struct BackendConfig {
     /// executable, when its thread is granted Execute. Off unless chosen.
     #[serde(default)]
     pub program_directories: bool,
+    /// The ACP agent this configuration launches; set exactly when `kind`
+    /// is [`CodingBackend::Acp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AcpAgent>,
+}
+impl BackendConfig {
+    /// Whether this is the configuration a thread on `backend` (and, for
+    /// ACP, on agent `agent`) runs with.
+    pub fn serves(&self, backend: CodingBackend, agent: Option<&str>) -> bool {
+        self.kind == backend
+            && (backend != CodingBackend::Acp
+                || self.agent.as_ref().map(|a| a.id.as_str()) == agent)
+    }
 }
 
 /// Configured accounts are separate from bundled connector identities.
@@ -773,6 +796,9 @@ pub struct Thread {
     pub effort: Option<String>,
     #[serde(default)]
     pub backend: CodingBackend,
+    /// The configured ACP agent a thread on [`CodingBackend::Acp`] runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
     #[serde(default)]
     pub backend_activity: Option<String>,
     /// Why the most recent run failed, cleared when a new run starts.
@@ -894,6 +920,7 @@ impl Thread {
             usage_total: UsageTotal::started(),
             effort: None,
             backend: CodingBackend::Native,
+            acp_agent: None,
             backend_activity: None,
             error: None,
             tool_permissions: BTreeMap::new(),
@@ -1271,6 +1298,12 @@ pub enum Command {
     SetBackend {
         thread: Id,
         backend: CodingBackend,
+        capabilities: BTreeSet<Capability>,
+    },
+    /// Run a thread on a configured ACP agent, with these grants.
+    SetAcpAgent {
+        thread: Id,
+        agent: String,
         capabilities: BTreeSet<Capability>,
     },
     StartJoshua {
@@ -1659,6 +1692,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::SetBackend { .. } => "set_backend",
+            Self::SetAcpAgent { .. } => "set_acp_agent",
             Self::StartJoshua { .. } => "start_joshua",
             Self::StopJoshua => "stop_joshua",
             Self::JoshuaStatus => "joshua_status",

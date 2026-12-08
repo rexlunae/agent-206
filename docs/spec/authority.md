@@ -72,7 +72,9 @@ wildcards; empty means none.
 
 - **AUTH-060** Credentials MUST live only in the encrypted vault, held by the
   separate broker process, and be spent by the broker for a destination bound
-  to the credential. Settings and agents hold only credential names.
+  to the credential. Settings and agents hold only credential names. The one
+  exception is an ACP agent's vendor sign-in (INT-015), which vendor terms
+  forbid the application from holding.
 - **AUTH-061** Unlocking, enrolling TOTP, pairing a gateway with the vault and
   revealing a credential MUST require the user, with step-up where RustyClaw's
   policies require it. A browser MUST NOT handle the vault password.

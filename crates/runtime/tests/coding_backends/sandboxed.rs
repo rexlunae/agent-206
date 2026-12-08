@@ -319,6 +319,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
             adapter_script: (kind == CodingBackend::ClaudeAgent)
                 .then(|| script.to_string_lossy().into()),
             program_directories: kind == CodingBackend::Codex,
+            agent: None,
         });
     }
     assert_eq!(

@@ -37,6 +37,9 @@ attribution. Prefer a small replacement over carrying historical architecture.
   Configuration and provider accounts retain only non-secret vault references;
   never persist credential values in settings, environment files or application
   state. Preserve user-controlled policies and exact destination restrictions.
+  The one exception is an ACP agent's vendor sign-in, which vendor terms forbid
+  us from holding: it completes in the vendor's own program and stays in that
+  agent's private profile, never read, copied or forwarded (docs/acp-agents.md).
 - Browser pages are hostile. Separate profiles/origins; vault injection is approved
   for an exact origin and use, and cannot expose values through the agent API.
 - SSH uses host verification, argv-safe invocation, keepalives and timeouts.

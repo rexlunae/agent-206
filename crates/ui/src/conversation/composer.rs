@@ -67,7 +67,8 @@ pub(super) fn Composer(
     let mut command_error = use_signal(|| None::<ErrorReport>);
     let reading_files = use_signal(|| false);
     let Offers { running, steerable } = offers(&thread, submitting(), steering());
-    let has_model = thread.model.is_some();
+    // An ACP agent runs on its own model choice.
+    let has_model = thread.model.is_some() || thread.backend == CodingBackend::Acp;
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {

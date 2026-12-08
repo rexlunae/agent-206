@@ -225,10 +225,17 @@ pub async fn run(
         turn.receive(&mut rpc).await?;
     }
     if turn.complete != Some(true) {
-        return Err(BackendError::Incomplete { backend: "Codex" });
+        return Err(BackendError::Incomplete {
+            backend: "Codex".into(),
+        });
     }
     let text = turn.text();
-    check(!text.is_empty(), BackendError::Empty { backend: "Codex" })?;
+    check(
+        !text.is_empty(),
+        BackendError::Empty {
+            backend: "Codex".into(),
+        },
+    )?;
     Ok((text, turn.usage))
 }
 /// The items of a Codex turn: the transcript, then each image as an inline

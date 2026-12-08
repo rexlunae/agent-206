@@ -497,7 +497,10 @@ mod native {
     }
     #[derive(Subcommand)]
     enum BackendAction {
+        /// List the bundled ACP agent presets, as TOML.
+        Presets,
         Configure {
+            /// native, codex, claude-agent or acp.
             kind: String,
             #[arg(long)]
             executable: String,
@@ -508,10 +511,35 @@ mod native {
             /// Give the runtime the program directories, when its thread may execute.
             #[arg(long)]
             program_directories: bool,
+            /// acp: the agent's ID, a preset's or a new one.
+            #[arg(long)]
+            agent: Option<String>,
+            /// acp: the agent's name (a preset's by default).
+            #[arg(long)]
+            label: Option<String>,
+            /// acp: an argument that starts its ACP mode; replaces the preset's.
+            #[arg(long = "arg", allow_hyphen_values = true)]
+            args: Vec<String>,
+            /// acp: the sign-in program beside the executable.
+            #[arg(long)]
+            login_program: Option<String>,
+            /// acp: an argument that starts its sign-in; replaces the preset's.
+            #[arg(long = "login-arg", allow_hyphen_values = true)]
+            login_args: Vec<String>,
+            /// acp: a host it may reach (a leading dot allows names under it);
+            /// replaces the preset's.
+            #[arg(long = "host")]
+            hosts: Vec<String>,
         },
+        /// Sign a configured ACP agent in to its vendor, in this terminal.
+        /// Run it on the gateway's computer.
+        Login { agent: String },
         Select {
             thread: uuid::Uuid,
             kind: String,
+            /// acp: which configured agent.
+            #[arg(long)]
+            agent: Option<String>,
             #[arg(long)]
             read: bool,
             #[arg(long)]
@@ -529,12 +557,48 @@ mod native {
             network: bool,
         },
     }
+    /// The bundled ACP agent presets, as TOML; they need no gateway.
+    fn print_acp_presets() -> anyhow::Result<()> {
+        #[derive(serde::Serialize)]
+        struct Preset {
+            id: &'static str,
+            label: &'static str,
+            program: &'static str,
+            args: &'static [&'static str],
+            login_program: Option<&'static str>,
+            login_args: &'static [&'static str],
+            hosts: &'static [&'static str],
+            docs: &'static str,
+            terms: &'static str,
+        }
+        #[derive(serde::Serialize)]
+        struct Presets {
+            acp_agents: Vec<Preset>,
+        }
+        let acp_agents = a206_core::ACP_AGENT_PRESETS
+            .iter()
+            .map(|p| Preset {
+                id: p.id,
+                label: p.label,
+                program: p.program,
+                args: p.args,
+                login_program: p.login_program,
+                login_args: p.login_args,
+                hosts: p.hosts,
+                docs: p.docs,
+                terms: p.terms,
+            })
+            .collect();
+        print!("{}", toml::to_string_pretty(&Presets { acp_agents })?);
+        Ok(())
+    }
     fn backend_kind(value: &str) -> anyhow::Result<CodingBackend> {
         match value {
             "native" => Ok(CodingBackend::Native),
             "codex" => Ok(CodingBackend::Codex),
             "claude-agent" => Ok(CodingBackend::ClaudeAgent),
-            _ => anyhow::bail!("choose native, codex or claude-agent"),
+            "acp" => Ok(CodingBackend::Acp),
+            _ => anyhow::bail!("choose native, codex, claude-agent or acp"),
         }
     }
     #[derive(Subcommand)]
@@ -790,6 +854,12 @@ mod native {
             }
             action => tokio::runtime::Runtime::new()?.block_on(async move {
                 // Clients use --remote or the saved setup; never an implicit target.
+                if let Action::Backend {
+                    command: BackendAction::Presets,
+                } = &action
+                {
+                    return print_acp_presets();
+                }
                 let remote = || -> anyhow::Result<Option<String>> {
                     let target = a206_runtime::connection::require(&root, args.remote.clone())?;
                     Ok(target.remote().map(str::to_owned))
@@ -1053,21 +1123,71 @@ mod native {
                                 runtime_root,
                                 adapter_script,
                                 program_directories,
+                                agent,
+                                label,
+                                args,
+                                login_program,
+                                login_args,
+                                hosts,
                             },
                     } => {
                         let kind = backend_kind(&kind)?;
+                        let agent = match (kind, agent) {
+                            (CodingBackend::Acp, Some(id)) => {
+                                let mut agent = match a206_core::AcpAgentPreset::find(&id) {
+                                    Some(preset) => preset.agent(),
+                                    None => a206_core::AcpAgent {
+                                        label: label.clone().ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "{id} is not a preset; give it a --label"
+                                            )
+                                        })?,
+                                        id,
+                                        args: vec![],
+                                        login_program: None,
+                                        login_args: vec![],
+                                        hosts: vec![],
+                                    },
+                                };
+                                if let Some(label) = label {
+                                    agent.label = label;
+                                }
+                                if !args.is_empty() {
+                                    agent.args = args;
+                                }
+                                if login_program.is_some() {
+                                    agent.login_program = login_program;
+                                }
+                                if !login_args.is_empty() {
+                                    agent.login_args = login_args;
+                                }
+                                if !hosts.is_empty() {
+                                    agent.hosts = hosts;
+                                }
+                                Some(agent)
+                            }
+                            (CodingBackend::Acp, None) => {
+                                anyhow::bail!("name the agent with --agent; see backend presets")
+                            }
+                            (_, None) => None,
+                            (_, Some(_)) => anyhow::bail!("--agent is only for acp"),
+                        };
                         let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?
                         else {
                             anyhow::bail!("could not read settings");
                         };
                         let mut settings = snapshot.settings;
-                        settings.backends.retain(|b| b.kind != kind);
+                        let id = agent.as_ref().map(|agent| agent.id.clone());
+                        settings
+                            .backends
+                            .retain(|b| !b.serves(kind, id.as_deref()));
                         settings.backends.push(BackendConfig {
                             kind,
                             executable,
                             runtime_root,
                             adapter_script,
                             program_directories,
+                            agent,
                         });
                         Command::SaveSettings(Box::new(settings))
                     }
@@ -1076,6 +1196,7 @@ mod native {
                             BackendAction::Select {
                                 thread,
                                 kind,
+                                agent,
                                 read,
                                 write,
                                 execute,
@@ -1095,11 +1216,56 @@ mod native {
                         .into_iter()
                         .filter_map(|(allowed, capability)| allowed.then_some(capability))
                         .collect();
-                        Command::SetBackend {
-                            thread,
-                            backend: backend_kind(&kind)?,
-                            capabilities,
+                        match (backend_kind(&kind)?, agent) {
+                            (CodingBackend::Acp, Some(agent)) => Command::SetAcpAgent {
+                                thread,
+                                agent,
+                                capabilities,
+                            },
+                            (CodingBackend::Acp, None) => {
+                                anyhow::bail!("name the agent with --agent")
+                            }
+                            (backend, None) => Command::SetBackend {
+                                thread,
+                                backend,
+                                capabilities,
+                            },
+                            (_, Some(_)) => anyhow::bail!("--agent is only for acp"),
                         }
+                    }
+                    Action::Backend {
+                        command: BackendAction::Presets,
+                    } => {
+                        print_acp_presets()?;
+                        return Ok(());
+                    }
+                    Action::Backend {
+                        command: BackendAction::Login { agent },
+                    } => {
+                        anyhow::ensure!(
+                            remote()?.is_none(),
+                            "sign in on the gateway's computer: its agents keep their sign-in there"
+                        );
+                        let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?
+                        else {
+                            anyhow::bail!("could not read settings");
+                        };
+                        let backend = snapshot
+                            .settings
+                            .backends
+                            .iter()
+                            .find(|b| b.serves(CodingBackend::Acp, Some(&agent)))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("configure {agent} first: backend configure acp")
+                            })?;
+                        let status = tokio::process::Command::from(
+                            a206_runtime::backends::login_command(&root, backend)?,
+                        )
+                        .status()
+                        .await?;
+                        anyhow::ensure!(status.success(), "the agent's sign-in ended with {status}");
+                        println!("{agent} sign-in finished");
+                        return Ok(());
                     }
                     Action::Skills { command } => match command {
                         SkillAction::List { project } => {

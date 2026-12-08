@@ -877,6 +877,66 @@ impl Gateway {
             }
         }
     }
+    /// Put a thread on `backend` (and ACP agent `agent`) with these grants.
+    fn set_backend(
+        &self,
+        id: Id,
+        backend: CodingBackend,
+        agent: Option<String>,
+        capabilities: BTreeSet<Capability>,
+    ) -> Result<Reply> {
+        let mut store = self.lock()?;
+        let thread = store.thread(id)?;
+        check(
+            thread.state != RunState::Running,
+            GatewayError::Conflict("stop the run before changing backend permissions"),
+        )?;
+        check(
+            thread.parent.is_none(),
+            GatewayError::Denied("delegated threads cannot change backend grants"),
+        )?;
+        check(
+            capabilities.iter().all(|c| backend.grantable().contains(c))
+                && capabilities.is_subset(&thread.mode.ceiling()),
+            GatewayError::Denied("backend capability is unavailable in this mode"),
+        )?;
+        check(
+            !capabilities.contains(&Capability::WriteWorkspace)
+                || capabilities.contains(&Capability::ReadWorkspace),
+            GatewayError::Invalid("write access also requires read access"),
+        )?;
+        check(
+            !capabilities.contains(&Capability::GitWrite)
+                || capabilities.contains(&Capability::GitRead),
+            GatewayError::Invalid("staging and committing in git also require reading it"),
+        )?;
+        // Only the network reaches beyond the project.
+        check(
+            capabilities.iter().all(|c| *c == Capability::Network) || thread.project.is_some(),
+            GatewayError::Invalid("associate a project before granting workspace tools"),
+        )?;
+        if backend != CodingBackend::Native {
+            check(
+                store
+                    .state
+                    .settings
+                    .backends
+                    .iter()
+                    .any(|b| b.serves(backend, agent.as_deref())),
+                GatewayError::Invalid("configure the coding backend in Connections first"),
+            )?;
+        }
+        let thread = store.thread_mut(id)?;
+        thread.backend = backend;
+        thread.acp_agent = agent;
+        thread.backend_activity = None;
+        thread.grant.capabilities = capabilities;
+        store.persist(Some(EventKind::ThreadChanged { id }))?;
+        drop(store);
+        self.policy_changed();
+        self.grants_changed()?;
+        Ok(Reply::Ok)
+    }
     fn save_settings(&self, mut settings: Box<Settings>) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         messengers::validate(&settings.messengers)?;
@@ -886,7 +946,10 @@ impl Gateway {
         for backend in &settings.backends {
             crate::backends::validate_config(backend)?;
             check(
-                backend_kinds.insert(backend.kind.label()),
+                backend_kinds.insert((
+                    backend.kind.label(),
+                    backend.agent.as_ref().map(|agent| agent.id.as_str()),
+                )),
                 GatewayError::Invalid("duplicate coding backend configuration"),
             )?;
         }
@@ -977,10 +1040,14 @@ impl Gateway {
                 .settings
                 .backends
                 .iter()
-                .find(|b| b.kind == thread.backend);
+                .find(|b| b.serves(thread.backend, thread.acp_agent.as_deref()));
             // A runtime given program directories holds the old mounts.
             let backend_changed = thread.backend != CodingBackend::Native
-                && (settings.backends.iter().find(|b| b.kind == thread.backend) != current
+                && (settings
+                    .backends
+                    .iter()
+                    .find(|b| b.serves(thread.backend, thread.acp_agent.as_deref()))
+                    != current
                     || (programs_changed && holds_programs(current, &thread.grant)));
             if (provider_changed || backend_changed)
                 && let Some(token) = running.get(&thread.id)
@@ -1064,7 +1131,7 @@ impl Gateway {
                 && text.len() <= 128 * 1024,
             GatewayError::Invalid("message must be 1–131072 bytes"),
         )?;
-        let (token, config, thread, prompt, info, backend, programs, workspace, root) = {
+        let (token, selection, thread, prompt, backend, programs, workspace, root) = {
             let mut store = self.lock()?;
             // Admit the message only with room for it and for the
             // run's first round, which applies the same bound, so an
@@ -1092,8 +1159,16 @@ impl Gateway {
                 current.state != RunState::Running,
                 GatewayError::Conflict("thread is already running"),
             )?;
-            let (config, info) = native_model(&store.state, current)?;
-            if !images.is_empty() {
+            // An ACP agent runs under its own sign-in on a model it
+            // chooses; everything else runs on a selected provider model.
+            let selection = if current.backend == CodingBackend::Acp {
+                None
+            } else {
+                Some(native_model(&store.state, current)?)
+            };
+            if !images.is_empty()
+                && let Some((_, info)) = &selection
+            {
                 // An unreported capability is left to the provider,
                 // whose refusal reaches the client.
                 check(
@@ -1112,19 +1187,27 @@ impl Gateway {
                 .map(|p| p.prompt.clone())
                 .ok_or(GatewayError::Invalid("mode prompt missing"))?;
             let prompt = with_profile(prompt, current);
-            let backend = if current.backend == CodingBackend::Native {
-                None
-            } else {
-                let backend = store
-                    .state
-                    .settings
-                    .backends
-                    .iter()
-                    .find(|b| b.kind == current.backend)
-                    .cloned()
-                    .ok_or(GatewayError::Invalid("coding backend is not configured"))?;
-                crate::backends::validate_selection(&config, current, &backend)?;
-                Some(backend)
+            let backend = match (&selection, current.backend) {
+                (_, CodingBackend::Native) => None,
+                (None, _) => Some(
+                    crate::backends::validate_acp_selection(
+                        &store.state.settings.backends,
+                        current,
+                    )?
+                    .clone(),
+                ),
+                (Some((config, _)), _) => {
+                    let backend = store
+                        .state
+                        .settings
+                        .backends
+                        .iter()
+                        .find(|b| b.serves(current.backend, current.acp_agent.as_deref()))
+                        .cloned()
+                        .ok_or(GatewayError::Invalid("coding backend is not configured"))?;
+                    crate::backends::validate_selection(config, current, &backend)?;
+                    Some(backend)
+                }
             };
             let programs = match &backend {
                 Some(backend) if backend.program_directories => {
@@ -1214,10 +1297,15 @@ impl Gateway {
                 return Err(error);
             }
             (
-                token, config, copy, prompt, info, backend, programs, workspace, root,
+                token, selection, copy, prompt, backend, programs, workspace, root,
             )
         };
         let Some(backend) = backend else {
+            // Invariant: only an ACP agent runs without a selected model,
+            // and it always has a backend.
+            let Some((config, info)) = selection else {
+                unreachable!("a native run always has a provider selection");
+            };
             let ended = self
                 .native_run(&run::Native {
                     thread: id,
@@ -1263,10 +1351,18 @@ impl Gateway {
             // removed since it was attached is reported, not sent.
             let images = match crate::backends::answered(&thread) {
                 Some(message) if !message.images.is_empty() => {
-                    let (images, message, info) =
-                        (self.images.clone(), message.clone(), info.clone());
-                    tokio::task::spawn_blocking(move || {
-                        crate::provider::ImageData::load_message(&images, &message, &info)
+                    let (images, message, info) = (
+                        self.images.clone(),
+                        message.clone(),
+                        selection.as_ref().map(|(_, info)| info.clone()),
+                    );
+                    tokio::task::spawn_blocking(move || match &info {
+                        Some(info) => {
+                            crate::provider::ImageData::load_message(&images, &message, info)
+                        }
+                        // An ACP agent reports image support itself; the
+                        // ACP client leaves them out when it does not.
+                        None => crate::provider::ImageData::load_any(&images, &message),
                     })
                     .await??
                 }
@@ -1274,10 +1370,15 @@ impl Gateway {
             };
             Ok::<_, GatewayError>(
                 crate::backends::complete(crate::backends::Run {
-                    config: &config,
+                    selection: selection.as_ref().map(|(config, info)| {
+                        crate::backends::Selection {
+                            config,
+                            info,
+                            dispatched: dispatched.clone(),
+                        }
+                    }),
                     thread: &thread,
                     prompt: &prompt,
-                    info: &info,
                     images: &images,
                     backend: &backend,
                     workspace: workspace.as_deref(),
@@ -1285,7 +1386,6 @@ impl Gateway {
                     programs: &programs,
                     progress: sender,
                     cancel: token.clone(),
-                    dispatched: dispatched.clone(),
                 })
                 .await?,
             )
@@ -1331,7 +1431,12 @@ impl Gateway {
         // A backend reports one total for its whole run; a run that
         // ended without one counts once if it reached the provider.
         match &result {
-            Some(Ok((_, usage))) => thread.usage_total.record(config.id, usage),
+            Some(Ok((_, usage))) => match &selection {
+                Some((config, _)) => thread.usage_total.record(config.id, usage),
+                // An ACP agent bills its own account; what it reports is
+                // not an Agent 206 provider's cost.
+                None => thread.usage_total.record_incomplete(),
+            },
             _ if dispatched.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
                 thread.usage_total.record_incomplete()
             }
@@ -1636,58 +1741,17 @@ impl Gateway {
                 backend,
                 capabilities,
             } => {
-                let mut store = self.lock()?;
-                let thread = store.thread(id)?;
                 check(
-                    thread.state != RunState::Running,
-                    GatewayError::Conflict("stop the run before changing backend permissions"),
+                    backend != CodingBackend::Acp,
+                    GatewayError::Invalid("choose which ACP agent the conversation runs"),
                 )?;
-                check(
-                    thread.parent.is_none(),
-                    GatewayError::Denied("delegated threads cannot change backend grants"),
-                )?;
-                check(
-                    capabilities.iter().all(|c| backend.grantable().contains(c))
-                        && capabilities.is_subset(&thread.mode.ceiling()),
-                    GatewayError::Denied("backend capability is unavailable in this mode"),
-                )?;
-                check(
-                    !capabilities.contains(&Capability::WriteWorkspace)
-                        || capabilities.contains(&Capability::ReadWorkspace),
-                    GatewayError::Invalid("write access also requires read access"),
-                )?;
-                check(
-                    !capabilities.contains(&Capability::GitWrite)
-                        || capabilities.contains(&Capability::GitRead),
-                    GatewayError::Invalid("staging and committing in git also require reading it"),
-                )?;
-                // Only the network reaches beyond the project.
-                check(
-                    capabilities.iter().all(|c| *c == Capability::Network)
-                        || thread.project.is_some(),
-                    GatewayError::Invalid("associate a project before granting workspace tools"),
-                )?;
-                if backend != CodingBackend::Native {
-                    check(
-                        store
-                            .state
-                            .settings
-                            .backends
-                            .iter()
-                            .any(|b| b.kind == backend),
-                        GatewayError::Invalid("configure the coding backend in Connections first"),
-                    )?;
-                }
-                let thread = store.thread_mut(id)?;
-                thread.backend = backend;
-                thread.backend_activity = None;
-                thread.grant.capabilities = capabilities;
-                store.persist(Some(EventKind::ThreadChanged { id }))?;
-                drop(store);
-                self.policy_changed();
-                self.grants_changed()?;
-                Ok(Reply::Ok)
+                self.set_backend(id, backend, None, capabilities)
             }
+            Command::SetAcpAgent {
+                thread: id,
+                agent,
+                capabilities,
+            } => self.set_backend(id, CodingBackend::Acp, Some(agent), capabilities),
             Command::Send {
                 thread,
                 text,
