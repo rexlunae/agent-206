@@ -431,8 +431,8 @@ pub(crate) mod tests {
         (dom, history)
     }
 
-    /// The app at `path`, showing `snapshot` as if the gateway had sent it.
-    fn app_showing(path: &str, snapshot: a206_core::Snapshot) -> String {
+    /// The app at `path`, with `snapshot` as if the gateway had sent it.
+    fn app_with(path: &str, snapshot: a206_core::Snapshot) -> VirtualDom {
         configured();
         let mut dom = VirtualDom::new(crate::App);
         dom.provide_root_context(
@@ -440,7 +440,58 @@ pub(crate) mod tests {
         );
         dom.provide_root_context(crate::Preloaded(snapshot));
         dom.rebuild_in_place();
-        dioxus_ssr::render(&dom)
+        dom
+    }
+
+    /// What the app at `path` shows of `snapshot`.
+    fn app_showing(path: &str, snapshot: a206_core::Snapshot) -> String {
+        dioxus_ssr::render(&app_with(path, snapshot))
+    }
+
+    #[test]
+    fn details_open_when_asked_for_and_a_closed_section_holds_nothing() {
+        let thread = a206_core::Thread::new("Details".to_string(), a206_core::Mode::Chat);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread.clone()];
+        let mut dom = app_with(&format!("/conversations/{}", thread.id), snapshot);
+        let pane = "id=\"conversation-details\"";
+        assert!(!dioxus_ssr::render(&dom).contains(pane));
+
+        let crate::conversation::Details {
+            mut open,
+            mut expanded,
+        } = crate::state::provided(&dom).expect("the shell provides the details pane's state");
+        let mut shown = |change: &mut dyn FnMut()| {
+            dom.in_scope(dioxus::core::ScopeId::ROOT, change);
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+            dioxus_ssr::render(&dom)
+        };
+        // What each section other than the first holds once it is open.
+        let inside = [
+            "Compact earlier messages",
+            "Manage connections",
+            "Save limits",
+            "Subagent models",
+        ];
+        let html = shown(&mut || open.set(true));
+        assert!(html.contains(pane), "{html}");
+        // Usage starts open. Every other section is named and holds nothing.
+        assert!(html.contains("Nothing reported yet"), "{html}");
+        for title in ["Context", "Engine and grants", "Run limits", "Delegation"] {
+            assert!(html.contains(title), "{title} is missing: {html}");
+        }
+        for text in inside {
+            assert!(
+                !html.contains(text),
+                "a closed section holds {text}: {html}"
+            );
+        }
+        let html = shown(&mut || expanded.set(true));
+        for text in inside {
+            assert!(html.contains(text), "no open section holds {text}: {html}");
+        }
+        let html = shown(&mut || open.set(false));
+        assert!(!html.contains(pane), "{html}");
     }
 
     #[test]
@@ -776,6 +827,12 @@ pub(crate) mod tests {
         let state = loaded_state(fixture.snapshot.clone());
         use_context_provider(|| state);
         use_context_provider(crate::conversation::Drafts::new);
+        // Every details section starts open, so a test reads what is inside.
+        let details = crate::conversation::Details {
+            open: use_signal(|| false),
+            expanded: use_signal(|| true),
+        };
+        use_context_provider(|| details);
         rsx! { Chat { id: fixture.id, split: fixture.split, message: fixture.message } }
     }
 

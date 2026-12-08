@@ -43,8 +43,8 @@ fn use_state_provider() -> State {
     };
     use_context_provider(|| state);
     use_context_provider(conversation::Drafts::new);
-    let details = use_signal(|| false);
-    use_context_provider(|| conversation::DetailsOpen(details));
+    let details = conversation::Details::use_new();
+    use_context_provider(|| details);
     state
 }
 

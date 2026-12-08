@@ -21,16 +21,28 @@ mod typing_tests;
 pub(crate) use list::{Area, Start};
 pub(crate) use messages::run_status;
 
-/// Whether the details pane beside a single conversation is open. The shell
-/// provides it, so the choice lasts across conversations and pages.
+/// The details pane beside a single conversation. The shell provides it, so
+/// the choices last across conversations and pages.
 #[derive(Clone, Copy)]
-pub(crate) struct DetailsOpen(pub(crate) Signal<bool>);
-impl DetailsOpen {
-    /// The shell's choice, or one of this component's own where no shell
-    /// provides it.
-    fn use_shared() -> Signal<bool> {
-        let own = use_signal(|| false);
-        try_use_context::<Self>().map_or(own, |shared| shared.0)
+pub(crate) struct Details {
+    /// Whether the pane is open.
+    pub(crate) open: Signal<bool>,
+    /// Whether every section starts open, here and in the composer's popover.
+    pub(crate) expanded: Signal<bool>,
+}
+impl Details {
+    /// A pane that starts closed, with its sections closed.
+    pub(crate) fn use_new() -> Self {
+        Self {
+            open: use_signal(|| false),
+            expanded: use_signal(|| false),
+        }
+    }
+    /// The shell's choices, or this component's own where no shell provides
+    /// them.
+    fn use_shared() -> Self {
+        let own = Self::use_new();
+        try_use_context::<Self>().unwrap_or(own)
     }
 }
 
@@ -171,7 +183,7 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
         return rsx! { MissingConversation {} };
     };
     let missing = *missing;
-    let details = DetailsOpen::use_shared();
+    let details = Details::use_shared().open;
     let shown_ids: Vec<Uuid> = shown.iter().map(|t| t.id).collect();
     let titles: Vec<(Uuid, String)> = shown.iter().map(|t| (t.id, t.title.clone())).collect();
     rsx! { section { class: "a206-chat-view",
@@ -192,7 +204,7 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
             if !shown.is_empty() {
                 SideBySide { first: thread, target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
             } else if details() {
-                Split { key: "inspector:{thread.id}", label: name!("Conversation and details"), default_value: 68.0, min: 40.0, max: 85.0,
+                Split { key: "inspector:{thread.id}", label: name!("Conversation and details"), default_value: 66.0, min: 40.0, max: 85.0,
                     primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
                     secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
                 }

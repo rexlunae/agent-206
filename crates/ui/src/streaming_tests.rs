@@ -139,13 +139,17 @@ fn running() -> Running {
         (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
     assert!(settled, "the app never stops rendering");
     let state = crate::state::provided::<State>(&dom).expect("the shell provides the app's state");
-    // The details pane is closed until asked for. Open it, so what it shows
-    // is on screen while the reply streams.
-    let details = crate::state::provided::<crate::conversation::DetailsOpen>(&dom)
+    // The details pane and its sections are closed until asked for. Open them
+    // all, so everything they show is on screen while the reply streams.
+    let details = crate::state::provided::<crate::conversation::Details>(&dom)
         .expect("the shell provides the details pane's state");
     dom.in_scope(ScopeId::ROOT, || {
-        let mut open = details.0;
+        let crate::conversation::Details {
+            mut open,
+            mut expanded,
+        } = details;
         open.set(true);
+        expanded.set(true);
     });
     let settled =
         (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
@@ -236,11 +240,16 @@ fn a_reply_streaming_into_the_open_conversation_renders_its_message_alone() {
         "UsageWidgets",
         "DetailsPopover",
         "Inspector",
-        "ThreadFacts",
+        "Sections",
+        "Section",
+        "Overview",
+        "Usage",
+        "ContextWindow",
         "ContextControls",
         "BackendControls",
         "BackendGrant",
         "SubagentModel",
+        "Delegation",
         "Subagents",
         "RunBudgets",
         "ToolPermissions",

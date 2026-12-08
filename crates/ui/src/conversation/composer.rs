@@ -331,19 +331,12 @@ fn RunSettings(thread: Thread, running: bool) -> Element {
     }
 }
 
-/// What the composer's usage widgets open: the inspector parts split view
-/// still needs, since it has no inspector.
+/// What the composer's usage widgets open: the conversation's details, for
+/// split view, which has no details pane.
 #[component]
 fn DetailsPopover(id: Id, thread: Thread) -> Element {
-    let thread_id = thread.id;
     rsx! { Popover { id, class: "a206-chat-popover", title: rsx! { "Conversation details" },
-        inspector::ThreadFacts { thread: thread.clone() }
-        inspector::ContextControls { thread: thread.clone() }
-        inspector::BackendControls { thread: thread.clone() }
-        if thread.backend == CodingBackend::Native {
-            crate::budgets::RunBudgets { key: "{thread_id}", thread: thread_id }
-        }
-        crate::subagents::Subagents { thread: thread_id }
+        inspector::Sections { thread }
     } }
 }
 

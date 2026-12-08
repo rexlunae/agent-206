@@ -85,6 +85,17 @@ fn snapshot() -> (Snapshot, Uuid) {
         call
     })
     .collect();
+    // Usage the details pane lists, beside figures no provider reported.
+    let last = a206_core::Usage {
+        input_tokens: Some(18_420),
+        output_tokens: Some(612),
+        cost: None,
+    };
+    chat.usage = Some(last.clone());
+    chat.run_usage = Some(last);
+    chat.usage_total.reports = 3;
+    chat.usage_total.input_tokens.sum = 41_250;
+    chat.usage_total.output_tokens.sum = 1_930;
     let mut child = Thread::new("Delegated check".to_string(), Mode::Chat);
     child.parent = Some(chat.id);
     let id = chat.id;
@@ -116,21 +127,35 @@ fn Root() -> Element {
     }
 }
 
-/// The page at `path`. `details` opens the details pane beside a
-/// conversation, which is closed until asked for.
-fn render(path: &str, page: Page, details: bool) -> String {
+/// How much of a conversation's details a page shows. They are closed until
+/// asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Details {
+    Closed,
+    /// The pane, with its sections as they start.
+    Pane,
+    /// The pane with every section open.
+    Sections,
+}
+
+/// The page at `path`, showing as much of a conversation's `details`.
+fn render(path: &str, page: Page, details: Details) -> String {
     crate::route::tests::configured();
     let mut dom = VirtualDom::new(Root);
     dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     dom.provide_root_context(page);
     dom.rebuild_in_place();
-    if details
-        && let Some(details) = crate::state::provided::<crate::conversation::DetailsOpen>(&dom)
+    if details != Details::Closed
+        && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
     {
         dom.in_scope(ScopeId::ROOT, || {
-            let mut open = details.0;
+            let crate::conversation::Details {
+                mut open,
+                mut expanded,
+            } = shared;
             open.set(true);
+            expanded.set(details == Details::Sections);
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
@@ -277,8 +302,8 @@ fn every_page_is_readable_in_light_and_dark() {
                     theme,
                     design: Design::Helix,
                 },
-                // Measured open, so the pane's text is checked as well.
-                true,
+                // Measured open, so the text of every section is checked.
+                Details::Sections,
             );
             let name = format!("{}-{scheme}", path.trim_matches('/').replace('/', "-"));
             let result = measure(&chrome, &document(&body), &dir, &name);
@@ -326,7 +351,7 @@ fn every_design_is_readable_in_light_and_dark() {
                         theme,
                         design: *design,
                     },
-                    true,
+                    Details::Sections,
                 );
                 let name = format!(
                     "{}-{}-{scheme}",
@@ -380,12 +405,13 @@ fn capture_every_page() {
         "/conversations/{chat}?split={}",
         snapshot.threads[1].id
     ));
-    // The open conversation is captured again with its details pane open.
+    // The open conversation is captured again with its details pane open,
+    // and once more with every section of it open.
     let open = format!("/conversations/{chat}");
     let pages = paths
         .iter()
-        .map(|path| (path, false))
-        .chain([(&open, true)]);
+        .map(|path| (path, Details::Closed))
+        .chain([(&open, Details::Pane), (&open, Details::Sections)]);
     for (path, details) in pages {
         for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
             let body = render(
@@ -404,10 +430,10 @@ fn capture_every_page() {
                     .replace(&snapshot.threads[1].id.to_string(), "empty")
                     .replace(['/', '?', '='], "-"),
             };
-            let name = if details {
-                format!("{name}-details")
-            } else {
-                name
+            let name = match details {
+                Details::Closed => name,
+                Details::Pane => format!("{name}-details"),
+                Details::Sections => format!("{name}-details-open"),
             };
             std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();
         }
