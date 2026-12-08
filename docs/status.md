@@ -89,7 +89,9 @@ state in color (green while it answers), which opens the Gateway page. It lists
 no conversations, so it never grows, and it collapses to an icon rail, which is
 how it starts beside the Chat and Settings areas' own lists; each of the two
 widths is remembered. New chat and Search are above the conversation list, whose rows are one line each with a state badge. There is no application-wide top bar or status bar: each view has
-one title bar with Back/Forward, its name and its own actions. Settings is an area
+one header, tinted with the theme's accent, with its icon, its name and its own
+actions; there are no browser-style Back/Forward buttons. Home opens with the
+theme's feature surface (a summary, New chat, Continue setup, Open a project). Settings is an area
 of its own: a pane lists its pages (General; Connections, Messengers and Joshua;
 Commands & git and Security) beside the one that is open, and the sidebar marks
 Settings as the current section. Gateway opens from the sidebar's footer and from
@@ -97,6 +99,12 @@ General. Agents (`/agents`, formerly Agent modes under Settings) is a page of it
 own with a tab each for profiles, teams and mode prompts. Pages list what exists;
 adding to a list (a provider, a search service, a program directory, a git
 credential) is a form in a dialog, and the provider library opens in one.
+Starting a Joshua model is a dialog that closes only once the gateway started
+it. On Security, creating the vault, adding an authenticator and pairing the
+gateway are steps of one dialog, and confirming it is you before a change, an
+authenticator code at unlock and removing two-factor open in dialogs of their
+own; unlocking stays on the card. Inside a dialog (Get started, adding a
+provider) the vault's flows stay where they are instead of opening another.
 Occasional, multi-step tasks are dialogs over the page they are opened from, not
 menu entries (`tasks.rs`). Get started opens by itself once per run when a
 connected gateway has no model provider, and from Home's setup banner, General

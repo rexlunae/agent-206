@@ -9,10 +9,11 @@ use crate::{
     conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
     imports::Imports,
     inbox::Inbox,
+    joshua::Joshua,
     memory::Memory,
     messengers::Messengers,
     operations::Work,
-    pages::{Documents, Downloads, Extensions, Joshua, Overview as Workspace, Projects, Security},
+    pages::{Documents, Downloads, Extensions, Overview as Workspace, Projects, Security},
     running::Running,
     schedules::Schedules,
     settings::{Appearance, Prompts, Providers, Tools},
@@ -842,6 +843,56 @@ pub(crate) mod tests {
         assert!(html.contains("What import leaves out"), "{html}");
     }
 
+    /// A snapshot with a model provider, so setup does not open by itself.
+    fn set_up() -> a206_core::Snapshot {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id: Uuid::new_v4(),
+            label: "Local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        snapshot
+    }
+
+    #[test]
+    fn joshua_starts_a_model_from_a_dialog() {
+        let mut app = Live::page(set_up(), || rsx! { crate::joshua::Joshua {} });
+        let html = app.html();
+        assert!(html.contains(">Joshua</h1>"), "{html}");
+        assert!(html.contains("Start a model…"), "{html}");
+        assert!(!html.contains("Model filename in ~/models"), "{html}");
+        app.click("fc-btn fc-btn--primary");
+        app.settle();
+        let html = app.html();
+        assert!(html.contains(">Start a model</h2>"), "{html}");
+        for field in [
+            "Model filename in ~/models",
+            "API port",
+            "Connection name",
+            "SSH endpoint",
+        ] {
+            assert!(html.contains(field), "{field}: {html}");
+        }
+        assert!(html.contains("Start Joshua"), "{html}");
+    }
+
+    #[test]
+    fn pages_have_a_header_without_back_or_forward_buttons() {
+        for path in ["/", "/connections", "/security", "/joshua"] {
+            let mut app = Live::app(path, set_up());
+            app.settle();
+            let html = app.html();
+            assert_eq!(html.matches("<h1 ").count(), 1, "{path}: {html}");
+            assert!(
+                !html.contains("Go back") && !html.contains("Go forward"),
+                "{path}: {html}"
+            );
+            assert!(!html.contains("fc-page__nav"), "{path}: {html}");
+        }
+    }
+
     #[test]
     fn shared_router_renders_initial_page_and_back_forward_history() {
         let (mut dom, history) = app_at("/connections");
@@ -973,15 +1024,7 @@ pub(crate) mod tests {
         let mut fresh = Live::app("/", crate::empty_snapshot());
         fresh.settle();
         assert!(setup_open(&fresh.html()), "{}", fresh.html());
-        let mut snapshot = crate::empty_snapshot();
-        snapshot.settings.providers.push(a206_core::ProviderConfig {
-            id: Uuid::new_v4(),
-            label: "Local".into(),
-            base_url: "http://127.0.0.1:11434".into(),
-            credential: None,
-            api: Default::default(),
-        });
-        let mut set_up = Live::app("/", snapshot);
+        let mut set_up = Live::app("/", set_up());
         set_up.settle();
         assert!(!setup_open(&set_up.html()), "{}", set_up.html());
     }
@@ -989,15 +1032,7 @@ pub(crate) mod tests {
     #[test]
     fn setup_waits_for_the_gateway_and_stays_closed_once_dismissed() {
         let setup_open = |html: &str| html.contains("aria-label=\"Setup steps\"");
-        let mut snapshot = crate::empty_snapshot();
-        snapshot.settings.providers.push(a206_core::ProviderConfig {
-            id: Uuid::new_v4(),
-            label: "Local".into(),
-            base_url: "http://127.0.0.1:11434".into(),
-            credential: None,
-            api: Default::default(),
-        });
-        let mut app = Live::app("/", snapshot);
+        let mut app = Live::app("/", set_up());
         app.settle();
         let state = crate::state::provided::<crate::State>(&app.dom).expect("the shell's state");
         let tasks =

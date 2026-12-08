@@ -102,6 +102,7 @@ pub(super) fn VaultPanel(
     allow_totp_removal: bool,
     #[props(default)] provider: Option<ProviderKey>,
     #[props(default)] onsaved: Option<EventHandler<String>>,
+    #[props(default)] flows_in_dialog: bool,
 ) -> Element {
     let panel = use_panel(&target, allow_totp_removal);
     // Reads only through `peek`, so this runs once, after the first render.
@@ -121,15 +122,47 @@ pub(super) fn VaultPanel(
     });
     let status = (panel.status)();
     let unlocked = status.as_ref().is_some_and(|s| s.unlocked);
+    // Setting the vault up, step by step, in a dialog of its own.
+    let mut setting_up = use_signal(|| false);
+    let flow = (panel.flow)();
+    let in_dialog = flows_in_dialog && (setting_up() || flow != Flow::Idle);
+    let close = move |_| {
+        // The broker answers before anything else happens on this panel.
+        if (panel.busy)() {
+            return;
+        }
+        forms.clear();
+        if *panel.flow.peek() != Flow::Idle {
+            panel.cancel();
+        }
+        setting_up.set(false);
+    };
     rsx! {
         Card { variant: CardVariant::Feature,
             CardHeader { CardTitle { "Vault" } StatusBadge { status: status.clone() } }
             CardBody {
                 VaultState { panel, forms }
-                PanelNotices { panel }
-                FlowFields { panel, forms }
+                if !in_dialog { PanelNotices { panel } }
+                if !flows_in_dialog {
+                    FlowFields { panel, forms }
+                } else if !in_dialog && offered(panel).unlock {
+                    SecretField { label: "Vault password", value: forms.password, autocomplete: "current-password" }
+                }
             }
-            CardFooter { FlowActions { panel, forms } }
+            CardFooter {
+                if flows_in_dialog {
+                    CardActions { panel, forms, onsetup: move |_| { forms.clear(); setting_up.set(true); } }
+                } else {
+                    FlowActions { panel, forms }
+                }
+            }
+        }
+        if in_dialog {
+            if setting_up() {
+                VaultSetup { panel, forms, onclose: close }
+            } else {
+                FlowDialog { panel, forms, onclose: close }
+            }
         }
         if (panel.flow)() == Flow::Idle {
             AgentAccessControl {
@@ -361,12 +394,7 @@ fn FlowFields(panel: Panel, forms: Forms) -> Element {
 /// The actions of the flow in progress.
 #[component]
 fn FlowActions(panel: Panel, forms: Forms) -> Element {
-    let Forms {
-        password,
-        confirm,
-        code,
-        mut mismatch,
-    } = forms;
+    let Forms { password, code, .. } = forms;
     let busy = (panel.busy)();
     let availability = availability(panel);
     let offer = offered(panel);
@@ -409,24 +437,7 @@ fn FlowActions(panel: Panel, forms: Forms) -> Element {
             {cancel}
         },
         Flow::Idle => rsx! {
-            if offer.create {
-                Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
-                    onclick: move |_| {
-                        let (first, second) = (take(password), take(confirm));
-                        if first.is_empty() {
-                            mismatch.set(Some("Enter a password."));
-                        } else if first != second {
-                            mismatch.set(Some("The passwords do not match."));
-                        } else {
-                            panel.unlock(WireSecret::new(first), None, true);
-                        }
-                    },
-                    "Create vault" }
-            }
-            if offer.unlock {
-                Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
-                    onclick: move |_| panel.unlock(WireSecret::new(take(password)), None, false), "Unlock vault" }
-            }
+            OpenVault { panel, forms }
             if offer.pair {
                 Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| panel.start(Task::Pair), "Pair gateway" }
             }
@@ -442,6 +453,196 @@ fn FlowActions(panel: Panel, forms: Forms) -> Element {
             Button { variant: ButtonVariant::Ghost, availability, onclick: move |_| panel.check(), "Check again" }
         },
     }
+}
+
+/// Create the vault from the two password fields, or unlock it, whichever
+/// the broker offers.
+#[component]
+fn OpenVault(panel: Panel, forms: Forms) -> Element {
+    let Forms {
+        password,
+        confirm,
+        mut mismatch,
+        ..
+    } = forms;
+    let offer = offered(panel);
+    let busy = (panel.busy)();
+    rsx! {
+        if offer.create {
+            Button { variant: ButtonVariant::Primary, availability: availability(panel), busy,
+                onclick: move |_| {
+                    let (first, second) = (take(password), take(confirm));
+                    if first.is_empty() {
+                        mismatch.set(Some("Enter a password."));
+                    } else if first != second {
+                        mismatch.set(Some("The passwords do not match."));
+                    } else {
+                        panel.unlock(WireSecret::new(first), None, true);
+                    }
+                },
+                "Create vault" }
+        }
+        if offer.unlock {
+            Button { variant: ButtonVariant::Primary, availability: availability(panel), busy,
+                onclick: move |_| panel.unlock(WireSecret::new(take(password)), None, false), "Unlock vault" }
+        }
+    }
+}
+
+/// The card's actions when its flows open in dialogs: setting the vault up
+/// opens its steps; unlocking stays on the card.
+#[component]
+fn CardActions(panel: Panel, forms: Forms, onsetup: EventHandler<()>) -> Element {
+    let availability = availability(panel);
+    let offer = offered(panel);
+    let busy = (panel.busy)();
+    let password = forms.password;
+    rsx! {
+        if offer.create {
+            Button { variant: ButtonVariant::Primary, availability: availability.clone(), aria_haspopup: "dialog", onclick: move |_| onsetup.call(()), "Create vault…" }
+        }
+        if offer.unlock {
+            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
+                onclick: move |_| panel.unlock(WireSecret::new(take(password)), None, false), "Unlock vault" }
+        }
+        if offer.enroll {
+            Button { variant: ButtonVariant::Secondary, availability: availability.clone(), aria_haspopup: "dialog", onclick: move |_| onsetup.call(()), "Set up two-factor…" }
+        }
+        if offer.pair {
+            Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| panel.start(Task::Pair), "Pair gateway" }
+        }
+        if offer.remove_totp && !(panel.key_editor)() && (panel.destination_editor)().is_none() && (panel.policy_editor)().is_none() && (panel.delete_credential)().is_none() {
+            Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| { forms.clear(); panel.request_totp_removal(); }, "Remove two-factor…" }
+        }
+        if offer.lock {
+            Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| panel.lock(), "Lock vault" }
+        }
+        Button { variant: ButtonVariant::Ghost, availability, onclick: move |_| panel.check(), "Check again" }
+    }
+}
+
+/// The parts of setting up a vault, in order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SetupPart {
+    Vault,
+    Authenticator,
+    Pairing,
+    Done,
+}
+impl SetupPart {
+    const STEPS: [Self; 3] = [Self::Vault, Self::Authenticator, Self::Pairing];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Vault => "Create the vault",
+            Self::Authenticator => "Add an authenticator",
+            Self::Pairing => "Pair the gateway",
+            Self::Done => "Ready",
+        }
+    }
+    /// The first part `status` has not finished.
+    fn of(status: Option<&BrokerStatus>) -> Self {
+        match status {
+            Some(s) if s.exists && s.unlocked && s.totp_enrolled == Some(true) => {
+                if s.gateway_paired == Some(true) {
+                    Self::Done
+                } else {
+                    Self::Pairing
+                }
+            }
+            Some(s) if s.exists && s.unlocked => Self::Authenticator,
+            _ => Self::Vault,
+        }
+    }
+    /// How this part stands while `at` is the part on screen.
+    fn state(self, at: Self) -> StepState {
+        if (self as u8) < (at as u8) {
+            StepState::Complete
+        } else {
+            StepState::Upcoming
+        }
+    }
+}
+
+/// Creating the vault, adding an authenticator and pairing the gateway, one
+/// step at a time. The step shown is the first the broker reports unfinished,
+/// so the dialog follows the vault however its state changes.
+#[component]
+fn VaultSetup(panel: Panel, forms: Forms, onclose: EventHandler<()>) -> Element {
+    let at = SetupPart::of((panel.status)().as_ref());
+    let flow = (panel.flow)();
+    let busy = (panel.busy)();
+    let availability = availability(panel);
+    rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), title: rsx! { "Set up the vault" }, size: DialogSize::Md, scrollable: true,
+        description: rsx! { "The vault keeps API keys and other credentials encrypted on the gateway host." },
+        footer: rsx! {
+            if flow != Flow::Idle {
+                FlowActions { panel, forms }
+            } else {
+                match at {
+                    SetupPart::Vault => rsx! {
+                        Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| onclose.call(()), "Cancel" }
+                        OpenVault { panel, forms }
+                    },
+                    SetupPart::Authenticator => rsx! {
+                        Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| onclose.call(()), "Not now" }
+                        Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy, onclick: move |_| panel.start(Task::Enroll), "Set up two-factor" }
+                    },
+                    SetupPart::Pairing => rsx! {
+                        Button { variant: ButtonVariant::Ghost, availability: availability.clone(), onclick: move |_| onclose.call(()), "Not now" }
+                        Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy, onclick: move |_| panel.start(Task::Pair), "Pair gateway" }
+                    },
+                    SetupPart::Done => rsx! {
+                        Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" }
+                    },
+                }
+            }
+        },
+        Stack {
+            Steps { label: name!("Vault setup steps"),
+                for part in SetupPart::STEPS {
+                    Step { key: "{part:?}", state: part.state(at), current: part == at, "{part.title()}" }
+                }
+            }
+            PanelNotices { panel }
+            if flow != Flow::Idle {
+                FlowFields { panel, forms }
+            } else {
+                match at {
+                    SetupPart::Vault => rsx! { FlowFields { panel, forms } },
+                    SetupPart::Authenticator => rsx! {
+                        p { "Add the vault to an authenticator app. Then unlocking it, and changes such as adding a key, also ask for the app's current code." }
+                    },
+                    SetupPart::Pairing => rsx! {
+                        p { "Pairing lets the running gateway use credentials while the vault is unlocked. Start the gateway first if it is stopped. Restarting it requires pairing again." }
+                    },
+                    SetupPart::Done => rsx! {
+                        Alert { tone: AlertTone::Success, title: rsx! { "Vault set up" }, "Encryption is active, an authenticator is enrolled, and the gateway holds a current pairing." }
+                    },
+                }
+            }
+        }
+    } }
+}
+
+/// A flow that started from the card, such as confirming it is you before a
+/// change, in its own dialog. It closes once the flow ends.
+#[component]
+fn FlowDialog(panel: Panel, forms: Forms, onclose: EventHandler<()>) -> Element {
+    let flow = (panel.flow)();
+    let title = match &flow {
+        Flow::StepUp(_) => "Confirm it is you",
+        Flow::UnlockCode => "Unlock the vault",
+        Flow::Confirm => "Add an authenticator",
+        Flow::RemoveTotp => "Remove two-factor",
+        Flow::Idle => "Vault",
+    };
+    rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), title: rsx! { "{title}" }, size: DialogSize::Md, scrollable: true,
+        footer: rsx! { FlowActions { panel, forms } },
+        Stack {
+            PanelNotices { panel }
+            FlowFields { panel, forms }
+        }
+    } }
 }
 
 /// Scoped to the removal confirmation so lock/disconnect unmounts its inputs.
@@ -478,6 +679,54 @@ mod tests {
             VirtualDom::new_with_props(|task: Task| rsx! { StepUpDetails { task } }, task);
         dom.rebuild_in_place();
         dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn vault_setup_shows_the_first_step_the_broker_reports_unfinished() {
+        let status = |exists, unlocked, totp, paired| BrokerStatus {
+            exists,
+            unlocked,
+            totp_enrolled: totp,
+            agent_access: None,
+            step_up_active: false,
+            gateway_paired: paired,
+        };
+        assert_eq!(SetupPart::of(None), SetupPart::Vault);
+        assert_eq!(
+            SetupPart::of(Some(&status(false, false, None, None))),
+            SetupPart::Vault
+        );
+        // A locked vault is unlocked first: what is in it is unknown until then.
+        assert_eq!(
+            SetupPart::of(Some(&status(true, false, None, None))),
+            SetupPart::Vault
+        );
+        assert_eq!(
+            SetupPart::of(Some(&status(true, true, Some(false), Some(true)))),
+            SetupPart::Authenticator
+        );
+        assert_eq!(
+            SetupPart::of(Some(&status(true, true, Some(true), None))),
+            SetupPart::Pairing
+        );
+        assert_eq!(
+            SetupPart::of(Some(&status(true, true, Some(true), Some(true)))),
+            SetupPart::Done
+        );
+        // The steps before the one shown are finished; at the end, all are.
+        assert_eq!(
+            SetupPart::Vault.state(SetupPart::Pairing),
+            StepState::Complete
+        );
+        assert_eq!(
+            SetupPart::Pairing.state(SetupPart::Pairing),
+            StepState::Upcoming
+        );
+        assert!(
+            SetupPart::STEPS
+                .iter()
+                .all(|part| part.state(SetupPart::Done) == StepState::Complete)
+        );
     }
 
     #[test]
