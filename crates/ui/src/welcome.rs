@@ -250,10 +250,7 @@ fn SetupFlow(
         CardBody { Sidebar {
             Steps { label: name!("Setup steps"), vertical: true,
                 for (index, step) in steps.iter().enumerate() {
-                    Step { key: "{step.title}", state: step_state(step.progress), current: index == shown,
-                        action: StepAction::Button(EventHandler::new(move |()| onchoose.call(index))),
-                        hint: (step.progress != Progress::Done).then(|| rsx! { "{step.progress.badge().0}" }),
-                        "{step.title}" }
+                    SetupStep { key: "{step.title}", step: step.clone(), index, current: index == shown, onchoose }
                 }
             }
             SidebarMain { if let Some(step) = current {
@@ -292,6 +289,18 @@ fn SetupFlow(
             } }
         } }
     } }
+}
+
+/// One step in the list. Its button keeps one handler for as long as the row
+/// lives, so the page re-rendering on every snapshot allocates none.
+#[component]
+fn SetupStep(step: Step, index: usize, current: bool, onchoose: EventHandler<usize>) -> Element {
+    let choose = use_callback(move |()| onchoose.call(index));
+    rsx! {
+        Step { state: step_state(step.progress), current, action: StepAction::Button(choose),
+            hint: (step.progress != Progress::Done).then(|| rsx! { "{step.progress.badge().0}" }),
+            "{step.title}" }
+    }
 }
 
 /// How a step's progress reads in the step list: only a finished step is complete,
