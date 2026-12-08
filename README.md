@@ -6,6 +6,8 @@ A new Rust workspace for the successor to RustyClaw: desktop-first control, a
 shared fc-dioxus UI, SSH transport, explicit authority, and bounded WASM extensions.
 This is a working development foundation, **not yet a feature-complete or
 security-equivalent RustyClaw replacement**. See the [implementation ledger](docs/status.md).
+What the system is meant to become is in the [specification](docs/spec/README.md), and
+how far the code is from it in [conformance](docs/spec/conformance.md).
 
 ![Agent 206 mark](crates/ui/assets/agent206.svg)
 
@@ -216,7 +218,7 @@ A206_TEST_BINARY="$PWD/dist/Agent206.app/Contents/MacOS/agent206" \
   cargo test -p agent206 --no-default-features --test smoke --locked
 ```
 
-Read [AGENTS.md](AGENTS.md), [architecture](docs/architecture.md),
+Read [AGENTS.md](AGENTS.md), the [specification](docs/spec/README.md), [architecture](docs/architecture.md),
 [plugin API](docs/plugin-api.md), [upstream evidence](docs/upstream.md), and
 [status](docs/status.md) before extending the system.
 

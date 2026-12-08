@@ -1,0 +1,32 @@
+# Design decisions
+
+Decisions that shape the spec. Each records the question, the answer, who made
+it and when. A requirement that depends on an open decision says so. Changing a
+decision needs Erica's agreement, recorded here with the date.
+
+| ID | Question | Decision | By, date |
+| --- | --- | --- | --- |
+| D-01 | What is an "agent"? | Persistent named agents with role, personality, function, ticket inbox and memory. Agent profiles, agent teams and per-conversation modes fold into the agent definition. | Erica, 2026-12-08 |
+| D-02 | Where do tickets live, given the literate-ai work queue? | Two systems kept apart. Gateway tickets route work between agents; the in-repo literate-ai queue stays the coding-process record. Tickets link queue items by ID; nothing is synced. | Erica, 2026-12-08 |
+| D-03 | What does a trigger do when it fires? | Either open/update a ticket or send a message to a conversation, chosen per trigger. | Erica, 2026-12-08 |
+| D-04 | Which agents may an agent hand tickets to? | *Open.* Drafted on the recommendation: only agents its definition's `routes` (and `reviewers`) list, plus the requester and the user. Alternatives: any agent in the project; only via a coordinator. | Pending |
+| D-05 | Should subagent delegation become child tickets? | Keep both. Subagents stay as helpers inside a run, untracked on the board; tickets are for handoffs that need an owner and history. | Erica, 2026-12-08 |
+| D-06 | Multiple gateways | One client must be able to control multiple gateways and backends, and gateways can send events to each other. | Erica, 2026-12-08 |
+| D-07 | What may one gateway do to another? | Open tickets for agents the receiving user lists as accepting from that paired gateway, and exchange events; remote events carry no authority. | Erica, 2026-12-08 |
+
+## Choices made while drafting
+
+These were not put to Erica as questions. Each is a reasonable default that a
+later decision can change.
+
+| Choice | Where | Reason |
+| --- | --- | --- |
+| Agents are defined per gateway and **staffed** on projects; grants live on the staffing | AGT-030 | Workspace capabilities mean something only for a project; one agent can serve several projects with different access |
+| Functions keep today's mode names and add **Coordinate** | AGT-010 | Least churn; a coordinator needs a function that reads and routes without editing |
+| Tickets have an `owner` and an `assignee` | TKT-001 | Review and questions to the user move who must act without moving who is responsible |
+| Ticket tools need no capability and default to Allow | AGT-012, TKT-060 | Routing and per-tool settings bound them; Ask on every handoff would stall autonomous work |
+| Messenger chats are conversations bound to an agent, not triggers | INT-070 | A chat is interactive; the agent opens tickets from it when work needs an owner |
+| `SOUL.md` and `IDENTITY.md` stop being instruction files and import as personality | AGT-024, RUN-061 | Identity belongs to an agent; a project file would give every agent the same voice |
+| Scheduled reply delivery becomes ticket **watchers** for ticket actions; send-message triggers keep their own destination | TKT-080, TRG-083 | A ticket's outcome is the natural thing to report |
+| Handoff loops stop after 16 handoffs; ticket-event chains after 4 steps | TKT-053, TRG-041 | Agents and triggers cannot ping-pong work forever |
+| Gateway-to-gateway transport is SSH with a peer role | FED-002 | Keeps the SSH-based protocol Erica chose (2026-10-16) |

@@ -1,0 +1,128 @@
+# Integrations
+
+Everything outside the gateway that agents work through. Each section states
+the contract; the feature documents linked give the current detail.
+
+## Model providers ([architecture.md](../architecture.md#provider-presets-and-optional-coding-backends))
+
+- **INT-001** The application MUST ship a library of provider presets (identity,
+  protocol, official endpoint, setup instructions) that enable nothing and grant
+  nothing until the user adds an account. Users MUST be able to add, override and
+  hide presets in TOML and in the shared Connections page, preserved across
+  upgrades.
+- **INT-002** Native adapters MUST cover OpenAI-compatible, Anthropic and Gemini
+  APIs: catalogs (bounded pagination, source, retrieval time and expiry), streamed
+  text, reasoning and tool calls.
+- **INT-003** Provider credentials MUST be spent by the vault broker (AUTH-060).
+- **INT-004** A provider routing or fallback policy, if added, MUST be explicit,
+  user-configured and visible on each run; nothing MAY fall back silently
+  (RUN-013).
+
+## Coding backends ([coding-backends.md](../coding-backends.md))
+
+- **INT-010** Codex (app-server) and Claude Agent (ACP) MAY be selected per agent
+  as the engine that runs its Code-function conversations, separate from model
+  providers.
+- **INT-011** A backend MUST run per turn as an isolated child (AUTH-070) with a
+  private home, cleared environment and a loopback proxy that accepts only the
+  run's capability and the agent's model; it MUST NOT inherit the user's
+  settings, hooks, plugins or credentials.
+- **INT-012** A backend run MUST be bounded by the agent's grants on the
+  project; its own approval logic MUST NOT be treated as the security boundary.
+- **INT-013** Backend runs SHOULD receive the ticket brief, the agent's prompt
+  (AGT-020) and the ticket tools through scoped MCP, so tickets work the same
+  whichever engine runs the agent.
+
+## Extensions ([plugin-api.md](../plugin-api.md))
+
+- **INT-020** Most tools MUST be WASM extensions under ABI v2: a TOML manifest
+  declaring tools, triggers, panels, capabilities and network hosts, validated
+  before install; bundled extensions MUST follow the same grants as installed ones.
+- **INT-021** Installed packages MUST be stored by SHA-256, verified on every
+  load, arrive disabled with nothing granted, and be audited before install.
+- **INT-022** Agents MAY prepare extension packages (`extension_propose`);
+  installing, enabling and granting MUST be user operations.
+- **INT-023** Extension UI MUST be typed panel descriptions rendered by trusted
+  components, never HTML, script or CSS.
+
+## MCP servers ([mcp.md](../mcp.md))
+
+- **INT-030** User-configured stdio MCP servers MUST run under OS isolation
+  (AUTH-070), be offered per staffing with the server's per-tool policy
+  (default Ask), and have every call authorized by the gateway at call time.
+- **INT-031** Streamable HTTP servers SHOULD be supported with credentials spent
+  by the vault broker.
+- **INT-032** `agent206 mcp THREAD` (the harness server) MUST expose only safe,
+  scoped operations on one conversation.
+
+## Skills ([skills.md](../skills.md))
+
+- **INT-040** A skill MUST be instruction text and supporting files only, never
+  code the gateway runs, and MUST NOT add permissions.
+- **INT-041** A skill MUST be approved by the user pinned to its content digest;
+  a change needs approval again. Project skills MUST be approved per project.
+- **INT-042** An agent's `skills` MUST be offered to it on every run (AGT-020);
+  other approved skills MUST be reachable through `skill_list` and `skill_info`.
+
+## Memory
+
+- **INT-050** Project memory MUST be `MEMORY.md` and `memory/**/*.md` in the
+  project, searched (BM25), read in bounded ranges and appended to through the
+  memory extension, under separate read and write grants, with each agent's
+  private notes as in AGT-060.
+
+## Messengers ([messengers.md](../messengers.md))
+
+- **INT-060** Messengers (Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper,
+  send-only webhooks) MUST start disabled, allow no chat until the user lists it,
+  require listed senders in groups, and have their credentials spent by the
+  broker.
+- **INT-061** Each messenger MUST resume from its saved position after a restart
+  and answer each inbound message at most once.
+- **INT-070** Each allowed chat MUST be bound to one agent, and its messages MUST
+  go to that agent's conversation for the chat, as ordinary user turns. A chat is
+  a conversation, not a trigger; the agent may open tickets from it.
+- **INT-071** Posting to a chat or webhook (`send_message`, watchers, trigger
+  delivery) MUST go through one outbox that re-checks the messenger and the
+  chat at send time.
+
+## Web
+
+- **INT-080** `web_search` MUST use a search service the user added (Brave or
+  Exa today), its key spent by the broker, under the Network capability.
+- **INT-081** Fetching pages MUST check every resolved address and redirect,
+  pin the connection, and refuse non-public destinations (AUTH-071).
+- **INT-082** Interactive browsing by agents, when built, MUST use an isolated
+  browser profile and driver under the Browser capability, with vault injection
+  only for an approved exact origin.
+
+## Git and forges ([run-engine.md](../run-engine.md#pushing-git-branches-git_push))
+
+- **INT-090** Git reads and writes MUST run in-process through gix with
+  repository-configured programs disabled, hooks, signing and filters refused,
+  under GitRead and GitWrite.
+- **INT-091** Push and fetch MUST spend forge credentials or SSH keys through the
+  broker for the bound remote only.
+- **INT-092** Pull request tools MUST use a forge-neutral model with GitHub,
+  GitLab and Gitea adapters.
+
+## Setup, import and health
+
+- **INT-100** Setup MUST cover choosing the gateway, creating and unlocking the
+  vault, TOTP enrollment, pairing, and a first provider account, in the clients
+  and the CLI.
+- **INT-101** Imports (RustyClaw, Claude Code, Codex and others) MUST be reviewed
+  per item before applying, MUST NOT import active grants, hooks,
+  auto-approval, MCP commands or plugins implicitly, and MUST migrate
+  credentials only through the broker.
+- **INT-102** RustyClaw import MUST offer RustyClaw agents and swarms as agents
+  (AGT-080, AGT-081) and its `SOUL.md`/`IDENTITY.md` as personality (AGT-024).
+- **INT-103** `agent206 doctor` and the Health checks card MUST report typed
+  findings without changing anything, and offer only repairs their own checks
+  found, each confirmed by the user.
+
+## Local inference
+
+- **INT-110** Joshua MUST be managed as an owned child process or an SSH session
+  with explicit ownership; Agent 206 MUST NOT stop or update services it did not
+  start. Readiness MUST mean a successful catalog fetch, not a running process.
