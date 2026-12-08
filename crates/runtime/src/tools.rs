@@ -279,6 +279,23 @@ pub(crate) fn unset_permission(
     default.min(spec.permission)
 }
 
+/// Deny for a tool that a helper's delegator did not name, when `t` is such
+/// a helper (INV-011); `None` when `t` sets no task scope or named `tool`.
+/// An explicit setting on `t` still wins over this.
+pub(crate) fn task_scope(t: &Thread, tool: &str) -> Option<ToolPermission> {
+    match &t.named_tools {
+        Some(named) if !named.contains(tool) => Some(ToolPermission::Deny),
+        _ => None,
+    }
+}
+
+/// What `t` gives `spec` when the user has not set it there: the task
+/// scope's Deny for a tool its delegator did not name, otherwise the tool's
+/// own default ([`unset_permission`]) for `thread`.
+fn unset_in(spec: &ToolSpec, t: &Thread, thread: &Thread, ancestors: &[&Thread]) -> ToolPermission {
+    task_scope(t, &spec.name).unwrap_or_else(|| unset_permission(spec, thread, ancestors))
+}
+
 /// The permission the gateway enforces for `spec` in `thread`: the most
 /// restrictive of the user's setting, every ancestor's setting, the host's
 /// policy, and deny if any capability is missing from the grant of the
@@ -298,11 +315,7 @@ pub(crate) fn decide(
         t.tool_permissions
             .get(&spec.name)
             .copied()
-            .unwrap_or_else(|| match &t.named_tools {
-                // A helper gets only the tools its delegator named (INV-011).
-                Some(named) if !named.contains(&spec.name) => ToolPermission::Deny,
-                _ => unset_permission(spec, thread, ancestors),
-            })
+            .unwrap_or_else(|| unset_in(spec, t, thread, ancestors))
     };
     let mut effective = spec.permission.min(setting(thread));
     for ancestor in ancestors {
@@ -328,7 +341,8 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     capabilities: routed.spec.capabilities.clone(),
                     host_permission: routed.spec.permission,
                     permission: thread.tool_permissions.get(&routed.spec.name).copied(),
-                    default: Some(unset_permission(&routed.spec, thread, ancestors)),
+                    // What a reset leaves, task scope included.
+                    default: Some(unset_in(&routed.spec, thread, thread, ancestors)),
                     effective,
                     missing,
                 }
@@ -356,10 +370,7 @@ pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]
             .chain(ancestors.iter().copied())
             .any(|t| match t.tool_permissions.get(name) {
                 Some(permission) => *permission == ToolPermission::Deny,
-                None => t
-                    .named_tools
-                    .as_ref()
-                    .is_some_and(|named| !named.contains(name)),
+                None => task_scope(t, name).is_some(),
             })
     };
     let mut ungranted: BTreeMap<BTreeSet<Capability>, Vec<&str>> = BTreeMap::new();
@@ -537,6 +548,12 @@ mod tests {
         // The user's own setting on the helper still decides there.
         helper.tool_permissions.insert(other.clone(), Allow);
         assert_eq!(decide(&reads(&other), &helper, &[]).0, Allow);
+        // Clearing that setting denies it again, and the listing says so.
+        let offer = &offers(&catalog, &helper, &[]).tools[0];
+        assert_eq!((offer.permission, offer.default), (Some(Allow), Some(Deny)));
+        assert_eq!(task_scope(&helper, &other), Some(Deny));
+        assert_eq!(task_scope(&helper, &named), None);
+        assert_eq!(task_scope(&below, &other), None);
         helper.tool_permissions.insert(named.clone(), Deny);
         assert_eq!(decide(&reads(&named), &helper, &[]).0, Deny);
     }

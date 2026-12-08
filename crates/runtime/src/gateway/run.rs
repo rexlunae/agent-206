@@ -318,11 +318,18 @@ impl Gateway {
         let mut store = self.lock()?;
         let view = view(&store, id)?;
         // An ancestor that has not set the tool leaves it at the host's
-        // policy, which caps every conversation's setting anyway.
+        // policy, which caps every conversation's setting anyway, unless it
+        // is a helper whose delegator did not name the tool: that denies it
+        // to everything under the helper, so a setting above it is refused.
         let ceiling = view
             .ancestors
             .iter()
-            .filter_map(|t| t.tool_permissions.get(&tool).copied())
+            .filter_map(|t| {
+                t.tool_permissions
+                    .get(&tool)
+                    .copied()
+                    .or_else(|| tools::task_scope(t, &tool))
+            })
             .min();
         check(
             permission.is_none_or(|p| ceiling.is_none_or(|ceiling| p <= ceiling)),

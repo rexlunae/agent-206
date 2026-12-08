@@ -2243,6 +2243,53 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
             "{tool}"
         );
     }
+
+    // A conversation the user starts under the helper cannot be permitted
+    // a tool the helper was not given, until the user permits it there.
+    let configured = rig
+        .run(Command::ConfigureThread {
+            id,
+            mode: child.mode,
+            model: child.model.clone(),
+            subagent_models: [rig.model.clone()].into(),
+        })
+        .await;
+    assert!(matches!(configured, Reply::Thread(_)), "{configured:?}");
+    let created = rig
+        .run(Command::CreateSubagent {
+            parent: id,
+            title: nonce(),
+            mode: Mode::Chat,
+            model: rig.model.clone(),
+            requested: Default::default(),
+        })
+        .await;
+    let Reply::Thread(below) = created else {
+        panic!("subagent creation failed: {created:?}");
+    };
+    let set = |thread, permission| {
+        rig.run(Command::SetToolPermission {
+            thread,
+            tool: other.clone(),
+            permission,
+        })
+    };
+    let wider = set(below.id, Some(ToolPermission::Allow)).await;
+    assert!(
+        matches!(wider, Reply::Error(ref r) if r.kind == ErrorKind::PermissionDenied),
+        "{wider:?}"
+    );
+    assert_eq!(set(below.id, Some(ToolPermission::Deny)).await, Reply::Ok);
+    assert_eq!(set(below.id, None).await, Reply::Ok);
+    assert_eq!(set(id, Some(ToolPermission::Allow)).await, Reply::Ok);
+    assert_eq!(set(below.id, Some(ToolPermission::Allow)).await, Reply::Ok);
+    // The helper's listing shows what a reset there would leave: denied.
+    let Reply::Tools(list) = rig.run(Command::ListTools { thread: id }).await else {
+        panic!("tool listing failed");
+    };
+    let offer = list.tools.iter().find(|tool| tool.name == other).unwrap();
+    assert_eq!(offer.default, Some(ToolPermission::Deny));
+    assert_eq!(offer.effective, ToolPermission::Allow);
 }
 
 #[tokio::test]
