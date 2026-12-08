@@ -8,7 +8,7 @@
 
 use crate::route::Route;
 use crate::{Preloaded, empty_snapshot};
-use a206_core::{CodingBackend, Message, Mode, Project, Role, Snapshot, Thread};
+use a206_core::{CodingBackend, Message, Mode, Project, Role, RunState, Snapshot, Thread};
 use dioxus::history::{History, MemoryHistory};
 use fc_dioxus::prelude::*;
 use fc_dioxus::testing::READABLE_TEXT_SCRIPT;
@@ -100,7 +100,37 @@ fn snapshot() -> (Snapshot, Uuid) {
     child.parent = Some(chat.id);
     let id = chat.id;
     snapshot.projects = vec![project];
+    // One conversation in each other state, so every state's badge in the
+    // conversation list is checked too.
+    let mut others: Vec<Thread> = [
+        ("Release notes draft", RunState::Complete),
+        ("Stopped refactor", RunState::Cancelled),
+        (
+            "Failed import with a title long enough to be cut at the end of its line",
+            RunState::Failed,
+        ),
+        ("Running tests", RunState::Running),
+        ("Which branch?", RunState::Running),
+    ]
+    .into_iter()
+    .map(|(title, state)| {
+        let mut thread = Thread::new(title.to_string(), Mode::Chat);
+        thread.state = state;
+        thread
+    })
+    .collect();
+    if let Some(asking) = others.last_mut() {
+        asking.prompts = vec![a206_core::UserPrompt {
+            id: Uuid::new_v4(),
+            call: Uuid::new_v4().to_string(),
+            question: "Which branch?".to_string(),
+            choices: vec![],
+            other: true,
+            requested_at: 1,
+        }];
+    }
     snapshot.threads = vec![chat, child];
+    snapshot.threads.extend(others);
     (snapshot, id)
 }
 

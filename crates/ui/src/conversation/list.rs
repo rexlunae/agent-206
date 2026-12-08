@@ -11,9 +11,6 @@ use uuid::Uuid;
 struct Listed {
     id: Uuid,
     title: String,
-    mode: &'static str,
-    /// The project it works in, by name.
-    project: Option<String>,
     /// The conversation that delegated it, by title.
     delegated_from: Option<String>,
     /// How many conversations it delegated.
@@ -28,7 +25,45 @@ enum Status {
     Waiting,
     Running,
     Failed,
-    Quiet,
+    /// Its last reply was stopped before it finished.
+    Stopped,
+    /// Its last reply finished.
+    Finished,
+    /// Nothing has run yet.
+    Idle,
+}
+
+impl Status {
+    /// The state in words, read after the title.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Waiting => "needs you",
+            Self::Running => "running",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Finished => "finished",
+            Self::Idle => "idle",
+        }
+    }
+
+    /// The state drawn: a small colored badge, so the list reads at a glance.
+    fn glyph(self) -> Element {
+        let (tone, icon) = match self {
+            Self::Waiting => (BadgeTone::Warning, IconName::Bell),
+            Self::Running => (BadgeTone::Accent, IconName::Play),
+            Self::Failed => (BadgeTone::Danger, IconName::Error),
+            Self::Stopped => (BadgeTone::Neutral, IconName::Stop),
+            Self::Finished => (BadgeTone::Success, IconName::Check),
+            Self::Idle => (BadgeTone::Neutral, IconName::Sparkles),
+        };
+        rsx! { Badge { tone, count: true, square: true,
+            if self == Self::Running {
+                Spinner { size: SpinnerSize::Xs, tone: SpinnerTone::Current, label: SpinnerLabel::Decorative }
+            } else {
+                Icon { name: icon, size: IconSize::Sm }
+            }
+        } }
+    }
 }
 
 fn status(thread: &a206_core::Thread) -> Status {
@@ -38,7 +73,9 @@ fn status(thread: &a206_core::Thread) -> Status {
         match thread.state {
             RunState::Running => Status::Running,
             RunState::Failed => Status::Failed,
-            RunState::Idle | RunState::Complete | RunState::Cancelled => Status::Quiet,
+            RunState::Cancelled => Status::Stopped,
+            RunState::Complete => Status::Finished,
+            RunState::Idle => Status::Idle,
         }
     }
 }
@@ -52,11 +89,6 @@ fn listed(snapshot: &Snapshot) -> Vec<Listed> {
         .map(|thread| Listed {
             id: thread.id,
             title: thread.title.clone(),
-            mode: thread.mode.label(),
-            project: thread
-                .project
-                .and_then(|id| snapshot.projects.iter().find(|p| p.id == id))
-                .map(|p| p.name.clone()),
             delegated_from: thread
                 .parent
                 .and_then(|parent| snapshot.thread(parent))
@@ -141,7 +173,7 @@ fn ConversationPane() -> Element {
             if rows.is_empty() {
                 Text { tone: TextTone::Muted, if all.is_empty() { "No conversations yet. Start one with New chat." } else { "No conversation matches this title." } }
             }
-            List {
+            List { dense: true,
                 for row in rows {
                     ConversationRow { key: "{row.id}", current: open == Some(row.id), row }
                 }
@@ -150,29 +182,25 @@ fn ConversationPane() -> Element {
     } }
 }
 
+/// One line: the state as a colored badge, then the title, cut to fit.
 #[component]
 fn ConversationRow(row: Listed, current: bool) -> Element {
-    let place = match (&row.delegated_from, &row.project) {
-        (Some(parent), _) => format!("{} · from {parent}", row.mode),
-        (None, Some(project)) => format!("{} · {project}", row.mode),
-        (None, None) => row.mode.to_owned(),
-    };
-    let helpers = match row.helpers {
-        0 => String::new(),
-        1 => " · 1 delegated".to_owned(),
-        n => format!(" · {n} delegated"),
-    };
+    let mut said = row.status.word().to_owned();
+    if let Some(parent) = &row.delegated_from {
+        said.push_str(&format!(", delegated by {parent}"));
+    }
+    match row.helpers {
+        0 => {}
+        1 => said.push_str(", delegated 1 conversation"),
+        n => said.push_str(&format!(", delegated {n} conversations")),
+    }
     rsx! { ListItem { current,
         action: ListAction::Link(Route::Chat { id: row.id, split: None, message: None }.to_string()),
-        leading: rsx! { Icon { name: if row.delegated_from.is_some() { IconName::ArrowEnd } else { IconName::Sparkles }, size: IconSize::Sm } },
-        headline: rsx! { Clamp { text: row.title.clone(), tag: HtmlTag::Span } },
-        supporting: rsx! { "{place}{helpers}" },
-        trailing: match row.status {
-            Status::Waiting => Some(rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Needs you" } }),
-            Status::Running => Some(rsx! { Badge { tone: BadgeTone::Accent, dot: true, "Running" } }),
-            Status::Failed => Some(rsx! { Badge { tone: BadgeTone::Danger, dot: true, "Failed" } }),
-            Status::Quiet => None,
-        }
+        leading: row.status.glyph(),
+        leading_label: AccessibleName::try_from(said).ok(),
+        headline_clipped: Clipped::lines(row.title.clone(), 1),
+        trailing: row.delegated_from.is_some().then(|| rsx! { Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }),
+        trailing_decorative: true,
     } }
 }
 
@@ -235,7 +263,11 @@ mod tests {
     #[test]
     fn a_question_outranks_a_running_reply_in_a_rows_status() {
         let mut thread = Thread::new("Ask".to_string(), Mode::Chat);
-        assert_eq!(status(&thread), Status::Quiet);
+        assert_eq!(status(&thread), Status::Idle);
+        thread.state = RunState::Complete;
+        assert_eq!(status(&thread), Status::Finished);
+        thread.state = RunState::Cancelled;
+        assert_eq!(status(&thread), Status::Stopped);
         thread.state = RunState::Running;
         assert_eq!(status(&thread), Status::Running);
         thread.state = RunState::Failed;
@@ -251,5 +283,54 @@ mod tests {
             requested_at: 1,
         }];
         assert_eq!(status(&thread), Status::Waiting);
+    }
+
+    fn rendered(rows: Vec<Listed>) -> String {
+        #[component]
+        fn Rows(rows: Vec<Listed>) -> Element {
+            rsx! { List { dense: true,
+                for row in rows { ConversationRow { key: "{row.id}", current: false, row } }
+            } }
+        }
+        let mut dom = VirtualDom::new_with_props(Rows, RowsProps { rows });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    #[test]
+    fn each_conversation_is_one_line_with_its_state_drawn_and_said() {
+        let mut all = rows();
+        all[1].status = Status::Waiting;
+        let html = rendered(all);
+        // One short line per row: no supporting text under the title.
+        assert!(html.contains("fc-list--dense"), "{html}");
+        assert!(!html.contains("fc-list__supporting"), "{html}");
+        // The state is a colored badge, hidden from screen readers, and said in
+        // words inside the link after the title.
+        assert!(html.contains("fc-badge--warning"), "{html}");
+        assert!(
+            html.contains(">Plan the release<span class=\"fc-u-visually-hidden\">, needs you, delegated 1 conversation</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(">Check the changelog<span class=\"fc-u-visually-hidden\">, idle, delegated by Plan the release</span>"),
+            "{html}"
+        );
+        // A title cut to fit keeps its full text where the pointer finds it.
+        assert!(html.contains("title=\"Check the changelog\""), "{html}");
+        assert!(html.contains("data-fc-truncated=\"true\""), "{html}");
+    }
+
+    #[test]
+    fn a_running_conversation_spins_and_a_finished_one_is_checked() {
+        let mut all = rows();
+        all[0].status = Status::Running;
+        all[1].status = Status::Finished;
+        let html = rendered(all);
+        assert!(html.contains("fc-spinner"), "{html}");
+        assert!(html.contains("fc-badge--accent"), "{html}");
+        assert!(html.contains("fc-badge--success"), "{html}");
+        assert!(html.contains(", running"), "{html}");
+        assert!(html.contains(", finished"), "{html}");
     }
 }

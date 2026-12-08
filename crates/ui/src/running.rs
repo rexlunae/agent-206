@@ -138,10 +138,11 @@ pub(crate) fn Running() -> Element {
         if !waiting.is_empty() {
             Card { variant: CardVariant::Feature,
                 CardHeader { CardTitle { "Waiting on you" } }
-                CardBody { NavList {
+                CardBody { List { dense: true,
                     for thread in waiting {
-                        NavLink { key: "{thread.id}", label: thread.title.clone(), href: chat(thread.id),
-                            meta: rsx! { Badge { tone: BadgeTone::Warning, "{asks(&thread)}" } } }
+                        ListItem { key: "{thread.id}", headline_clipped: Clipped::lines(thread.title.clone(), 1),
+                            action: ListAction::Link(chat(thread.id)),
+                            trailing: rsx! { Badge { tone: BadgeTone::Warning, "{asks(&thread)}" } } }
                     }
                 } }
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Inbox {}.to_string(), "Answer them all on one page" } }
@@ -156,12 +157,13 @@ pub(crate) fn Running() -> Element {
         if !scheduled.is_empty() {
             Card {
                 CardHeader { CardTitle { "Scheduled messages being answered" } }
-                CardBody { NavList {
+                CardBody { List { dense: true,
                     for job in scheduled {
-                        NavLink { key: "{job.id}", label: job.name.clone(), href: chat(job.thread),
-                            meta: rsx! { match title(job.thread) {
-                                Some(title) => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "In {title}" } },
-                                None => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "In a conversation that no longer exists" } },
+                        ListItem { key: "{job.id}", headline_clipped: Clipped::lines(job.name.clone(), 1),
+                            action: ListAction::Link(chat(job.thread)),
+                            trailing: rsx! { match title(job.thread) {
+                                Some(title) => rsx! { "In {title}" },
+                                None => rsx! { "In a conversation that no longer exists" },
                             } } }
                     }
                 } }
