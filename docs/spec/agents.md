@@ -73,7 +73,7 @@ Manage, and Operate for business work outside code (D-10).
 | Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests |
 | Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser |
 | Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent |
-| Manage | Breaking work into tickets, handing them to its team, starting helpers, lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
+| Manage | Breaking work into tickets, handing them to its team, starting helpers, managing and lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent, ManageCredentials |
 
 - **AGT-010** Each function MUST have a ceiling, fixed by the application as
   in the table, and an editable base prompt stored in the user's settings with
