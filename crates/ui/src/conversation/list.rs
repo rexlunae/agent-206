@@ -316,9 +316,10 @@ mod tests {
             html.contains(">Check the changelog<span class=\"fc-u-visually-hidden\">, idle, delegated by Plan the release</span>"),
             "{html}"
         );
-        // A title cut to fit keeps its full text where the pointer finds it.
+        // A title cut to fit keeps its full text where the pointer finds it. Whether it
+        // is cut is measured in the window, so nothing unmeasured is declared cut.
         assert!(html.contains("title=\"Check the changelog\""), "{html}");
-        assert!(html.contains("data-fc-truncated=\"true\""), "{html}");
+        assert!(!html.contains("data-fc-truncated"), "{html}");
     }
 
     #[test]

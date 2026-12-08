@@ -157,14 +157,16 @@ pub(crate) fn Running() -> Element {
         if !scheduled.is_empty() {
             Card {
                 CardHeader { CardTitle { "Scheduled messages being answered" } }
-                CardBody { List { dense: true,
+                CardBody { List {
                     for job in scheduled {
-                        ListItem { key: "{job.id}", headline_clipped: Clipped::lines(job.name.clone(), 1),
+                        // The destination goes under the job's name, clamped there, so a
+                        // long conversation title never takes the name's room.
+                        ListItem { key: "{job.id}", headline: rsx! { "{job.name}" },
                             action: ListAction::Link(chat(job.thread)),
-                            trailing: rsx! { match title(job.thread) {
-                                Some(title) => rsx! { "In {title}" },
-                                None => rsx! { "In a conversation that no longer exists" },
-                            } } }
+                            supporting_clipped: Clipped::lines(match title(job.thread) {
+                                Some(title) => format!("In {title}"),
+                                None => "In a conversation that no longer exists".to_string(),
+                            }, 2) }
                     }
                 } }
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Schedules {}.to_string(), "All schedules" } }

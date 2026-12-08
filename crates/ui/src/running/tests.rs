@@ -202,6 +202,19 @@ fn what_waits_on_the_user_and_scheduled_runs_are_listed() {
         html.contains(&job.name) && html.contains(&format!("In {}", idle.title)),
         "{html}"
     );
+    // A long destination title cannot take the job name's room: the name is the
+    // row's link, and the destination is clamped under it with its full text kept.
+    assert!(
+        html.contains(&format!(">{}</a>", job.name)),
+        "the job's name is the row's link: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "class=\"fc-list__supporting\" data-fc-truncated=\"true\" title=\"In {}\"",
+            idle.title
+        )),
+        "{html}"
+    );
 
     let quiet = render(vec![idle], vec![]);
     assert!(quiet.contains("Nothing is running"), "{quiet}");
