@@ -8,6 +8,12 @@ use a206_core::{
 };
 use fc_dioxus::prelude::*;
 
+pub(super) const VAULT: &str = "Create and unlock the vault";
+pub(super) const TOTP: &str = "Enroll an authenticator";
+pub(super) const PAIR: &str = "Pair the gateway with the vault";
+pub(super) const CONVERSATION: &str = "Start a conversation";
+pub(super) const PROFILES: &str = "Configure agent profiles";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Progress {
     Done,
@@ -92,9 +98,6 @@ pub(super) fn gateway_step(gateway: Option<&GatewayReport>) -> Step {
 }
 
 pub(super) fn vault_steps(vault: Option<VaultSeen>, gateway: Option<&GatewayReport>) -> [Step; 3] {
-    const VAULT: &str = "Create and unlock the vault";
-    const TOTP: &str = "Enroll an authenticator";
-    const PAIR: &str = "Pair the gateway with the vault";
     let unknown = |title, detail: &str| Step::new(title, Progress::Unknown, detail);
     match vault {
         None => [VAULT, TOTP, PAIR]
@@ -210,7 +213,7 @@ pub(super) fn provider_step(snapshot: &Snapshot, now: u64) -> Step {
 }
 
 pub(super) fn conversation_step(snapshot: &Snapshot) -> Step {
-    const TITLE: &str = "Start a conversation";
+    const TITLE: &str = CONVERSATION;
     match snapshot.threads.len() {
         0 => Step::new(
             TITLE,
@@ -222,7 +225,7 @@ pub(super) fn conversation_step(snapshot: &Snapshot) -> Step {
 }
 
 pub(super) fn agent_step(profiles: Option<&Result<AgentProfiles, ErrorReport>>) -> Step {
-    const TITLE: &str = "Configure agent profiles";
+    const TITLE: &str = PROFILES;
     let step = match profiles {
         None => Step::new(TITLE, Progress::Checking, "Checking agent profiles…"),
         Some(Err(_)) => Step::new(

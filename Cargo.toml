@@ -49,7 +49,7 @@ sha2 = "0.10"
 tempfile = "3"
 dioxus = { version = "=0.7.9", default-features = false, features = ["lib"] }
 dioxus-ssr = "=0.7.9"
-fc-dioxus = { git = "https://github.com/rexlunae/fc-dioxus", rev = "491940f32136ee747bdb2f5f4c00bf7532dcba6e" }
+fc-dioxus = { git = "https://github.com/rexlunae/fc-dioxus", rev = "6e43a8fc3f7d50757f351ed1b20f8be2cd5b9fba" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
