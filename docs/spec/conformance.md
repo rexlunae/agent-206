@@ -23,7 +23,7 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 2 | 0 | 0 |
 | Agents | 5 | 13 | 20 | 4 |
-| Tickets | 2 | 12 | 24 | 2 |
+| Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 23 | 8 | 1 | 1 |
 | Authority | 15 | 4 | 10 | 0 |
@@ -137,6 +137,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |
 | TKT-090 | Partial | Work board per project with status lanes; no ticket page or agent inbox |
+| TKT-093 – TKT-097 | Missing | The work board shows status lanes and the conversation tree; no trail, per-agent queue or handoff view |
 | TKT-091 | Partial | `agent206 work item add|status|assign|start` |
 | TKT-092 | Partial | 1,024 items per project, all in the snapshot |
 | TKT-100 – TKT-103 | Missing | |
@@ -266,8 +267,8 @@ replacement works. Each step is one or more pull requests.
    import offers them as personality.
 3. **Migration from profiles, teams and modes** (AGT-080–AGT-083): the reviewed
    migration, then the composer chooses an agent instead of a mode.
-4. **Tickets** (TKT-001–TKT-024, TKT-040–TKT-042, TKT-090–TKT-092): the store,
-   statuses, history, acceptance, board and CLI, migrating goals and work items
+4. **Tickets** (TKT-001–TKT-024, TKT-040–TKT-042, TKT-090–TKT-097): the store,
+   statuses, history, acceptance, board, trail, agent queues and CLI, migrating goals and work items
    (TKT-110–TKT-112).
 5. **Inbox and automatic work** (AGT-040–AGT-044, TKT-070): agents start Ready
    tickets and are woken by events; the combined inbox.

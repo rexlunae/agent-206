@@ -195,6 +195,26 @@ Ask or Deny per staffing.
   over the same gateway commands.
 - **TKT-092** The gateway MUST keep at most 4,096 open tickets per project and
   page history and closed tickets rather than hold them in the snapshot.
+- **TKT-093** Each ticket's page MUST show its **trail**: every agent (and the
+  user) that has held it, in order, with when each took it, how it arrived
+  (assigned, handed off, sent for review, returned, asked the user), the note
+  that came with it, how long each held it, and a link to each holder's ticket
+  conversation. The trail MUST update as the ticket moves, without a reload.
+- **TKT-094** Clients MUST offer a view of tickets in motion across a project:
+  each open ticket with its current holder and its last handoff, filterable by
+  agent and by manager's team, so the user can follow work as it passes from
+  agent to agent.
+- **TKT-095** Each agent MUST have a **queue** page the user can open from the
+  agent's name anywhere it appears. It MUST show the agent's tickets grouped as
+  Active, Ready (in the order the agent will take them, AGT-040), Waiting (with
+  each reason), In review (its tickets with reviewers, and tickets it is
+  reviewing), and recently closed; the agent's `max_active` and how many it
+  holds; and, for each ticket, its priority, requester and time in its status.
+- **TKT-096** The user MUST be able to reorder an agent's Ready tickets by
+  priority, reassign a ticket, move it back to Backlog, or open its conversation
+  from the queue page, through the same commands as elsewhere.
+- **TKT-097** The CLI MUST offer `agent queue AGENT` and `ticket trail TICKET`
+  printing the same information as TOML.
 
 ## Work items and tickets
 
