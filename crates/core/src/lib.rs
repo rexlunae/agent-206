@@ -404,6 +404,11 @@ pub struct Settings {
     /// The vault credentials `git_push` sends to each forge, by origin.
     #[serde(default)]
     pub git_credentials: Vec<GitCredential>,
+    /// Conversations the user pinned to the top of the conversation list,
+    /// most recently pinned first. Every client shows the same pins; an id
+    /// whose conversation is gone is ignored.
+    #[serde(default)]
+    pub pinned_threads: Vec<Id>,
     pub prompts: Vec<ModePrompt>,
     pub theme_design: String,
     pub theme_palette: Option<String>,
@@ -424,6 +429,7 @@ impl Default for Settings {
             enabled_project_skills: Default::default(),
             program_directories: vec![],
             git_credentials: vec![],
+            pinned_threads: vec![],
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
