@@ -5,10 +5,12 @@
 //! `CreateSubagent` path as one the user creates: its model must be one the
 //! user permitted for this conversation's subagents, and its grant is the
 //! intersection of this conversation's grant, the requested capabilities and
-//! its mode's ceiling. It starts with this conversation's tool permissions
-//! except these tools, so it cannot delegate further unless the user permits
-//! that on it; every decision still takes the minimum along the delegation
-//! chain. The tools are offered only to conversations the user gave subagent
+//! its mode's ceiling. It gets least privilege (INV-011, RUN-056): only the
+//! capabilities and tools the model names for the task, none by default.
+//! Each named tool keeps this conversation's setting; every other tool is
+//! denied unless the user sets it on the subagent, and these tools are
+//! always denied, so it cannot delegate further unless the user permits that
+//! on it. Every decision still takes the minimum along the delegation chain. The tools are offered only to conversations the user gave subagent
 //! models, and each conversation denies them until the user permits them.
 //!
 //! The host holds a [`Delegator`], not the gateway: it can create, message,
@@ -58,6 +60,10 @@ const DEFAULT_WAIT: u64 = 60;
 const POLL: Duration = Duration::from_millis(250);
 /// Longest title derived from a task.
 const TITLE: usize = 80;
+/// Most tools one subagent may be given.
+pub const MAX_TOOLS: usize = 64;
+/// Longest tool name a subagent may be given.
+const TOOL_NAME: usize = 128;
 /// The source named when agent profiles cannot be listed.
 pub const PROFILES: &str = "agent profiles";
 /// Longest profile summary offered to the model.
@@ -82,6 +88,10 @@ pub enum DelegationToolError {
     Mode(String),
     #[error("unknown capability `{0}`")]
     Capability(String),
+    #[error("`tools` names at most {MAX_TOOLS} tools, each at most {TOOL_NAME} bytes")]
+    Tools,
+    #[error("a subagent cannot be given `{0}`; the user permits delegation on it")]
+    Withheld(String),
     #[error("the user has not permitted any subagent models for this conversation")]
     NoModels,
     #[error("several subagent models are permitted; name one with `model`")]
@@ -108,11 +118,12 @@ impl crate::error::Classified for DelegationToolError {
             | Self::Id(_)
             | Self::Mode(_)
             | Self::Capability(_)
+            | Self::Tools
             | Self::ChooseModel
             | Self::AmbiguousModel(_)
             | Self::WaitRange => ErrorKind::InvalidRequest,
             Self::UnknownTool(_) | Self::NotAChild => ErrorKind::NotFound,
-            Self::NoModels | Self::ModelDenied(_) | Self::TooDeep { .. } => {
+            Self::NoModels | Self::ModelDenied(_) | Self::Withheld(_) | Self::TooDeep { .. } => {
                 ErrorKind::PermissionDenied
             }
             Self::TooMany { .. } | Self::Busy => ErrorKind::Conflict,
@@ -250,7 +261,8 @@ impl DelegationHost {
             "title": {"type": "string", "description": "A short name for the subagent's conversation."},
             "mode": {"type": "string", "enum": modes, "description": "The subagent's mode; defaults to the profile's, else yours."},
             "model": {"type": "string", "enum": models, "description": "Defaults to the profile's model, else your model when it is permitted for subagents."},
-            "capabilities": {"type": "array", "items": {"type": "string", "enum": capabilities}, "description": "Capabilities to give it; defaults to all of yours its mode and profile allow."}
+            "capabilities": {"type": "array", "items": {"type": "string", "enum": capabilities}, "description": "Only the capabilities the task needs. Omitted means none: it gets nothing of yours by default."},
+            "tools": {"type": "array", "maxItems": MAX_TOOLS, "items": {"type": "string", "maxLength": TOOL_NAME}, "description": "Names of only the tools the task needs, from the ones you have. Omitted means none; each keeps at most your permission."}
         });
         if !offered.is_empty() {
             let ids: Vec<Value> = offered.iter().map(|(id, ..)| json!(id)).collect();
@@ -268,7 +280,7 @@ impl DelegationHost {
                 "type": "string",
                 "enum": ids,
                 "description": format!(
-                    "{}, which sets its mode, model, capabilities and extra instructions:\n{}",
+                    "{}, which sets its mode, model and extra instructions and limits its capabilities:\n{}",
                     match team {
                         Some(team) => format!("The member of team {} to give the task to: its agent profile", team.name),
                         None => "Start from one of the user's agent profiles".into(),
@@ -292,7 +304,7 @@ impl DelegationHost {
         vec![
             spec(
                 SPAWN,
-                "Start a subagent: a separate conversation that works on `task` in the background while you continue. It sees only the task, not this conversation, so include everything it needs. Its permissions are at most yours. Check on it with subagent_wait or subagent_status.",
+                "Start a subagent: a separate conversation that works on `task` in the background while you continue. It sees only the task, not this conversation, so include everything it needs. Give it the least it needs: name only the capabilities and tools the task requires, because it gets none by default and never more than you have. Check on it with subagent_wait or subagent_status.",
                 json!({
                     "type": "object",
                     "properties": spawn,
@@ -358,7 +370,15 @@ impl DelegationHost {
             SPAWN => {
                 check_keys(
                     arguments,
-                    &["task", "title", "mode", "model", "capabilities", "profile"],
+                    &[
+                        "task",
+                        "title",
+                        "mode",
+                        "model",
+                        "capabilities",
+                        "tools",
+                        "profile",
+                    ],
                 )
                 .map_err(fail)?;
                 let task = text(arguments, "task")
@@ -383,7 +403,8 @@ impl DelegationHost {
                 }
                 .map_err(fail)?;
                 let requested = match arguments.get("capabilities") {
-                    None | Some(Value::Null) => Ok(caller.capabilities.clone()),
+                    // Least privilege: nothing unless named (RUN-056).
+                    None | Some(Value::Null) => Ok(BTreeSet::new()),
                     Some(Value::Array(items)) => items
                         .iter()
                         .map(|item| match item {
@@ -395,6 +416,7 @@ impl DelegationHost {
                     Some(_) => Err(DelegationToolError::Type("capabilities")),
                 }
                 .map_err(fail)?;
+                let tools = named_tools(arguments).map_err(fail)?;
                 let named = text(arguments, "model").map_err(fail)?;
                 let from_profile = match (&named, &profile) {
                     (None, Some(profile)) => self
@@ -423,6 +445,7 @@ impl DelegationHost {
                             requested,
                             profile: profile.map(|p| p.id),
                         },
+                        tools,
                         &ALL,
                     )
                     .await?;
@@ -433,6 +456,7 @@ impl DelegationHost {
                     "mode": child.mode,
                     "model": child.model.as_ref().map(|m| &m.model),
                     "capabilities": child.capabilities,
+                    "tools": child.tools,
                     "profile": child.profile,
                     "state": "running",
                 }))
@@ -676,6 +700,32 @@ fn truncate(text: &str, limit: usize) -> String {
     }
     format!("{}…", &text[..end])
 }
+/// The tools a spawn names: at most [`MAX_TOOLS`] names, none of them a
+/// subagent tool (those stay the user's to permit, RUN-052).
+fn named_tools(arguments: &Map<String, Value>) -> Result<BTreeSet<String>, DelegationToolError> {
+    let items = match arguments.get("tools") {
+        None | Some(Value::Null) => return Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err(DelegationToolError::Type("tools")),
+    };
+    if items.len() > MAX_TOOLS {
+        return Err(DelegationToolError::Tools);
+    }
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(name) if name.is_empty() || name.len() > TOOL_NAME => {
+                Err(DelegationToolError::Tools)
+            }
+            Value::String(name) if ALL.contains(&name.as_str()) => {
+                Err(DelegationToolError::Withheld(name.clone()))
+            }
+            Value::String(name) => Ok(name.clone()),
+            _ => Err(DelegationToolError::Type("tools")),
+        })
+        .collect()
+}
+
 fn check_keys(arguments: &Map<String, Value>, known: &[&str]) -> Result<(), DelegationToolError> {
     match arguments.keys().find(|key| !known.contains(&key.as_str())) {
         Some(key) => Err(DelegationToolError::Unknown(key.clone())),

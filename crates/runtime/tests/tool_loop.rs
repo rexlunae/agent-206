@@ -2141,11 +2141,24 @@ fn thread_of(rig: &Rig, id: Id) -> Thread {
 }
 
 #[tokio::test]
-async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() {
+async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
     let api = ProviderApi::OpenAi;
-    let name = nonce();
-    let mut rig = rig(api, vec![tool(&name, ToolPermission::Allow, &[])], None).await;
-    for tool in [name.as_str(), subagents::SPAWN, subagents::WAIT] {
+    let (name, other) = (nonce(), nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&name, ToolPermission::Allow, &[]),
+            tool(&other, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    for tool in [
+        name.as_str(),
+        other.as_str(),
+        subagents::SPAWN,
+        subagents::WAIT,
+    ] {
         rig.permit(tool, ToolPermission::Allow).await;
     }
     let task = rig.send();
@@ -2154,19 +2167,34 @@ async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() 
     offered_first.sort();
     let mut expected = vec![
         name.clone(),
+        other.clone(),
         subagents::SPAWN.into(),
         subagents::WAIT.into(),
     ];
     expected.sort();
     assert_eq!(offered_first, expected);
+    // The model is told to give a subagent the least it needs.
+    assert!(first.body.to_string().contains("least it needs"));
     let instructions = nonce();
-    let spawn = Call::new(subagents::SPAWN, json!({"task": instructions}));
+    let delegating = Call::new(
+        subagents::SPAWN,
+        json!({"task": nonce(), "tools": [subagents::SPAWN]}),
+    );
+    let spawn = Call::new(
+        subagents::SPAWN,
+        json!({"task": instructions, "tools": [name]}),
+    );
     first
-        .respond(calls_response(api, std::slice::from_ref(&spawn), &nonce()))
+        .respond(calls_response(
+            api,
+            &[delegating.clone(), spawn.clone()],
+            &nonce(),
+        ))
         .await;
 
     let (parent, child) = parent_and_child(&mut rig, api, &spawn.id).await;
-    // The subagent sees its task, and the parent's tools but not delegation.
+    // The subagent sees its task and only the tool named for it: not the
+    // parent's other tools, and not delegation (INV-011, RUN-056).
     assert!(child.body.to_string().contains(&instructions));
     assert_eq!(offered(api, &child.body), vec![name.clone()]);
     let answer = nonce();
@@ -2174,6 +2202,9 @@ async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() 
     let spawned = result_json(api, &parent.body, &spawn.id);
     let id: Id = spawned["thread"].as_str().unwrap().parse().unwrap();
     assert_eq!(spawned["state"], "running");
+    assert_eq!(spawned["tools"], json!([name]));
+    // No capabilities were named, so it has none.
+    assert_eq!(spawned["capabilities"], json!([]));
 
     let waiting = Call::new(subagents::WAIT, json!({"thread": id}));
     parent
@@ -2190,16 +2221,23 @@ async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() 
     third.respond(text_response(api, &nonce())).await;
     let thread = finished(task).await;
     assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+    // Naming a subagent tool is refused: delegation stays the user's to permit.
+    assert_eq!(
+        error_kind(&calls_of(&thread)[0]),
+        ErrorKind::PermissionDenied
+    );
 
     let child = thread_of(&rig, id);
     assert_eq!(child.parent, Some(rig.thread));
     assert_eq!(child.model.as_ref(), Some(&rig.model));
-    // The parent's settings are copied; delegation is withheld by an
-    // explicit Deny, since an unset tool would take its default.
+    assert_eq!(child.named_tools, Some([name.clone()].into()));
+    // The named tool keeps the parent's setting; the other is not copied,
+    // and delegation is withheld by an explicit Deny.
     assert_eq!(
         child.tool_permissions.get(&name),
         Some(&ToolPermission::Allow)
     );
+    assert_eq!(child.tool_permissions.get(&other), None);
     for tool in subagents::ALL {
         assert_eq!(
             child.tool_permissions.get(tool),
@@ -2207,6 +2245,53 @@ async fn subagents_run_their_task_with_no_more_than_their_parents_permissions() 
             "{tool}"
         );
     }
+
+    // A conversation the user starts under the helper cannot be permitted
+    // a tool the helper was not given, until the user permits it there.
+    let configured = rig
+        .run(Command::ConfigureThread {
+            id,
+            mode: child.mode,
+            model: child.model.clone(),
+            subagent_models: [rig.model.clone()].into(),
+        })
+        .await;
+    assert!(matches!(configured, Reply::Thread(_)), "{configured:?}");
+    let created = rig
+        .run(Command::CreateSubagent {
+            parent: id,
+            title: nonce(),
+            mode: Mode::Chat,
+            model: rig.model.clone(),
+            requested: Default::default(),
+        })
+        .await;
+    let Reply::Thread(below) = created else {
+        panic!("subagent creation failed: {created:?}");
+    };
+    let set = |thread, permission| {
+        rig.run(Command::SetToolPermission {
+            thread,
+            tool: other.clone(),
+            permission,
+        })
+    };
+    let wider = set(below.id, Some(ToolPermission::Allow)).await;
+    assert!(
+        matches!(wider, Reply::Error(ref r) if r.kind == ErrorKind::PermissionDenied),
+        "{wider:?}"
+    );
+    assert_eq!(set(below.id, Some(ToolPermission::Deny)).await, Reply::Ok);
+    assert_eq!(set(below.id, None).await, Reply::Ok);
+    assert_eq!(set(id, Some(ToolPermission::Allow)).await, Reply::Ok);
+    assert_eq!(set(below.id, Some(ToolPermission::Allow)).await, Reply::Ok);
+    // The helper's listing shows what a reset there would leave: denied.
+    let Reply::Tools(list) = rig.run(Command::ListTools { thread: id }).await else {
+        panic!("tool listing failed");
+    };
+    let offer = list.tools.iter().find(|tool| tool.name == other).unwrap();
+    assert_eq!(offer.default, Some(ToolPermission::Deny));
+    assert_eq!(offer.effective, ToolPermission::Allow);
 }
 
 #[tokio::test]

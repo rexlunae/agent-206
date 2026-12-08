@@ -835,6 +835,12 @@ pub struct Thread {
     /// The agent team this subagent coordinates or works for, if any.
     #[serde(default)]
     pub team: Option<Box<ThreadTeam>>,
+    /// The tools a helper's delegator named for its task (INV-011), when a
+    /// model started it. A tool outside this set that the user has not set
+    /// on this conversation is denied here and in every conversation it
+    /// delegates to, instead of taking its own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_tools: Option<BTreeSet<String>>,
 }
 /// One step of a conversation's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,6 +922,7 @@ impl Thread {
             plan: vec![],
             profile: None,
             team: None,
+            named_tools: None,
         }
     }
 }
