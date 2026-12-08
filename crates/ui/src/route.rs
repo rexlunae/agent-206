@@ -839,6 +839,10 @@ pub(crate) mod tests {
         assert!(html.contains("Import source tool"));
         assert!(html.contains("RustyClaw"));
         assert!(html.contains("gateway host"));
+        // Import walks its steps, starting at the source.
+        assert!(html.contains("aria-label=\"Import steps\""), "{html}");
+        assert!(html.contains("Choose what to add"), "{html}");
+        assert!(html.contains("What import leaves out"), "{html}");
     }
 
     #[test]
