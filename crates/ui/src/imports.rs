@@ -71,8 +71,13 @@ impl Part {
         }
     }
     /// Whether this part can be opened: a source can always be chosen again,
-    /// and the review once there is one.
-    fn reachable(self, reviewed: bool, outcome: Option<bool>) -> bool {
+    /// and the review once there is one. While the gateway applies the
+    /// review none can, so the review (and the task waiting for the
+    /// gateway's answer) stays mounted until the answer arrives.
+    fn reachable(self, reviewed: bool, outcome: Option<bool>, applying: bool) -> bool {
+        if applying {
+            return false;
+        }
         match self {
             Self::Source => true,
             Self::Choose => reviewed,
@@ -105,7 +110,11 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
     let tool_value = use_memo(move || Some(tool().label().to_owned()));
     let shown = at();
     let has_review = review.read().is_some();
-    let choose = use_callback(move |part: Part| at.set(part));
+    let choose = use_callback(move |part: Part| {
+        if part.reachable(review.peek().is_some(), *outcome.peek(), *applying.peek()) {
+            at.set(part);
+        }
+    });
     let mut forget = move || {
         review.set(None);
         failure.set(None);
@@ -130,7 +139,7 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
                 Steps { label: name!("Import steps"),
                     for part in Part::ALL {
                         ImportStep { key: "{part:?}", part, current: part == shown, state: part.state(has_review, outcome()),
-                            reachable: part.reachable(has_review, outcome()), onchoose: choose }
+                            reachable: part.reachable(has_review, outcome(), applying()), onchoose: choose }
                     }
                 }
                 if shown == Part::Source {
@@ -399,18 +408,23 @@ mod tests {
         use fc_dioxus::prelude::StepState;
         // Before a preview, only the source can be opened.
         assert_eq!(Part::Source.state(false, None), StepState::Upcoming);
-        assert!(Part::Source.reachable(false, None));
-        assert!(!Part::Choose.reachable(false, None));
-        assert!(!Part::Done.reachable(false, None));
+        assert!(Part::Source.reachable(false, None, false));
+        assert!(!Part::Choose.reachable(false, None, false));
+        assert!(!Part::Done.reachable(false, None, false));
         // A preview finishes the source and opens the choice.
         assert_eq!(Part::Source.state(true, None), StepState::Complete);
         assert_eq!(Part::Choose.state(true, None), StepState::Upcoming);
-        assert!(Part::Choose.reachable(true, None));
+        assert!(Part::Choose.reachable(true, None, false));
+        // While the gateway applies it, no step can be opened: going back to
+        // the source would drop the review waiting for the answer.
+        for part in Part::ALL {
+            assert!(!part.reachable(true, None, true), "{part:?}");
+        }
         // Applying finishes the choice; a refusal marks the import step.
         assert_eq!(Part::Choose.state(true, Some(false)), StepState::Complete);
         assert_eq!(Part::Done.state(true, Some(false)), StepState::Failed);
         assert_eq!(Part::Done.state(true, Some(true)), StepState::Complete);
-        assert!(Part::Done.reachable(true, Some(true)));
+        assert!(Part::Done.reachable(true, Some(true), false));
     }
 
     #[test]
