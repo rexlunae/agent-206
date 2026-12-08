@@ -1,0 +1,208 @@
+//! Agents: persistent, named workers defined by the user (docs/spec/agents.md).
+//!
+//! An agent is a TOML file in the gateway's protected `agents` directory. It
+//! has a role, an optional personality, a function that fixes the most it may
+//! ever hold, and standing instructions. Definitions only describe an agent:
+//! the authority it gets on a project comes from staffing (AGT-030), never
+//! from its file, and every field can only narrow.
+use crate::{Capability, Mode, ProfileProblem};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// The gateway profile directory holding one `<id>.toml` per agent (AGT-001).
+pub const DIRECTORY: &str = "agents";
+/// Longest display name, in bytes.
+pub const MAX_NAME: usize = 80;
+/// Longest role, in bytes.
+pub const MAX_ROLE: usize = 2 * 1024;
+/// Longest personality, in bytes.
+pub const MAX_PERSONALITY: usize = 8 * 1024;
+/// Longest instructions, in bytes.
+pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
+/// Most agents it may hand tickets to.
+pub const MAX_ROUTES: usize = 32;
+/// Most agents that review its tickets.
+pub const MAX_REVIEWERS: usize = 8;
+/// Most skills always offered to it.
+pub const MAX_SKILLS: usize = 32;
+/// Most paired gateways whose events may open tickets for it.
+pub const MAX_ACCEPTS_FROM: usize = 32;
+/// Most models its helpers may use.
+pub const MAX_HELPER_MODELS: usize = 32;
+/// Longest skill or gateway name it lists, in bytes.
+pub const MAX_LISTED_NAME: usize = 128;
+/// The most tickets an agent may work at once.
+pub const MAX_ACTIVE: u8 = 16;
+/// Longest avatar, in bytes.
+pub const MAX_AVATAR: usize = 16;
+/// Most agent files read from the directory.
+pub const MAX_AGENTS: usize = 128;
+
+/// A kind of work: today's modes, plus Operate for business work outside
+/// code and Manage for following work through a team (AGT-010, D-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Function {
+    Chat,
+    Plan,
+    Code,
+    Review,
+    Research,
+    Operate,
+    Manage,
+}
+impl Function {
+    pub const ALL: [Self; 7] = [
+        Self::Chat,
+        Self::Plan,
+        Self::Code,
+        Self::Review,
+        Self::Research,
+        Self::Operate,
+        Self::Manage,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Operate => "Operate",
+            Self::Manage => "Manage",
+            function => function.mode().map_or("", Mode::label),
+        }
+    }
+    /// The mode a function shares its name, prompt and ceiling with; `None`
+    /// for the functions modes do not have.
+    pub fn mode(self) -> Option<Mode> {
+        match self {
+            Self::Chat => Some(Mode::Chat),
+            Self::Plan => Some(Mode::Plan),
+            Self::Code => Some(Mode::Code),
+            Self::Review => Some(Mode::Review),
+            Self::Research => Some(Mode::Research),
+            Self::Operate | Self::Manage => None,
+        }
+    }
+    /// The most an agent of this function may ever hold (AGT-010), fixed by
+    /// the application. Manage's ManageCredentials does not exist yet.
+    pub fn ceiling(self) -> BTreeSet<Capability> {
+        use Capability::*;
+        let grants: &[Capability] = match self {
+            Self::Operate => &[
+                ReadHarness,
+                ReadWorkspace,
+                WriteWorkspace,
+                Network,
+                Download,
+                Browser,
+                UseSecret,
+                SpawnAgent,
+            ],
+            Self::Manage => &[ReadHarness, ReadWorkspace, GitRead, SpawnAgent],
+            function => {
+                return function.mode().map(Mode::ceiling).unwrap_or_default();
+            }
+        };
+        grants.iter().copied().collect()
+    }
+}
+
+/// A model an agent or its helpers use, by the name its provider's API lists
+/// and, when several connections list it, the connection's label.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AgentModel {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+}
+
+/// User-authored agent fields (AGT-002), without gateway-computed metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDraft {
+    /// The file name without `.toml`: 1–64 lowercase letters, digits, `-`, `_`.
+    pub id: String,
+    pub name: String,
+    /// What the agent is responsible for, and what it is not.
+    pub role: String,
+    /// Voice, temperament, values and habits of mind.
+    pub personality: Option<String>,
+    pub function: Function,
+    /// Standing working instructions.
+    pub instructions: String,
+    /// The model it uses; unset until the user chooses one (AGT-004).
+    pub model: Option<AgentModel>,
+    /// Models its helpers may use.
+    pub helper_models: Vec<AgentModel>,
+    /// The most it may hold anywhere; absent means its function's ceiling.
+    pub capabilities: Option<BTreeSet<Capability>>,
+    /// Agents it may hand tickets to, by ID.
+    pub routes: Vec<String>,
+    /// Agents that review its tickets before they close, by ID.
+    pub reviewers: Vec<String>,
+    /// Skills always offered to it, by name.
+    pub skills: Vec<String>,
+    /// Tickets it works at once, 1–16.
+    pub max_active: u8,
+    /// Paired gateways whose events may open tickets for it.
+    pub accepts_from: Vec<String>,
+    /// An emoji or a short glyph shown beside its name.
+    pub avatar: Option<String>,
+    /// A disabled agent is not assigned new work and starts no runs (AGT-007).
+    pub disabled: bool,
+}
+
+/// One agent, as read from its file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    #[serde(flatten)]
+    pub definition: AgentDraft,
+    /// SHA-256 of the file, hex encoded; an update names it (AGT-005).
+    pub digest: String,
+}
+impl Agent {
+    pub fn id(&self) -> &str {
+        &self.definition.id
+    }
+    /// The most this agent may hold anywhere: its function's ceiling,
+    /// narrowed by its own `capabilities` (AGT-011, before staffing).
+    pub fn ceiling(&self) -> BTreeSet<Capability> {
+        let ceiling = self.definition.function.ceiling();
+        match &self.definition.capabilities {
+            Some(own) => ceiling.intersection(own).copied().collect(),
+            None => ceiling,
+        }
+    }
+}
+
+/// Every agent the gateway could read, and every file it could not (AGT-003).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agents {
+    /// In ID order.
+    pub agents: Vec<Agent>,
+    pub problems: Vec<ProfileProblem>,
+}
+impl Agents {
+    pub fn get(&self, id: &str) -> Option<&Agent> {
+        self.agents.iter().find(|a| a.id() == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn functions_keep_their_modes_ceilings_and_add_operate_and_manage() {
+        for function in Function::ALL {
+            if let Some(mode) = function.mode() {
+                assert_eq!(function.ceiling(), mode.ceiling());
+                assert_eq!(function.label(), mode.label());
+            }
+        }
+        // Operate runs no commands and has no git; Manage edits nothing.
+        let operate = Function::Operate.ceiling();
+        assert!(operate.contains(&Capability::UseSecret));
+        assert!(!operate.contains(&Capability::Execute));
+        assert!(!operate.contains(&Capability::GitWrite));
+        let manage = Function::Manage.ceiling();
+        assert!(manage.contains(&Capability::SpawnAgent));
+        assert!(!manage.contains(&Capability::WriteWorkspace));
+    }
+}

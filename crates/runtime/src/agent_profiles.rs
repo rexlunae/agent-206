@@ -430,6 +430,25 @@ pub(crate) fn write_file(
     Ok(())
 }
 
+/// Remove the file `<id>.toml` from a protected gateway directory, only when
+/// it is still the exact file the user reviewed (`expected_digest`).
+pub(crate) fn remove_file(dir: &Path, id: &str, expected_digest: &str) -> Result<(), ProfileError> {
+    let _writer = WRITE_LOCK
+        .lock()
+        .map_err(|_| ProfileError::WriterPoisoned)?;
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    let directory = open_write_dir(dir)?;
+    let name = format!("{id}.toml");
+    match read_current(&directory, &name)? {
+        Some(bytes) if file_digest(&bytes) == expected_digest => {}
+        _ => return Err(ProfileError::Conflict),
+    }
+    directory.remove_file(&name).map_err(ProfileError::Write)?;
+    sync_directory(&directory)
+}
+
 struct StagedFile<'a> {
     directory: &'a cap_std::fs::Dir,
     name: String,
