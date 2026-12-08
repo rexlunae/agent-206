@@ -879,6 +879,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pages_list_what_exists_and_add_in_a_dialog() {
+        for (page, opener, title, fields) in [
+            (
+                Route::Projects {},
+                "New project",
+                ">New project</h2>",
+                &["Project name", "Workspace directory"][..],
+            ),
+            (
+                Route::Downloads {},
+                "New download",
+                ">New download</h2>",
+                &["Download URL", "Filename", "Expected SHA-256"][..],
+            ),
+            (
+                Route::Messengers {},
+                "Add messenger",
+                ">Add a messenger</h2>",
+                &["Vault credential"][..],
+            ),
+            (
+                Route::Schedules {},
+                "Schedule a message",
+                ">Schedule a message</h2>",
+                &["How the message repeats"][..],
+            ),
+        ] {
+            let mut app = Live::app(&page.to_string(), set_up());
+            app.settle();
+            let html = app.html();
+            assert!(html.contains(opener), "{html}");
+            for field in fields {
+                assert!(
+                    !html.contains(field),
+                    "{field} waits for the dialog: {html}"
+                );
+            }
+            app.click("fc-btn fc-btn--primary fc-btn--sm");
+            app.settle();
+            let html = app.html();
+            assert!(html.contains(title), "{html}");
+            for field in fields {
+                assert!(html.contains(field), "{field}: {html}");
+            }
+        }
+    }
+
+    #[test]
     fn pages_have_a_header_without_back_or_forward_buttons() {
         for path in ["/", "/connections", "/security", "/joshua"] {
             let mut app = Live::app(path, set_up());
