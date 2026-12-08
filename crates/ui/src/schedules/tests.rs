@@ -67,8 +67,8 @@ fn jobs_show_their_conversation_author_state_and_refusal() {
     );
     assert_eq!(
         html.matches(&thread.title).count(),
-        3,
-        "two links and one form choice"
+        2,
+        "two links; the form waits for its dialog"
     );
     assert!(html.contains("a conversation that no longer exists"));
     assert!(

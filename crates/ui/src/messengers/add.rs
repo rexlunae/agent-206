@@ -1,5 +1,5 @@
-//! The form that adds a messenger entry. A new entry stays off and allows
-//! no chat until the user says so.
+//! The form that adds a messenger entry, in a dialog. A new entry stays off
+//! and allows no chat until the user says so.
 use crate::State;
 use a206_core::{MessengerConfig, MessengerKind, WebhookFormat};
 use fc_dioxus::prelude::*;
@@ -58,7 +58,7 @@ impl Endpoint {
 }
 
 #[component]
-pub(super) fn AddMessenger() -> Element {
+pub(super) fn AddMessenger(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut kind = use_signal(|| Some(MessengerKind::Telegram.label().to_owned()));
@@ -88,9 +88,18 @@ pub(super) fn AddMessenger() -> Element {
         && (!needs_app || !app_credential().trim().is_empty())
         && (!needs_endpoint || !server().trim().is_empty());
     let endpoint = Endpoint::of(selected);
-    rsx! { Card { variant: CardVariant::Elevated,
-        CardHeader { CardTitle { "Add a messenger" } CardSubtitle { "It stays off and allows no chat until you say so." } }
-        CardBody {
+    rsx! { crate::forms::FormDialog { title: "Add a messenger", submit: "Add messenger", size: DialogSize::Lg, onclose, ready,
+        description: "It stays off and allows no chat until you say so.",
+        onsubmit: move |saving| {
+            let Some(service) = selected else { return };
+            let mut entry = MessengerConfig::new(name().trim().to_owned(), service);
+            entry.credential = Some(credential().trim().to_owned()).filter(|c| service.needs_credential() && !c.is_empty());
+            entry.app_credential = Some(app_credential().trim().to_owned()).filter(|c| service.needs_app_credential() && !c.is_empty());
+            entry.endpoint = Some(server().trim().to_owned()).filter(|e| !e.is_empty());
+            entry.login = Some(login().trim().to_owned()).filter(|l| service.needs_login() && !l.is_empty());
+            entry.format = chosen_format;
+            state.save_settings_for(saving, |settings| settings.messengers.push(entry));
+        },
             if let Some(kind) = selected { Text { tone: TextTone::Muted, "{kind.credential_help()}." } }
             GridAuto {
                 Field { label: rsx! { "Name" }, hint: rsx! { "Lowercase letters, digits and hyphens." }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "team" } }
@@ -115,16 +124,5 @@ pub(super) fn AddMessenger() -> Element {
                 }
                 Field { label: rsx! { "{endpoint.label}" }, hint: rsx! { "{endpoint.hint}" }, Input { value: ReadSignal::from(server), oninput: move |v| server.set(v), placeholder: endpoint.placeholder } }
             }
-        }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
-            let Some(service) = selected else { return };
-            let mut entry = MessengerConfig::new(name().trim().to_owned(), service);
-            entry.credential = Some(credential().trim().to_owned()).filter(|c| service.needs_credential() && !c.is_empty());
-            entry.app_credential = Some(app_credential().trim().to_owned()).filter(|c| service.needs_app_credential() && !c.is_empty());
-            entry.endpoint = Some(server().trim().to_owned()).filter(|e| !e.is_empty());
-            entry.login = Some(login().trim().to_owned()).filter(|l| service.needs_login() && !l.is_empty());
-            entry.format = chosen_format;
-            state.save_settings(|settings| settings.messengers.push(entry));
-        }, "Add messenger" } }
     } }
 }

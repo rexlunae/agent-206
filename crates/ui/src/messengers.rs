@@ -24,11 +24,18 @@ pub(crate) fn Messengers() -> Element {
     let state = use_context::<State>();
     let now = use_catalog_clock(state)();
     let snapshot = state.data.read();
+    let mut adding = use_signal(|| false);
     rsx! { PageFrame { icon: IconName::Send, title: "Messengers", description: "Each allowed chat gets its own conversation, which runs with that conversation's permissions and model. Bot tokens stay in the vault.",
+        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } },
+        if snapshot.settings.messengers.is_empty() {
+            EmptyState { title: rsx! { "No messengers yet" }, icon: rsx! { Icon { name: IconName::Send } },
+                body: rsx! { "Add Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper or a webhook. A new messenger stays off until you turn it on." } }
+        }
         for messenger in &snapshot.settings.messengers {
             MessengerCard { key: "{messenger.name}", now, config: messenger.clone(), status: snapshot.messengers.iter().find(|s| s.name == messenger.name).cloned().unwrap_or_default() }
         }
-        AddMessenger {}
+        if adding() { AddMessenger { onclose: move |_| adding.set(false) } }
     } }
 }
 

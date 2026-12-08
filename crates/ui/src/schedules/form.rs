@@ -7,7 +7,7 @@ use super::{
     },
     send_choices, trigger_args,
 };
-use crate::{State, dispatch};
+use crate::State;
 use a206_core::{
     Command, JobKind, Schedule, ScheduleInputError,
     extension::{ParamKind, ParamSpec},
@@ -131,8 +131,10 @@ impl When {
     }
 }
 
+/// The form that schedules a message, in a dialog. It closes once the
+/// gateway accepted the schedule; a refusal stays inside it.
 #[component]
-pub(super) fn AddJob() -> Element {
+pub(super) fn AddJob(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut thread = use_signal(|| None::<String>);
@@ -171,21 +173,21 @@ pub(super) fn AddJob() -> Element {
         && prepared_schedule.is_some()
         && job_kind.is_ok();
     let arg_error = job_kind.as_ref().err().map(ToString::to_string);
-    rsx! { Card { variant: CardVariant::Elevated,
-        CardHeader { CardTitle { "Schedule a message" } CardSubtitle { "The gateway checks the schedule and the conversation when you add it." } }
-        CardBody { GridAuto {
-            Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "Morning summary" } }
-            Field { label: rsx! { "Conversation" }, Select { label: name!("Conversation to message"), value: ReadSignal::from(thread), placeholder: "Choose a conversation", options: conversations, onchange: move |id: String| thread.set(Some(id)) } }
-            SendFields { sends, text, inputs, arg_error }
-            RepeatFields { when, invalid }
-        } }
-        CardFooter { Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready), onclick: move |_| {
+    rsx! { crate::forms::FormDialog { title: "Schedule a message", submit: "Schedule", size: DialogSize::Lg, onclose, ready,
+        description: "The gateway checks the schedule and the conversation when you add it.",
+        onsubmit: move |saving| {
             let Some(schedule) = prepared_schedule.clone() else { return };
             let Some(thread) = target else { return };
             let Ok(kind) = job_kind.clone() else { return };
             let text = if kind == JobKind::Heartbeat { String::new() } else { text() };
-            dispatch(state, Command::ScheduleJob { name: name().trim().to_owned(), thread, text, schedule, kind });
-        }, "Schedule" } }
+            crate::submit(state, Command::ScheduleJob { name: name().trim().to_owned(), thread, text, schedule, kind }, saving);
+        },
+        GridAuto {
+            Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "Morning summary" } }
+            Field { label: rsx! { "Conversation" }, Select { label: name!("Conversation to message"), value: ReadSignal::from(thread), placeholder: "Choose a conversation", options: conversations, onchange: move |id: String| thread.set(Some(id)) } }
+            SendFields { sends, text, inputs, arg_error }
+            RepeatFields { when, invalid }
+        }
     } }
 }
 
