@@ -57,7 +57,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
 
 A function is a kind of work. It fixes the agent's base instructions and the
 capability ceiling no grant can exceed. Functions are today's modes, plus
-Coordinate.
+Manage.
 
 | Function | For | Ceiling |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Coordinate.
 | Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, SpawnAgent |
 | Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests |
 | Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser |
-| Coordinate | Breaking down and routing tickets, following them to done | ReadHarness, ReadWorkspace, GitRead |
+| Manage | Breaking work into tickets, handing them to its team, starting helpers, lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
 
 - **AGT-010** Each function MUST have a ceiling, fixed by the application as
   in the table, and an editable base prompt stored in the user's settings with
@@ -148,13 +148,34 @@ in. Staffing is where the user grants it access to that project.
 - **AGT-050** An agent MAY create a ticket for, or hand a ticket to, only the
   agents listed in its `routes`, its `reviewers`, the ticket's requester, and
   the user.
-- **AGT-051** A Coordinate agent's routes MUST be shown to the user as its team:
+- **AGT-051** A manager's routes MUST be shown to the user as its team:
   the agents it can hand work to, with their roles.
 - **AGT-052** A refused handoff MUST return a structured `PermissionDenied`
   naming the agent and the routes that would allow it, so the model can tell
   the user what to change.
 - **AGT-053** The user MAY assign any ticket to any agent staffed on its
   project, whatever the routes.
+
+## Managers
+
+A manager is an agent with the Manage function. It does little work itself: it
+splits work into tickets, hands them to the agents it manages, starts helpers
+for quick parallel work, lends those agents the credentials a ticket needs, and
+follows the work to done.
+
+- **AGT-090** A manager's team MUST be the agents in its `routes`. Clients MUST
+  show the team, and each managed agent MUST show its managers.
+- **AGT-091** A manager MUST NOT create, edit or delete agents (decision
+  D-08). It starts helpers (RUN-050) and hands tickets to existing agents;
+  when the team lacks a role, it tells the user which agent would help.
+- **AGT-092** A manager MAY reassign an open ticket among its team, and MAY
+  close or cancel tickets it opened, under the ticket rules (TKT-050, TKT-041).
+- **AGT-093** A manager MAY lend credentials to its team and to other agents
+  of its gateway as [authority.md](authority.md#credential-access-per-agent)
+  allows. It MUST NOT lend more than a ticket needs: one credential, the
+  destinations the work uses, and the shortest expiry that covers it.
+- **AGT-094** A manager SHOULD be woken when a ticket it handed out changes
+  status (AGT-042), so it can follow up without polling.
 
 ## Memory
 
@@ -173,7 +194,7 @@ in. Staffing is where the user grants it access to that project.
   function, named by the user or "Assistant", with no model until the user
   picks one.
 - **AGT-071** Clients SHOULD offer a starter set (Planner, Coder, Reviewer,
-  Researcher and a Coordinator routing to them) that the user adopts
+  Researcher and a Manager routing to them) that the user adopts
   explicitly, with roles and personalities the user can edit before saving.
   Adopting the set MUST NOT grant anything; staffing is a separate step.
 
@@ -183,7 +204,7 @@ in. Staffing is where the user grants it access to that project.
   description as role, mode as function, model, connection, capabilities and
   instructions.
 - **AGT-081** Each agent team MUST become its coordinator's agent with the
-  Coordinate function, `routes` set to the members, and the team's shared
+  Manage function, `routes` set to the members, and the team's shared
   instructions appended to each member's instructions under a heading naming
   the team.
 - **AGT-082** Each existing conversation MUST be attached to an agent: for each

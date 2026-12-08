@@ -22,11 +22,11 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 2 | 0 | 0 |
-| Agents | 4 | 12 | 17 | 4 |
+| Agents | 5 | 13 | 20 | 4 |
 | Tickets | 2 | 12 | 22 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 23 | 8 | 1 | 1 |
-| Authority | 15 | 2 | 1 | 0 |
+| Authority | 15 | 4 | 10 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 24 | 6 | 4 | 0 |
@@ -78,7 +78,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-005 | Partial | GUI create/edit with digest-guarded updates; no CLI editing, no disable or delete with open-ticket checks |
 | AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
 | AGT-007 | Missing | |
-| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Coordinate does not exist |
+| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage does not exist |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
 | AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
@@ -108,6 +108,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-081 | Missing | |
 | AGT-082 | Missing | |
 | AGT-083 | Missing | |
+| AGT-090 | Partial | A team's coordinator is shown with its members |
+| AGT-091 | Conforms | No agent tool creates profiles or teams |
+| AGT-092 – AGT-094 | Missing | |
 
 ## Tickets
 
@@ -204,6 +207,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Missing | |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
+| AUTH-080 | Missing | Credentials have a policy and destinations but no agent list (`CredentialMeta`, `crates/vault-types`) |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`); no agent or lease term |
+| AUTH-082 | Missing | Brokered requests do not name an agent |
+| AUTH-083 | Partial | Policies and destinations change only through the broker; no agent lists exist |
+| AUTH-084 | Missing | |
+| AUTH-085 – AUTH-090 | Missing | No leases |
 
 ## Gateways and clients
 
@@ -250,7 +259,7 @@ Ordered so each step builds on the last and nothing is removed before its
 replacement works. Each step is one or more pull requests.
 
 1. **Agents and staffing** (AGT-001–AGT-012, AGT-030–AGT-033, AUTH-002):
-   the agent type and files, functions with Coordinate, staffing records, and
+   the agent type and files, functions with Manage, staffing records, and
    conversations attached to agents. Profiles keep working, read as agents.
 2. **Prompt assembly and personality** (AGT-020–AGT-024, RUN-060, RUN-061):
    role and personality sections; stop reading `SOUL.md`/`IDENTITY.md` once
@@ -269,10 +278,12 @@ replacement works. Each step is one or more pull requests.
    sources; watchers (TKT-080–TKT-082).
 8. **Helpers** (RUN-050–RUN-055): rename subagent tools, helper models on the
    agent, borrowing limited to routes.
-9. **Many gateways in one client** (GW-020–GW-026): named connections, gateway
+9. **Per-agent credentials and leases** (AUTH-080–AUTH-090, AGT-093): agent
+   lists in the vault, agent identity on brokered requests, then leases.
+10. **Many gateways in one client** (GW-020–GW-026): named connections, gateway
    in routes, combined inbox and Running page.
-10. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the
+11. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the
     peer role, the outbox, remote tickets.
-11. **Remaining gaps**: per-day budgets (AUTH-052), trigger jitter (TRG-013),
+12. **Remaining gaps**: per-day budgets (AUTH-052), trigger jitter (TRG-013),
     pushed events (GW-008), HTTP MCP (INT-031), PDF and audio (RUN-071),
     backend ticket tools (INT-013), RustyClaw agent import (INT-102).

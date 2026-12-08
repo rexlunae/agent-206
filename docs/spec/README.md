@@ -67,4 +67,4 @@ statement:
    the feature document that describes the behavior.
 
 A pull request that changes behavior a requirement covers either conforms to it
-or changes the requirement, with Erica's agreement recorded in decisions.md.
+or changes the requirement, with the project owner's agreement recorded in decisions.md.

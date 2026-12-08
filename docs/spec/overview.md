@@ -24,7 +24,9 @@ These hold everywhere. A feature that cannot meet them is not built.
   ticket, trigger, message, prompt or event carries authority of its own.
 - **INV-003** An agent MUST NOT approve its own request, change a grant, a tool
   permission, an agent definition or a trigger's authority, or unlock the vault.
-  It MAY propose such a change for the user to accept.
+  It MAY propose such a change for the user to accept. The one exception is a
+  manager lending a credential within the vault's per-agent lists
+  (AUTH-085), which never exceeds what the user allowed.
 - **INV-004** Secret values MUST NOT enter model context, extension memory,
   ordinary events, logs, client markup or another gateway. Credentials are
   spent by the vault broker for a bound destination.
