@@ -121,6 +121,20 @@ the contract; the feature documents linked give the current detail.
   findings without changing anything, and offer only repairs their own checks
   found, each confirmed by the user.
 
+## Business services
+
+- **INT-120** Services for non-coding work (accounting, CRM, email, calendars,
+  advertising, storefronts, documents) MUST be reached through MCP servers or
+  extensions, staffed per agent and project, with credentials spent by the
+  broker under the vault's per-agent lists (AUTH-080). The gateway MUST NOT
+  special-case any one service.
+- **INT-121** Email SHOULD be supported as a messenger (receiving into an
+  agent's conversation, sending through the outbox with the same allowlists
+  and approvals as other messengers).
+- **INT-122** Document formats common in business work (spreadsheets, PDF,
+  word-processor files) SHOULD be readable and writable through extensions
+  under ReadWorkspace and WriteWorkspace.
+
 ## Local inference
 
 - **INT-110** Joshua MUST be managed as an owned child process or an SSH session

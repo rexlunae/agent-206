@@ -29,7 +29,7 @@ structure:
 | Authority | 15 | 4 | 10 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 24 | 6 | 4 | 0 |
+| Integrations | 24 | 8 | 5 | 0 |
 
 ## Restructuring
 
@@ -78,7 +78,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-005 | Partial | GUI create/edit with digest-guarded updates; no CLI editing, no disable or delete with open-ticket checks |
 | AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
 | AGT-007 | Missing | |
-| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage does not exist |
+| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage and Operate do not exist, so non-coding work has no fitting ceiling (Research cannot write or use credentials; Code adds commands and git) |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
 | AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
@@ -253,6 +253,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-100, INT-101, INT-103 | Conforms | |
 | INT-102 | Missing | RustyClaw agents and swarms are not imported |
 | INT-110 | Conforms | |
+| INT-120 | Partial | MCP servers and extensions exist; credentials are not per agent |
+| INT-121 | Missing | No email messenger |
+| INT-122 | Partial | Text documents and previews only; no spreadsheet or office-format extension |
 
 ## Path to conformance
 
@@ -260,7 +263,7 @@ Ordered so each step builds on the last and nothing is removed before its
 replacement works. Each step is one or more pull requests.
 
 1. **Agents and staffing** (AGT-001–AGT-012, AGT-030–AGT-033, AUTH-002):
-   the agent type and files, functions with Manage, staffing records, and
+   the agent type and files, functions with Manage and Operate, staffing records, and
    conversations attached to agents. Profiles keep working, read as agents.
 2. **Prompt assembly and personality** (AGT-020–AGT-024, RUN-060, RUN-061):
    role and personality sections; stop reading `SOUL.md`/`IDENTITY.md` once
@@ -287,4 +290,5 @@ replacement works. Each step is one or more pull requests.
     peer role, the outbox, remote tickets.
 12. **Remaining gaps**: per-day budgets (AUTH-052), trigger jitter (TRG-013),
     pushed events (GW-008), HTTP MCP (INT-031), PDF and audio (RUN-071),
-    backend ticket tools (INT-013), RustyClaw agent import (INT-102).
+    backend ticket tools (INT-013), RustyClaw agent import (INT-102), business
+    services, email and office documents (INT-120–INT-122).

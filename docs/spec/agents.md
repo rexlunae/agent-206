@@ -6,6 +6,12 @@ it does and the most it may ever be allowed), and the **authority** the user
 gives it on each project. It receives work as tickets in its inbox, keeps its
 own memory, and talks to the user in conversations and messenger chats.
 
+Agents are not only for code. A staff can include an accountant, a marketer, a
+researcher, a support lead or any other specialist: what makes one an
+accountant is its role, personality, instructions, the tools and credentials
+it is given, and the projects it is staffed on. See
+[Example agents](#example-agents).
+
 Agents replace agent profiles, agent teams and per-conversation modes
 (decision D-01). See [overview.md](overview.md#how-todays-features-fold-into-this-model).
 
@@ -57,7 +63,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
 
 A function is a kind of work. It fixes the agent's base instructions and the
 capability ceiling no grant can exceed. Functions are today's modes, plus
-Manage.
+Manage, and Operate for business work outside code *(pending D-10)*.
 
 | Function | For | Ceiling |
 | --- | --- | --- |
@@ -66,6 +72,7 @@ Manage.
 | Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, SpawnAgent |
 | Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests |
 | Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser |
+| Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent |
 | Manage | Breaking work into tickets, handing them to its team, starting helpers, lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
 
 - **AGT-010** Each function MUST have a ceiling, fixed by the application as
@@ -197,6 +204,55 @@ follows the work to done.
   Researcher and a Manager routing to them) that the user adopts
   explicitly, with roles and personalities the user can edit before saving.
   Adopting the set MUST NOT grant anything; staffing is a separate step.
+
+## Example agents
+
+These show the shape of agent definitions for different kinds of work. They
+are illustrations, not shipped agents; models are left out because they come
+from the user's provider APIs (AGT-004).
+
+```toml
+# agents/books.toml
+name = "Ledger"
+avatar = "📒"
+function = "operate"
+role = """
+Keeps the books for the business: categorizes transactions, reconciles
+accounts monthly, prepares the month-end summary and flags anything that
+needs the owner's decision. Does not pay bills or move money.
+"""
+personality = """
+Careful and plain-spoken. Shows the numbers behind every claim, says when
+something does not reconcile, and never rounds away a discrepancy.
+"""
+skills = ["month-end-close"]
+```
+
+```toml
+# agents/marketing.toml
+name = "Juniper"
+function = "operate"
+role = """
+Plans and drafts marketing: the content calendar, campaign copy and the
+monthly performance report. Publishes nothing without a ticket approved by
+the user.
+"""
+personality = "Warm, concise, allergic to hype. Writes in the brand's voice guide."
+reviewers = ["ops-lead"]
+```
+
+```toml
+# agents/ops-lead.toml
+name = "Ops lead"
+function = "manage"
+role = "Turns the owner's requests into tickets for the books and marketing agents and follows them to done."
+routes = ["books", "marketing"]
+```
+
+The accountant's access to the accounting service is an MCP server or
+extension staffed for it, and the service's credential listed for it in the
+vault (AUTH-080); the marketer gets the ad platform's. Neither can reach the
+other's credentials unless the manager lends one for a ticket (AUTH-085).
 
 ## Migration from profiles, teams and modes
 

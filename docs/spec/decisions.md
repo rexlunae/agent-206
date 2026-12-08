@@ -15,6 +15,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-07 | What may one gateway do to another? | Open tickets for agents the receiving user lists as accepting from that paired gateway, and exchange events; remote events carry no authority. | 2026-12-08 |
 | D-08 | When a manager "spawns other agents", what does it create? | Helpers only: a manager starts helpers and hands tickets to existing agents; only the user creates agents. | 2026-12-08 |
 | D-09 | May a manager lend a credential to an agent the vault does not list? | Yes, with the user's approval of that lend, its business case shown; listed agents get it on the manager's say. | 2026-12-08 |
+| D-10 | How do functions fit business roles (accountants, marketers)? | *Open.* Drafted on the recommendation: add a fixed Operate function for business work (documents, network, credentials, messages; no commands or git). Alternatives: user-defined functions; no functions. | Pending |
 
 ## Choices made while drafting
 
