@@ -68,20 +68,28 @@ pub(crate) fn Overview() -> Element {
     let summary = use_memo(move || summary(&state.data.read(), now()));
     let summary = summary.read();
     let tasks = crate::tasks::Tasks::listener();
+    let line = at_a_glance(summary.waiting, summary.running);
     rsx! { View { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
-        actions: rsx! {
-            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
-                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
-                Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
-        },
         PageColumn {
-            if summary.setup_unfinished {
-                Alert { tone: AlertTone::Warning, title: rsx! { "Setup is not finished" },
-                    actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog",
-                        onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::GetStarted),
-                        "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
-                    "Some steps of the setup checklist remain."
-                }
+            // The theme's own surface leads the page, so the chosen design
+            // and palette color it at once.
+            Card { variant: CardVariant::Feature,
+                CardBody { Stack {
+                    Text { tag: HtmlTag::H2, type_role: TypeRole::Heading2, "Agent 206" }
+                    Text { "{line}" if summary.setup_unfinished { " Some setup steps remain." } }
+                    Cluster {
+                        Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(state.ready()),
+                            onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                            Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
+                        if summary.setup_unfinished {
+                            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                                onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::GetStarted),
+                                "Continue setup" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }
+                        }
+                        LinkButton { variant: ButtonVariant::Secondary, href: Route::Projects {}.to_string(),
+                            Icon { name: IconName::Folder, size: IconSize::Sm } "Open a project" }
+                    }
+                } }
             }
             GridAuto {
                 Glance { route: Route::Inbox {}, label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
@@ -117,6 +125,21 @@ pub(crate) fn Overview() -> Element {
             }
         }
     } }
+}
+
+/// Home's one-line summary of what is going on.
+fn at_a_glance(waiting: usize, running: usize) -> String {
+    let waiting = match waiting {
+        0 => "Nothing is waiting on you".to_owned(),
+        1 => "1 approval or question is waiting on you".to_owned(),
+        n => format!("{n} approvals and questions are waiting on you"),
+    };
+    let running = match running {
+        0 => "no replies are running".to_owned(),
+        1 => "1 reply is running".to_owned(),
+        n => format!("{n} replies are running"),
+    };
+    format!("{waiting}, and {running}.")
 }
 
 /// One count on Home, linking to the page that holds what it counts.
@@ -228,7 +251,7 @@ pub(crate) fn Security() -> Element {
             Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
             Card { CardHeader { CardTitle { "Verified SSH" } } CardBody { p { "Remote connections use your OpenSSH configuration and verified host keys. Gateway setup shows an unknown host's fingerprint and trusts it only after you confirm it." } } }
         }
-        VaultControls {}
+        VaultControls { flows_in_dialog: true }
         GatewayControls {}
         Alert { title: rsx! { "Other credential operations" },
             if crate::terminal_mode() {
@@ -240,39 +263,12 @@ pub(crate) fn Security() -> Element {
     } }
 }
 /// Shared vault controls, with an explicit refusal on unsupported renderers.
+/// On a page of their own, setting the vault up and confirming changes open
+/// in dialogs; inside a dialog they stay where they are.
 #[component]
-pub(crate) fn VaultControls() -> Element {
-    rsx! { crate::vault::VaultSection {} }
+pub(crate) fn VaultControls(#[props(default)] flows_in_dialog: bool) -> Element {
+    rsx! { crate::vault::VaultSection { flows_in_dialog } }
 }
-#[component]
-pub(crate) fn Joshua() -> Element {
-    let mut state = use_context::<State>();
-    let mut label = use_signal(String::new);
-    let mut model = use_signal(String::new);
-    let mut port = use_signal(String::new);
-    let mut remote = use_signal(String::new);
-    let mut service_status =
-        use_signal(|| "Check status to inspect the managed process.".to_owned());
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models locally or over SSH.",
-        Card { CardHeader { CardTitle { "Managed inference" } } CardBody { GridAuto {
-            Field { label: rsx! { "Connection name" }, Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) } }
-            Field { label: rsx! { "Model filename in ~/models" }, Input { value: ReadSignal::from(model), oninput: move |v| model.set(v) } }
-            Field { label: rsx! { "API port" }, Input { value: ReadSignal::from(port), oninput: move |v| port.set(v), r#type: InputType::Number } }
-            Field { label: rsx! { "SSH endpoint (optional)" }, Input { value: ReadSignal::from(remote), oninput: move |v| remote.set(v), placeholder: "ssh://user@host" } }
-        } Text { tone: TextTone::Muted, "{service_status}" } }
-        CardFooter {
-            Button { variant: ButtonVariant::Primary, onclick: move |_| { if let Ok(port) = port().parse() { dispatch(state, Command::StartJoshua { label: label(), model_file: model(), port, remote: (!remote().is_empty()).then_some(remote()) }); } else { state.status.set("Enter a valid API port".into()); } }, "Start Joshua" }
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::StopJoshua), "Stop managed process" }
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| { spawn(async move { if let Ok(Reply::Text(text)) = call(Command::JoshuaStatus).await { service_status.set(text); } }); }, "Check status" }
-        } }
-        Cluster {
-            LinkButton { variant: ButtonVariant::Secondary, href: Route::Downloads {}.to_string(), "Download a model" }
-            LinkButton { variant: ButtonVariant::Secondary, href: Route::Providers {}.to_string(), "Discover models" }
-        }
-        Alert { title: rsx! { "Service ownership" }, "Start requires an installed joshua executable. Stop affects only the process started here. To switch models, stop it and start the selected file. Remote release installation and updating are not implemented yet." }
-    } }
-}
-
 #[component]
 pub(crate) fn Gateway() -> Element {
     let state = use_context::<State>();

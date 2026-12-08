@@ -163,8 +163,9 @@ struct Failure {
 pub(crate) fn VaultSection(
     #[props(default)] provider: Option<ProviderKey>,
     #[props(default)] onsaved: Option<EventHandler<String>>,
+    #[props(default)] flows_in_dialog: bool,
 ) -> Element {
-    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode(), provider, onsaved } }
+    rsx! { VaultPlacement { placement: placement(), terminal: crate::terminal_mode(), provider, onsaved, flows_in_dialog } }
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[component]
@@ -173,6 +174,7 @@ fn VaultPlacement(
     #[props(default)] terminal: bool,
     #[props(default)] provider: Option<ProviderKey>,
     #[props(default)] onsaved: Option<EventHandler<String>>,
+    #[props(default)] flows_in_dialog: bool,
 ) -> Element {
     // Refuse before mounting VaultPanel, including its broker session and all
     // password, authenticator, import and credential-entry state. Masking the
@@ -190,7 +192,7 @@ fn VaultPlacement(
     }
     match placement {
         Placement::Local(root) => {
-            rsx! { VaultPanel { target: root, allow_totp_removal: true, provider, onsaved } }
+            rsx! { VaultPanel { target: root, allow_totp_removal: true, provider, onsaved, flows_in_dialog } }
         }
         Placement::Remote(endpoint) => rsx! {
             Card { variant: CardVariant::Subtle,
@@ -440,6 +442,7 @@ mod tests {
 pub(crate) fn VaultSection(
     #[props(default)] provider: Option<ProviderKey>,
     #[props(default)] onsaved: Option<EventHandler<String>>,
+    #[props(default)] flows_in_dialog: bool,
 ) -> Element {
     let mut verified = use_signal(|| None::<Vec<u8>>);
     let mut key = use_signal(String::new);
@@ -450,7 +453,7 @@ pub(crate) fn VaultSection(
             Alert { tone: AlertTone::Success, title: rsx! { "Encrypted vault connection" },
                 "The broker key is verified for this panel. Passwords and authenticator setup travel encrypted directly to the vault broker."
             }
-            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback(), provider, onsaved }
+            VaultPanel { target, allow_totp_removal: crate::sign_in::confirmed_loopback(), provider, onsaved, flows_in_dialog }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| verified.set(None), "Disconnect vault controls" }
         };
     }
