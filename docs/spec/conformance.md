@@ -281,7 +281,7 @@ replacement works. Each step is one or more pull requests.
 5. **Inbox and automatic work** (AGT-040–AGT-044, TKT-070): agents start Ready
    tickets and are woken by events; the combined inbox.
 6. **Agent ticket tools and routing** (TKT-050–TKT-062, AGT-050–AGT-053): the
-   ticket tools, handoff, review and loop limits. Depends on D-04.
+   ticket tools, handoff, review and loop limits.
 7. **Triggers** (TRG-001, TRG-040–TRG-041, TRG-070–TRG-073, TRG-100): jobs become
    triggers targeting agents, with the open-ticket action and ticket-event
    sources; watchers (TKT-080–TKT-082).
