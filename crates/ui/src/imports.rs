@@ -1,5 +1,5 @@
 //! Shared user review of a gateway-host installation. No secret inputs.
-use crate::{PageFrame, call, error::ErrorNotice};
+use crate::{call, error::ErrorNotice};
 use a206_core::{Command, ErrorKind, ErrorReport, Reply, imports::*};
 use fc_dioxus::prelude::*;
 
@@ -81,8 +81,16 @@ impl Part {
     }
 }
 
+/// The old address of Import: the import dialog over Connections.
 #[component]
 pub(crate) fn Imports() -> Element {
+    rsx! { crate::tasks::OpenOver { task: crate::tasks::Task::Import, over: crate::route::Route::Providers {} } }
+}
+
+/// The import, one step at a time, in a dialog over the page it was opened
+/// from. What import leaves out is folded at the end.
+#[component]
+pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
     let mut source = use_signal(String::new);
     let mut review = use_signal(|| None::<Review>);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -100,10 +108,22 @@ pub(crate) fn Imports() -> Element {
         failure.set(None);
         outcome.set(None);
     };
-    rsx! { PageFrame { icon: IconName::Download, title: "Import", description: "Review settings from another installation before adding them.",
-        Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { "Import settings" } }
-            CardBody { Stack {
+    rsx! { Dialog { open: true, onclose, title: rsx! { "Import settings" }, size: DialogSize::Lg, scrollable: true,
+        footer: rsx! { ImportFooter { shown, has_review, busy: busy(), ready: !source().trim().is_empty(), onchoose: choose, onclose,
+            onpreview: move |_| {
+                busy.set(true); forget();
+                let source = source();
+                let tool = tool();
+                spawn(async move {
+                    let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
+                    match call(command).await.and_then(|reply| reviewed(reply, tool)) {
+                        Ok(result) => { review.set(Some(result)); at.set(Part::Choose); }
+                        Err(error) => failure.set(Some(error)),
+                    }
+                    busy.set(false);
+                });
+            } } },
+            Stack {
                 Steps { label: name!("Import steps"),
                     for part in Part::ALL {
                         ImportStep { key: "{part:?}", part, current: part == shown, state: part.state(has_review, outcome()),
@@ -111,7 +131,7 @@ pub(crate) fn Imports() -> Element {
                     }
                 }
                 if shown == Part::Source {
-                    CardSubtitle { "The path is on the gateway host, including when you connect remotely." }
+                    Text { tone: TextTone::Muted, "The path is on the gateway host, including when you connect remotely." }
                     Field { label: rsx! { "Source tool" }, Select { label: name!("Import source tool"), value: ReadSignal::from(tool_value), availability: Availability::enabled_when(!busy()), options: Tool::ALL.into_iter().map(|tool| SelectChoice::new(tool.label(), tool.label())).collect(), onchange: move |value: String| { tool.set(Tool::ALL.into_iter().find(|tool| tool.label() == value).unwrap_or(Tool::RustyClaw)); forget(); } } }
                     Field { label: rsx! { "Settings directory" }, hint: rsx! { {source_hint(tool())} },
                         Input { value: ReadSignal::from(source), availability: Availability::enabled_when(!busy()), placeholder: "/absolute/settings/directory", oninput: move |value| { source.set(value); forget(); } }
@@ -125,34 +145,48 @@ pub(crate) fn Imports() -> Element {
                         ReviewPanel { key: "{value.id}", review: value, outcome, onsettled: move |_| at.set(Part::Done) }
                     }
                 }
-            } }
-            if shown == Part::Source {
-                // The gateway validates its own host's path syntax. A web/TUI/
-                // desktop client must not apply its platform's filesystem rules.
-                CardFooter {
-                    if has_review {
-                        Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(Part::Choose), "Back to the review" }
+                if shown == Part::Source {
+                    Disclosure { summary: rsx! { "What import leaves out" }, hint: rsx! { "Credentials, vaults and other tools" },
+                        p { "Import adds selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
                     }
-                    Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(busy() || source().trim().is_empty())), onclick: move |_| {
-                        busy.set(true); forget();
-                        let source = source();
-                        let tool = tool();
-                        spawn(async move {
-                            let command = match tool { Tool::RustyClaw => Command::PreviewImport { source: source.into() }, Tool::ClaudeCode | Tool::Codex => Command::PreviewSourceImport { tool, source: source.into() } };
-                            match call(command).await.and_then(|reply| reviewed(reply, tool)) {
-                                Ok(result) => { review.set(Some(result)); at.set(Part::Choose); }
-                                Err(error) => failure.set(Some(error)),
-                            }
-                            busy.set(false);
-                        });
-                    }, if busy() { "Reading source…" } else { "Preview import" } }
                 }
             }
-        }
-        Disclosure { summary: rsx! { "What import leaves out" }, hint: rsx! { "Credentials, vaults and other tools" }, boxed: true,
-            p { "This screen imports selected connection settings and supported disabled messengers. It does not import vaults, plaintext credentials, grants, hooks, plugins or MCP servers. Review a password-protected RustyClaw vault separately on Security or with `agent206 vault import`. Codex conversations and instructions, and Cline, DeepSeek Harness and other adapters, are still planned." }
-        }
     } }
+}
+
+/// The dialog's buttons for the step on screen.
+#[component]
+fn ImportFooter(
+    shown: Part,
+    has_review: bool,
+    busy: bool,
+    ready: bool,
+    onchoose: Callback<Part>,
+    onclose: EventHandler<()>,
+    onpreview: EventHandler<()>,
+) -> Element {
+    rsx! {
+        match shown {
+            Part::Source => rsx! {
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+                if has_review {
+                    Button { variant: ButtonVariant::Secondary, onclick: move |_| onchoose.call(Part::Choose), "Back to the review" }
+                }
+                // The gateway validates its own host's path syntax. A web/TUI/
+                // desktop client must not apply its platform's filesystem rules.
+                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!busy && ready),
+                    onclick: move |_| onpreview.call(()),
+                    if busy { "Reading source…" } else { "Preview import" } }
+            },
+            Part::Choose => rsx! {
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+                Button { variant: ButtonVariant::Secondary, onclick: move |_| onchoose.call(Part::Source), "Back" }
+            },
+            Part::Done => rsx! {
+                Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" }
+            },
+        }
+    }
 }
 
 /// One part in the list of import steps.

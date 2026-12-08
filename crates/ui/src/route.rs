@@ -669,7 +669,6 @@ pub(crate) mod tests {
             (chat.as_str(), false),
             ("/settings", false),
             ("/settings/tools", false),
-            ("/welcome", false),
         ] {
             let html = app_showing(path, snapshot.clone());
             assert_eq!(menu_is_wide(&html), wide, "{path}");
@@ -829,19 +828,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn import_deep_link_offers_the_review_action() {
-        let (dom, history) = app_at("/settings/import");
-        let html = dioxus_ssr::render(&dom);
-        assert_eq!(history.current_route(), "/settings/import");
-        assert!(html.contains(">Import</h1>"));
-        assert!(html.contains("Preview import"));
-        assert!(html.contains("Settings directory"));
-        assert!(html.contains("Import source tool"));
-        assert!(html.contains("RustyClaw"));
-        assert!(html.contains("gateway host"));
-        // Import walks its steps, starting at the source.
+    fn import_opens_its_steps_in_a_dialog_over_connections() {
+        let mut app = Live::app("/settings/import", crate::empty_snapshot());
+        app.settle();
+        let html = app.html();
+        assert!(html.contains(">Connections</h1>"), "{html}");
+        assert!(html.contains("Import…"), "{html}");
         assert!(html.contains("aria-label=\"Import steps\""), "{html}");
         assert!(html.contains("Choose what to add"), "{html}");
+        assert!(html.contains("Preview import"), "{html}");
+        assert!(html.contains("Settings directory"), "{html}");
+        assert!(html.contains("Import source tool"), "{html}");
         assert!(html.contains("What import leaves out"), "{html}");
     }
 
@@ -893,7 +890,7 @@ pub(crate) mod tests {
             .split("</aside>")
             .next()
             .unwrap();
-        for title in ["Connections & services", "Agents", "Security & setup"] {
+        for title in ["Connections & services", "Permissions & security"] {
             assert!(
                 pane.replace("&amp;", "&")
                     .replace("&#38;", "&")
@@ -918,8 +915,6 @@ pub(crate) mod tests {
             "/joshua",
             "/settings/tools",
             "/settings/security",
-            "/settings/import",
-            "/welcome",
         ] {
             assert!(
                 pane.contains(&format!("href=\"{path}\"")),
@@ -962,14 +957,33 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_setup_checklist_is_a_settings_page() {
-        let (dom, history) = app_at("/welcome");
-        let html = dioxus_ssr::render(&dom);
+    fn get_started_is_a_dialog_over_home_not_a_settings_page() {
+        let mut app = Live::app("/welcome", crate::empty_snapshot());
+        app.settle();
+        let html = app.html();
+        assert!(html.contains(">Home</h1>"), "{html}");
+        assert!(html.contains("aria-label=\"Setup steps\""), "{html}");
+        assert!(!html.contains("href=\"/welcome\""), "{html}");
+        assert!(!html.contains("href=\"/settings/import\""), "{html}");
+    }
 
-        assert_eq!(history.current_route(), "/welcome");
-        assert!(html.contains(">Get started</h1>"));
-        assert!(html.contains(SETTINGS_PANE));
-        assert!(html.contains("href=\"/welcome\" aria-current=\"page\""));
+    #[test]
+    fn setup_opens_by_itself_once_until_a_provider_is_connected() {
+        let setup_open = |html: &str| html.contains("aria-label=\"Setup steps\"");
+        let mut fresh = Live::app("/", crate::empty_snapshot());
+        fresh.settle();
+        assert!(setup_open(&fresh.html()), "{}", fresh.html());
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id: Uuid::new_v4(),
+            label: "Local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        let mut set_up = Live::app("/", snapshot);
+        set_up.settle();
+        assert!(!setup_open(&set_up.html()), "{}", set_up.html());
     }
 
     #[test]

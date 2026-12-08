@@ -20,9 +20,11 @@ pub(crate) fn Providers() -> Element {
     let editing = use_signal(|| None::<Uuid>);
     let mut opened = use_signal(|| None::<Opened>);
     let providers = crate::use_snapshot(|snapshot| snapshot.settings.providers.clone());
+    let tasks = crate::tasks::Tasks::listener();
     rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
         PageSection { title: "Model providers", note: "An API endpoint and its vault credential. Its models and reported limits are discovered live.",
             actions: rsx! {
+                Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import…" }
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::Library)), "Provider library" }
                 Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "Add provider" }

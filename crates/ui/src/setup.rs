@@ -309,6 +309,8 @@ fn SetupForm(current: SetupStatus) -> Element {
     // Why the saved gateway could not be used, until someone tries again.
     let mut problem = use_signal(|| current.problem.clone());
     let radios = use_id();
+    // Open at once: this page exists only to choose a gateway.
+    let mut dialog = use_signal(|| true);
     // Leaving setup is only possible once a gateway is configured.
     let can_cancel = !current.required();
     let ssh = kind() == "ssh";
@@ -336,7 +338,7 @@ fn SetupForm(current: SetupStatus) -> Element {
             if let Err(report) = finish(state, target).await {
                 check.set(Check::Failed(report));
             } else {
-                navigator.push(crate::route::Route::Security {});
+                navigator.push(crate::route::Route::Workspace {});
             }
         });
     };
@@ -355,9 +357,55 @@ fn SetupForm(current: SetupStatus) -> Element {
         if let Some(report) = problem() {
             ErrorNotice { report, title: "The saved gateway could not be used".to_string() }
         }
-        Card { variant: CardVariant::Elevated,
-            CardHeader { CardTitle { "Gateway setup" } }
-            CardBody { Stack {
+        if !dialog() {
+            Cluster { Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| dialog.set(true), "Choose a gateway…" } }
+        }
+        Dialog { open: dialog(), title: rsx! { "Gateway setup" }, size: DialogSize::Lg, scrollable: true,
+            // A client with a gateway may keep it; one without stays on this page.
+            onclose: move |_| if can_cancel { let mut setup = state.setup; setup.set(false); } else { dialog.set(false); },
+            footer: rsx! {
+                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy && index > 0),
+                    onclick: move |_| at.set(shown.back(ssh, reviewed())),
+                    "Back" }
+                match shown {
+                    Part::Place => rsx! {
+                        Button { variant: ButtonVariant::Primary, availability: availability.clone(),
+                            onclick: move |_| at.set(if ssh { Part::Address } else { Part::Connect }), "Next" }
+                    },
+                    Part::Address => rsx! {
+                        Button { variant: ButtonVariant::Primary, availability: if endpoint().trim().is_empty() { Availability::Disabled } else { availability.clone() }, busy,
+                            onclick: move |_| {
+                                let endpoint = endpoint().trim().to_owned();
+                                run(Part::Address, Box::pin(async move { Check::from(backend::probe(endpoint).await) }));
+                            },
+                            "Check connection" }
+                    },
+                    Part::Host => rsx! {
+                        if let Check::ReviewKeys(_) = check() {
+                            Button { variant: ButtonVariant::Ghost, availability: availability.clone(),
+                                onclick: move |_| { check.set(Check::Idle); reviewed.set(false); at.set(Part::Address); }, "None match" }
+                        } else if let Check::Ready(_) = check() {
+                            Button { variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| at.set(Part::Connect), "Next" }
+                        }
+                    },
+                    Part::Connect => rsx! {
+                        if ssh {
+                            Button { variant: ButtonVariant::Primary, availability: if matches!(check(), Check::Ready(_)) { availability.clone() } else { Availability::Disabled }, busy,
+                                onclick: move |_| save(GatewayTarget::Ssh { endpoint: endpoint().trim().to_owned() }),
+                                "Save and connect" }
+                        } else {
+                            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
+                                onclick: move |_| save(GatewayTarget::Local),
+                                if cfg!(target_arch = "wasm32") { "Use the web server's computer" } else { "Use this computer" } }
+                        }
+                    },
+                }
+                if can_cancel {
+                    Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut setup = state.setup; setup.set(false); }, "Keep current gateway" }
+                }
+            },
+            Stack {
                 Steps { label: name!("Gateway setup steps"),
                     for part in parts.iter().copied() {
                         PartStep { key: "{part:?}", part, current: part == shown, state: part.state(shown, &check()),
@@ -413,50 +461,8 @@ fn SetupForm(current: SetupStatus) -> Element {
                             p { if cfg!(target_arch = "wasm32") { "The web server's computer starts a gateway with its profile when one is needed." } else { "This computer starts a gateway with this profile when one is needed." } }
                         }
                         CheckOutcome { check: if matches!(check(), Check::Ready(_)) { Check::Idle } else { check() }, doing: "Connecting…", failed: "Could not use this gateway" }
-                        Text { tone: TextTone::Muted, "Next, Security creates or unlocks the gateway's encrypted vault, verifies an authenticator and pairs the gateway. Choosing a location alone does not secure it." }
+                        Text { tone: TextTone::Muted, "Next, Get started walks through the gateway's encrypted vault, an authenticator, pairing and a model provider. Choosing a location alone does not secure it." }
                     },
-                }
-            } }
-            CardFooter {
-                Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy && index > 0),
-                    onclick: move |_| at.set(shown.back(ssh, reviewed())),
-                    "Back" }
-                match shown {
-                    Part::Place => rsx! {
-                        Button { variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| at.set(if ssh { Part::Address } else { Part::Connect }), "Next" }
-                    },
-                    Part::Address => rsx! {
-                        Button { variant: ButtonVariant::Primary, availability: if endpoint().trim().is_empty() { Availability::Disabled } else { availability.clone() }, busy,
-                            onclick: move |_| {
-                                let endpoint = endpoint().trim().to_owned();
-                                run(Part::Address, Box::pin(async move { Check::from(backend::probe(endpoint).await) }));
-                            },
-                            "Check connection" }
-                    },
-                    Part::Host => rsx! {
-                        if let Check::ReviewKeys(_) = check() {
-                            Button { variant: ButtonVariant::Ghost, availability: availability.clone(),
-                                onclick: move |_| { check.set(Check::Idle); reviewed.set(false); at.set(Part::Address); }, "None match" }
-                        } else if let Check::Ready(_) = check() {
-                            Button { variant: ButtonVariant::Primary, availability: availability.clone(),
-                                onclick: move |_| at.set(Part::Connect), "Next" }
-                        }
-                    },
-                    Part::Connect => rsx! {
-                        if ssh {
-                            Button { variant: ButtonVariant::Primary, availability: if matches!(check(), Check::Ready(_)) { availability.clone() } else { Availability::Disabled }, busy,
-                                onclick: move |_| save(GatewayTarget::Ssh { endpoint: endpoint().trim().to_owned() }),
-                                "Save and connect" }
-                        } else {
-                            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
-                                onclick: move |_| save(GatewayTarget::Local),
-                                if cfg!(target_arch = "wasm32") { "Use the web server's computer" } else { "Use this computer" } }
-                        }
-                    },
-                }
-                if can_cancel {
-                    Button { variant: ButtonVariant::Ghost, onclick: move |_| { let mut setup = state.setup; setup.set(false); }, "Keep current gateway" }
                 }
             }
         }

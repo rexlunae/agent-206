@@ -4,7 +4,7 @@
 //! page itself, and a fact nobody reported stays unknown. The steps are the
 //! ones `agent206 setup` walks through, plus a provider, agent profiles and a
 //! first conversation; projects, messengers and skills follow as extras.
-use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
+use crate::{State, call, dispatch, error::ErrorNotice, route::Route};
 use a206_core::{
     AgentProfiles, Command, ErrorKind, ErrorReport, GatewayPhase, Mode, Reply, SkillSummary,
 };
@@ -54,10 +54,10 @@ impl VaultProgress {
 pub(crate) const VAULT_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 
 mod steps;
-pub(crate) use steps::unfinished;
 use steps::{Progress, Step, extras, steps};
 #[cfg(test)]
 use steps::{agent_step, provider_step, vault_steps};
+pub(crate) use steps::{needs_setup, unfinished};
 
 /// The profile's skills as the gateway last listed them, and a way to list
 /// them again; `None` while a listing is pending.
@@ -145,9 +145,19 @@ fn use_profile_listing(state: State) -> ProfileListing {
     listing
 }
 
+/// The old address of Get started: the setup dialog over the workspace.
 #[component]
 pub(crate) fn Welcome() -> Element {
+    rsx! { crate::tasks::OpenOver { task: crate::tasks::Task::GetStarted, over: Route::Workspace {} } }
+}
+
+/// First-run setup, one step at a time, in a dialog. It opens by itself once
+/// a gateway answers with nothing set up, and from the workspace's banner,
+/// General settings and the command palette.
+#[component]
+pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
+    let tasks = crate::tasks::Tasks::listener();
     let progress = use_context_provider(|| VaultProgress(Signal::new(None)));
     let now = crate::catalogs::use_catalog_clock(state)();
     let listing = use_skill_listing(state);
@@ -183,7 +193,11 @@ pub(crate) fn Welcome() -> Element {
         .get(shown)
         .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     let no_conversations = snapshot.threads.is_empty();
-    rsx! { PageFrame { icon: IconName::Check, title: "Get started", description: "Set up Agent 206 one step at a time. Each step shows what your gateway and vault report now, so you can also do them in any order.",
+    let all_done = steps.iter().all(|step| step.progress == Progress::Done);
+    rsx! { Dialog { open: true, onclose, title: rsx! { "Get started" }, size: DialogSize::Lg, scrollable: true,
+        description: rsx! { "Set up Agent 206 one step at a time. Each step shows what your gateway and vault report now, so you can also do them in any order." },
+        footer: rsx! { Button { variant: if all_done { ButtonVariant::Primary } else { ButtonVariant::Ghost }, onclick: move |_| onclose.call(()), if all_done { "Done" } else { "Not now" } } },
+        Stack {
         SetupFlow { steps, shown, onchoose: move |index| chosen.set(Some(index)), no_conversations,
             onrecheck: move |()| profiles.reload() }
         if let Some(Err(report)) = profile_result {
@@ -208,11 +222,12 @@ pub(crate) fn Welcome() -> Element {
         Disclosure { summary: rsx! { "Other ways to set up" }, hint: rsx! { "Import, or the terminal" },
             Stack {
                 p { "Review a RustyClaw installation and select connections or disabled messengers to add. Credentials and tool permissions stay unchanged." }
-                Cluster { LinkButton { href: Route::Imports {}.to_string(), variant: ButtonVariant::Secondary, "Review import" } }
+                Cluster { Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import settings…" } }
                 Text { tone: TextTone::Muted, "Working in a terminal? `agent206 setup` runs the gateway, vault, authenticator and pairing steps through the same requests, then prints the health report." }
             }
         }
-    } }
+    } } }
 }
 
 /// The titles of the steps done with the vault card.
@@ -243,11 +258,9 @@ fn SetupFlow(
         .count();
     let total = steps.len();
     let current = steps.get(shown).cloned();
-    rsx! { Card { variant: CardVariant::Elevated,
-        CardHeader { CardTitle { "Setup" }
-            Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" }
-        }
-        CardBody { Sidebar {
+    rsx! { Stack {
+        Cluster { Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" } }
+        Sidebar {
             Steps { label: name!("Setup steps"), vertical: true,
                 for (index, step) in steps.iter().enumerate() {
                     SetupStep { key: "{step.title}", step: step.clone(), index, current: index == shown, onchoose }
@@ -287,7 +300,7 @@ fn SetupFlow(
                     }
                 }
             } }
-        } }
+        }
     } }
 }
 
@@ -738,8 +751,9 @@ mod tests {
     #[test]
     fn the_page_walks_the_setup_steps_one_at_a_time() {
         crate::route::tests::configured();
-        let html =
-            crate::route::tests::render_page(crate::empty_snapshot(), || rsx! { Welcome {} });
+        let html = crate::route::tests::render_page(crate::empty_snapshot(), || {
+            rsx! { GetStartedDialog { onclose: |_| {} } }
+        });
         // Nothing has reported yet, so nothing is counted as done.
         assert!(html.contains("0 of 7 done"), "{html}");
         // Every step is listed in order, and the first not yet done is on screen.

@@ -12,7 +12,7 @@ pub(crate) struct SettingsSection {
 /// The settings pages in their groups, as the pane, the command palette and
 /// the page checks list them. The area's own page, General, comes first in
 /// the pane and is not among them.
-pub(crate) fn sections() -> [SettingsSection; 3] {
+pub(crate) fn sections() -> [SettingsSection; 2] {
     use Route::*;
     [
         SettingsSection {
@@ -20,12 +20,8 @@ pub(crate) fn sections() -> [SettingsSection; 3] {
             items: vec![Providers {}, Messengers {}, Joshua {}],
         },
         SettingsSection {
-            title: "Agents",
-            items: vec![Tools {}],
-        },
-        SettingsSection {
-            title: "Security & setup",
-            items: vec![Security {}, Imports {}, Welcome {}],
+            title: "Permissions & security",
+            items: vec![Tools {}, Security {}],
         },
     ]
 }
@@ -63,8 +59,9 @@ pub(crate) fn SettingsArea() -> Element {
 #[component]
 pub(crate) fn Settings() -> Element {
     let state = use_context::<State>();
+    let tasks = crate::tasks::Tasks::listener();
     rsx! { PageFrame { icon: IconName::Settings, title: "General",
-        description: "How this app looks, and the gateway it is connected to.",
+        description: "How this app looks, the gateway it is connected to, and setting it up.",
         GridAuto {
             Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
                 Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
@@ -74,6 +71,14 @@ pub(crate) fn Settings() -> Element {
             }
             Shortcut { icon: Route::Gateway {}.icon(), title: "Gateway", note: "The gateway's connection, process and service health.",
                 LinkButton { variant: ButtonVariant::Secondary, href: Route::Gateway {}.to_string(), "Open Gateway" }
+            }
+            Shortcut { icon: IconName::Check, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::GetStarted), "Open setup" }
+            }
+            Shortcut { icon: IconName::Download, title: "Import", note: "Connections and messengers from RustyClaw, Claude Code or Codex.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import settings" }
             }
         }
     } }
