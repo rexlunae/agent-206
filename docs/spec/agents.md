@@ -150,7 +150,7 @@ in. Staffing is where the user grants it access to that project.
 
 ## Routing
 
-*(pending D-04: the recommended answer is drafted here.)*
+Decision D-04: an agent hands work only to the agents its definition lists.
 
 - **AGT-050** An agent MAY create a ticket for, or hand a ticket to, only the
   agents listed in its `routes`, its `reviewers`, the ticket's requester, and
