@@ -1,7 +1,6 @@
-//! The details beside a conversation, as sections that open one at a time:
-//! usage and cost, context, the engine and its grants, tools, run limits and
-//! delegation. The composer's popover shows the same sections in split view,
-//! which has no pane.
+//! A conversation's details, in a dialog over it, as sections that open one
+//! at a time: usage and cost, context, the engine and its grants, tools, run
+//! limits and delegation.
 use super::Details;
 use crate::{State, dispatch, use_snapshot, use_thread};
 use a206_core::{
@@ -12,7 +11,8 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 mod facts;
 
-/// The pane: what the conversation runs on at a glance, then its sections.
+/// The dialog: what the conversation runs on at a glance, then its sections.
+/// It is rendered only while it is open, so a closed one reads nothing.
 #[component]
 pub(super) fn Inspector(thread: Thread) -> Element {
     let Details {
@@ -20,20 +20,17 @@ pub(super) fn Inspector(thread: Thread) -> Element {
         mut expanded,
     } = Details::use_shared();
     let all = expanded();
-    rsx! { Pane { title: "Details", side: PaneSide::End, id: "conversation-details",
-        actions: rsx! {
-            IconButton { icon: if all { IconName::Minus } else { IconName::Maximize },
-                label: if all { name!("Close every section") } else { name!("Open every section") },
-                title: if all { "Close every section" } else { "Open every section" },
-                size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                onclick: move |_| expanded.set(!all),
+    rsx! { Dialog { open: true, onclose: move |_| open.set(None), size: DialogSize::Lg, scrollable: true,
+        title: rsx! { "Conversation details" }, description: rsx! { "{thread.title}" },
+        close_label: name!("Close details"),
+        footer: rsx! {
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| expanded.set(!all),
+                Icon { name: if all { IconName::Minus } else { IconName::Maximize }, size: IconSize::Sm }
+                if all { "Close every section" } else { "Open every section" }
             }
-            IconButton { icon: IconName::Close, label: name!("Close details"), title: "Close details",
-                size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                onclick: move |_| open.set(false),
-            }
+            Button { variant: ButtonVariant::Primary, onclick: move |_| open.set(None), "Done" }
         },
-        PaneBody { Sections { thread } }
+        Sections { thread }
     } }
 }
 

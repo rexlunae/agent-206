@@ -139,24 +139,24 @@ fn running() -> Running {
         (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
     assert!(settled, "the app never stops rendering");
     let state = crate::state::provided::<State>(&dom).expect("the shell provides the app's state");
-    // The details pane and its sections are closed until asked for. Open them
+    // The details and their sections are closed until asked for. Open them
     // all, so everything they show is on screen while the reply streams.
     let details = crate::state::provided::<crate::conversation::Details>(&dom)
-        .expect("the shell provides the details pane's state");
+        .expect("the shell provides the state of the details");
     dom.in_scope(ScopeId::ROOT, || {
         let crate::conversation::Details {
             mut open,
             mut expanded,
         } = details;
-        open.set(true);
+        open.set(Some(id));
         expanded.set(true);
     });
     let settled =
         (0..20).any(|_| renders_during(|| dom.render_immediate(&mut NoOpMutations)).is_empty());
     assert!(settled, "the app never stops rendering with details open");
     assert!(
-        dioxus_ssr::render(&dom).contains("id=\"conversation-details\""),
-        "the details pane did not open"
+        dioxus_ssr::render(&dom).contains("Close every section"),
+        "the details did not open"
     );
     Running {
         dom,
@@ -241,7 +241,6 @@ fn a_reply_streaming_into_the_open_conversation_renders_its_message_alone() {
         "RunSettings",
         "ModelSelector",
         "UsageWidgets",
-        "DetailsPopover",
         "Inspector",
         "Sections",
         "Section",

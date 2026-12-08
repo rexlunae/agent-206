@@ -85,7 +85,7 @@ fn snapshot() -> (Snapshot, Uuid) {
         call
     })
     .collect();
-    // Usage the details pane lists, beside figures no provider reported.
+    // Usage the details list, beside figures no provider reported.
     let last = a206_core::Usage {
         input_tokens: Some(18_420),
         output_tokens: Some(612),
@@ -132,9 +132,9 @@ fn Root() -> Element {
 #[derive(Clone, Copy, PartialEq)]
 enum Details {
     Closed,
-    /// The pane, with its sections as they start.
-    Pane,
-    /// The pane with every section open.
+    /// The dialog, with its sections as they start.
+    Dialog,
+    /// The dialog with every section open.
     Sections,
 }
 
@@ -149,15 +149,32 @@ fn render(path: &str, page: Page, details: Details) -> String {
     if details != Details::Closed
         && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
     {
+        // The details are those of the conversation the address names.
+        let conversation = path
+            .rsplit('/')
+            .next()
+            .and_then(|last| last.split('?').next())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
         dom.in_scope(ScopeId::ROOT, || {
             let crate::conversation::Details {
                 mut open,
                 mut expanded,
             } = shared;
-            open.set(true);
+            open.set(conversation);
             expanded.set(details == Details::Sections);
         });
-        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        // Twice: a dialog finds out that nothing here can show it as a modal
+        // one, and then opens in place, where its text can be measured.
+        for _ in 0..3 {
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        }
+        // Only a conversation's page has details to open.
+        let html = dioxus_ssr::render(&dom);
+        assert!(
+            conversation.is_none()
+                || html.contains("Conversation details</h2>") && html.contains(" open=true"),
+            "the details of {path} did not open"
+        );
     }
     dioxus_ssr::render(&dom)
 }
@@ -460,13 +477,13 @@ fn capture_every_page() {
         "/conversations/{chat}?split={}",
         snapshot.threads[1].id
     ));
-    // The open conversation is captured again with its details pane open,
+    // The open conversation is captured again with its details open,
     // and once more with every section of it open.
     let open = format!("/conversations/{chat}");
     let pages = paths
         .iter()
         .map(|path| (path, Details::Closed))
-        .chain([(&open, Details::Pane), (&open, Details::Sections)]);
+        .chain([(&open, Details::Dialog), (&open, Details::Sections)]);
     for (path, details) in pages {
         for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
             let body = render(
@@ -487,7 +504,7 @@ fn capture_every_page() {
             };
             let name = match details {
                 Details::Closed => name,
-                Details::Pane => format!("{name}-details"),
+                Details::Dialog => format!("{name}-details"),
                 Details::Sections => format!("{name}-details-open"),
             };
             std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();

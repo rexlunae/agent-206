@@ -180,6 +180,11 @@ impl Route {
                     .flat_map(|section| section.items),
             )
     }
+    /// Whether this page is shown beside a list of its own: the
+    /// conversations of the Chat area or the pages of the Settings area.
+    pub(crate) fn brings_a_list(&self) -> bool {
+        matches!(self, Self::Conversations {} | Self::Chat { .. }) || self.is_settings()
+    }
     /// Whether this page is part of the Settings area.
     pub(crate) fn is_settings(&self) -> bool {
         *self == Self::Settings {}
@@ -460,13 +465,14 @@ pub(crate) mod tests {
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![thread.clone()];
         let mut dom = app_with(&format!("/conversations/{}", thread.id), snapshot);
-        let pane = "id=\"conversation-details\"";
+        // The dialog's own button; the title bar's only names the details.
+        let pane = "Open every section";
         assert!(!dioxus_ssr::render(&dom).contains(pane));
 
         let crate::conversation::Details {
             mut open,
             mut expanded,
-        } = crate::state::provided(&dom).expect("the shell provides the details pane's state");
+        } = crate::state::provided(&dom).expect("the shell provides the state of the details");
         let mut shown = |change: &mut dyn FnMut()| {
             dom.in_scope(dioxus::core::ScopeId::ROOT, change);
             dom.render_immediate(&mut dioxus::core::NoOpMutations);
@@ -479,7 +485,7 @@ pub(crate) mod tests {
             "Save limits",
             "Subagent models",
         ];
-        let html = shown(&mut || open.set(true));
+        let html = shown(&mut || open.set(Some(thread.id)));
         assert!(html.contains(pane), "{html}");
         // Usage starts open. Every other section is named and holds nothing.
         assert!(html.contains("Nothing reported yet"), "{html}");
@@ -496,12 +502,12 @@ pub(crate) mod tests {
         for text in inside {
             assert!(html.contains(text), "no open section holds {text}: {html}");
         }
-        let html = shown(&mut || open.set(false));
+        let html = shown(&mut || open.set(None));
         assert!(!html.contains(pane), "{html}");
     }
 
-    /// A conversation as the shell shows it: with drafts and a details pane
-    /// that starts closed.
+    /// A conversation as the shell shows it: with drafts and no details
+    /// open.
     #[component]
     fn Conversing(id: Uuid) -> Element {
         use_context_provider(crate::conversation::Drafts::new);
@@ -525,7 +531,8 @@ pub(crate) mod tests {
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![thread];
         let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
-        let pane = "id=\"conversation-details\"";
+        // The dialog's own button; the title bar's only names the details.
+        let pane = "Open every section";
         page.type_into(
             "fc-input--autosize !a206-compose-input",
             "The release branch",
@@ -534,8 +541,13 @@ pub(crate) mod tests {
 
         page.click_named("Conversation details");
         assert!(page.html().contains(pane), "the details opened");
-        page.click_named("Conversation details");
+        page.click_named("Close details");
         assert!(!page.html().contains(pane), "the details closed");
+        // The composer's usage figures open the same dialog.
+        page.click("a206-context-widget");
+        assert!(page.html().contains(pane), "the details opened again");
+        page.click_named("Close details");
+        assert!(!page.html().contains(pane));
         // The conversation was there throughout: none of it was written again.
         let written = page.written();
         assert!(
@@ -566,19 +578,134 @@ pub(crate) mod tests {
         // What the run limits editor writes when it is built.
         let limits = |written: &[String]| written.iter().any(|text| text.contains("Saved here:"));
 
-        page.click_named("Open every section");
+        // The dialog's one plain button opens every section, then closes them.
+        let every_section = "fc-btn--ghost !fc-btn--sm";
+        page.click(every_section);
         assert!(page.html().contains("Save limits"));
         assert!(limits(&page.written()), "opening a section builds it");
         // Closed and opened again, in bulk, each section is the one it was:
         // a limit being edited is still in its field.
-        page.click_named("Close every section");
+        assert!(page.html().contains("Close every section"));
+        page.click(every_section);
         assert!(page.html().contains("Save limits"), "a built section stays");
-        page.click_named("Open every section");
+        page.click(every_section);
         let written = page.written();
         assert!(
             !limits(&written),
             "run limits were built again: {written:?}"
         );
+    }
+
+    /// Whether the main menu is wide, from its toggle: `false` is the rail.
+    fn menu_is_wide(html: &str) -> bool {
+        let toggle = "aria-label=\"Navigation sidebar\" aria-expanded=\"";
+        let state = html.split(toggle).nth(1).expect("the menu has a toggle");
+        state.starts_with("true")
+    }
+
+    #[test]
+    fn the_main_menu_is_its_rail_beside_a_list_and_each_width_is_remembered() {
+        let thread = a206_core::Thread::new("Listed".to_string(), a206_core::Mode::Chat);
+        let chat = format!("/conversations/{}", thread.id);
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread];
+        // Chat and Settings bring a list of their own, which is then the
+        // only wide column on the left.
+        for (path, wide) in [
+            ("/", true),
+            ("/projects", true),
+            ("/agents", true),
+            ("/gateway", true),
+            ("/conversations", false),
+            (chat.as_str(), false),
+            ("/settings", false),
+            ("/settings/tools", false),
+            ("/welcome", false),
+        ] {
+            let html = app_showing(path, snapshot.clone());
+            assert_eq!(menu_is_wide(&html), wide, "{path}");
+        }
+
+        // The toggle changes the width for the kind of area on screen.
+        let mut app = Live::app("/", snapshot);
+        app.click_named("Navigation sidebar");
+        assert!(!menu_is_wide(&app.html()), "Home's menu folds");
+        app.go(Route::Conversations {});
+        assert!(!menu_is_wide(&app.html()));
+        app.click_named("Navigation sidebar");
+        assert!(menu_is_wide(&app.html()), "the menu opens beside the list");
+        app.go(Route::Settings {});
+        assert!(menu_is_wide(&app.html()), "Settings is beside a list too");
+        app.go(Route::Workspace {});
+        assert!(!menu_is_wide(&app.html()), "Home's menu is as it was left");
+        app.go(Route::Conversations {});
+        assert!(menu_is_wide(&app.html()), "and so is the one beside a list");
+    }
+
+    #[test]
+    fn the_main_menu_shows_the_gateways_state_in_color() {
+        let sidebar = |html: &str| {
+            html.split("aria-label=\"Workspace navigation\"")
+                .nth(1)
+                .unwrap()
+                .split("</nav>")
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        // A snapshot means the gateway answered.
+        let connected = sidebar(&app_showing("/", crate::empty_snapshot()));
+        assert!(connected.contains("fc-badge--success"), "{connected}");
+        assert!(connected.contains("Gateway connected"), "{connected}");
+        let (dom, _) = app_at("/");
+        let offline = sidebar(&dioxus_ssr::render(&dom));
+        assert!(offline.contains("fc-badge--warning"), "{offline}");
+        assert!(offline.contains("Gateway offline"), "{offline}");
+        // The rail has no room for the words: the dot keeps its color, and
+        // the link keeps its name.
+        let rail = sidebar(&app_showing("/settings", crate::empty_snapshot()));
+        assert!(rail.contains("fc-badge--success"), "{rail}");
+        assert!(rail.contains("aria-label=\"Gateway connected\""), "{rail}");
+        assert!(!rail.contains(">Gateway connected<"), "{rail}");
+        // On the gateway's own page the link is the current one.
+        let own = sidebar(&app_showing("/gateway", crate::empty_snapshot()));
+        assert!(own.contains("aria-current=\"page\""), "{own}");
+    }
+
+    #[test]
+    fn new_chat_and_search_are_above_the_conversation_list() {
+        let html = app_showing("/conversations", crate::empty_snapshot());
+        let menu = html
+            .split("aria-label=\"Workspace navigation\"")
+            .nth(1)
+            .unwrap()
+            .split("</nav>")
+            .next()
+            .unwrap();
+        assert!(
+            !menu.contains("New chat") && !menu.contains("Search"),
+            "{menu}"
+        );
+        let list = html
+            .split(">Conversations</h2>")
+            .nth(1)
+            .unwrap()
+            .split("</aside>")
+            .next()
+            .unwrap();
+        assert!(list.contains("New chat"), "{list}");
+        assert!(list.contains("Search"), "{list}");
+
+        // Search opens the palette, as Ctrl+K does anywhere.
+        let palette_open = |html: &str| {
+            html.split("<dialog")
+                .filter_map(|dialog| dialog.split('>').next())
+                .any(|tag| tag.contains("a206-palette") && tag.contains("open=true"))
+        };
+        let mut app = Live::app("/conversations", crate::empty_snapshot());
+        assert!(!palette_open(&app.html()));
+        app.click("fc-btn--secondary fc-btn--sm !fc-btn--icon");
+        assert!(palette_open(&app.html()), "{}", app.html());
     }
 
     #[test]
@@ -617,7 +744,7 @@ pub(crate) mod tests {
                 .next()
                 .unwrap();
             assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
-            assert_eq!(sidebar.matches("<li").count(), 15, "{path}: {sidebar}");
+            assert_eq!(sidebar.matches("<li").count(), 14, "{path}: {sidebar}");
         }
         // The Chat area lists them instead, beside the open conversation,
         // whose title is the bar's.
@@ -826,6 +953,8 @@ pub(crate) mod tests {
         id: Uuid,
         split: Option<Columns>,
         message: Option<Uuid>,
+        /// The conversation whose details are open.
+        details: Option<Uuid>,
     }
 
     #[derive(Clone, Debug, PartialEq, Routable)]
@@ -951,17 +1080,47 @@ pub(crate) mod tests {
                 rsx! { Router::<PageRoute> {} }
             }
             dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
-            let mut dom = VirtualDom::new(app);
+            let dom = VirtualDom::new(app);
             dom.provide_root_context(snapshot.clone());
             dom.provide_root_context(crate::Preloaded(snapshot));
             dom.provide_root_context(PageUnderTest(Rc::new(page)));
             dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+            Self::mounted(dom)
+        }
+        /// The whole app at `path`, showing `snapshot` as if the gateway had
+        /// sent it.
+        pub(crate) fn app(path: &str, snapshot: a206_core::Snapshot) -> Self {
+            use dioxus::history::{History, MemoryHistory};
+            use std::rc::Rc;
+            configured();
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let dom = VirtualDom::new(crate::App);
+            dom.provide_root_context(
+                Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>
+            );
+            dom.provide_root_context(crate::Preloaded(snapshot));
+            Self::mounted(dom)
+        }
+        /// Go to `route`, as a link to it would.
+        pub(crate) fn go(&mut self, route: Route) {
+            self.dom.in_scope(dioxus::core::ScopeId::ROOT, || {
+                dioxus::router::root_router()
+                    .expect("the app has a router")
+                    .push(route);
+            });
+            self.settle();
+        }
+        /// Build `dom` and follow it from its first edits.
+        fn mounted(mut dom: VirtualDom) -> Self {
+            fn nothing() -> Element {
+                rsx! {}
+            }
             let mut live = Self {
                 elements: std::collections::BTreeMap::new(),
                 inside: std::collections::BTreeMap::new(),
                 stack: Vec::new(),
                 written: Vec::new(),
-                dom: VirtualDom::new(app),
+                dom: VirtualDom::new(nothing),
             };
             let first = dom.rebuild_to_vec();
             live.record(&first.edits);
@@ -1202,9 +1361,10 @@ pub(crate) mod tests {
         let state = loaded_state(fixture.snapshot.clone());
         use_context_provider(|| state);
         use_context_provider(crate::conversation::Drafts::new);
-        // Every details section starts open, so a test reads what is inside.
+        // The details of the fixture's choice are open with every section
+        // open, so a test reads what is inside.
         let details = crate::conversation::Details {
-            open: use_signal(|| false),
+            open: use_signal(|| fixture.details),
             expanded: use_signal(|| true),
         };
         use_context_provider(|| details);
@@ -1255,15 +1415,28 @@ pub(crate) mod tests {
         child.parent = Some(parent.id);
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![parent.clone(), child.clone()];
-        let html = render_thread(ThreadFixture {
+        let fixture = ThreadFixture {
             snapshot,
             id: parent.id,
             split: Columns::of([child.id]),
             message: None,
+            details: Some(parent.id),
+        };
+        // One dialog, for the conversation that was asked about.
+        let html = render_thread(fixture.clone());
+        let dialog = |html: &str| html.split("<dialog").nth(1).map(str::to_owned);
+        let details = dialog(&html).expect("the parent's details are open");
+        assert_eq!(details.matches(">Subagents<").count(), 1);
+        assert!(details.contains(&child.title), "its subagent is listed");
+        assert!(!details.contains("No subagents yet"));
+        let html = render_thread(ThreadFixture {
+            details: Some(child.id),
+            ..fixture
         });
-        assert_eq!(html.matches(">Subagents<").count(), 2, "{html}");
-        assert!(html.contains("Delegated from"), "{html}");
-        assert!(html.contains("No subagents yet"), "{html}");
+        let details = dialog(&html).expect("the child's details are open");
+        assert_eq!(details.matches(">Subagents<").count(), 1);
+        assert!(details.contains("Delegated from"));
+        assert!(details.contains("No subagents yet"));
     }
 
     #[test]
@@ -1277,6 +1450,7 @@ pub(crate) mod tests {
             id: first.id,
             split: Columns::of([second.id]),
             message: None,
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert_eq!(html.matches("aria-label=\"Message your agent\"").count(), 2);
@@ -1316,6 +1490,7 @@ pub(crate) mod tests {
             id: first,
             split: Columns::of(threads[1..3].iter().map(|t| t.id)),
             message: None,
+            details: None,
         });
         assert_eq!(html.matches("aria-label=\"Message your agent\"").count(), 3);
         // Each column beside the first can be closed, and one more added.
@@ -1329,6 +1504,7 @@ pub(crate) mod tests {
             id: first,
             split: Columns::of(threads[1..].iter().map(|t| t.id)),
             message: None,
+            details: None,
         });
         assert_eq!(
             html.matches("aria-label=\"Message your agent\"").count(),
@@ -1442,6 +1618,7 @@ pub(crate) mod tests {
             id: thread.id,
             split: None,
             message: Some(linked.id),
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert_eq!(html.matches("Linked message").count(), 1);
@@ -1483,6 +1660,7 @@ pub(crate) mod tests {
             id: thread.id,
             split: None,
             message: None,
+            details: None,
         };
         let html = render_thread(fixture.clone());
         assert!(html.contains("Add to the running response"), "{html}");

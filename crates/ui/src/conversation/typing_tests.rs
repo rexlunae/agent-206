@@ -152,7 +152,6 @@ fn a_keystroke_renders_the_field_and_what_shows_the_draft_not_the_conversation()
         "Composer",
         "RunSettings",
         "UsageWidgets",
-        "DetailsPopover",
         "StagedAttachments",
         "AttachButton",
     ] {

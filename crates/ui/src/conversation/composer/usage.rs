@@ -31,9 +31,11 @@ fn balance_label(catalog: Option<&Catalog>) -> String {
 }
 
 /// Context used and tools granted, then balance and cost; each opens the
-/// conversation's `details` popover.
+/// conversation's details.
 #[component]
-pub(super) fn UsageWidgets(thread: Thread, details: Id) -> Element {
+pub(super) fn UsageWidgets(thread: Thread) -> Element {
+    let id = thread.id;
+    let mut details = crate::conversation::Details::use_shared().open;
     // The model's context limit and its provider's balance, read when the
     // snapshot changes and rendered again only when they do.
     let (limit, balance_label) = crate::use_thread_with(thread.id, |thread, snapshot| {
@@ -56,12 +58,14 @@ pub(super) fn UsageWidgets(thread: Thread, details: Id) -> Element {
         .unwrap_or_else(|| "Cost —".into());
     let tool_count = thread.grant.capabilities.len();
     rsx! {
-        Button { class: "a206-context-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, popovertarget: "{details}",
+        Button { class: "a206-context-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
+            onclick: move |_| details.set(Some(id)),
             aria_label: "Context, usage and tool permissions", title: "Context, usage and tool permissions",
             span { class: "a206-context-dot", aria_hidden: "true", style: context.map(|v| format!("background: conic-gradient(currentColor {}%, transparent 0)", v.clamp(0.0, 100.0))) } "{context_label}"
             span { class: "a206-tools-count", "· {tool_count} tools" }
         }
-        Button { class: "a206-account-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, popovertarget: "{details}",
+        Button { class: "a206-account-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
+            onclick: move |_| details.set(Some(id)),
             aria_label: "API balance and model costs", title: "API balance and model costs", "{balance_label}" span { "· {cost_label}" }
         }
     }

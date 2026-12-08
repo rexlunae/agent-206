@@ -77,7 +77,7 @@ conversation saved before totals were kept has `from_start = false`.
 `UsageTotal::exact` gives a figure only when it was counted from the start with
 no missing report and no incomplete request; otherwise clients show the sum as
 "at least". `UsageTotal::with_subagents` adds the totals of every
-subagent conversation below one. The conversation popover shows both, and
+subagent conversation below one. The conversation's details dialog shows both, and
 `agent206 usage THREAD` prints them as TOML.
 
 Every call ends with model-facing result text and, unless it succeeded, a
@@ -1234,10 +1234,9 @@ outbound requests, and user-defined credential shapes; scanning user
 messages, messenger messages, instruction files and attachments for text
 addressed to the model, and blocking or quarantining flagged results.
 
-The shared native-conversation inspector and conversation-details popover offer
-**Run limits** for the shared gateway budget policy: model rounds, tool calls
-(including zero) and an optional token budget. The popover keeps the controls
-available in split views. Saved local limits and the effective ceilings from the
+The conversation-details dialog offers **Run limits** for the shared gateway
+budget policy: model rounds, tool calls (including zero) and an optional token
+budget. Each conversation of a split view opens its own from its composer. Saved local limits and the effective ceilings from the
 snapshot's full ancestor chain are displayed separately; missing or cyclic
 lineage is shown as unavailable, never unlimited. The display uses the same
 budget intersection operation as the gateway; only the gateway decides what

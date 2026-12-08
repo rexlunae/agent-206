@@ -21,20 +21,21 @@ mod typing_tests;
 pub(crate) use list::{Area, Start};
 pub(crate) use messages::run_status;
 
-/// The details pane beside a single conversation. The shell provides it, so
-/// the choices last across conversations and pages.
+/// A conversation's details, shown in a dialog over it. The shell provides
+/// this, so the choice of open sections lasts across conversations and pages.
 #[derive(Clone, Copy)]
 pub(crate) struct Details {
-    /// Whether the pane is open.
-    pub(crate) open: Signal<bool>,
-    /// Whether every section starts open, here and in the composer's popover.
+    /// The conversation whose details are open. The dialog belongs to that
+    /// conversation, so it never follows the reader to another one.
+    pub(crate) open: Signal<Option<Uuid>>,
+    /// Whether every section starts open.
     pub(crate) expanded: Signal<bool>,
 }
 impl Details {
-    /// A pane that starts closed, with its sections closed.
+    /// No dialog open, and its sections closed.
     pub(crate) fn use_new() -> Self {
         Self {
-            open: use_signal(|| false),
+            open: use_signal(|| None),
             expanded: use_signal(|| false),
         }
     }
@@ -207,7 +208,8 @@ pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>)
 }
 
 /// The body of a workspace: notices about what could not be shown, then the
-/// conversation, alone, beside its details, or in columns.
+/// conversation, alone or in columns, and the details dialog of the one
+/// that was asked about.
 #[component]
 fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
     let state = use_context::<State>();
@@ -253,16 +255,14 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
             }
         }
         if !shown.is_empty() {
-            SideBySide { first: thread, target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
+            SideBySide { first: thread.clone(), target: message, rest: shown.clone(), all: std::iter::once(id).chain(shown_ids).collect::<Vec<_>>() }
         } else {
-            // One split whether the details are open or not: opening them
-            // leaves the conversation mounted, so an answer being typed and
-            // the place the reader scrolled to stay.
-            Split { key: "inspector:{thread.id}", fill: true, label: name!("Conversation and details"), default_value: 66.0, min: 40.0, max: 85.0,
-                primary_only: !details(),
-                primary: rsx! { Conversation { key: "{thread.id}", thread: thread.clone(), target: message } },
-                secondary: rsx! { inspector::Inspector { thread: without_messages(&thread) } }
-            }
+            Conversation { key: "{thread.id}", thread: thread.clone(), target: message }
+        }
+        // Over the conversations, which stay as they are underneath: an
+        // answer being typed and the place the reader scrolled to are kept.
+        if let Some(detailed) = std::iter::once(&thread).chain(shown).find(|shown| Some(shown.id) == details()) {
+            inspector::Inspector { key: "{detailed.id}", thread: without_messages(detailed) }
         }
     }
 }
@@ -292,7 +292,7 @@ fn MissingConversation() -> Element {
 /// beside conversation `id` (`beside` holds each already there), and showing
 /// its `details`.
 #[component]
-fn WorkspaceActions(id: Uuid, beside: Vec<Uuid>, details: Signal<bool>) -> Element {
+fn WorkspaceActions(id: Uuid, beside: Vec<Uuid>, details: Signal<Option<Uuid>>) -> Element {
     let state = use_context::<State>();
     let can_add = beside.len() + 1 < Columns::MAX_VISIBLE;
     // Every conversation's title, for opening one beside this one.
@@ -331,9 +331,9 @@ fn WorkspaceActions(id: Uuid, beside: Vec<Uuid>, details: Signal<bool>) -> Eleme
         if split {
             LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: columns(id, vec![]).to_string(), "Close split view" }
         } else {
-            IconButton { icon: IconName::Sidebar, label: name!("Conversation details"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                pressed: details(), aria_controls: "conversation-details",
-                onclick: move |_| details.toggle() }
+            IconButton { icon: IconName::Info, label: name!("Conversation details"), title: "Conversation details",
+                size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
+                onclick: move |_| details.set(Some(id)) }
         }
     }
 }

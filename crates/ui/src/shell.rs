@@ -118,7 +118,8 @@ pub(crate) fn Shell() -> Element {
     #[cfg(not(target_arch = "wasm32"))]
     let signing_in = false;
     let setup = (state.setup)();
-    let mut palette = use_signal(|| false);
+    // Shared, so the conversation list can offer the palette as Search.
+    let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     let route = use_route::<Route>();
     let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
@@ -160,7 +161,7 @@ pub(crate) fn Shell() -> Element {
                     }
                 }
             },
-            if navigable { Sidebar { palette } }
+            if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             AppMain {

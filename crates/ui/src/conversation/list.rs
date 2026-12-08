@@ -112,13 +112,23 @@ fn ConversationPane() -> Element {
         Route::Chat { id, .. } => Some(id),
         _ => None,
     };
+    // The shell's palette, where there is a shell.
+    let palette = try_use_context::<crate::palette::Open>();
     rsx! { Pane { title: "Conversations", fixed: true,
-        actions: rsx! {
-            IconButton { icon: IconName::Plus, label: name!("New chat"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                availability: Availability::enabled_when(state.ready()),
-                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }) }
-        },
         tools: rsx! {
+            // Starting a conversation and finding one, above the list they act on.
+            Cluster { gap: ClusterGap::S2,
+                Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary,
+                    availability: Availability::enabled_when(state.ready()),
+                    onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                    Icon { name: IconName::Plus, size: IconSize::Sm } "New chat" }
+                if let Some(crate::palette::Open(mut palette)) = palette {
+                    Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, title: "Go to a page or conversation, or run an action · Ctrl+K",
+                        aria_keyshortcuts: "Control+K Meta+K",
+                        onclick: move |_| palette.set(true),
+                        Icon { name: IconName::Search, size: IconSize::Sm } "Search" }
+                }
+            }
             Search { label: name!("Filter conversations by title"), placeholder: "Filter by title",
                 value: ReadSignal::from(query), oninput: move |typed| query.set(typed) }
             if hidden > 0 {
