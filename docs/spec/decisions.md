@@ -17,6 +17,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-09 | May a manager lend a credential to an agent the vault does not list? | Yes, with the user's approval of that lend, its business case shown; listed agents get it on the manager's say. | 2026-12-08 |
 | D-10 | How do functions fit business roles (accountants, marketers)? | Add a fixed Operate function for business work (documents, network, credentials, messages; no commands or git). Roles differ by role, personality, tools and credentials. | 2026-12-08 |
 | D-11 | May agents store secrets they obtained elsewhere (for example an API key from a signup)? | Yes, but as a permission (ManageCredentials) that managers hold and specialists such as coders do not, so specialists' context carries no credential-management tools. | 2026-12-08 |
+| D-12 | How much authority does a spawned helper get? | The least its task needs: the spawner names capabilities and tools, and nothing is inherited by default. | 2026-12-08 |
 
 ## Choices made while drafting
 

@@ -21,11 +21,11 @@ structure:
 
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
-| Invariants, concepts | 11 | 2 | 0 | 0 |
+| Invariants, concepts | 11 | 2 | 0 | 1 |
 | Agents | 5 | 13 | 21 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
-| Runs | 23 | 8 | 1 | 2 |
+| Runs | 23 | 9 | 1 | 3 |
 | Authority | 14 | 8 | 17 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
@@ -62,6 +62,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INV-007 | Conforms | `ErrorReport` through replies, runs and lifecycle |
 | INV-008 | Conforms | Journal written before events publish |
 | INV-009 | Conforms | |
+| INV-011 | Conflicts | A subagent's capabilities default to all of its caller's, and it starts with the caller's tool permissions (`delegation_tool.rs`) |
 | INV-010 | Conforms | Policy in AGENTS.md; status.md distinguishes tested from built |
 | CON-001 | Partial | Projects have a name, root and a manager *conversation*, not a default agent |
 | CON-002 | Partial | Memory and work items are per project; there are no tickets yet |
@@ -189,6 +190,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-053 | Partial | Any profile may be borrowed; not limited to routes |
 | RUN-054 | Partial | Tools are named `subagent_*` |
 | RUN-055 | Missing | |
+| RUN-056 | Conflicts | `capabilities` defaults to all of the caller's; tool permissions are copied from the caller except the subagent tools |
+| RUN-057 | Partial | The subagent tree shows each child's mode, model and profile; not its grant beside the parent's |
 | RUN-060 | Conflicts | Also reads `SOUL.md` and `IDENTITY.md` |
 | RUN-061 | Partial | `USER.md`, `MEMORY.md`, `HEARTBEAT.md` are not read; `SOUL.md`/`IDENTITY.md` are |
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
@@ -287,7 +290,8 @@ replacement works. Each step is one or more pull requests.
 7. **Triggers** (TRG-001, TRG-040–TRG-041, TRG-070–TRG-073, TRG-100): jobs become
    triggers targeting agents, with the open-ticket action and ticket-event
    sources; watchers (TKT-080–TKT-082).
-8. **Helpers** (RUN-050–RUN-055): rename subagent tools, helper models on the
+8. **Helpers** (RUN-050–RUN-057, INV-011): least-privilege spawning with
+   nothing inherited by default, rename subagent tools, helper models on the
    agent, borrowing limited to routes.
 9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
    lists and enable flags in the vault, agent identity on brokered requests,

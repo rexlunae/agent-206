@@ -48,6 +48,10 @@ These hold everywhere. A feature that cannot meet them is not built.
   standard requires it.
 - **INV-010** Product surfaces MUST NOT present a placeholder as a finished
   feature or invent activity, statistics or capabilities.
+- **INV-011** Every delegation MUST give the least privilege that completes
+  its task: a helper, a lease or a handoff carries only the capabilities,
+  tools, models and credentials its delegator names as needed for that task,
+  never everything the delegator holds by default.
 
 The coding rules that implement these are in [AGENTS.md](../../AGENTS.md).
 
