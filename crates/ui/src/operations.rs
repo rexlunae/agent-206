@@ -157,7 +157,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             Count { label: name!("Work items"), title: "Open work", count: open_items, meta: "Assigned tasks and blockers" }
             Count { label: name!("Delegated conversations"), title: "Project agents", count: roster.len(), meta: "Including the coordinator" }
         }
-        goals::Goals { project: selected.id, goals: goals.clone(), failure }
+        goals::Goals { project: selected.id, goals: goals.clone() }
         items::AssignedWork { project: selected.id, goals, items, roster: roster.clone(), manager_grants, agents, failure }
         roster::Organization { roster, manager: selected.manager }
     })

@@ -1,21 +1,22 @@
-//! A project's goals: each with its status, and a form to add one.
+//! A project's goals: each with its status, and a dialog that adds one.
 use super::{parse_named, save};
 use crate::{State, error::ErrorNotice};
 use a206_core::{Command, ErrorReport, Goal, GoalDraft, GoalStatus, Reply};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
-/// The goals of `project`. A failure to add one goes to `failure`.
+/// The goals of `project`, with a button that adds one in a dialog.
 #[component]
-pub(super) fn Goals(
-    project: Uuid,
-    goals: Vec<Goal>,
-    failure: Signal<Option<ErrorReport>>,
-) -> Element {
+pub(super) fn Goals(project: Uuid, goals: Vec<Goal>) -> Element {
+    let mut adding = use_signal(|| false);
     rsx! { Card {
         CardHeader {
-            CardTitle { "Goals" }
-            CardSubtitle { "Record project outcomes explicitly. Goal status is changed by a person, not inferred from task completion." }
+            CardHeading {
+                CardTitle { "Goals" }
+                CardSubtitle { "Record project outcomes explicitly. Goal status is changed by a person, not inferred from task completion." }
+            }
+            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "Add goal" }
         }
         CardBody {
             if goals.is_empty() {
@@ -25,45 +26,24 @@ pub(super) fn Goals(
                 GoalCard { key: "{goal.id}:{goal.revision}", goal: goal.clone(), goals: goals.clone() }
             }
         }
-        NewGoal { project, goals, failure }
+        if adding() { NewGoal { project, goals, onclose: move |_| adding.set(false) } }
     } }
 }
 
-/// The form that adds a goal, with its own card body and footer.
+/// The form that adds a goal, in a dialog. It closes once the gateway saved
+/// the goal; a refusal stays inside it with what was typed.
 #[component]
-fn NewGoal(project: Uuid, goals: Vec<Goal>, failure: Signal<Option<ErrorReport>>) -> Element {
+fn NewGoal(project: Uuid, goals: Vec<Goal>, onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut title = use_signal(String::new);
     let mut outcome = use_signal(String::new);
     let mut parent = use_signal(String::new);
     let mut saving = use_signal(|| false);
+    let mut failure = use_signal(|| None::<ErrorReport>);
     let ready = !saving() && !title().trim().is_empty() && !outcome().trim().is_empty();
-    rsx! {
-        CardBody {
-            h3 { "Add a goal" }
-            GridAuto {
-                Field {
-                    label: rsx! { "Goal title" },
-                    Input { value: ReadSignal::from(title), oninput: move |value| title.set(value), placeholder: "A measurable outcome" }
-                }
-                Field {
-                    label: rsx! { "Outcome" },
-                    Textarea { value: ReadSignal::from(outcome), oninput: move |value| outcome.set(value), rows: "3", placeholder: "Describe how the team will know this goal is achieved" }
-                }
-                Field {
-                    label: rsx! { "Parent goal (optional)" },
-                    NativeSelect {
-                        value: parent(),
-                        onchange: move |value| parent.set(value),
-                        option { value: "", "No parent" }
-                        for goal in &goals {
-                            option { value: "{goal.id}", "{goal.title}" }
-                        }
-                    }
-                }
-            }
-        }
-        CardFooter {
+    rsx! { Dialog { open: true, onclose: move |_| if !saving() { onclose.call(()) }, title: rsx! { "Add a goal" }, size: DialogSize::Md, scrollable: true,
+        footer: rsx! {
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!saving()), onclick: move |_| onclose.call(()), "Cancel" }
             Button {
                 variant: ButtonVariant::Primary,
                 availability: Availability::enabled_when(ready),
@@ -72,11 +52,12 @@ fn NewGoal(project: Uuid, goals: Vec<Goal>, failure: Signal<Option<ErrorReport>>
                         id: None,
                         project,
                         parent: Uuid::parse_str(&parent()).ok(),
-                        title: title(),
-                        outcome: outcome(),
+                        title: title().trim().to_owned(),
+                        outcome: outcome().trim().to_owned(),
                         status: GoalStatus::Active,
                     };
                     saving.set(true);
+                    failure.set(None);
                     spawn(async move {
                         let saved = save(
                             Command::SaveGoal { draft, expected_revision: None },
@@ -84,23 +65,42 @@ fn NewGoal(project: Uuid, goals: Vec<Goal>, failure: Signal<Option<ErrorReport>>
                             "gateway did not save the goal",
                         )
                         .await;
-                        match saved {
-                            Ok(()) => {
-                                title.set(String::new());
-                                outcome.set(String::new());
-                                parent.set(String::new());
-                                failure.set(None);
-                            }
-                            Err(report) => failure.set(Some(report)),
-                        }
-                        saving.set(false);
                         crate::refresh(state).await;
+                        match saved {
+                            Ok(()) => onclose.call(()),
+                            Err(report) => {
+                                failure.set(Some(report));
+                                saving.set(false);
+                            }
+                        }
                     });
                 },
-                Icon { name: IconName::Plus, size: IconSize::Sm } "Add goal"
+                if saving() { "Saving…" } else { "Add goal" }
+            }
+        },
+        Stack {
+            if let Some(report) = failure() { ErrorNotice { report, title: "Goal not saved".to_string() } }
+            Field {
+                label: rsx! { "Goal title" },
+                Input { value: ReadSignal::from(title), oninput: move |value| title.set(value), placeholder: "A measurable outcome" }
+            }
+            Field {
+                label: rsx! { "Outcome" },
+                Textarea { value: ReadSignal::from(outcome), oninput: move |value| outcome.set(value), rows: "3", placeholder: "Describe how the team will know this goal is achieved" }
+            }
+            Field {
+                label: rsx! { "Parent goal" }, hint: rsx! { "Optional." },
+                NativeSelect {
+                    value: parent(),
+                    onchange: move |value| parent.set(value),
+                    option { value: "", "No parent" }
+                    for goal in &goals {
+                        option { value: "{goal.id}", "{goal.title}" }
+                    }
+                }
             }
         }
-    }
+    } }
 }
 
 /// One goal, with the parent it is part of and a status a person sets.
