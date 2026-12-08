@@ -1,0 +1,134 @@
+# Conversations and runs
+
+A conversation is a transcript with one agent. A run is one turn of the model
+loop: the gateway sends the conversation to the agent's model, runs the tools
+the model calls under policy, and repeats until the model answers without
+calling tools, a budget ends it, or it is cancelled. Detailed behavior of the
+current engine is in [run-engine.md](../run-engine.md).
+
+## Conversations
+
+- **RUN-001** A conversation MUST belong to one agent (AGT-006) and, unless it is
+  outside any project (CON-003), to one project. It MAY belong to a ticket
+  (TKT-020), a messenger chat (INT-070) or a parent run as a helper (RUN-050).
+- **RUN-002** Conversations MUST only be appended to. Compaction adds a summary
+  that later requests use in place of older messages; it MUST NOT delete them.
+- **RUN-003** A conversation's messages MUST record their author: the user, the
+  agent, a helper, a trigger (with its firing), a ticket event, or another
+  gateway.
+- **RUN-004** The user MUST be able to search all conversations' messages and to
+  rename, pause, resume, cancel and compact a conversation.
+
+## One run
+
+- **RUN-010** A run MUST be started only by a user message, a ticket (AGT-041,
+  AGT-042), a trigger (TRG-081) or a parent run for its helper (RUN-050), and
+  only one run per conversation at a time.
+- **RUN-011** The gateway MUST stream text and reasoning as they arrive and
+  journal them while the reply is open, so every client sees the same reply.
+- **RUN-012** Reasoning MUST be shown separately from the reply and MUST NOT be
+  sent back to a model.
+- **RUN-013** A model request that failed before any response arrived
+  (connection, timeout, 408, 429, 5xx, 529) MUST be retried to the same model
+  with backoff, visibly and cancellably. It MUST NOT fall back to another model.
+- **RUN-014** The user MUST be able to steer a running run (a message joins at
+  the next round), pause it before its next model round, and cancel it.
+  Cancelling a run MUST cancel its helpers' runs.
+- **RUN-015** A run MUST end `Complete`, `Cancelled` or `Failed` with a
+  structured report, and its usage (provider-reported tokens and cost; unknown
+  when not reported) MUST be recorded per request and summed per run.
+
+## Tools
+
+- **RUN-020** Tools MUST come from the native tool set, WASM extensions and MCP
+  servers, named `<tool>`, `ext__<extension>__<tool>` and
+  `mcp__<server>__<tool>`, each declaring the capabilities it uses and whether it
+  changes things outside the conversation.
+- **RUN-021** Each call MUST be decided at the moment it is made by AUTH-030 and,
+  when the decision is Ask, wait for approval (AUTH-040).
+- **RUN-022** The system prompt MUST name tools withheld only for want of a
+  permission or grant, with the grants each needs, so the model can tell the
+  user what would help.
+- **RUN-023** Tool arguments MUST be repaired only where the repair keeps their
+  meaning, converted to the declared scalar types, and refused when truncated.
+  Repeated identical calls in one run MUST be pointed out to the model from the
+  fifth.
+- **RUN-024** Tool-call markup a model writes in reply text MUST be removed from
+  the reply outside code.
+
+### Tool results
+
+- **RUN-030** Before a tool result reaches the model or the stored conversation,
+  the gateway MUST: shorten it by the output rules that match, recording the rule
+  and original size; remove credential-shaped text, recording the kinds; remove
+  Unicode tag characters; and mark text that addresses the model, recording the
+  kinds.
+- **RUN-031** Tool failures and refusals MUST reach the model as result text and
+  clients as structured reports.
+
+## Questions and plans
+
+- **RUN-040** A model MAY ask the user a question with suggested answers and
+  optional free text (`ask_user`). The run MUST wait for the answer, which only
+  the user gives, bound to that conversation; cancelling, revoking or restarting
+  expires it.
+- **RUN-041** In a conversation driven by a messenger chat, `ask_user` MUST be
+  denied by default, since the chat cannot show the question.
+- **RUN-042** A model MAY keep a checklist plan on its conversation
+  (`plan_update`), shown to the user. In a ticket conversation, the plan is the
+  agent's working notes; the ticket's acceptance is the contract (TKT-040).
+- **RUN-043** A model MAY read its own conversation's status (`session_status`):
+  model and API-reported limits, permissions, budgets, usage, helpers and the
+  gateway clock, and nothing of other conversations.
+
+## Helpers
+
+Helpers are short-lived conversations an agent starts inside its own run for
+parallel or isolated work: searching, reading, trying an approach. They are
+today's subagents, kept separate from tickets (decision D-05).
+
+- **RUN-050** A helper MUST be a conversation whose parent is the run's
+  conversation, of the same agent unless it borrows another agent's definition
+  (RUN-053). It MUST NOT appear on the ticket board.
+- **RUN-051** A helper's model MUST be one of its agent's `helper_models`; its
+  capabilities MUST be the parent's ∩ the requested ∩ the borrowed agent's
+  function ceiling and `capabilities`; its tool permissions and budgets MUST be
+  bounded by every ancestor's at each decision.
+- **RUN-052** Helpers MUST NOT start helpers unless the user allows it on the
+  agent, a helper chain MUST be at most 3 deep, and at most 8 helpers of one
+  conversation MAY run at once.
+- **RUN-053** A run MAY start a helper borrowing another agent's role,
+  personality, function and instructions, but only an agent in its routes
+  (AGT-050). Borrowing MUST only narrow (RUN-051) and MUST NOT touch the
+  borrowed agent's inbox or memory.
+- **RUN-054** Helper tools (`helper_spawn`, `helper_send`, `helper_wait`,
+  `helper_status`, `helper_cancel`, `helper_list`) MUST address only the
+  calling conversation's direct helpers. Starting, steering and cancelling
+  change things (default Ask).
+- **RUN-055** Work a helper finds that needs an owner MUST be turned into a
+  ticket by the parent agent with `ticket_create`; helpers themselves MUST NOT
+  have ticket-creating tools.
+
+## Context
+
+- **RUN-060** Project instruction files (`AGENTS.md`, `CLAUDE.md`, `PROJECT.md`,
+  `TOOLS.md`) MUST be read at the start of each run only when the agent may read
+  the project, through the confined reader, at most 32 KiB each and 64 KiB in
+  all, skipping duplicates, and recorded with their digests.
+- **RUN-061** `USER.md`, `MEMORY.md`, `HEARTBEAT.md`, daily memory files,
+  `SOUL.md` and `IDENTITY.md` MUST NOT be read into the prompt (AGT-024, AGT-062).
+- **RUN-062** When the context nears the model's API-reported limit, the
+  gateway MUST compact older messages into a visible summary, after offering
+  the agent one chance to save notes to memory. Unknown limits MUST NOT be
+  guessed; compaction then happens only on request.
+- **RUN-063** Context used MUST be the last request's provider-reported input
+  usage, never an estimate presented as fact.
+
+## Attachments
+
+- **RUN-070** A user message MAY carry up to 8 UTF-8 text documents (128 KiB
+  combined with the message) and up to 4 PNG, JPEG, GIF or WebP images of 2 MiB
+  each, sent only to models whose API reports image input.
+- **RUN-071** PDF and audio attachments SHOULD be supported where a provider
+  API accepts them, through format adapters; until then they MUST be refused
+  with a structured reason.

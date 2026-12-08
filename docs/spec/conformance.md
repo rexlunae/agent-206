@@ -1,0 +1,300 @@
+# Conformance
+
+Where the code at `5c8b7e5` (main, 2026-12-08) does and does not meet the spec.
+Update a row in the pull request that changes it (see [README.md](README.md#how-to-implement-from-this-spec)).
+
+Status words:
+
+- **Conforms**: the behavior exists and is tested as the requirement states.
+- **Partial**: some of it exists; the note says what is missing.
+- **Missing**: nothing implements it yet.
+- **Conflicts**: the code does something the requirement forbids or replaces.
+  These need a change to existing behavior, usually a migration.
+
+## Summary
+
+The foundation conforms: the single-writer gateway, the wire protocol, the
+vault broker, OS isolation, the run engine, tool permissions, approvals,
+budgets, extensions, MCP, skills, messengers and setup largely meet the spec as
+written, because the spec documents them. The gaps are concentrated in the new
+structure:
+
+| Area | Conforms | Partial | Missing | Conflicts |
+| --- | ---: | ---: | ---: | ---: |
+| Invariants, concepts | 11 | 2 | 0 | 0 |
+| Agents | 5 | 13 | 21 | 4 |
+| Tickets | 2 | 12 | 29 | 2 |
+| Triggers | 16 | 6 | 9 | 2 |
+| Runs | 23 | 8 | 1 | 1 |
+| Authority | 15 | 7 | 15 | 0 |
+| Gateways, clients | 11 | 3 | 4 | 0 |
+| Events between gateways | 0 | 0 | 13 | 0 |
+| Integrations | 24 | 8 | 5 | 0 |
+
+## Restructuring
+
+The structural changes in [overview.md](overview.md#how-todays-features-fold-into-this-model):
+
+| Change | State today |
+| --- | --- |
+| Modes become agent functions | Conflicts: mode is a per-conversation field (`Thread::mode`, `crates/core/src/lib.rs`) chosen in the composer |
+| Agent profiles become agents | Partial: profiles exist as protected TOML with mode, model, capabilities and instructions (`agent_profiles.rs`), but have no identity, personality, inbox, memory or staffing |
+| Teams become routes | Partial: a team restricts a coordinator to member profiles (`agent_teams.rs`); no per-agent routes |
+| Goals and work items become tickets | Partial: `operations.rs` has goals and work items with status, priority, assignee and revision, started as a delegated conversation; no history, acceptance, handoff, review or agent tools |
+| Project manager becomes default agent | Partial: `Project::manager` is a conversation, not an agent |
+| Schedules, heartbeats, extension checks become triggers | Partial: one job model with three kinds already (`Job`, `JobKind`); target is a conversation, action is always send-message |
+| Delivery becomes watchers | Missing for tickets; send-message delivery conforms (TRG-083) |
+| Subagents become helpers | Partial: behavior matches; names (`subagent_*`) and the profile-borrowing rule differ |
+| `SOUL.md`/`IDENTITY.md` become personality | Conflicts: both are read as instruction files (`crates/runtime/src/instructions.rs`) |
+| Literate-ai work items kept separate from tickets | Conforms: the worklog extension is independent of the operations board; nothing explains the difference to agents yet (TKT-101) |
+| One client, many gateways | Missing: a profile saves one gateway target (`connection.toml`); `--remote` overrides it for one CLI invocation |
+
+## Invariants and concepts
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| INV-001 | Conforms | Profile lock and socket ownership ([architecture.md](../architecture.md#single-writer-and-process-ownership)) |
+| INV-002 | Conforms | `Grant::attenuate`, profile/team narrowing, schedules run under the conversation's current grants |
+| INV-003 | Conforms | No agent tool changes grants, permissions, profiles or the vault; `extension_propose` and `schedule_add` need the user |
+| INV-004 | Conforms | Broker-held credentials; `leak-scan` on tool results |
+| INV-005 | Conforms | API-only catalogs; no model names in tests (AGENTS.md rule) |
+| INV-006 | Conforms | `a206-sandbox` (bubblewrap + Landlock, Seatbelt); refuses on other platforms |
+| INV-007 | Conforms | `ErrorReport` through replies, runs and lifecycle |
+| INV-008 | Conforms | Journal written before events publish |
+| INV-009 | Conforms | |
+| INV-010 | Conforms | Policy in AGENTS.md; status.md distinguishes tested from built |
+| CON-001 | Partial | Projects have a name, root and a manager *conversation*, not a default agent |
+| CON-002 | Partial | Memory and work items are per project; there are no tickets yet |
+| CON-003 | Conforms | Conversations without a project have no workspace |
+
+## Agents
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| AGT-001 | Partial | Profiles are protected TOML in `agent-profiles/`; the directory and type are profiles, not agents |
+| AGT-002 | Partial | Has name, description, mode, model, connection, capabilities, instructions; lacks role, personality, routes, reviewers, skills, max_active, accepts_from, avatar, helper models |
+| AGT-003 | Conforms | Unusable profile files are listed with their reasons |
+| AGT-004 | Conforms | No shipped profiles; models typed by the user |
+| AGT-005 | Partial | GUI create/edit with digest-guarded updates; no CLI editing, no disable or delete with open-ticket checks |
+| AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
+| AGT-007 | Missing | |
+| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage and Operate do not exist, so non-coding work has no fitting ceiling (Research cannot write or use credentials; Code adds commands and git) |
+| AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
+| AGT-012 | Missing | No ticket tools |
+| AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
+| AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; no statement covering role, personality or other agents' text |
+| AGT-022 | Missing | |
+| AGT-023 | Missing | |
+| AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
+| AGT-030 | Missing | Grants and tool permissions are per conversation (`Thread::grant`, `Thread::tool_permissions`) |
+| AGT-031 | Missing | |
+| AGT-032 | Conflicts | The project manager is a conversation in Chat mode, not an agent |
+| AGT-033 | Missing | |
+| AGT-040 | Missing | |
+| AGT-041 | Partial | Work items start on an explicit user "Start", not automatically |
+| AGT-042 | Missing | |
+| AGT-043 | Missing | |
+| AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
+| AGT-050 | Partial | A team coordinator may only spawn member profiles; nothing else routes |
+| AGT-051 | Partial | Teams are shown with members in the Agent Modes page |
+| AGT-052 | Missing | |
+| AGT-053 | Partial | The user assigns work items to any profile or team |
+| AGT-060 | Missing | Memory is project-wide only |
+| AGT-061 | Partial | Memory read and write are separate extension grants; no per-agent areas |
+| AGT-062 | Conforms | Memory is reached only through tools |
+| AGT-070 | Conflicts | A new project gets a manager conversation, not an agent |
+| AGT-071 | Missing | No starter set; teams doc says no built-in templates |
+| AGT-080 | Missing | |
+| AGT-081 | Missing | |
+| AGT-082 | Missing | |
+| AGT-083 | Missing | |
+| AGT-090 | Partial | A team's coordinator is shown with its members |
+| AGT-091 | Conforms | No agent tool creates profiles or teams |
+| AGT-092 – AGT-095 | Missing | |
+
+## Tickets
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| TKT-001 | Partial | `WorkItem` has id, project, parent, goal, title, description, status, priority, assignee, revision, thread; lacks key, kind, acceptance, owner/assignee split, requester, depends_on, links, watchers |
+| TKT-002 | Partial | Limits enforced on title, description and blocker reason |
+| TKT-003 | Conflicts | `WorkItem::requested_capabilities` carries capabilities |
+| TKT-004 | Partial | Parent relationships are validated; no depth limit or dependencies |
+| TKT-010 | Partial | One assignee; statuses differ (Backlog, Todo, InProgress, Blocked, Done, Cancelled) |
+| TKT-011 | Partial | Blocked has a reason; no kinds of waiting, no automatic return |
+| TKT-012 | Conflicts | Status is user-maintained; anyone may set In progress |
+| TKT-013 | Partial | Changes are journaled, but no per-item history is kept or shown |
+| TKT-014 | Missing | Goals are a separate type with manual status |
+| TKT-020 | Partial | One linked conversation per work item |
+| TKT-021 | Partial | `WorkItem::prompt` sends title, description and goal; not marked as ticket content, no history |
+| TKT-022 | Missing | Run state is shown on the item; the item does not change |
+| TKT-023 | Conforms | The linked conversation is an ordinary conversation |
+| TKT-024 | Missing | |
+| TKT-040 – TKT-042 | Missing | |
+| TKT-050 – TKT-054 | Missing | |
+| TKT-060 – TKT-062 | Missing | Agents cannot read or change board records |
+| TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
+| TKT-071 | Conforms | Approvals and questions are bound to their run |
+| TKT-080 – TKT-082 | Missing | |
+| TKT-090 | Partial | Work board per project with status lanes; no ticket page or agent inbox |
+| TKT-093 – TKT-097 | Missing | The work board shows status lanes and the conversation tree; no trail, per-agent queue or handoff view |
+| TKT-091 | Partial | `agent206 work item add|status|assign|start` |
+| TKT-092 | Partial | 1,024 items per project, all in the snapshot |
+| TKT-100 – TKT-103 | Missing | |
+| TKT-110 – TKT-112 | Missing | |
+
+## Triggers
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| TRG-001 | Partial | Jobs target a conversation, not an agent and project |
+| TRG-002 | Conforms | Each run is authorized against the conversation's current grants |
+| TRG-003 | Conforms | 256 jobs |
+| TRG-010, TRG-011 | Conforms | `schedule.rs`, `parse_local` |
+| TRG-012 | Partial | A missed job runs once on start; lateness is not recorded |
+| TRG-013 | Missing | "Not yet: jitter" in schedules.md |
+| TRG-020 – TRG-022 | Conforms | Heartbeat behavior ([schedules.md](../schedules.md#heartbeat-checks)) |
+| TRG-030 – TRG-033 | Conforms | Extension trigger checks |
+| TRG-040, TRG-041 | Missing | |
+| TRG-050, TRG-051 | Missing | |
+| TRG-060 | Partial | `schedule_add` needs per-call approval; clock only, per conversation |
+| TRG-061 | Partial | 16 per conversation, not per agent |
+| TRG-062 | Conforms | Tools cannot set delivery, triggers or other targets |
+| TRG-070 – TRG-073 | Missing | |
+| TRG-080 | Conflicts | Target is any conversation, not one of an agent's |
+| TRG-081 | Conforms | Refused when busy; run like a typed message |
+| TRG-082 | Partial | Heartbeat and trigger messages name the run; plain messages do not |
+| TRG-083 | Conforms | Job delivery ([schedules.md](../schedules.md#posting-replies-to-a-messenger)) |
+| TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart |
+| TRG-092 | Partial | Schedules page and `schedule` command; named for schedules, no edit command |
+| TRG-100 | Conflicts | Migration not written; jobs are the live model |
+
+## Runs
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| RUN-001 | Partial | No agent or ticket on conversations |
+| RUN-002 | Conforms | Append-only; compaction adds summaries |
+| RUN-003 | Partial | Roles are user/assistant/tool; triggers and tickets are named in message text only |
+| RUN-004 | Conforms | |
+| RUN-010 | Conforms | |
+| RUN-011 – RUN-015 | Conforms | [run-engine.md](../run-engine.md); not tested against real vendor APIs |
+| RUN-020 – RUN-024 | Conforms | |
+| RUN-030, RUN-031 | Conforms | Output rules, `leak-scan`, `injection-scan` |
+| RUN-040 – RUN-043 | Conforms | |
+| RUN-050 | Partial | Subagents are delegated conversations; no agent attached |
+| RUN-051 | Partial | Models from the parent's subagent model set, not the agent's helper models |
+| RUN-052 | Conforms | Depth 3, 8 concurrent, no further delegation unless configured |
+| RUN-053 | Partial | Any profile may be borrowed; not limited to routes |
+| RUN-054 | Partial | Tools are named `subagent_*` |
+| RUN-055 | Missing | |
+| RUN-060 | Conflicts | Also reads `SOUL.md` and `IDENTITY.md` |
+| RUN-061 | Partial | `USER.md`, `MEMORY.md`, `HEARTBEAT.md` are not read; `SOUL.md`/`IDENTITY.md` are |
+| RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
+| RUN-070 | Conforms | |
+| RUN-071 | Partial | PDF and audio are not accepted |
+
+## Authority
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| AUTH-001 | Conforms | `Capability::changes_things` |
+| AUTH-002 | Partial | Intersection exists per conversation and ancestor; staffing and agent terms missing |
+| AUTH-003, AUTH-004 | Conforms | |
+| AUTH-030 – AUTH-032 | Conforms | Defaults since #214; withdrawal stops calls |
+| AUTH-040, AUTH-041 | Conforms | |
+| AUTH-050 | Partial | Per-conversation rounds, calls and tokens per run; no per-day budget |
+| AUTH-051 | Conforms | |
+| AUTH-052 | Missing | |
+| AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
+| AUTH-070 – AUTH-072 | Conforms | Windows refuses |
+| AUTH-080 | Missing | Credentials have a policy and destinations but no agent list (`CredentialMeta`, `crates/vault-types`) |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`); no agent or lease term |
+| AUTH-082 | Missing | Brokered requests do not name an agent |
+| AUTH-083 | Partial | Policies and destinations change only through the broker; no agent lists exist |
+| AUTH-084 | Missing | |
+| AUTH-085 – AUTH-090 | Missing | No leases |
+| AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
+| AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one |
+| AUTH-093 – AUTH-095 | Missing | |
+| AUTH-096 | Partial | One credential can serve several conversations; no per-agent list |
+| AUTH-097, AUTH-098 | Missing | |
+
+## Gateways and clients
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| GW-001 – GW-007 | Conforms | |
+| GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
+| GW-010 – GW-012 | Conforms | |
+| GW-020 | Missing | One saved target per client profile |
+| GW-021 | Partial | Every command already targets the one connected gateway |
+| GW-022 – GW-024 | Missing | |
+| GW-025 | Partial | `--remote ssh://…` per invocation, not named gateways |
+| GW-026 | Conforms | Trivially, with one gateway per client |
+| FED-001 – FED-033 | Missing | No peer role, pairing or outbox |
+
+## Integrations
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| INT-001 – INT-003 | Conforms | |
+| INT-004 | Conforms | No fallback exists |
+| INT-010 | Partial | Backend chosen per conversation, not per agent |
+| INT-011, INT-012 | Conforms | Not tested against real vendor runtimes |
+| INT-013 | Missing | |
+| INT-020 – INT-023 | Conforms | |
+| INT-030 | Conforms | |
+| INT-031 | Missing | |
+| INT-032 | Conforms | |
+| INT-040 – INT-042 | Partial | No per-agent skills (INT-042) |
+| INT-050 | Partial | No per-agent areas |
+| INT-060, INT-061 | Conforms | Beeper does not keep positions across restarts |
+| INT-070 | Partial | Each chat gets one conversation; no agent |
+| INT-071 | Conforms | |
+| INT-080, INT-081 | Conforms | |
+| INT-082 | Missing | |
+| INT-090 – INT-092 | Conforms | |
+| INT-100, INT-101, INT-103 | Conforms | |
+| INT-102 | Missing | RustyClaw agents and swarms are not imported |
+| INT-110 | Conforms | |
+| INT-120 | Partial | MCP servers and extensions exist; credentials are not per agent |
+| INT-121 | Missing | No email messenger |
+| INT-122 | Partial | Text documents and previews only; no spreadsheet or office-format extension |
+
+## Path to conformance
+
+Ordered so each step builds on the last and nothing is removed before its
+replacement works. Each step is one or more pull requests.
+
+1. **Agents and staffing** (AGT-001–AGT-012, AGT-030–AGT-033, AUTH-002):
+   the agent type and files, functions with Manage and Operate, staffing records, and
+   conversations attached to agents. Profiles keep working, read as agents.
+2. **Prompt assembly and personality** (AGT-020–AGT-024, RUN-060, RUN-061):
+   role and personality sections; stop reading `SOUL.md`/`IDENTITY.md` once
+   import offers them as personality.
+3. **Migration from profiles, teams and modes** (AGT-080–AGT-083): the reviewed
+   migration, then the composer chooses an agent instead of a mode.
+4. **Tickets** (TKT-001–TKT-024, TKT-040–TKT-042, TKT-090–TKT-097): the store,
+   statuses, history, acceptance, board, trail, agent queues and CLI, migrating goals and work items
+   (TKT-110–TKT-112).
+5. **Inbox and automatic work** (AGT-040–AGT-044, TKT-070): agents start Ready
+   tickets and are woken by events; the combined inbox.
+6. **Agent ticket tools and routing** (TKT-050–TKT-062, AGT-050–AGT-053): the
+   ticket tools, handoff, review and loop limits. Depends on D-04.
+7. **Triggers** (TRG-001, TRG-040–TRG-041, TRG-070–TRG-073, TRG-100): jobs become
+   triggers targeting agents, with the open-ticket action and ticket-event
+   sources; watchers (TKT-080–TKT-082).
+8. **Helpers** (RUN-050–RUN-055): rename subagent tools, helper models on the
+   agent, borrowing limited to routes.
+9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
+   lists and enable flags in the vault, agent identity on brokered requests,
+   agent-generated keys, then leases and managers switching access.
+10. **Many gateways in one client** (GW-020–GW-026): named connections, gateway
+   in routes, combined inbox and Running page.
+11. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the
+    peer role, the outbox, remote tickets.
+12. **Remaining gaps**: per-day budgets (AUTH-052), trigger jitter (TRG-013),
+    pushed events (GW-008), HTTP MCP (INT-031), PDF and audio (RUN-071),
+    backend ticket tools (INT-013), RustyClaw agent import (INT-102), business
+    services, email and office documents (INT-120–INT-122).
