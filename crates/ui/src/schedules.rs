@@ -256,12 +256,15 @@ pub(crate) fn Schedules() -> Element {
     // Soonest first; paused and finished jobs after every pending one.
     jobs.sort_by_key(|job| (job.next.is_none(), job.next, job.name.clone()));
     let destinations = post_destinations(&snapshot.settings.messengers);
-    rsx! { PageFrame { icon: IconName::Clock, title: "Schedules", description: "Send a conversation a message, a heartbeat check of its HEARTBEAT.md, or what an extension's trigger reports when it fires, once, on an interval or on a cron schedule. Each one runs as if you typed it, with that conversation's permissions at the time.",
+    let mut adding = use_signal(|| false);
+    rsx! { PageFrame { icon: IconName::Clock, title: "Schedules",
+        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "Schedule a message" } }, description: "Send a conversation a message, a heartbeat check of its HEARTBEAT.md, or what an extension's trigger reports when it fires, once, on an interval or on a cron schedule. Each one runs as if you typed it, with that conversation's permissions at the time.",
         if jobs.is_empty() { EmptyState { compact: true, title: rsx! { "Nothing scheduled" }, body: rsx! { "Scheduled messages appear here, whether you add them or a conversation's model does with your approval." } } }
         for job in jobs {
             JobCard { key: "{job.id}", job: job.clone(), conversation: title(&snapshot, job.thread), destinations: destinations.clone(), plugins: snapshot.plugins.clone() }
         }
-        AddJob {}
+        if adding() { AddJob { onclose: move |_| adding.set(false) } }
     } }
 }
 
