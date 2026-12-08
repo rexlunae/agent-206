@@ -2,7 +2,7 @@
 //! connection (provider), then one of its models. Switching the provider loads
 //! that provider's model list afresh before the model selector offers it.
 use crate::{State, dispatch, route::Route};
-use a206_core::{Command, ModelKey, Reply, Snapshot};
+use a206_core::{Command, ErrorReport, ModelKey, Reply, Snapshot};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -78,7 +78,7 @@ enum Load {
     /// snapshot carries it, the list is still loading.
     Fetched(Uuid, u64),
     /// The provider's list could not be loaded.
-    Failed(Uuid, String),
+    Failed(Uuid, ErrorReport),
 }
 
 impl Load {
@@ -111,12 +111,12 @@ fn model_choices(
         return vec![SelectChoice::new("loading", "Loading models…").disabled()];
     }
     let mut choices = Vec::new();
-    if let Load::Failed(failed, message) = load
+    if let Load::Failed(failed, report) = load
         && *failed == provider
     {
         choices.push(
             SelectChoice::new("load-failed", "Couldn't load the model list")
-                .describe(message)
+                .describe(&report.message)
                 .disabled(),
         );
     }
@@ -175,22 +175,48 @@ fn configure(snapshot: &Snapshot, id: Uuid, model: ModelKey) -> Option<Command> 
         })
 }
 
+/// A provider chosen in the composer before one of its models is: until a
+/// model is chosen, the conversation still replies through `from`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Switch {
+    conversation: Uuid,
+    provider: Uuid,
+    from: Option<ModelKey>,
+}
+
+/// The provider `switch` shows instead of the conversation's own, while the
+/// conversation `id` has not taken a model from it. Any change to the
+/// conversation's model (chosen here, by `/model` or elsewhere) ends it.
+pub(super) fn switched_to(
+    switch: Option<&Switch>,
+    id: Uuid,
+    model: Option<&ModelKey>,
+) -> Option<Uuid> {
+    let switch = switch?;
+    (switch.conversation == id
+        && switch.from.as_ref() == model
+        && Some(switch.provider) != model.map(|model| model.provider))
+    .then_some(switch.provider)
+}
+
+/// The composer's provider switch, shared so it can hold back a message
+/// that would go to a provider no longer shown.
+pub(super) type Switching = Signal<Option<Switch>>;
+
 #[component]
 pub(super) fn ModelSelector(
     id: Uuid,
     model: Option<ModelKey>,
     availability: Availability,
+    switching: Switching,
 ) -> Element {
-    let state = use_context::<State>();
-    // The provider the user switched to in this conversation; until then,
-    // and in another conversation, the conversation's own.
-    let mut picked = use_signal(|| None::<(Uuid, Uuid)>);
+    let mut state = use_context::<State>();
     let mut load = use_signal(|| Load::Settled);
     let providers = use_memo(move || provider_choices(&state.data.read()));
+    // The provider the user switched to in this conversation; until then,
+    // and in another conversation, the conversation's own.
     let provider = use_memo(use_reactive!(|model, id| {
-        picked()
-            .filter(|(conversation, _)| *conversation == id)
-            .map(|(_, provider)| provider)
+        switched_to(switching.read().as_ref(), id, model.as_ref())
             .or(model.as_ref().map(|model| model.provider))
             .or_else(|| {
                 state
@@ -224,7 +250,13 @@ pub(super) fn ModelSelector(
             load.set(match outcome {
                 Ok(Reply::Catalog(catalog)) => Load::Fetched(provider, catalog.fetched_at),
                 Ok(_) => Load::Settled,
-                Err(report) => Load::Failed(provider, report.message),
+                Err(report) => {
+                    crate::error::record("refresh_catalog", &report);
+                    // The whole report, causes included, goes where every
+                    // failed request shows; the list keeps a short note.
+                    state.error.set(Some(report.clone()));
+                    Load::Failed(provider, report)
+                }
             });
         });
     });
@@ -241,7 +273,11 @@ pub(super) fn ModelSelector(
                 onchange: move |chosen: String| {
                     let Ok(chosen) = chosen.parse::<Uuid>() else { return };
                     if Some(chosen) != provider() {
-                        picked.set(Some((id, chosen)));
+                        switching.set(Some(Switch {
+                            conversation: id,
+                            provider: chosen,
+                            from: model.clone(),
+                        }));
                         reload.call(chosen);
                     }
                 }
@@ -373,6 +409,7 @@ mod tests {
     #[test]
     fn switching_the_provider_reloads_and_shows_only_its_models() {
         let (mut snapshot, key) = fixture();
+        let key_provider = key.provider;
         let first_model = snapshot.catalogs[0].models[0].name.clone();
         let mut second = snapshot.settings.providers[0].clone();
         second.id = Uuid::new_v4();
@@ -393,10 +430,17 @@ mod tests {
 
         let model = Some(key);
         let mut page = crate::route::tests::Live::page(snapshot, move || {
-            rsx! { ModelSelector { id, model: model.clone(), availability: Availability::Enabled } }
+            let switching = use_signal(|| None);
+            // What the composer reads to hold back a message.
+            let held = switched_to(switching.read().as_ref(), id, model.as_ref()).is_some();
+            rsx! {
+                ModelSelector { id, model: model.clone(), availability: Availability::Enabled, switching }
+                if held { "Sending held" }
+            }
         });
         let html = page.html();
         assert!(html.contains(&first_model) && !html.contains("Second model"));
+        assert!(!html.contains("Sending held"));
 
         page.choose("Provider", &second.id.to_string());
         let html = page.html();
@@ -407,12 +451,54 @@ mod tests {
         );
         assert!(html.contains("Second model"), "{html}");
         assert!(!html.contains(&first_model), "{html}");
+        // No model of the second provider is chosen: a message would still
+        // go to the first, so none is sent.
+        assert!(html.contains("Sending held"), "{html}");
+        // Back on the conversation's own provider, sending goes on.
+        page.choose("Provider", &key_provider.to_string());
+        assert!(!page.html().contains("Sending held"));
+    }
+
+    /// A switch lasts only until the conversation's model changes, wherever
+    /// it was changed from, and only in the conversation it was made in.
+    #[test]
+    fn a_provider_switch_ends_when_the_model_changes() {
+        let (_, key) = fixture();
+        let id = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let switch = Switch {
+            conversation: id,
+            provider: other,
+            from: Some(key.clone()),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&key)), Some(other));
+        assert_eq!(switched_to(Some(&switch), Uuid::new_v4(), Some(&key)), None);
+        // Chosen from the new provider, or set by `/model` to any model.
+        let chosen = ModelKey {
+            provider: other,
+            model: "chosen".into(),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&chosen)), None);
+        let elsewhere = ModelKey {
+            provider: key.provider,
+            model: "elsewhere".into(),
+        };
+        assert_eq!(switched_to(Some(&switch), id, Some(&elsewhere)), None);
+        // A conversation without a model shows the switched-to provider.
+        let unset = Switch {
+            from: None,
+            ..switch
+        };
+        assert_eq!(switched_to(Some(&unset), id, None), Some(other));
     }
 
     #[test]
     fn a_failed_load_says_so_and_keeps_the_last_list() {
         let (snapshot, key) = fixture();
-        let failed = Load::Failed(key.provider, "HTTP 503".into());
+        let failed = Load::Failed(
+            key.provider,
+            ErrorReport::new(a206_core::ErrorKind::Provider, "HTTP 503"),
+        );
         let options = model_choices(&snapshot, Some(key.provider), None, &failed);
         assert!(options[0].disabled && options[0].label.contains("Couldn't load"));
         assert!(options.iter().any(|option| option.value == value(&key)));
