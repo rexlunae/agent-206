@@ -410,7 +410,9 @@ fn sign_in_from_a_terminal(state: &Path, backend: &BackendConfig, code: &str) {
         .unwrap()
         .write_all(b"ok")
         .unwrap();
-    write!(terminal, "{code}\r").unwrap();
+    // A suspend key at the prompt must not stop the sign-in where nothing
+    // could resume it.
+    write!(terminal, "\u{1a}{code}\r").unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {

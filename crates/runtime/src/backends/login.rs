@@ -208,6 +208,7 @@ mod prompt {
         time::Duration,
     };
     use tokio::io::AsyncWriteExt;
+    use zeroize::Zeroize;
 
     /// A pseudo-terminal for the sign-in while the user's terminal is in
     /// raw mode; the user's settings come back when this is dropped.
@@ -217,6 +218,8 @@ mod prompt {
         device: Option<OwnedFd>,
         path: PathBuf,
         saved: Termios,
+        /// The user's suspend character, when one is set.
+        suspend: Option<u8>,
     }
 
     /// The copying between the two terminals while the sign-in runs.
@@ -248,6 +251,9 @@ mod prompt {
                 .map_err(|error| BackendError::Terminal(std::io::Error::other(error)))?;
             let terminal = |errno: rustix::io::Errno| BackendError::Terminal(errno.into());
             let saved = rustix::termios::tcgetattr(&stdin).map_err(terminal)?;
+            let suspend = saved.special_codes[rustix::termios::SpecialCodeIndex::VSUSP];
+            // `_POSIX_VDISABLE`: 0 on Linux, 0xff on macOS.
+            let suspend = (suspend != 0 && suspend != 0xff).then_some(suspend);
             let mut raw = saved.clone();
             raw.make_raw();
             rustix::termios::tcsetattr(&stdin, OptionalActions::Now, &raw).map_err(terminal)?;
@@ -256,6 +262,7 @@ mod prompt {
                 device: Some(pair.device),
                 path: pair.path,
                 saved,
+                suspend,
             }))
         }
 
@@ -286,6 +293,10 @@ mod prompt {
             // Standard input has no asynchronous form that leaves the
             // user's terminal untouched, so a thread polls it and stops
             // when asked rather than waiting for one more keystroke.
+            // A suspend key would stop only the sandboxed sign-in, which the
+            // shell cannot resume, leaving this process waiting on it: the
+            // user's suspend character is not passed on. Interrupt still is.
+            let suspend = self.suspend;
             let reader = std::thread::spawn({
                 let stop = stop.clone();
                 move || {
@@ -308,7 +319,15 @@ mod prompt {
                         match rustix::io::read(&stdin, &mut buffer) {
                             Ok(0) | Err(_) => break,
                             Ok(read) => {
-                                if keys.blocking_send(buffer[..read].to_vec()).is_err() {
+                                let typed: Vec<u8> = buffer[..read]
+                                    .iter()
+                                    .copied()
+                                    .filter(|key| Some(*key) != suspend)
+                                    .collect();
+                                // Keystrokes may be a secret the vendor asked
+                                // for; no copy outlives its delivery.
+                                buffer.zeroize();
+                                if keys.blocking_send(typed).is_err() {
                                     break;
                                 }
                             }
@@ -319,8 +338,10 @@ mod prompt {
             let input = tokio::spawn({
                 let mut controller = self.controller.clone();
                 async move {
-                    while let Some(keys) = typed.recv().await {
-                        if controller.write_all(&keys).await.is_err() {
+                    while let Some(mut keys) = typed.recv().await {
+                        let written = controller.write_all(&keys).await;
+                        keys.zeroize();
+                        if written.is_err() {
                             break;
                         }
                     }
