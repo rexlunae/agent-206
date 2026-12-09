@@ -62,13 +62,20 @@ fn agent_value(agent: &str) -> String {
 }
 
 /// The model connections, then the ACP agents, which run under their vendor's
-/// own sign-in and choose their own model.
-fn provider_choices(snapshot: &Snapshot) -> Vec<SelectChoice> {
+/// own sign-in and choose their own model. Agents are offered only where the
+/// conversation may move to one (`agents_offered`); the agent it already runs
+/// on is always listed, so it shows.
+fn provider_choices(
+    snapshot: &Snapshot,
+    agents_offered: bool,
+    current: Option<&str>,
+) -> Vec<SelectChoice> {
     let agents: Vec<_> = snapshot
         .settings
         .backends
         .iter()
         .filter_map(|backend| backend.agent.as_ref())
+        .filter(|agent| agents_offered || current == Some(agent.id.as_str()))
         .map(|agent| {
             SelectChoice::new(agent_value(&agent.id), &agent.label)
                 .in_group("Agents with their own sign-in")
@@ -254,12 +261,21 @@ pub(super) fn ModelSelector(
     model: Option<ModelKey>,
     /// The ACP agent the conversation runs on, if it runs on one.
     agent: Option<String>,
+    /// Whether the conversation may move onto an ACP agent: not a delegated
+    /// one, whose backend is its delegator's choice, nor one a messenger chat
+    /// shares, since an agent runs under the user's private sign-in.
+    agents_offered: bool,
+    /// Whether the conversation's backend is fixed (a delegated one): it
+    /// cannot leave the agent it runs on.
+    backend_fixed: bool,
     availability: Availability,
     switching: Switching,
 ) -> Element {
     let mut state = use_context::<State>();
     let mut load = use_signal(|| Load::Settled);
-    let providers = use_memo(move || provider_choices(&state.data.read()));
+    let providers = use_memo(use_reactive!(|agent, agents_offered| {
+        provider_choices(&state.data.read(), agents_offered, agent.as_deref())
+    }));
     // The ACP agent shown, unless the user has switched to a connection.
     let shown_agent = use_memo(use_reactive!(|agent, model, id| {
         agent.filter(|_| switched_to(switching.read().as_ref(), id, model.as_ref()).is_none())
@@ -325,7 +341,8 @@ pub(super) fn ModelSelector(
         div { class: "a206-model-picker",
             Select {
                 class: "a206-compose-select a206-provider-select", label: name!("Provider"),
-                value: ReadSignal::from(shown_provider), availability: availability.clone(),
+                value: ReadSignal::from(shown_provider),
+                availability: if backend_fixed && agent.is_some() { Availability::Disabled } else { availability.clone() },
                 options: providers(), placeholder: "Choose provider",
                 onchange: move |chosen: String| {
                     if let Some(agent) = chosen.strip_prefix("acp:") {
@@ -337,18 +354,18 @@ pub(super) fn ModelSelector(
                     }
                     let Ok(chosen) = chosen.parse::<Uuid>() else { return };
                     let leaving_agent = shown_agent.peek().is_some();
-                    if leaving_agent {
-                        // Back to the gateway's own engine, which replies
-                        // through a connection's model.
-                        let capabilities = kept_grants(&state.data.peek(), id, CodingBackend::Native);
-                        dispatch(state, Command::SetBackend { thread: id, backend: CodingBackend::Native, capabilities });
-                    }
                     if !leaving_agent && Some(chosen) == provider() {
                         return;
                     }
                     // Back on the conversation's own provider nothing is held
                     // back; on another, sending waits for one of its models.
                     let own = Some(chosen) == model.as_ref().map(|model| model.provider);
+                    if leaving_agent && own {
+                        // The conversation's own model is chosen already: back
+                        // to the gateway's own engine, which replies through it.
+                        let capabilities = kept_grants(&state.data.peek(), id, CodingBackend::Native);
+                        dispatch(state, Command::SetBackend { thread: id, backend: CodingBackend::Native, capabilities });
+                    }
                     switching.set((!own).then(|| Switch {
                         conversation: id,
                         provider: chosen,
@@ -364,10 +381,30 @@ pub(super) fn ModelSelector(
                 onchange: move |chosen: String| {
                     // Read current state at activation, preserving concurrent mode
                     // and subagent scope changes and refusing stale catalog choices.
-                    if let Some(model) = selection(&state.data.peek(), &chosen) {
-                        let command = configure(&state.data.peek(), id, model);
-                        if let Some(command) = command { dispatch(state, command); }
+                    let Some(model) = selection(&state.data.peek(), &chosen) else { return };
+                    let Some(command) = configure(&state.data.peek(), id, model) else { return };
+                    if agent.is_none() {
+                        dispatch(state, command);
+                        return;
                     }
+                    // Leaving an agent: only now that a model is chosen does the
+                    // conversation move to the gateway's own engine, so a switch
+                    // left unfinished keeps it on the agent.
+                    let capabilities = kept_grants(&state.data.peek(), id, CodingBackend::Native);
+                    spawn(async move {
+                        let moved = async {
+                            crate::call(command).await?;
+                            crate::call(Command::SetBackend { thread: id, backend: CodingBackend::Native, capabilities }).await
+                        };
+                        match moved.await {
+                            Ok(_) => state.error.set(None),
+                            Err(report) => {
+                                crate::error::record("leave_acp_agent", &report);
+                                state.error.set(Some(report));
+                            }
+                        }
+                        crate::refresh(state).await;
+                    });
                 }
             }
             if let Some(current) = current {
@@ -452,7 +489,7 @@ mod tests {
         let options = model_choices(&snapshot, Some(other), Some(&key), &Load::Settled);
         assert_eq!(options.len(), 1, "{options:?}");
         assert_eq!(options[0].value, format!("{other}:other-model"));
-        assert_eq!(provider_choices(&snapshot).len(), 1);
+        assert_eq!(provider_choices(&snapshot, true, None).len(), 1);
     }
 
     #[test]
@@ -509,7 +546,7 @@ mod tests {
             // What the composer reads to hold back a message.
             let held = switched_to(switching.read().as_ref(), id, model.as_ref()).is_some();
             rsx! {
-                ModelSelector { id, model: model.clone(), availability: Availability::Enabled, switching }
+                ModelSelector { id, model: model.clone(), agent: None, agents_offered: true, backend_fixed: false, availability: Availability::Enabled, switching }
                 if held { "Sending held" }
             }
         });
@@ -550,10 +587,17 @@ mod tests {
             program_directories: false,
             agent: Some(agent.clone()),
         });
-        let choices = provider_choices(&snapshot);
+        let choices = provider_choices(&snapshot, true, None);
         assert_eq!(choices.len(), 2, "{choices:?}");
         assert_eq!(choices[1].value, agent_value(&agent.id));
         assert!(choices.iter().all(|choice| choice.group.is_some()));
+        // Where the conversation cannot move onto an agent (a delegated one,
+        // or one a messenger chat shares), none is offered, except the agent
+        // it already runs on, so that shows.
+        assert_eq!(provider_choices(&snapshot, false, None).len(), 1);
+        let current = provider_choices(&snapshot, false, Some(&agent.id));
+        assert_eq!(current.len(), 2);
+        assert_eq!(current[1].value, agent_value(&agent.id));
         let mut second = snapshot.settings.providers[0].clone();
         second.id = Uuid::new_v4();
         second.label = "Second connection".into();
@@ -569,7 +613,7 @@ mod tests {
             let switching = use_signal(|| None);
             let held = switched_to(switching.read().as_ref(), id, model.as_ref()).is_some();
             rsx! {
-                ModelSelector { id, model: model.clone(), agent: on.clone(), availability: Availability::Enabled, switching }
+                ModelSelector { id, model: model.clone(), agent: on.clone(), agents_offered: true, backend_fixed: false, availability: Availability::Enabled, switching }
                 if held { "Sending held" }
             }
         });
@@ -640,7 +684,7 @@ mod tests {
         assert_eq!(selection(&snapshot, &value(&key)), None);
         let empty = crate::empty_snapshot();
         assert!(model_choices(&empty, None, None, &Load::Settled)[0].disabled);
-        assert!(provider_choices(&empty)[0].disabled);
+        assert!(provider_choices(&empty, true, None)[0].disabled);
     }
 
     #[test]

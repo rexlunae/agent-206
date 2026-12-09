@@ -336,6 +336,8 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
         // vendor's sign-in.
         model_selector::ModelSelector { id, model: thread.model.clone(),
             agent: (thread.backend == CodingBackend::Acp).then(|| thread.acp_agent.clone()).flatten(),
+            agents_offered: thread.parent.is_none() && thread.chat.is_none(),
+            backend_fixed: thread.parent.is_some(),
             availability: availability.clone(), switching }
         if !effort_options.is_empty() {
             Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
