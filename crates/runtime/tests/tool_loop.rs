@@ -3709,6 +3709,8 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         })
         .await;
     assert_eq!(kind(sent), Some(ErrorKind::PermissionDenied));
+    let compacted = rig.run(Command::CompactThread { thread: thread.id }).await;
+    assert_eq!(kind(compacted), Some(ErrorKind::PermissionDenied));
 
     // Deleting the agent retires its conversation: a new agent with the
     // same id, staffed again, neither revives it nor grants it anything.
@@ -3764,6 +3766,9 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         }
         other => panic!("the retired conversation ran: {other:?}"),
     }
+    // Nor does compacting it send its history to a model.
+    let compacted = rig.run(Command::CompactThread { thread: thread.id }).await;
+    assert_eq!(kind(compacted), Some(ErrorKind::PermissionDenied));
     // The new agent's own conversations run as usual.
     assert!(matches!(start("coder").await, Reply::Thread(_)));
 }
