@@ -274,6 +274,7 @@ impl Classified for a206_broker::BrokerError {
             | B::Denied(_) => ErrorKind::PermissionDenied,
             B::NoPendingEnrollment
             | B::AlreadyExists
+            | B::AgentListChanged
             | B::VaultExists
             | B::ImportReviewUnavailable
             | B::ImportSourceChanged => ErrorKind::Conflict,
@@ -284,6 +285,20 @@ impl Classified for a206_broker::BrokerError {
             B::Upstream(U::Timeout) => ErrorKind::Timeout,
             B::Upstream(U::Connect) => ErrorKind::Unavailable,
             B::Upstream(_) => ErrorKind::Provider,
+            B::Lease(refusal) => {
+                use a206_vault::LeaseRefusal as L;
+                match refusal {
+                    L::NotLender | L::NotYours => ErrorKind::PermissionDenied,
+                    L::NotFound => ErrorKind::NotFound,
+                    L::NotPending | L::Ended | L::TooMany => ErrorKind::Conflict,
+                    L::ToItself
+                    | L::Recipient
+                    | L::Destinations
+                    | L::Expiry
+                    | L::MaxUses
+                    | L::BusinessCase => ErrorKind::InvalidRequest,
+                }
+            }
         })
     }
 }

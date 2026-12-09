@@ -330,7 +330,7 @@ fn WorkspaceActions(id: Uuid, beside: Vec<Uuid>, details: Signal<Option<Uuid>>) 
     let pinned = use_snapshot(move |snapshot| snapshot.settings.pinned_threads.contains(&id));
     rsx! {
         if !split {
-            IconButton { icon: IconName::Star, size: ButtonSize::Sm, variant: if pinned() { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+            IconButton { icon: IconName::Pin, size: ButtonSize::Sm, variant: if pinned() { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
                 label: if pinned() { name!("Unpin conversation") } else { name!("Pin conversation") },
                 title: if pinned() { "Unpin from the top of the list" } else { "Pin to the top of the list" },
                 availability: Availability::enabled_when(state.ready() && (state.loaded)()),

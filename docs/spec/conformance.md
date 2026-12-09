@@ -23,10 +23,10 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 7 | 15 | 17 | 4 |
-| Tickets | 2 | 12 | 29 | 2 |
+| Tickets | 12 | 13 | 20 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
-| Authority | 14 | 8 | 17 | 0 |
+| Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 28 | 8 | 5 | 0 |
@@ -117,31 +117,38 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| TKT-001 | Partial | `WorkItem` has id, project, parent, goal, title, description, status, priority, assignee, revision, thread; lacks key, kind, acceptance, owner/assignee split, requester, depends_on, links, watchers |
-| TKT-002 | Partial | Limits enforced on title, description and blocker reason |
-| TKT-003 | Conflicts | `WorkItem::requested_capabilities` carries capabilities |
-| TKT-004 | Partial | Parent relationships are validated; no depth limit or dependencies |
-| TKT-010 | Partial | One assignee; statuses differ (Backlog, Todo, InProgress, Blocked, Done, Cancelled) |
-| TKT-011 | Partial | Blocked has a reason; no kinds of waiting, no automatic return |
-| TKT-012 | Conflicts | Status is user-maintained; anyone may set In progress |
-| TKT-013 | Partial | Changes are journaled, but no per-item history is kept or shown |
-| TKT-014 | Missing | Goals are a separate type with manual status |
-| TKT-020 | Partial | One linked conversation per work item |
+| TKT-001 | Partial | `Ticket` has every field but `watchers` (step 7); a requester cannot yet be an agent on another gateway. Goals and work items remain beside tickets until the migration (TKT-110) |
+| TKT-002 | Conforms | Drafts, edits and queries refuse unknown fields; every limit is checked by the gateway and reported as `InvalidRequest` naming the field |
+| TKT-003 | Partial | Tickets carry no authority, and an agent owner must be staffed on the project; work items with `requested_capabilities` remain until the migration (TKT-112) |
+| TKT-004 | Conforms | Parent chains, counting a moved ticket's descendants, are at most 8 deep; parents and dependencies cannot form cycles |
+| TKT-010 | Conforms | |
+| TKT-011 | Conforms | Waiting on the user hands the ticket to the user; a ticket waiting on tickets returns to Ready, as the gateway, when they all close |
+| TKT-012 | Partial | No command moves a ticket to Active; the gateway does not start work on tickets yet (AGT-041) |
+| TKT-013 | Conforms | Each change appends history entries (who, when, what) in the transaction that writes the ticket and publishes its event |
+| TKT-014 | Partial | `goal` tickets close without criteria and show their children by status; no run works tickets yet |
+| TKT-020 | Partial | Tickets record each holder's conversation, but no conversation is started for a ticket yet; work items keep one linked conversation |
 | TKT-021 | Partial | `WorkItem::prompt` sends title, description and goal; not marked as ticket content, no history |
 | TKT-022 | Missing | Run state is shown on the item; the item does not change |
 | TKT-023 | Conforms | The linked conversation is an ordinary conversation |
 | TKT-024 | Missing | |
-| TKT-040 – TKT-042 | Missing | |
+| TKT-040 | Conforms | |
+| TKT-041 | Conforms | Cancelling needs a reason |
+| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; agents cannot until the ticket tools (step 6) |
 | TKT-050 – TKT-054 | Missing | |
 | TKT-060 – TKT-062 | Missing | Agents cannot read or change board records |
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |
-| TKT-090 | Partial | Work board per project with status lanes; no ticket page or agent inbox |
-| TKT-093 – TKT-097 | Missing | The work board shows status lanes and the conversation tree; no trail, per-agent queue or handoff view |
-| TKT-091 | Partial | `agent206 work item add|status|assign|start` |
-| TKT-092 | Partial | 1,024 items per project, all in the snapshot |
-| TKT-100 – TKT-103 | Missing | |
+| TKT-090 | Partial | Work board per project with status lanes for work items; clients do not show tickets yet |
+| TKT-093 | Partial | `TicketTrail` returns every holder with how and when each took it and for how long; clients do not show it yet |
+| TKT-094 | Missing | |
+| TKT-095 | Partial | `AgentQueue` groups an agent's tickets as the page needs; clients do not show it yet |
+| TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; no queue page |
+| TKT-097 | Conforms | `agent queue AGENT` and `ticket trail TICKET` print TOML |
+| TKT-091 | Conforms | `agent206 ticket list\|show\|history\|trail\|new\|comment\|assign\|status\|close\|check\|criterion` |
+| TKT-092 | Conforms | Tickets and their history live in their own tables, read in pages; at most 4,096 open per project |
+| TKT-100 | Partial | Tickets carry typed work-item links and the gateway never follows them; clients do not show them yet |
+| TKT-101 – TKT-103 | Missing | |
 | TKT-110 – TKT-112 | Missing | |
 
 ## Triggers
@@ -212,18 +219,24 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Missing | |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
-| AUTH-080 | Missing | Credentials have a policy and destinations but no agent list (`CredentialMeta`, `crates/vault-types`) |
-| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`); no agent or lease term |
-| AUTH-082 | Missing | Brokered requests do not name an agent |
-| AUTH-083 | Partial | Policies and destinations change only through the broker; no agent lists exist |
+| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081). Deleting an agent leaves the vault alone and marks its id retired; creating an agent with a retired id first asks the broker whether any list still names it or any open lease is given by or to it (`AgentNamed`, gateway role, v26) and is refused until the user takes it off with `agent206 vault forget-agent` (`ForgetAgent`, user role with step-up, which also ends those leases) |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled and the credential's policy to pass (`Vault::check_agent_use`); no approval, authentication, skill or trigger travels with an agent's use yet, so only `Always` credentials pass; `lease`, or an agent not on the list, needs a live lease for the use's ticket and destination (`a206_vault_types::may_use`); a disabled entry refuses even a leased use. A gateway too old to name agents may not use a credential whose list names any agent |
+| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The gateway does not name the ticket yet, so no leased use can succeed until it does; an agent's `send_message` has the broker check and record its use of the messenger credential, and that the messenger still goes to a destination bound to it, before each part (`AgentUse`, v26). Model calls, scheduled replies and messenger connections are the gateway's own uses and name no agent |
+| AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
-| AUTH-085 – AUTH-090 | Missing | No leases |
+| AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`. Agents have no lending tool yet and the gateway does not yet end leases when a ticket closes |
+| AUTH-086 | Partial | A lease to a listed recipient is live at once; any other waits, and `vault leases` shows lender, recipient, ticket, destinations, expiry and business case; `vault lease approve` (step-up) or `refuse` decides it. No desktop view or notification yet |
+| AUTH-087 | Conforms | A lease makes no one able to lend: lending needs the lender's own `lend` entry. Leases live in one gateway's vault |
+| AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend`, or disabling its entry, ends its leases in the same vault write. Lenders have no revoke tool yet |
+| AUTH-089 | Partial | Leases, approvals, refusals, revocations and leased uses (with the lease's id, lender and business case) are recorded in the broker's structured log, as is each lease a ticket close, list change or agent removal ends,, not yet a vault audit log; `vault leases --credential/--agent/--ticket` lists them as TOML, leaving out those ended over 7 days ago; a spent lease ages from its last use |
+| AUTH-090 | Missing | No credential tools for agents |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
-| AUTH-096 | Partial | One credential can serve several conversations; no per-agent list |
-| AUTH-097, AUTH-098 | Missing | |
+| AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents` prints it as TOML), changed one agent at a time; no client shows lists yet |
+| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use and ends the leases it gave; managers cannot change entries yet |
+| AUTH-098 | Missing | |
 
 ## Gateways and clients
 

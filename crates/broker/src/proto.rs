@@ -28,16 +28,19 @@ use zeroize::Zeroizing;
 /// channel scope, required by the encrypted removal UI. The native
 /// UpdateCredential and RemoveTotp requests are unchanged.
 /// 24 adds encrypted-panel credential deletion; native DeleteCredential is unchanged.
+/// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`]; 26 adds
+/// [`UseFor`] to provider, git and SSH key calls; 27 adds credential leases
+/// ([`Request::Lend`] and the requests after it).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 24;
+pub const BROKER_VERSION: u16 = 27;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
 /// The oldest protocol version this broker still serves and this client still
-/// speaks. Versions 3 to 24 differ only by the requests, roles and schemes they add.
+/// speaks. Versions 3 to 26 differ only by the requests, roles and schemes they add.
 pub const MIN_BROKER_VERSION: u16 = 3;
 /// The first version that serves [`Request::ProviderStream`].
 pub const STREAM_VERSION: u16 = 4;
@@ -70,6 +73,26 @@ pub const SEARCH_VERSION: u16 = 15;
 /// The first version that signs SSH authentication with vault-held keys
 /// ([`Request::SshAgent`]).
 pub const SSH_AGENT_VERSION: u16 = 16;
+/// First version with credential agent access lists ([`Request::AgentList`],
+/// [`Request::SetAgentList`]).
+pub const AGENT_LIST_VERSION: u16 = 25;
+/// First version that checks the agent a call names ([`UseFor`]). An older
+/// broker would ignore the field, so a gateway never sends an agent's use
+/// to one.
+pub const AGENT_USE_VERSION: u16 = 26;
+/// First version with credential leases (AUTH-085 – AUTH-089).
+pub const LEASE_VERSION: u16 = 27;
+
+/// Whose work a brokered use is for (AUTH-082): the agent, its conversation
+/// and the ticket, if any. The broker refuses the use unless agent access
+/// is on and the agent may use the credential (AUTH-081), and records it.
+/// Absent for the gateway's own uses, such as model calls and messengers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseFor {
+    pub agent: String,
+    pub conversation: uuid::Uuid,
+    pub ticket: Option<uuid::Uuid>,
+}
 /// Largest data the broker signs for SSH authentication: a session
 /// identifier and a user authentication request are far smaller.
 pub const MAX_SSH_SIGN_DATA: usize = 16 * 1024;
@@ -310,6 +333,9 @@ pub struct ProviderCall {
     /// JSON request body, sent with `content-type: application/json`.
     #[serde(with = "serde_bytes")]
     pub body: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 /// One round of a push or fetch over git's smart HTTP protocol, to the
@@ -334,6 +360,9 @@ pub struct GitCall {
     /// [`UpstreamFailure::NotGit`].
     #[serde(with = "serde_bytes")]
     pub request: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 /// One use of an SSH key held in the vault, for an SSH client the gateway
@@ -349,6 +378,9 @@ pub struct SshAgentCall {
     /// identifier and user authentication request), and of nothing else.
     #[serde(with = "serde_bytes")]
     pub sign: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -466,8 +498,75 @@ pub enum Request {
     SetAgentAccess {
         enabled: bool,
     },
+    /// User role, version 25: a credential's agent access list (AUTH-080).
+    AgentList {
+        name: String,
+    },
+    /// User role, version 25, after step-up: replace a credential's agent
+    /// access list, if it is still `expected`, the list the user opened, on
+    /// the same credential (`incarnation`, from [`Reply::AgentList`])
+    /// (AUTH-083). Answered `Ok`, or `AgentListChanged` when either changed.
+    SetAgentList {
+        name: String,
+        incarnation: Option<String>,
+        expected: a206_vault::AgentList,
+        agents: a206_vault::AgentList,
+    },
     Reveal {
         name: String,
+    },
+    /// Gateway role, version 27: `lender` lends a credential on `terms`
+    /// (AUTH-085). The gateway names the lender and the ticket it works on.
+    /// Answered with the [`Reply::Lease`] made, live or waiting for the user.
+    Lend {
+        lender: String,
+        terms: a206_vault::LeaseTerms,
+    },
+    /// Gateway role, version 27: the leases `agent` gave or received.
+    AgentLeases {
+        agent: String,
+    },
+    /// Gateway role, version 27: every open lease for `ticket` ends, because
+    /// it closed (AUTH-085). Answered `Ok`.
+    EndTicketLeases {
+        ticket: uuid::Uuid,
+    },
+    /// Version 27: revoke a lease (AUTH-088). The gateway names the lender,
+    /// which may revoke only its own; the user names none and may revoke any.
+    RevokeLease {
+        id: uuid::Uuid,
+        lender: Option<String>,
+    },
+    /// User role, version 27: every lease the vault holds (AUTH-089).
+    Leases,
+    /// User role, version 27: approve or refuse a lease waiting for the user
+    /// (AUTH-086). Approving needs step-up.
+    DecideLease {
+        id: uuid::Uuid,
+        approve: bool,
+    },
+    /// User role, version 26, after step-up: take a deleted agent off every
+    /// credential's access list, so an agent created later with its id
+    /// starts with no access. Answered `Ok`.
+    ForgetAgent {
+        agent: String,
+    },
+    /// Gateway role, version 26: whether any credential's access list names
+    /// `agent`, asked before an agent is created with a deleted agent's id.
+    /// Answered `AgentNamed`.
+    AgentNamed {
+        agent: String,
+    },
+    /// Gateway role, version 26: check and record an agent's use of a
+    /// credential that the gateway then spends through a session it already
+    /// holds, such as a messenger's (AUTH-081, AUTH-082). Answered `Ok`, or
+    /// `Denied` with the reason.
+    AgentUse {
+        credential: String,
+        /// The origin the session sends to, which the credential must be
+        /// bound to, as for a `Provider` call.
+        destination: String,
+        on_behalf: UseFor,
     },
     /// Mint the gateway pairing for this unlock (user role, step-up). It
     /// replaces any earlier pairing; locking the vault voids it.
@@ -542,7 +641,18 @@ impl std::fmt::Debug for Request {
             Self::UpdateCredential { .. } => "UpdateCredential",
             Self::DeleteCredential { .. } => "DeleteCredential",
             Self::SetAgentAccess { .. } => "SetAgentAccess",
+            Self::AgentList { .. } => "AgentList",
+            Self::SetAgentList { .. } => "SetAgentList",
             Self::Reveal { .. } => "Reveal",
+            Self::Lend { .. } => "Lend",
+            Self::AgentLeases { .. } => "AgentLeases",
+            Self::EndTicketLeases { .. } => "EndTicketLeases",
+            Self::RevokeLease { .. } => "RevokeLease",
+            Self::Leases => "Leases",
+            Self::DecideLease { .. } => "DecideLease",
+            Self::ForgetAgent { .. } => "ForgetAgent",
+            Self::AgentUse { .. } => "AgentUse",
+            Self::AgentNamed { .. } => "AgentNamed",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
             Self::Provider(_) => "Provider",
@@ -615,8 +725,12 @@ pub enum BrokerError {
     NotFound,
     #[error("a credential with that name already exists")]
     AlreadyExists,
+    #[error("the credential's agent access list changed since it was read; read it again")]
+    AgentListChanged,
     #[error("this profile already has a vault; an import never replaces or merges into it")]
     VaultExists,
+    #[error("lease refused")]
+    Lease(#[source] a206_vault::LeaseRefusal),
     #[error("invalid request")]
     Invalid(#[source] InvalidRequest),
     #[error("vault storage failed")]
@@ -649,6 +763,10 @@ pub enum InvalidRequest {
     Destination,
     #[error("at most 16 destinations may be bound")]
     TooManyDestinations,
+    #[error(
+        "an agent access list names at most 256 agents by valid ids, and a manager's disable names the manager and a reason of 1–512 bytes"
+    )]
+    AgentList,
     #[error(
         "a panel policy allows at most 64 nonempty skill or trigger identifiers, each at most 256 bytes without control characters"
     )]
@@ -755,9 +873,22 @@ pub enum Reply {
         legacy: Vec<String>,
     },
     Value(WireValue),
+    /// A credential's agent access list, since version 25.
+    AgentList {
+        /// Which credential of that name the list belongs to; it changes
+        /// when the credential is deleted and created again.
+        incarnation: Option<String>,
+        agents: a206_vault::AgentList,
+    },
+    /// One lease, since version 27.
+    Lease(Box<a206_vault::Lease>),
+    /// Leases, since version 27.
+    Leases(Vec<a206_vault::Lease>),
     GatewayPairing {
         token: WireSecret,
     },
+    /// Whether any access list names the agent asked about, since version 26.
+    AgentNamed(bool),
     Provider {
         status: u16,
         #[serde(with = "serde_bytes")]

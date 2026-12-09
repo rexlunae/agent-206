@@ -73,7 +73,7 @@ pub(super) fn Composer(
     let switched =
         model_selector::switched_to(switching.read().as_ref(), id, thread.model.as_ref()).is_some();
     // An ACP agent runs on its own model choice.
-    let has_model = (thread.model.is_some() && !switched) || thread.backend == CodingBackend::Acp;
+    let has_model = !switched && (thread.model.is_some() || thread.backend == CodingBackend::Acp);
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {
@@ -332,10 +332,13 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
             options: a206_core::Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())).collect(),
             onchange: move |value: String| { if let Some(mode) = a206_core::Mode::ALL.into_iter().find(|m| m.label() == value) { dispatch(state, Command::ConfigureThread { id, mode, model: selected_model.clone(), subagent_models: allowed_for_mode.clone() }); } }
         }
-        // An ACP agent uses its own model under the vendor's sign-in.
-        if thread.backend != CodingBackend::Acp {
-            model_selector::ModelSelector { id, model: thread.model.clone(), availability: availability.clone(), switching }
-        }
+        // An ACP agent is a provider too, and uses its own model under the
+        // vendor's sign-in.
+        model_selector::ModelSelector { id, model: thread.model.clone(),
+            agent: (thread.backend == CodingBackend::Acp).then(|| thread.acp_agent.clone()).flatten(),
+            agents_offered: thread.parent.is_none() && thread.chat.is_none(),
+            backend_fixed: thread.parent.is_some(),
+            availability: availability.clone(), switching }
         if !effort_options.is_empty() {
             Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
                 options: effort_options, placeholder: "Reasoning effort", title: "Reasoning effort", availability,

@@ -236,7 +236,7 @@ impl SearchHost {
         }
     }
 
-    async fn run(&self, request: &ToolRequest) -> Result<Value> {
+    async fn run(&self, scope: &ToolScope, request: &ToolRequest) -> Result<Value> {
         if request.name != SEARCH {
             return Err(SearchToolError::UnknownTool(request.name.clone()));
         }
@@ -249,7 +249,7 @@ impl SearchHost {
             .searcher
             .broker()
             .map_err(|e| SearchToolError::Gateway(Box::new(e)))?;
-        let found = search(&root, pairing.as_ref(), service, &query).await?;
+        let found = search(&root, pairing.as_ref(), service, &query, scope.use_for()).await?;
         Ok(json!({
             "service": service.label,
             "query": query.text,
@@ -531,6 +531,7 @@ async fn search(
     pairing: Option<&a206_core::BrokerPairing>,
     service: &SearchConfig,
     query: &Query,
+    on_behalf: Option<a206_broker::UseFor>,
 ) -> Result<Vec<Found>> {
     use a206_broker::{AuthScheme, Client, ProviderCall, Reply, Request, Role, WireSecret};
     let (method, url, body) = request(service, query)?;
@@ -542,6 +543,12 @@ async fn search(
     let mut client = Client::connect(root, Role::Gateway)
         .await
         .map_err(SearchToolError::VaultUnavailable)?;
+    // An older broker would skip an agent's access check (AUTH-081).
+    let needed = if on_behalf.is_some() {
+        needed.max(a206_broker::AGENT_USE_VERSION)
+    } else {
+        needed
+    };
     if client.version() < needed {
         return Err(SearchToolError::BrokerTooOld(service.api.label()));
     }
@@ -559,6 +566,7 @@ async fn search(
             auth,
             anthropic_version: None,
             body: body.map(|b| b.to_string().into_bytes()),
+            on_behalf,
         }))
         .await
         .map_err(SearchToolError::Broker)?;
@@ -587,6 +595,7 @@ async fn search(
     _: Option<&a206_core::BrokerPairing>,
     _: &SearchConfig,
     _: &Query,
+    _: Option<a206_broker::UseFor>,
 ) -> Result<Vec<Found>> {
     Err(SearchToolError::NoBroker)
 }
@@ -620,11 +629,11 @@ impl ToolHost for SearchHost {
     }
     fn call<'a>(
         &'a self,
-        _scope: &'a ToolScope,
+        scope: &'a ToolScope,
         request: ToolRequest,
     ) -> BoxFuture<'a, Result<ToolOutput, ErrorReport>> {
         Box::pin(async move {
-            self.run(&request)
+            self.run(scope, &request)
                 .await
                 .map_err(fail)
                 .map(|value| ToolOutput {

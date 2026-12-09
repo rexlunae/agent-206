@@ -65,8 +65,6 @@ pub(crate) enum Route {
     #[redirect("/settings/modes", || Route::Prompts {})]
     #[route("/agents")]
     Prompts {},
-    #[route("/gateway")]
-    Gateway {},
     /// A dialog over the page it was opened from, not a page of its own.
     #[route("/settings/appearance")]
     Appearance {},
@@ -74,6 +72,8 @@ pub(crate) enum Route {
     #[layout(SettingsArea)]
     #[route("/settings")]
     Settings {},
+    #[route("/gateway")]
+    Gateway {},
     #[route("/connections")]
     Providers {},
     #[route("/messengers")]
@@ -130,7 +130,8 @@ impl Route {
     }
     /// The sidebar's pages in their groups, following the spec's model:
     /// what needs the user first, then the work, who does it, and what they
-    /// use. Gateway and Settings are in the sidebar's footer.
+    /// use. Settings is in the sidebar's footer, with the gateway's status,
+    /// which opens the Gateway page of the Settings area.
     pub(crate) fn navigation() -> Vec<NavSection> {
         let section = |heading, items| NavSection { heading, items };
         vec![
@@ -168,13 +169,13 @@ impl Route {
             _ => NavCurrent::No,
         }
     }
-    /// Every page: the sidebar's, then Gateway and Settings from its footer,
-    /// then the pages of the Settings area.
+    /// Every page: the sidebar's, then Settings from its footer, then the
+    /// pages of the Settings area.
     pub(crate) fn pages() -> impl Iterator<Item = Self> {
         Self::navigation()
             .into_iter()
             .flat_map(|section| section.items)
-            .chain([Self::Gateway {}, Self::Settings {}])
+            .chain([Self::Settings {}])
             .chain(
                 crate::settings_hub::sections()
                     .into_iter()
@@ -316,9 +317,10 @@ pub(crate) mod tests {
             }
         }
         assert!(Route::Settings {}.is_settings());
-        // Gateway is reached from the sidebar's footer, not from Settings.
+        // Gateway is a page of the Settings area, wherever it is opened from.
         assert!(pages.contains(&Route::Gateway {}));
-        assert!(!Route::Gateway {}.is_settings());
+        assert!(Route::Gateway {}.is_settings());
+        assert!(Route::Gateway {}.brings_a_list());
         assert!(!Route::Workspace {}.is_settings());
     }
 
@@ -665,11 +667,11 @@ pub(crate) mod tests {
             ("/", true),
             ("/projects", true),
             ("/agents", true),
-            ("/gateway", true),
             ("/conversations", false),
             (chat.as_str(), false),
             ("/settings", false),
             ("/settings/tools", false),
+            ("/gateway", false),
         ] {
             let html = app_showing(path, snapshot.clone());
             assert_eq!(menu_is_wide(&html), wide, "{path}");
@@ -1046,13 +1048,20 @@ pub(crate) mod tests {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/settings");
         assert!(dioxus_ssr::render(&dom).contains(">General</h1>"));
-        // Leaving the area leaves its pane behind.
+        // Gateway opens inside the area, beside its pane, like the others.
         dom.in_scope(ScopeId::ROOT, || {
             router.push(Route::Gateway {});
         });
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         let gateway = dioxus_ssr::render(&dom);
-        assert!(gateway.contains(">Gateway</h1>") && !gateway.contains(SETTINGS_PANE));
+        assert!(gateway.contains(">Gateway</h1>") && gateway.contains(SETTINGS_PANE));
+        assert!(gateway.contains("href=\"/gateway\" aria-current=\"page\""));
+        // Leaving the area leaves its pane behind.
+        dom.in_scope(ScopeId::ROOT, || {
+            router.push(Route::Projects {});
+        });
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        assert!(!dioxus_ssr::render(&dom).contains(SETTINGS_PANE));
     }
 
     #[test]

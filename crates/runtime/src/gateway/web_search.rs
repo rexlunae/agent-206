@@ -81,6 +81,7 @@ mod tests {
                 workspace: None,
                 capabilities: Default::default(),
                 programs: vec![],
+                agent: None,
             },
         )
         .with_subscriber(subscriber)
