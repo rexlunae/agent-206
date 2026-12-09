@@ -465,6 +465,27 @@ fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// `path` with `.` and `..` components applied to the components before
+/// them, without touching the filesystem; a `..` past the root stays.
+fn normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.push(component);
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// The personality text in `paths`: each existing file's trimmed UTF-8
 /// text, joined in order. `None` when there is none, or when a file cannot
 /// be read in full as text or the whole exceeds the personality limit, so
@@ -661,20 +682,15 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
     // SOUL.md and IDENTITY.md are offered as personality (AGT-024); when
     // they cannot be, they are listed as not importable like AGENTS.md.
     // Only files inside the selected directory are read: the isolated
-    // reader is granted nothing else, so files the configuration places
-    // elsewhere are reported rather than silently missed.
-    let personal = [soul, workspace.join("IDENTITY.md")];
-    let outside = personal.iter().any(|p| {
-        !p.starts_with(root)
-            || p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-    });
-    let personality = if outside {
-        None
-    } else {
-        personality(&personal)
-    };
-    if outside
+    // reader is granted nothing else, so a file the configuration places
+    // elsewhere is reported rather than silently missed, and the others are
+    // still offered.
+    let (personal, outside): (Vec<_>, Vec<_>) = [soul, workspace.join("IDENTITY.md")]
+        .into_iter()
+        .map(|path| normalized(&path))
+        .partition(|path| path.starts_with(root));
+    let personality = personality(&personal);
+    if !outside.is_empty()
         || (personality.is_none() && personal.iter().any(|p| exists(p)))
         || exists(&workspace.join("AGENTS.md"))
     {
@@ -778,13 +794,41 @@ execute_command = "Deny"
             &dir.path().join("config.toml"),
             &format!("workspace_dir = \"{}\"\n", elsewhere.path().display()),
         );
-        let preview = preview(dir.path(), &Settings::default(), None).unwrap();
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
         assert_eq!(preview.personality, None);
         assert!(
             preview
                 .unsupported
                 .contains(&Unsupported::WorkspaceInstructions)
         );
+        // A SOUL.md inside the source, named through `..`, is still offered
+        // beside the outside workspace's IDENTITY.md being reported.
+        let soul = random();
+        write(&dir.path().join("SOUL.md"), &soul);
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            &format!(
+                "workspace_dir = \"{}\"\nsoul_path = \"sub/../SOUL.md\"\n",
+                elsewhere.path().display()
+            ),
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        let offered = preview.personality.expect("in-source SOUL.md offered");
+        assert_eq!(offered.text, soul);
+        assert_eq!(offered.files, [dir.path().join("SOUL.md")]);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
+        // One that escapes through `..` is not read.
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
     }
 
     #[test]
