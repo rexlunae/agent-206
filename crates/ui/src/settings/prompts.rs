@@ -1,20 +1,22 @@
-//! The Agents page: agent profiles, teams and the prompt of each mode, a tab
-//! each.
+//! The Agents page: the agents, then agent profiles, teams and the prompt
+//! of each mode, a tab each.
 use crate::{PageFrame, State};
 use a206_core::Mode;
 use fc_dioxus::prelude::*;
 
 #[component]
 pub(crate) fn Prompts() -> Element {
-    rsx! { PageFrame { icon: IconName::User, title: "Agents", description: "Who does the work: profiles a conversation can delegate to, teams of them, and the prompt each mode starts from. Tool permissions are enforced separately at the gateway.",
+    rsx! { PageFrame { icon: IconName::User, title: "Agents", description: "Who does the work: your agents and where they are staffed, profiles a conversation can delegate to, teams of them, and the prompt each mode starts from. Tool permissions are enforced separately at the gateway.",
         // A panel left for another tab stays as it was, so an edit in
         // progress is there on the way back.
-        Tabs { label: name!("Agents"), default_value: "profiles",
+        Tabs { label: name!("Agents"), default_value: "agents",
             tabs: rsx! {
+                Tab { value: "agents", "Agents" }
                 Tab { value: "profiles", "Profiles" }
                 Tab { value: "teams", "Teams" }
                 Tab { value: "modes", "Mode prompts" }
             },
+            TabPanel { value: "agents", keep_mounted: true, crate::agents::AgentsCard {} }
             TabPanel { value: "profiles", keep_mounted: true, crate::profiles::AgentProfilesCard {} }
             TabPanel { value: "teams", keep_mounted: true, crate::teams::AgentTeamsCard {} }
             TabPanel { value: "modes", keep_mounted: true, ModePromptsEditor {} }

@@ -156,6 +156,19 @@ pub(crate) fn preloaded() -> Option<Snapshot> {
 pub(crate) fn preloaded() -> Option<Snapshot> {
     None
 }
+/// What a test answers commands with in place of the gateway, for a page
+/// that reads what the snapshot does not hold. A command it does not answer
+/// fails as every command does under a [`Preloaded`] snapshot.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Answers(pub(crate) std::rc::Rc<dyn Fn(&a206_core::Command) -> Answer>);
+/// A test's answer to one command, if it has one.
+#[cfg(test)]
+type Answer = Option<a206_core::Reply>;
+#[cfg(test)]
+pub(crate) fn answer(command: &a206_core::Command) -> Option<a206_core::Reply> {
+    try_consume_context::<Answers>().and_then(|answers| (answers.0)(command))
+}
 /// Whether a test's [`Preloaded`] snapshot stands in for the gateway.
 #[cfg(test)]
 pub(crate) fn gateway_stand_in() -> bool {

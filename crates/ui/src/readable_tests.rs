@@ -221,6 +221,18 @@ fn snapshot() -> (Snapshot, Uuid) {
             source: a206_core::PluginSource::Bundled,
         },
     }];
+    // An agent staffed on the project, so its page shows a populated queue.
+    if let Some(project) = snapshot.projects.first().map(|project| project.id) {
+        snapshot.staffing.push(a206_core::Staffing {
+            agent: "rae".to_string(),
+            project,
+            capabilities: a206_core::Function::Code.ceiling(),
+            tool_permissions: Default::default(),
+            budget: a206_core::ToolBudget::default(),
+            daily_tokens: None,
+            default: true,
+        });
+    }
     (snapshot, id)
 }
 
@@ -265,12 +277,74 @@ fn render(path: &str, page: Page, details: Details) -> String {
     let mut dom = VirtualDom::new(Root);
     dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
+    // Pages that ask the gateway, such as an agent's, get its agents and queue.
+    let project = page.snapshot.projects.first().map(|project| project.id);
+    let answers = crate::state::Answers(Rc::new(crate::agents::tests::answers(
+        project.unwrap_or_default(),
+    )));
+    dom.provide_root_context(answers.clone());
     dom.provide_root_context(page);
     dom.rebuild_in_place();
     // An old task address opens its dialog and moves to the page under it;
     // a dialog then learns it opens in place here.
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
+    }
+    let asks_gateway = ["/agents", "/work"]
+        .iter()
+        .any(|page| path.starts_with(page));
+    if asks_gateway {
+        // Let the page's reads come back and render what they bring.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let settle = |dom: &mut VirtualDom| {
+            for _ in 0..4 {
+                runtime.block_on(async {
+                    let _quiet = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        dom.wait_for_work(),
+                    )
+                    .await;
+                });
+                dom.render_immediate(&mut dioxus::core::NoOpMutations);
+            }
+        };
+        settle(&mut dom);
+        // The board's active ticket opens in its dialog, so its trail is
+        // measured too.
+        if path.starts_with("/work")
+            && details != Details::Closed
+            && let Some(project) = project
+            && let Some(a206_core::Reply::Tickets(listed)) =
+                (answers.0)(&a206_core::Command::Tickets {
+                    query: a206_core::tickets::TicketQuery {
+                        project,
+                        ..Default::default()
+                    },
+                })
+            && let Some(active) = listed
+                .tickets
+                .iter()
+                .find(|ticket| ticket.status == a206_core::tickets::TicketStatus::Active)
+            && let Some(crate::tickets::Opened(mut open)) =
+                crate::state::provided::<crate::tickets::Opened>(&dom)
+        {
+            let id = active.id;
+            dom.in_scope(ScopeId::ROOT, || open.set(Some(id)));
+            settle(&mut dom);
+            let html = dioxus_ssr::render(&dom);
+            assert!(
+                html.contains("Who has held"),
+                "the ticket's trail did not show at {path}"
+            );
+        }
+        let html = dioxus_ssr::render(&dom);
+        assert!(
+            path != "/agents/rae" || html.contains("Tag the release"),
+            "the agent page at {path} did not show its queue"
+        );
     }
     if details == Details::ModePrompts
         && let Some(overlays) = crate::state::provided::<crate::overlays::Overlays>(&dom)
@@ -335,7 +409,7 @@ fn document(body: &str) -> String {
          <script>{READABLE_TEXT_SCRIPT}</script>\
          <script>addEventListener('load', () => {{\
          for (const d of document.querySelectorAll('dialog[open]')) {{ d.close(); d.showModal(); }}\
-         for (const a of document.getAnimations()) a.finish();\
+         for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();\
          const out = document.createElement('pre'); out.id = 'readable-result'; \
          out.textContent = JSON.stringify(window.fcReadableText(document.body)); \
          out.hidden = true; document.body.append(out);}});</script></body></html>"
@@ -427,7 +501,8 @@ fn narrow(
 ) -> serde_json::Value {
     const MEASURE: &str = r#"addEventListener('load', () => {
         for (const d of document.querySelectorAll('dialog[open]')) { d.close(); d.showModal(); }
-        for (const a of document.getAnimations()) a.finish();
+        // A spinner loops forever, and finishing one throws.
+        for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();
         const box = e => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
         const title = document.querySelector('h1');
         const page = title && document.querySelector('[aria-labelledby="' + title.id + '"]');
@@ -491,6 +566,7 @@ fn page_paths() -> Vec<String> {
         "/schedules",
         "/settings/appearance",
         "/agents",
+        "/agents/rae",
         "/settings",
         "/settings/tools",
         "/settings/security",
@@ -784,6 +860,7 @@ fn pages_stay_usable_in_a_narrow_window() {
         ("/gateway".to_string(), Details::Closed),
         ("/".to_string(), Details::ModePrompts),
         ("/agents".to_string(), Details::Closed),
+        ("/agents/rae".to_string(), Details::Closed),
         (format!("/conversations/{chat}"), Details::Closed),
     ];
     let mut failures = Vec::new();
