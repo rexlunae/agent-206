@@ -164,6 +164,8 @@ pub(crate) struct Overlays {
     palette: Signal<bool>,
     tasks: Tasks,
     details: conversation::Details,
+    /// The ticket whose dialog is open, where the shell shows tickets.
+    ticket: Option<Signal<Option<uuid::Uuid>>>,
 }
 
 #[allow(dead_code)]
@@ -184,6 +186,22 @@ impl Overlays {
             palette,
             tasks,
             details,
+            ticket: None,
+        }
+    }
+
+    /// These overlays with the shell's ticket dialog among them.
+    pub(crate) fn with_ticket(mut self, ticket: Signal<Option<uuid::Uuid>>) -> Self {
+        self.ticket = Some(ticket);
+        self
+    }
+
+    /// Closes the ticket dialog, if one is open.
+    pub(crate) fn close_ticket(self) {
+        if let Some(mut ticket) = self.ticket
+            && ticket.peek().is_some()
+        {
+            ticket.set(None);
         }
     }
 
@@ -221,6 +239,7 @@ impl Overlays {
             || *self.mode_prompts.peek()
             || self.tasks.current().is_some()
             || self.details.open.peek().is_some()
+            || self.ticket.is_some_and(|ticket| ticket.peek().is_some())
     }
 
     fn close_siblings(mut self) {
@@ -230,6 +249,7 @@ impl Overlays {
         if self.details.open.peek().is_some() {
             self.details.open.set(None);
         }
+        self.close_ticket();
     }
 
     pub(crate) fn open_settings(mut self, section: SettingsSection) {
@@ -707,6 +727,41 @@ mod tests {
             overlays.close_all();
             assert!(!overlays.any_modal_open());
             assert_eq!((tasks.open)(), None);
+        });
+    }
+
+    #[test]
+    fn an_open_ticket_counts_as_a_modal_and_closes_with_the_others() {
+        let dom = VirtualDom::new(|| rsx! {});
+        dom.in_scope(ScopeId::ROOT, || {
+            let busy = DialogBusy::new();
+            let open = Open {
+                appearance: Signal::new(false),
+                settings: Signal::new(None),
+                pending: Signal::new(None),
+                busy,
+            };
+            let details = conversation::Details {
+                open: Signal::new(None),
+                expanded: Signal::new(false),
+            };
+            let ticket = Signal::new(Some(uuid::Uuid::new_v4()));
+            let overlays = Overlays::new(
+                open,
+                Signal::new(false),
+                busy,
+                Signal::new(false),
+                Tasks::new(),
+                details,
+            )
+            .with_ticket(ticket);
+            // The menu bar and palette see it, so nothing opens over it.
+            assert!(overlays.any_modal_open());
+            // Settings opened anyway (from a link) take its place.
+            overlays.open_settings(SettingsSection::General);
+            assert!(ticket.read().is_none());
+            overlays.close_all();
+            assert!(!overlays.any_modal_open());
         });
     }
 }

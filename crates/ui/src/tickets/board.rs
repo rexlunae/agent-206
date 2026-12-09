@@ -3,8 +3,8 @@
 //! (TKT-094). Each reads its own pages, read again whenever the gateway
 //! records a change.
 use super::{
-    TicketGroup, decode_page, last_handoff, new::NewTicketDialog, party_mid, party_name,
-    party_value, waiting_text,
+    TicketGroup, decode_page, last_handoff, new::NewTicketDialog, party_from, party_mid,
+    party_name, party_value, waiting_text,
 };
 use crate::{
     agent_files::Toggle,
@@ -185,12 +185,19 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
         }
     }
     holders.sort_by_key(|holder| party_name(holder, names.as_ref()));
+    // A holder chosen before its last ticket moved on stays offered, so the
+    // filter says it now holds nothing rather than hiding everyone.
+    let chosen = only();
+    let gone = (!chosen.is_empty() && !holders.iter().any(|holder| party_value(holder) == chosen))
+        .then(|| party_from(&chosen));
     let choices: Vec<SelectChoice> = std::iter::once(SelectChoice::new("", "Everyone"))
         .chain(holders.iter().map(|holder| {
             SelectChoice::new(party_value(holder), party_name(holder, names.as_ref()))
         }))
+        .chain(gone.iter().map(|holder| {
+            SelectChoice::new(party_value(holder), party_name(holder, names.as_ref()))
+        }))
         .collect();
-    let chosen = only();
     let shown: Vec<&Party> = holders
         .iter()
         .filter(|holder| chosen.is_empty() || party_value(holder) == chosen)
@@ -207,6 +214,9 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
         }
         if moving.is_empty() && tickets.value.read().is_some() {
             Text { tone: TextTone::Muted, "No ticket is moving: none is ready, active, waiting or in review." }
+        }
+        if let Some(holder) = &gone {
+            Text { tone: TextTone::Muted, "{party_name(holder, names.as_ref())} holds no moving ticket now. Choose Everyone to see the rest." }
         }
         for holder in shown {
             TicketGroup { key: "{party_value(holder)}", title: party_name(holder, names.as_ref()), now,

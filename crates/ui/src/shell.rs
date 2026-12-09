@@ -126,11 +126,12 @@ pub(crate) fn Shell() -> Element {
     let open = use_context::<overlays::Open>();
     let busy = use_context_provider(|| open.busy);
     let mode_prompts = use_signal(|| false);
-    let overlays = use_context_provider(|| {
-        overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
-    });
     let opened = crate::tickets::Opened::use_new();
     use_context_provider(|| opened);
+    let overlays = use_context_provider(|| {
+        overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
+            .with_ticket(opened.0)
+    });
     // Here, not in the sidebar, so each width outlives the sidebar while
     // setup hides it, and the menu bar can fold it too.
     use_context_provider(NavWidths::new);
@@ -171,15 +172,18 @@ pub(crate) fn Shell() -> Element {
             if tasks.current().is_some() {
                 tasks.close();
             }
+            overlays.close_ticket();
         }
     });
-    // Navigation to another route closes mode prompts (settings & appearance
-    // are already closed by OverlayNavigation on route changes).
+    // Navigation to another route closes mode prompts and the ticket opened
+    // from the page left (settings & appearance are already closed by
+    // OverlayNavigation on route changes).
     let mut last_route = use_signal(|| route.clone());
     use_effect(use_reactive!(|route| {
         if *last_route.peek() != route {
             last_route.set(route);
             overlays.close_mode_prompts();
+            overlays.close_ticket();
         }
     }));
     let mut frame = use_signal(|| None::<std::rc::Rc<MountedData>>);
