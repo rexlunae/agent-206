@@ -722,6 +722,13 @@ impl Gateway {
             .as_ref()
             .map(|paired| paired.pairing.clone()))
     }
+    /// `id`'s run is over: it can no longer be cancelled, by its token or by
+    /// the message that started it.
+    fn end_run(&self, id: Id) -> Result<()> {
+        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        Ok(())
+    }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
     }
@@ -1349,7 +1356,7 @@ impl Gateway {
                     cancel: token.clone(),
                 })
                 .await;
-            self.running.lock().map_err(poisoned("run"))?.remove(&id);
+            self.end_run(id)?;
             self.expire_approvals(id)?;
             let mut store = self.lock()?;
             let thread = store.thread_mut(id)?;
@@ -1458,7 +1465,7 @@ impl Gateway {
         while let Ok(update) = progress.try_recv() {
             partial.update(update);
         }
-        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        self.end_run(id)?;
         let mut store = self.lock()?;
         let thread = store.thread_mut(id)?;
         // A backend reports one total for its whole run; a run that

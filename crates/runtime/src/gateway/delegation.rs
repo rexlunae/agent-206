@@ -450,9 +450,12 @@ pub(super) fn cancel_run(gateway: &Gateway, thread: Id) -> Result<Reply> {
     cancel_locked(gateway, &store, thread)
 }
 
-/// Cancel `thread`'s run only if `message` started it. The store lock is
-/// held from the check to the cancellation, as it is when a run is admitted
-/// and its message recorded, so no other run can be stopped in between.
+/// Cancel `thread`'s running run only if `message` started it, and the runs
+/// delegated from it; a run the conversation reserved for a later message is
+/// not this one. The store lock is held from the check to the cancellation,
+/// as it is when a run is admitted and its message recorded; a run's
+/// message is forgotten when it ends and when compaction takes the
+/// conversation, so no other work can be stopped in between.
 pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Result<Reply> {
     let store = gateway.lock()?;
     let started = gateway
@@ -461,11 +464,22 @@ pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Resul
         .map_err(poisoned("run"))?
         .get(&thread)
         .is_some_and(|origin| *origin == message);
-    check(
-        started,
-        GatewayError::NotFound("that message's run is not the conversation's latest"),
-    )?;
-    cancel_locked(gateway, &store, thread)
+    let not_running = || GatewayError::NotFound("that message's run is not running");
+    check(started, not_running())?;
+    let running = gateway.running.lock().map_err(poisoned("run"))?;
+    running.get(&thread).ok_or_else(not_running)?.cancel();
+    let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
+    for id in descendants(&store, thread) {
+        running
+            .get(&id)
+            .into_iter()
+            .for_each(CancellationToken::cancel);
+        reserved
+            .values()
+            .filter(|(child, _)| *child == id)
+            .for_each(|(_, token)| token.cancel());
+    }
+    Ok(Reply::Ok)
 }
 
 fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> {
@@ -493,3 +507,69 @@ fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cancel_run_of_tests {
+    use super::*;
+
+    fn gateway() -> (tempfile::TempDir, Gateway, Id) {
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(directory.path()).unwrap();
+        let thread = a206_core::Thread::new("editor".into(), a206_core::Mode::Code);
+        let id = thread.id;
+        let mut store = gateway.lock().unwrap();
+        store.state.threads.push(thread);
+        store.persist(None).unwrap();
+        drop(store);
+        (directory, gateway, id)
+    }
+
+    #[test]
+    fn only_the_run_a_message_started_is_cancelled_by_it() {
+        let (_directory, gateway, thread) = gateway();
+        let message = Id::new_v4();
+        let run = CancellationToken::new();
+        gateway.running.lock().unwrap().insert(thread, run.clone());
+        gateway.origins.lock().unwrap().insert(thread, message);
+        // Another message's run is not this one.
+        assert!(cancel_run_of(&gateway, thread, Id::new_v4()).is_err());
+        assert!(!run.is_cancelled());
+        assert_eq!(cancel_run_of(&gateway, thread, message).unwrap(), Reply::Ok);
+        assert!(run.is_cancelled());
+    }
+
+    #[test]
+    fn a_late_cancel_leaves_compaction_and_reservations_alone() {
+        let (_directory, gateway, thread) = gateway();
+        let message = Id::new_v4();
+        gateway
+            .running
+            .lock()
+            .unwrap()
+            .insert(thread, CancellationToken::new());
+        gateway.origins.lock().unwrap().insert(thread, message);
+        // The run ends; the app then compacts the conversation, as
+        // `compact_now` registers its token.
+        gateway.end_run(thread).unwrap();
+        let compaction = CancellationToken::new();
+        gateway
+            .running
+            .lock()
+            .unwrap()
+            .insert(thread, compaction.clone());
+        assert!(cancel_run_of(&gateway, thread, message).is_err());
+        assert!(!compaction.is_cancelled());
+        // A run reserved for the conversation's next message is not the
+        // ended one either.
+        gateway.running.lock().unwrap().remove(&thread);
+        gateway.origins.lock().unwrap().insert(thread, message);
+        let reservation = CancellationToken::new();
+        gateway
+            .reserved
+            .lock()
+            .unwrap()
+            .insert(Reservation(Id::new_v4()), (thread, reservation.clone()));
+        assert!(cancel_run_of(&gateway, thread, message).is_err());
+        assert!(!reservation.is_cancelled());
+    }
+}
