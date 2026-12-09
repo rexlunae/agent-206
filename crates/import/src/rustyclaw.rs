@@ -486,15 +486,22 @@ fn normalized(path: &Path) -> PathBuf {
     out
 }
 
-/// Whether `path`'s directory, links followed, is inside `root`. One that
-/// does not exist yet is taken as inside: there is nothing there to read.
-fn resolves_inside(root: &Path, path: &Path) -> bool {
-    let (Ok(root), Some(parent)) = (std::fs::canonicalize(root), path.parent()) else {
-        return false;
-    };
+/// Where `path` is, spelled under `root`, when its directory (links
+/// followed and `..` taken as the filesystem takes it) is inside `root`;
+/// `None` when it is elsewhere. A directory that does not exist is judged by
+/// its spelling, since there is nothing in it to read.
+fn located(root: &Path, path: &Path) -> Option<PathBuf> {
+    let (name, parent) = (path.file_name()?, path.parent()?);
     match std::fs::canonicalize(parent) {
-        Ok(parent) => parent.starts_with(root),
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        Ok(real) => {
+            let inner = real.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?;
+            Some(root.join(inner).join(name))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let path = normalized(path);
+            path.starts_with(root).then_some(path)
+        }
+        Err(_) => None,
     }
 }
 
@@ -701,12 +708,18 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
     // reader is granted nothing else, so a file the configuration places
     // elsewhere is reported rather than silently missed, and the others are
     // still offered.
-    let (personal, outside): (Vec<_>, Vec<_>) = [soul, workspace.join("IDENTITY.md")]
-        .into_iter()
-        .map(|path| normalized(&path))
-        .partition(|path| path.starts_with(root) && resolves_inside(root, path));
+    let mut personal: Vec<PathBuf> = vec![];
+    let mut outside = false;
+    for path in [soul, workspace.join("IDENTITY.md")] {
+        match located(root, &path) {
+            // The same file named twice is read once.
+            Some(path) if !personal.contains(&path) => personal.push(path),
+            Some(_) => {}
+            None => outside = true,
+        }
+    }
     let personality = personality(root, &personal);
-    if !outside.is_empty()
+    if outside
         || (personality.is_none() && personal.iter().any(|p| exists(p)))
         || exists(&workspace.join("AGENTS.md"))
     {
@@ -904,6 +917,33 @@ execute_command = "Deny"
                 .unsupported
                 .contains(&Unsupported::WorkspaceInstructions)
         );
+        // `..` after a linked directory is taken as the filesystem takes it.
+        std::fs::remove_file(&linked).unwrap();
+        let (other, c) = (dir.path().join("other"), random());
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        write(&other.join("SOUL.md"), &c);
+        std::os::unix::fs::symlink(other.join("sub"), &linked).unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"workspace/../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality.expect("other/SOUL.md").text, c);
+    }
+
+    #[test]
+    fn a_personality_file_named_twice_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = random();
+        write(&dir.path().join("workspace").join("IDENTITY.md"), &identity);
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"workspace/IDENTITY.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        let offered = preview.personality.expect("IDENTITY.md offered");
+        assert_eq!(offered.text, identity);
+        assert_eq!(offered.files.len(), 1);
     }
 
     fn rand_port() -> u16 {
