@@ -905,13 +905,23 @@ impl Gateway {
         if offered.is_empty() {
             return Ok(Some(String::new()));
         }
+        // Each description is cleaned on its own, so a credential pattern
+        // that runs to the end of its input cannot swallow later entries.
+        let described: Vec<_> = offered
+            .iter()
+            .map(|offer| {
+                let description = offer.description.clone().map(|text| {
+                    let (text, _) = a206_injection_scan::remove_hidden(text);
+                    redact_output(crate::skill_tool::LIST, text).0
+                });
+                (offer.name.as_str(), description)
+            })
+            .collect();
         let index = a206_skills::index(
-            offered
+            described
                 .iter()
-                .map(|offer| (offer.name.as_str(), offer.description.as_deref())),
+                .map(|(name, description)| (*name, description.as_deref())),
         );
-        let (index, _) = a206_injection_scan::remove_hidden(index);
-        let (index, _) = redact_output(crate::skill_tool::LIST, index);
         Ok(Some(format!(
             "\n\n## Offered skills\n\n{}",
             index.trim_end()

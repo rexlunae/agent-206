@@ -3866,7 +3866,8 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let described = format!("{description} {key}");
+    // A PEM header without its end marker stays within its own entry.
+    let described = format!("{description} {key} -----BEGIN PRIVATE KEY-----");
     for (name, about) in [(&listed, &described), (&unlisted, &other_description)] {
         let dir = rig._state.path().join("skills").join(name);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3974,6 +3975,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     assert!(section.contains(&format!("name=\"{listed}\"")), "{section}");
     assert!(section.contains(&description), "{section}");
     assert!(!section.contains(&key), "{section}");
+    assert!(section.contains("</available_skills>"), "{section}");
     // Only what it lists, and only what the user approved.
     assert!(!section.contains(&unlisted) && !section.contains(&other_description));
     assert!(!section.contains(&missing));
