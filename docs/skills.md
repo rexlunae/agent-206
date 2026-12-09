@@ -161,8 +161,9 @@ An agent's definition may list skills by their model-facing name
 an "Offered skills" section after the project instructions with the
 `<available_skills>` entries of those skills, in the listed order, that the user
 approved, that are unchanged, and that the conversation may read. The section is
-built again for every model request, so withdrawing an approval drops the skill
-from the next request. A listed skill that is missing, unapproved or changed is
+built again for every model round, so withdrawing an approval drops the skill
+from the next round; a request already built, including its retries after a
+failure, is sent as it was. A listed skill that is missing, unapproved or changed is
 left out. The folders are read like a skill tool call, under the same time limit
 and bound on outstanding reads, and a cancelled run stops waiting for them; a
 folder that cannot be read in time leaves the section out and is logged rather
