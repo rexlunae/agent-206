@@ -811,6 +811,50 @@ async fn disabled_or_unstaffed_agents_take_no_new_tickets_and_their_queues_show_
     assert_eq!(blocked.len(), 2);
     assert!(blocked.contains(&(theirs.id, Some(AgentBlock::NotStaffed))));
     assert!(blocked.contains(&(kept.id, Some(AgentBlock::NotStaffed))));
+
+    // Unstaffed, editor still cannot be deleted while it holds open
+    // tickets: a later agent with its id would inherit them.
+    async fn digest(gateway: &Gateway) -> String {
+        let Reply::Agent(agent) = send(
+            gateway,
+            Command::Agent {
+                id: "editor".into(),
+            },
+        )
+        .await
+        else {
+            panic!("agent unavailable");
+        };
+        agent.digest
+    }
+    let delete = |digest: String| {
+        send(
+            &board.gateway,
+            Command::DeleteAgent {
+                id: "editor".into(),
+                expected_digest: digest,
+            },
+        )
+    };
+    let refused = delete(digest(&board.gateway).await).await;
+    assert_eq!(kind(refused), Some(ErrorKind::Conflict));
+    // Once one is cancelled and the other reassigned, it can be.
+    view(
+        board
+            .status(theirs.id, StatusChange::Cancel { reason: nonce() })
+            .await,
+    );
+    let revision = board.get(kept.id).await.ticket.revision;
+    view(
+        board
+            .change(
+                kept.id,
+                Some(revision),
+                TicketChange::Assign { to: Party::User },
+            )
+            .await,
+    );
+    assert_eq!(delete(digest(&board.gateway).await).await, Reply::Ok);
 }
 
 /// Closing a ticket ends what was lent for it in the vault, and only that
