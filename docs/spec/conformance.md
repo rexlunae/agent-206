@@ -76,7 +76,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
-| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); `agent206 agents` lists, shows, creates and edits (from a file or in `$EDITOR`, guarded by the digest of the version shown), disables, enables and deletes them (`crates/app/tests/agents.rs`); no desktop, web or terminal client uses them yet, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
 | AGT-007 | Partial | A disabled agent cannot start new conversations; its existing conversations still run; tickets do not exist |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
@@ -87,8 +87,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
-| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project (gateway test); tickets do not exist |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) but no app page yet; an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
+| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Missing | |

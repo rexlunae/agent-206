@@ -225,6 +225,11 @@ pub struct ThreadAgent {
     pub role: String,
     pub personality: Option<String>,
     pub instructions: String,
+    /// The agent was deleted: the conversation never runs again, even if
+    /// an agent with the same id is created and staffed later, so it can
+    /// never send its context to the models the deleted agent named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
 }
 impl From<&Agent> for ThreadAgent {
     fn from(agent: &Agent) -> Self {
@@ -236,6 +241,7 @@ impl From<&Agent> for ThreadAgent {
             role: d.role.clone(),
             personality: d.personality.clone(),
             instructions: d.instructions.clone(),
+            deleted: false,
         }
     }
 }
@@ -319,6 +325,7 @@ mod tests {
             role: role.clone(),
             personality: Some(personality.clone()),
             instructions: instructions.clone(),
+            deleted: false,
         };
         let prompt = agent.prompt();
         let at = |text: &str| prompt.find(text).unwrap();

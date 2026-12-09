@@ -22,6 +22,10 @@ pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
     while let Some(t) = current {
         if let Some(agent) = &t.agent {
             check(
+                !agent.deleted,
+                GatewayError::Denied("this conversation's agent was deleted"),
+            )?;
+            check(
                 t.project.is_some_and(|project| {
                     state
                         .staffing
@@ -70,6 +74,55 @@ fn apply(
     thread.tool_budget = staffing.budget;
     // Staffed again after a removal: the staffing's tools apply once more.
     thread.named_tools = None;
+}
+
+/// The provider model an agent names: the one entry with its name, on the
+/// connection it labels when it labels one, across every configured
+/// connection's catalog, fresh or not, so an expired listing cannot hide a
+/// second match. That one entry's catalog must be fresh. None, several, or
+/// a stale one is refused, never replaced by another model.
+fn resolve(
+    catalogs: &[a206_core::Catalog],
+    providers: &[a206_core::ProviderConfig],
+    now: u64,
+    named: &a206_core::AgentModel,
+) -> Result<a206_core::ModelKey> {
+    let configured = |provider: &Id| {
+        providers.iter().any(|p| {
+            p.id == *provider
+                && named
+                    .connection
+                    .as_ref()
+                    .is_none_or(|label| p.label == *label)
+        })
+    };
+    let matches: std::collections::BTreeMap<&a206_core::ModelKey, bool> = catalogs
+        .iter()
+        .filter(|c| configured(&c.provider))
+        .flat_map(|c| {
+            let fresh = !c.stale(now);
+            c.models
+                .iter()
+                .filter(|m| m.key.model == named.model && m.key.provider == c.provider)
+                .map(move |m| (&m.key, fresh))
+        })
+        .fold(Default::default(), |mut found, (key, fresh)| {
+            *found.entry(key).or_insert(false) |= fresh;
+            found
+        });
+    let mut found = matches.into_iter();
+    match (found.next(), found.next()) {
+        (Some((key, true)), None) => Ok(key.clone()),
+        (Some((_, false)), None) => Err(GatewayError::Conflict(
+            "the catalog listing a model this agent names has expired; refresh the provider",
+        )),
+        (None, _) => Err(GatewayError::Conflict(
+            "a model this agent names is not listed by any provider catalog; refresh the provider or edit the agent",
+        )),
+        (Some(_), Some(_)) => Err(GatewayError::Conflict(
+            "several connections list a model this agent names; name its connection in the agent",
+        )),
+    }
 }
 
 /// Most agents staffed on one project.
@@ -158,7 +211,10 @@ impl Gateway {
         let ceiling = agent.ceiling();
         let mut changed = vec![];
         for thread in store.state.threads.iter_mut().filter(|t| {
-            t.project == Some(project) && t.agent.as_ref().is_some_and(|a| a.id == staffing.agent)
+            t.project == Some(project)
+                && t.agent
+                    .as_ref()
+                    .is_some_and(|a| a.id == staffing.agent && !a.deleted)
         }) {
             apply(thread, &staffing, &ceiling);
             changed.push(thread.id);
@@ -167,10 +223,15 @@ impl Gateway {
             Some(i) => store.state.staffing[i] = staffing,
             None => store.state.staffing.push(staffing),
         }
-        store.persist(Some(EventKind::ProjectChanged { id: project }))?;
-        for id in changed {
-            store.persist(Some(EventKind::ThreadChanged { id }))?;
-        }
+        // One transaction: the staffing and every conversation it governs
+        // change together or not at all.
+        let mut events = vec![EventKind::ProjectChanged { id: project }];
+        events.extend(
+            changed
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id }),
+        );
+        store.persist_all(events)?;
         drop(store);
         self.policy_changed();
         // Background work beyond the new grants stops.
@@ -235,12 +296,17 @@ impl Gateway {
             }
             stopped.extend(more);
         }
-        store.persist(Some(EventKind::ProjectChanged {
+        // One transaction, so a failure leaves the staffing in place to
+        // remove again, never withdrawn with its work still running.
+        let mut events = vec![EventKind::ProjectChanged {
             id: expected.project,
-        }))?;
-        for id in withdrawn {
-            store.persist(Some(EventKind::ThreadChanged { id }))?;
-        }
+        }];
+        events.extend(
+            withdrawn
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id }),
+        );
+        store.persist_all(events)?;
         let running = self.running.lock().map_err(poisoned("run"))?;
         for id in &stopped {
             if let Some(token) = running.get(id) {
@@ -290,9 +356,41 @@ impl Gateway {
             .ok_or(GatewayError::Invalid(
                 "conversations with Operate and Manage agents are not available yet",
             ))?;
+        // The models the definition names, each listed by exactly one fresh
+        // catalog; one that is not is refused rather than replaced.
+        let model = definition
+            .definition
+            .model
+            .as_ref()
+            .map(|m| {
+                resolve(
+                    &store.state.catalogs,
+                    &store.state.settings.providers,
+                    super::now(),
+                    m,
+                )
+            })
+            .transpose()?;
+        let helpers = definition
+            .definition
+            .helper_models
+            .iter()
+            .map(|m| {
+                resolve(
+                    &store.state.catalogs,
+                    &store.state.settings.providers,
+                    super::now(),
+                    m,
+                )
+            })
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
         let mut thread = Thread::new(title, mode);
         thread.project = Some(project);
         thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+        thread.grant.models = helpers.clone();
+        thread.grant.models.extend(model.clone());
+        thread.subagent_models = helpers;
+        thread.model = model;
         apply(&mut thread, &staffing, &definition.ceiling());
         store.state.threads.push(thread.clone());
         store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
@@ -371,18 +469,142 @@ impl Gateway {
 
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
-    /// cannot name it in between. The vault is not touched: the id stays
-    /// retired until the vault no longer names it ([`Self::check_reused_agent_id`]).
+    /// cannot name it in between. Its conversations are marked deleted
+    /// first, so staffing a new agent with the same id never revives them
+    /// on the models the deleted one named (AGT-031). The vault is not
+    /// touched: the id stays retired until the vault no longer names it
+    /// ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
-        let store = self.lock()?;
+        let mut store = self.lock()?;
         check(
             !store.state.staffing.iter().any(|s| s.agent == id),
             GatewayError::Conflict(
                 "remove the agent from every project it is staffed on before deleting it",
             ),
         )?;
+        // An agent's open tickets would pass to a later agent with its id.
+        check(
+            store
+                .open_tickets_of(&a206_core::tickets::Party::Agent(id.clone()))?
+                .is_empty(),
+            GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
+        )?;
+        // Checked before anything changes, so a stale digest marks nothing.
+        // The file's identity, not a successful parse: an unusable agent
+        // file can still be deleted.
+        let current = crate::agent_profiles::source(&agents, &id, a206_core::agents::MAX_FILE)
+            .map_err(crate::agents::AgentError::from)?
+            .ok_or_else(|| crate::agents::AgentError::Unknown(id.clone()))?;
+        if current.digest != expected_digest {
+            return Err(crate::agents::AgentError::from(
+                crate::agent_profiles::ProfileError::Conflict,
+            )
+            .into());
+        }
+        let mut changed = vec![];
+        for thread in store.state.threads.iter_mut() {
+            if let Some(agent) = thread.agent.as_mut().filter(|a| a.id == id && !a.deleted) {
+                agent.deleted = true;
+                changed.push(thread.id);
+            }
+        }
+        // Persisted before the file goes: a failure in between leaves the
+        // agent in place with its conversations already stopped, never the
+        // reverse.
+        store.persist_all(
+            changed
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id })
+                .collect(),
+        )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
+
+    fn provider(label: &str) -> ProviderConfig {
+        ProviderConfig {
+            id: Id::new_v4(),
+            label: label.into(),
+            base_url: String::new(),
+            credential: None,
+            api: Default::default(),
+        }
+    }
+    fn catalog(provider: Id, model: &str, expires_at: u64) -> Catalog {
+        Catalog {
+            provider,
+            source: String::new(),
+            fetched_at: 0,
+            expires_at,
+            models: vec![ModelInfo {
+                key: ModelKey {
+                    provider,
+                    model: model.into(),
+                },
+                name: model.into(),
+                context_limit: None,
+                output_limit: None,
+                input_cost_per_token: None,
+                output_cost_per_token: None,
+                reasoning: None,
+                reasoning_efforts: vec![],
+                image_input: None,
+            }],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        }
+    }
+    fn kind(result: Result<ModelKey>) -> Option<ErrorKind> {
+        result
+            .err()
+            .and_then(|e| crate::error::Classified::kind(&e))
+    }
+
+    #[test]
+    fn an_expired_listing_still_makes_a_model_ambiguous() {
+        let model = Id::new_v4().to_string();
+        let (work, personal) = (provider("work"), provider("personal"));
+        let now = 1_000;
+        let named = |connection: Option<&str>| AgentModel {
+            model: model.clone(),
+            connection: connection.map(str::to_owned),
+        };
+        // Work's listing expired, Personal's is fresh: still two matches.
+        let catalogs = [
+            catalog(work.id, &model, now - 1),
+            catalog(personal.id, &model, now + 1),
+        ];
+        let providers = [work.clone(), personal.clone()];
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &named(None))),
+            Some(ErrorKind::Conflict)
+        );
+        // Naming the connection picks it, if its listing is fresh.
+        let picked = resolve(&catalogs, &providers, now, &named(Some("personal"))).unwrap();
+        assert_eq!(picked.provider, personal.id);
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &named(Some("work")))),
+            Some(ErrorKind::Conflict)
+        );
+        // A catalog of a connection no longer configured does not count.
+        let picked = resolve(&catalogs, &providers[1..], now, &named(None)).unwrap();
+        assert_eq!(picked.provider, personal.id);
+        // Unlisted anywhere.
+        let other = AgentModel {
+            model: Id::new_v4().to_string(),
+            connection: None,
+        };
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &other)),
+            Some(ErrorKind::Conflict)
+        );
     }
 }
