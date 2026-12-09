@@ -220,15 +220,19 @@ pub(crate) fn submit(mut state: State, command: Command, saving: Saving) {
 }
 
 /// Sends a change made from a page or dialog as the app's own, so it is
-/// seen through even if that view is left before the answer. While that is still shown, it
-/// learns how it went (`busy` and `failure`) and `done` runs on success;
-/// once it is gone, a refusal goes to the shell's error notice instead.
+/// seen through even if that view is left before the answer. While that is
+/// still shown, it learns how it went (`busy` and `failure`) and `done` runs
+/// with whether the change was taken, so a view can read again after any
+/// outcome. Once the view is gone, a refusal goes to the shell's error
+/// notice instead, headed by `unseen` when given: the guidance the view
+/// would have shown beside it, with the gateway's report kept as its cause.
 pub(crate) fn send_from(
     mut state: State,
     command: Command,
     mut busy: Signal<bool>,
     mut failure: Signal<Option<ErrorReport>>,
-    done: impl FnOnce() + 'static,
+    unseen: Option<&'static str>,
+    done: impl FnOnce(bool) + 'static,
 ) {
     dioxus::core::spawn_forever(async move {
         let outcome = match call(command).await {
@@ -236,20 +240,29 @@ pub(crate) fn send_from(
             Ok(_) => Ok(()),
         };
         let shown = busy.try_write().map(|mut busy| *busy = false).is_ok();
-        match outcome {
-            Ok(()) if shown => done(),
-            Ok(()) => {}
-            Err(report) => {
-                let told = failure
-                    .try_write()
-                    .map(|mut failure| *failure = Some(report.clone()))
-                    .is_ok();
-                if !told {
-                    state.error.set(Some(report));
-                }
+        let taken = outcome.is_ok();
+        if let Err(report) = outcome {
+            let told = failure
+                .try_write()
+                .map(|mut failure| *failure = Some(report.clone()))
+                .is_ok();
+            if !told {
+                state.error.set(Some(unseen_report(report, unseen)));
             }
         }
+        if shown {
+            done(taken);
+        }
     });
+}
+
+/// The shell's notice for a refusal whose view is gone: the view's guidance,
+/// if it had any, over the gateway's own report.
+fn unseen_report(report: ErrorReport, unseen: Option<&'static str>) -> ErrorReport {
+    match unseen {
+        Some(guidance) => ErrorReport::new(report.kind, guidance).caused_by(report),
+        None => report,
+    }
 }
 
 /// Sends `command` to the gateway and takes in what it answers. The command
@@ -370,5 +383,20 @@ fn set_outage(state: State, outage: Option<ErrorReport>) {
 fn set_changed<T: PartialEq + 'static>(mut signal: Signal<T>, value: T) {
     if *signal.peek() != value {
         signal.set(value);
+    }
+}
+
+#[cfg(test)]
+mod unseen_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_whose_view_is_gone_keeps_the_views_guidance_over_the_report() {
+        let report = ErrorReport::new(ErrorKind::Conflict, "the agent changed");
+        assert_eq!(unseen_report(report.clone(), None), report);
+        let told = unseen_report(report.clone(), Some("Deleting did not finish."));
+        assert_eq!(told.message, "Deleting did not finish.");
+        assert_eq!(told.kind, ErrorKind::Conflict);
+        assert_eq!(told.source.as_deref(), Some(&report));
     }
 }

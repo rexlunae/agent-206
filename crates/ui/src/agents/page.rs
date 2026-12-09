@@ -65,7 +65,10 @@ fn AgentPage(id: String) -> Element {
                 },
                 busy,
                 failure,
-                move || agent.reload(),
+                None,
+                // Read again whatever the outcome: a change whose answer was
+                // lost may still have been made.
+                move |_| agent.reload(),
             );
         }
     };
@@ -193,6 +196,10 @@ fn About(agent: Definition) -> Element {
     } }
 }
 
+/// What a failed delete may have left, shown beside the gateway's report in
+/// the dialog, or over it in the shell's notice once the dialog is gone.
+const DELETE_UNFINISHED: &str = "Deleting an agent did not finish. If the gateway refused, nothing changed. If it failed partway, the agent's past conversations may already be closed: reopen the agents list, and if it is still listed, delete it again.";
+
 /// Deleting the agent, once confirmed. The gateway refuses while it is
 /// staffed somewhere or holds open tickets (AGT-007).
 #[component]
@@ -212,9 +219,18 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
         };
         busy.set(true);
         failure.set(None);
-        crate::send_from(state, command, busy, failure, move || {
-            navigator.push(Route::Prompts {});
-        });
+        crate::send_from(
+            state,
+            command,
+            busy,
+            failure,
+            Some(DELETE_UNFINISHED),
+            move |taken| {
+                if taken {
+                    navigator.push(Route::Prompts {});
+                }
+            },
+        );
     };
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, title: rsx! { "Delete {name}?" },
         footer: rsx! {
@@ -227,7 +243,7 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
             Text { tone: TextTone::Muted, "An agent still staffed on a project, or holding open tickets, cannot be deleted: remove its staffing and reassign or close its tickets first." }
             if let Some(report) = failure() {
                 ErrorNotice { report, title: "Deletion did not finish".to_string() }
-                Text { tone: TextTone::Muted, "If the gateway refused, nothing changed. If it failed partway, its past conversations may already be closed: reopen the agents list, and if it is still listed, delete it again." }
+                Text { tone: TextTone::Muted, {DELETE_UNFINISHED} }
             }
         }
     } }
