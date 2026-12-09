@@ -67,6 +67,14 @@ pub enum InstructionError {
         "describes an agent, so it is not read as project instructions; `agent206 agents personality` offers it as the personality of the project's default agent"
     )]
     Personality,
+    #[error("could not compare it with {with}, a personality file, so it is not read")]
+    Compare {
+        with: &'static str,
+        #[source]
+        source: Box<InstructionError>,
+    },
+    #[error("the file changed while it was being read")]
+    Changed,
     #[error("the project has neither SOUL.md nor IDENTITY.md")]
     NoPersonality,
     #[error("together these files are {size} bytes, more than an agent's {limit}-byte personality")]
@@ -79,7 +87,8 @@ impl crate::error::Classified for InstructionError {
             Self::Workspace(_) | Self::Read(_) => return None,
             Self::NotRegular | Self::NotText => ErrorKind::InvalidRequest,
             Self::Budget { .. } | Self::Truncated { .. } => ErrorKind::InvalidRequest,
-            Self::Duplicate { .. } => ErrorKind::Conflict,
+            Self::Duplicate { .. } | Self::Changed => ErrorKind::Conflict,
+            Self::Compare { source, .. } => return source.kind(),
             Self::Personality | Self::PersonalityTooLong { .. } => ErrorKind::InvalidRequest,
             Self::NoPersonality => ErrorKind::NotFound,
         })
@@ -234,11 +243,19 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let identity = identity(&directory, path);
         let link = is_link(&directory, path);
-        if personal
-            .iter()
-            .any(|p| p.is(&directory, path, identity, link, size, &digest))
-        {
-            let report = crate::error::handle("instructions", &InstructionError::Personality);
+        // A comparison that fails skips the file too, naming the failure.
+        let matched = personal.iter().find_map(|p| {
+            match p.is(&directory, path, identity, link, size, &digest) {
+                Ok(false) => None,
+                Ok(true) => Some(InstructionError::Personality),
+                Err(error) => Some(InstructionError::Compare {
+                    with: p.path,
+                    source: Box::new(error),
+                }),
+            }
+        });
+        if let Some(error) = matched {
+            let report = crate::error::handle("instructions", &error);
             loaded.files.push(skipped(path, Some(size), report));
             continue;
         }
@@ -375,22 +392,25 @@ impl Personal {
         link: bool,
         size: u64,
         digest: &[u8; 32],
-    ) -> bool {
+    ) -> Result<bool, InstructionError> {
         if identity.is_some() && identity == self.identity {
             // The same file: personality when the instruction name is the
             // alias, or neither name is (hard links, indistinguishable);
             // not when only the personality name links to it.
-            return link || !self.link;
+            return Ok(link || !self.link);
         }
         if self.link && !link && identity.is_none() {
             // Without identities a personality link to this file would
             // match on content; a link never makes its target personality.
-            return false;
+            return Ok(false);
         }
         if size != self.size || *digest != self.digest {
-            return false;
+            return Ok(false);
         }
-        size <= MAX_FILE as u64 || same_content(directory, path, self.path, size)
+        if size <= MAX_FILE as u64 {
+            return Ok(true);
+        }
+        same_content(directory, path, self.path, size)
     }
 }
 
@@ -399,33 +419,36 @@ impl Personal {
 const MAX_COMPARE: u64 = 1024 * 1024;
 
 /// Whether the files at `a` and `b`, both `size` bytes long, hold the same
-/// bytes, read in chunks through the confined reader. An inconclusive
-/// comparison (a file too large to compare, unreadable or changing while
-/// read) counts as the same, so personality text never reaches a prompt
-/// by being hard to tell apart.
-fn same_content(directory: &cap_std::fs::Dir, a: &str, b: &str, size: u64) -> bool {
+/// bytes, read in chunks through the confined reader. A file too large to
+/// compare counts as the same; a failed comparison (a file unreadable or
+/// changing while read) is an error, on which the caller skips the file,
+/// so personality text never reaches a prompt by being hard to tell apart.
+fn same_content(
+    directory: &cap_std::fs::Dir,
+    a: &str,
+    b: &str,
+    size: u64,
+) -> Result<bool, InstructionError> {
     if size > MAX_COMPARE {
-        return true;
+        return Ok(true);
     }
-    let (Ok(Some((a, _))), Ok(Some((b, _)))) = (open(directory, a), open(directory, b)) else {
-        return true;
+    let reopen = |path| match open(directory, path)? {
+        Some((file, now)) if now == size => Ok(file.take(size + 1)),
+        _ => Err(InstructionError::Changed),
     };
-    let (mut a, mut b) = (a.take(size + 1), b.take(size + 1));
+    let (mut a, mut b) = (reopen(a)?, reopen(b)?);
     let (mut left, mut right) = ([0u8; 8192], [0u8; 8192]);
     loop {
-        let read = match fill(&mut a, &mut left) {
-            Ok(read) => read,
-            Err(_) => return true,
-        };
-        match fill(&mut b, &mut right) {
-            Ok(other) if other == read => {}
-            Ok(_) | Err(_) => return true,
+        let read = fill(&mut a, &mut left).map_err(InstructionError::Read)?;
+        let other = fill(&mut b, &mut right).map_err(InstructionError::Read)?;
+        if other != read {
+            return Err(InstructionError::Changed);
         }
         if left[..read] != right[..read] {
-            return false;
+            return Ok(false);
         }
         if read < left.len() {
-            return true;
+            return Ok(true);
         }
     }
 }
@@ -760,6 +783,30 @@ mod tests {
         let not_regular = crate::error::report(&InstructionError::NotRegular);
         assert_eq!(error("SOUL.md").message, not_regular.message);
         assert!(!error("IDENTITY.md").message.contains("agents personality"));
+    }
+
+    #[test]
+    fn a_comparison_that_cannot_finish_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.md"), "0123456789").unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
+        // Not the size first read, or gone: changed while compared.
+        for other in ["a.md", "gone.md"] {
+            assert!(matches!(
+                same_content(&directory, "a.md", other, 11),
+                Err(InstructionError::Changed)
+            ));
+        }
+        assert!(same_content(&directory, "a.md", "a.md", 10).unwrap());
+        // Reported as itself, naming the personality file it was compared with.
+        let error = InstructionError::Compare {
+            with: "SOUL.md",
+            source: Box::new(InstructionError::Changed),
+        };
+        let report = crate::error::report(&error);
+        assert!(report.message.contains("SOUL.md"), "{report:?}");
+        assert_eq!(report.kind, ErrorKind::Conflict);
     }
 
     #[test]
