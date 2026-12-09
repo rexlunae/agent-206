@@ -16,6 +16,7 @@ use fc_dioxus::prelude::*;
 mod page;
 mod sidebar;
 pub(crate) use page::{PageColumn, PageFrame, View};
+pub(crate) use sidebar::NavWidths;
 use sidebar::Sidebar;
 
 /// The shell's [`State`], provided to every page, starting from a test's
@@ -121,6 +122,9 @@ pub(crate) fn Shell() -> Element {
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     use_context_provider(|| crate::tasks::Tasks(Signal::new(None)));
+    // Here, not in the sidebar, so each width outlives the sidebar while
+    // setup hides it, and the menu bar can fold it too.
+    use_context_provider(NavWidths::new);
     let route = use_route::<Route>();
     use_context::<conversation::Details>().use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
@@ -163,6 +167,7 @@ pub(crate) fn Shell() -> Element {
                     }
                 }
             },
+            crate::menu::MenuBar {}
             if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { crate::tasks::TaskDialog {} }
@@ -177,7 +182,7 @@ pub(crate) fn Shell() -> Element {
     }
 }
 
-fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
+pub(crate) fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
     !appearance_open && !appearance_page
 }
 

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = ["desktop"]
-desktop = ["dioxus/desktop"]
+desktop = ["dioxus/desktop", "a206-ui/desktop"]
 web = ["a206-ui/web", "dioxus/web"]
 tui = ["dep:dioxus-tui"]
 [dependencies]

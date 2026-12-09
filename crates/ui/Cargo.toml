@@ -7,6 +7,8 @@ license.workspace = true
 [features]
 default = []
 web = ["dioxus/web", "fc-dioxus/web"]
+# The system menu bar of the desktop window.
+desktop = ["dioxus/desktop"]
 [dependencies]
 base64 = "0.22"
 a206-vault-channel.workspace = true
