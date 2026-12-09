@@ -279,7 +279,7 @@ impl Gateway {
             let unconfirmed = {
                 let store = self.lock()?;
                 let ticket = stored(&store, id)?.ticket;
-                !ticket.status.is_open() && !store.ticket_leases_ended(id, ticket.status_since)?
+                !ticket.status.is_open() && !store.ticket_closure_confirmed(id)?
             };
             if unconfirmed {
                 // Ending them when it closed failed: a lease lent before
@@ -290,17 +290,15 @@ impl Gateway {
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
         if reopening && view.ticket.status.is_open() {
-            self.lock()?.clear_ticket_leases_ended(id)?;
+            self.lock()?.end_ticket_closure(id)?;
         }
-        if closed {
+        if let Some(closure) = closed {
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
             // credential use, so its leases cannot be spent; they end at
             // their own time limit, or before the ticket reopens.
             match self.try_end_ticket_leases(id).await {
-                Ok(()) => self
-                    .lock()?
-                    .set_ticket_leases_ended(id, view.ticket.status_since)?,
+                Ok(()) => self.lock()?.confirm_ticket_closure(id, closure)?,
                 Err(error) => {
                     crate::error::handle("end_ticket_leases", &error);
                 }
@@ -321,13 +319,13 @@ impl Gateway {
         Ok(())
     }
 
-    /// Write a change and say whether it closed the ticket.
+    /// Write a change; when it closed the ticket, the closure it began.
     fn write_ticket_change(
         &self,
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
-    ) -> Result<(TicketView, bool)> {
+    ) -> Result<(TicketView, Option<Id>)> {
         let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -462,7 +460,13 @@ impl Gateway {
         }
         let closed = ticket.status.is_open() && !next.status.is_open();
         store.persist_tickets(&writes)?;
-        Ok((view(&store, next)?, closed))
+        // Each closure is told apart, so a late confirmation from an
+        // earlier one cannot vouch for this one.
+        let closure = closed.then(Id::new_v4);
+        if let Some(closure) = closure {
+            store.begin_ticket_closure(next.id, closure)?;
+        }
+        Ok((view(&store, next)?, closure))
     }
 }
 
