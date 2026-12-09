@@ -3437,7 +3437,17 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
 
 #[tokio::test]
 async fn an_agents_conversation_takes_its_authority_from_staffing() {
-    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let reader = nonce();
+    let rig = rig(
+        ProviderApi::OpenAi,
+        vec![tool(
+            &reader,
+            ToolPermission::Allow,
+            &[Capability::ReadWorkspace],
+        )],
+        None,
+    )
+    .await;
     let root = tempfile::tempdir().unwrap();
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
@@ -3588,11 +3598,48 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     assert_eq!(now.grant.capabilities, [Capability::ReadWorkspace].into());
     assert!(now.tool_permissions.is_empty());
 
-    // Once the agent is no longer staffed there, it cannot converse.
+    // A helper of the conversation is bounded by its grant.
+    let configured = rig
+        .run(Command::ConfigureThread {
+            id: thread.id,
+            mode: Mode::Code,
+            model: None,
+            subagent_models: [rig.model.clone()].into(),
+        })
+        .await;
+    assert!(matches!(configured, Reply::Thread(_)), "{configured:?}");
+    let Reply::Thread(helper) = rig
+        .run(Command::CreateSubagent {
+            parent: thread.id,
+            title: nonce(),
+            mode: Mode::Plan,
+            model: rig.model.clone(),
+            requested: [Capability::ReadWorkspace].into(),
+        })
+        .await
+    else {
+        panic!("helper refused");
+    };
+    let reads = || async {
+        let Reply::Tools(list) = rig.run(Command::ListTools { thread: helper.id }).await else {
+            panic!("tool listing failed");
+        };
+        list.tools
+            .into_iter()
+            .find(|t| t.name == reader)
+            .unwrap()
+            .effective
+    };
+    assert_eq!(reads().await, ToolPermission::Allow);
+
+    // Once the agent is no longer staffed there, it cannot converse, and
+    // its conversation and helpers lose what the staffing granted.
     let removed = rig
         .run(Command::RemoveStaffing { expected: narrower })
         .await;
     assert_eq!(removed, Reply::Ok);
+    assert!(thread_of(&rig, thread.id).grant.capabilities.is_empty());
+    assert_eq!(reads().await, ToolPermission::Deny);
     let sent = rig
         .run(Command::Send {
             thread: thread.id,
@@ -3602,4 +3649,42 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         })
         .await;
     assert_eq!(kind(sent), Some(ErrorKind::PermissionDenied));
+}
+
+#[tokio::test]
+async fn a_round_limit_lowered_while_a_call_waits_stops_the_next_request() {
+    let api = ProviderApi::OpenAi;
+    let name = nonce();
+    let mut rig = rig(api, vec![tool(&name, ToolPermission::Ask, &[])], None).await;
+    rig.permit(&name, ToolPermission::Ask).await;
+    let budget = |rounds| ToolBudget {
+        rounds,
+        tool_calls: 8,
+        tokens: None,
+    };
+    let id = rig.thread;
+    let set = |rounds| Command::SetToolBudget {
+        thread: id,
+        budget: budget(rounds),
+    };
+    assert_eq!(rig.run(set(2)).await, Reply::Ok);
+    let task = rig.send();
+    let first = rig.next_request().await;
+    first
+        .respond(calls_response(api, &[Call::new(&name, json!({}))], ""))
+        .await;
+    let approval = rig.pending_approval().await;
+    // Lowered to the round already used while the call waits.
+    assert_eq!(rig.run(set(1)).await, Reply::Ok);
+    assert_eq!(
+        rig.resolve(&approval, &approval.digest, ApprovalDecision::Approve)
+            .await,
+        Reply::Ok
+    );
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Failed);
+    let error = thread.error.unwrap();
+    assert_eq!(error.kind, ErrorKind::PermissionDenied);
+    assert!(error.message.contains("1 model rounds"), "{error:?}");
+    assert!(rig.requests.try_recv().is_err());
 }

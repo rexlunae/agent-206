@@ -157,6 +157,8 @@ impl Gateway {
         }
         drop(store);
         self.policy_changed();
+        // Background work beyond the new grants stops.
+        self.grants_changed()?;
         Ok(Reply::Ok)
     }
 
@@ -183,22 +185,52 @@ impl Gateway {
             ),
         )?;
         store.state.staffing.remove(index);
-        store.persist(Some(EventKind::ProjectChanged {
-            id: expected.project,
-        }))?;
-        // Removing staffing stops the agent's runs on the project (AGT-033).
-        let running = self.running.lock().map_err(poisoned("run"))?;
-        for thread in store.state.threads.iter().filter(|t| {
+        // The agent's conversations there lose every grant and tool setting,
+        // so their helpers, which are bounded by them, lose them too; their
+        // runs and their helpers' runs stop (AGT-033).
+        let mut withdrawn = vec![];
+        for thread in store.state.threads.iter_mut().filter(|t| {
             t.project == Some(expected.project)
                 && t.agent.as_ref().is_some_and(|a| a.id == expected.agent)
         }) {
-            if let Some(token) = running.get(&thread.id) {
+            thread.grant.capabilities.clear();
+            thread.tool_permissions.clear();
+            withdrawn.push(thread.id);
+        }
+        let mut stopped: std::collections::BTreeSet<Id> = withdrawn.iter().copied().collect();
+        // Every descendant of a withdrawn conversation, however deep.
+        loop {
+            let more: Vec<Id> = store
+                .state
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.parent.is_some_and(|p| stopped.contains(&p)) && !stopped.contains(&t.id)
+                })
+                .map(|t| t.id)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            stopped.extend(more);
+        }
+        store.persist(Some(EventKind::ProjectChanged {
+            id: expected.project,
+        }))?;
+        for id in withdrawn {
+            store.persist(Some(EventKind::ThreadChanged { id }))?;
+        }
+        let running = self.running.lock().map_err(poisoned("run"))?;
+        for id in &stopped {
+            if let Some(token) = running.get(id) {
                 token.cancel();
             }
         }
         drop(running);
         drop(store);
         self.policy_changed();
+        // Background work beyond the withdrawn grants stops.
+        self.grants_changed()?;
         Ok(Reply::Ok)
     }
 
