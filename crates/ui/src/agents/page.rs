@@ -74,7 +74,7 @@ fn AgentPage(id: String) -> Element {
             if disabled { Badge { tone: BadgeTone::Warning, "Disabled" } }
         } },
         actions: rsx! {
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| editing.set(true),
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy()), onclick: move |_| editing.set(true),
                 Icon { name: IconName::Edit, size: IconSize::Sm } "Edit" }
             MenuButton { label: name!("More for this agent"), icon_label: name!("More for this agent"),
                 variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()),
@@ -97,9 +97,13 @@ fn AgentPage(id: String) -> Element {
             }
             if disabled {
                 Alert { tone: AlertTone::Warning, title: rsx! { "Disabled" },
-                    "It takes no new tickets and starts no runs. Its open tickets stay assigned to it and show as waiting." }
+                    "It takes no new tickets and no new conversation starts with it; conversations already open with it can still run. Its open tickets stay assigned to it and show as held up." }
             }
-            super::queue::Queue { agent: id.clone() }
+            // Read again with each version of the agent: its limit and
+            // whether it is disabled shape the queue.
+            for version in std::iter::once(shown.digest.clone()) {
+                super::queue::Queue { key: "{version}", agent: id.clone() }
+            }
             super::staffing::Staffed { agent: shown.clone() }
             About { agent: shown.clone() }
         }
@@ -114,7 +118,7 @@ fn AgentPage(id: String) -> Element {
 }
 
 /// A model and the connection that lists it.
-fn model_label(model: &AgentModel) -> String {
+pub(super) fn model_label(model: &AgentModel) -> String {
     match &model.connection {
         Some(connection) => format!("{} on {connection}", model.model),
         None => model.model.clone(),

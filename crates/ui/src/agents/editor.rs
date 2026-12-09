@@ -4,11 +4,17 @@
 use crate::{agent_files::Toggle, call, error::ErrorNotice};
 use a206_core::{
     Agent, AgentDraft, AgentModel, Capability, Command, ErrorReport, Function, Reply, Snapshot,
-    agents::{MAX_ACTIVE, MAX_AVATAR, MAX_INSTRUCTIONS, MAX_NAME, MAX_PERSONALITY, MAX_ROLE},
+    agents::{
+        MAX_ACTIVE, MAX_AVATAR, MAX_INSTRUCTIONS, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS,
+        MAX_ROLE, MAX_ROUTES,
+    },
     profiles::valid_id,
 };
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
+
+/// The model choice's value for a model it names that no catalog lists.
+const KEPT: &str = "kept";
 
 /// A step of the dialog.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +60,9 @@ struct Fields {
     role: String,
     personality: String,
     instructions: String,
+    /// How many agents it hands tickets to, and how many review its tickets.
+    routes: usize,
+    reviewers: usize,
 }
 impl Fields {
     /// Why the step `part` cannot be saved yet, if it cannot.
@@ -73,6 +82,12 @@ impl Fields {
             }
             Part::Who if self.personality.trim().len() > MAX_PERSONALITY => {
                 Some("The personality is at most 8 KiB.")
+            }
+            Part::Team if self.routes > MAX_ROUTES => {
+                Some("It hands tickets to at most 32 agents.")
+            }
+            Part::Team if self.reviewers > MAX_REVIEWERS => {
+                Some("At most 8 agents review its tickets.")
             }
             Part::How if self.instructions.len() > MAX_INSTRUCTIONS => {
                 Some("The instructions are at most 16 KiB.")
@@ -141,7 +156,9 @@ pub(crate) fn AgentDialog(
             avatar: None,
             disabled: false,
         });
-    let digest = initial.as_ref().map(|agent| agent.digest.clone());
+    // The digest of the version the form opened on, kept with that draft: a
+    // newer version read meanwhile must make the save a conflict.
+    let digest = use_hook(|| initial.as_ref().map(|agent| agent.digest.clone()));
     let kept = use_hook(|| start.clone());
     let mut id = use_signal(|| start.id.clone());
     let mut name = use_signal(|| start.name.clone());
@@ -168,6 +185,8 @@ pub(crate) fn AgentDialog(
         role: role(),
         personality: personality(),
         instructions: instructions(),
+        routes: routes.read().len(),
+        reviewers: reviewers.read().len(),
     };
     let shown = at();
     let problem = fields.problem(shown);
@@ -219,10 +238,18 @@ pub(crate) fn AgentDialog(
                 .read()
                 .iter()
                 .position(|(choice, _)| Some(choice) == chosen.as_ref())
-                .map_or_else(|| "none".to_owned(), |at| at.to_string()),
+                .map_or_else(
+                    || if chosen.is_some() { KEPT } else { "none" }.to_owned(),
+                    |at| at.to_string(),
+                ),
         )
     });
     let active_value = use_memo(move || Some(max_active().to_string()));
+    // A model it names that no catalog lists now stays a choice of its own,
+    // so the form never shows a chosen model as not chosen.
+    let unlisted = model()
+        .filter(|chosen| models.read().iter().all(|(choice, _)| choice != chosen))
+        .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
     let ceiling = function().ceiling();
     let teammates: Vec<MultiOption> = others
         .value
@@ -241,7 +268,7 @@ pub(crate) fn AgentDialog(
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Lg, scrollable: true,
         title: rsx! { if creating { "New agent" } else { "Edit {kept.name}" } },
         footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| onclose.call(()), "Cancel" }
             if let Some(previous) = shown.previous() {
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(previous), "Back" }
             }
@@ -302,9 +329,12 @@ pub(crate) fn AgentDialog(
                     Field { label: rsx! { "Model" }, hint: rsx! { "Chosen from the models your providers list. Until you choose one, it cannot start work." },
                         Select { label: name!("Agent model"), value: ReadSignal::from(model_value),
                             options: std::iter::once(SelectChoice::new("none", "Not chosen yet"))
+                                .chain(unlisted.map(|label| SelectChoice::new(KEPT, label)))
                                 .chain(models.read().iter().enumerate().map(|(at, (_, label))| SelectChoice::new(at.to_string(), label.clone())))
                                 .collect(),
-                            onchange: move |value: String| model.set(value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone()))) }
+                            onchange: move |value: String| if value != KEPT {
+                                model.set(value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone())))
+                            } }
                     }
                     Field { label: rsx! { "The most it may hold" }, hint: rsx! { "Its function allows these. Narrow them here; each project's staffing grants within what is left." },
                       Stack {
@@ -374,6 +404,8 @@ mod tests {
             role: "Ships releases.".into(),
             personality: String::new(),
             instructions: String::new(),
+            routes: 2,
+            reviewers: 1,
         }
     }
 
@@ -397,6 +429,16 @@ mod tests {
         };
         assert!(long.problem(Part::How).is_some());
         assert!(long.problem(Part::Who).is_none());
+        let crowded = Fields {
+            reviewers: MAX_REVIEWERS + 1,
+            ..fields()
+        };
+        assert!(crowded.problem(Part::Team).is_some());
+        let routed = Fields {
+            routes: MAX_ROUTES + 1,
+            ..fields()
+        };
+        assert!(!routed.complete());
     }
 
     #[test]

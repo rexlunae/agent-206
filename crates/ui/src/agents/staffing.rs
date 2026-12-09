@@ -148,7 +148,7 @@ fn grant_summary(staffing: &Staffing) -> String {
         staffing.budget.rounds, staffing.budget.tool_calls
     );
     match staffing.daily_tokens {
-        Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day"),
+        Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day, not yet enforced"),
         None => format!("{grants} · {budget}"),
     }
 }
@@ -177,7 +177,8 @@ fn StaffingDialog(
             .map(|s| s.capabilities.clone())
             .unwrap_or_default()
     });
-    let mut default = use_signal(|| start.as_ref().is_some_and(|s| s.default));
+    let was_default = start.as_ref().is_some_and(|s| s.default);
+    let mut default = use_signal(|| was_default);
     let mut daily = use_signal(|| {
         start
             .as_ref()
@@ -229,9 +230,15 @@ fn StaffingDialog(
                 }
             }
         }
-        Toggle { label: rsx! { "The project's default agent" }, selected: default(), onchange: move |on| default.set(on) }
+        // The default moves only by making another agent the default, so the
+        // current one is not a switch that could be turned off to no effect.
+        if was_default {
+            Text { strong { "The project's default agent." } " To change that, make another agent staffed here the default." }
+        } else {
+            Toggle { label: rsx! { "Make it the project's default agent" }, selected: default(), onchange: move |on| default.set(on) }
+        }
         Text { tone: TextTone::Muted, "The default answers conversations started without naming an agent and gets tickets no rule assigns. The first agent staffed on a project is its default." }
-        Field { label: rsx! { "Tokens a day" }, hint: rsx! { "Optional: the most it may use on this project each day. Leave empty for no daily limit." },
+        Field { label: rsx! { "Tokens a day" }, hint: rsx! { "Optional, and recorded only for now: the gateway does not yet stop an agent at this number." },
             Input { value: ReadSignal::from(daily), oninput: move |value| daily.set(value), invalid: daily_tokens.is_err(), placeholder: "No limit" }
         }
     } }

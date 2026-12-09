@@ -89,8 +89,10 @@ pub(crate) fn AgentsCard() -> Element {
             },
             if let Some(report) = (agents.failure)() {
                 ErrorNotice { report, title: "Agents unavailable".to_string() }
+                Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| agents.reload(), "Try again" } }
             }
             match listed {
+                None if (agents.failure)().is_some() => rsx! {},
                 None => rsx! { Text { tone: TextTone::Muted, "Reading agents…" } },
                 Some(listed) if listed.agents.is_empty() && listed.problems.is_empty() => rsx! {
                     EmptyState { compact: true,
