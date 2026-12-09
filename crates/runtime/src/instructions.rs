@@ -202,7 +202,7 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
     let mut used = 0;
     let mut included: Vec<(&'static str, [u8; 32])> = vec![];
     // An instruction file that is a personality file under another name (a
-    // link to it) is not read either; nor is a complete copy of one.
+    // link to it) is not read either; nor is a copy of one.
     let personal: Vec<Personal> = PERSONALITY
         .iter()
         .filter_map(|path| Personal::of(&directory, path))
@@ -218,11 +218,10 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
             }
         };
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let whole = bytes.len() <= MAX_FILE;
         let identity = identity(&directory, path);
         if personal
             .iter()
-            .any(|p| p.is(identity, whole.then_some(&digest)))
+            .any(|p| p.is(&directory, path, identity, size, &digest))
         {
             let report = crate::error::handle("instructions", &InstructionError::Personality);
             loaded.files.push(skipped(path, Some(size), report));
@@ -323,26 +322,98 @@ pub fn heartbeat(root: PathBuf) -> Result<Option<String>, InstructionError> {
 }
 
 /// What identifies a personality file: the file itself where the platform
-/// says, and its content when it was read in full.
+/// says, and otherwise its content.
 struct Personal {
+    path: &'static str,
     identity: Option<(u64, u64)>,
-    digest: Option<[u8; 32]>,
+    size: u64,
+    /// Of the bytes [`read`] returns: the whole file, or for an oversized
+    /// one its first [`MAX_FILE`] + 1 bytes.
+    digest: [u8; 32],
 }
 impl Personal {
-    fn of(directory: &cap_std::fs::Dir, path: &str) -> Option<Self> {
-        let (bytes, _) = read(directory, path).ok()??;
+    fn of(directory: &cap_std::fs::Dir, path: &'static str) -> Option<Self> {
+        let (bytes, size) = read(directory, path).ok()??;
         Some(Self {
+            path,
             identity: identity(directory, path),
-            digest: (bytes.len() <= MAX_FILE).then(|| Sha256::digest(&bytes).into()),
+            size,
+            digest: Sha256::digest(&bytes).into(),
         })
     }
-    /// Whether a file with this identity, and this content when read in
-    /// full, is this personality file. Prefixes of oversized files never
-    /// match, so distinct long files are not taken for each other.
-    fn is(&self, identity: Option<(u64, u64)>, digest: Option<&[u8; 32]>) -> bool {
-        (identity.is_some() && identity == self.identity)
-            || digest.is_some_and(|d| self.digest.as_ref() == Some(d))
+    /// Whether the file at `path`, with this identity and size and this
+    /// digest of what [`read`] returned, is this personality file under
+    /// another name or a copy of it. A copy read in full matches on its
+    /// digest; an oversized one only once the rest of both files compares
+    /// equal, so distinct long files sharing a prefix are not taken for
+    /// each other, and a copy differing only past the prompt cutoff is
+    /// still a copy.
+    fn is(
+        &self,
+        directory: &cap_std::fs::Dir,
+        path: &str,
+        identity: Option<(u64, u64)>,
+        size: u64,
+        digest: &[u8; 32],
+    ) -> bool {
+        if identity.is_some() && identity == self.identity {
+            return true;
+        }
+        if size != self.size || *digest != self.digest {
+            return false;
+        }
+        size <= MAX_FILE as u64 || same_content(directory, path, self.path, size)
     }
+}
+
+/// The most bytes [`same_content`] compares; larger files with equal sizes
+/// and prefixes are taken to be the same.
+const MAX_COMPARE: u64 = 1024 * 1024;
+
+/// Whether the files at `a` and `b`, both `size` bytes long, hold the same
+/// bytes, read in chunks through the confined reader. An inconclusive
+/// comparison (a file too large to compare, unreadable or changing while
+/// read) counts as the same, so personality text never reaches a prompt
+/// by being hard to tell apart.
+fn same_content(directory: &cap_std::fs::Dir, a: &str, b: &str, size: u64) -> bool {
+    if size > MAX_COMPARE {
+        return true;
+    }
+    let (Ok(Some((a, _))), Ok(Some((b, _)))) = (open(directory, a), open(directory, b)) else {
+        return true;
+    };
+    let (mut a, mut b) = (a.take(size + 1), b.take(size + 1));
+    let (mut left, mut right) = ([0u8; 8192], [0u8; 8192]);
+    loop {
+        let read = match fill(&mut a, &mut left) {
+            Ok(read) => read,
+            Err(_) => return true,
+        };
+        match fill(&mut b, &mut right) {
+            Ok(other) if other == read => {}
+            Ok(_) | Err(_) => return true,
+        }
+        if left[..read] != right[..read] {
+            return false;
+        }
+        if read < left.len() {
+            return true;
+        }
+    }
+}
+
+/// Reads until `buffer` is full or the reader ends; the count read.
+fn fill(reader: &mut impl Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
 }
 
 /// The device and inode `path` resolves to, links followed within the
@@ -417,6 +488,22 @@ fn read(
     directory: &cap_std::fs::Dir,
     path: &str,
 ) -> Result<Option<(Vec<u8>, u64)>, InstructionError> {
+    let Some((file, size)) = open(directory, path)? else {
+        return Ok(None);
+    };
+    let mut bytes = vec![];
+    file.take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(InstructionError::Read)?;
+    Ok(Some((bytes, size)))
+}
+
+/// The regular file at `path` within the project, opened for reading, and
+/// its size, or `None` when it does not exist.
+fn open(
+    directory: &cap_std::fs::Dir,
+    path: &str,
+) -> Result<Option<(cap_std::fs::File, u64)>, InstructionError> {
     let mut options = cap_std::fs::OpenOptions::new();
     options.read(true);
     // Opening a FIFO for reading would otherwise wait for a writer.
@@ -441,11 +528,7 @@ fn read(
     if !metadata.is_file() {
         return Err(InstructionError::NotRegular);
     }
-    let mut bytes = vec![];
-    file.take(MAX_FILE as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(InstructionError::Read)?;
-    Ok(Some((bytes, metadata.len())))
+    Ok(Some((file, metadata.len())))
 }
 
 /// The longest UTF-8 prefix of `bytes` within `limit` bytes, or `None` when
@@ -604,6 +687,55 @@ mod tests {
                 .contains("personality"),
             "{agents:?}"
         );
+    }
+
+    #[test]
+    fn copies_of_personality_files_are_not_read() {
+        let status = |root: &tempfile::TempDir, path: &str| {
+            let loaded = load(root.path().to_path_buf(), Mode::Chat);
+            let file = loaded.files.iter().find(|f| f.path == path).unwrap();
+            (file.status, loaded.prompt)
+        };
+        // A copy read in full.
+        let root = tempfile::tempdir().unwrap();
+        let soul = uuid::Uuid::new_v4().to_string();
+        std::fs::write(root.path().join("SOUL.md"), &soul).unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), &soul).unwrap();
+        let (agents, prompt) = status(&root, "AGENTS.md");
+        assert_eq!(agents, InstructionStatus::Skipped);
+        assert!(!prompt.contains(&soul));
+
+        // Oversized: past the prompt cutoff, and past a comparison chunk.
+        let long = uuid::Uuid::new_v4().to_string().repeat(MAX_FILE / 36 + 400);
+        assert!(long.len() > MAX_FILE + 8192);
+        let head = &long[..MAX_FILE];
+        // An exact copy, a separate file rather than a link.
+        std::fs::write(root.path().join("SOUL.md"), &long).unwrap();
+        std::fs::write(root.path().join("AGENTS.md"), &long).unwrap();
+        let (agents, prompt) = status(&root, "AGENTS.md");
+        assert_eq!(agents, InstructionStatus::Skipped);
+        assert!(!prompt.contains(head));
+        // The same size and prefix, differing only in the last byte, or
+        // just past the cutoff: a different file, included as usual.
+        for at in [long.len() - 1, MAX_FILE + 1] {
+            let mut other = long.clone().into_bytes();
+            other[at] = b'!';
+            std::fs::write(root.path().join("AGENTS.md"), &other).unwrap();
+            let (agents, prompt) = status(&root, "AGENTS.md");
+            assert_eq!(agents, InstructionStatus::Truncated, "differs at {at}");
+            assert!(prompt.contains(head));
+        }
+        // A longer file sharing the prefix is different too.
+        std::fs::write(root.path().join("AGENTS.md"), format!("{long}more")).unwrap();
+        assert_eq!(status(&root, "AGENTS.md").0, InstructionStatus::Truncated);
+
+        // Too large to compare: taken as the same.
+        let huge = "x".repeat(MAX_COMPARE as usize + 1);
+        std::fs::write(root.path().join("IDENTITY.md"), &huge).unwrap();
+        let mut other = huge.clone().into_bytes();
+        *other.last_mut().unwrap() = b'y';
+        std::fs::write(root.path().join("CLAUDE.md"), &other).unwrap();
+        assert_eq!(status(&root, "CLAUDE.md").0, InstructionStatus::Skipped);
     }
 
     #[cfg(unix)]

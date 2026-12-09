@@ -1059,6 +1059,9 @@ list, in prompt order, is `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md`
 is a Literate AI project's goals file (see [Development process](development-process.md)).
 RustyClaw's `SOUL.md` and `IDENTITY.md` describe who the agent is, so they are not
 read as project instructions (AGT-024): the run lists each one present as not read,
+and skips an instruction file that is a link to one or a copy of one (oversized
+copies are compared in full up to 1 MiB, and larger ones with the same size and
+prefix are taken to be copies),
 and `agent206 agents personality --project P` shows them, joined in that order,
 beside the personality of the project's default agent and saves them as its
 personality only when the user answers yes (an agent update guarded by the digest
