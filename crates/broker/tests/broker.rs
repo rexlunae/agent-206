@@ -92,6 +92,18 @@ async fn pairing(user: &mut Client) -> WireSecret {
     }
 }
 
+/// Which credential of this name the user would be editing the list of.
+async fn incarnation(user: &mut Client, name: &str) -> Option<String> {
+    match user
+        .call(Request::AgentList { name: name.into() })
+        .await
+        .unwrap()
+    {
+        Reply::AgentList { incarnation, .. } => incarnation,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 async fn status(client: &mut Client) -> BrokerStatus {
     match client.call(Request::Status).await.unwrap() {
         Reply::Status(status) => status,
@@ -4735,7 +4747,10 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
     let name = random();
     a.call(Request::PutCredential {
         name: name.clone(),
-        meta: meta(vec![origin.clone()]),
+        meta: CredentialMeta {
+            policy: AccessPolicy::Always,
+            ..meta(vec![origin.clone()])
+        },
         value: WireValue::Single(WireSecret::new(random())),
         replace: false,
     })
@@ -4782,8 +4797,10 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         ("writer".to_owned(), entry(AgentLevel::Use)),
         ("borrower".to_owned(), entry(AgentLevel::Lease)),
     ]);
+    let since = incarnation(&mut a, &name).await;
     a.call(Request::SetAgentList {
         name: name.clone(),
+        incarnation: since,
         expected: AgentList::new(),
         agents: list,
     })
@@ -4797,5 +4814,66 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
     assert_eq!(
         denied(gateway.call(call(Some("stranger"))).await),
         BrokerError::Denied(Denial::AgentNotListed)
+    );
+    // The credential's policy still applies to a listed agent, whose use
+    // carries no approval.
+    a.call(Request::UpdateCredential {
+        name: name.clone(),
+        policy: Some(AccessPolicy::WithApproval),
+        disabled: None,
+        destinations: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::ApprovalRequired)
+    );
+    // The gateway's own use is not an agent's and is unaffected.
+    assert!(ok(gateway.call(call(None)).await));
+
+    // A gateway too old to name agents cannot tell its agents' uses from its
+    // own, so it may not use a credential whose list names any agent.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let token = pairing(&mut a).await;
+    let mut stream = tokio::net::UnixStream::connect(socket_path(&root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    for body in [
+        Request::Hello {
+            role: Role::Gateway,
+            version: a206_broker::AGENT_USE_VERSION - 1,
+        },
+        Request::GatewayAuth { token },
+        call(None),
+    ] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    assert!(matches!(replies[1], Reply::Ok), "{:?}", replies[1]);
+    assert!(
+        matches!(
+            replies[2],
+            Reply::Error(BrokerError::Invalid(InvalidRequest::UnsupportedVersion))
+        ),
+        "{:?}",
+        replies[2]
     );
 }

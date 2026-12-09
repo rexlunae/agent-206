@@ -158,9 +158,11 @@ impl Vault {
     }
 
     /// Whether `agent` may have the broker use credential `name` in its work
-    /// (AUTH-081): agent access is on, the credential is enabled, and the
-    /// agent is listed `use` or `lend` with its entry enabled. The use's own
-    /// destination check follows.
+    /// (AUTH-081): agent access is on, the credential is enabled, the agent
+    /// is listed `use` or `lend` with its entry enabled, and the
+    /// credential's own policy passes. No approval, authentication, skill
+    /// or trigger reaches the broker with an agent's use yet, so only an
+    /// `Always` credential passes. The use's own destination check follows.
     pub fn check_agent_use(&self, name: &str, agent: &str) -> Result<(), Error> {
         if !self.agent_access()? {
             return Err(crate::Denial::AgentAccessDisabled.into());
@@ -168,7 +170,9 @@ impl Vault {
         if self.credential(name)?.disabled {
             return Err(crate::Denial::Disabled.into());
         }
+        let meta = self.credential(name)?;
         crate::agent_may_use(&self.agent_list(name)?, agent)?;
+        meta.authorize(true, &AccessContext::default())?;
         Ok(())
     }
 
@@ -611,6 +615,15 @@ mod tests {
         assert_eq!(denied(&vault, "leaser"), Some(Denial::LeaseRequired));
         assert_eq!(denied(&vault, "paused"), Some(Denial::AgentEntryDisabled));
         assert_eq!(denied(&vault, "stranger"), Some(Denial::AgentNotListed));
+        // The credential's own policy still applies: an agent's use carries
+        // no approval, so a credential that needs one refuses it.
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::WithApproval)
+            .unwrap();
+        assert_eq!(denied(&vault, "writer"), Some(Denial::ApprovalRequired));
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::Always)
+            .unwrap();
         vault
             .update_credential(&name, |m| m.disabled = true)
             .unwrap();
