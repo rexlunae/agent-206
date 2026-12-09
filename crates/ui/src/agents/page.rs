@@ -1,48 +1,14 @@
 //! One agent's page: what it is, the projects it is staffed on and its
 //! queue of tickets (TKT-095), with Edit, Disable and Delete.
-use super::{AgentAvatar, AgentDialog, decode_agent, purpose};
+use super::{AgentAvatar, AgentDialog, decode_agent, purpose, send};
 use crate::{
-    PageColumn, State, View, call, error::ErrorNotice, forms::PageSection, fresh::use_fresh,
-    route::Route,
+    PageColumn, State, View, error::ErrorNotice, forms::PageSection, fresh::use_fresh, route::Route,
 };
-use a206_core::{Agent as Definition, AgentModel, Command, ErrorReport, Reply};
+use a206_core::{Agent as Definition, AgentModel, Command, ErrorReport};
 use fc_dioxus::prelude::*;
 
 const TOGGLE: &str = "toggle";
 const DELETE: &str = "delete";
-
-/// Sends a change to an agent as the app's own, so it is seen through even
-/// if the page is left before the answer. While the page is still shown, it
-/// learns how it went (`busy` and `failure`) and `done` runs on success;
-/// once it is gone, a refusal goes to the shell's error notice instead.
-fn send(
-    mut state: State,
-    command: Command,
-    mut busy: Signal<bool>,
-    mut failure: Signal<Option<ErrorReport>>,
-    done: impl FnOnce() + 'static,
-) {
-    dioxus::core::spawn_forever(async move {
-        let outcome = match call(command).await {
-            Ok(Reply::Error(report)) | Err(report) => Err(report),
-            Ok(_) => Ok(()),
-        };
-        let shown = busy.try_write().map(|mut busy| *busy = false).is_ok();
-        match outcome {
-            Ok(()) if shown => done(),
-            Ok(()) => {}
-            Err(report) => {
-                let told = failure
-                    .try_write()
-                    .map(|mut failure| *failure = Some(report.clone()))
-                    .is_ok();
-                if !told {
-                    state.error.set(Some(report));
-                }
-            }
-        }
-    });
-}
 
 /// The page at `/agents/:id`.
 #[component]

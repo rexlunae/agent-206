@@ -1,9 +1,9 @@
 //! Creating or editing an agent: a dialog of steps, Who it is, What it
 //! does, Who it works with and How it works, saved against the version the
 //! user opened (AGT-005).
-use crate::{agent_files::Toggle, call, error::ErrorNotice};
+use crate::{agent_files::Toggle, error::ErrorNotice};
 use a206_core::{
-    Agent, AgentDraft, AgentModel, Capability, Command, ErrorReport, Function, Reply, Snapshot,
+    Agent, AgentDraft, AgentModel, Capability, Command, ErrorReport, Function, Snapshot,
     agents::{
         MAX_ACTIVE, MAX_AVATAR, MAX_INSTRUCTIONS, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS,
         MAX_ROLE, MAX_ROUTES,
@@ -202,6 +202,7 @@ pub(crate) fn AgentDialog(
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let others = super::use_agents();
+    let state = use_context::<crate::State>();
     let models = crate::use_snapshot(model_choices);
 
     let fields = Fields {
@@ -241,19 +242,16 @@ pub(crate) fn AgentDialog(
         let expected_digest = digest.clone();
         busy.set(true);
         failure.set(None);
-        spawn(async move {
-            match call(Command::SaveAgent {
+        super::send(
+            state,
+            Command::SaveAgent {
                 draft,
                 expected_digest,
-            })
-            .await
-            {
-                Ok(Reply::Ok) => onsaved.call(saved),
-                Ok(Reply::Error(report)) | Err(report) => failure.set(Some(report)),
-                Ok(_) => failure.set(Some(crate::fresh::unexpected("a saved agent"))),
-            }
-            busy.set(false);
-        });
+            },
+            busy,
+            failure,
+            move || onsaved.call(saved),
+        );
     };
 
     let function_value = use_memo(move || Some(format!("{:?}", function())));

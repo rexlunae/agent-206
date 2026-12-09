@@ -3,6 +3,7 @@
 //! the projects it is staffed on and its queue of tickets. Agents are files
 //! in the gateway's profile, read fresh rather than from the snapshot.
 use crate::{
+    State, call,
     error::ErrorNotice,
     fresh::{Fresh, unexpected, use_fresh},
     route::Route,
@@ -137,6 +138,39 @@ fn AgentRow(agent: AgentSummary, projects: usize) -> Element {
         trailing: rsx! { if agent.disabled { Badge { tone: BadgeTone::Warning, "Disabled" } } },
         action: ListAction::Link(Route::Agent { id: agent.id.clone() }.to_string()),
     } }
+}
+
+/// Sends a change to an agent as the app's own, so it is seen through even
+/// if its page or dialog is left before the answer. While that is still shown, it
+/// learns how it went (`busy` and `failure`) and `done` runs on success;
+/// once it is gone, a refusal goes to the shell's error notice instead.
+pub(super) fn send(
+    mut state: State,
+    command: Command,
+    mut busy: Signal<bool>,
+    mut failure: Signal<Option<ErrorReport>>,
+    done: impl FnOnce() + 'static,
+) {
+    dioxus::core::spawn_forever(async move {
+        let outcome = match call(command).await {
+            Ok(Reply::Error(report)) | Err(report) => Err(report),
+            Ok(_) => Ok(()),
+        };
+        let shown = busy.try_write().map(|mut busy| *busy = false).is_ok();
+        match outcome {
+            Ok(()) if shown => done(),
+            Ok(()) => {}
+            Err(report) => {
+                let told = failure
+                    .try_write()
+                    .map(|mut failure| *failure = Some(report.clone()))
+                    .is_ok();
+                if !told {
+                    state.error.set(Some(report));
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
