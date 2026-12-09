@@ -72,31 +72,48 @@ fn apply(
     thread.named_tools = None;
 }
 
-/// The provider model an agent names: the one fresh catalog entry with its
-/// name, on the connection it labels when it labels one. None, or several,
-/// is refused, never replaced by another model.
-fn resolve(state: &Snapshot, named: &a206_core::AgentModel) -> Result<a206_core::ModelKey> {
-    let now = super::now();
-    let mut found = state
-        .catalogs
+/// The provider model an agent names: the one entry with its name, on the
+/// connection it labels when it labels one, across every configured
+/// connection's catalog, fresh or not, so an expired listing cannot hide a
+/// second match. That one entry's catalog must be fresh. None, several, or
+/// a stale one is refused, never replaced by another model.
+fn resolve(
+    catalogs: &[a206_core::Catalog],
+    providers: &[a206_core::ProviderConfig],
+    now: u64,
+    named: &a206_core::AgentModel,
+) -> Result<a206_core::ModelKey> {
+    let configured = |provider: &Id| {
+        providers.iter().any(|p| {
+            p.id == *provider
+                && named
+                    .connection
+                    .as_ref()
+                    .is_none_or(|label| p.label == *label)
+        })
+    };
+    let matches: std::collections::BTreeMap<&a206_core::ModelKey, bool> = catalogs
         .iter()
-        .filter(|c| !c.stale(now))
-        .flat_map(|c| &c.models)
-        .map(|m| &m.key)
-        .filter(|key| key.model == named.model)
-        .filter(|key| {
-            named.connection.as_ref().is_none_or(|label| {
-                state
-                    .settings
-                    .providers
-                    .iter()
-                    .any(|p| p.id == key.provider && p.label == *label)
-            })
+        .filter(|c| configured(&c.provider))
+        .flat_map(|c| {
+            let fresh = !c.stale(now);
+            c.models
+                .iter()
+                .filter(|m| m.key.model == named.model && m.key.provider == c.provider)
+                .map(move |m| (&m.key, fresh))
+        })
+        .fold(Default::default(), |mut found, (key, fresh)| {
+            *found.entry(key).or_insert(false) |= fresh;
+            found
         });
+    let mut found = matches.into_iter();
     match (found.next(), found.next()) {
-        (Some(key), None) => Ok(key.clone()),
+        (Some((key, true)), None) => Ok(key.clone()),
+        (Some((_, false)), None) => Err(GatewayError::Conflict(
+            "the catalog listing a model this agent names has expired; refresh the provider",
+        )),
         (None, _) => Err(GatewayError::Conflict(
-            "a model this agent names is not listed by a current provider catalog; refresh the provider or edit the agent",
+            "a model this agent names is not listed by any provider catalog; refresh the provider or edit the agent",
         )),
         (Some(_), Some(_)) => Err(GatewayError::Conflict(
             "several connections list a model this agent names; name its connection in the agent",
@@ -328,13 +345,27 @@ impl Gateway {
             .definition
             .model
             .as_ref()
-            .map(|m| resolve(&store.state, m))
+            .map(|m| {
+                resolve(
+                    &store.state.catalogs,
+                    &store.state.settings.providers,
+                    super::now(),
+                    m,
+                )
+            })
             .transpose()?;
         let helpers = definition
             .definition
             .helper_models
             .iter()
-            .map(|m| resolve(&store.state, m))
+            .map(|m| {
+                resolve(
+                    &store.state.catalogs,
+                    &store.state.settings.providers,
+                    super::now(),
+                    m,
+                )
+            })
             .collect::<Result<std::collections::BTreeSet<_>>>()?;
         let mut thread = Thread::new(title, mode);
         thread.project = Some(project);
@@ -394,5 +425,91 @@ impl Gateway {
         )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
+
+    fn provider(label: &str) -> ProviderConfig {
+        ProviderConfig {
+            id: Id::new_v4(),
+            label: label.into(),
+            base_url: String::new(),
+            credential: None,
+            api: Default::default(),
+        }
+    }
+    fn catalog(provider: Id, model: &str, expires_at: u64) -> Catalog {
+        Catalog {
+            provider,
+            source: String::new(),
+            fetched_at: 0,
+            expires_at,
+            models: vec![ModelInfo {
+                key: ModelKey {
+                    provider,
+                    model: model.into(),
+                },
+                name: model.into(),
+                context_limit: None,
+                output_limit: None,
+                input_cost_per_token: None,
+                output_cost_per_token: None,
+                reasoning: None,
+                reasoning_efforts: vec![],
+                image_input: None,
+            }],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        }
+    }
+    fn kind(result: Result<ModelKey>) -> Option<ErrorKind> {
+        result
+            .err()
+            .and_then(|e| crate::error::Classified::kind(&e))
+    }
+
+    #[test]
+    fn an_expired_listing_still_makes_a_model_ambiguous() {
+        let model = Id::new_v4().to_string();
+        let (work, personal) = (provider("work"), provider("personal"));
+        let now = 1_000;
+        let named = |connection: Option<&str>| AgentModel {
+            model: model.clone(),
+            connection: connection.map(str::to_owned),
+        };
+        // Work's listing expired, Personal's is fresh: still two matches.
+        let catalogs = [
+            catalog(work.id, &model, now - 1),
+            catalog(personal.id, &model, now + 1),
+        ];
+        let providers = [work.clone(), personal.clone()];
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &named(None))),
+            Some(ErrorKind::Conflict)
+        );
+        // Naming the connection picks it, if its listing is fresh.
+        let picked = resolve(&catalogs, &providers, now, &named(Some("personal"))).unwrap();
+        assert_eq!(picked.provider, personal.id);
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &named(Some("work")))),
+            Some(ErrorKind::Conflict)
+        );
+        // A catalog of a connection no longer configured does not count.
+        let picked = resolve(&catalogs, &providers[1..], now, &named(None)).unwrap();
+        assert_eq!(picked.provider, personal.id);
+        // Unlisted anywhere.
+        let other = AgentModel {
+            model: Id::new_v4().to_string(),
+            connection: None,
+        };
+        assert_eq!(
+            kind(resolve(&catalogs, &providers, now, &other)),
+            Some(ErrorKind::Conflict)
+        );
     }
 }
