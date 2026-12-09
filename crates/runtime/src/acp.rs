@@ -280,7 +280,7 @@ async fn refresh<G: Gateway>(
     }
     let ours_running = current.state == RunState::Running
         && mirror.ours.is_some()
-        && users().last().map(|message| message.id) == mirror.ours;
+        && users().next_back().map(|message| message.id) == mirror.ours;
     for update in mirror.update(current) {
         notify(connection, session, update)?;
     }
