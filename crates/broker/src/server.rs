@@ -870,9 +870,12 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             {
                 return Err(BrokerError::AgentListChanged);
             }
-            vault
+            let ended = vault
                 .set_agent_list(&name, &agents, unix_now())
                 .map_err(vault_error)?;
+            for lease in &ended {
+                record_lease("ended", lease);
+            }
             ok()
         }
         Request::Lend { lender, terms } => {
@@ -899,7 +902,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             let ended = vault
                 .end_ticket_leases(ticket, unix_now())
                 .map_err(vault_error)?;
-            tracing::info!(%ticket, ended, "leases ended with their ticket");
+            for lease in &ended {
+                record_lease("ended", lease);
+            }
             ok()
         }
         Request::RevokeLease { id, lender } => {
@@ -977,9 +982,12 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             // step-up, like any access list change.
             let mut vault = shared.vault();
             require_step_up(session, vault.generation())?;
-            let lists = vault
+            let (lists, ended) = vault
                 .forget_agent(&agent, unix_now())
                 .map_err(vault_error)?;
+            for lease in &ended {
+                record_lease("ended", lease);
+            }
             tracing::info!(
                 agent = agent.as_str(),
                 lists,

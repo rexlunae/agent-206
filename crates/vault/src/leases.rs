@@ -82,8 +82,8 @@ impl Vault {
     }
 
     /// End every open lease for `ticket`, because it closed (AUTH-085).
-    /// Returns how many ended.
-    pub fn end_ticket_leases(&mut self, ticket: Uuid, now: u64) -> Result<usize, Error> {
+    /// Returns the leases it ended.
+    pub fn end_ticket_leases(&mut self, ticket: Uuid, now: u64) -> Result<Vec<Lease>, Error> {
         self.end_leases(LeaseEnd::TicketClosed, now, |l| l.terms.ticket == ticket)
     }
 
@@ -92,10 +92,10 @@ impl Vault {
         why: LeaseEnd,
         now: u64,
         matches: impl Fn(&Lease) -> bool,
-    ) -> Result<usize, Error> {
+    ) -> Result<Vec<Lease>, Error> {
         let mut leases = self.leases()?;
         let ended = a206_vault_types::end_where(&mut leases, why, now, matches);
-        if ended > 0 {
+        if !ended.is_empty() {
             self.store_leases(&leases)?;
         }
         Ok(ended)
@@ -134,6 +134,10 @@ impl Vault {
         let Some(index) = leased else {
             return Ok(None);
         };
+        // A use the binding check would refuse must not spend the lease.
+        if !meta.destinations.iter().any(|d| d == destination) {
+            return Err(crate::Denial::DestinationNotBound.into());
+        }
         leases[index].count_use(now);
         let lease = leases[index].clone();
         self.store_leases(&leases)?;

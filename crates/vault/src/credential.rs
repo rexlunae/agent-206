@@ -154,7 +154,7 @@ impl Vault {
         name: &str,
         list: &crate::AgentList,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<crate::Lease>, Error> {
         let before = self.agent_list(name)?;
         let key = agents_key(name);
         let list_json = if list.is_empty() {
@@ -185,17 +185,22 @@ impl Vault {
                 Some(json) => inner.set(&key, json.as_str()),
                 None => crate::forget(inner, &key),
             }
-            if ended > 0 {
+            if !ended.is_empty() {
                 crate::leases::write_leases(inner, leases_json.as_deref());
             }
-        })
+        })?;
+        Ok(ended)
     }
 
     /// Take `agent` off every credential's access list, in one write, because
     /// the agent was deleted: an agent created later with the same id starts
-    /// with no access (AUTH-080). Returns how many lists named it.
-    /// Leases it gave or received end in the same write.
-    pub fn forget_agent(&mut self, agent: &str, now: u64) -> Result<usize, Error> {
+    /// with no access (AUTH-080). Returns how many lists named it, and the
+    /// leases it gave or received, which end in the same write.
+    pub fn forget_agent(
+        &mut self,
+        agent: &str,
+        now: u64,
+    ) -> Result<(usize, Vec<crate::Lease>), Error> {
         let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
         for (name, _) in self.credentials()? {
             let mut list = self.agent_list(&name)?;
@@ -217,7 +222,7 @@ impl Vault {
             l.lender == agent || l.terms.recipient == agent
         });
         let leases_json = crate::leases::leases_json(&leases)?;
-        if count > 0 || ended > 0 {
+        if count > 0 || !ended.is_empty() {
             self.commit(|inner| {
                 for (key, json) in &writes {
                     match json {
@@ -225,12 +230,12 @@ impl Vault {
                         None => crate::forget(inner, key),
                     }
                 }
-                if ended > 0 {
+                if !ended.is_empty() {
                     crate::leases::write_leases(inner, leases_json.as_deref());
                 }
             })?;
         }
-        Ok(count)
+        Ok((count, ended))
     }
 
     /// Whether any credential's access list names `agent`, enabled or not,
@@ -784,6 +789,20 @@ mod tests {
         vault.unlock(&password).unwrap();
         assert_eq!(vault.leases().unwrap(), vec![lease.clone()]);
         assert_eq!(vault.names().unwrap(), Vec::<String>::new());
+        // A use at a destination the user unbound since is refused without
+        // spending the lease.
+        let bound = vault.credential(&name).unwrap().destinations;
+        vault
+            .update_credential(&name, |m| m.destinations.clear())
+            .unwrap();
+        assert!(matches!(
+            vault.check_agent_use(&name, "leaser", Some(ticket), &api, now),
+            Err(Error::Denied(Denial::DestinationNotBound))
+        ));
+        assert_eq!(vault.leases().unwrap()[0].uses, 0);
+        vault
+            .update_credential(&name, |m| m.destinations = bound.clone())
+            .unwrap();
         // One use allowed, and the count survives a lock.
         let used = vault
             .check_agent_use(&name, "leaser", Some(ticket), &api, now)
@@ -864,8 +883,8 @@ mod tests {
         }
         assert!(vault.agent_named("gone", 0).unwrap());
         assert!(!vault.agent_named(&random(), 0).unwrap());
-        assert_eq!(vault.forget_agent("gone", 0).unwrap(), 3);
-        assert_eq!(vault.forget_agent("gone", 0).unwrap(), 0);
+        assert_eq!(vault.forget_agent("gone", 0).unwrap().0, 3);
+        assert_eq!(vault.forget_agent("gone", 0).unwrap().0, 0);
         assert!(!vault.agent_named("gone", 0).unwrap());
         assert!(vault.agent_named("kept", 0).unwrap());
         vault.lock();

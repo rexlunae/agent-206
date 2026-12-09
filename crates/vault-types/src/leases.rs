@@ -271,18 +271,19 @@ pub fn revoke(
     Ok(())
 }
 
-/// End every open lease that `matches`, for `why`. Returns how many ended.
+/// End every open lease that `matches`, for `why`. Returns the leases it
+/// ended, as they now are, so each can be recorded (AUTH-089).
 pub fn end_where(
     leases: &mut [Lease],
     why: LeaseEnd,
     now: u64,
     matches: impl Fn(&Lease) -> bool,
-) -> usize {
-    let mut ended = 0;
+) -> Vec<Lease> {
+    let mut ended = Vec::new();
     for lease in leases.iter_mut() {
         if lease.is_open(now) && matches(lease) {
             lease.state = LeaseState::Revoked { by: why, at: now };
-            ended += 1;
+            ended.push(lease.clone());
         }
     }
     ended
@@ -567,7 +568,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             end_where(&mut leases, LeaseEnd::TicketClosed, NOW, |l| l.terms.ticket
-                == ticket),
+                == ticket)
+            .len(),
             1
         );
         assert!(leases.iter().all(|l| !l.is_open(NOW)));
