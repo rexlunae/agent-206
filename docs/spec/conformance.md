@@ -88,7 +88,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
 | AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) but no app page yet; an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
-| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); tickets do not exist |
+| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Missing | |

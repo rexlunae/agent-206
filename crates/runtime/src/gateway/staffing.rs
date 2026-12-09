@@ -483,6 +483,13 @@ impl Gateway {
                 "remove the agent from every project it is staffed on before deleting it",
             ),
         )?;
+        // An agent's open tickets would pass to a later agent with its id.
+        check(
+            store
+                .open_tickets_of(&a206_core::tickets::Party::Agent(id.clone()))?
+                .is_empty(),
+            GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
+        )?;
         // Checked before anything changes, so a stale digest marks nothing.
         let current = crate::agents::find(&agents, &id)?;
         if current.digest != expected_digest {
