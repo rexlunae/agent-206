@@ -278,9 +278,10 @@ fn render(path: &str, page: Page, details: Details) -> String {
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     // Pages that ask the gateway, such as an agent's, get its agents and queue.
     let project = page.snapshot.projects.first().map(|project| project.id);
-    dom.provide_root_context(crate::state::Answers(Rc::new(
-        crate::agents::tests::answers(project.unwrap_or_default()),
+    let answers = crate::state::Answers(Rc::new(crate::agents::tests::answers(
+        project.unwrap_or_default(),
     )));
+    dom.provide_root_context(answers.clone());
     dom.provide_root_context(page);
     dom.rebuild_in_place();
     // An old task address opens its dialog and moves to the page under it;
@@ -288,19 +289,55 @@ fn render(path: &str, page: Page, details: Details) -> String {
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
-    if path.starts_with("/agents") {
+    let asks_gateway = ["/agents", "/work"]
+        .iter()
+        .any(|page| path.starts_with(page));
+    if asks_gateway {
         // Let the page's reads come back and render what they bring.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("a test runtime");
-        for _ in 0..4 {
-            runtime.block_on(async {
-                let _quiet =
-                    tokio::time::timeout(std::time::Duration::from_millis(50), dom.wait_for_work())
-                        .await;
-            });
-            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        let settle = |dom: &mut VirtualDom| {
+            for _ in 0..4 {
+                runtime.block_on(async {
+                    let _quiet = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        dom.wait_for_work(),
+                    )
+                    .await;
+                });
+                dom.render_immediate(&mut dioxus::core::NoOpMutations);
+            }
+        };
+        settle(&mut dom);
+        // The board's active ticket opens in its dialog, so its trail is
+        // measured too.
+        if path.starts_with("/work")
+            && details != Details::Closed
+            && let Some(project) = project
+            && let Some(a206_core::Reply::Tickets(listed)) =
+                (answers.0)(&a206_core::Command::Tickets {
+                    query: a206_core::tickets::TicketQuery {
+                        project,
+                        ..Default::default()
+                    },
+                })
+            && let Some(active) = listed
+                .tickets
+                .iter()
+                .find(|ticket| ticket.status == a206_core::tickets::TicketStatus::Active)
+            && let Some(crate::tickets::Opened(mut open)) =
+                crate::state::provided::<crate::tickets::Opened>(&dom)
+        {
+            let id = active.id;
+            dom.in_scope(ScopeId::ROOT, || open.set(Some(id)));
+            settle(&mut dom);
+            let html = dioxus_ssr::render(&dom);
+            assert!(
+                html.contains("Who has held"),
+                "the ticket's trail did not show at {path}"
+            );
         }
         let html = dioxus_ssr::render(&dom);
         assert!(

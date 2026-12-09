@@ -144,8 +144,9 @@ pub(crate) mod tests {
         Agent, AgentDraft, AgentQueue, AgentSummary, Agents, Command, Function, Project, Reply,
         Snapshot, Staffing, ToolBudget,
         tickets::{
-            AgentBlock, Party, TicketKind, TicketPriority, TicketStatus, TicketSummary, WaitingOn,
-            WaitingTicket,
+            Actor, AgentBlock, Arrival, Criterion, Party, Requester, Ticket, TicketEntry,
+            TicketEvent, TicketKind, TicketPage, TicketPriority, TicketStatus, TicketSummary,
+            TicketTrail, TicketView, TrailStep, WaitingOn, WaitingTicket,
         },
     };
     use uuid::Uuid;
@@ -230,9 +231,45 @@ pub(crate) mod tests {
         (snapshot, project)
     }
 
-    /// The gateway's answers for Rae and its queue.
+    /// The ticket Rae is working, whole, with a trail from the user to Rae.
+    pub(crate) fn whole(summary: &TicketSummary) -> Ticket {
+        Ticket {
+            id: summary.id,
+            key: summary.key.clone(),
+            project: summary.project,
+            kind: summary.kind,
+            title: summary.title.clone(),
+            brief: "Tag **main** once the checks pass.".into(),
+            acceptance: vec![Criterion {
+                id: 1,
+                text: "The tag is signed".into(),
+                check: None,
+            }],
+            status: summary.status,
+            waiting: summary.waiting.clone(),
+            priority: summary.priority,
+            owner: summary.owner.clone(),
+            assignee: summary.assignee.clone(),
+            requester: Requester::User,
+            parent: None,
+            depends_on: Default::default(),
+            links: Vec::new(),
+            conversations: Default::default(),
+            opened_at: summary.status_since,
+            status_since: summary.status_since,
+            revision: summary.revision,
+            next_criterion: 2,
+        }
+    }
+
+    /// The gateway's answers for Rae, its queue and the project's tickets.
     pub(crate) fn answers(project: Uuid) -> impl Fn(&Command) -> Option<Reply> + 'static {
         let rae = agent("rae", "Rae Lindqvist");
+        let active = ticket(project, 3, "Tag the release", TicketStatus::Active);
+        let ready = ticket(project, 4, "Write the changelog", TicketStatus::Ready);
+        let mut waiting = ticket(project, 5, "Sign the installer", TicketStatus::Waiting);
+        waiting.waiting = Some(WaitingOn::User);
+        waiting.assignee = Party::User;
         move |command| match command {
             Command::Agents => Some(Reply::Agents(Agents {
                 agents: vec![AgentSummary::from(&rae)],
@@ -244,15 +281,10 @@ pub(crate) mod tests {
                     agent: "rae".into(),
                     max_active: 2,
                     active_count: 1,
-                    active: vec![ticket(project, 3, "Tag the release", TicketStatus::Active)],
-                    ready: vec![ticket(
-                        project,
-                        4,
-                        "Write the changelog",
-                        TicketStatus::Ready,
-                    )],
+                    active: vec![active.clone()],
+                    ready: vec![ready.clone()],
                     waiting: vec![WaitingTicket {
-                        ticket: ticket(project, 5, "Sign the installer", TicketStatus::Waiting),
+                        ticket: waiting.clone(),
                         on: Some(WaitingOn::User),
                         blocked: None::<AgentBlock>,
                     }],
@@ -260,6 +292,52 @@ pub(crate) mod tests {
                     reviewing: Vec::new(),
                     recently_closed: Vec::new(),
                 })))
+            }
+            Command::Tickets { query } if query.project == project => {
+                Some(Reply::Tickets(TicketPage {
+                    tickets: vec![waiting.clone(), ready.clone(), active.clone()],
+                    next: None,
+                }))
+            }
+            Command::Ticket { id } if *id == active.id => {
+                Some(Reply::Ticket(Box::new(TicketView {
+                    ticket: whole(&active),
+                    children: Default::default(),
+                    recent: vec![TicketEntry {
+                        seq: 2,
+                        at: active.status_since,
+                        by: Actor::User,
+                        event: TicketEvent::Held {
+                            to: Party::Agent("rae".into()),
+                            how: Arrival::Assigned,
+                            note: Some("Yours once CI is green".into()),
+                        },
+                    }],
+                })))
+            }
+            Command::TicketTrail { id } if *id == active.id => {
+                Some(Reply::TicketTrail(TicketTrail {
+                    ticket: active.id,
+                    key: active.key.clone(),
+                    steps: vec![
+                        TrailStep {
+                            holder: Party::User,
+                            since: active.status_since.saturating_sub(3_600),
+                            how: Arrival::Opened,
+                            note: None,
+                            held_for: Some(3_600),
+                            conversation: None,
+                        },
+                        TrailStep {
+                            holder: Party::Agent("rae".into()),
+                            since: active.status_since,
+                            how: Arrival::Assigned,
+                            note: Some("Yours once CI is green".into()),
+                            held_for: None,
+                            conversation: None,
+                        },
+                    ],
+                }))
             }
             _ => None,
         }

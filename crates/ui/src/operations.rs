@@ -90,7 +90,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
         rsx! { PageFrame {
             icon: IconName::Check,
             title: "Work board",
-            description: "Connect project outcomes to assigned agent work, track blockers, and see the project's delegation tree.",
+            description: "A project's tickets, who holds each one now, and its goals, work items and delegation tree.",
             {body}
         } }
     };
@@ -143,23 +143,37 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
                 }
             }
         }
-        if let Some(report) = (agents.failure)() {
-            ErrorNotice { report, title: "Agent assignments unavailable".to_string(),
-                dismiss: move |_| { let mut failure = agents.failure; failure.set(None); } }
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| agents.reload(), "Refresh profiles and teams" }
+        // A panel left for another tab stays as it was, so an edit in
+        // progress is there on the way back.
+        Tabs { label: name!("Work"), default_value: "tickets",
+            tabs: rsx! {
+                Tab { value: "tickets", "Tickets" }
+                Tab { value: "motion", "In motion" }
+                Tab { value: "goals", "Goals and work items" }
+            },
+            crate::tickets::TicketsBoard { key: "{selected.id}", project: selected.id }
+            TabPanel { value: "goals", keep_mounted: true,
+              Stack {
+                if let Some(report) = (agents.failure)() {
+                    ErrorNotice { report, title: "Agent assignments unavailable".to_string(),
+                        dismiss: move |_| { let mut failure = agents.failure; failure.set(None); } }
+                    Button { variant: ButtonVariant::Secondary, onclick: move |_| agents.reload(), "Refresh profiles and teams" }
+                }
+                if let Some(report) = failure() {
+                    ErrorNotice { report, title: "Work operation failed".to_string(),
+                        dismiss: move |_| failure.set(None) }
+                }
+                GridAuto {
+                    Count { label: name!("Goals"), title: "Active goals", count: active_goals, meta: "Project outcomes" }
+                    Count { label: name!("Work items"), title: "Open work", count: open_items, meta: "Assigned tasks and blockers" }
+                    Count { label: name!("Delegated conversations"), title: "Project agents", count: roster.len(), meta: "Including the coordinator" }
+                }
+                goals::Goals { project: selected.id, goals: goals.clone() }
+                items::AssignedWork { project: selected.id, goals, items, roster: roster.clone(), manager_grants, agents, failure }
+                roster::Organization { roster, manager: selected.manager }
+              }
+            }
         }
-        if let Some(report) = failure() {
-            ErrorNotice { report, title: "Work operation failed".to_string(),
-                dismiss: move |_| failure.set(None) }
-        }
-        GridAuto {
-            Count { label: name!("Goals"), title: "Active goals", count: active_goals, meta: "Project outcomes" }
-            Count { label: name!("Work items"), title: "Open work", count: open_items, meta: "Assigned tasks and blockers" }
-            Count { label: name!("Delegated conversations"), title: "Project agents", count: roster.len(), meta: "Including the coordinator" }
-        }
-        goals::Goals { project: selected.id, goals: goals.clone() }
-        items::AssignedWork { project: selected.id, goals, items, roster: roster.clone(), manager_grants, agents, failure }
-        roster::Organization { roster, manager: selected.manager }
     })
 }
 

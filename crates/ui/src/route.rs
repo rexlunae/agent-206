@@ -1580,6 +1580,14 @@ pub(crate) mod tests {
                 id,
             );
         }
+        /// Act on what the app shares as a `T`, as a control of its own
+        /// would, and render what that changes.
+        pub(crate) fn share<T: Clone + 'static>(&mut self, act: impl FnOnce(T)) {
+            let shared = crate::state::provided::<T>(&self.dom).expect("the app shares it");
+            self.dom
+                .in_scope(dioxus::core::ScopeId::ROOT, || act(shared));
+            self.settle();
+        }
         /// Click the one element with `classes`; a word after `!` is a class
         /// it must not have.
         pub(crate) fn click(&mut self, classes: &str) {

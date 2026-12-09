@@ -83,7 +83,8 @@ pub(super) fn Staffed(agent: Agent) -> Element {
                         supporting: rsx! { {grant_summary(&staffing)} },
                         trailing: rsx! { Cluster {
                             if staffing.default { Badge { tone: BadgeTone::Success, "Default" } }
-                            MenuButton { label: name!("Staffing on {project}"), icon_label: name!("Staffing on {project}"),
+                            MenuButton { label: AccessibleName::try_from(format!("Staffing on {project}")).unwrap_or(name!("Staffing")),
+                                icon_label: AccessibleName::try_from(format!("Staffing on {project}")).unwrap_or(name!("Staffing")),
                                 size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
                                 entries: row_entries(can_converse && !disabled && state.ready()),
                                 onselect: {

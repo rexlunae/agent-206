@@ -23,7 +23,7 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 7 | 15 | 17 | 4 |
-| Tickets | 12 | 13 | 20 | 0 |
+| Tickets | 13 | 13 | 19 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
 | Authority | 16 | 14 | 9 | 0 |
@@ -139,11 +139,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |
-| TKT-090 | Partial | Work board per project with status lanes for work items; clients do not show tickets yet |
-| TKT-093 | Partial | `TicketTrail` returns every holder with how and when each took it and for how long; clients do not show it yet |
-| TKT-094 | Missing | |
-| TKT-095 | Partial | `AgentQueue` groups an agent's tickets; each agent's page in the desktop and web app shows them as Active, Ready in order, Waiting with its reason, In review, Reviewing and Recently closed, with `max_active`, how many it holds, each ticket's priority and time in its status (UI tests); the page opens from the Agents list only, ticket summaries carry no requester and tickets in review do not name their reviewers |
-| TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; the queue page does not offer them yet |
+| TKT-090 | Partial | The Work board's Tickets tab groups a project's open tickets (closed ones on request) by status, refreshed as the gateway records changes; a ticket opens in a dialog with its status, holder, requester, brief, acceptance, links, children's statuses and recent history (UI tests); its conversations open only from the trail, older history pages are not offered, and agent queues are pages rather than inboxes |
+| TKT-093 | Conforms | `TicketTrail` returns every holder with how and when each took it, its note, how long it held it and its conversation; the ticket dialog shows them in order as vertical steps, each holder's conversation opening from its step, and reads the trail again whenever the gateway records a change (UI tests, readable-text check) |
+| TKT-094 | Partial | The Work board's In motion tab lists every open ticket not in the backlog under its current holder, with whose ticket it is and what it waits on, filterable by holder (UI tests); it does not show each ticket's last handoff, and there is no filter by manager's team |
+| TKT-095 | Partial | `AgentQueue` groups an agent's tickets; each agent's page in the desktop and web app shows them as Active, Ready in order, Waiting with its reason, In review, Reviewing and Recently closed, with `max_active`, how many it holds, each ticket's priority and time in its status (UI tests); tickets in review name their reviewer and tickets it reviews name their owner, and each ticket opens in its dialog (UI tests); the page opens from the Agents list only and ticket summaries carry no requester |
+| TKT-096 | Partial | From a queue (or the board) a ticket opens in its dialog, which changes its priority, hands it to another owner, moves it to Ready, Backlog, Waiting on you or Done, cancels it with a reason, reopens it and takes comments, each against the revision read (UI tests); Ready tickets are ordered by priority but not reordered by hand from the queue |
 | TKT-097 | Conforms | `agent queue AGENT` and `ticket trail TICKET` print TOML |
 | TKT-091 | Conforms | `agent206 ticket list\|show\|history\|trail\|new\|comment\|assign\|status\|close\|check\|criterion` |
 | TKT-092 | Conforms | Tickets and their history live in their own tables, read in pages; at most 4,096 open per project |
