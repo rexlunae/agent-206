@@ -988,6 +988,11 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         }
     ));
     assert_eq!(state(&mut user, stays).await, LeaseState::Live);
+
+    // Its leases ended when it closed, so it reopens without the vault.
+    user.call(BrokerRequest::Lock).await.unwrap();
+    let reopened = board.status(closing.id, StatusChange::Reopen).await;
+    assert_eq!(view(reopened).ticket.status, TicketStatus::Ready);
     user.call(BrokerRequest::Shutdown).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), broker)
         .await

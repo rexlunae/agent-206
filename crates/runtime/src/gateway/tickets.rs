@@ -274,22 +274,36 @@ impl Gateway {
         expected_revision: Option<u64>,
         change: TicketChange,
     ) -> Result<TicketView> {
-        if matches!(change, TicketChange::Status(StatusChange::Reopen))
-            && !stored(&*self.lock()?, id)?.ticket.status.is_open()
-        {
-            // Ending them when it closed may have failed; a lease lent
-            // before it closed must not come back with it, so they end
-            // first, and the ticket stays closed if they cannot.
-            self.try_end_ticket_leases(id).await?;
+        let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
+        if reopening {
+            let unconfirmed = {
+                let store = self.lock()?;
+                let ticket = stored(&store, id)?.ticket;
+                !ticket.status.is_open() && !store.ticket_leases_ended(id, ticket.status_since)?
+            };
+            if unconfirmed {
+                // Ending them when it closed failed: a lease lent before
+                // it closed must not come back with it, so they end first,
+                // and the ticket stays closed if they cannot.
+                self.try_end_ticket_leases(id).await?;
+            }
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
+        if reopening && view.ticket.status.is_open() {
+            self.lock()?.clear_ticket_leases_ended(id)?;
+        }
         if closed {
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
             // credential use, so its leases cannot be spent; they end at
             // their own time limit, or before the ticket reopens.
-            if let Err(error) = self.try_end_ticket_leases(id).await {
-                crate::error::handle("end_ticket_leases", &error);
+            match self.try_end_ticket_leases(id).await {
+                Ok(()) => self
+                    .lock()?
+                    .set_ticket_leases_ended(id, view.ticket.status_since)?,
+                Err(error) => {
+                    crate::error::handle("end_ticket_leases", &error);
+                }
             }
         }
         Ok(view)

@@ -14,7 +14,8 @@ pub(super) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS tickets_by_owner ON tickets(owner, open, status_since);
     CREATE INDEX IF NOT EXISTS tickets_by_assignee ON tickets(assignee, open);
     CREATE TABLE IF NOT EXISTS ticket_numbers(project TEXT PRIMARY KEY, next INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));";
+    CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));
+    CREATE TABLE IF NOT EXISTS ticket_leases_ended(ticket TEXT PRIMARY KEY, closed_at INTEGER NOT NULL);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -135,6 +136,40 @@ impl Store {
     }
 
     /// Open tickets `party` owns or holds, across projects.
+    /// Record that the broker ended a closed ticket's leases for the
+    /// closure that began at `closed_at` (its `status_since`).
+    pub fn set_ticket_leases_ended(&self, ticket: Id, closed_at: u64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO ticket_leases_ended(ticket, closed_at) VALUES(?1, ?2) ON CONFLICT(ticket) DO UPDATE SET closed_at=excluded.closed_at",
+            params![ticket.to_string(), closed_at],
+        )?;
+        Ok(())
+    }
+
+    /// Forget that record once the ticket reopens, so a later closure is
+    /// confirmed on its own.
+    pub fn clear_ticket_leases_ended(&self, ticket: Id) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM ticket_leases_ended WHERE ticket=?1",
+            [ticket.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the broker ended the ticket's leases during the closure that
+    /// began at `closed_at`.
+    pub fn ticket_leases_ended(&self, ticket: Id, closed_at: u64) -> Result<bool> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT closed_at FROM ticket_leases_ended WHERE ticket=?1",
+                [ticket.to_string()],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()?
+            == Some(closed_at))
+    }
+
     /// The open ticket agent `agent` holds and works in `conversation`, the
     /// conversation the ticket records for it (TKT-020); credentials it
     /// borrowed for that ticket are spent there (AUTH-085).
