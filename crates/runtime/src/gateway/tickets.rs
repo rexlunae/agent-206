@@ -285,12 +285,14 @@ impl Gateway {
                     "a credential is being lent for this ticket; try again in a moment",
                 ),
             )?;
-            let unconfirmed = {
+            let (closed, unconfirmed) = {
                 let store = self.lock()?;
-                let ticket = stored(&store, id)?.ticket;
-                !ticket.status.is_open() && !store.ticket_closure_confirmed(id)?
+                let closed = !stored(&store, id)?.ticket.status.is_open();
+                (closed, closed && !store.ticket_closure_confirmed(id)?)
             };
-            if unconfirmed || lends.uncertain {
+            // Only a closed ticket reopens; an open one keeps its leases
+            // and is refused when the change is written.
+            if unconfirmed || (closed && lends.uncertain) {
                 // Ending them when it closed failed, or a lend may have
                 // made a lease the gateway never heard of: a lease lent
                 // before it closed must not come back with it, so they end

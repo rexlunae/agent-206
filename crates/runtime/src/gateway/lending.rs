@@ -193,16 +193,16 @@ impl Lending {
             max_uses: terms.max_uses,
             business_case: terms.business_case,
         };
-        // The call runs in its own task holding the guard, so the ticket
-        // counts as lending until the broker answers even if this call is
-        // dropped; awaited below, detached only when this future is.
-        let (broker_root, broker_pairing, lender) =
-            (root.clone(), pairing.clone(), lender.to_owned());
-        let lease = tokio::spawn(async move {
-            // Move the whole guard in; a field alone would leave it here.
+        // The call, and the cleanup after it, run in their own task holding
+        // the guard, so the ticket counts as lending until both are done,
+        // even if this call is dropped; awaited below, detached only when
+        // this future is.
+        let this = self.clone();
+        let lender = lender.to_owned();
+        tokio::spawn(async move {
+            // Move the whole guard in; a field alone would leave it behind.
             let mut lending = lending;
-            let made =
-                crate::provider::lend(&broker_root, broker_pairing.as_ref(), lender, terms).await;
+            let made = crate::provider::lend(&root, pairing.as_ref(), lender, terms).await;
             // Only the broker's own refusal says no lease was made.
             lending.uncertain = !matches!(
                 made,
@@ -211,29 +211,29 @@ impl Lending {
                         a206_broker::ClientError::Broker(_)
                     ))
             );
-            made
-        })
-        .await??;
-        // A close written while this lend was in flight left its closure
-        // unconfirmed, so the ticket cannot reopen before its leases end;
-        // end this one now rather than at its time limit.
-        let closed = {
-            let store = self.base.lock()?;
-            !store
-                .ticket(ticket)?
-                .is_some_and(|stored| stored.ticket.status.is_open())
-        };
-        if closed {
-            if let Err(error) =
-                crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await
-            {
-                crate::error::handle("end_ticket_leases", &error);
+            let lease = made?;
+            // A close written while this lend ran left its closure
+            // unconfirmed, and the ticket cannot reopen before this task
+            // ends; end the lease now rather than at its time limit.
+            let closed = {
+                let store = this.base.lock()?;
+                !store
+                    .ticket(ticket)?
+                    .is_some_and(|stored| stored.ticket.status.is_open())
+            };
+            if closed {
+                if let Err(error) =
+                    crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await
+                {
+                    crate::error::handle("end_ticket_leases", &error);
+                }
+                return Err(GatewayError::Conflict(
+                    "the ticket closed while the credential was being lent; the lease ends before it can reopen",
+                ));
             }
-            return Err(GatewayError::Conflict(
-                "the ticket closed while the credential was being lent; the lease ends before it can reopen",
-            ));
-        }
-        Ok(lease)
+            Ok(lease)
+        })
+        .await?
     }
 
     /// The leases `agent` gave or received.
@@ -420,6 +420,13 @@ mod tests {
         drop(failed);
         let state = gateway.lending_for(ticket.id).unwrap();
         assert!(state.uncertain && !state.running);
+        // Reopening an open ticket is refused without touching its leases,
+        // so the mark stays for the reopen after it closes.
+        assert!(matches!(
+            status(StatusChange::Reopen).await,
+            Reply::Error(_)
+        ));
+        assert!(gateway.lending_for(ticket.id).unwrap().uncertain);
         assert!(matches!(
             status(StatusChange::Cancel { reason: word() }).await,
             Reply::Ticket(_)
