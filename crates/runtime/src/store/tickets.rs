@@ -343,6 +343,7 @@ mod tests {
             status_since: 1,
             revision: 1,
             next_criterion: 1,
+            last_held: None,
         }
     }
 

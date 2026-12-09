@@ -15,12 +15,12 @@ use crate::{
 use a206_core::{
     Id,
     tickets::{
-        Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, Link, MAX_AGENT_ID,
-        MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON, MAX_DEPTH,
-        MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON, MAX_TITLE,
-        Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft,
-        TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage,
-        TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
+        Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link,
+        MAX_AGENT_ID, MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON,
+        MAX_DEPTH, MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON,
+        MAX_TITLE, Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange,
+        TicketDraft, TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind,
+        TicketPage, TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
         WaitingTicket, key_prefix,
     },
 };
@@ -236,6 +236,12 @@ impl Gateway {
             depends_on: draft.depends_on,
             links: draft.links,
             conversations: BTreeMap::new(),
+            last_held: Some(LastHeld {
+                from: None,
+                to: draft.owner.clone(),
+                how: Arrival::Opened,
+                at,
+            }),
             opened_at: at,
             status_since: at,
             revision: 1,
@@ -370,7 +376,7 @@ impl Gateway {
                     });
                     next.owner = to.clone();
                 }
-                hold(&mut next, to, Arrival::Assigned, None, &mut events);
+                hold(&mut next, to, Arrival::Assigned, None, at, &mut events);
                 // The user answered by reassigning: it no longer waits on them.
                 if next.waiting == Some(WaitingOn::User) {
                     ready(&tickets, &mut next, at, &mut events);
@@ -735,7 +741,7 @@ fn move_status(
                 matches!(from, Ready | Waiting),
                 GatewayError::Conflict("only a Ready or Waiting ticket moves to the Backlog"),
             )?;
-            resume_owner(next, events);
+            resume_owner(next, at, events);
             set_status(next, Backlog, None, None, at, events);
         }
         StatusChange::Ready => {
@@ -775,7 +781,7 @@ fn move_status(
             let user = on == WaitingOn::User;
             set_status(next, Waiting, Some(on), None, at, events);
             if user {
-                hold(next, Party::User, Arrival::AskedUser, None, events);
+                hold(next, Party::User, Arrival::AskedUser, None, at, events);
             }
         }
         StatusChange::Done => {
@@ -811,7 +817,7 @@ fn move_status(
 /// Move to Ready, or to Waiting on the dependencies still open; a ticket that
 /// waited on the user goes back to its owner.
 fn ready(tickets: &Map, next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
-    resume_owner(next, events);
+    resume_owner(next, at, events);
     let open_deps = open_among(tickets, &next.depends_on);
     if open_deps.is_empty() {
         set_status(next, TicketStatus::Ready, None, None, at, events);
@@ -824,10 +830,10 @@ fn ready(tickets: &Map, next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent
 }
 
 /// A ticket the user was asked about returns to its owner.
-fn resume_owner(next: &mut Ticket, events: &mut Vec<TicketEvent>) {
+fn resume_owner(next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
     if next.assignee != next.owner {
         let owner = next.owner.clone();
-        hold(next, owner, Arrival::Resumed, None, events);
+        hold(next, owner, Arrival::Resumed, None, at, events);
     }
 }
 
@@ -836,10 +842,16 @@ fn hold(
     to: Party,
     how: Arrival,
     note: Option<String>,
+    at: u64,
     events: &mut Vec<TicketEvent>,
 ) {
     if next.assignee != to {
-        next.assignee = to.clone();
+        next.last_held = Some(LastHeld {
+            from: Some(std::mem::replace(&mut next.assignee, to.clone())),
+            to: to.clone(),
+            how,
+            at,
+        });
         events.push(TicketEvent::Held { to, how, note });
     }
 }
