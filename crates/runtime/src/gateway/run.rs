@@ -316,6 +316,7 @@ impl Gateway {
             GatewayError::Invalid("tool names are 1–64 ASCII letters, digits, `_` or `-`"),
         )?;
         let mut store = self.lock()?;
+        super::staffing::check_not_staffed(store.thread(id)?)?;
         let view = view(&store, id)?;
         // An ancestor that has not set the tool leaves it at the host's
         // policy, which caps every conversation's setting anyway, unless it
@@ -412,6 +413,7 @@ impl Gateway {
             ),
         )?;
         let mut store = self.lock()?;
+        super::staffing::check_not_staffed(store.thread(id)?)?;
         let previous = store.thread(id)?.tool_budget;
         check(
             expected.is_none_or(|expected| expected == previous),

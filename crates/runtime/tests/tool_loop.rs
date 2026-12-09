@@ -3434,3 +3434,172 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     assert!(staffed().is_empty());
     assert_eq!(delete().await, Reply::Ok);
 }
+
+#[tokio::test]
+async fn an_agents_conversation_takes_its_authority_from_staffing() {
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let root = tempfile::tempdir().unwrap();
+    let Reply::Project(project) = rig
+        .run(Command::CreateProject {
+            name: nonce(),
+            root: root.path().to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project creation failed");
+    };
+    let draft = |id: &str, function, disabled| a206_core::AgentDraft {
+        id: id.into(),
+        name: nonce(),
+        role: nonce(),
+        personality: Some(nonce()),
+        function,
+        instructions: nonce(),
+        model: None,
+        helper_models: vec![],
+        capabilities: None,
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled,
+    };
+    for (id, function, disabled) in [
+        ("coder", a206_core::Function::Code, false),
+        ("idle", a206_core::Function::Code, true),
+        ("books", a206_core::Function::Operate, false),
+        ("unstaffed", a206_core::Function::Plan, false),
+    ] {
+        let saved = rig
+            .run(Command::SaveAgent {
+                draft: draft(id, function, disabled),
+                expected_digest: None,
+            })
+            .await;
+        assert_eq!(saved, Reply::Ok);
+    }
+    let (tool, other) = (nonce(), nonce());
+    let staffing = |agent: &str| a206_core::Staffing {
+        agent: agent.into(),
+        project: project.id,
+        capabilities: [Capability::ReadWorkspace, Capability::WriteWorkspace].into(),
+        tool_permissions: [(tool.clone(), ToolPermission::Allow)].into(),
+        budget: ToolBudget {
+            rounds: 3,
+            tool_calls: 2,
+            tokens: None,
+        },
+        daily_tokens: None,
+        // Another agent is the project's default, so this one can be removed.
+        default: agent == "books",
+    };
+    for agent in ["coder", "idle", "books"] {
+        let set = rig
+            .run(Command::SetStaffing {
+                staffing: staffing(agent),
+                expected: None,
+            })
+            .await;
+        assert_eq!(set, Reply::Ok);
+    }
+    let start = |agent: &str| {
+        rig.run(Command::StartAgentConversation {
+            project: project.id,
+            agent: agent.into(),
+            title: nonce(),
+        })
+    };
+    let kind = |reply: Reply| match reply {
+        Reply::Error(report) => Some(report.kind),
+        _ => None,
+    };
+    // Not staffed, disabled, or a function without a mode yet: refused.
+    assert_eq!(
+        kind(start("unstaffed").await),
+        Some(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(kind(start("idle").await), Some(ErrorKind::PermissionDenied));
+    assert_eq!(kind(start("books").await), Some(ErrorKind::InvalidRequest));
+
+    let Reply::Thread(thread) = start("coder").await else {
+        panic!("agent conversation refused");
+    };
+    assert_eq!(thread.mode, Mode::Code);
+    assert_eq!(thread.project, Some(project.id));
+    assert_eq!(
+        thread.grant.capabilities,
+        [Capability::ReadWorkspace, Capability::WriteWorkspace].into()
+    );
+    assert_eq!(
+        thread.tool_permissions.get(&tool),
+        Some(&ToolPermission::Allow)
+    );
+    assert_eq!(
+        (thread.tool_budget.rounds, thread.tool_budget.tool_calls),
+        (3, 2)
+    );
+    let recorded = thread.agent.as_ref().expect("the agent is recorded");
+    assert_eq!(recorded.id, "coder");
+    let Reply::Agent(definition) = rig.run(Command::Agent { id: "coder".into() }).await else {
+        panic!("agent unavailable");
+    };
+    assert_eq!(recorded.digest, definition.digest);
+
+    // Its authority is the staffing's: the conversation cannot widen it.
+    let permit = rig
+        .run(Command::SetToolPermission {
+            thread: thread.id,
+            tool: other.clone(),
+            permission: Some(ToolPermission::Allow),
+        })
+        .await;
+    assert_eq!(kind(permit), Some(ErrorKind::PermissionDenied));
+    let widen = rig
+        .run(Command::SetBackend {
+            thread: thread.id,
+            backend: CodingBackend::Native,
+            capabilities: [Capability::Execute].into(),
+        })
+        .await;
+    assert_eq!(kind(widen), Some(ErrorKind::PermissionDenied));
+
+    // Narrowing the staffing narrows the conversation at once.
+    let current = rig
+        .gateway
+        .snapshot()
+        .unwrap()
+        .staffing
+        .into_iter()
+        .find(|s| s.agent == "coder")
+        .unwrap();
+    let mut narrower = current.clone();
+    narrower.capabilities = [Capability::ReadWorkspace].into();
+    narrower.tool_permissions.clear();
+    let set = rig
+        .run(Command::SetStaffing {
+            staffing: narrower.clone(),
+            expected: Some(current),
+        })
+        .await;
+    assert_eq!(set, Reply::Ok);
+    let now = thread_of(&rig, thread.id);
+    assert_eq!(now.grant.capabilities, [Capability::ReadWorkspace].into());
+    assert!(now.tool_permissions.is_empty());
+
+    // Once the agent is no longer staffed there, it cannot converse.
+    let removed = rig
+        .run(Command::RemoveStaffing { expected: narrower })
+        .await;
+    assert_eq!(removed, Reply::Ok);
+    let sent = rig
+        .run(Command::Send {
+            thread: thread.id,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        })
+        .await;
+    assert_eq!(kind(sent), Some(ErrorKind::PermissionDenied));
+}
