@@ -218,6 +218,17 @@ impl Link {
     }
 }
 
+/// The latest handoff of a ticket: its newest `Held` history entry, with the
+/// holder before it (TKT-094).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastHeld {
+    /// Absent when the ticket was opened to its first holder.
+    pub from: Option<Party>,
+    pub to: Party,
+    pub how: Arrival,
+    pub at: u64,
+}
+
 /// A ticket (TKT-001).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
@@ -243,6 +254,10 @@ pub struct Ticket {
     /// Each agent that has held the ticket, and its conversation for it
     /// (TKT-020).
     pub conversations: BTreeMap<String, Id>,
+    /// Its latest handoff; absent only on tickets written before it was
+    /// recorded.
+    #[serde(default)]
+    pub last_held: Option<LastHeld>,
     pub opened_at: u64,
     /// When the ticket took its current status; for a Ready ticket, when it
     /// became ready (AGT-040).
@@ -448,6 +463,14 @@ pub struct TicketSummary {
     pub waiting: Option<WaitingOn>,
     pub status_since: u64,
     pub revision: u64,
+    /// Every ticket opened before this was recorded was the user's.
+    #[serde(default = "user_requested")]
+    pub requester: Requester,
+    #[serde(default)]
+    pub last_held: Option<LastHeld>,
+}
+fn user_requested() -> Requester {
+    Requester::User
 }
 impl TicketSummary {
     pub fn of(ticket: &Ticket, number: u64) -> Self {
@@ -467,6 +490,8 @@ impl TicketSummary {
             waiting: ticket.waiting.clone(),
             status_since: ticket.status_since,
             revision: ticket.revision,
+            requester: ticket.requester.clone(),
+            last_held: ticket.last_held.clone(),
         }
     }
 }
@@ -638,6 +663,7 @@ mod tests {
             depends_on: BTreeSet::new(),
             links: vec![],
             conversations,
+            last_held: None,
             opened_at: 10,
             status_since: 10,
             revision: 3,
