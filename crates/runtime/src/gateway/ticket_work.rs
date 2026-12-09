@@ -17,8 +17,8 @@ use crate::{
 use a206_core::{
     EventKind, Id, RunState, Thread,
     tickets::{
-        Actor, Arrival, MAX_COMMENT, MAX_DEPTH, Party, Requester, Ticket, TicketEntry, TicketEvent,
-        TicketKind, TicketStatus, WaitingOn,
+        Actor, Arrival, Link, MAX_COMMENT, MAX_DEPTH, Party, Requester, Ticket, TicketEntry,
+        TicketEvent, TicketKind, TicketStatus, WaitingOn,
     },
 };
 use std::time::Duration;
@@ -513,16 +513,22 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
     if !ticket.links.is_empty() {
         content.push_str("\n## Links\n");
         // Whole links only, while they leave room for the history: a
-        // link cut short names something else.
+        // link cut short names something else. Work items come first, as
+        // the agent records its progress there (TKT-102); one that does
+        // not fit leaves its room to shorter ones after it.
         let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);
-        let mut left = ticket.links.len();
-        for link in &ticket.links {
+        let mut left = 0;
+        let (items, others): (Vec<_>, Vec<_>) = ticket
+            .links
+            .iter()
+            .partition(|link| matches!(link, Link::WorkItem(_)));
+        for link in items.into_iter().chain(others) {
             let line = format!("- {}\n", link.target());
             if content.len() + line.len() > room {
-                break;
+                left += 1;
+                continue;
             }
             content.push_str(&line);
-            left -= 1;
         }
         if left > 0 {
             content.push_str(&format!("- ({left} more links are not shown here.)\n"));

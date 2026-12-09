@@ -366,12 +366,18 @@ async fn the_largest_ticket_still_fits_in_its_brief() {
     draft.links = (0..tickets::MAX_LINKS)
         .map(|_| tickets::Link::Url(format!("https://{}", "l".repeat(tickets::MAX_LINK - 8))))
         .collect();
+    // A work item after links that do not fit is still listed.
+    let item = format!("W-{}", nonce());
+    *draft.links.last_mut().unwrap() = tickets::Link::WorkItem(item.clone());
     let ticket = desk.ticket(draft).await;
     let mut started = desk.work().await;
     let run = started.remove(0);
     // The brief was sent, not refused for its size.
     let opened = next_request(&mut requests).await;
-    assert!(opened.body.to_string().contains(&ticket.ticket.key));
+    let sent = opened.body.to_string();
+    assert!(sent.contains(&ticket.ticket.key));
+    assert!(sent.contains(&item));
+    assert!(sent.contains("more links are not shown"));
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     let now = desk.get(ticket.ticket.id).await;
