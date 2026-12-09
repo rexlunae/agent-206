@@ -29,7 +29,7 @@ structure:
 | Authority | 14 | 8 | 17 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 27 | 9 | 5 | 0 |
+| Integrations | 28 | 8 | 5 | 0 |
 
 ## Restructuring
 
@@ -249,7 +249,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-011, INT-012 | Conforms | Not tested against real vendor runtimes |
 | INT-013 | Missing | |
 | INT-014 – INT-016 | Conforms | Mock agent in the real sandbox; not tested with vendor releases or real sign-ins |
-| INT-017 | Partial | Text only, final reply; no streaming, tool activity or approvals |
+| INT-017 | Conforms | Streams replies, thoughts and tool calls; approvals become permission requests bound to the call's digest; images and text resources accepted; agents' questions are answered in the app |
 | INT-020 – INT-023 | Conforms | |
 | INT-030 | Conforms | |
 | INT-031 | Missing | |
