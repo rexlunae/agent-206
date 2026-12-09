@@ -89,6 +89,39 @@ saves.
 In the desktop app, the conversation details' backend picker lists each
 configured agent by name.
 
+## Use Agent 206 from an editor
+
+The other direction: an ACP client such as Zed drives one Agent 206
+conversation, with Agent 206 as the ACP agent.
+
+```sh
+agent206 acp "$THREAD_ID"
+```
+
+Configure your editor to start that command as a custom ACP agent. The
+conversation must exist already; the editor gets that one conversation and
+nothing else. Its mode, model or backend, project and grants apply as they
+would in the app.
+
+- Each prompt becomes a message in the conversation. Text, images and
+  embedded text resources (an open file, for example) are accepted; linked
+  resources are named in the message as links. Audio and binary resources are
+  refused.
+- The reply streams into the editor as it grows: reasoning as thoughts, then
+  the reply. Activity of an outside coding backend shows as thoughts too.
+- Each tool call appears as an ACP tool call with its kind, arguments, status
+  and (bounded) result.
+- A call that waits for approval is put to the editor as a permission request
+  with Allow and Deny. The answer goes back with the call's digest, so it
+  decides only that exact call. Dismissing the request denies the call. The
+  same approval can also be answered in the app.
+- Cancelling in the editor cancels the run.
+- The editor cannot install MCP servers, and Agent 206 asks it for no files or
+  terminals.
+
+Questions an agent asks the user (not approvals) wait for an answer in the
+app; ACP has no request for them.
+
 ## Terms of use
 
 Each vendor's terms decide what a third-party client may do with their agent.

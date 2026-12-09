@@ -1409,6 +1409,14 @@ pub enum Command {
     CancelRun {
         thread: Id,
     },
+    /// Cancel `thread`'s run only if `message` started it: a client that
+    /// sent the message stops its own run, never one the conversation
+    /// started later. Steering messages do not change which message
+    /// started a run.
+    CancelRunOf {
+        thread: Id,
+        message: Id,
+    },
     /// Messages in any conversation containing every term of `query`,
     /// newest first; see [`search::search`].
     SearchMessages {
@@ -1815,6 +1823,7 @@ impl Command {
             Self::StageImage { .. } => "stage_image",
             Self::ReadImage { .. } => "read_image",
             Self::CancelRun { .. } => "cancel_run",
+            Self::CancelRunOf { .. } => "cancel_run_of",
             Self::SearchMessages { .. } => "search_messages",
             Self::Activity { .. } => "activity",
             Self::CompactThread { .. } => "compact_thread",
