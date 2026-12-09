@@ -21,7 +21,11 @@ impl Tasks {
         try_use_context::<Self>()
     }
     pub(crate) fn open(mut self, task: Task) {
-        self.0.set(Some(task));
+        if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+            overlays.open_task(task);
+        } else {
+            self.0.set(Some(task));
+        }
     }
 }
 

@@ -235,7 +235,7 @@ struct Page {
 fn Root() -> Element {
     let page = use_context::<Page>();
     // As in `App`: the shell reads the appearance dialog's open state.
-    crate::appearance_navigation::use_navigation();
+    crate::overlays::use_navigation();
     let choice = use_signal(|| ThemeChoice::from_design(page.design));
     use_context_provider(|| choice);
     rsx! {
