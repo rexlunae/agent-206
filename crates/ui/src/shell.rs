@@ -16,6 +16,7 @@ use fc_dioxus::prelude::*;
 mod page;
 mod sidebar;
 pub(crate) use page::{PageColumn, PageFrame, View};
+pub(crate) use sidebar::NavWidths;
 use sidebar::Sidebar;
 
 /// The shell's [`State`], provided to every page, starting from a test's
@@ -121,6 +122,9 @@ pub(crate) fn Shell() -> Element {
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     use_context_provider(|| crate::tasks::Tasks(Signal::new(None)));
+    // Here, not in the sidebar, so each width outlives the sidebar while
+    // setup hides it, and the menu bar can fold it too.
+    use_context_provider(NavWidths::new);
     let route = use_route::<Route>();
     use_context::<conversation::Details>().use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
@@ -141,21 +145,36 @@ pub(crate) fn Shell() -> Element {
             appearance.set(false);
         }
     });
+    let mut frame = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    // A menu item that changes the page can take the focused control away
+    // with the page it leaves, which leaves later keys with the document
+    // instead of this frame; it asks for focus back, given once drawn.
+    let crate::menu::FrameFocus(mut refocus) =
+        use_context_provider(|| crate::menu::FrameFocus(Signal::new(false)));
+    use_effect(move || {
+        if refocus() {
+            refocus.set(false);
+            if let Some(frame) = frame.peek().clone() {
+                spawn(focus_frame(frame));
+            }
+        }
+    });
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
         AppFrame { class: "a206-shell", tabindex: "-1",
-            onmounted: move |mounted: MountedEvent| async move {
-                match mounted.data().set_focus(true).await {
-                    Ok(()) => {}
-                    // The terminal renderer has no element focus; there the
-                    // shortcut reaches the shell once the user focuses anything.
-                    Err(MountedError::NotSupported) => {}
-                    Err(error) => {
-                        tracing::warn!(error = &error as &dyn std::error::Error, "could not focus the workspace for keyboard shortcuts");
-                    }
-                }
+            onmounted: move |mounted: MountedEvent| {
+                frame.set(Some(mounted.data()));
+                focus_frame(mounted.data())
             },
             onkeydown: move |event: KeyboardEvent| {
+                if let Some(command) = crate::menu::shortcut(&event) {
+                    event.prevent_default();
+                    // A held key runs its item once, as a menu does.
+                    if !event.is_auto_repeating() {
+                        crate::menu::run(command);
+                    }
+                    return;
+                }
                 if navigable && palette::opens(&event) {
                     event.prevent_default();
                     if can_open_palette(appearance_page, *state.appearance.peek()) {
@@ -163,6 +182,7 @@ pub(crate) fn Shell() -> Element {
                     }
                 }
             },
+            crate::menu::MenuBar {}
             if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { crate::tasks::TaskDialog {} }
@@ -177,7 +197,23 @@ pub(crate) fn Shell() -> Element {
     }
 }
 
-fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
+/// Focuses the workspace frame, so keyboard shortcuts reach its handler.
+async fn focus_frame(frame: std::rc::Rc<MountedData>) {
+    match frame.set_focus(true).await {
+        Ok(()) => {}
+        // The terminal renderer has no element focus; there the
+        // shortcut reaches the shell once the user focuses anything.
+        Err(MountedError::NotSupported) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not focus the workspace for keyboard shortcuts"
+            );
+        }
+    }
+}
+
+pub(crate) fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
     !appearance_open && !appearance_page
 }
 

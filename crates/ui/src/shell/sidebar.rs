@@ -35,6 +35,36 @@ fn counts(snapshot: &Snapshot) -> Counts {
     }
 }
 
+/// The main menu's two widths: on ordinary pages, and beside an area that
+/// brings a list of its own. Each is remembered on its own.
+#[derive(Clone, Copy)]
+pub(crate) struct NavWidths {
+    wide: Signal<bool>,
+    beside_a_list: Signal<bool>,
+}
+
+impl NavWidths {
+    pub(crate) fn new() -> Self {
+        Self {
+            wide: Signal::new(true),
+            beside_a_list: Signal::new(false),
+        }
+    }
+    /// Whether the menu is open out on `route`, as a signal the toggle sets.
+    fn on(self, route: &Route) -> Signal<bool> {
+        if route.brings_a_list() {
+            self.beside_a_list
+        } else {
+            self.wide
+        }
+    }
+    /// Folds the menu shown on `route` to its rail, or opens it out.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn toggle(self, route: &Route) {
+        self.on(route).toggle();
+    }
+}
+
 /// The main menu. Beside an area that brings a list of its own, Chat and
 /// Settings, it starts as its icon rail, so that list is the only wide
 /// column on the left; everywhere else it starts wide. The toggle changes
@@ -46,13 +76,7 @@ pub(super) fn Sidebar() -> Element {
     let counts = use_snapshot(counts);
     let Counts { waiting, running } = *counts.read();
     let connected = (state.connected)();
-    let wide = use_signal(|| true);
-    let beside_a_list = use_signal(|| false);
-    let mut expanded = if route.brings_a_list() {
-        beside_a_list
-    } else {
-        wide
-    };
+    let mut expanded = use_context::<NavWidths>().on(&route);
     let on_gateway = route == (Route::Gateway {});
     rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
         expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),

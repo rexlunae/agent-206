@@ -833,7 +833,9 @@ mod native {
                 #[cfg(feature = "desktop")]
                 {
                     a206_ui::configure(root, args.remote);
-                    dioxus::launch(a206_ui::App);
+                    dioxus::LaunchBuilder::desktop()
+                        .with_cfg(a206_ui::desktop_config())
+                        .launch(a206_ui::App);
                     Ok(())
                 }
                 #[cfg(not(feature = "desktop"))]

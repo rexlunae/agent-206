@@ -85,20 +85,19 @@ The sidebar is a fixed list of areas grouped as the specification models the
 product: Home, Chat and Inbox; Work (Projects, Work board, Running, Activity);
 Agents (Agents, Schedules); Library (Extensions, Memory, Files & git,
 Downloads); and, at its foot, one Settings entry and the gateway's connection
-state in color (green while it answers), which opens the Gateway page. It lists
+state in color (green while it answers), which opens Settings at its Gateway page. It lists
 no conversations, so it never grows, and it collapses to an icon rail, which is
 how it starts beside the Chat and Settings areas' own lists; each of the two
 widths is remembered. In a window narrower than about 36rem it starts as the rail
 on every page, and expanding it lays it over the page as a drawer with a dimmed
 scrim; a chosen link, Escape, Tab out of it or a click on the scrim closes it
-(fc-dioxus browser tests; tried in a web build at 390px). New chat and Search are above the conversation list, whose rows are one line each with a state badge. There is no application-wide top bar or status bar: each view has
+(fc-dioxus browser tests; tried in a web build at 390px). New chat and Search are above the conversation list, whose rows are one line each with a state badge. The desktop app's system menu bar (`ui/src/menu.rs`) follows each platform's conventions: on macOS an Agent 206 menu (About, Settings, Appearance, Services, Hide, Quit), then File (New Chat, Import Settings, Close Window), Edit (the system's editing items, Search Messages), View (Command Palette, Toggle Sidebar, Full Screen), Go (every sidebar page in its groups, Home/Chat/Inbox on ⌘1-3, and a Settings submenu with every Settings page), Window and Help (Get Started); on Windows and Linux File holds Settings and Quit, View holds Appearance and Help holds About. Its model is unit-tested (every sidebar and Settings page is reachable, shortcuts are unique and accepted by the system); they were tried in a Linux desktop build (the menus show, File > Quit and Help > Get Started run), not yet on macOS. There is no application-wide top bar or status bar: each view has
 one header, tinted with the theme's accent, with its icon, its name and its own
 actions; there are no browser-style Back/Forward buttons. Home opens with the
 theme's feature surface (a summary, New chat, Continue setup, Open a project). Settings is an area
-of its own: a pane lists its pages (General; Connections, Messengers and Joshua;
-Commands & git and Security) beside the one that is open, and the sidebar marks
-Settings as the current section. Gateway opens from the sidebar's footer and from
-General. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
+of its own: a pane lists its pages (General; Gateway, Connections, Messengers and
+Joshua; Commands & git and Security) beside the one that is open, and the sidebar
+marks Settings as the current section. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
 own with a tab each for profiles, teams and mode prompts. Pages list what exists;
 adding to a list (a provider, a search service, a program directory, a git
 credential) is a form in a dialog, and the provider library opens in one.
