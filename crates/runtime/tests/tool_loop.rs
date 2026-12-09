@@ -3633,6 +3633,54 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     assert_eq!(modeled.model.as_ref(), Some(&rig.model));
     assert!(modeled.grant.models.contains(&rig.model));
 
+    // Disabling the agent stops its existing conversations from starting
+    // runs, compaction included; enabling it again lets them run (AGT-007).
+    let agents = &rig;
+    let toggle = |disabled| async move {
+        let Reply::Agent(now) = agents
+            .run(Command::Agent {
+                id: "modeled".into(),
+            })
+            .await
+        else {
+            panic!("agent lookup failed");
+        };
+        let mut changed = now.definition.clone();
+        changed.disabled = disabled;
+        let saved = agents
+            .run(Command::SaveAgent {
+                draft: changed,
+                expected_digest: Some(now.digest),
+            })
+            .await;
+        assert_eq!(saved, Reply::Ok);
+    };
+    toggle(true).await;
+    let sent = rig
+        .run(Command::Send {
+            thread: modeled.id,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        })
+        .await;
+    match sent {
+        Reply::Error(report) => {
+            assert_eq!(report.kind, ErrorKind::PermissionDenied);
+            assert!(report.message.contains("disabled"), "{report:?}");
+        }
+        other => panic!("a disabled agent's conversation ran: {other:?}"),
+    }
+    let compacted = rig.run(Command::CompactThread { thread: modeled.id }).await;
+    assert_eq!(kind(compacted), Some(ErrorKind::PermissionDenied));
+    toggle(false).await;
+    // Past the agent check: refused only for having nothing to summarize.
+    let compacted = rig.run(Command::CompactThread { thread: modeled.id }).await;
+    assert!(
+        !matches!(&compacted, Reply::Error(r) if r.kind == ErrorKind::PermissionDenied),
+        "{compacted:?}"
+    );
+
     // Its authority is the staffing's: the conversation cannot widen it.
     let permit = rig
         .run(Command::SetToolPermission {
