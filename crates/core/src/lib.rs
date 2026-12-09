@@ -1992,6 +1992,10 @@ pub struct GatewayInfo {
     /// `None` when reported by an older gateway.
     #[serde(default)]
     pub build: Option<String>,
+    /// In-flight background turns and outbound deliveries (scheduled jobs and
+    /// messenger replies) that a graceful restart must wait for.
+    #[serde(default)]
+    pub active_background: usize,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,
@@ -1999,9 +2003,11 @@ impl GatewayInfo {
     pub fn is_outdated(&self, client_build: &str) -> bool {
         self.build.as_deref() != Some(client_build)
     }
-    /// Number of active background runs and downloads in flight.
+    /// Number of active background runs, downloads, and deliveries in flight.
     pub fn active_work(&self) -> usize {
-        self.active_runs.saturating_add(self.active_downloads)
+        self.active_runs
+            .saturating_add(self.active_downloads)
+            .saturating_add(self.active_background)
     }
 }
 

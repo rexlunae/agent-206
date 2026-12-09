@@ -272,8 +272,10 @@ fn Notices() -> Element {
     }
 }
 
-pub(crate) fn active_work_label(runs: usize, downloads: usize) -> String {
+pub(crate) fn active_work_label(runs: usize, downloads: usize, background: usize) -> String {
     match (runs, downloads) {
+        (0, 0) if background == 1 => "1 background delivery".into(),
+        (0, 0) if background > 1 => format!("{background} background deliveries"),
         (0, 0) => String::new(),
         (1, 0) => "1 agent run".into(),
         (r, 0) => format!("{r} agent runs"),
@@ -328,7 +330,11 @@ fn GatewayNoticeView(
     };
 
     let active = info.active_work();
-    let work = active_work_label(info.active_runs, info.active_downloads);
+    let work = active_work_label(
+        info.active_runs,
+        info.active_downloads,
+        info.active_background,
+    );
     let draining = report.pending_restart || info.accepting_work == Some(false);
     let availability = Availability::enabled_when(busy.is_none());
 
@@ -511,6 +517,7 @@ mod palette_shortcut_tests {
             vault_paired: Some(true),
             tool_defaults: true,
             build: build.map(str::to_owned),
+            active_background: 0,
         }
     }
 

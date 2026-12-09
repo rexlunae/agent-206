@@ -588,6 +588,7 @@ mod tests {
     fn info(
         active_runs: usize,
         active_downloads: usize,
+        active_background: usize,
         accepting_work: Option<bool>,
     ) -> GatewayInfo {
         GatewayInfo {
@@ -602,29 +603,34 @@ mod tests {
             vault_paired: Some(true),
             tool_defaults: true,
             build: Some(a206_core::BUILD_ID.into()),
+            active_background,
         }
     }
 
     #[test]
     fn drain_poll_waits_while_busy_restarts_when_idle_and_aborts_if_resumed() {
         assert_eq!(
-            drain_poll_decision(&info(1, 0, Some(false))),
+            drain_poll_decision(&info(1, 0, 0, Some(false))),
             DrainPoll::Continue
         );
         assert_eq!(
-            drain_poll_decision(&info(0, 2, Some(false))),
+            drain_poll_decision(&info(0, 2, 0, Some(false))),
             DrainPoll::Continue
         );
         assert_eq!(
-            drain_poll_decision(&info(0, 0, Some(false))),
+            drain_poll_decision(&info(0, 0, 1, Some(false))),
+            DrainPoll::Continue
+        );
+        assert_eq!(
+            drain_poll_decision(&info(0, 0, 0, Some(false))),
             DrainPoll::Ready
         );
         assert_eq!(
-            drain_poll_decision(&info(0, 0, Some(true))),
+            drain_poll_decision(&info(0, 0, 0, Some(true))),
             DrainPoll::Aborted
         );
         assert_eq!(
-            drain_poll_decision(&info(1, 0, Some(true))),
+            drain_poll_decision(&info(1, 0, 0, Some(true))),
             DrainPoll::Aborted
         );
     }

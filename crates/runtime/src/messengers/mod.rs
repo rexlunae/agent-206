@@ -484,7 +484,25 @@ impl Adapter {
 /// What a messenger needs from the gateway and the run engine. The gateway
 /// implements it with its ordinary thread commands, so a chat turn is the
 /// same operation as a turn typed into the app.
+/// Opaque RAII guard held for the entire duration of a messenger turn
+/// (model run plus outbound reply delivery) so graceful drain waits for it.
+pub struct TurnGuard(#[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>);
+impl TurnGuard {
+    pub fn new<T: Send + 'static>(inner: T) -> Self {
+        Self(Some(Box::new(inner)))
+    }
+    pub fn noop() -> Self {
+        Self(None)
+    }
+}
+
 pub trait Host: Clone + Send + Sync + 'static {
+    /// Admit a messenger turn (model run plus outbound reply delivery) for
+    /// graceful-drain tracking. Returns `Ok(None)` when the gateway is
+    /// draining and must not start new turns.
+    fn begin_turn(&self) -> Result<Option<TurnGuard>> {
+        Ok(Some(TurnGuard::noop()))
+    }
     /// The profile directory, where the vault broker listens.
     fn root(&self) -> PathBuf;
     /// The current broker pairing, if the vault is unlocked and paired.
@@ -879,13 +897,25 @@ async fn session<H: Host>(
         // The service accepted the cursor once it delivered a whole batch
         // after it; Matrix first hands over pending invitations alone.
         position.restored &= !batch.complete;
+        let mut drained = false;
         for (key, event) in batch.events {
+            let Some(_turn) = host.begin_turn()? else {
+                // Gateway is draining: leave unhandled events and the cursor
+                // untouched so they can be processed after restart or CancelDrain.
+                drained = true;
+                break;
+            };
             if position.handled.insert(key) {
                 // Saved before handling starts, so a restart during the turn
-                // never answers this event again.
+                // never answers this event again. `_turn` stays alive through
+                // outbound reply delivery in `deliver`.
                 save(host, config, position);
                 deliver(host, config, adapter, event).await?;
             }
+        }
+        if drained {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
         }
         if batch.complete && (position.next != batch.next || !position.handled.is_empty()) {
             position.next = batch.next;

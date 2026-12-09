@@ -236,6 +236,12 @@ impl Gateway {
 }
 
 impl Host for Gateway {
+    fn begin_turn(&self) -> Result<Option<crate::messengers::TurnGuard>, MessengerError> {
+        let conversation = |e: GatewayError| MessengerError::Conversation(Box::new(e));
+        self.begin_background_work()
+            .map(|guard| guard.map(crate::messengers::TurnGuard::new))
+            .map_err(conversation)
+    }
     fn root(&self) -> std::path::PathBuf {
         match self.lock() {
             Ok(store) => store.root.clone(),
