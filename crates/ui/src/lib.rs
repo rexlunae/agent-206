@@ -73,7 +73,7 @@ pub use client::configure;
 pub(crate) use client::request;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use client::{PROFILE, SETUP_ERROR, TARGET, connect};
-pub(crate) use client::{Saving, call, control_gateway, dispatch, refresh, submit};
+pub(crate) use client::{Saving, call, control_gateway, dispatch, refresh, send_from, submit};
 use fc_dioxus::prelude::*;
 use route::Route;
 pub(crate) use shell::{PageColumn, PageFrame, Shell, View};
