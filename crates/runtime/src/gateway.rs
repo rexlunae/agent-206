@@ -2162,10 +2162,11 @@ impl Gateway {
                 draft,
                 expected_digest,
             } => {
-                if expected_digest.is_none() {
-                    self.check_reused_agent_id(&draft.id).await?;
-                }
-                self.save_agent(draft, expected_digest)?;
+                let checked = match expected_digest {
+                    None => self.check_reused_agent_id(&draft.id).await?,
+                    Some(_) => None,
+                };
+                self.save_agent(draft, expected_digest, checked)?;
                 Ok(Reply::Ok)
             }
             Command::DeleteAgent {

@@ -227,7 +227,8 @@ pub fn delete(dir: &Path, id: &str, expected_digest: &str) -> Result<(), AgentEr
         Some(source) if source.digest == expected_digest => {}
         _ => return Err(ProfileError::Conflict.into()),
     }
-    agent_profiles::set_mark(dir, id, RETIRED, true)?;
+    let token = uuid::Uuid::new_v4().to_string();
+    agent_profiles::set_mark(dir, id, RETIRED, Some(&token))?;
     Ok(agent_profiles::remove_file(
         dir,
         id,
@@ -236,17 +237,18 @@ pub fn delete(dir: &Path, id: &str, expected_digest: &str) -> Result<(), AgentEr
     )?)
 }
 
-/// Whether an agent with id `id` was deleted and no agent has been created
-/// with it since. The vault may still name a deleted agent: the user's
-/// access lists and leases are the user's to change, so deleting an agent
-/// does not touch them.
-pub fn retired(dir: &Path, id: &str) -> Result<bool, AgentError> {
-    Ok(agent_profiles::marked(dir, id, RETIRED)?)
+/// If an agent with id `id` was deleted and no agent has been created with
+/// it since, the token of that deletion: each deletion writes a new one, so
+/// a check made against one deletion is not taken for a later one. The
+/// vault may still name a deleted agent: the user's access lists and leases
+/// are the user's to change, so deleting an agent does not touch them.
+pub fn retired(dir: &Path, id: &str) -> Result<Option<String>, AgentError> {
+    Ok(agent_profiles::mark(dir, id, RETIRED)?)
 }
 
 /// Clear `id`'s retired mark, once an agent has been created with it.
 pub fn unretire(dir: &Path, id: &str) -> Result<(), AgentError> {
-    Ok(agent_profiles::set_mark(dir, id, RETIRED, false)?)
+    Ok(agent_profiles::set_mark(dir, id, RETIRED, None)?)
 }
 
 /// `names` checked as `field`: at most `limit`, none repeated, each passing
