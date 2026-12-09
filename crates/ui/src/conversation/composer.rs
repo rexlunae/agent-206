@@ -72,7 +72,8 @@ pub(super) fn Composer(
     let switching = use_signal(|| None::<model_selector::Switch>);
     let switched =
         model_selector::switched_to(switching.read().as_ref(), id, thread.model.as_ref()).is_some();
-    let has_model = thread.model.is_some() && !switched;
+    // An ACP agent runs on its own model choice.
+    let has_model = (thread.model.is_some() && !switched) || thread.backend == CodingBackend::Acp;
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {
@@ -169,7 +170,11 @@ pub(super) fn Composer(
         }
     });
     // Whether the conversation's model takes images, as its catalog lists it.
+    // An ACP agent picks its own model, so no catalog entry speaks for it.
     let image_input = crate::use_thread_with(id, |thread, snapshot| {
+        if thread.backend == CodingBackend::Acp {
+            return None;
+        }
         Selected::of(snapshot, thread)
             .model
             .and_then(|m| m.image_input)
@@ -303,6 +308,9 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
     // An unset effort shows as the "Auto effort" choice.
     let effort_value = crate::use_thread(id, |t| t.effort.clone().unwrap_or_default());
     let efforts = crate::use_thread_with(id, |thread, snapshot| {
+        if thread.backend == CodingBackend::Acp {
+            return Vec::new();
+        }
         Selected::of(snapshot, thread)
             .model
             .map(|m| m.reasoning_efforts.clone())
@@ -324,7 +332,10 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
             options: a206_core::Mode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label())).collect(),
             onchange: move |value: String| { if let Some(mode) = a206_core::Mode::ALL.into_iter().find(|m| m.label() == value) { dispatch(state, Command::ConfigureThread { id, mode, model: selected_model.clone(), subagent_models: allowed_for_mode.clone() }); } }
         }
-        model_selector::ModelSelector { id, model: thread.model.clone(), availability: availability.clone(), switching }
+        // An ACP agent uses its own model under the vendor's sign-in.
+        if thread.backend != CodingBackend::Acp {
+            model_selector::ModelSelector { id, model: thread.model.clone(), availability: availability.clone(), switching }
+        }
         if !effort_options.is_empty() {
             Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
                 options: effort_options, placeholder: "Reasoning effort", title: "Reasoning effort", availability,

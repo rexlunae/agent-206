@@ -277,6 +277,20 @@ impl ImageData {
     ) -> Result<Self, crate::images::ImageError> {
         Self::read(images, std::iter::once(message), info)
     }
+    /// The images of `message`, for an agent that reports for itself
+    /// whether it accepts them.
+    pub fn load_any(
+        images: &crate::images::Images,
+        message: &Message,
+    ) -> Result<Self, crate::images::ImageError> {
+        let mut data = BTreeMap::new();
+        for image in &message.images {
+            if !data.contains_key(&image.digest) {
+                data.insert(image.digest.clone(), images.read(image)?);
+            }
+        }
+        Ok(Self(data, Absent::Size))
+    }
     fn read<'a>(
         images: &crate::images::Images,
         messages: impl Iterator<Item = &'a Message>,

@@ -92,6 +92,7 @@ mod confined {
                 // Only this file is executable, never its directory.
                 root: &executable,
                 scratch: &root,
+                home: None,
                 control: &control,
                 workspace: source.map(|path| (path, false)),
                 execute: false,

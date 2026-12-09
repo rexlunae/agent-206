@@ -56,7 +56,10 @@ different regions must not be treated as interchangeable.
 
 Provider account configuration is separate from the agent engine. Agent 206 is the
 default engine. Optional Codex and Claude Agent engines run as external processes;
-they are not downloaded, updated or bundled by this version.
+they are not downloaded, updated or bundled by this version. Other agents, such as
+Claude Code, Codex, Gemini CLI, Antigravity, Copilot CLI and Cline, can run under
+their vendor's own sign-in instead of an Agent 206 provider: see
+[acp-agents.md](acp-agents.md), which also summarizes each vendor's terms.
 
 ## Runtime configuration
 

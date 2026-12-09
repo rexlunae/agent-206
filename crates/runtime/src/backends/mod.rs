@@ -1,9 +1,16 @@
 //! External agent runtimes never inherit ambient configuration or credentials.
+//! Codex and Claude Agent run on an Agent 206 provider through the credential
+//! proxy; an ACP agent runs under its vendor's own sign-in, which it keeps in
+//! a private profile that Agent 206 never reads.
+mod acp;
 mod claude;
 mod codex;
 mod isolation;
+mod login;
+pub use login::login;
 pub(crate) mod proxy;
 mod rpc;
+pub(crate) mod vendor_proxy;
 use crate::error::check;
 use a206_core::*;
 use std::path::Path;
@@ -16,7 +23,7 @@ pub enum BackendError {
     Native,
     #[error("backend paths must be absolute and contain no control characters")]
     Path,
-    #[error("Claude Agent needs a JavaScript ACP adapter entry point; Codex does not")]
+    #[error("Claude Agent needs a JavaScript ACP adapter entry point; Codex takes none")]
     Adapter,
     #[error("wrong coding backend configuration")]
     WrongBackend,
@@ -56,6 +63,8 @@ pub enum BackendError {
     Unsupported,
     #[error("could not start isolated backend")]
     Spawn(#[source] std::io::Error),
+    #[error("could not give the sign-in program a terminal")]
+    Terminal(#[source] std::io::Error),
     #[error("could not locate this executable to run the sandbox helper")]
     Helper(#[source] std::io::Error),
     #[error("could not prepare the backend's OS isolation")]
@@ -81,13 +90,28 @@ pub enum BackendError {
     #[error("Codex rejected {method}")]
     Rejected { method: &'static str },
     #[error("{backend} did not complete this turn; inspect the backend activity")]
-    Incomplete { backend: &'static str },
+    Incomplete { backend: String },
     #[error("{backend} completed without a text response")]
-    Empty { backend: &'static str },
+    Empty { backend: String },
     #[error("backend message exceeds the conversation limit")]
     MessageTooLarge,
-    #[error("Claude Agent ACP session failed")]
-    Acp(#[source] agent_client_protocol::Error),
+    #[error("{agent} ACP session failed")]
+    Acp {
+        agent: String,
+        // Boxed: the protocol error is large beside every other variant.
+        #[source]
+        source: Box<agent_client_protocol::Error>,
+    },
+    #[error(
+        "{agent} is not signed in; run `agent206 backend login` for it on the gateway's computer"
+    )]
+    SignInRequired { agent: String },
+    #[error("an ACP agent runs on your own sign-in, so a messenger conversation cannot use it")]
+    SharedSignIn,
+    #[error("ACP agent configuration is invalid")]
+    Agent(#[from] AcpAgentError),
+    #[error("ACP agent {0:?} is not configured")]
+    UnknownAgent(String),
     #[error("coding backend exceeded its ten-minute run limit")]
     Timeout(#[source] tokio::time::error::Elapsed),
     #[error("coding backend cancelled")]
@@ -119,6 +143,7 @@ impl crate::error::Classified for BackendError {
             Self::Programs(error) => return crate::error::classify(error),
             Self::Helper(_) => ErrorKind::Internal,
             Self::Setup(_)
+            | Self::Terminal(_)
             | Self::Configuration(_)
             | Self::ProcessId
             | Self::Proxy(_)
@@ -129,7 +154,10 @@ impl crate::error::Classified for BackendError {
             | Self::Json(_)
             | Self::Malformed(_)
             | Self::Rejected { .. }
-            | Self::Acp(_) => ErrorKind::Protocol,
+            | Self::Acp { .. } => ErrorKind::Protocol,
+            Self::SignInRequired { .. } => ErrorKind::Unavailable,
+            Self::Agent(_) | Self::UnknownAgent(_) => ErrorKind::InvalidRequest,
+            Self::SharedSignIn => ErrorKind::PermissionDenied,
             Self::Incomplete { .. } | Self::Empty { .. } | Self::MessageTooLarge => {
                 ErrorKind::Provider
             }
@@ -171,11 +199,55 @@ pub fn validate_config(config: &BackendConfig) -> Result<()> {
             BackendError::Path,
         )?;
     }
+    // Claude Agent runs its adapter's entry script with Node; an ACP agent
+    // may name one for its executable to run, so an npm agent starts from
+    // the Node in its installation rather than a `#!/usr/bin/env` launcher,
+    // which the sandbox cannot run without command access.
     check(
-        (config.kind == CodingBackend::ClaudeAgent) == config.adapter_script.is_some(),
+        match config.kind {
+            CodingBackend::ClaudeAgent => config.adapter_script.is_some(),
+            CodingBackend::Acp => true,
+            _ => config.adapter_script.is_none(),
+        },
         BackendError::Adapter,
     )?;
+    match (&config.agent, config.kind) {
+        (Some(agent), CodingBackend::Acp) => agent.validate()?,
+        (None, CodingBackend::Acp) | (Some(_), _) => return Err(BackendError::WrongBackend),
+        (None, _) => {}
+    }
     Ok(())
+}
+/// The configuration a thread runs on an ACP agent with, checked.
+pub fn validate_acp_selection<'a>(
+    backends: &'a [BackendConfig],
+    thread: &Thread,
+) -> Result<&'a BackendConfig> {
+    check(
+        thread.backend == CodingBackend::Acp,
+        BackendError::WrongBackend,
+    )?;
+    let agent = thread.acp_agent.as_deref().unwrap_or_default();
+    let backend = backends
+        .iter()
+        .find(|backend| backend.serves(CodingBackend::Acp, Some(agent)))
+        .ok_or_else(|| BackendError::UnknownAgent(agent.to_owned()))?;
+    validate_config(backend)?;
+    check(thread.parent.is_none(), BackendError::Delegation)?;
+    // A sign-in serves only its owner, never the people in a chat.
+    check(thread.chat.is_none(), BackendError::SharedSignIn)?;
+    Ok(backend)
+}
+/// Where the ACP agent `agent` keeps its own sign-in and settings: beside
+/// the gateway's state directory, never inside it, since every sandbox
+/// hides that.
+pub fn acp_profile(state_root: &Path, agent: &str) -> std::path::PathBuf {
+    let mut name = state_root
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| "agent206".into());
+    name.push("-acp-agents");
+    state_root.with_file_name(name).join(agent)
 }
 pub fn validate_selection(
     config: &ProviderConfig,
@@ -189,18 +261,26 @@ pub fn validate_selection(
         match thread.backend {
             CodingBackend::Codex => config.api == ProviderApi::OpenAi,
             CodingBackend::ClaudeAgent => config.api == ProviderApi::Anthropic,
-            CodingBackend::Native => false,
+            CodingBackend::Native | CodingBackend::Acp => false,
         },
         BackendError::Protocol,
     )?;
     check(thread.parent.is_none(), BackendError::Delegation)?;
     Ok(())
 }
-pub struct Run<'a> {
+/// The Agent 206 provider and model a proxied backend runs on.
+pub struct Selection<'a> {
     pub config: &'a ProviderConfig,
+    pub info: &'a ModelInfo,
+    /// Counts the model requests the backend sent to the provider.
+    pub dispatched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+pub struct Run<'a> {
+    /// The provider and model, for Codex and Claude Agent; `None` for an ACP
+    /// agent, which uses its own sign-in and its own model choice.
+    pub selection: Option<Selection<'a>>,
     pub thread: &'a Thread,
     pub prompt: &'a str,
-    pub info: &'a ModelInfo,
     /// The bytes of the images the thread's history holds, from
     /// [`crate::provider::ImageData::load`].
     pub images: &'a crate::provider::ImageData,
@@ -211,15 +291,12 @@ pub struct Run<'a> {
     pub programs: &'a [std::path::PathBuf],
     pub progress: mpsc::Sender<Progress>,
     pub cancel: tokio_util::sync::CancellationToken,
-    /// Counts the model requests the backend sent to the provider.
-    pub dispatched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
     let Run {
-        config,
+        selection,
         thread,
         prompt,
-        info,
         images,
         backend,
         workspace,
@@ -227,13 +304,24 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
         programs,
         progress,
         cancel,
-        dispatched,
     } = run;
-    validate_selection(config, thread, backend)?;
-    check(
-        thread.model.as_ref() == Some(&info.key) && info.key.provider == config.id,
-        BackendError::ModelMismatch,
-    )?;
+    let agent = match &selection {
+        Some(Selection { config, info, .. }) => {
+            validate_selection(config, thread, backend)?;
+            check(
+                thread.model.as_ref() == Some(&info.key) && info.key.provider == config.id,
+                BackendError::ModelMismatch,
+            )?;
+            None
+        }
+        None => {
+            let agent = validate_acp_selection(std::slice::from_ref(backend), thread)?
+                .agent
+                .clone()
+                .ok_or(BackendError::WrongBackend)?;
+            Some(agent)
+        }
+    };
     let mut input = transcript(thread)?;
     // Only the message being answered sends its images; earlier ones are
     // named in the transcript.
@@ -241,9 +329,54 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
         .map(|message| images.for_backend(message, IMAGE_BUDGET))
         .unwrap_or_default();
     input.push_str(&notes);
-    let proxy = proxy::Proxy::start(config.clone(), info.clone(), dispatched)
-        .await
-        .map_err(BackendError::Proxy)?;
+    let proxy = match selection {
+        Some(Selection {
+            config,
+            info,
+            dispatched,
+        }) => Some(
+            proxy::Proxy::start(config.clone(), info.clone(), dispatched)
+                .await
+                .map_err(BackendError::Proxy)?,
+        ),
+        None => None,
+    };
+    let tunnels = match &agent {
+        Some(agent) => {
+            let (refused, mut reports) = mpsc::channel::<String>(8);
+            let tunnels = vendor_proxy::VendorProxy::start(agent.hosts.clone(), refused)
+                .await
+                .map_err(BackendError::Proxy)?;
+            let progress = progress.clone();
+            // Ends when the proxy, which holds the sender, is dropped.
+            let forward = tokio::spawn(async move {
+                while let Some(host) = reports.recv().await {
+                    // Progress is advisory: a full or closed channel drops it.
+                    progress
+                        .try_send(Progress::Activity(format!(
+                            "Refused a connection to {host}, which is not one of this agent's hosts"
+                        )))
+                        .ignore();
+                }
+            });
+            Some((tunnels, forward))
+        }
+        None => None,
+    };
+    let profile = agent
+        .as_ref()
+        .map(|agent| acp_profile(state_root, &agent.id));
+    let access = match (&proxy, &tunnels, &profile) {
+        (Some(proxy), _, _) => isolation::Access::Proxy {
+            port: proxy.port(),
+            token: proxy.token(),
+        },
+        (None, Some((tunnels, _)), Some(profile)) => isolation::Access::OwnSignIn {
+            profile,
+            port: tunnels.port(),
+        },
+        _ => return Err(BackendError::WrongBackend),
+    };
     // Dropping an unfinished launch tears down whatever it started.
     let mut process = tokio::select! {
         process = isolation::Process::launch(
@@ -252,8 +385,7 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
             workspace,
             state_root,
             programs,
-            proxy.port(),
-            proxy.token(),
+            access,
         ) => process?,
         _ = cancel.cancelled() => return Err(BackendError::Cancelled),
     };
@@ -268,14 +400,31 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
     }
     let result = {
         let operation = async {
-            match thread.backend {
-                CodingBackend::Codex => {
+            match (thread.backend, agent) {
+                (CodingBackend::Codex, _) => {
                     codex::run(&mut process, thread, prompt, &input, &images, progress).await
                 }
-                CodingBackend::ClaudeAgent => {
+                (CodingBackend::ClaudeAgent, _) => {
                     claude::run(&mut process, thread, prompt, &input, &images, progress).await
                 }
-                CodingBackend::Native => Err(BackendError::Native),
+                (CodingBackend::Acp, Some(agent)) => {
+                    // The agent keeps its own system prompt; the mode's
+                    // prompt leads the transcript instead.
+                    let input = format!("{prompt}\n{input}");
+                    acp::run(
+                        &mut process,
+                        acp::Session {
+                            label: agent.label,
+                            meta: None,
+                            approve_within: Some(thread.grant.capabilities.clone()),
+                        },
+                        &input,
+                        &images,
+                        progress,
+                    )
+                    .await
+                }
+                (CodingBackend::Native | CodingBackend::Acp, _) => Err(BackendError::Native),
             }
         };
         tokio::select! {
@@ -285,6 +434,12 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
     };
     drop(proxy);
     process.stop().await;
+    if let Some((tunnels, forward)) = tunnels {
+        drop(tunnels);
+        // The forwarder only relays activity; once the proxy is gone it
+        // ends, and a failure there has no one left to report to.
+        forward.await.ignore();
+    }
     result
 }
 /// The user message a backend run answers: the latest one.
@@ -312,4 +467,57 @@ fn transcript(thread: &Thread) -> Result<String> {
         }
     }
     Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent_backend(id: &str) -> BackendConfig {
+        BackendConfig {
+            kind: CodingBackend::Acp,
+            executable: "/opt/agent/bin/agent".into(),
+            runtime_root: "/opt/agent".into(),
+            adapter_script: None,
+            program_directories: false,
+            agent: Some(AcpAgent {
+                id: id.into(),
+                label: Id::new_v4().to_string(),
+                args: vec![],
+                login_program: None,
+                login_args: vec![],
+                hosts: vec![],
+            }),
+        }
+    }
+
+    #[test]
+    fn an_acp_agent_serves_only_its_owner_and_its_own_conversations() {
+        let id = "fixture";
+        let backends = [agent_backend(id)];
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        thread.backend = CodingBackend::Acp;
+        thread.acp_agent = Some(id.into());
+        assert!(validate_acp_selection(&backends, &thread).is_ok());
+        thread.acp_agent = Some("other".into());
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::UnknownAgent(_))
+        ));
+        thread.acp_agent = Some(id.into());
+        thread.chat = Some(Box::new(ChatBinding {
+            messenger: Id::new_v4().to_string(),
+            chat: Id::new_v4().to_string(),
+        }));
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::SharedSignIn)
+        ));
+        thread.chat = None;
+        thread.parent = Some(Id::new_v4());
+        assert!(matches!(
+            validate_acp_selection(&backends, &thread),
+            Err(BackendError::Delegation)
+        ));
+    }
 }

@@ -86,6 +86,13 @@ impl Profile<'_> {
         rule(format!("(allow process-exec (subpath {root}))\n"));
         rule(format!("(allow file-write* (subpath {scratch}))\n"));
         let mut traversed: Vec<&Path> = vec![self.root, self.scratch, self.cwd];
+        if let Some(home) = self.home {
+            let quoted = quote(home)?;
+            rule(format!(
+                "(allow file-read* file-write* (subpath {quoted}))\n"
+            ));
+            traversed.push(home);
+        }
         traversed.extend(SYSTEM.iter().map(Path::new));
         if let Some((workspace, writable)) = self.workspace {
             let quoted = quote(workspace)?;
@@ -127,11 +134,20 @@ impl Profile<'_> {
             NetworkAccess::Proxy(port) => rule(format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             )),
+            // The tunnel, and what verifying its TLS needs: the trust
+            // daemon and the system certificates.
+            NetworkAccess::Tunnel(port) => rule(format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n(allow mach-lookup (global-name \"com.apple.trustd.agent\"))\n(allow file-read* (subpath \"/private/etc/ssl\"))\n"
+            )),
             // IP networks and the system resolver only: a blanket
             // network-outbound would also reach every filesystem socket on
             // the host, which the Linux mount view keeps out of sight.
+            // Listening on loopback, as the host network namespace allows
+            // on Linux, lets a browser sign-in receive its callback.
             NetworkAccess::Host => rule(
                 r#"(allow network-outbound (remote ip "*:*"))
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
 (allow system-socket)
 (allow mach-lookup (global-name "com.apple.dnssd.service") (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.trustd.agent"))
@@ -205,6 +221,7 @@ mod tests {
                 executable: &self.root,
                 root: &self.root,
                 scratch: &self.scratch,
+                home: None,
                 control: &self.control,
                 workspace,
                 execute,
@@ -327,6 +344,8 @@ mod tests {
             "the host network grant must not cover filesystem sockets"
         );
         assert!(host.contains("com.apple.dnssd.service"));
+        assert!(host.contains("(allow network-inbound (local ip \"localhost:*\"))"));
+        assert!(!proxy.contains("network-inbound"));
     }
 
     #[test]

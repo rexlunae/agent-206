@@ -18,6 +18,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-10 | How do functions fit business roles (accountants, marketers)? | Add a fixed Operate function for business work (documents, network, credentials, messages; no commands or git). Roles differ by role, personality, tools and credentials. | 2026-12-08 |
 | D-11 | May agents store secrets they obtained elsewhere (for example an API key from a signup)? | Yes, but as a permission (ManageCredentials) that managers hold and specialists such as coders do not, so specialists' context carries no credential-management tools. | 2026-12-08 |
 | D-12 | How much authority does a spawned helper get? | The least its task needs: the spawner names capabilities and tools, and nothing is inherited by default. | 2026-12-08 |
+| D-13 | Should ACP agents run under the vendor's own sign-in, kept outside the vault? | Offer both, per agent: an ACP agent may run under its vendor's own sign-in, completed in the vendor's flow and kept in a private profile the application never reads (vendor terms forbid apps from holding those tokens); agents that accept a custom endpoint may also run on an application provider. | 2026-12-08 |
 
 ## Choices made while drafting
 
