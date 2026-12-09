@@ -410,7 +410,7 @@ impl Personal {
         if size <= MAX_FILE as u64 {
             return Ok(true);
         }
-        same_content(directory, path, self.path, size)
+        same_content(directory, path, self.path, size, digest)
     }
 }
 
@@ -419,7 +419,10 @@ impl Personal {
 const MAX_COMPARE: u64 = 1024 * 1024;
 
 /// Whether the files at `a` and `b`, both `size` bytes long, hold the same
-/// bytes, read in chunks through the confined reader. A file too large to
+/// bytes, read in chunks through the confined reader. Both must still begin
+/// with the bytes first read, whose digest is `digest` (what [`read`]
+/// returned for each), so the comparison judges the text that reaches the
+/// prompt rather than a replacement of the same length. A file too large to
 /// compare counts as the same; a failed comparison (a file unreadable or
 /// changing while read) is an error, on which the caller skips the file,
 /// so personality text never reaches a prompt by being hard to tell apart.
@@ -428,6 +431,7 @@ fn same_content(
     a: &str,
     b: &str,
     size: u64,
+    digest: &[u8; 32],
 ) -> Result<bool, InstructionError> {
     if size > MAX_COMPARE {
         return Ok(true);
@@ -438,17 +442,33 @@ fn same_content(
     };
     let (mut a, mut b) = (reopen(a)?, reopen(b)?);
     let (mut left, mut right) = ([0u8; 8192], [0u8; 8192]);
+    // What [`read`] returned: the first `MAX_FILE` + 1 bytes.
+    let prefix = MAX_FILE as u64 + 1;
+    let (mut first, mut second) = (Sha256::new(), Sha256::new());
+    let mut offset = 0u64;
     loop {
         let read = fill(&mut a, &mut left).map_err(InstructionError::Read)?;
         let other = fill(&mut b, &mut right).map_err(InstructionError::Read)?;
         if other != read {
             return Err(InstructionError::Changed);
         }
-        if left[..read] != right[..read] {
-            return Ok(false);
+        let hashed = prefix.saturating_sub(offset).min(read as u64) as usize;
+        first.update(&left[..hashed]);
+        second.update(&right[..hashed]);
+        // The prefixes were equal when first read.
+        if left[..hashed] != right[..hashed] {
+            return Err(InstructionError::Changed);
         }
-        if read < left.len() {
-            return Ok(true);
+        offset += read as u64;
+        let differs = left[hashed..read] != right[hashed..read];
+        if differs || read < left.len() {
+            // Past the prefix (both files are longer than it), so both
+            // digests are complete.
+            let unchanged = |hash: Sha256| <[u8; 32]>::from(hash.finalize()) == *digest;
+            if !(unchanged(first) && unchanged(second)) {
+                return Err(InstructionError::Changed);
+            }
+            return Ok(!differs);
         }
     }
 }
@@ -792,13 +812,22 @@ mod tests {
         let directory =
             cap_std::fs::Dir::open_ambient_dir(root.path(), cap_std::ambient_authority()).unwrap();
         // Not the size first read, or gone: changed while compared.
+        let digest: [u8; 32] = Sha256::digest(b"0123456789").into();
         for other in ["a.md", "gone.md"] {
             assert!(matches!(
-                same_content(&directory, "a.md", other, 11),
+                same_content(&directory, "a.md", other, 11, &digest),
                 Err(InstructionError::Changed)
             ));
         }
-        assert!(same_content(&directory, "a.md", "a.md", 10).unwrap());
+        assert!(same_content(&directory, "a.md", "a.md", 10, &digest).unwrap());
+        // Replaced by other text of the same length since first read.
+        std::fs::write(root.path().join("b.md"), "0123456780").unwrap();
+        for (a, b) in [("a.md", "b.md"), ("b.md", "b.md")] {
+            assert!(matches!(
+                same_content(&directory, a, b, 10, &digest),
+                Err(InstructionError::Changed)
+            ));
+        }
         // Reported as itself, naming the personality file it was compared with.
         let error = InstructionError::Compare {
             with: "SOUL.md",
