@@ -112,6 +112,7 @@ pub(crate) fn empty_snapshot() -> Snapshot {
         extension_proposals: vec![],
         goals: vec![],
         work_items: vec![],
+        staffing: vec![],
     }
 }
 pub(crate) fn theme_from(settings: &Settings) -> ThemeChoice {

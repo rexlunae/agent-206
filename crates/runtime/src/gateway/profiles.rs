@@ -11,7 +11,7 @@ use a206_core::{
 use std::path::PathBuf;
 
 impl Gateway {
-    fn state_dir(&self, name: &str) -> Result<PathBuf> {
+    pub(super) fn state_dir(&self, name: &str) -> Result<PathBuf> {
         Ok(self.lock()?.root.join(name))
     }
     pub(super) async fn agent_profiles(&self) -> Result<AgentProfiles> {
@@ -33,26 +33,6 @@ impl Gateway {
     pub(super) async fn agent(&self, id: String) -> Result<a206_core::Agent> {
         let root = self.state_dir(a206_core::agents::DIRECTORY)?;
         Ok(tokio::task::spawn_blocking(move || crate::agents::find(&root, &id)).await??)
-    }
-    pub(super) async fn save_agent(
-        &self,
-        draft: a206_core::AgentDraft,
-        expected_digest: Option<String>,
-    ) -> Result<()> {
-        let root = self.state_dir(a206_core::agents::DIRECTORY)?;
-        Ok(tokio::task::spawn_blocking(move || {
-            crate::agents::save(&root, draft, expected_digest.as_deref()).map(|_| ())
-        })
-        .await??)
-    }
-    pub(super) async fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
-        let root = self.state_dir(a206_core::agents::DIRECTORY)?;
-        Ok(
-            tokio::task::spawn_blocking(move || {
-                crate::agents::delete(&root, &id, &expected_digest)
-            })
-            .await??,
-        )
     }
     pub(super) async fn save_agent_profile(
         &self,

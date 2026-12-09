@@ -811,6 +811,7 @@ mod tests {
             extension_proposals: vec![],
             goals: vec![],
             work_items: vec![],
+            staffing: vec![],
             last_event: 0,
             managed_joshua_provider: None,
         }
