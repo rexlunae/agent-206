@@ -32,6 +32,10 @@ pub struct TicketWrite {
     /// A new ticket: its number is taken, never to be reused.
     pub new: bool,
     pub entries: Vec<TicketEntry>,
+    /// The closure this write begins, for a change that closes the ticket.
+    /// It is recorded in the same transaction, unconfirmed; writing the
+    /// ticket open ends any closure it had.
+    pub closure: Option<Id>,
 }
 
 /// How an owner or assignee is indexed.
@@ -135,32 +139,12 @@ impl Store {
         summaries(&mut stmt, [parent.to_string()])
     }
 
-    /// Open tickets `party` owns or holds, across projects.
-    /// Begin a closed ticket's closure, replacing any earlier one: its
-    /// leases have not been seen to end yet.
-    pub fn begin_ticket_closure(&self, ticket: Id, closure: Id) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO ticket_closures(ticket, closure, leases_ended) VALUES(?1, ?2, 0) ON CONFLICT(ticket) DO UPDATE SET closure=excluded.closure, leases_ended=0",
-            params![ticket.to_string(), closure.to_string()],
-        )?;
-        Ok(())
-    }
-
     /// Record that the broker ended the ticket's leases during `closure`;
     /// nothing changes once a later closure or a reopen replaced it.
     pub fn confirm_ticket_closure(&self, ticket: Id, closure: Id) -> Result<()> {
         self.db.execute(
             "UPDATE ticket_closures SET leases_ended=1 WHERE ticket=?1 AND closure=?2",
             params![ticket.to_string(), closure.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Forget the ticket's closure once it reopens.
-    pub fn end_ticket_closure(&self, ticket: Id) -> Result<()> {
-        self.db.execute(
-            "DELETE FROM ticket_closures WHERE ticket=?1",
-            [ticket.to_string()],
         )?;
         Ok(())
     }
@@ -311,6 +295,18 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Result<()> 
                 rmp_serde::to_vec_named(ticket)?
             ],
         )?;
+        match write.closure {
+            Some(closure) => {
+                tx.execute(
+                    "INSERT INTO ticket_closures(ticket, closure, leases_ended) VALUES(?1, ?2, 0) ON CONFLICT(ticket) DO UPDATE SET closure=excluded.closure, leases_ended=0",
+                    params![id, closure.to_string()],
+                )?;
+            }
+            None if ticket.status.is_open() => {
+                tx.execute("DELETE FROM ticket_closures WHERE ticket=?1", [&id])?;
+            }
+            None => {}
+        }
         for entry in &write.entries {
             // A primary key collision fails the transaction: history is
             // appended, never overwritten.
@@ -376,6 +372,7 @@ mod tests {
             number,
             new: true,
             entries: vec![],
+            closure: None,
         };
         store
             .persist_tickets(&[write(&held, 1), write(&handed_on, 2)])
@@ -408,18 +405,39 @@ mod tests {
     #[test]
     fn a_late_confirmation_does_not_vouch_for_a_later_closure() {
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::open(directory.path()).unwrap();
-        let (ticket, first, second) = (Id::new_v4(), Id::new_v4(), Id::new_v4());
-        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
-        store.begin_ticket_closure(ticket, first).unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let open = ticket("coder", BTreeMap::new());
+        let id = open.id;
+        let mut closed = open.clone();
+        closed.status = TicketStatus::Cancelled;
+        let write = |ticket: &Ticket, new, closure| TicketWrite {
+            ticket: ticket.clone(),
+            number: 1,
+            new,
+            entries: vec![],
+            closure,
+        };
+        let (first, second) = (Id::new_v4(), Id::new_v4());
+        store.persist_tickets(&[write(&open, true, None)]).unwrap();
+        assert!(!store.ticket_closure_confirmed(id).unwrap());
+        store
+            .persist_tickets(&[write(&closed, false, Some(first))])
+            .unwrap();
         // Reopened and closed again before the first cleanup reported.
-        store.end_ticket_closure(ticket).unwrap();
-        store.begin_ticket_closure(ticket, second).unwrap();
-        store.confirm_ticket_closure(ticket, first).unwrap();
-        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
-        store.confirm_ticket_closure(ticket, second).unwrap();
-        assert!(store.ticket_closure_confirmed(ticket).unwrap());
-        store.end_ticket_closure(ticket).unwrap();
-        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
+        store.persist_tickets(&[write(&open, false, None)]).unwrap();
+        store
+            .persist_tickets(&[write(&closed, false, Some(second))])
+            .unwrap();
+        store.confirm_ticket_closure(id, first).unwrap();
+        assert!(!store.ticket_closure_confirmed(id).unwrap());
+        store.confirm_ticket_closure(id, second).unwrap();
+        assert!(store.ticket_closure_confirmed(id).unwrap());
+        // A comment keeps the closure; reopening ends it with the write.
+        store
+            .persist_tickets(&[write(&closed, false, None)])
+            .unwrap();
+        assert!(store.ticket_closure_confirmed(id).unwrap());
+        store.persist_tickets(&[write(&open, false, None)]).unwrap();
+        assert!(!store.ticket_closure_confirmed(id).unwrap());
     }
 }

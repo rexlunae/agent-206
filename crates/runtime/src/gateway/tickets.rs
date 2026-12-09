@@ -261,6 +261,7 @@ impl Gateway {
             ticket,
             number,
             new: true,
+            closure: None,
         };
         store.persist_tickets(std::slice::from_ref(&write))?;
         view(&store, write.ticket)
@@ -289,9 +290,6 @@ impl Gateway {
             }
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
-        if reopening && view.ticket.status.is_open() {
-            self.lock()?.end_ticket_closure(id)?;
-        }
         if let Some(closure) = closed {
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
@@ -444,11 +442,15 @@ impl Gateway {
             .checked_add(1)
             .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
         let first = store.last_ticket_entry(id)? + 1;
+        // Each closure is told apart, so a late confirmation from an
+        // earlier one cannot vouch for this one.
+        let closure = (ticket.status.is_open() && !next.status.is_open()).then(Id::new_v4);
         let mut writes = vec![TicketWrite {
             entries: entries(first, at, &by, events),
             ticket: next.clone(),
             number,
             new: false,
+            closure,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
         // to Ready when it closes, and Ready tickets that depend on it wait
@@ -458,14 +460,7 @@ impl Gateway {
         if ticket.status.is_open() != next.status.is_open() {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
-        let closed = ticket.status.is_open() && !next.status.is_open();
         store.persist_tickets(&writes)?;
-        // Each closure is told apart, so a late confirmation from an
-        // earlier one cannot vouch for this one.
-        let closure = closed.then(Id::new_v4);
-        if let Some(closure) = closure {
-            store.begin_ticket_closure(next.id, closure)?;
-        }
         Ok((view(&store, next)?, closure))
     }
 }
@@ -909,6 +904,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             ticket: next,
             number: stored.number,
             new: false,
+            closure: None,
         });
     }
     Ok(writes)
