@@ -125,6 +125,7 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     ensure!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     ensure!(stderr.contains("your edit is in"), "{stderr}");
+    ensure!(stderr.contains("nothing was sent"), "{stderr}");
     ensure!(kept()? == 1, "the broken edit is kept");
     let shown = capture(app.command(&["agents", "show", "coder"])).await?;
     ensure!(String::from_utf8(shown.stdout)?.contains(&third));
@@ -159,6 +160,8 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     ensure!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     ensure!(stderr.contains("your edit is in"), "{stderr}");
+    // Sent, so the save is not called undone: the user is shown where to look.
+    ensure!(stderr.contains("agents show coder"), "{stderr}");
     ensure!(kept()? == 2, "the refused edit is kept");
     let listed: toml::Table = toml::from_str(&app.cli(&["staffing"]).await?)?;
     let record = &listed["staffing"][0];
