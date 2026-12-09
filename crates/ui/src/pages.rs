@@ -92,13 +92,13 @@ pub(crate) fn Overview() -> Element {
                 } }
             }
             GridAuto {
-                Glance { route: Route::Inbox {}, label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
+                Glance { target: GlanceTarget::Page(Route::Inbox {}), label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
                     note: if summary.waiting == 0 { "No approvals or questions" } else { "Approvals and questions to answer" }, urgent: summary.waiting > 0 }
-                Glance { route: Route::Running {}, label: name!("Running"), title: "Running", count: summary.running,
+                Glance { target: GlanceTarget::Page(Route::Running {}), label: name!("Running"), title: "Running", count: summary.running,
                     note: "Responses in progress", urgent: false }
-                Glance { route: Route::Projects {}, label: name!("Projects"), title: "Projects", count: summary.projects,
+                Glance { target: GlanceTarget::Page(Route::Projects {}), label: name!("Projects"), title: "Projects", count: summary.projects,
                     note: "Workspaces with a board and memory", urgent: false }
-                Glance { route: Route::Providers {}, label: name!("Connections"), title: "Connections", count: summary.providers,
+                Glance { target: GlanceTarget::Settings(crate::overlays::SettingsSection::Connections), label: name!("Connections"), title: "Connections", count: summary.providers,
                     note: "Model providers configured", urgent: false }
             }
             Card { variant: CardVariant::Elevated,
@@ -142,21 +142,55 @@ fn at_a_glance(waiting: usize, running: usize) -> String {
     format!("{waiting}, and {running}.")
 }
 
-/// One count on Home, linking to the page that holds what it counts.
+/// Where a Home metric tile leads: either a workspace page or a Settings dialog tab.
+#[derive(Clone, PartialEq)]
+enum GlanceTarget {
+    Page(Route),
+    Settings(crate::overlays::SettingsSection),
+}
+
+impl GlanceTarget {
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Page(route) => route.icon(),
+            Self::Settings(section) => section.icon(),
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Page(route) => route.label(),
+            Self::Settings(section) => section.label(),
+        }
+    }
+}
+
+/// One count on Home, leading to the page or settings section that holds what it counts.
 #[component]
 fn Glance(
-    route: Route,
+    target: GlanceTarget,
     label: AccessibleName,
     title: &'static str,
     count: usize,
     note: String,
     urgent: bool,
 ) -> Element {
+    let icon = target.icon();
+    let target_label = target.label();
     rsx! { Metric { label,
         status: urgent.then(|| rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Needs you" } }),
-        title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: route.icon(), size: IconSize::Sm } "{title}" } },
+        title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: icon, size: IconSize::Sm } "{title}" } },
         value: Some(count as f64), display: count.to_string(), meta: rsx! { "{note}" },
-        actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: route.to_string(), "Open {route.label()}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
+        actions: match target {
+            GlanceTarget::Page(route) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: route.to_string(), "Open {target_label}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
+            GlanceTarget::Settings(section) => rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                        overlays.open_settings(section);
+                    }
+                },
+                "Open {target_label}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm }
+            } },
+        }
     } }
 }
 #[component]

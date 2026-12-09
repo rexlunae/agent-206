@@ -164,10 +164,12 @@ pub(crate) fn run(command: Command) {
     let state = consume_context::<State>();
     let palette::Open(mut palette) = consume_context::<palette::Open>();
     let route = dioxus::router::router().current::<Route>();
+    let overlays = try_consume_context::<crate::overlays::Overlays>();
     let now = super::Now {
         setup: *state.setup.peek(),
-        task_open: try_consume_context::<crate::tasks::Tasks>()
-            .is_some_and(|tasks| tasks.0.peek().is_some()),
+        modal_open: overlays.is_some_and(|o| o.any_modal_open()),
+        settings_open: overlays.is_some_and(|o| o.settings_is_open()),
+        settings_busy: overlays.is_some_and(|o| o.settings_is_busy()),
         ready: state.ready(),
     };
     if !command.allowed(now) {
@@ -187,7 +189,7 @@ pub(crate) fn run(command: Command) {
         Command::Palette => {
             if crate::shell::can_open_palette(
                 matches!(route, Route::Appearance {}),
-                *state.appearance.peek(),
+                overlays.is_some_and(|o| o.any_modal_open()),
             ) {
                 palette.set(true);
             }

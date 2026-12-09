@@ -217,7 +217,16 @@ fn BackendControls(thread: Thread) -> Element {
                 }
             }
         }
-        LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: crate::route::Route::Providers {}.to_string(), "Manage connections" }
+        Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, aria_haspopup: "dialog",
+            onclick: move |_| {
+                if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                    overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                } else {
+                    state.navigator.push(crate::route::Route::Providers {});
+                }
+            },
+            "Manage connections"
+        }
         if thread.backend == CodingBackend::Native {
             Text { tone: TextTone::Muted, "Tools are off until you grant them here, and each tool still needs your permission in this conversation. The mode limits what can be granted here." }
         } else {

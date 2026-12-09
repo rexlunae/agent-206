@@ -210,8 +210,21 @@ pub(super) fn Composer(
                 }
                 div { class: "a206-compose-widgets",
                     usage::UsageWidgets { thread: thread.clone() }
-                    LinkButton { icon_label: name!("Edit mode prompts"), title: "Edit mode prompts", size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                        href: Route::Prompts {}.to_string(), Icon { name: IconName::Settings } }
+                    IconButton {
+                        icon: IconName::Edit,
+                        label: name!("Edit mode prompts"),
+                        title: "Edit mode prompts",
+                        aria_haspopup: "dialog",
+                        size: ButtonSize::Sm,
+                        variant: ButtonVariant::Ghost,
+                        onclick: move |_| {
+                            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                                overlays.open_mode_prompts();
+                            } else {
+                                state.navigator.push(Route::Prompts {});
+                            }
+                        },
+                    }
                     if steerable { SteerButton { text: typed_text, submit } }
                     if crate::running::resumable(&thread) {
                         IconButton { icon: IconName::Play, label: name!("Resume response"), title: "Resume response",

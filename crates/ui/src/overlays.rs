@@ -200,6 +200,14 @@ impl Overlays {
         self.busy.is_busy_reactive()
     }
 
+    pub(crate) fn settings_is_open(self) -> bool {
+        self.settings.peek().is_some()
+    }
+
+    pub(crate) fn settings_is_busy(self) -> bool {
+        self.busy.is_busy()
+    }
+
     pub(crate) fn any_modal_open(self) -> bool {
         *self.appearance.peek()
             || self.settings.peek().is_some()

@@ -419,9 +419,16 @@ pub(super) fn ModelSelector(
                     onclick: move |_| reload.call(current),
                 }
             }
-            IconButton { icon: IconName::Settings, label: name!("Connection settings"),
+            IconButton { icon: IconName::Link, label: name!("Connection settings"),
+                title: "Connection settings", aria_haspopup: "dialog",
                 variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
-                onclick: move |_| { state.navigator.push(Route::Providers {}); },
+                onclick: move |_| {
+                    if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                        overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                    } else {
+                        state.navigator.push(Route::Providers {});
+                    }
+                },
             }
         }
     }

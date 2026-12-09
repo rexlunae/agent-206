@@ -77,7 +77,7 @@ pub(super) fn Sidebar() -> Element {
     let Counts { waiting, running } = *counts.read();
     let connected = (state.connected)();
     let mut expanded = use_context::<NavWidths>().on(&route);
-    let on_gateway = route == (Route::Gateway {});
+    let show_settings_button = !crate::menu::has_system_menu();
     rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
         expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),
         title: rsx! { Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, img { src: asset!("/assets/agent206.svg"), alt: "", width: "26", height: "26" } "Agent 206" } },
@@ -97,26 +97,56 @@ pub(super) fn Sidebar() -> Element {
                 } }
             }
         }
-        NavFooter {
-            NavLink { label: Route::Settings {}.label(), href: Route::Settings {}.to_string(),
-                icon: rsx! { Icon { name: Route::Settings {}.icon(), size: IconSize::Sm } },
-                current: NavCurrent::No
-            }
+        if show_settings_button {
+            NavFooter { li { SettingsButton {} } }
         }
-        GatewayStatus { connected, current: on_gateway }
+        GatewayStatus { connected }
         SignOut {}
     } }
 }
 
-/// The way to the gateway's page, which says whether the gateway answers, in
-/// color wherever the user is: green while it does. In the rail the dot alone
-/// says it. Chosen from the sidebar as a drawer, it closes the drawer, as the
-/// menu's links do.
+/// Settings dialog trigger shown in the sidebar footer when no native system
+/// menu bar is present (web and TUI).
 #[component]
-fn GatewayStatus(connected: bool, current: bool) -> Element {
+fn SettingsButton() -> Element {
+    let dismiss = use_nav_dismiss();
+    let rail = use_nav_rail();
+    let overlays = crate::overlays::Overlays::listener();
+    let active = overlays.is_some_and(|o| o.settings().is_some());
+    rsx! {
+        Cluster { justify: if rail { ClusterJustify::Center } else { ClusterJustify::Start },
+            Button {
+                id: "sidebar-settings-button",
+                size: ButtonSize::Sm,
+                variant: if active { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                aria_haspopup: "dialog",
+                aria_label: rail.then_some("Settings"),
+                title: rail.then_some("Settings"),
+                onclick: move |_| {
+                    dismiss(());
+                    if let Some(overlays) = overlays {
+                        overlays.open_settings(crate::overlays::SettingsSection::General);
+                    }
+                },
+                Icon { name: IconName::Settings, size: IconSize::Sm }
+                if !rail { "Settings" }
+            }
+        }
+    }
+}
+
+/// Opens the Gateway section of Settings while showing whether the gateway
+/// answers, in color wherever the user is: green while it does. In the rail
+/// the dot alone says it. Chosen from the sidebar as a drawer, it closes the
+/// drawer, as the menu's links do.
+#[component]
+fn GatewayStatus(connected: bool) -> Element {
     let dismiss = use_nav_dismiss();
     // As the sidebar is drawn now: an open drawer has room for the words.
     let rail = use_nav_rail();
+    let overlays = crate::overlays::Overlays::listener();
+    let active =
+        overlays.is_some_and(|o| o.settings() == Some(crate::overlays::SettingsSection::Gateway));
     let gateway = if connected {
         "Gateway connected"
     } else {
@@ -124,11 +154,19 @@ fn GatewayStatus(connected: bool, current: bool) -> Element {
     };
     rsx! {
         Cluster { justify: if rail { ClusterJustify::Center } else { ClusterJustify::Start },
-            LinkButton { size: ButtonSize::Sm, href: Route::Gateway {}.to_string(),
-                variant: if current { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
-                aria_current: current.then_some("page"),
-                aria_label: rail.then_some(gateway), title: rail.then_some(gateway),
-                onclick: move |_| dismiss(()),
+            Button {
+                id: "sidebar-gateway-status",
+                size: ButtonSize::Sm,
+                variant: if active { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                aria_haspopup: "dialog",
+                aria_label: rail.then_some(gateway),
+                title: rail.then_some(gateway),
+                onclick: move |_| {
+                    dismiss(());
+                    if let Some(overlays) = overlays {
+                        overlays.open_settings(crate::overlays::SettingsSection::Gateway);
+                    }
+                },
                 Badge { tone: if connected { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
                     if !rail { "{gateway}" }
                 }

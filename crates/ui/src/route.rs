@@ -313,6 +313,74 @@ pub(crate) mod tests {
     const SETTINGS_PANE: &str = "aria-label=\"Settings pages\"";
 
     #[test]
+    fn chat_composer_settings_buttons_open_dialogs_without_leaving_chat_or_losing_draft() {
+        let thread = a206_core::Thread::new("Draft preserved".to_string(), a206_core::Mode::Chat);
+        let id = thread.id;
+        let mut snapshot = set_up();
+        snapshot.threads = vec![thread];
+        let mut app = Live::app(&format!("/conversations/{id}"), snapshot);
+        app.type_into("a206-compose-input", "Keep this unsent draft");
+        let drafts =
+            crate::state::provided::<crate::conversation::Drafts>(&app.dom).expect("shell drafts");
+        assert_eq!(
+            app.dom
+                .in_scope(ScopeId::ROOT, || drafts.of(id).text.peek().clone()),
+            "Keep this unsent draft"
+        );
+
+        app.click_named("Connection settings");
+        let conn = app.html();
+        assert!(
+            conn.contains("Settings</h2>") && conn.contains("Model providers"),
+            "{conn}"
+        );
+        assert!(
+            conn.contains(">Draft preserved</h1>"),
+            "must stay on chat: {conn}"
+        );
+        app.click_named("Close settings");
+        assert_eq!(
+            app.dom
+                .in_scope(ScopeId::ROOT, || drafts.of(id).text.peek().clone()),
+            "Keep this unsent draft",
+            "draft must survive Connections dialog"
+        );
+
+        app.click_named("Edit mode prompts");
+        let prompts = app.html();
+        assert!(
+            prompts.contains("Mode prompts</h2>") && prompts.contains("Save prompt"),
+            "{prompts}"
+        );
+        assert!(
+            prompts.contains(">Draft preserved</h1>"),
+            "must stay on chat: {prompts}"
+        );
+        app.click_named("Close mode prompts");
+        assert_eq!(
+            app.dom
+                .in_scope(ScopeId::ROOT, || drafts.of(id).text.peek().clone()),
+            "Keep this unsent draft",
+            "draft must survive Mode prompts dialog"
+        );
+    }
+
+    #[test]
+    fn sidebar_gateway_button_opens_settings_gateway_dialog_without_navigating() {
+        let mut app = Live::app("/projects", set_up());
+        app.click_id("sidebar-gateway-status");
+        let html = app.html();
+        assert!(
+            html.contains(">Projects</h1>"),
+            "must stay on Projects: {html}"
+        );
+        assert!(
+            html.contains("Settings</h2>") && html.contains("Connection details"),
+            "Gateway button must open Settings dialog on Gateway tab: {html}"
+        );
+    }
+
+    #[test]
     fn legacy_settings_urls_open_settings_dialog_over_workspace() {
         for (path, expected) in [
             ("/connections", "Model providers"),
@@ -831,7 +899,13 @@ pub(crate) mod tests {
                 .next()
                 .unwrap();
             assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
-            assert_eq!(sidebar.matches("<li").count(), 14, "{path}: {sidebar}");
+            let expected_items =
+                Route::pages().count() + usize::from(!crate::menu::has_system_menu());
+            assert_eq!(
+                sidebar.matches("<li").count(),
+                expected_items,
+                "{path}: {sidebar}"
+            );
         }
         // The Chat area lists them instead, beside the open conversation,
         // whose title is the bar's.
