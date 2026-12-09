@@ -506,32 +506,35 @@ async fn paired_client(
         .map_err(ProviderError::Broker)?;
     Ok(client)
 }
-/// Take a deleted agent off every credential's access list (AUTH-080), so an
-/// agent created later with the same id inherits nothing.
+/// Whether any credential's access list names `agent` (AUTH-080): checked
+/// before an agent is created with the id of a deleted one.
 #[cfg(unix)]
-pub async fn forget_agent(
+pub async fn agent_named(
     root: &std::path::Path,
     pairing: Option<&a206_core::BrokerPairing>,
     agent: &str,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     let mut client = paired_client(root, pairing).await?;
     if client.version() < a206_broker::AGENT_USE_VERSION {
         return Err(ProviderError::BrokerTooOld);
     }
-    client
-        .call(a206_broker::Request::ForgetAgent {
+    match client
+        .call(a206_broker::Request::AgentNamed {
             agent: agent.to_owned(),
         })
         .await
-        .map_err(ProviderError::Broker)?;
-    Ok(())
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::AgentNamed(named) => Ok(named),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
 }
 #[cfg(not(unix))]
-pub async fn forget_agent(
+pub async fn agent_named(
     _: &std::path::Path,
     _: Option<&a206_core::BrokerPairing>,
     _: &str,
-) -> Result<(), ProviderError> {
+) -> Result<bool, ProviderError> {
     Err(ProviderError::NoBroker)
 }
 /// The connection that first proved a pairing. The broker voids the pairing

@@ -514,15 +514,16 @@ impl Outbox {
             None => None,
         };
         let pairing = Host::pairing(&self.base).ok_or(MessengerError::NoPairing)?;
-        if let (Some(on_behalf), Some(credential)) = (on_behalf, &config.credential) {
-            crate::messengers::check_agent_use(
-                &Host::root(&self.base),
-                &pairing,
-                credential,
+        let agent = match on_behalf {
+            Some(on_behalf) => crate::messengers::AgentSend::new(
+                Host::root(&self.base),
+                pairing.clone(),
+                &config,
                 on_behalf,
-            )
-            .await?;
-        }
+            )?,
+            None => None,
+        };
+        let agent = agent.as_ref();
         // The user may withdraw the messenger, or the chat, while a long
         // message is going out; the parts still to send then stay unsent.
         let current = self.base.messengers.subscribe();
@@ -534,13 +535,17 @@ impl Outbox {
         };
         let root = Host::root(&self.base);
         let result = match chat {
-            None => crate::messengers::webhook::send(root, pairing, &config, text, withdrawn).await,
+            None => {
+                crate::messengers::webhook::send(root, pairing, &config, text, withdrawn, agent)
+                    .await
+            }
             Some(chat) => match &route {
                 Some(Route::Session(poster)) => {
-                    crate::messengers::post_through(poster, chat, text, withdrawn).await
+                    crate::messengers::post_through(poster, chat, text, withdrawn, agent).await
                 }
                 Some(Route::Request) | None => {
-                    crate::messengers::post(root, pairing, &config, chat, text, withdrawn).await
+                    crate::messengers::post(root, pairing, &config, chat, text, withdrawn, agent)
+                        .await
                 }
             },
         };

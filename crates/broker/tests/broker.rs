@@ -4819,6 +4819,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
     // messenger's, is checked on its own; only the gateway may ask.
     let agent_use = |agent: &str| Request::AgentUse {
         credential: name.clone(),
+        destination: origin.clone(),
         on_behalf: UseFor {
             agent: agent.into(),
             conversation: uuid::Uuid::new_v4(),
@@ -4836,6 +4837,21 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
     assert_eq!(
         denied(a.call(agent_use("writer")).await),
         BrokerError::Forbidden
+    );
+    // The session must still go where the user bound the credential, so a
+    // destination the user took off ends the agent's sends through it.
+    let elsewhere = Request::AgentUse {
+        credential: name.clone(),
+        destination: format!("https://{}.test", random()),
+        on_behalf: UseFor {
+            agent: "writer".into(),
+            conversation: uuid::Uuid::new_v4(),
+            ticket: None,
+        },
+    };
+    assert_eq!(
+        denied(gateway.call(elsewhere).await),
+        BrokerError::Denied(Denial::DestinationNotBound)
     );
     // The credential's policy still applies to a listed agent, whose use
     // carries no approval.
@@ -4901,7 +4917,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_deleted_agent_comes_off_every_list_through_the_gateway_or_the_user() {
+async fn only_the_user_takes_a_deleted_agent_off_every_list_and_the_gateway_can_ask() {
     use a206_vault::{AgentEntry, AgentLevel, AgentList};
     let (_dir, root, _task) = start().await;
     let mut a = user(&root).await;
@@ -4935,23 +4951,48 @@ async fn a_deleted_agent_comes_off_every_list_through_the_gateway_or_the_user() 
         Reply::AgentList { agents, .. } => agents.into_keys().collect::<Vec<_>>(),
         other => panic!("unexpected {other:?}"),
     };
-    // An unpaired gateway cannot; a paired one can.
     let forget = |agent: &str| Request::ForgetAgent {
         agent: agent.to_owned(),
     };
+    let named = |agent: &str| Request::AgentNamed {
+        agent: agent.to_owned(),
+    };
+    // The paired gateway may ask whether a list names an agent, before it
+    // creates one with a deleted agent's id; nobody else may.
     let mut unpaired = Client::connect(&root, Role::Gateway).await.unwrap();
     assert_eq!(
-        denied(unpaired.call(forget("gone")).await),
+        denied(unpaired.call(named("gone")).await),
         BrokerError::GatewayNotPaired
     );
     let mut gateway = paired_gateway(&mut a, &root).await;
-    gateway.call(forget("gone")).await.unwrap();
-    let list = || Request::AgentList { name: name.clone() };
-    assert_eq!(agents(a.call(list()).await.unwrap()), ["other"]);
-    // A user connection without step-up may also take access away.
+    assert!(matches!(
+        gateway.call(named("gone")).await,
+        Ok(Reply::AgentNamed(true))
+    ));
+    assert!(matches!(
+        gateway.call(named(&random())).await,
+        Ok(Reply::AgentNamed(false))
+    ));
+    assert_eq!(denied(a.call(named("gone")).await), BrokerError::Forbidden);
+    // Taking an agent off the lists changes what the user granted: the
+    // gateway may not, and the user needs step-up.
+    assert_eq!(
+        denied(gateway.call(forget("gone")).await),
+        BrokerError::Forbidden
+    );
     let mut b = user(&root).await;
-    b.call(forget("other")).await.unwrap();
-    assert!(agents(a.call(list()).await.unwrap()).is_empty());
+    assert_eq!(
+        denied(b.call(forget("gone")).await),
+        BrokerError::StepUpRequired
+    );
+    let list = || Request::AgentList { name: name.clone() };
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["gone", "other"]);
+    a.call(forget("gone")).await.unwrap();
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["other"]);
+    assert!(matches!(
+        gateway.call(named("gone")).await,
+        Ok(Reply::AgentNamed(false))
+    ));
 }
 
 #[tokio::test]

@@ -326,46 +326,40 @@ impl Gateway {
                 "narrow this agent's grants on its projects before narrowing the agent",
             ),
         )?;
+        let created = expected_digest.is_none().then(|| draft.id.clone());
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
+        if let Some(id) = created {
+            crate::agents::unretire(&agents, &id)?;
+        }
         Ok(())
     }
 
-    /// Delete agent `id` if it is the version the user opened and is staffed
-    /// on no project. The file is removed under the state lock, so staffing
-    /// cannot name it in between.
-    /// Whether `delete_agent` would accept this now, checked before the vault
-    /// is asked to forget the agent.
-    pub(super) fn check_agent_deletable(&self, id: &str, expected_digest: &str) -> Result<()> {
+    /// Before an agent is created with the id of a deleted one, make sure
+    /// the vault no longer names that id on any access list or lease, so
+    /// the new agent cannot inherit what the user granted the old one
+    /// (AUTH-080). Nothing to check without a vault.
+    pub(super) async fn check_reused_agent_id(&self, id: &str) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
-        let store = self.lock()?;
-        check(
-            !store.state.staffing.iter().any(|s| s.agent == id),
-            GatewayError::Conflict(
-                "remove the agent from every project it is staffed on before deleting it",
-            ),
-        )?;
-        drop(store);
-        let current = crate::agents::find(&agents, id)?;
-        check(
-            current.digest == expected_digest,
-            GatewayError::Conflict("the agent changed since it was read; read it again"),
-        )?;
-        Ok(())
-    }
-
-    /// Take the agent off every credential's access list, so an agent
-    /// created later with its id inherits nothing. Nothing to do when this
-    /// profile has no vault.
-    pub(super) async fn forget_agent_credentials(&self, id: &str) -> Result<()> {
+        if !crate::agents::retired(&agents, id)? {
+            return Ok(());
+        }
         let root = self.lock()?.root.clone();
         if !a206_broker::vault_path(&root).exists() {
             return Ok(());
         }
         let pairing = self.pairing()?;
-        crate::provider::forget_agent(&root, pairing.as_ref(), id).await?;
-        Ok(())
+        check(
+            !crate::provider::agent_named(&root, pairing.as_ref(), id).await?,
+            GatewayError::Conflict(
+                "the vault still names a deleted agent with this ID; take it off with `agent206 vault forget-agent`, or choose another ID",
+            ),
+        )
     }
 
+    /// Delete agent `id` if it is the version the user opened and is staffed
+    /// on no project. The file is removed under the state lock, so staffing
+    /// cannot name it in between. The vault is not touched: the id stays
+    /// retired until the vault no longer names it ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let store = self.lock()?;
