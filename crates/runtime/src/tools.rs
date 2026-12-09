@@ -83,6 +83,11 @@ pub struct ToolScope {
     /// helper the nearest ancestor's (AUTH-082). Credentials the broker
     /// spends for a call are checked against its access lists.
     pub agent: Option<String>,
+    /// The open ticket that agent works in this conversation, or for a
+    /// helper in the ancestor that carries the agent (TKT-020). Named on
+    /// each brokered use, so the broker can match credentials lent for that
+    /// ticket (AUTH-085); a closed ticket is never named.
+    pub ticket: Option<Id>,
 }
 impl ToolScope {
     /// Whose work a brokered use is for, when an agent's.
@@ -90,7 +95,7 @@ impl ToolScope {
         self.agent.as_ref().map(|agent| a206_broker::UseFor {
             agent: agent.clone(),
             conversation: self.thread,
-            ticket: None,
+            ticket: self.ticket,
         })
     }
 }
@@ -725,6 +730,7 @@ mod tests {
             capabilities: BTreeSet::new(),
             programs: vec![],
             agent: None,
+            ticket: None,
         };
         let mut listing = Box::pin(catalog(&hosts, &scope).with_subscriber(subscriber));
         std::future::poll_fn(|cx| {
@@ -765,6 +771,7 @@ mod tests {
             capabilities: BTreeSet::new(),
             programs: vec![],
             agent: None,
+            ticket: None,
         };
         let catalog = catalog(&hosts, &scope).await;
         assert_eq!(catalog.tools.keys().collect::<Vec<_>>(), vec![&own]);

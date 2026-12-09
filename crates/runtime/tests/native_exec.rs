@@ -39,6 +39,7 @@ fn scope(workspace: Option<&std::path::Path>, capabilities: &[Capability]) -> To
         capabilities: capabilities.iter().copied().collect(),
         programs: vec![],
         agent: None,
+        ticket: None,
     }
 }
 

@@ -269,6 +269,7 @@ impl Rig {
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
             agent: None,
+            ticket: None,
         }
     }
     fn name(&self, tool: &str) -> String {

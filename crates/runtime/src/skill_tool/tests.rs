@@ -16,6 +16,7 @@ fn scope() -> ToolScope {
         capabilities: Default::default(),
         programs: vec![],
         agent: None,
+        ticket: None,
     }
 }
 async fn call(

@@ -812,3 +812,191 @@ async fn disabled_or_unstaffed_agents_take_no_new_tickets_and_their_queues_show_
     assert!(blocked.contains(&(theirs.id, Some(AgentBlock::NotStaffed))));
     assert!(blocked.contains(&(kept.id, Some(AgentBlock::NotStaffed))));
 }
+
+/// Closing a ticket ends what was lent for it in the vault, and only that
+/// (AUTH-085); a ticket that stays open keeps its leases.
+#[cfg(unix)]
+#[tokio::test]
+async fn closing_a_ticket_ends_the_leases_lent_for_it() {
+    use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
+    use a206_vault::{
+        AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, Lease,
+        LeaseEnd, LeaseState, LeaseTerms,
+    };
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = profile.path().to_owned();
+    let serving = root.clone();
+    let broker = tokio::spawn(async move { a206_broker::serve(&serving).await });
+    let mut user = None;
+    for _ in 0..500 {
+        if let Ok(client) = Client::connect(&root, Role::User).await {
+            user = Some(client);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut user = user.expect("the broker never started");
+    user.call(BrokerRequest::Unlock {
+        password: WireSecret::new(nonce()),
+        totp: None,
+        create: true,
+    })
+    .await
+    .unwrap();
+    let origin = "https://api.example.test".to_owned();
+    let name = nonce();
+    user.call(BrokerRequest::PutCredential {
+        name: name.clone(),
+        meta: CredentialMeta {
+            label: nonce(),
+            kind: CredentialKind::ApiKey,
+            policy: AccessPolicy::Always,
+            description: None,
+            disabled: false,
+            destinations: vec![origin.clone()],
+        },
+        value: a206_broker::WireValue::Single(WireSecret::new(nonce())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    user.call(BrokerRequest::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let BrokerReply::AgentList { incarnation, .. } = user
+        .call(BrokerRequest::AgentList { name: name.clone() })
+        .await
+        .unwrap()
+    else {
+        panic!("no access list");
+    };
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    user.call(BrokerRequest::SetAgentList {
+        name: name.clone(),
+        incarnation,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("lead".to_owned(), entry(AgentLevel::Lend)),
+            ("coder".to_owned(), entry(AgentLevel::Lease)),
+        ]),
+    })
+    .await
+    .unwrap();
+
+    // The gateway holds the pairing; a second connection of this process
+    // presents it to lend, as the gateway's lending tool will.
+    let BrokerReply::GatewayPairing { token } =
+        user.call(BrokerRequest::PairGateway).await.unwrap()
+    else {
+        panic!("no pairing");
+    };
+    let board = board(&root, workspace.path()).await;
+    let mut lender = Client::connect(&root, Role::Gateway).await.unwrap();
+    lender
+        .call(BrokerRequest::GatewayAuth {
+            token: WireSecret::new(token.expose().to_owned()),
+        })
+        .await
+        .unwrap();
+    let closing = view(board.open(board.draft("Closes")).await).ticket;
+    let unpaired = view(board.open(board.draft("Closes unpaired")).await).ticket;
+    let staying = view(board.open(board.draft("Stays open")).await).ticket;
+    let now = a206_vault::unix_now();
+    let mut lend = async |ticket: Id| match lender
+        .call(BrokerRequest::Lend {
+            lender: "lead".into(),
+            terms: LeaseTerms {
+                credential: name.clone(),
+                recipient: "coder".into(),
+                ticket,
+                destinations: vec![origin.clone()],
+                expires_at: now + 3600,
+                max_uses: None,
+                business_case: "run the ticket's checks".into(),
+            },
+        })
+        .await
+        .unwrap()
+    {
+        BrokerReply::Lease(lease) => lease.id,
+        other => panic!("expected a lease, got {other:?}"),
+    };
+    let ends = lend(closing.id).await;
+    let stays = lend(staying.id).await;
+    let survives = lend(unpaired.id).await;
+
+    let state = async |user: &mut Client, id| -> LeaseState {
+        let BrokerReply::Leases(leases) = user.call(BrokerRequest::Leases).await.unwrap() else {
+            panic!("no leases");
+        };
+        let lease: &Lease = leases.iter().find(|lease| lease.id == id).unwrap();
+        lease.state
+    };
+
+    // A ticket closed while the gateway cannot reach the vault keeps its
+    // lease for now (no use names a closed ticket), but cannot reopen
+    // until the lease has ended.
+    let cancel = StatusChange::Cancel {
+        reason: "not needed".into(),
+    };
+    let cancelled = board.status(unpaired.id, cancel.clone()).await;
+    assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
+    assert_eq!(state(&mut user, survives).await, LeaseState::Live);
+    assert!(kind(board.status(unpaired.id, StatusChange::Reopen).await).is_some());
+    assert_eq!(
+        board.get(unpaired.id).await.ticket.status,
+        TicketStatus::Cancelled
+    );
+    assert_eq!(
+        send(
+            &board.gateway,
+            Command::PairBroker {
+                pairing: a206_core::BrokerPairing::new(token.expose().to_owned()),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let reopened = board.status(unpaired.id, StatusChange::Reopen).await;
+    assert_eq!(view(reopened).ticket.status, TicketStatus::Ready);
+    assert!(matches!(
+        state(&mut user, survives).await,
+        LeaseState::Revoked {
+            by: LeaseEnd::TicketClosed,
+            ..
+        }
+    ));
+
+    // A comment closes nothing; cancelling does.
+    assert!(matches!(
+        board
+            .change(closing.id, None, TicketChange::Comment("first pass".into()))
+            .await,
+        Reply::Ticket(_)
+    ));
+    assert_eq!(state(&mut user, ends).await, LeaseState::Live);
+    let cancelled = board.status(closing.id, cancel).await;
+    assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
+    assert!(matches!(
+        state(&mut user, ends).await,
+        LeaseState::Revoked {
+            by: LeaseEnd::TicketClosed,
+            ..
+        }
+    ));
+    assert_eq!(state(&mut user, stays).await, LeaseState::Live);
+
+    // Its leases ended when it closed, so it reopens without the vault.
+    user.call(BrokerRequest::Lock).await.unwrap();
+    let reopened = board.status(closing.id, StatusChange::Reopen).await;
+    assert_eq!(view(reopened).ticket.status, TicketStatus::Ready);
+    user.call(BrokerRequest::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
