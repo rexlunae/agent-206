@@ -164,15 +164,22 @@ pub(crate) fn run(command: Command) {
     let state = consume_context::<State>();
     let palette::Open(mut palette) = consume_context::<palette::Open>();
     let route = dioxus::router::router().current::<Route>();
-    if command == Command::Quit {
-        dioxus::desktop::window().close();
+    let now = super::Now {
+        setup: *state.setup.peek(),
+        task_open: try_consume_context::<crate::tasks::Tasks>()
+            .is_some_and(|tasks| tasks.0.peek().is_some()),
+        ready: state.ready(),
+    };
+    if !command.allowed(now) {
         return;
     }
-    // Gateway setup replaces the workspace until it is done.
-    if *state.setup.peek() {
-        return;
+    if command.changes_page(&route)
+        && let Some(super::FrameFocus(mut refocus)) = try_consume_context()
+    {
+        refocus.set(true);
     }
     match command {
+        Command::Quit => dioxus::desktop::window().close(),
         Command::Run(action) => {
             palette.set(false);
             palette::run(state, action);
@@ -186,7 +193,6 @@ pub(crate) fn run(command: Command) {
             }
         }
         Command::ToggleSidebar => consume_context::<NavWidths>().toggle(&route),
-        Command::Quit => {}
     }
 }
 

@@ -29,6 +29,19 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Whether it may run now, as the controls on the page it stands for
+    /// would: never while gateway setup replaces the workspace or a task
+    /// dialog (setup steps, an import) holds the window, as a modal sheet
+    /// disables an app's menus; New Chat only while the gateway can take a
+    /// conversation. Quit always runs.
+    pub(crate) fn allowed(&self, now: Now) -> bool {
+        match self {
+            Self::Quit => true,
+            _ if now.setup || now.task_open => false,
+            Self::Run(Action::NewConversation) => now.ready,
+            _ => true,
+        }
+    }
     /// Whether choosing it on `shown` shows another page, which takes away
     /// whatever the page it leaves had focused.
     pub(crate) fn changes_page(&self, shown: &Route) -> bool {
@@ -54,6 +67,23 @@ impl Command {
         }
     }
 }
+
+/// What decides whether a menu item may run.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Now {
+    /// Gateway setup replaces the workspace.
+    pub(crate) setup: bool,
+    /// A task dialog is open over the page.
+    pub(crate) task_open: bool,
+    /// The gateway answers and is not busy.
+    pub(crate) ready: bool,
+}
+
+/// Set by an item that shows another page: the shell focuses its frame
+/// again once the page is drawn, since the page it left may have held the
+/// focus, and keys then reach the shell's handler again.
+#[derive(Clone, Copy)]
+pub(crate) struct FrameFocus(pub(crate) Signal<bool>);
 
 /// A key that chooses an item together with the platform's command key:
 /// ⌘ on macOS, Ctrl elsewhere.
@@ -552,6 +582,42 @@ mod tests {
             None
         );
         assert_eq!(command_for_key(&menus, Code::KeyZ, ctrl), None);
+    }
+
+    #[test]
+    fn items_wait_while_setup_or_a_task_holds_the_window() {
+        let free = Now {
+            ready: true,
+            ..Now::default()
+        };
+        let go = Command::Run(Action::Open(Route::Projects {}));
+        let new_chat = Command::Run(Action::NewConversation);
+        assert!(go.allowed(free));
+        assert!(new_chat.allowed(free));
+        // An import that is applying keeps its dialog until it answers.
+        for held in [
+            Now {
+                task_open: true,
+                ..free
+            },
+            Now {
+                setup: true,
+                ..free
+            },
+        ] {
+            for command in [
+                &go,
+                &new_chat,
+                &Command::Palette,
+                &Command::Run(Action::Task(Task::GetStarted)),
+            ] {
+                assert!(!command.allowed(held), "{command:?} {held:?}");
+            }
+            assert!(Command::Quit.allowed(held));
+        }
+        // New Chat waits for a gateway that can take it, as its buttons do.
+        assert!(!new_chat.allowed(Now::default()));
+        assert!(go.allowed(Now::default()));
     }
 
     #[test]

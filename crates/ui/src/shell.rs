@@ -146,10 +146,11 @@ pub(crate) fn Shell() -> Element {
         }
     });
     let mut frame = use_signal(|| None::<std::rc::Rc<MountedData>>);
-    // A menu shortcut that changes the page can take the focused control
-    // away with the page it leaves, which leaves later keys with the
-    // document instead of this frame; it takes focus back once drawn.
-    let mut refocus = use_signal(|| false);
+    // A menu item that changes the page can take the focused control away
+    // with the page it leaves, which leaves later keys with the document
+    // instead of this frame; it asks for focus back, given once drawn.
+    let crate::menu::FrameFocus(mut refocus) =
+        use_context_provider(|| crate::menu::FrameFocus(Signal::new(false)));
     use_effect(move || {
         if refocus() {
             refocus.set(false);
@@ -158,7 +159,6 @@ pub(crate) fn Shell() -> Element {
             }
         }
     });
-    let shown = route.clone();
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
         AppFrame { class: "a206-shell", tabindex: "-1",
@@ -171,7 +171,6 @@ pub(crate) fn Shell() -> Element {
                     event.prevent_default();
                     // A held key runs its item once, as a menu does.
                     if !event.is_auto_repeating() {
-                        refocus.set(command.changes_page(&shown));
                         crate::menu::run(command);
                     }
                     return;
