@@ -3556,6 +3556,41 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         panic!("agent unavailable");
     };
     assert_eq!(recorded.digest, definition.digest);
+    assert_eq!(thread.model, None, "a definition naming no model sets none");
+
+    // The model a definition names is the one its provider's catalog lists;
+    // one no catalog lists, or not on the named connection, is refused.
+    let named =
+        |model: String, connection: Option<String>| a206_core::AgentModel { model, connection };
+    for (id, model) in [
+        ("modeled", named(rig.model.model.clone(), None)),
+        ("missing", named(nonce(), None)),
+        ("elsewhere", named(rig.model.model.clone(), Some(nonce()))),
+    ] {
+        let mut definition = draft(id, a206_core::Function::Code, false);
+        definition.model = Some(model);
+        let saved = rig
+            .run(Command::SaveAgent {
+                draft: definition,
+                expected_digest: None,
+            })
+            .await;
+        assert_eq!(saved, Reply::Ok);
+        let set = rig
+            .run(Command::SetStaffing {
+                staffing: staffing(id),
+                expected: None,
+            })
+            .await;
+        assert_eq!(set, Reply::Ok);
+    }
+    assert_eq!(kind(start("missing").await), Some(ErrorKind::Conflict));
+    assert_eq!(kind(start("elsewhere").await), Some(ErrorKind::Conflict));
+    let Reply::Thread(modeled) = start("modeled").await else {
+        panic!("agent conversation with a model refused");
+    };
+    assert_eq!(modeled.model.as_ref(), Some(&rig.model));
+    assert!(modeled.grant.models.contains(&rig.model));
 
     // Its authority is the staffing's: the conversation cannot widen it.
     let permit = rig

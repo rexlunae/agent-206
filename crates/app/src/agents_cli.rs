@@ -102,8 +102,14 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
         AgentsAction::Create { id, file } => {
             let draft = match file {
                 Some(file) => agents::from_toml(&id, &read(&file)?)?,
-                None => match edited(&id, TEMPLATE)? {
-                    Some(draft) => draft,
+                None => match edited(TEMPLATE)? {
+                    Some(edit) => {
+                        let saved = match agents::from_toml(&id, &edit.text) {
+                            Ok(draft) => save(client, draft, None).await,
+                            Err(error) => Err(error.into()),
+                        };
+                        return edit.kept_unless(saved);
+                    }
                     None => bail!("the template was not changed; no agent was created"),
                 },
             };
@@ -117,8 +123,14 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
         AgentsAction::Edit { id, .. } => {
             let agent = agent(client, &id).await?;
             let text = agents::to_toml(agent.definition)?;
-            match edited(&id, &text)? {
-                Some(draft) => save(client, draft, Some(agent.digest)).await,
+            match edited(&text)? {
+                Some(edit) => {
+                    let saved = match agents::from_toml(&id, &edit.text) {
+                        Ok(draft) => save(client, draft, Some(agent.digest)).await,
+                        Err(error) => Err(error.into()),
+                    };
+                    edit.kept_unless(saved)
+                }
                 None => {
                     eprintln!("no changes");
                     Ok(())
@@ -223,42 +235,74 @@ fn read(file: &Path) -> Result<String> {
     Ok(text)
 }
 
-/// Open `text` in the user's editor and read back the agent it defines;
-/// `None` if the text was left unchanged. An edit that does not parse is
-/// kept in a file named in the error, so it is not lost.
-fn edited(id: &str, text: &str) -> Result<Option<AgentDraft>> {
+/// The user's edit, in the file they wrote it in. The file is removed when
+/// this is dropped, so only [`Edit::kept_unless`] decides its fate.
+struct Edit {
+    text: String,
+    file: tempfile::NamedTempFile,
+}
+impl Edit {
+    /// `result`, removing the file if it succeeded and otherwise keeping it
+    /// and naming it, so an edit the gateway refused is not lost.
+    fn kept_unless(self, result: Result<()>) -> Result<()> {
+        result.map_err(|error| keep(self.file, error))
+    }
+}
+
+/// `error`, after keeping `file` and naming it.
+fn keep(file: tempfile::NamedTempFile, error: anyhow::Error) -> anyhow::Error {
+    match file.keep() {
+        Ok((_, path)) => error.context(format!(
+            "nothing was saved; your edit is in {}, and `--file` can send it once it is fixed",
+            path.display()
+        )),
+        Err(kept) => error.context(format!(
+            "nothing was saved, and your edit could not be kept: {}",
+            kept.error
+        )),
+    }
+}
+
+/// Open `text` in the user's editor and read back what they wrote; `None`
+/// if they left it unchanged. Once the editor ran, a failure keeps the file
+/// and names it.
+fn edited(text: &str) -> Result<Option<Edit>> {
     use std::io::Write as _;
     let mut file = tempfile::Builder::new()
-        .prefix(&format!("agent206-{id}-"))
+        .prefix("agent206-agent-")
         .suffix(".toml")
         .tempfile()?;
     file.write_all(text.as_bytes())?;
     file.flush()?;
     let editor = editor();
-    let mut words = editor.split_whitespace();
-    let program = words.next().unwrap_or("vi");
-    let status = std::process::Command::new(program)
-        .args(words)
+    let Some((program, arguments)) = shlex::split(&editor)
+        .filter(|words| !words.is_empty())
+        .map(|mut words| (words.remove(0), words))
+    else {
+        bail!("could not read the editor command `{editor}`; check its quotes");
+    };
+    let status = std::process::Command::new(&program)
+        .args(arguments)
         .arg(file.path())
         .status()
         .with_context(|| format!("could not start the editor `{editor}`"))?;
     if !status.success() {
-        bail!("the editor `{editor}` exited with {status}; nothing was saved");
+        return Err(keep(
+            file,
+            anyhow::anyhow!("the editor `{editor}` exited with {status}"),
+        ));
     }
-    let changed = read(file.path())?;
+    let changed = match read(file.path()) {
+        Ok(changed) => changed,
+        Err(error) => return Err(keep(file, error)),
+    };
     if changed == text {
         return Ok(None);
     }
-    match agents::from_toml(id, &changed) {
-        Ok(draft) => Ok(Some(draft)),
-        Err(error) => {
-            let (_, path) = file.keep()?;
-            Err(anyhow::Error::new(error).context(format!(
-                "nothing was saved; your edit is in {}, and `--file` can send it once it is fixed",
-                path.display()
-            )))
-        }
-    }
+    Ok(Some(Edit {
+        text: changed,
+        file,
+    }))
 }
 
 /// `$VISUAL`, then `$EDITOR`, then `vi`.
@@ -317,9 +361,16 @@ mod tests {
 
     #[test]
     fn a_shown_file_reads_back_as_the_same_agent() {
-        let text = "name = \"Coder\"\nrole = \"Writes code.\"\nfunction = \"code\"\n\
-                    model = \"m\"\nroutes = [\"reviewer\"]\nmax_active = 2\ndisabled = true\n";
-        let draft = agents::from_toml("coder", text).unwrap();
+        let model = uuid::Uuid::new_v4().to_string();
+        let text = format!(
+            "name = \"Coder\"\nrole = \"Writes code.\"\nfunction = \"code\"\n\
+             model = \"{model}\"\nroutes = [\"reviewer\"]\nmax_active = 2\ndisabled = true\n"
+        );
+        let draft = agents::from_toml("coder", &text).unwrap();
+        assert_eq!(
+            draft.model.as_ref().map(|m| m.model.as_str()),
+            Some(model.as_str())
+        );
         let shown = agents::to_toml(draft.clone()).unwrap();
         assert_eq!(agents::from_toml("coder", &shown).unwrap(), draft);
     }

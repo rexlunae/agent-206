@@ -72,6 +72,38 @@ fn apply(
     thread.named_tools = None;
 }
 
+/// The provider model an agent names: the one fresh catalog entry with its
+/// name, on the connection it labels when it labels one. None, or several,
+/// is refused, never replaced by another model.
+fn resolve(state: &Snapshot, named: &a206_core::AgentModel) -> Result<a206_core::ModelKey> {
+    let now = super::now();
+    let mut found = state
+        .catalogs
+        .iter()
+        .filter(|c| !c.stale(now))
+        .flat_map(|c| &c.models)
+        .map(|m| &m.key)
+        .filter(|key| key.model == named.model)
+        .filter(|key| {
+            named.connection.as_ref().is_none_or(|label| {
+                state
+                    .settings
+                    .providers
+                    .iter()
+                    .any(|p| p.id == key.provider && p.label == *label)
+            })
+        });
+    match (found.next(), found.next()) {
+        (Some(key), None) => Ok(key.clone()),
+        (None, _) => Err(GatewayError::Conflict(
+            "a model this agent names is not listed by a current provider catalog; refresh the provider or edit the agent",
+        )),
+        (Some(_), Some(_)) => Err(GatewayError::Conflict(
+            "several connections list a model this agent names; name its connection in the agent",
+        )),
+    }
+}
+
 /// Most agents staffed on one project.
 pub(crate) const MAX_PER_PROJECT: usize = 64;
 
@@ -290,9 +322,27 @@ impl Gateway {
             .ok_or(GatewayError::Invalid(
                 "conversations with Operate and Manage agents are not available yet",
             ))?;
+        // The models the definition names, each listed by exactly one fresh
+        // catalog; one that is not is refused rather than replaced.
+        let model = definition
+            .definition
+            .model
+            .as_ref()
+            .map(|m| resolve(&store.state, m))
+            .transpose()?;
+        let helpers = definition
+            .definition
+            .helper_models
+            .iter()
+            .map(|m| resolve(&store.state, m))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
         let mut thread = Thread::new(title, mode);
         thread.project = Some(project);
         thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+        thread.grant.models = helpers.clone();
+        thread.grant.models.extend(model.clone());
+        thread.subagent_models = helpers;
+        thread.model = model;
         apply(&mut thread, &staffing, &definition.ceiling());
         store.state.threads.push(thread.clone());
         store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
