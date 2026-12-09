@@ -30,8 +30,8 @@ const RECHECK: Duration = Duration::from_secs(60);
 const BRIEF_HISTORY: usize = 8 * 1024;
 /// The longest conversation title.
 const MAX_THREAD_TITLE: usize = 512;
-/// The most of one link's target a brief carries.
-const BRIEF_LINK: usize = 512;
+/// Room a brief keeps for its headings and notes.
+const BRIEF_SPARE: usize = 1024;
 /// The most of the ticket's content a brief carries, below the 128 KiB a
 /// message may have, with room for the wrapping around it.
 const BRIEF_CONTENT: usize = 120 * 1024;
@@ -55,10 +55,11 @@ struct Start {
 impl Gateway {
     /// Start Ready tickets as agents can take them, until the gateway stops.
     pub async fn supervise_tickets(&self) {
-        // Tickets whose run the last restart interrupted go to the user
-        // first, so none holds its agent's slot with nothing working it.
-        if let Err(error) = self.settle_interrupted() {
-            crate::error::handle("settle_interrupted", &error);
+        // Tickets whose run failed without the failure being recorded,
+        // as when a restart interrupted it, go to the user first, so none
+        // holds its agent's slot with nothing working it.
+        if let Err(error) = self.settle_unrecorded_failures() {
+            crate::error::handle("settle_unrecorded_failures", &error);
         }
         loop {
             if let Err(error) = self.work_ready_tickets().await {
@@ -323,33 +324,35 @@ impl Gateway {
         }
     }
 
-    /// Send to the user every Active ticket worked in a conversation whose
-    /// run the last restart interrupted: no run works it any more.
-    fn settle_interrupted(&self) -> Result<()> {
+    /// Send to the user every Active ticket whose agent's conversation for
+    /// it holds a failed run. A recorded failure moves the ticket to the
+    /// user, so such a failure went unrecorded: the restart that marked an
+    /// interrupted run failed, or a failed settlement. Read from what is
+    /// saved, so a restart part way through finds the rest again. Run only
+    /// before the supervisor starts anything, so no start is under way.
+    fn settle_unrecorded_failures(&self) -> Result<()> {
         let mut store = self.lock()?;
-        let interrupted = std::mem::take(&mut store.interrupted);
         let mut changed = false;
-        for conversation in interrupted {
-            let Some(agent) = store
-                .thread(conversation)
-                .ok()
-                .and_then(|t| t.agent.as_ref().map(|a| a.id.clone()))
-            else {
-                continue;
-            };
-            let Some(id) = store.open_ticket_worked_in(&agent, conversation)? else {
-                continue;
-            };
+        for id in store.active_agent_tickets()? {
             let StoredTicket { ticket, number } = stored(&store, id)?;
-            if ticket.status != TicketStatus::Active {
+            let Party::Agent(agent) = &ticket.assignee else {
                 continue;
-            }
-            ask_user(
-                &mut store,
-                ticket,
-                number,
-                "The gateway restarted while a run worked this ticket.".to_owned(),
-            )?;
+            };
+            let failed = ticket
+                .conversations
+                .get(agent)
+                .and_then(|c| store.thread(*c).ok())
+                .filter(|t| t.state == RunState::Failed)
+                .map(|t| {
+                    t.error
+                        .as_ref()
+                        .map_or_else(|| "no report".to_owned(), |e| e.message.clone())
+                });
+            let Some(report) = failed else {
+                continue;
+            };
+            let text = format!("The last run on this ticket failed: {report}");
+            ask_user(&mut store, ticket, number, text)?;
             changed = true;
         }
         if changed {
@@ -507,14 +510,20 @@ fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
     }
     if !ticket.links.is_empty() {
         content.push_str("\n## Links\n");
+        // Whole links only, while they leave room for the history: a
+        // link cut short names something else.
+        let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);
+        let mut left = ticket.links.len();
         for link in &ticket.links {
-            let target = link.target();
-            if target.len() > BRIEF_LINK {
-                let cut = clip_to(target.to_owned(), BRIEF_LINK);
-                content.push_str(&format!("- {cut}… (cut)\n"));
-            } else {
-                content.push_str(&format!("- {target}\n"));
+            let line = format!("- {}\n", link.target());
+            if content.len() + line.len() > room {
+                break;
             }
+            content.push_str(&line);
+            left -= 1;
+        }
+        if left > 0 {
+            content.push_str(&format!("- ({left} more links are not shown here.)\n"));
         }
     }
     let history = recent_history(store, ticket.id)?;
@@ -693,11 +702,16 @@ mod tests {
         let id = view.ticket.id;
 
         // Active in its agent's conversation, as a start leaves it, with
-        // the run there cut short by a restart.
+        // the run there marked failed by a restart.
         let agents = gateway.state_dir(a206_core::agents::DIRECTORY).unwrap();
         let definition = crate::agents::find(&agents, &agent).unwrap();
         let mut thread = a206_core::Thread::new(nonce(), Mode::Code);
         thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+        thread.state = RunState::Failed;
+        thread.error = Some(a206_core::ErrorReport::new(
+            a206_core::ErrorKind::Unavailable,
+            "The gateway restarted while this run was in progress.",
+        ));
         let conversation = thread.id;
         {
             let mut store = gateway.lock().unwrap();
@@ -716,16 +730,28 @@ mod tests {
             );
             next.conversations.insert(agent.clone(), conversation);
             write(&mut store, next, number, events).unwrap();
-            store.interrupted.push(conversation);
         }
+        // A ticket Active after a run that ended without changing it keeps
+        // its slot: only a failed run is settled.
+        let complete = |state: RunState| {
+            let mut store = gateway.lock().unwrap();
+            store.thread_mut(conversation).unwrap().state = state;
+            store.persist(None).unwrap();
+        };
+        complete(RunState::Complete);
+        gateway.settle_unrecorded_failures().unwrap();
+        assert_eq!(
+            stored(&gateway.lock().unwrap(), id).unwrap().ticket.status,
+            TicketStatus::Active
+        );
+        complete(RunState::Failed);
 
-        gateway.settle_interrupted().unwrap();
+        gateway.settle_unrecorded_failures().unwrap();
         let store = gateway.lock().unwrap();
         let ticket = stored(&store, id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
         assert_eq!(ticket.assignee, Party::User);
-        assert!(store.interrupted.is_empty());
     }
 
     #[test]

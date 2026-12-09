@@ -182,6 +182,18 @@ impl Store {
         Ok(None)
     }
 
+    /// Open tickets that are Active and assigned to an agent.
+    pub fn active_agent_tickets(&self) -> Result<Vec<Id>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
+        Ok(summaries(&mut stmt, [])?
+            .into_iter()
+            .filter(|s| s.status == a206_core::tickets::TicketStatus::Active)
+            .map(|s| s.id)
+            .collect())
+    }
+
     /// The agents assigned an open ticket that is Ready (AGT-041).
     pub fn agents_holding_ready_tickets(&self) -> Result<Vec<String>> {
         let mut stmt = self

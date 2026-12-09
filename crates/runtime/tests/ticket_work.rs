@@ -179,6 +179,9 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
         .await;
     let mut first = desk.draft(TicketKind::Task, TicketPriority::High);
     first.parent = Some(goal.ticket.id);
+    // A long link is sent whole.
+    let link = format!("https://{}/{}", nonce(), "p".repeat(1900));
+    first.links = vec![tickets::Link::Url(link.clone())];
     let first = desk.ticket(first).await;
 
     // One at a time, the most urgent first (AGT-040, AGT-041).
@@ -210,6 +213,7 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
         &first.ticket.brief,
         &first.ticket.acceptance[0].text,
         &goal.ticket.title,
+        &link,
     ] {
         assert!(sent.contains(part.as_str()), "the brief lacks {part}");
     }
