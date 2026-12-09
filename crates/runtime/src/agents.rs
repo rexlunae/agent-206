@@ -169,6 +169,27 @@ pub fn save(
     expected_digest: Option<&str>,
 ) -> Result<Agent, AgentError> {
     let id = draft.id.clone();
+    let text = to_toml(draft)?;
+    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
+    let agent = parse(Source {
+        id: id.clone(),
+        text: text.clone(),
+        digest,
+    })?;
+    agent_profiles::write_file(
+        dir,
+        &id,
+        text.as_bytes(),
+        expected_digest,
+        MAX_FILE,
+        MAX_AGENTS,
+    )?;
+    Ok(agent)
+}
+
+/// The agent file text for `draft`, as the gateway writes it: what
+/// `agent206 agents show` prints and `create`/`edit` read back.
+pub fn to_toml(draft: AgentDraft) -> Result<String, AgentError> {
     let (model, connection) = match draft.model {
         Some(m) => (Some(m.model), m.connection),
         None => (None, None),
@@ -198,22 +219,19 @@ pub fn save(
         avatar: draft.avatar,
         disabled: draft.disabled,
     };
-    let text = toml::to_string(&file).map_err(AgentError::Encode)?;
-    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
-    let agent = parse(Source {
-        id: id.clone(),
-        text: text.clone(),
-        digest,
-    })?;
-    agent_profiles::write_file(
-        dir,
-        &id,
-        text.as_bytes(),
-        expected_digest,
-        MAX_FILE,
-        MAX_AGENTS,
-    )?;
-    Ok(agent)
+    toml::to_string(&file).map_err(AgentError::Encode)
+}
+
+/// The agent `id` defined by agent file `text`, checked as the gateway
+/// checks a file it reads (AGT-002), so a client can refuse a bad edit
+/// before sending it.
+pub fn from_toml(id: &str, text: &str) -> Result<AgentDraft, AgentError> {
+    parse(Source {
+        id: id.into(),
+        text: text.into(),
+        digest: String::new(),
+    })
+    .map(|agent| agent.definition)
 }
 
 /// The marker left beside a deleted agent's file: `<id>.retired`.

@@ -22,10 +22,10 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 7 | 15 | 17 | 4 |
+| Agents | 7 | 17 | 17 | 2 |
 | Tickets | 13 | 13 | 19 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
-| Runs | 24 | 9 | 1 | 2 |
+| Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
@@ -45,7 +45,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | Schedules, heartbeats, extension checks become triggers | Partial: one job model with three kinds already (`Job`, `JobKind`); target is a conversation, action is always send-message |
 | Delivery becomes watchers | Missing for tickets; send-message delivery conforms (TRG-083) |
 | Subagents become helpers | Partial: behavior matches; names (`subagent_*`) and the profile-borrowing rule differ |
-| `SOUL.md`/`IDENTITY.md` become personality | Conflicts: both are read as instruction files (`crates/runtime/src/instructions.rs`) |
+| `SOUL.md`/`IDENTITY.md` become personality | Partial: neither is read as instructions; `agent206 agents personality` offers them to the project's default agent for review; import and the app do not offer them yet |
 | Literate-ai work items kept separate from tickets | Conforms: the worklog extension is independent of the operations board; nothing explains the difference to agents yet (TKT-101) |
 | One client, many gateways | Missing: a profile saves one gateway target (`connection.toml`); `--remote` overrides it for one CLI invocation |
 
@@ -76,19 +76,19 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
-| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); the desktop and web app create (a step-by-step dialog), edit, disable and delete agents on the Agents page and each agent's page (UI tests); the terminal client does not, and delete has no open-ticket check because tickets do not exist |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); `agent206 agents` lists, shows, creates and edits (from a file or in `$EDITOR`, guarded by the digest of the version shown), disables, enables and deletes them (`crates/app/tests/agents.rs`); the desktop and web app create (a step-by-step dialog), edit, disable and delete agents on the Agents page and each agent's page (UI tests); the terminal client does not, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
 | AGT-007 | Partial | A disabled agent cannot start new conversations; its existing conversations still run; tickets do not exist |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
-| AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
+| AGT-020 | Partial | An agent's conversation gets its mode's prompt, then "You are NAME" with the role, its personality and its instructions (`ThreadAgent::prompt`), then the project instruction files and the development process, each under its own heading; offered skills and the ticket brief are not in the prompt |
 | AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
-| AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), offered on each agent's page in the desktop and web app with grants chosen within the agent's ceiling (UI tests); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
-| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project (gateway test); tickets do not exist |
+| AGT-024 | Partial | `SOUL.md` and `IDENTITY.md` are never read as instructions; a run lists them as not read, naming the offer (`instructions::PERSONALITY`, runtime context test); `PersonalityProposal` reads them through the confined reader and `agent206 agents personality` shows them beside the default agent's personality and saves them only on the user's yes, guarded by its digest (`crates/app/tests/agents.rs`); import and the app do not offer them yet |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) and from each agent's page in the desktop and web app, with grants chosen within the agent's ceiling (UI tests); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
+| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Missing | |
@@ -199,8 +199,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-055 | Missing | |
 | RUN-056 | Conforms | `subagent_spawn` gives no capabilities or tools unless named; a named tool keeps the caller's setting, any other tool is denied unless the user sets it on the subagent (`Thread::named_tools`, `tools::decide`) |
 | RUN-057 | Partial | `subagent_spawn` tells the model to request the least the task needs; the subagent tree shows each child's mode, model and profile, not its grant beside the parent's |
-| RUN-060 | Conflicts | Also reads `SOUL.md` and `IDENTITY.md` |
-| RUN-061 | Partial | `USER.md`, `MEMORY.md`, `HEARTBEAT.md` are not read; `SOUL.md`/`IDENTITY.md` are |
+| RUN-060 | Conforms | `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md` (`instructions::FILES`) |
+| RUN-061 | Conforms | None of them is read into the prompt; `SOUL.md`/`IDENTITY.md` are listed as not read (AGT-024) |
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
