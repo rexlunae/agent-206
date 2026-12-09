@@ -512,6 +512,12 @@ pub enum Request {
     Reveal {
         name: String,
     },
+    /// Gateway or user role, version 26: take a deleted agent off every
+    /// credential's access list, so an agent created later with its id
+    /// starts with no access. Only narrows access. Answered `Ok`.
+    ForgetAgent {
+        agent: String,
+    },
     /// Mint the gateway pairing for this unlock (user role, step-up). It
     /// replaces any earlier pairing; locking the vault voids it.
     PairGateway,
@@ -588,6 +594,7 @@ impl std::fmt::Debug for Request {
             Self::AgentList { .. } => "AgentList",
             Self::SetAgentList { .. } => "SetAgentList",
             Self::Reveal { .. } => "Reveal",
+            Self::ForgetAgent { .. } => "ForgetAgent",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
             Self::Provider(_) => "Provider",

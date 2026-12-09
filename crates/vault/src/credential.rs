@@ -157,6 +157,40 @@ impl Vault {
         self.commit(|inner| inner.set(&key, json.as_str()))
     }
 
+    /// Take `agent` off every credential's access list, in one write, because
+    /// the agent was deleted: an agent created later with the same id starts
+    /// with no access (AUTH-080). Only narrows access, so it needs no
+    /// step-up. Returns how many lists named it.
+    pub fn forget_agent(&mut self, agent: &str) -> Result<usize, Error> {
+        let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
+        for (name, _) in self.credentials()? {
+            let mut list = self.agent_list(&name)?;
+            if list.remove(agent).is_none() {
+                continue;
+            }
+            let json = if list.is_empty() {
+                None
+            } else {
+                Some(Zeroizing::new(
+                    serde_json::to_string(&list).map_err(|_| Error::Corrupted)?,
+                ))
+            };
+            writes.push((agents_key(&name), json));
+        }
+        let count = writes.len();
+        if count > 0 {
+            self.commit(|inner| {
+                for (key, json) in &writes {
+                    match json {
+                        Some(json) => inner.set(key, json.as_str()),
+                        None => crate::forget(inner, key),
+                    }
+                }
+            })?;
+        }
+        Ok(count)
+    }
+
     /// Whether `agent` may have the broker use credential `name` in its work
     /// (AUTH-081): agent access is on, the credential is enabled, the agent
     /// is listed `use` or `lend` with its entry enabled, and the
@@ -632,6 +666,41 @@ mod tests {
             vault.check_agent_use(&random(), "writer"),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_deleted_agent_is_taken_off_every_list_in_one_write() {
+        let (_dir, mut vault, password) = unlocked();
+        let entry = |level| crate::AgentEntry {
+            level,
+            disabled: None,
+        };
+        let names: Vec<String> = (0..3).map(|_| random()).collect();
+        for (i, name) in names.iter().enumerate() {
+            vault
+                .put_credential(
+                    name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+            let mut list =
+                crate::AgentList::from([("gone".to_owned(), entry(crate::AgentLevel::Lend))]);
+            // The first credential lists only the deleted agent.
+            if i > 0 {
+                list.insert("kept".to_owned(), entry(crate::AgentLevel::Use));
+            }
+            vault.set_agent_list(name, &list).unwrap();
+        }
+        assert_eq!(vault.forget_agent("gone").unwrap(), 3);
+        assert_eq!(vault.forget_agent("gone").unwrap(), 0);
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert!(vault.agent_list(&names[0]).unwrap().is_empty());
+        for name in &names[1..] {
+            let list = vault.agent_list(name).unwrap();
+            assert_eq!(list.keys().collect::<Vec<_>>(), ["kept"]);
+        }
     }
 
     #[test]

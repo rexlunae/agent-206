@@ -2169,6 +2169,10 @@ impl Gateway {
                 id,
                 expected_digest,
             } => {
+                self.check_agent_deletable(&id, &expected_digest)?;
+                // Scrub the vault first: if this fails the agent stays, with
+                // its access, and the user can retry once the vault is open.
+                self.forget_agent_credentials(&id).await?;
                 self.delete_agent(id, expected_digest)?;
                 Ok(Reply::Ok)
             }

@@ -452,7 +452,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
             | Request::SshAgent(_),
-        ) => {}
+        )
+        | (Role::Gateway | Role::User, Request::ForgetAgent { .. }) => {}
         (Role::Gateway, _)
         | (
             Role::User,
@@ -820,6 +821,24 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 return Err(BrokerError::AgentListChanged);
             }
             vault.set_agent_list(&name, &agents).map_err(vault_error)?;
+            ok()
+        }
+        Request::ForgetAgent { agent } => {
+            if session.version < crate::proto::AGENT_USE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            // The gateway must hold the current pairing; the user needs no
+            // step-up, since this only takes access away.
+            let mut vault = match session.role {
+                Some(Role::Gateway) => paired(shared, session)?.0,
+                _ => shared.vault(),
+            };
+            let lists = vault.forget_agent(&agent).map_err(vault_error)?;
+            tracing::info!(
+                agent = agent.as_str(),
+                lists,
+                "deleted agent taken off access lists"
+            );
             ok()
         }
         Request::Reveal { name } => {

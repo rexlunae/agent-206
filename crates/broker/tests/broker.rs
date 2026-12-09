@@ -4877,3 +4877,57 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         replies[2]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_agent_comes_off_every_list_through_the_gateway_or_the_user() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList};
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let since = incarnation(&mut a, &name).await;
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        incarnation: since,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("gone".to_owned(), entry(AgentLevel::Use)),
+            ("other".to_owned(), entry(AgentLevel::Use)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let agents = |reply: Reply| match reply {
+        Reply::AgentList { agents, .. } => agents.into_keys().collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    // An unpaired gateway cannot; a paired one can.
+    let forget = |agent: &str| Request::ForgetAgent {
+        agent: agent.to_owned(),
+    };
+    let mut unpaired = Client::connect(&root, Role::Gateway).await.unwrap();
+    assert_eq!(
+        denied(unpaired.call(forget("gone")).await),
+        BrokerError::GatewayNotPaired
+    );
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    gateway.call(forget("gone")).await.unwrap();
+    let list = || Request::AgentList { name: name.clone() };
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["other"]);
+    // A user connection without step-up may also take access away.
+    let mut b = user(&root).await;
+    b.call(forget("other")).await.unwrap();
+    assert!(agents(a.call(list()).await.unwrap()).is_empty());
+}
