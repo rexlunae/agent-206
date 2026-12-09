@@ -134,12 +134,16 @@ fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
 /// with the same label offering the same model cannot be told apart when the
 /// agent starts, so such a choice is shown but cannot be picked.
 fn model_options(models: &[(AgentModel, String)]) -> Vec<SelectChoice> {
+    let mut shared = std::collections::BTreeMap::<&AgentModel, usize>::new();
+    for (choice, _) in models {
+        *shared.entry(choice).or_default() += 1;
+    }
     models
         .iter()
         .enumerate()
         .map(|(at, (choice, label))| {
             let mut option = SelectChoice::new(at.to_string(), label.clone());
-            if models.iter().filter(|(other, _)| other == choice).count() > 1 {
+            if shared.get(choice).is_some_and(|count| *count > 1) {
                 option.disabled = true;
                 option.description = Some(
                     "Two connections share this label. Give them different labels in Providers to choose it."
@@ -250,7 +254,12 @@ pub(crate) fn AgentDialog(
             },
             busy,
             failure,
-            move || onsaved.call(saved),
+            None,
+            move |taken| {
+                if taken {
+                    onsaved.call(saved)
+                }
+            },
         );
     };
 
