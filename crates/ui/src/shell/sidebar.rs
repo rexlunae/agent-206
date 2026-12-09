@@ -77,13 +77,7 @@ pub(super) fn Sidebar() -> Element {
     let Counts { waiting, running } = *counts.read();
     let connected = (state.connected)();
     let mut expanded = use_context::<NavWidths>().on(&route);
-    let rail = !expanded();
     let on_gateway = route == (Route::Gateway {});
-    let gateway = if connected {
-        "Gateway connected"
-    } else {
-        "Gateway offline"
-    };
     rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
         expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),
         title: rsx! { Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, img { src: asset!("/assets/agent206.svg"), alt: "", width: "26", height: "26" } "Agent 206" } },
@@ -109,19 +103,36 @@ pub(super) fn Sidebar() -> Element {
                 current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
             }
         }
-        // The way to the gateway's page says whether the gateway answers, in
-        // color wherever the user is: green while it does. In the rail the
-        // dot alone says it.
+        GatewayStatus { connected, current: on_gateway }
+        SignOut {}
+    } }
+}
+
+/// The way to the gateway's page, which says whether the gateway answers, in
+/// color wherever the user is: green while it does. In the rail the dot alone
+/// says it. Chosen from the sidebar as a drawer, it closes the drawer, as the
+/// menu's links do.
+#[component]
+fn GatewayStatus(connected: bool, current: bool) -> Element {
+    let dismiss = use_nav_dismiss();
+    // As the sidebar is drawn now: an open drawer has room for the words.
+    let rail = use_nav_rail();
+    let gateway = if connected {
+        "Gateway connected"
+    } else {
+        "Gateway offline"
+    };
+    rsx! {
         Cluster { justify: if rail { ClusterJustify::Center } else { ClusterJustify::Start },
             LinkButton { size: ButtonSize::Sm, href: Route::Gateway {}.to_string(),
-                variant: if on_gateway { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
-                aria_current: on_gateway.then_some("page"),
+                variant: if current { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                aria_current: current.then_some("page"),
                 aria_label: rail.then_some(gateway), title: rail.then_some(gateway),
+                onclick: move |_| dismiss(()),
                 Badge { tone: if connected { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
                     if !rail { "{gateway}" }
                 }
             }
         }
-        SignOut {}
-    } }
+    }
 }
