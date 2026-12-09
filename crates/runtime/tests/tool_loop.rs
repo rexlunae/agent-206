@@ -3640,6 +3640,31 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     assert_eq!(removed, Reply::Ok);
     assert!(thread_of(&rig, thread.id).grant.capabilities.is_empty());
     assert_eq!(reads().await, ToolPermission::Deny);
+    // Every tool is denied below it, not only those needing a grant, and
+    // the helper cannot run either.
+    let Reply::Tools(list) = rig.run(Command::ListTools { thread: helper.id }).await else {
+        panic!("tool listing failed");
+    };
+    assert!(
+        list.tools
+            .iter()
+            .all(|t| t.effective == ToolPermission::Deny),
+        "{:?}",
+        list.tools
+            .iter()
+            .filter(|t| t.effective != ToolPermission::Deny)
+            .map(|t| &t.name)
+            .collect::<Vec<_>>()
+    );
+    let helper_sent = rig
+        .run(Command::Send {
+            thread: helper.id,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        })
+        .await;
+    assert_eq!(kind(helper_sent), Some(ErrorKind::PermissionDenied));
     let sent = rig
         .run(Command::Send {
             thread: thread.id,

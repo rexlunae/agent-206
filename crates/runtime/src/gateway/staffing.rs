@@ -12,21 +12,35 @@ use a206_core::{
     agents::{MAX_STAFFED_TOOLS, ThreadAgent},
 };
 
-/// Refuse a run of an agent's conversation unless the agent is staffed on
-/// the conversation's project (AGT-031). Other conversations pass.
+/// Refuse a run of an agent's conversation, or of a helper under one,
+/// unless the agent is staffed on the conversation's project (AGT-031).
+/// Other conversations pass.
 pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
-    let Some(agent) = &thread.agent else {
-        return Ok(());
-    };
-    check(
-        thread.project.is_some_and(|project| {
-            state
-                .staffing
-                .iter()
-                .any(|s| s.project == project && s.agent == agent.id)
-        }),
-        GatewayError::Denied("this agent is no longer staffed on the conversation's project"),
-    )
+    // The conversation and each ancestor, so a helper stops with its agent.
+    let mut current = Some(thread);
+    let mut depth = 0;
+    while let Some(t) = current {
+        if let Some(agent) = &t.agent {
+            check(
+                t.project.is_some_and(|project| {
+                    state
+                        .staffing
+                        .iter()
+                        .any(|s| s.project == project && s.agent == agent.id)
+                }),
+                GatewayError::Denied(
+                    "this agent is no longer staffed on the conversation's project",
+                ),
+            )?;
+        }
+        depth += 1;
+        check(
+            depth <= 64,
+            GatewayError::Invalid("conversation delegation is too deep"),
+        )?;
+        current = t.parent.and_then(|p| state.thread(p));
+    }
+    Ok(())
 }
 
 /// Refuse changing a grant, tool setting, budget or mode on an agent's
@@ -54,6 +68,8 @@ fn apply(
         .collect();
     thread.tool_permissions = staffing.tool_permissions.clone();
     thread.tool_budget = staffing.budget;
+    // Staffed again after a removal: the staffing's tools apply once more.
+    thread.named_tools = None;
 }
 
 /// Most agents staffed on one project.
@@ -193,8 +209,13 @@ impl Gateway {
             t.project == Some(expected.project)
                 && t.agent.as_ref().is_some_and(|a| a.id == expected.agent)
         }) {
+            // Every tool is denied: settings it had become Deny, and an empty
+            // task scope denies the rest, here and in every helper below.
             thread.grant.capabilities.clear();
-            thread.tool_permissions.clear();
+            for permission in thread.tool_permissions.values_mut() {
+                *permission = a206_core::ToolPermission::Deny;
+            }
+            thread.named_tools = Some(Default::default());
             withdrawn.push(thread.id);
         }
         let mut stopped: std::collections::BTreeSet<Id> = withdrawn.iter().copied().collect();
