@@ -423,6 +423,9 @@ pub struct Gateway {
     extensions: crate::extension_host::ExtensionHost,
     downloads: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
     running: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
+    /// The user message that started each conversation's latest run;
+    /// changed under the store lock.
+    origins: Arc<Mutex<BTreeMap<Id, Id>>>,
     work_starts: Arc<Mutex<BTreeSet<Id>>>,
     /// Native runs taking `Steer` messages; changed under the store lock.
     accepting: Arc<Mutex<BTreeSet<Id>>>,
@@ -649,6 +652,7 @@ impl Gateway {
             staged: Arc::default(),
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
+            origins: Arc::default(),
             work_starts: Arc::default(),
             accepting: Arc::new(Mutex::new(BTreeSet::new())),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -720,6 +724,13 @@ impl Gateway {
             .map_err(poisoned("pairing"))?
             .as_ref()
             .map(|paired| paired.pairing.clone()))
+    }
+    /// `id`'s run is over: it can no longer be cancelled, by its token or by
+    /// the message that started it.
+    fn end_run(&self, id: Id) -> Result<()> {
+        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        Ok(())
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
@@ -1252,8 +1263,9 @@ impl Gateway {
             let root = store.root.clone();
             let previous = work_item.map(|_| store.thread(id).cloned()).transpose()?;
             let thread = store.thread_mut(id)?;
+            let origin = Id::new_v4();
             thread.messages.push(Message {
-                id: Id::new_v4(),
+                id: origin,
                 role: Role::User,
                 text,
                 attachments,
@@ -1293,6 +1305,10 @@ impl Gateway {
                     return Err(error);
                 }
             };
+            self.origins
+                .lock()
+                .map_err(poisoned("run"))?
+                .insert(id, origin);
             let admitted = (|| -> Result<()> {
                 if backend.is_none() {
                     self.open_steering(id)?;
@@ -1346,7 +1362,7 @@ impl Gateway {
                     cancel: token.clone(),
                 })
                 .await;
-            self.running.lock().map_err(poisoned("run"))?.remove(&id);
+            self.end_run(id)?;
             self.expire_approvals(id)?;
             let mut store = self.lock()?;
             let thread = store.thread_mut(id)?;
@@ -1455,7 +1471,7 @@ impl Gateway {
         while let Ok(update) = progress.try_recv() {
             partial.update(update);
         }
-        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        self.end_run(id)?;
         let mut store = self.lock()?;
         let thread = store.thread_mut(id)?;
         // A backend reports one total for its whole run; a run that
@@ -1838,6 +1854,9 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
+            Command::CancelRunOf { thread, message } => {
+                delegation::cancel_run_of(self, thread, message)
+            }
             Command::CreateProject { name, root } => {
                 check(
                     !name.trim().is_empty(),
@@ -3238,6 +3257,13 @@ mod tests {
             (
                 Command::CancelRun {
                     thread: Id::new_v4(),
+                },
+                ErrorKind::NotFound,
+            ),
+            (
+                Command::CancelRunOf {
+                    thread: Id::new_v4(),
+                    message: Id::new_v4(),
                 },
                 ErrorKind::NotFound,
             ),
