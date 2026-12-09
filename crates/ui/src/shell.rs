@@ -158,6 +158,7 @@ pub(crate) fn Shell() -> Element {
             }
         }
     });
+    let shown = route.clone();
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
         AppFrame { class: "a206-shell", tabindex: "-1",
@@ -170,7 +171,7 @@ pub(crate) fn Shell() -> Element {
                     event.prevent_default();
                     // A held key runs its item once, as a menu does.
                     if !event.is_auto_repeating() {
-                        refocus.set(command.changes_page());
+                        refocus.set(command.changes_page(&shown));
                         crate::menu::run(command);
                     }
                     return;

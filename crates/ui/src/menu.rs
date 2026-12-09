@@ -29,13 +29,14 @@ pub(crate) enum Command {
 }
 
 impl Command {
-    /// Whether choosing it shows another page, which takes away whatever
-    /// the page it leaves had focused.
-    pub(crate) fn changes_page(&self) -> bool {
-        matches!(
-            self,
-            Self::Run(Action::Open(_)) | Self::Run(Action::NewConversation)
-        )
+    /// Whether choosing it on `shown` shows another page, which takes away
+    /// whatever the page it leaves had focused.
+    pub(crate) fn changes_page(&self, shown: &Route) -> bool {
+        match self {
+            Self::Run(Action::Open(route)) => !route.is_current(shown),
+            Self::Run(Action::NewConversation) => true,
+            _ => false,
+        }
     }
     /// The menu item's id, which the system hands back when it is chosen.
     pub(crate) fn id(&self) -> String {
@@ -555,15 +556,26 @@ mod tests {
 
     #[test]
     fn only_items_that_show_another_page_take_focus_back() {
-        assert!(Command::Run(Action::Open(Route::Workspace {})).changes_page());
-        assert!(Command::Run(Action::NewConversation).changes_page());
+        let home = Route::Workspace {};
+        let chat = Route::Conversations {};
+        assert!(Command::Run(Action::Open(home.clone())).changes_page(&chat));
+        assert!(Command::Run(Action::NewConversation).changes_page(&chat));
+        // Search Messages on the Chat area keeps its search field focused.
+        assert!(!Command::Run(Action::Open(chat.clone())).changes_page(&chat));
+        assert!(
+            !Command::Run(Action::Open(Route::Memory { project: None })).changes_page(
+                &Route::Memory {
+                    project: Some(uuid::Uuid::new_v4())
+                }
+            )
+        );
         for command in [
             Command::Palette,
             Command::ToggleSidebar,
             Command::Run(Action::Appearance),
             Command::Run(Action::Task(Task::Import)),
         ] {
-            assert!(!command.changes_page(), "{command:?}");
+            assert!(!command.changes_page(&home), "{command:?}");
         }
     }
 
