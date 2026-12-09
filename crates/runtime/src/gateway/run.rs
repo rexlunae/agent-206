@@ -906,17 +906,25 @@ impl Gateway {
             return Ok(Some(String::new()));
         }
         // Each description is cleaned on its own, so a credential pattern
-        // that runs to the end of its input cannot swallow later entries.
+        // that runs to the end of its input cannot swallow later entries,
+        // and after its whitespace is flattened as the index flattens it, so
+        // a credential wrapped across lines is recognised. A skill whose
+        // name reads as a credential is left out rather than renamed.
         let described: Vec<_> = offered
             .iter()
+            .filter(|offer| a206_leak_scan::redact(&offer.name).is_none())
             .map(|offer| {
-                let description = offer.description.clone().map(|text| {
-                    let (text, _) = a206_injection_scan::remove_hidden(text);
-                    redact_output(crate::skill_tool::LIST, text).0
+                let description = offer.description.as_deref().map(|text| {
+                    let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
+                    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    redact_output(crate::skill_tool::LIST, flat).0
                 });
                 (offer.name.as_str(), description)
             })
             .collect();
+        if described.is_empty() {
+            return Ok(Some(String::new()));
+        }
         let index = a206_skills::index(
             described
                 .iter()
