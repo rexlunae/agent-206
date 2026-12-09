@@ -3481,7 +3481,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fc-a11y"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=1967a434885a77dee88b008d3227f3acc289cd3a#1967a434885a77dee88b008d3227f3acc289cd3a"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=39102275b385c0853596a18329cc2cc820968eff#39102275b385c0853596a18329cc2cc820968eff"
 dependencies = [
  "fc-tokens",
  "html5ever 0.35.0",
@@ -3491,12 +3491,12 @@ dependencies = [
 [[package]]
 name = "fc-context-menu"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 
 [[package]]
 name = "fc-core"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 dependencies = [
  "serde",
 ]
@@ -3504,12 +3504,12 @@ dependencies = [
 [[package]]
 name = "fc-diff"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 
 [[package]]
 name = "fc-dioxus"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=1967a434885a77dee88b008d3227f3acc289cd3a#1967a434885a77dee88b008d3227f3acc289cd3a"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=39102275b385c0853596a18329cc2cc820968eff#39102275b385c0853596a18329cc2cc820968eff"
 dependencies = [
  "dioxus",
  "dioxus-html",
@@ -3531,12 +3531,12 @@ dependencies = [
 [[package]]
 name = "fc-git"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 
 [[package]]
 name = "fc-grid"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 dependencies = [
  "fc-core",
  "serde",
@@ -3545,12 +3545,12 @@ dependencies = [
 [[package]]
 name = "fc-highlight"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 
 [[package]]
 name = "fc-model"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 dependencies = [
  "fc-core",
  "serde",
@@ -3559,7 +3559,7 @@ dependencies = [
 [[package]]
 name = "fc-rich-text"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 dependencies = [
  "fc-core",
  "fc-model",
@@ -3569,12 +3569,12 @@ dependencies = [
 [[package]]
 name = "fc-select"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/future-css?rev=38489bc09ab2dd8c11eaff1fcb633d0eb89de65d#38489bc09ab2dd8c11eaff1fcb633d0eb89de65d"
+source = "git+https://github.com/rexlunae/future-css?rev=f404c55e82368a7694e03fd54f1b43d655ade820#f404c55e82368a7694e03fd54f1b43d655ade820"
 
 [[package]]
 name = "fc-tokens"
 version = "0.1.5"
-source = "git+https://github.com/rexlunae/fc-dioxus?rev=1967a434885a77dee88b008d3227f3acc289cd3a#1967a434885a77dee88b008d3227f3acc289cd3a"
+source = "git+https://github.com/rexlunae/fc-dioxus?rev=39102275b385c0853596a18329cc2cc820968eff#39102275b385c0853596a18329cc2cc820968eff"
 
 [[package]]
 name = "fdeflate"
