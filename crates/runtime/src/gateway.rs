@@ -205,6 +205,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Team(#[from] crate::agent_teams::TeamError),
     #[error(transparent)]
+    Agent(#[from] crate::agents::AgentError),
+    #[error(transparent)]
     ImportReader(#[from] crate::imports::ReaderError),
     #[error(transparent)]
     OutputRules(#[from] a206_output_rules::RulesError),
@@ -309,6 +311,7 @@ impl crate::error::Classified for GatewayError {
             Self::Skill(error) => return classify(error),
             Self::Profile(error) => return classify(error),
             Self::Team(error) => return classify(error),
+            Self::Agent(error) => return classify(error),
             Self::ImportReader(error) => return classify(error),
             Self::OutputRules(error) => return classify(error),
             Self::Prompt(error) => return classify(error),
@@ -529,6 +532,21 @@ fn journal_form(command: &Command) -> std::borrow::Cow<'_, Command> {
             draft.instructions =
                 crate::instructions::hex(&Sha256::digest(draft.instructions.as_bytes()));
             std::borrow::Cow::Owned(Command::SaveAgentProfile {
+                draft,
+                expected_digest: expected_digest.clone(),
+            })
+        }
+        Command::SaveAgent {
+            draft,
+            expected_digest,
+        } => {
+            // Long free text is journaled by digest, as profile instructions are.
+            let digest = |text: &str| crate::instructions::hex(&Sha256::digest(text.as_bytes()));
+            let mut draft = draft.clone();
+            draft.instructions = digest(&draft.instructions);
+            draft.personality = draft.personality.as_deref().map(digest);
+            draft.role = digest(&draft.role);
+            std::borrow::Cow::Owned(Command::SaveAgent {
                 draft,
                 expected_digest: expected_digest.clone(),
             })
@@ -833,6 +851,8 @@ impl Gateway {
                 | Command::Skills
                 | Command::AgentProfiles
                 | Command::AgentTeams
+                | Command::Agents
+                | Command::Agent { .. }
                 | Command::PreviewImport { .. }
                 | Command::PreviewSourceImport { .. }
                 | Command::ReadSkill { .. }
@@ -2106,6 +2126,22 @@ impl Gateway {
             Command::Skills => Ok(Reply::Skills(self.skills()?)),
             Command::AgentProfiles => Ok(Reply::AgentProfiles(self.agent_profiles().await?)),
             Command::AgentTeams => Ok(Reply::AgentTeams(self.agent_teams().await?)),
+            Command::Agents => Ok(Reply::Agents(self.agents().await?)),
+            Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
+            Command::SaveAgent {
+                draft,
+                expected_digest,
+            } => {
+                self.save_agent(draft, expected_digest).await?;
+                Ok(Reply::Ok)
+            }
+            Command::DeleteAgent {
+                id,
+                expected_digest,
+            } => {
+                self.delete_agent(id, expected_digest).await?;
+                Ok(Reply::Ok)
+            }
             Command::SaveAgentProfile {
                 draft,
                 expected_digest,
@@ -2598,6 +2634,42 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_free_text_is_hashed_before_command_journaling() {
+        let private = |what: &str| format!("private agent {what}");
+        let agent = Command::SaveAgent {
+            draft: a206_core::AgentDraft {
+                id: "books".into(),
+                name: "Bookkeeper".into(),
+                role: private("role"),
+                personality: Some(private("personality")),
+                function: a206_core::Function::Operate,
+                instructions: private("instructions"),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            expected_digest: None,
+        };
+        let form = journal_form(&agent);
+        let Command::SaveAgent { draft, .. } = form.as_ref() else {
+            panic!("agent journal form expected");
+        };
+        let hashed =
+            |what: &str| crate::instructions::hex(&Sha256::digest(private(what).as_bytes()));
+        assert_eq!(draft.role, hashed("role"));
+        assert_eq!(draft.personality, Some(hashed("personality")));
+        assert_eq!(draft.instructions, hashed("instructions"));
+        assert_eq!(draft.name, "Bookkeeper");
+    }
 
     #[test]
     fn profile_and_team_instructions_are_hashed_before_command_journaling() {

@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 5 | 13 | 21 | 4 |
+| Agents | 7 | 11 | 21 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
@@ -72,14 +72,14 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| AGT-001 | Partial | Profiles are protected TOML in `agent-profiles/`; the directory and type are profiles, not agents |
-| AGT-002 | Partial | Has name, description, mode, model, connection, capabilities, instructions; lacks role, personality, routes, reviewers, skills, max_active, accepts_from, avatar, helper models |
-| AGT-003 | Conforms | Unusable profile files are listed with their reasons |
-| AGT-004 | Conforms | No shipped profiles; models typed by the user |
-| AGT-005 | Partial | GUI create/edit with digest-guarded updates; no CLI editing, no disable or delete with open-ticket checks |
+| AGT-001 | Conforms | Agents are protected TOML in `agents/<id>.toml` (`crates/runtime/src/agents.rs`), written only by typed gateway commands; profiles stay in `agent-profiles/` until migration (AGT-080) |
+| AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
+| AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
+| AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
 | AGT-007 | Missing | |
-| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage and Operate do not exist, so non-coding work has no fitting ceiling (Research cannot write or use credentials; Code adds commands and git) |
+| AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
 | AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |

@@ -79,13 +79,13 @@ struct File {
 /// missing directory holds no teams.
 pub fn load(dir: &Path) -> Result<AgentTeams, TeamError> {
     let (teams, problems) =
-        agent_profiles::load_dir(dir, MAX_TEAMS, "Additional team files", parse)?;
+        agent_profiles::load_dir(dir, MAX_FILE, MAX_TEAMS, "Additional team files", parse)?;
     Ok(AgentTeams { teams, problems })
 }
 
 /// The team named `id` in `dir`.
 pub fn find(dir: &Path, id: &str) -> Result<AgentTeam, TeamError> {
-    match agent_profiles::source(dir, id) {
+    match agent_profiles::source(dir, id, MAX_FILE) {
         Ok(None) => return Err(TeamError::Unknown(id.into())),
         Ok(Some(source)) => parse(source),
         Err(error) => Err(error.into()),
@@ -110,7 +110,7 @@ pub fn save(
     };
     let text = toml::to_string(&file).map_err(TeamError::Encode)?;
     if text.len() as u64 > MAX_FILE {
-        return Err(ProfileError::TooLarge.into());
+        return Err(ProfileError::TooLarge { limit: MAX_FILE }.into());
     }
     let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
     let team = parse(Source {
@@ -124,7 +124,14 @@ pub fn save(
             source,
         })?;
     }
-    agent_profiles::write_file(dir, &draft.id, text.as_bytes(), expected_digest, MAX_TEAMS)?;
+    agent_profiles::write_file(
+        dir,
+        &draft.id,
+        text.as_bytes(),
+        expected_digest,
+        MAX_FILE,
+        MAX_TEAMS,
+    )?;
     Ok(team)
 }
 

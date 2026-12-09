@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub mod agents;
 pub mod audit;
 pub mod doctor;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod ssh_host;
 pub mod teams;
 pub mod tools;
 pub mod web_search;
+pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function};
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
@@ -1586,6 +1588,25 @@ pub enum Command {
     AgentProfiles,
     /// The agent teams in the gateway's team directory.
     AgentTeams,
+    /// The agents in the gateway's `agents` directory, summarized, with the
+    /// files that could not be used (AGT-003).
+    Agents,
+    /// One agent's full definition and digest.
+    Agent {
+        id: String,
+    },
+    /// Create or update an agent file. `expected_digest` is absent only for a
+    /// new agent and names the version the user opened otherwise; a stale
+    /// one fails with a conflict (AGT-005). Disabling an agent is an update.
+    SaveAgent {
+        draft: AgentDraft,
+        expected_digest: Option<String>,
+    },
+    /// Delete an agent file, if it is still the version the user opened.
+    DeleteAgent {
+        id: String,
+        expected_digest: String,
+    },
     /// Create or update a profile file. `expected_digest` is absent only for a
     /// new file and prevents overwriting a profile changed since the user read it.
     SaveAgentProfile {
@@ -1762,6 +1783,10 @@ impl Command {
             Self::Skills => "skills",
             Self::AgentProfiles => "agent_profiles",
             Self::AgentTeams => "agent_teams",
+            Self::Agents => "agents",
+            Self::Agent { .. } => "agent",
+            Self::SaveAgent { .. } => "save_agent",
+            Self::DeleteAgent { .. } => "delete_agent",
             Self::SaveAgentProfile { .. } => "save_agent_profile",
             Self::SaveAgentTeam { .. } => "save_agent_team",
             Self::ReadSkill { .. } => "read_skill",
@@ -1801,6 +1826,8 @@ pub enum Reply {
     Skills(Vec<SkillSummary>),
     AgentProfiles(AgentProfiles),
     AgentTeams(AgentTeams),
+    Agents(Agents),
+    Agent(Box<Agent>),
     ImportPreview(Box<imports::Review>),
     ImportApplied(Box<imports::Applied>),
     Skill(SkillText),

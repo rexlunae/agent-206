@@ -3191,3 +3191,82 @@ async fn pausing_a_conversation_holds_its_subagents_until_resumed() {
     assert_eq!(finished(task).await.state, RunState::Complete);
     assert!(!thread_of(&rig, id).held);
 }
+
+#[tokio::test]
+async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let draft = a206_core::AgentDraft {
+        id: "books".into(),
+        name: nonce(),
+        role: nonce(),
+        personality: Some(nonce()),
+        function: a206_core::Function::Operate,
+        instructions: nonce(),
+        model: None,
+        helper_models: vec![],
+        capabilities: Some([Capability::ReadWorkspace].into()),
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    let list = || async {
+        let Reply::Agents(agents) = rig.run(Command::Agents).await else {
+            panic!("agents unavailable");
+        };
+        agents
+    };
+    assert!(list().await.agents.is_empty());
+    let save = |draft, expected_digest| {
+        rig.run(Command::SaveAgent {
+            draft,
+            expected_digest,
+        })
+    };
+    assert_eq!(save(draft.clone(), None).await, Reply::Ok);
+    let listed = list().await.agents.remove(0);
+    let Reply::Agent(saved) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
+    assert_eq!(saved.definition, draft);
+    assert_eq!(listed.digest, saved.digest);
+    // A stale or missing digest conflicts; the current one updates.
+    let mut disabled = draft.clone();
+    disabled.disabled = true;
+    let stale = save(disabled.clone(), None).await;
+    assert!(
+        matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+        "{stale:?}"
+    );
+    assert_eq!(
+        save(disabled.clone(), Some(saved.digest.clone())).await,
+        Reply::Ok
+    );
+    let updated = list().await.agents.remove(0);
+    assert!(updated.disabled);
+    // A capability outside the function's ceiling is refused with its reason.
+    let mut wider = disabled;
+    wider.capabilities = Some([Capability::Execute].into());
+    let refused = save(wider, Some(updated.digest.clone())).await;
+    assert!(
+        matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+        "{refused:?}"
+    );
+    // Deleting needs the version the user opened.
+    let delete = |expected_digest| {
+        rig.run(Command::DeleteAgent {
+            id: "books".into(),
+            expected_digest,
+        })
+    };
+    let stale = delete(saved.digest).await;
+    assert!(
+        matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+        "{stale:?}"
+    );
+    assert_eq!(delete(updated.digest).await, Reply::Ok);
+    assert!(list().await.agents.is_empty());
+}
