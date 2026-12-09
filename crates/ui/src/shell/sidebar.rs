@@ -53,7 +53,6 @@ pub(super) fn Sidebar() -> Element {
     } else {
         wide
     };
-    let rail = !expanded();
     let on_gateway = route == (Route::Gateway {});
     rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
         expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),
@@ -80,7 +79,7 @@ pub(super) fn Sidebar() -> Element {
                 current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
             }
         }
-        GatewayStatus { rail, connected, current: on_gateway }
+        GatewayStatus { connected, current: on_gateway }
         SignOut {}
     } }
 }
@@ -90,8 +89,10 @@ pub(super) fn Sidebar() -> Element {
 /// says it. Chosen from the sidebar as a drawer, it closes the drawer, as the
 /// menu's links do.
 #[component]
-fn GatewayStatus(rail: bool, connected: bool, current: bool) -> Element {
+fn GatewayStatus(connected: bool, current: bool) -> Element {
     let dismiss = use_nav_dismiss();
+    // As the sidebar is drawn now: an open drawer has room for the words.
+    let rail = use_nav_rail();
     let gateway = if connected {
         "Gateway connected"
     } else {
