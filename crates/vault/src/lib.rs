@@ -13,7 +13,10 @@ mod totp;
 pub use auth::{AuthThrottle, Lockout, StepUpWindow};
 pub use credential::CredentialValue;
 pub use import::{ImportCheck, ImportIdentity, MAX_IMPORT_BYTES, ReviewedImportError};
-pub use policy::{AccessContext, AccessPolicy, CredentialKind, CredentialMeta, Denial};
+pub use policy::{
+    AccessContext, AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta,
+    Denial, EntryDisabler, agent_may_use, valid_agent_id, valid_agent_list,
+};
 pub use ssh::{SshKeyError, SshUse, UserAuthDefect, generate_ssh_key, prepare_ssh_key};
 pub use totp::{PendingTotp, TotpOutcome, unix_now};
 

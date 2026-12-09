@@ -194,6 +194,7 @@ pub fn reply(result: Result<Reply, BrokerError>) -> wire::Reply {
                 | BrokerError::TotpRemovalUnavailable => ErrorKind::Unavailable,
                 BrokerError::NoPendingEnrollment
                 | BrokerError::AlreadyExists
+                | BrokerError::AgentListChanged
                 | BrokerError::VaultExists => ErrorKind::Conflict,
                 BrokerError::ImportReviewUnavailable | BrokerError::ImportSourceChanged => {
                     ErrorKind::Conflict

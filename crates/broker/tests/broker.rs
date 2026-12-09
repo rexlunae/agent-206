@@ -4545,3 +4545,115 @@ async fn encrypted_deletion_requires_negotiated_v24_without_changing_native_dele
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, EntryDisabler};
+    let (_dir, root, _task) = start().await;
+    let password = random();
+    let mut a = user(&root).await;
+    a.call(unlock(&password, None, true)).await.unwrap();
+    let name = random();
+    let list = |name: &str| Request::AgentList { name: name.into() };
+    // No list for a credential that does not exist.
+    assert_eq!(denied(a.call(list(&name)).await), BrokerError::NotFound);
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let read = |reply: Reply| match reply {
+        Reply::AgentList(list) => list,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(read(a.call(list(&name)).await.unwrap()).is_empty());
+    let writer = AgentList::from([(
+        "writer".to_owned(),
+        AgentEntry {
+            level: AgentLevel::Use,
+            disabled: None,
+        },
+    )]);
+    let set = |expected: &AgentList, agents: &AgentList| Request::SetAgentList {
+        name: name.clone(),
+        expected: expected.clone(),
+        agents: agents.clone(),
+    };
+
+    // The gateway can neither read nor change a list.
+    let mut gateway = Client::connect(&root, Role::Gateway).await.unwrap();
+    for request in [list(&name), set(&AgentList::new(), &writer)] {
+        assert_eq!(denied(gateway.call(request).await), BrokerError::Forbidden);
+    }
+    // A user connection without step-up may read but not change it.
+    let mut b = user(&root).await;
+    assert!(read(b.call(list(&name)).await.unwrap()).is_empty());
+    assert_eq!(
+        denied(b.call(set(&AgentList::new(), &writer)).await),
+        BrokerError::StepUpRequired
+    );
+    // Invalid agent ids and manager entries without a reason are refused.
+    let mut invalid = writer.clone();
+    invalid.insert("Not An Id".into(), writer["writer"].clone());
+    assert_eq!(
+        denied(a.call(set(&AgentList::new(), &invalid)).await),
+        BrokerError::Invalid(InvalidRequest::AgentList)
+    );
+    a.call(set(&AgentList::new(), &writer)).await.unwrap();
+    assert_eq!(read(a.call(list(&name)).await.unwrap()), writer);
+    // A change naming the list as it was before is a conflict.
+    let mut lender = writer.clone();
+    lender.get_mut("writer").unwrap().level = AgentLevel::Lend;
+    lender.get_mut("writer").unwrap().disabled = Some(EntryDisabler::User);
+    assert_eq!(
+        denied(a.call(set(&AgentList::new(), &lender)).await),
+        BrokerError::AgentListChanged
+    );
+    a.call(set(&writer, &lender)).await.unwrap();
+    assert_eq!(read(b.call(list(&name)).await.unwrap()), lender);
+
+    // A client that greeted with an older version cannot use the requests.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket_path(&root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    for body in [
+        Request::Hello {
+            role: Role::User,
+            version: AGENT_LIST_VERSION - 1,
+        },
+        list(&name),
+    ] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    assert!(matches!(replies[0], Reply::Ok), "{:?}", replies[0]);
+    assert!(
+        matches!(
+            replies[1],
+            Reply::Error(BrokerError::Invalid(InvalidRequest::UnsupportedVersion))
+        ),
+        "{:?}",
+        replies[1]
+    );
+}

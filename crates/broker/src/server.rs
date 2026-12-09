@@ -154,6 +154,15 @@ enum Outcome {
 
 type Handled = Result<Outcome, BrokerError>;
 
+/// Agent access lists are new in [`crate::proto::AGENT_LIST_VERSION`]; an
+/// older client never sends them, and a broker refuses them below it.
+fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::AGENT_LIST_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
 fn vault_error(error: VaultError) -> BrokerError {
     use InvalidRequest as I;
     if matches!(
@@ -747,6 +756,30 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             let mut vault = shared.vault();
             require_step_up(session, vault.generation())?;
             vault.set_agent_access(enabled).map_err(vault_error)?;
+            ok()
+        }
+        Request::AgentList { name } => {
+            agent_list_version(session)?;
+            let vault = shared.vault();
+            Ok(Outcome::Reply(Reply::AgentList(
+                vault.agent_list(&name).map_err(vault_error)?,
+            )))
+        }
+        Request::SetAgentList {
+            name,
+            expected,
+            agents,
+        } => {
+            agent_list_version(session)?;
+            if !a206_vault::valid_agent_list(&agents) {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            let mut vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            if vault.agent_list(&name).map_err(vault_error)? != expected {
+                return Err(BrokerError::AgentListChanged);
+            }
+            vault.set_agent_list(&name, &agents).map_err(vault_error)?;
             ok()
         }
         Request::Reveal { name } => {

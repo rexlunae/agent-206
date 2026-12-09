@@ -2,7 +2,9 @@
 //! the same broker requests, throttling and step-up rules as the GUI.
 use a206_broker::{BrokerError, Client, ClientError, Reply, Request, WireSecret, WireValue};
 use a206_runtime::vault;
-use a206_vault::{AccessPolicy, CredentialKind, CredentialMeta};
+use a206_vault::{
+    AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, EntryDisabler,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -106,6 +108,18 @@ pub enum VaultAction {
         #[arg(value_enum)]
         state: Switch,
     },
+    /// Show which agents may use a credential, and at which level.
+    Agents {
+        name: String,
+    },
+    /// Put an agent on a credential's access list, change its level, enable
+    /// or disable its entry, or take it off (needs step-up).
+    Agent {
+        name: String,
+        agent: String,
+        #[arg(value_enum)]
+        change: AgentChange,
+    },
     /// Print a credential's value after step-up authentication.
     Reveal {
         name: String,
@@ -156,6 +170,63 @@ pub enum Policy {
     Skill,
     /// Only the listed triggers (TriggerOnly).
     Trigger,
+}
+
+/// A change to one agent's entry on a credential's access list.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentChange {
+    /// May use it in any of its work.
+    Use,
+    /// May use it only under a live lease.
+    Lease,
+    /// May use it and lend it.
+    Lend,
+    Enable,
+    Disable,
+    Remove,
+}
+
+/// `list` with `change` made to `agent`'s entry.
+fn changed_list(mut list: AgentList, agent: &str, change: AgentChange) -> Result<AgentList> {
+    let level = match change {
+        AgentChange::Use => Some(AgentLevel::Use),
+        AgentChange::Lease => Some(AgentLevel::Lease),
+        AgentChange::Lend => Some(AgentLevel::Lend),
+        _ => None,
+    };
+    if let Some(level) = level {
+        list.entry(agent.to_owned())
+            .and_modify(|entry| entry.level = level)
+            .or_insert(AgentEntry {
+                level,
+                disabled: None,
+            });
+        return Ok(list);
+    }
+    if change == AgentChange::Remove {
+        if list.remove(agent).is_none() {
+            bail!("{agent} is not on the credential's access list");
+        }
+        return Ok(list);
+    }
+    let Some(entry) = list.get_mut(agent) else {
+        bail!("{agent} is not on the credential's access list");
+    };
+    // The user's choice replaces a manager's (AUTH-098).
+    entry.disabled = (change == AgentChange::Disable).then_some(EntryDisabler::User);
+    Ok(list)
+}
+
+async fn agent_list(client: &mut Client, name: String) -> Result<AgentList> {
+    if client.version() < a206_broker::AGENT_LIST_VERSION {
+        bail!(
+            "the running vault broker is too old for access lists; run `agent206 vault stop` and unlock again"
+        );
+    }
+    match client.call(Request::AgentList { name }).await? {
+        Reply::AgentList(list) => Ok(list),
+        _ => bail!("unexpected broker reply"),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -666,6 +737,39 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                     if state == Switch::On { "on" } else { "off" }
                 );
             }
+            VaultAction::Agents { name } => {
+                let list = agent_list(&mut client, name).await?;
+                if list.is_empty() {
+                    println!("No agent may use this credential");
+                }
+                for (agent, entry) in list {
+                    let state = match entry.disabled {
+                        None => String::new(),
+                        Some(EntryDisabler::User) => "\tdisabled by you".to_owned(),
+                        Some(EntryDisabler::Manager { agent, reason }) => {
+                            format!("\tdisabled by {agent}: {reason}")
+                        }
+                    };
+                    println!("{agent}\t{:?}{state}", entry.level);
+                }
+            }
+            VaultAction::Agent {
+                name,
+                agent,
+                change,
+            } => {
+                let expected = agent_list(&mut client, name.clone()).await?;
+                let agents = changed_list(expected.clone(), &agent, change)?;
+                step_up(&mut client).await?;
+                client
+                    .call(Request::SetAgentList {
+                        name,
+                        expected,
+                        agents,
+                    })
+                    .await?;
+                println!("Access list updated");
+            }
             VaultAction::Reveal { name } => {
                 step_up(&mut client).await?;
                 match client.call(Request::Reveal { name }).await? {
@@ -860,5 +964,36 @@ mod import_tests {
         assert_eq!(actual, &report);
         broker_task.await.unwrap();
         gateway_task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod access_list_tests {
+    use super::*;
+
+    #[test]
+    fn entries_change_level_and_state_and_the_users_disable_replaces_a_managers() {
+        let list = changed_list(AgentList::new(), "writer", AgentChange::Lease).unwrap();
+        assert_eq!(list["writer"].level, AgentLevel::Lease);
+        let mut list = changed_list(list, "writer", AgentChange::Lend).unwrap();
+        assert_eq!(list["writer"].level, AgentLevel::Lend);
+        list.get_mut("writer").unwrap().disabled = Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "Paused".into(),
+        });
+        let list = changed_list(list, "writer", AgentChange::Disable).unwrap();
+        assert_eq!(list["writer"].disabled, Some(EntryDisabler::User));
+        // Changing the level keeps the entry disabled.
+        let list = changed_list(list, "writer", AgentChange::Use).unwrap();
+        assert_eq!(list["writer"].disabled, Some(EntryDisabler::User));
+        let list = changed_list(list, "writer", AgentChange::Enable).unwrap();
+        assert_eq!(list["writer"].disabled, None);
+        assert!(changed_list(list.clone(), "other", AgentChange::Enable).is_err());
+        assert!(changed_list(list.clone(), "other", AgentChange::Remove).is_err());
+        assert!(
+            changed_list(list, "writer", AgentChange::Remove)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

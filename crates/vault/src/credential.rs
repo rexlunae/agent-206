@@ -93,6 +93,11 @@ fn meta_key(name: &str) -> String {
 fn val_key(name: &str) -> String {
     format!("val:{name}")
 }
+/// Where a credential's agent access list is kept: a reserved key, so no
+/// raw read or write can reach it.
+fn agents_key(name: &str) -> String {
+    format!("__a206_agents:{name}")
+}
 
 impl Vault {
     /// Whether agents may use credentials at all. Held in the encrypted vault,
@@ -110,6 +115,30 @@ impl Vault {
                 crate::forget(inner, AGENT_ACCESS_KEY);
             }
         })
+    }
+
+    /// A credential's agent access list (AUTH-080); empty when none was set,
+    /// which lets no agent use it.
+    pub fn agent_list(&self, name: &str) -> Result<crate::AgentList, Error> {
+        self.credential(name)?;
+        match self.raw(&agents_key(name))? {
+            None => Ok(crate::AgentList::new()),
+            Some(json) => json
+                .expose(|j| serde_json::from_str(j))
+                .map_err(|_| Error::Corrupted),
+        }
+    }
+
+    /// Replace a credential's agent access list. Only the broker calls this,
+    /// for the user after step-up (AUTH-083).
+    pub fn set_agent_list(&mut self, name: &str, list: &crate::AgentList) -> Result<(), Error> {
+        self.credential(name)?;
+        let key = agents_key(name);
+        if list.is_empty() {
+            return self.commit(|inner| crate::forget(inner, &key));
+        }
+        let json = Zeroizing::new(serde_json::to_string(list).map_err(|_| Error::Corrupted)?);
+        self.commit(|inner| inner.set(&key, json.as_str()))
     }
 
     /// Store or replace a typed credential. Stale values from a previous kind
@@ -224,6 +253,9 @@ impl Vault {
         self.credential(name)?;
         let mut keys = self.value_keys(name)?;
         keys.push(meta_key(name));
+        // Its access list goes with it, so a later credential of the same
+        // name starts with none (AUTH-080).
+        keys.push(agents_key(name));
         self.commit(|inner| {
             for key in keys {
                 crate::forget(inner, &key);
@@ -454,6 +486,53 @@ mod tests {
         assert!(vault.credential(&name).unwrap().disabled);
         assert_eq!(vault.names().unwrap(), Vec::<String>::new());
         assert_eq!(vault.credentials().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn access_lists_persist_encrypted_and_go_with_their_credential() {
+        let (_dir, mut vault, password) = unlocked();
+        let name = random();
+        let put = |vault: &mut Vault| {
+            vault
+                .put_credential(
+                    &name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+        };
+        // No list for a credential that does not exist.
+        assert!(matches!(vault.agent_list(&name), Err(Error::NotFound)));
+        assert!(matches!(
+            vault.set_agent_list(&name, &crate::AgentList::new()),
+            Err(Error::NotFound)
+        ));
+        put(&mut vault);
+        assert!(vault.agent_list(&name).unwrap().is_empty());
+        let list = crate::AgentList::from([(
+            "writer".to_owned(),
+            crate::AgentEntry {
+                level: crate::AgentLevel::Lend,
+                disabled: Some(crate::EntryDisabler::User),
+            },
+        )]);
+        vault.set_agent_list(&name, &list).unwrap();
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert_eq!(vault.agent_list(&name).unwrap(), list);
+        // The list is internal state: it is neither a legacy entry nor
+        // reachable as a raw name.
+        assert_eq!(vault.names().unwrap(), Vec::<String>::new());
+        // Deleting the credential deletes its list; a new credential of the
+        // same name starts with none.
+        vault.delete_credential(&name).unwrap();
+        put(&mut vault);
+        assert!(vault.agent_list(&name).unwrap().is_empty());
+        vault.set_agent_list(&name, &list).unwrap();
+        vault
+            .set_agent_list(&name, &crate::AgentList::new())
+            .unwrap();
+        assert!(vault.agent_list(&name).unwrap().is_empty());
     }
 
     #[test]

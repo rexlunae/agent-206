@@ -26,7 +26,7 @@ structure:
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
-| Authority | 14 | 8 | 17 | 0 |
+| Authority | 15 | 9 | 15 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 27 | 9 | 5 | 0 |
@@ -212,18 +212,19 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Missing | |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
-| AUTH-080 | Missing | Credentials have a policy and destinations but no agent list (`CredentialMeta`, `crates/vault-types`) |
+| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Brokered uses do not check it yet (AUTH-081, AUTH-082) |
 | AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`); no agent or lease term |
 | AUTH-082 | Missing | Brokered requests do not name an agent |
-| AUTH-083 | Partial | Policies and destinations change only through the broker; no agent lists exist |
+| AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
 | AUTH-085 – AUTH-090 | Missing | No leases |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
-| AUTH-096 | Partial | One credential can serve several conversations; no per-agent list |
-| AUTH-097, AUTH-098 | Missing | |
+| AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents`), changed one agent at a time; no client shows lists yet |
+| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use; managers cannot change entries yet |
+| AUTH-098 | Missing | |
 
 ## Gateways and clients
 

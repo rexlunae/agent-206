@@ -274,6 +274,7 @@ impl Classified for a206_broker::BrokerError {
             | B::Denied(_) => ErrorKind::PermissionDenied,
             B::NoPendingEnrollment
             | B::AlreadyExists
+            | B::AgentListChanged
             | B::VaultExists
             | B::ImportReviewUnavailable
             | B::ImportSourceChanged => ErrorKind::Conflict,

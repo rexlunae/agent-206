@@ -28,16 +28,17 @@ use zeroize::Zeroizing;
 /// channel scope, required by the encrypted removal UI. The native
 /// UpdateCredential and RemoveTotp requests are unchanged.
 /// 24 adds encrypted-panel credential deletion; native DeleteCredential is unchanged.
+/// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 24;
+pub const BROKER_VERSION: u16 = 25;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
 /// The oldest protocol version this broker still serves and this client still
-/// speaks. Versions 3 to 24 differ only by the requests, roles and schemes they add.
+/// speaks. Versions 3 to 25 differ only by the requests, roles and schemes they add.
 pub const MIN_BROKER_VERSION: u16 = 3;
 /// The first version that serves [`Request::ProviderStream`].
 pub const STREAM_VERSION: u16 = 4;
@@ -70,6 +71,9 @@ pub const SEARCH_VERSION: u16 = 15;
 /// The first version that signs SSH authentication with vault-held keys
 /// ([`Request::SshAgent`]).
 pub const SSH_AGENT_VERSION: u16 = 16;
+/// First version with credential agent access lists ([`Request::AgentList`],
+/// [`Request::SetAgentList`]).
+pub const AGENT_LIST_VERSION: u16 = 25;
 /// Largest data the broker signs for SSH authentication: a session
 /// identifier and a user authentication request are far smaller.
 pub const MAX_SSH_SIGN_DATA: usize = 16 * 1024;
@@ -466,6 +470,18 @@ pub enum Request {
     SetAgentAccess {
         enabled: bool,
     },
+    /// User role, version 25: a credential's agent access list (AUTH-080).
+    AgentList {
+        name: String,
+    },
+    /// User role, version 25, after step-up: replace a credential's agent
+    /// access list, if it is still `expected`, the list the user opened
+    /// (AUTH-083). Answered `Ok`, or `AgentListChanged` when it was not.
+    SetAgentList {
+        name: String,
+        expected: a206_vault::AgentList,
+        agents: a206_vault::AgentList,
+    },
     Reveal {
         name: String,
     },
@@ -542,6 +558,8 @@ impl std::fmt::Debug for Request {
             Self::UpdateCredential { .. } => "UpdateCredential",
             Self::DeleteCredential { .. } => "DeleteCredential",
             Self::SetAgentAccess { .. } => "SetAgentAccess",
+            Self::AgentList { .. } => "AgentList",
+            Self::SetAgentList { .. } => "SetAgentList",
             Self::Reveal { .. } => "Reveal",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
@@ -615,6 +633,8 @@ pub enum BrokerError {
     NotFound,
     #[error("a credential with that name already exists")]
     AlreadyExists,
+    #[error("the credential's agent access list changed since it was read; read it again")]
+    AgentListChanged,
     #[error("this profile already has a vault; an import never replaces or merges into it")]
     VaultExists,
     #[error("invalid request")]
@@ -649,6 +669,10 @@ pub enum InvalidRequest {
     Destination,
     #[error("at most 16 destinations may be bound")]
     TooManyDestinations,
+    #[error(
+        "an agent access list names at most 256 agents by valid ids, and a manager's disable names the manager and a reason of 1–512 bytes"
+    )]
+    AgentList,
     #[error(
         "a panel policy allows at most 64 nonempty skill or trigger identifiers, each at most 256 bytes without control characters"
     )]
@@ -755,6 +779,8 @@ pub enum Reply {
         legacy: Vec<String>,
     },
     Value(WireValue),
+    /// A credential's agent access list, since version 25.
+    AgentList(a206_vault::AgentList),
     GatewayPairing {
         token: WireSecret,
     },
