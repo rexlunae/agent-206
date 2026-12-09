@@ -624,6 +624,11 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?.into_result()? else {
         bail!("gateway did not return its settings");
     };
+    // The agent a personality is offered to, checked before anything is
+    // imported, so a mistyped project changes nothing.
+    let personality_agent = personality_project
+        .map(|project| default_agent(&snapshot, &project))
+        .transpose()?;
     // The vault belongs to the gateway host; only a local profile can check it.
     let vault_exists = match target {
         GatewayTarget::Local => {
@@ -703,9 +708,6 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     } else {
         "provider and messenger accounts were not saved"
     })?;
-    if let Some(project) = personality_project {
-        offer_personality(&client, &snapshot, &preview, &project).await?;
-    }
     let command = if receipt.vault_imported {
         "adopt"
     } else {
@@ -745,29 +747,36 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
             );
         }
     }
+    // Last, once every account's setup guidance is printed.
+    if let Some(agent) = personality_agent {
+        offer_personality(&client, &preview, agent).await?;
+    }
     Ok(())
 }
 
-/// Offer the source's personality files to `project`'s default agent
+/// The default agent of the project `selector` names.
+fn default_agent(snapshot: &a206_core::Snapshot, selector: &str) -> Result<String> {
+    let project = crate::native::select_project(&snapshot.projects, selector)?;
+    snapshot
+        .staffing
+        .iter()
+        .find(|s| s.project == project && s.default)
+        .map(|s| s.agent.clone())
+        .context("that project has no default agent; staff an agent on it first")
+}
+
+/// Offer the source's personality files to `agent`, a project's default agent
 /// (AGT-024, INT-102): shown beside its current personality and saved, as an
 /// update guarded by the digest read here, only on the user's yes.
 async fn offer_personality(
     client: &a206_runtime::control::GatewayController,
-    snapshot: &a206_core::Snapshot,
     preview: &a206_import::Preview,
-    project: &str,
+    agent: String,
 ) -> Result<()> {
     let Some(personality) = &preview.personality else {
         println!("No SOUL.md or IDENTITY.md was found that could be offered as a personality.");
         return Ok(());
     };
-    let project = crate::native::select_project(&snapshot.projects, project)?;
-    let agent = snapshot
-        .staffing
-        .iter()
-        .find(|s| s.project == project && s.default)
-        .map(|s| s.agent.clone())
-        .context("that project has no default agent; staff an agent on it first")?;
     let Reply::Agent(agent) = client
         .call(Command::Agent { id: agent })
         .await?

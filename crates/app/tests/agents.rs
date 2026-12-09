@@ -299,6 +299,25 @@ async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> 
     ];
     ensure!(!capture(app.command(&unapplied)).await?.status.success());
 
+    // A project with no default agent is refused before anything is imported.
+    let elsewhere = format!("none-{}", uuid::Uuid::new_v4().simple());
+    let other = tempfile::tempdir()?;
+    app.cli(&["project", &elsewhere, &other.path().display().to_string()])
+        .await?;
+    let refused = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--apply",
+        "--skip-vault",
+        "--personality-project",
+        &elsewhere,
+    ];
+    let output = capture(app.command(&refused)).await?;
+    ensure!(!output.status.success());
+    ensure!(String::from_utf8(output.stderr)?.contains("default agent"));
+    ensure!(!app.root.join("imports").exists());
+
     let apply = [
         "import",
         "rustyclaw",

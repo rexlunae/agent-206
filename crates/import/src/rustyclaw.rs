@@ -660,9 +660,22 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
     let soul = resolve(root, config.soul_path.as_ref(), workspace.join("SOUL.md"));
     // SOUL.md and IDENTITY.md are offered as personality (AGT-024); when
     // they cannot be, they are listed as not importable like AGENTS.md.
+    // Only files inside the selected directory are read: the isolated
+    // reader is granted nothing else, so files the configuration places
+    // elsewhere are reported rather than silently missed.
     let personal = [soul, workspace.join("IDENTITY.md")];
-    let personality = personality(&personal);
-    if (personality.is_none() && personal.iter().any(|p| exists(p)))
+    let outside = personal.iter().any(|p| {
+        !p.starts_with(root)
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+    });
+    let personality = if outside {
+        None
+    } else {
+        personality(&personal)
+    };
+    if outside
+        || (personality.is_none() && personal.iter().any(|p| exists(p)))
         || exists(&workspace.join("AGENTS.md"))
     {
         unsupported.push(Unsupported::WorkspaceInstructions);
@@ -754,6 +767,24 @@ execute_command = "Deny"
             &random(),
         );
         dir
+    }
+
+    #[test]
+    fn personality_files_outside_the_source_are_reported_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(&elsewhere.path().join("SOUL.md"), &random());
+        write(
+            &dir.path().join("config.toml"),
+            &format!("workspace_dir = \"{}\"\n", elsewhere.path().display()),
+        );
+        let preview = preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
     }
 
     #[test]
