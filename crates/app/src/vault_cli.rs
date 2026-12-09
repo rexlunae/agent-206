@@ -2,7 +2,9 @@
 //! the same broker requests, throttling and step-up rules as the GUI.
 use a206_broker::{BrokerError, Client, ClientError, Reply, Request, WireSecret, WireValue};
 use a206_runtime::vault;
-use a206_vault::{AccessPolicy, CredentialKind, CredentialMeta};
+use a206_vault::{
+    AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, EntryDisabler,
+};
 use anyhow::{Context, Result, bail};
 use clap::{Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -106,6 +108,43 @@ pub enum VaultAction {
         #[arg(value_enum)]
         state: Switch,
     },
+    /// Show which agents may use a credential, and at which level.
+    Agents {
+        name: String,
+    },
+    /// Put an agent on a credential's access list, change its level, enable
+    /// or disable its entry, or take it off (needs step-up).
+    Agent {
+        name: String,
+        agent: String,
+        #[arg(value_enum)]
+        change: AgentChange,
+    },
+    /// List credential leases: who lent what to whom, for which ticket,
+    /// why, and whether each is live, waiting for you or ended.
+    Leases {
+        /// Only leases of this credential.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Only leases this agent gave or received.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only leases for this ticket.
+        #[arg(long)]
+        ticket: Option<uuid::Uuid>,
+    },
+    /// Approve a lease waiting for you (needs step-up), refuse it, or
+    /// revoke a lease at once.
+    Lease {
+        #[arg(value_enum)]
+        decision: LeaseDecision,
+        id: uuid::Uuid,
+    },
+    /// Take a deleted agent off every credential's access list (needs
+    /// step-up), so an agent created with its ID starts without its access.
+    ForgetAgent {
+        agent: String,
+    },
     /// Print a credential's value after step-up authentication.
     Reveal {
         name: String,
@@ -156,6 +195,163 @@ pub enum Policy {
     Skill,
     /// Only the listed triggers (TriggerOnly).
     Trigger,
+}
+
+/// `vault agents` output: the credential's access list as TOML, one
+/// `[agents.<id>]` table per listed agent, and an empty `agents` table when
+/// none is listed.
+fn agents_toml(agents: AgentList) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Listing {
+        agents: AgentList,
+    }
+    Ok(toml::to_string(&Listing { agents })?)
+}
+
+/// A change to one agent's entry on a credential's access list.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AgentChange {
+    /// May use it in any of its work.
+    Use,
+    /// May use it only under a live lease.
+    Lease,
+    /// May use it and lend it.
+    Lend,
+    Enable,
+    Disable,
+    Remove,
+}
+
+/// What the user does with one lease.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LeaseDecision {
+    Approve,
+    Refuse,
+    Revoke,
+}
+
+/// `vault leases` output: one `[[leases]]` table per lease, with its state
+/// in words, and an empty `leases` array when there are none.
+fn leases_toml(leases: Vec<a206_vault::Lease>, now: u64) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Row {
+        id: String,
+        credential: String,
+        lender: String,
+        recipient: String,
+        ticket: String,
+        destinations: Vec<String>,
+        expires: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_uses: Option<u32>,
+        uses: u32,
+        state: String,
+        business_case: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Listing {
+        leases: Vec<Row>,
+    }
+    let leases = leases
+        .into_iter()
+        .map(|lease| Row {
+            id: lease.id.to_string(),
+            state: lease_state(&lease, now),
+            expires: i64::try_from(lease.terms.expires_at)
+                .ok()
+                .and_then(|s| jiff::Timestamp::from_second(s).ok())
+                .map_or_else(|| lease.terms.expires_at.to_string(), |t| t.to_string()),
+            credential: lease.terms.credential,
+            lender: lease.lender,
+            recipient: lease.terms.recipient,
+            ticket: lease.terms.ticket.to_string(),
+            destinations: lease.terms.destinations,
+            max_uses: lease.terms.max_uses,
+            uses: lease.uses,
+            business_case: lease.terms.business_case,
+        })
+        .collect();
+    Ok(toml::to_string(&Listing { leases })?)
+}
+
+fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
+    use a206_vault::{LeaseEnd, LeaseState};
+    match lease.state {
+        LeaseState::Pending if lease.is_open(now) => "waiting for you".to_owned(),
+        LeaseState::Live if lease.is_live(now) => "live".to_owned(),
+        LeaseState::Pending | LeaseState::Live => {
+            if now >= lease.terms.expires_at {
+                "expired".to_owned()
+            } else {
+                "used up".to_owned()
+            }
+        }
+        LeaseState::Refused { .. } => "refused".to_owned(),
+        LeaseState::Revoked { by, .. } => match by {
+            LeaseEnd::User => "revoked by you",
+            LeaseEnd::Lender => "revoked by its lender",
+            LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
+            LeaseEnd::TicketClosed => "ended: its ticket closed",
+            LeaseEnd::AgentDeleted => "ended: its lender or recipient was deleted",
+        }
+        .to_owned(),
+    }
+}
+
+/// `list` with `change` made to `agent`'s entry.
+fn changed_list(mut list: AgentList, agent: &str, change: AgentChange) -> Result<AgentList> {
+    let level = match change {
+        AgentChange::Use => Some(AgentLevel::Use),
+        AgentChange::Lease => Some(AgentLevel::Lease),
+        AgentChange::Lend => Some(AgentLevel::Lend),
+        _ => None,
+    };
+    if let Some(level) = level {
+        list.entry(agent.to_owned())
+            .and_modify(|entry| entry.level = level)
+            .or_insert(AgentEntry {
+                level,
+                disabled: None,
+            });
+        return Ok(list);
+    }
+    if change == AgentChange::Remove {
+        if list.remove(agent).is_none() {
+            bail!("{agent} is not on the credential's access list");
+        }
+        return Ok(list);
+    }
+    let Some(entry) = list.get_mut(agent) else {
+        bail!("{agent} is not on the credential's access list");
+    };
+    // The user's choice replaces a manager's (AUTH-098).
+    entry.disabled = (change == AgentChange::Disable).then_some(EntryDisabler::User);
+    Ok(list)
+}
+
+fn lease_version(client: &Client) -> Result<()> {
+    if client.version() < a206_broker::LEASE_VERSION {
+        bail!(
+            "the running vault broker is too old for leases; run `agent206 vault stop` and unlock again"
+        );
+    }
+    Ok(())
+}
+
+/// A credential's access list and which credential of that name it is on.
+async fn agent_list(client: &mut Client, name: String) -> Result<(Option<String>, AgentList)> {
+    if client.version() < a206_broker::AGENT_LIST_VERSION {
+        bail!(
+            "the running vault broker is too old for access lists; run `agent206 vault stop` and unlock again"
+        );
+    }
+    match client.call(Request::AgentList { name }).await? {
+        Reply::AgentList {
+            incarnation,
+            agents,
+        } => Ok((incarnation, agents)),
+        _ => bail!("unexpected broker reply"),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -666,6 +862,76 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                     if state == Switch::On { "on" } else { "off" }
                 );
             }
+            VaultAction::Agents { name } => {
+                let (_, agents) = agent_list(&mut client, name).await?;
+                print!("{}", agents_toml(agents)?);
+            }
+            VaultAction::Agent {
+                name,
+                agent,
+                change,
+            } => {
+                let (incarnation, expected) = agent_list(&mut client, name.clone()).await?;
+                let agents = changed_list(expected.clone(), &agent, change)?;
+                step_up(&mut client).await?;
+                client
+                    .call(Request::SetAgentList {
+                        name,
+                        incarnation,
+                        expected,
+                        agents,
+                    })
+                    .await?;
+                println!("Access list updated");
+            }
+            VaultAction::Leases {
+                credential,
+                agent,
+                ticket,
+            } => {
+                lease_version(&client)?;
+                let Reply::Leases(mut leases) = client.call(Request::Leases).await? else {
+                    bail!("unexpected broker reply");
+                };
+                leases.retain(|l| {
+                    credential.as_ref().is_none_or(|c| *c == l.terms.credential)
+                        && agent
+                            .as_ref()
+                            .is_none_or(|a| *a == l.lender || *a == l.terms.recipient)
+                        && ticket.is_none_or(|t| t == l.terms.ticket)
+                });
+                print!("{}", leases_toml(leases, a206_vault::unix_now())?);
+            }
+            VaultAction::Lease { decision, id } => {
+                lease_version(&client)?;
+                let request = match decision {
+                    LeaseDecision::Approve => {
+                        step_up(&mut client).await?;
+                        Request::DecideLease { id, approve: true }
+                    }
+                    LeaseDecision::Refuse => Request::DecideLease { id, approve: false },
+                    LeaseDecision::Revoke => Request::RevokeLease { id, lender: None },
+                };
+                client.call(request).await?;
+                println!(
+                    "{}",
+                    match decision {
+                        LeaseDecision::Approve => "Lease approved",
+                        LeaseDecision::Refuse => "Lease refused",
+                        LeaseDecision::Revoke => "Lease revoked",
+                    }
+                );
+            }
+            VaultAction::ForgetAgent { agent } => {
+                if client.version() < a206_broker::AGENT_USE_VERSION {
+                    bail!(
+                        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+                    );
+                }
+                step_up(&mut client).await?;
+                client.call(Request::ForgetAgent { agent }).await?;
+                println!("Agent taken off every access list");
+            }
             VaultAction::Reveal { name } => {
                 step_up(&mut client).await?;
                 match client.call(Request::Reveal { name }).await? {
@@ -860,5 +1126,85 @@ mod import_tests {
         assert_eq!(actual, &report);
         broker_task.await.unwrap();
         gateway_task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod access_list_tests {
+    use super::*;
+
+    #[test]
+    fn entries_change_level_and_state_and_the_users_disable_replaces_a_managers() {
+        let list = changed_list(AgentList::new(), "writer", AgentChange::Lease).unwrap();
+        assert_eq!(list["writer"].level, AgentLevel::Lease);
+        let mut list = changed_list(list, "writer", AgentChange::Lend).unwrap();
+        assert_eq!(list["writer"].level, AgentLevel::Lend);
+        list.get_mut("writer").unwrap().disabled = Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "Paused".into(),
+        });
+        let list = changed_list(list, "writer", AgentChange::Disable).unwrap();
+        assert_eq!(list["writer"].disabled, Some(EntryDisabler::User));
+        // Changing the level keeps the entry disabled.
+        let list = changed_list(list, "writer", AgentChange::Use).unwrap();
+        assert_eq!(list["writer"].disabled, Some(EntryDisabler::User));
+        let list = changed_list(list, "writer", AgentChange::Enable).unwrap();
+        assert_eq!(list["writer"].disabled, None);
+        assert!(changed_list(list.clone(), "other", AgentChange::Enable).is_err());
+        assert!(changed_list(list.clone(), "other", AgentChange::Remove).is_err());
+        assert!(
+            changed_list(list, "writer", AgentChange::Remove)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_access_list_prints_as_toml_that_reads_back() {
+        let empty = agents_toml(AgentList::new()).unwrap();
+        let read: toml::Table = toml::from_str(&empty).unwrap();
+        assert!(read["agents"].as_table().unwrap().is_empty());
+        let mut list = changed_list(AgentList::new(), "writer", AgentChange::Lend).unwrap();
+        list.get_mut("writer").unwrap().disabled = Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "Paused".into(),
+        });
+        list = changed_list(list, "reader", AgentChange::Use).unwrap();
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            agents: AgentList,
+        }
+        let read: Listing = toml::from_str(&agents_toml(list.clone()).unwrap()).unwrap();
+        assert_eq!(read.agents, list);
+    }
+
+    #[test]
+    fn leases_print_as_toml_with_their_state() {
+        let empty: toml::Table = toml::from_str(&leases_toml(vec![], 0).unwrap()).unwrap();
+        assert!(empty["leases"].as_array().unwrap().is_empty());
+        let lease = a206_vault::Lease {
+            id: uuid::Uuid::new_v4(),
+            lender: "lead".into(),
+            terms: a206_vault::LeaseTerms {
+                credential: "gh".into(),
+                recipient: "writer".into(),
+                ticket: uuid::Uuid::new_v4(),
+                destinations: vec!["https://api.github.com".into()],
+                expires_at: 2_000,
+                max_uses: Some(2),
+                business_case: "Open the release PR".into(),
+            },
+            made_at: 1_000,
+            uses: 1,
+            spent_at: None,
+            state: a206_vault::LeaseState::Live,
+        };
+        let read: toml::Table =
+            toml::from_str(&leases_toml(vec![lease.clone()], 1_500).unwrap()).unwrap();
+        let row = read["leases"][0].as_table().unwrap();
+        assert_eq!(row["id"].as_str(), Some(lease.id.to_string().as_str()));
+        assert_eq!(row["state"].as_str(), Some("live"));
+        assert_eq!(row["uses"].as_integer(), Some(1));
+        assert_eq!(row["business_case"].as_str(), Some("Open the release PR"));
     }
 }

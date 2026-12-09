@@ -140,6 +140,87 @@ fn snapshot() -> (Snapshot, Uuid) {
     }
     snapshot.threads = vec![chat, child];
     snapshot.threads.extend(others);
+    // Bundled and installed extensions plus a prepared proposal so /extensions
+    // renders its populated cards, switches, disclosures and audit states.
+    snapshot.plugins = vec![
+        a206_core::PluginSummary {
+            id: "agent206.workspace".to_string(),
+            name: "Workspace files".to_string(),
+            description: "Lists, finds, searches, reads and edits files in a project workspace, and shows an overview panel.".to_string(),
+            capabilities: std::collections::BTreeSet::from([
+                a206_core::Capability::ReadWorkspace,
+                a206_core::Capability::WriteWorkspace,
+            ]),
+            enabled: true,
+            version: "0.7.0".to_string(),
+            granted: std::collections::BTreeSet::from([a206_core::Capability::ReadWorkspace]),
+            tools: vec![a206_core::extension::ToolSpec {
+                name: "list_directory".to_string(),
+                description: "List the entries of a directory in the project workspace.".to_string(),
+                capabilities: std::collections::BTreeSet::from([
+                    a206_core::Capability::ReadWorkspace,
+                ]),
+                params: vec![],
+            }],
+            panels: vec![a206_core::extension::PanelSpec {
+                id: "overview".to_string(),
+                title: "Workspace overview".to_string(),
+                capabilities: std::collections::BTreeSet::from([
+                    a206_core::Capability::ReadWorkspace,
+                ]),
+            }],
+            triggers: vec![a206_core::extension::TriggerSpec {
+                name: "file_changed".to_string(),
+                description: "Fires when a watched workspace file changes.".to_string(),
+                capabilities: std::collections::BTreeSet::from([
+                    a206_core::Capability::ReadWorkspace,
+                ]),
+                params: vec![],
+            }],
+            hosts: vec![],
+            source: a206_core::PluginSource::Bundled,
+        },
+        a206_core::PluginSummary {
+            id: "community.feeds".to_string(),
+            name: "Feed watcher".to_string(),
+            description: "Checks public RSS and Atom feeds over HTTPS.".to_string(),
+            capabilities: std::collections::BTreeSet::from([a206_core::Capability::Network]),
+            enabled: false,
+            version: "1.2.0".to_string(),
+            granted: std::collections::BTreeSet::new(),
+            tools: vec![a206_core::extension::ToolSpec {
+                name: "fetch_feed".to_string(),
+                description: "Read entries from an allowed feed URL.".to_string(),
+                capabilities: std::collections::BTreeSet::from([a206_core::Capability::Network]),
+                params: vec![],
+            }],
+            panels: vec![],
+            triggers: vec![],
+            hosts: vec!["feeds.example.invalid".to_string()],
+            source: a206_core::PluginSource::Installed {
+                digest: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            },
+        },
+    ];
+    snapshot.extension_proposals = vec![a206_core::ExtensionProposal {
+        digest: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+        thread: id,
+        proposed_at: 1,
+        summary: a206_core::PluginSummary {
+            id: "community.summary".to_string(),
+            name: "Release helper".to_string(),
+            description: "Summarises release notes for review.".to_string(),
+            capabilities: std::collections::BTreeSet::from([a206_core::Capability::ReadWorkspace]),
+            enabled: false,
+            version: "0.1.0".to_string(),
+            granted: std::collections::BTreeSet::new(),
+            tools: vec![],
+            panels: vec![],
+            triggers: vec![],
+            hosts: vec![],
+            source: a206_core::PluginSource::Bundled,
+        },
+    }];
     (snapshot, id)
 }
 
@@ -645,6 +726,7 @@ fn pages_stay_usable_in_a_narrow_window() {
     let (snapshot, chat) = snapshot();
     let paths = [
         "/".to_string(),
+        "/extensions".to_string(),
         "/settings".to_string(),
         "/settings/tools".to_string(),
         "/agents".to_string(),
