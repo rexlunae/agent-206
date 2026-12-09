@@ -5,12 +5,9 @@ use crate::{
     error::ErrorNotice,
     forms::PageSection,
     fresh::{unexpected, use_fresh},
-    tickets::{TicketRow, waiting_text},
+    tickets::{TicketGroup, party_name, plain, waiting_text},
 };
-use a206_core::{
-    AgentQueue, Command, ErrorReport, Reply,
-    tickets::{AgentBlock, TicketSummary},
-};
+use a206_core::{AgentQueue, Command, ErrorReport, Reply, tickets::AgentBlock};
 use fc_dioxus::prelude::*;
 
 fn decode_queue(reply: Reply) -> Result<AgentQueue, ErrorReport> {
@@ -41,8 +38,26 @@ pub(super) fn Queue(agent: String) -> Element {
         },
         decode_queue,
     );
+    let agents = super::use_agents();
     let now = crate::catalogs::now();
     let shown = queue.value.read().clone();
+    let names = agents.value.read().clone();
+    let with = move |tickets: &[a206_core::tickets::TicketSummary],
+                     say: fn(&a206_core::tickets::TicketSummary) -> &a206_core::tickets::Party,
+                     prefix: &str| {
+        tickets
+            .iter()
+            .map(|ticket| {
+                (
+                    ticket.clone(),
+                    Some(format!(
+                        "{prefix} {}",
+                        party_name(say(ticket), names.as_ref())
+                    )),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     rsx! { PageSection { title: "Queue",
         note: match &shown {
             Some(q) => format!("Working {} of at most {} tickets at once. Ready tickets are in the order it takes them.", q.active_count, q.max_active),
@@ -61,13 +76,13 @@ pub(super) fn Queue(agent: String) -> Element {
                     body: rsx! { "Tickets assigned to this agent, and tickets it reviews, show here." } }
             },
             Some(q) => rsx! {
-                Group { title: "Active", rows: plain(&q.active), now }
-                Group { title: "Ready", rows: plain(&q.ready), now, ordered: true }
-                Group { title: "Waiting", now,
+                TicketGroup { title: "Active", rows: plain(&q.active), now }
+                TicketGroup { title: "Ready", rows: plain(&q.ready), now, ordered: true }
+                TicketGroup { title: "Waiting", now,
                     rows: q.waiting.iter().map(|w| (w.ticket.clone(), Some(held_up(w.on.as_ref(), w.blocked)))).collect::<Vec<_>>() }
-                Group { title: "In review", rows: plain(&q.in_review), now }
-                Group { title: "Reviewing", rows: plain(&q.reviewing), now }
-                Group { title: "Recently closed", rows: plain(&q.recently_closed), now }
+                TicketGroup { title: "In review", rows: with(&q.in_review, |t| &t.assignee, "Reviewer:"), now }
+                TicketGroup { title: "Reviewing", rows: with(&q.reviewing, |t| &t.owner, "For"), now }
+                TicketGroup { title: "Recently closed", rows: plain(&q.recently_closed), now }
             },
         }
     } }
@@ -80,36 +95,6 @@ fn is_empty(queue: &AgentQueue) -> bool {
         && queue.in_review.is_empty()
         && queue.reviewing.is_empty()
         && queue.recently_closed.is_empty()
-}
-
-/// One group of the queue, left out when it holds nothing.
-#[component]
-fn Group(
-    title: &'static str,
-    /// Each ticket, with what holds it up when that is worth saying.
-    rows: Vec<(TicketSummary, Option<String>)>,
-    now: u64,
-    #[props(default)] ordered: bool,
-) -> Element {
-    if rows.is_empty() {
-        return rsx! {};
-    }
-    rsx! { Stack {
-        Text { strong { "{title}" } " " Badge { "{rows.len()}" } }
-        List { divided: true, ordered,
-            for (ticket, detail) in rows {
-                TicketRow { key: "{ticket.id}", ticket, now, detail }
-            }
-        }
-    } }
-}
-
-/// Tickets with nothing more to say about them.
-fn plain(tickets: &[TicketSummary]) -> Vec<(TicketSummary, Option<String>)> {
-    tickets
-        .iter()
-        .map(|ticket| (ticket.clone(), None))
-        .collect()
 }
 
 #[cfg(test)]

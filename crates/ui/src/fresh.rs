@@ -6,7 +6,7 @@
 use crate::call;
 use a206_core::{Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
-use std::rc::Rc;
+use std::{future::Future, pin::Pin, rc::Rc};
 
 /// A value from the gateway, the reason the last read failed, and a way to
 /// read it again. The value stays while it is read again, so a view does
@@ -46,13 +46,28 @@ impl<T> Fresh<T> {
 }
 
 /// Reads what `command` answers, decoded by `decode`. With `follow`, it is
-/// read again after every event the gateway records. Reads never overlap:
-/// a change while one runs reads once more when it ends, so a stream of
-/// events costs one read at a time.
+/// read again after every event the gateway records.
 pub(crate) fn use_fresh<T: 'static>(
     follow: bool,
     command: impl Fn() -> Command + 'static,
     decode: fn(Reply) -> Result<T, ErrorReport>,
+) -> Fresh<T> {
+    use_fresh_read(follow, move || {
+        let command = command();
+        Box::pin(async move { call(command).await.and_then(decode) })
+    })
+}
+
+/// What one read of a [`Fresh`] value does: any number of gateway calls.
+pub(crate) type Read<T> = Pin<Box<dyn Future<Output = Result<T, ErrorReport>>>>;
+
+/// Like [`use_fresh`], for a value that takes more than one call to read,
+/// such as several pages of a list. Reads never overlap: a change while one
+/// runs reads once more when it ends, so a stream of events costs one read
+/// at a time.
+pub(crate) fn use_fresh_read<T: 'static>(
+    follow: bool,
+    read: impl Fn() -> Read<T> + 'static,
 ) -> Fresh<T> {
     let value = use_signal(|| None::<T>);
     let failure = use_signal(|| None::<ErrorReport>);
@@ -60,7 +75,7 @@ pub(crate) fn use_fresh<T: 'static>(
     let mut stale = use_signal(|| false);
     let mut running = use_signal(|| false);
     let mut again = use_signal(|| false);
-    let command: Rc<dyn Fn() -> Command> = use_hook(|| Rc::new(command));
+    let read: Rc<dyn Fn() -> Read<T>> = use_hook(|| Rc::new(read));
     let last_event = crate::use_snapshot(|snapshot| snapshot.last_event);
     use_effect(move || {
         asked();
@@ -72,12 +87,12 @@ pub(crate) fn use_fresh<T: 'static>(
             return;
         }
         running.set(true);
-        let command = command.clone();
+        let read = read.clone();
         let (mut value, mut failure) = (value, failure);
         spawn(async move {
             loop {
                 again.set(false);
-                match call(command()).await.and_then(decode) {
+                match read().await {
                     Ok(read) => {
                         failure.set(None);
                         value.set(Some(read));
