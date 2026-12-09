@@ -20,7 +20,9 @@ pub mod teams;
 pub mod tickets;
 pub mod tools;
 pub mod web_search;
-pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, Staffing};
+pub use agents::{
+    Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, PersonalityProposal, Staffing,
+};
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
@@ -1624,6 +1626,12 @@ pub enum Command {
         draft: AgentDraft,
         expected_digest: Option<String>,
     },
+    /// The project's `SOUL.md` and `IDENTITY.md` as a proposed personality
+    /// for its default agent, which the user reviews and saves with
+    /// `SaveAgent` (AGT-024).
+    PersonalityProposal {
+        project: Id,
+    },
     /// Delete an agent file, if it is still the version the user opened.
     /// Refused while the agent is staffed on a project.
     DeleteAgent {
@@ -1866,6 +1874,7 @@ impl Command {
             Self::Agent { .. } => "agent",
             Self::SaveAgent { .. } => "save_agent",
             Self::DeleteAgent { .. } => "delete_agent",
+            Self::PersonalityProposal { .. } => "personality_proposal",
             Self::StartAgentConversation { .. } => "start_agent_conversation",
             Self::SetStaffing { .. } => "set_staffing",
             Self::RemoveStaffing { .. } => "remove_staffing",
@@ -1917,6 +1926,7 @@ pub enum Reply {
     AgentTeams(AgentTeams),
     Agents(Agents),
     Agent(Box<Agent>),
+    PersonalityProposal(Box<PersonalityProposal>),
     ImportPreview(Box<imports::Review>),
     ImportApplied(Box<imports::Applied>),
     Skill(SkillText),

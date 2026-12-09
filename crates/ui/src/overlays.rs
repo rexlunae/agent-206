@@ -1,7 +1,11 @@
 //! Shell-level overlay coordination (Settings, Mode prompts, Appearance, Tasks)
 //! and legacy URL interception so configuration surfaces open as modal dialogs
 //! over the active workspace without losing page or conversation state.
-use crate::{conversation, route::Route, tasks::Task};
+use crate::{
+    conversation,
+    route::Route,
+    tasks::{Task, Tasks},
+};
 use dioxus::history::History;
 use fc_dioxus::prelude::*;
 use std::{rc::Rc, sync::Arc};
@@ -157,7 +161,7 @@ pub(crate) struct Overlays {
     mode_prompts: Signal<bool>,
     busy: DialogBusy,
     palette: Signal<bool>,
-    tasks: Signal<Option<Task>>,
+    tasks: Tasks,
     details: conversation::Details,
 }
 
@@ -168,7 +172,7 @@ impl Overlays {
         mode_prompts: Signal<bool>,
         busy: DialogBusy,
         palette: Signal<bool>,
-        tasks: Signal<Option<Task>>,
+        tasks: Tasks,
         details: conversation::Details,
     ) -> Self {
         Self {
@@ -214,7 +218,8 @@ impl Overlays {
         *self.appearance.peek()
             || self.settings.peek().is_some()
             || *self.mode_prompts.peek()
-            || self.tasks.peek().is_some()
+            || self.tasks.current().is_some()
+            || self.details.open.peek().is_some()
     }
 
     fn close_siblings(mut self) {
@@ -237,8 +242,8 @@ impl Overlays {
         if *self.mode_prompts.peek() {
             self.mode_prompts.set(false);
         }
-        if self.tasks.peek().is_some() {
-            self.tasks.set(None);
+        if self.tasks.current().is_some() {
+            self.tasks.close();
         }
         if *self.settings.peek() != Some(section) {
             self.settings.set(Some(section));
@@ -256,8 +261,8 @@ impl Overlays {
         if self.settings.peek().is_some() {
             self.settings.set(None);
         }
-        if self.tasks.peek().is_some() {
-            self.tasks.set(None);
+        if self.tasks.current().is_some() {
+            self.tasks.close();
         }
         if !*self.mode_prompts.peek() {
             self.mode_prompts.set(true);
@@ -275,8 +280,8 @@ impl Overlays {
         if *self.mode_prompts.peek() {
             self.mode_prompts.set(false);
         }
-        if self.tasks.peek().is_some() {
-            self.tasks.set(None);
+        if self.tasks.current().is_some() {
+            self.tasks.close();
         }
         if !*self.appearance.peek() {
             self.appearance.set(true);
@@ -297,9 +302,7 @@ impl Overlays {
         if *self.mode_prompts.peek() {
             self.mode_prompts.set(false);
         }
-        if *self.tasks.peek() != Some(task) {
-            self.tasks.set(Some(task));
-        }
+        self.tasks.open_direct(task);
     }
 
     pub(crate) fn close_settings(mut self) {
@@ -334,8 +337,8 @@ impl Overlays {
         if *self.mode_prompts.peek() {
             self.mode_prompts.set(false);
         }
-        if self.tasks.peek().is_some() {
-            self.tasks.set(None);
+        if self.tasks.current().is_some() {
+            self.tasks.close();
         }
     }
 }
@@ -619,7 +622,7 @@ mod tests {
                 Signal::new(false),
                 busy,
                 Signal::new(false),
-                Signal::new(None),
+                Tasks::new(),
                 conversation::Details {
                     open: Signal::new(None),
                     expanded: Signal::new(false),
@@ -651,7 +654,7 @@ mod tests {
                 settings: Signal::new(None),
                 pending: Signal::new(None),
             };
-            let tasks = Signal::new(None);
+            let tasks = Tasks::new();
             let palette = Signal::new(true);
             let details = conversation::Details {
                 open: Signal::new(Some(uuid::Uuid::new_v4())),
@@ -680,13 +683,13 @@ mod tests {
             assert!(!overlays.mode_prompts());
 
             overlays.open_task(Task::Import);
-            assert_eq!(tasks(), Some(Task::Import));
+            assert_eq!((tasks.open)(), Some(Task::Import));
             assert!(!overlays.appearance());
             assert!(overlays.any_modal_open());
 
             overlays.close_all();
             assert!(!overlays.any_modal_open());
-            assert_eq!(tasks(), None);
+            assert_eq!((tasks.open)(), None);
         });
     }
 }

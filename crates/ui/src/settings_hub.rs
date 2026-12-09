@@ -191,7 +191,7 @@ mod tests {
                 Signal::new(false),
                 busy,
                 Signal::new(false),
-                Signal::new(None),
+                crate::tasks::Tasks::new(),
                 crate::conversation::Details {
                     open: Signal::new(None),
                     expanded: Signal::new(false),

@@ -247,15 +247,22 @@ fn view(store: &Store, id: Id) -> Result<View> {
         .project
         .and_then(|p| store.state.projects.iter().find(|project| project.id == p))
         .map(|project| PathBuf::from(&project.root));
+    // A helper spends credentials as its agent (AUTH-082), for the ticket
+    // that agent works in the conversation that carries it.
+    let carrier = std::iter::once(&thread)
+        .chain(&ancestors)
+        .find_map(|t| t.agent.as_ref().map(|agent| (t.id, agent.id.clone())));
+    let ticket = match &carrier {
+        Some((conversation, agent)) => store.open_ticket_worked_in(agent, *conversation)?,
+        None => None,
+    };
     let scope = ToolScope {
         thread: id,
         workspace,
         capabilities: tools::scope_capabilities(&thread, &ancestors.iter().collect::<Vec<_>>()),
         programs: store.state.settings.program_directories.clone(),
-        // A helper spends credentials as its agent (AUTH-082).
-        agent: std::iter::once(&thread)
-            .chain(&ancestors)
-            .find_map(|t| t.agent.as_ref().map(|agent| agent.id.clone())),
+        agent: carrier.map(|(_, agent)| agent),
+        ticket,
     };
     Ok(View {
         thread,

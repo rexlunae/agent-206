@@ -1108,6 +1108,7 @@ mod tests {
         ] {
             let scope = ToolScope {
                 agent: None,
+                ticket: None,
                 thread: a206_core::Id::new_v4(),
                 workspace: None,
                 capabilities,
@@ -1326,6 +1327,7 @@ mod tests {
         let host = ExecHost::new(state.path());
         let scope = ToolScope {
             agent: None,
+            ticket: None,
             thread: a206_core::Id::new_v4(),
             workspace: None,
             capabilities: [Capability::Execute].into(),
@@ -1366,6 +1368,7 @@ mod tests {
         let host = ExecHost::new(state.path());
         let scope = ToolScope {
             agent: None,
+            ticket: None,
             thread: a206_core::Id::new_v4(),
             workspace: None,
             capabilities: Default::default(),

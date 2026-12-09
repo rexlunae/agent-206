@@ -214,6 +214,19 @@ impl Agents {
     }
 }
 
+/// A project's `SOUL.md` and `IDENTITY.md`, offered as the personality of
+/// its default agent for the user to review (AGT-024). Saving it is an
+/// ordinary agent update guarded by `agent.digest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalityProposal {
+    /// The project's default agent, as it is now.
+    pub agent: Agent,
+    /// The files' texts, joined in order.
+    pub personality: String,
+    /// Where the text came from.
+    pub files: Vec<crate::InstructionFile>,
+}
+
 /// The agent a conversation belongs to, as its definition was when the
 /// conversation started (AGT-006): what its prompt says the agent is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +238,11 @@ pub struct ThreadAgent {
     pub role: String,
     pub personality: Option<String>,
     pub instructions: String,
+    /// The agent was deleted: the conversation never runs again, even if
+    /// an agent with the same id is created and staffed later, so it can
+    /// never send its context to the models the deleted agent named.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
 }
 impl From<&Agent> for ThreadAgent {
     fn from(agent: &Agent) -> Self {
@@ -236,6 +254,7 @@ impl From<&Agent> for ThreadAgent {
             role: d.role.clone(),
             personality: d.personality.clone(),
             instructions: d.instructions.clone(),
+            deleted: false,
         }
     }
 }
@@ -319,6 +338,7 @@ mod tests {
             role: role.clone(),
             personality: Some(personality.clone()),
             instructions: instructions.clone(),
+            deleted: false,
         };
         let prompt = agent.prompt();
         let at = |text: &str| prompt.find(text).unwrap();

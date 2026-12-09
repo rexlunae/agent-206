@@ -121,13 +121,13 @@ pub(crate) fn Shell() -> Element {
     let setup = (state.setup)();
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
-    let tasks = use_context_provider(|| crate::tasks::Tasks(Signal::new(None)));
+    let tasks = use_context_provider(crate::tasks::Tasks::new);
     let details = use_context::<conversation::Details>();
     let busy = use_context_provider(overlays::DialogBusy::new);
     let mode_prompts = use_signal(|| false);
     let open = use_context::<overlays::Open>();
     let overlays = use_context_provider(|| {
-        overlays::Overlays::new(open, mode_prompts, busy, palette, tasks.0, details)
+        overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
     });
     // Here, not in the sidebar, so each width outlives the sidebar while
     // setup hides it, and the menu bar can fold it too.
@@ -166,9 +166,8 @@ pub(crate) fn Shell() -> Element {
                 let mut mp = mode_prompts;
                 mp.set(false);
             }
-            if tasks.0.peek().is_some() {
-                let mut t = tasks.0;
-                t.set(None);
+            if tasks.current().is_some() {
+                tasks.close();
             }
         }
     });

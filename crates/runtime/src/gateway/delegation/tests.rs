@@ -136,6 +136,7 @@ async fn wait(host: &DelegationHost, caller: Id, child: Id, seconds: u64) -> Val
         .call(
             &ToolScope {
                 agent: None,
+                ticket: None,
                 thread: caller,
                 workspace: None,
                 capabilities: Default::default(),

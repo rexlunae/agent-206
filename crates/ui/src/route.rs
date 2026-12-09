@@ -1224,7 +1224,7 @@ pub(crate) mod tests {
         assert!(!waiting, "setup opened before the gateway was back");
         assert!(change(&mut app, &|mut state, _| state.connected.set(true)));
         // Not now: it does not come back by itself while the app runs.
-        assert!(!change(&mut app, &|_, crate::tasks::Tasks(mut open)| open.set(None)));
+        assert!(!change(&mut app, &|_, tasks: crate::tasks::Tasks| tasks.close()));
         assert!(!change(&mut app, &|mut state, _| state
             .connected
             .set(false)));

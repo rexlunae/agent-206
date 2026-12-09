@@ -1054,9 +1054,19 @@ At the start of each native run the gateway reads instruction files from the
 project root when the conversation may read its project: `ReadWorkspace` is in its
 grant within its mode's ceiling and in every ancestor's (the same intersection
 tools get, `ToolScope::capabilities`). Otherwise nothing is read. The reviewed
-list, in prompt order, is `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `SOUL.md`,
-`IDENTITY.md`, `TOOLS.md` (`crates/runtime/src/instructions.rs`); `PROJECT.md`
-is a Literate AI project's goals file (see [Development process](development-process.md)). RustyClaw's `USER.md`,
+list, in prompt order, is `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md`
+(`crates/runtime/src/instructions.rs`); `PROJECT.md`
+is a Literate AI project's goals file (see [Development process](development-process.md)).
+RustyClaw's `SOUL.md` and `IDENTITY.md` describe who the agent is, so they are not
+read as project instructions (AGT-024): the run lists each one present as not read,
+and skips an instruction file that is a link to one or a copy of one (oversized
+copies are compared in full up to 1 MiB, and larger ones with the same size and
+prefix are taken to be copies),
+and `agent206 agents personality --project P` shows them, joined in that order,
+beside the personality of the project's default agent and saves them as its
+personality only when the user answers yes (an agent update guarded by the digest
+of the agent version the proposal was built from, so an agent changed meanwhile
+is refused with a conflict). RustyClaw's `USER.md`,
 `MEMORY.md`, `HEARTBEAT.md` and daily memory files are personal or scheduling state
 and are not read into the prompt; a conversation the user lets use the bundled
 `agent206.memory` tools can search and read `MEMORY.md` and `memory/` on demand.
