@@ -194,13 +194,25 @@ pub fn reply(result: Result<Reply, BrokerError>) -> wire::Reply {
                 | BrokerError::TotpRemovalUnavailable => ErrorKind::Unavailable,
                 BrokerError::NoPendingEnrollment
                 | BrokerError::AlreadyExists
+                | BrokerError::AgentListChanged
                 | BrokerError::VaultExists => ErrorKind::Conflict,
                 BrokerError::ImportReviewUnavailable | BrokerError::ImportSourceChanged => {
                     ErrorKind::Conflict
                 }
                 BrokerError::Invalid(_) | BrokerError::SshKey(_) => ErrorKind::InvalidRequest,
                 BrokerError::Channel(_) => ErrorKind::Protocol,
-                BrokerError::NotFound => ErrorKind::NotFound,
+                BrokerError::NotFound | BrokerError::Lease(a206_vault::LeaseRefusal::NotFound) => {
+                    ErrorKind::NotFound
+                }
+                BrokerError::Lease(
+                    a206_vault::LeaseRefusal::NotPending
+                    | a206_vault::LeaseRefusal::Ended
+                    | a206_vault::LeaseRefusal::TooMany,
+                ) => ErrorKind::Conflict,
+                BrokerError::Lease(
+                    a206_vault::LeaseRefusal::NotLender | a206_vault::LeaseRefusal::NotYours,
+                ) => ErrorKind::PermissionDenied,
+                BrokerError::Lease(_) => ErrorKind::InvalidRequest,
                 BrokerError::Vault(_) => ErrorKind::Storage,
                 BrokerError::Upstream(_) => ErrorKind::Provider,
                 _ => ErrorKind::PermissionDenied,

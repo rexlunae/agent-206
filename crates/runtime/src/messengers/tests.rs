@@ -3267,7 +3267,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
     let (first, second) = (random(), random());
     let text = format!("{first}\n\n\u{7}{second}\n");
     assert_eq!(
-        post_through(&poster, &channel, &text, || false)
+        post_through(&poster, &channel, &text, || false, None)
             .await
             .unwrap(),
         2
@@ -3277,7 +3277,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
         .await;
     // A direct chat's lines each follow a check of the nickname.
     assert_eq!(
-        post_through(&poster, &friend, &first, || false)
+        post_through(&poster, &friend, &first, || false, None)
             .await
             .unwrap(),
         1
@@ -3288,7 +3288,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
     assert!(server.received.lock().unwrap().contains(&whois));
     // An account that has not written during this session cannot be found.
     assert!(matches!(
-        post_through(&poster, &absent, &first, || false).await,
+        post_through(&poster, &absent, &first, || false, None).await,
         Err(MessengerError::RecipientGone { .. })
     ));
     // Too long to send whole: nothing goes out.
@@ -3297,7 +3297,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(matches!(
-        post_through(&poster, &channel, &long, || false).await,
+        post_through(&poster, &channel, &long, || false, None).await,
         Err(MessengerError::TooManyLines { .. })
     ));
     assert_eq!(privmsgs(&channel).len(), 2);
@@ -3305,7 +3305,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
     let asked = std::sync::atomic::AtomicUsize::new(0);
     let withdrawn = || asked.fetch_add(1, Ordering::SeqCst) > 0;
     assert!(matches!(
-        post_through(&poster, &channel, &text, withdrawn).await,
+        post_through(&poster, &channel, &text, withdrawn, None).await,
         Err(MessengerError::PartlySent {
             sent: 1,
             total: 2,
@@ -3319,7 +3319,7 @@ async fn irc_posts_go_out_on_the_running_session_line_by_line() {
     supervisor.await.unwrap();
     assert!(host.poster("irc").is_none());
     assert!(matches!(
-        post_through(&poster, &channel, &random(), || false).await,
+        post_through(&poster, &channel, &random(), || false, None).await,
         Err(MessengerError::SocketEnded { .. })
     ));
 }
@@ -3368,11 +3368,11 @@ async fn signal_posts_go_out_through_the_daemon_session_in_parts() {
     assert_eq!(poster.config(), &entry);
     let first = "a".repeat(signal::MAX_MESSAGE);
     let rest = random();
-    let sent = post_through(&poster, &group, &format!("{first}{rest}"), || false).await;
+    let sent = post_through(&poster, &group, &format!("{first}{rest}"), || false, None).await;
     assert_eq!(sent.unwrap(), 2);
     let direct = random();
     assert_eq!(
-        post_through(&poster, &friend, &direct, || false)
+        post_through(&poster, &friend, &direct, || false, None)
             .await
             .unwrap(),
         1
@@ -3387,7 +3387,7 @@ async fn signal_posts_go_out_through_the_daemon_session_in_parts() {
     );
     let long = "a".repeat(signal::MAX_MESSAGE * MAX_SENT_PARTS + 1);
     assert!(matches!(
-        post_through(&poster, &group, &long, || false).await,
+        post_through(&poster, &group, &long, || false, None).await,
         Err(MessengerError::MessageTooLong { .. })
     ));
     assert_eq!(sends().len(), 3);
@@ -3395,7 +3395,7 @@ async fn signal_posts_go_out_through_the_daemon_session_in_parts() {
     supervisor.await.unwrap();
     assert!(host.poster("signal").is_none());
     assert!(matches!(
-        post_through(&poster, &group, &random(), || false).await,
+        post_through(&poster, &group, &random(), || false, None).await,
         Err(MessengerError::SocketEnded { .. })
     ));
 }

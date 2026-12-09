@@ -417,6 +417,7 @@ impl ForgeHost {
             &broker_root,
             pairing.as_ref(),
             a206_broker::MIN_BROKER_VERSION,
+            scope.use_for(),
         )
         .await?;
         let mut forge = Forge {
@@ -756,6 +757,7 @@ impl Forge {
                 auth: a206_broker::AuthScheme::Bearer,
                 anthropic_version: None,
                 body,
+                on_behalf: None,
             })
             .await?)
     }

@@ -267,6 +267,7 @@ async fn the_tool_takes_no_arguments_and_needs_its_conversation() {
     let (_dir, gateway, _) = state();
     let host = StatusHost::new(gateway.statuses());
     let scope = |thread: Id| ToolScope {
+        agent: None,
         thread,
         workspace: None,
         capabilities: BTreeSet::new(),

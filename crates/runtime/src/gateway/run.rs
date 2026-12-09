@@ -252,6 +252,10 @@ fn view(store: &Store, id: Id) -> Result<View> {
         workspace,
         capabilities: tools::scope_capabilities(&thread, &ancestors.iter().collect::<Vec<_>>()),
         programs: store.state.settings.program_directories.clone(),
+        // A helper spends credentials as its agent (AUTH-082).
+        agent: std::iter::once(&thread)
+            .chain(&ancestors)
+            .find_map(|t| t.agent.as_ref().map(|agent| agent.id.clone())),
     };
     Ok(View {
         thread,

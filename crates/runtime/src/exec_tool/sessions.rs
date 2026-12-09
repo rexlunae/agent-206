@@ -783,6 +783,7 @@ mod tests {
             workspace: Some(PathBuf::from(Id::new_v4().to_string())),
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            agent: None,
         }
     }
 
