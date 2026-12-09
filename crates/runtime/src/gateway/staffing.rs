@@ -22,6 +22,10 @@ pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
     while let Some(t) = current {
         if let Some(agent) = &t.agent {
             check(
+                !agent.deleted,
+                GatewayError::Denied("this conversation's agent was deleted"),
+            )?;
+            check(
                 t.project.is_some_and(|project| {
                     state
                         .staffing
@@ -207,7 +211,10 @@ impl Gateway {
         let ceiling = agent.ceiling();
         let mut changed = vec![];
         for thread in store.state.threads.iter_mut().filter(|t| {
-            t.project == Some(project) && t.agent.as_ref().is_some_and(|a| a.id == staffing.agent)
+            t.project == Some(project)
+                && t.agent
+                    .as_ref()
+                    .is_some_and(|a| a.id == staffing.agent && !a.deleted)
         }) {
             apply(thread, &staffing, &ceiling);
             changed.push(thread.id);
@@ -413,16 +420,39 @@ impl Gateway {
 
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
-    /// cannot name it in between.
+    /// cannot name it in between. Its conversations are marked deleted
+    /// first, so staffing a new agent with the same id never revives them
+    /// on the models the deleted one named (AGT-031).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
-        let store = self.lock()?;
+        let mut store = self.lock()?;
         check(
             !store.state.staffing.iter().any(|s| s.agent == id),
             GatewayError::Conflict(
                 "remove the agent from every project it is staffed on before deleting it",
             ),
         )?;
+        // Checked before anything changes, so a stale digest marks nothing.
+        let current = crate::agents::find(&agents, &id)?;
+        if current.digest != expected_digest {
+            return Err(crate::agents::AgentError::from(
+                crate::agent_profiles::ProfileError::Conflict,
+            )
+            .into());
+        }
+        let mut changed = vec![];
+        for thread in store.state.threads.iter_mut() {
+            if let Some(agent) = thread.agent.as_mut().filter(|a| a.id == id && !a.deleted) {
+                agent.deleted = true;
+                changed.push(thread.id);
+            }
+        }
+        // Persisted before the file goes: a failure in between leaves the
+        // agent in place with its conversations already stopped, never the
+        // reverse.
+        for thread in changed {
+            store.persist(Some(EventKind::ThreadChanged { id: thread }))?;
+        }
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
     }

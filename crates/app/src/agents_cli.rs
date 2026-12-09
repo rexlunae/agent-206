@@ -104,11 +104,13 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
                 Some(file) => agents::from_toml(&id, &read(&file)?)?,
                 None => match edited(TEMPLATE)? {
                     Some(edit) => {
-                        let saved = match agents::from_toml(&id, &edit.text) {
-                            Ok(draft) => save(client, draft, None).await,
-                            Err(error) => Err(error.into()),
+                        return match agents::from_toml(&id, &edit.text) {
+                            Ok(draft) => {
+                                let saved = save(client, draft, None).await;
+                                edit.kept_unless(saved, Some(&id))
+                            }
+                            Err(error) => edit.kept_unless(Err(error.into()), None),
                         };
-                        return edit.kept_unless(saved);
                     }
                     None => bail!("the template was not changed; no agent was created"),
                 },
@@ -124,13 +126,13 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
             let agent = agent(client, &id).await?;
             let text = agents::to_toml(agent.definition)?;
             match edited(&text)? {
-                Some(edit) => {
-                    let saved = match agents::from_toml(&id, &edit.text) {
-                        Ok(draft) => save(client, draft, Some(agent.digest)).await,
-                        Err(error) => Err(error.into()),
-                    };
-                    edit.kept_unless(saved)
-                }
+                Some(edit) => match agents::from_toml(&id, &edit.text) {
+                    Ok(draft) => {
+                        let saved = save(client, draft, Some(agent.digest)).await;
+                        edit.kept_unless(saved, Some(&id))
+                    }
+                    Err(error) => edit.kept_unless(Err(error.into()), None),
+                },
                 None => {
                     eprintln!("no changes");
                     Ok(())
@@ -243,21 +245,31 @@ struct Edit {
 }
 impl Edit {
     /// `result`, removing the file if it succeeded and otherwise keeping it
-    /// and naming it, so an edit the gateway refused is not lost.
-    fn kept_unless(self, result: Result<()>) -> Result<()> {
-        result.map_err(|error| keep(self.file, error))
+    /// and naming it, so an edit the gateway refused is not lost. `sent`
+    /// names the agent when the edit reached the gateway, whose save may
+    /// then have happened without being confirmed.
+    fn kept_unless(self, result: Result<()>, sent: Option<&str>) -> Result<()> {
+        result.map_err(|error| keep(self.file, error, sent))
     }
 }
 
-/// `error`, after keeping `file` and naming it.
-fn keep(file: tempfile::NamedTempFile, error: anyhow::Error) -> anyhow::Error {
+/// `error`, after keeping `file` and naming it. `sent` names the agent
+/// when the edit was sent to the gateway: an unconfirmed save is not
+/// called unsaved, and the user is pointed at what the gateway now has.
+fn keep(file: tempfile::NamedTempFile, error: anyhow::Error, sent: Option<&str>) -> anyhow::Error {
+    let outcome = match sent {
+        None => "nothing was sent to the gateway".to_owned(),
+        Some(id) => format!(
+            "the gateway did not confirm the save; `agent206 agents show {id}` shows what it has"
+        ),
+    };
     match file.keep() {
         Ok((_, path)) => error.context(format!(
-            "nothing was saved; your edit is in {}, and `--file` can send it once it is fixed",
+            "{outcome}; your edit is in {}, and `--file` can send it once it is fixed",
             path.display()
         )),
         Err(kept) => error.context(format!(
-            "nothing was saved, and your edit could not be kept: {}",
+            "{outcome}, and your edit could not be kept: {}",
             kept.error
         )),
     }
@@ -290,11 +302,12 @@ fn edited(text: &str) -> Result<Option<Edit>> {
         return Err(keep(
             file,
             anyhow::anyhow!("the editor `{editor}` exited with {status}"),
+            None,
         ));
     }
     let changed = match read(file.path()) {
         Ok(changed) => changed,
-        Err(error) => return Err(keep(file, error)),
+        Err(error) => return Err(keep(file, error, None)),
     };
     if changed == text {
         return Ok(None);

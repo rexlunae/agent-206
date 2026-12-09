@@ -3709,6 +3709,63 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         })
         .await;
     assert_eq!(kind(sent), Some(ErrorKind::PermissionDenied));
+
+    // Deleting the agent retires its conversation: a new agent with the
+    // same id, staffed again, neither revives it nor grants it anything.
+    let Reply::Agent(coder) = rig.run(Command::Agent { id: "coder".into() }).await else {
+        panic!("agent lookup failed");
+    };
+    let stale = rig
+        .run(Command::DeleteAgent {
+            id: "coder".into(),
+            expected_digest: nonce(),
+        })
+        .await;
+    assert_eq!(kind(stale), Some(ErrorKind::Conflict));
+    assert!(
+        !thread_of(&rig, thread.id).agent.unwrap().deleted,
+        "a refused delete marks nothing"
+    );
+    let deleted = rig
+        .run(Command::DeleteAgent {
+            id: "coder".into(),
+            expected_digest: coder.digest.clone(),
+        })
+        .await;
+    assert_eq!(deleted, Reply::Ok);
+    assert!(thread_of(&rig, thread.id).agent.unwrap().deleted);
+    let saved = rig
+        .run(Command::SaveAgent {
+            draft: draft("coder", a206_core::Function::Code, false),
+            expected_digest: None,
+        })
+        .await;
+    assert_eq!(saved, Reply::Ok);
+    let set = rig
+        .run(Command::SetStaffing {
+            staffing: staffing("coder"),
+            expected: None,
+        })
+        .await;
+    assert_eq!(set, Reply::Ok);
+    assert!(thread_of(&rig, thread.id).grant.capabilities.is_empty());
+    let sent = rig
+        .run(Command::Send {
+            thread: thread.id,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        })
+        .await;
+    match sent {
+        Reply::Error(report) => {
+            assert_eq!(report.kind, ErrorKind::PermissionDenied);
+            assert!(report.message.contains("deleted"), "{report:?}");
+        }
+        other => panic!("the retired conversation ran: {other:?}"),
+    }
+    // The new agent's own conversations run as usual.
+    assert!(matches!(start("coder").await, Reply::Thread(_)));
 }
 
 #[tokio::test]
