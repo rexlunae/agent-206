@@ -364,8 +364,16 @@ fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
 }
 #[derive(Default)]
 struct Admission {
+    /// Graceful drain requested by the user (`Command::Drain`).
     draining: bool,
+    /// Hard shutdown in progress or committed (`Command::Shutdown`).
+    shutting_down: bool,
     active: usize,
+}
+impl Admission {
+    fn closed(&self) -> bool {
+        self.draining || self.shutting_down
+    }
 }
 struct ActiveRequest(Arc<Mutex<Admission>>);
 impl Drop for ActiveRequest {
@@ -393,10 +401,10 @@ impl DrainAttempt {
     fn begin(admission: &Arc<Mutex<Admission>>) -> Result<Self> {
         let mut state = admission.lock().map_err(poisoned("gateway admission"))?;
         check(
-            !state.draining,
+            !state.shutting_down,
             GatewayError::Conflict("gateway shutdown is already complete"),
         )?;
-        state.draining = true;
+        state.shutting_down = true;
         Ok(Self {
             admission: admission.clone(),
             committed: false,
@@ -408,7 +416,7 @@ impl Drop for DrainAttempt {
         if !self.committed
             && let Ok(mut admission) = self.admission.lock()
         {
-            admission.draining = false;
+            admission.shutting_down = false;
         }
     }
 }
@@ -850,6 +858,8 @@ impl Gateway {
             Command::Snapshot
                 | Command::GatewayStatus
                 | Command::Shutdown
+                | Command::Drain
+                | Command::CancelDrain
                 | Command::Events { .. }
                 | Command::PairBroker { .. }
         ) {
@@ -861,7 +871,21 @@ impl Gateway {
                     false,
                 );
             };
-            if admission.draining {
+            // In-flight runs and downloads can still be approved, answered,
+            // steered, paused, resumed or cancelled while gracefully draining
+            // so they can finish cleanly instead of deadlocking.
+            let in_flight_control = matches!(
+                request.body,
+                Command::ResolveApproval { .. }
+                    | Command::AnswerPrompt { .. }
+                    | Command::CancelRun { .. }
+                    | Command::CancelRunOf { .. }
+                    | Command::Steer { .. }
+                    | Command::PauseRun { .. }
+                    | Command::ResumeRun { .. }
+                    | Command::CancelDownload { .. }
+            );
+            if admission.shutting_down || (admission.draining && !in_flight_control) {
                 return (Err(GatewayError::Draining), false);
             }
             admission.active += 1;
@@ -873,6 +897,8 @@ impl Gateway {
             request.body,
             Command::Snapshot
                 | Command::GatewayStatus
+                | Command::Drain
+                | Command::CancelDrain
                 | Command::JoshuaStatus
                 | Command::Events { .. }
                 | Command::GitStatus { .. }
@@ -1563,10 +1589,11 @@ impl Gateway {
                         .admission
                         .lock()
                         .map_err(poisoned("gateway admission"))?
-                        .draining,
+                        .closed(),
                 ),
                 vault_paired: Some(self.pairing()?.is_some()),
                 tool_defaults: true,
+                build: Some(a206_core::BUILD_ID.into()),
             })),
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),
             Command::PairBroker { pairing } => {
@@ -2281,6 +2308,30 @@ impl Gateway {
             }
             Command::DisconnectMcpServer { name } => {
                 self.disconnect_mcp(&name)?;
+                Ok(Reply::Ok)
+            }
+            Command::Drain => {
+                let mut admission = self
+                    .admission
+                    .lock()
+                    .map_err(poisoned("gateway admission"))?;
+                check(
+                    !admission.shutting_down,
+                    GatewayError::Conflict("gateway shutdown is already in progress"),
+                )?;
+                admission.draining = true;
+                Ok(Reply::Ok)
+            }
+            Command::CancelDrain => {
+                let mut admission = self
+                    .admission
+                    .lock()
+                    .map_err(poisoned("gateway admission"))?;
+                check(
+                    !admission.shutting_down,
+                    GatewayError::Conflict("gateway shutdown is already in progress"),
+                )?;
+                admission.draining = false;
                 Ok(Reply::Ok)
             }
             Command::Shutdown => {
@@ -3340,5 +3391,125 @@ mod tests {
         std::fs::create_dir(dir.path().join("project")).unwrap();
         std::fs::write(dir.path().join("outside"), "private").unwrap();
         assert!(scoped_path(&dir.path().join("project"), "../outside").is_err());
+    }
+    #[tokio::test]
+    async fn gateway_status_reports_build_id_and_drain_blocks_new_work_but_allows_inflight_controls()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Gateway::open(dir.path()).unwrap();
+        async fn status(g: &Gateway) -> GatewayInfo {
+            let reply = g
+                .request(Request {
+                    id: Id::new_v4(),
+                    body: Command::GatewayStatus,
+                })
+                .await
+                .body;
+            let Reply::Gateway(info) = reply else {
+                panic!("expected GatewayStatus reply, got {reply:?}");
+            };
+            info
+        }
+        let initial = status(&g).await;
+        assert_eq!(initial.build.as_deref(), Some(a206_core::BUILD_ID));
+        assert_eq!(initial.accepting_work, Some(true));
+
+        // Drain stops new work while keeping GatewayStatus and in-flight controls reachable.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Drain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(status(&g).await.accepting_work, Some(false));
+
+        let create_reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Blocked".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body;
+        let Reply::Error(report) = create_reply else {
+            panic!("new work must be rejected while draining");
+        };
+        assert_eq!(report.kind, ErrorKind::Unavailable);
+
+        // In-flight controls (e.g. CancelRun) bypass the graceful drain gate and reach the handler.
+        let cancel_reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelRun {
+                    thread: Id::new_v4(),
+                },
+            })
+            .await
+            .body;
+        let Reply::Error(report) = cancel_reply else {
+            panic!("unknown thread cancel should return NotFound, not Draining");
+        };
+        assert_eq!(report.kind, ErrorKind::NotFound);
+
+        // CancelDrain reopens admission.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelDrain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(status(&g).await.accepting_work, Some(true));
+        let Reply::Thread(_) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Allowed".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("new work should be admitted after CancelDrain");
+        };
+
+        // Drain followed by Shutdown succeeds, and CancelDrain afterwards is refused.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Drain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Shutdown,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        let Reply::Error(report) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelDrain,
+            })
+            .await
+            .body
+        else {
+            panic!("CancelDrain must be refused after Shutdown");
+        };
+        assert_eq!(report.kind, ErrorKind::Conflict);
     }
 }

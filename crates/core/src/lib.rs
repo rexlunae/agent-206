@@ -44,6 +44,10 @@ pub use tools::{
 
 pub type Id = Uuid;
 
+/// Compile-time build identifier of this executable (`version+commit[-dirty-hash]`).
+/// Compared against [`GatewayInfo::build`] to detect an outdated running gateway.
+pub const BUILD_ID: &str = env!("A206_BUILD_ID");
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
@@ -1579,6 +1583,10 @@ pub enum Command {
         digest: String,
     },
     Shutdown,
+    /// Stop admitting new work while letting active runs and downloads finish.
+    Drain,
+    /// Reopen admission after a graceful [`Command::Drain`] before shutdown commits.
+    CancelDrain,
     GatewayStatus,
     /// Hand the gateway a vault broker pairing minted by a trusted client.
     PairBroker {
@@ -1860,6 +1868,8 @@ impl Command {
             Self::InstallProposal { .. } => "install_proposal",
             Self::DismissProposal { .. } => "dismiss_proposal",
             Self::Shutdown => "shutdown",
+            Self::Drain => "drain",
+            Self::CancelDrain => "cancel_drain",
             Self::GatewayStatus => "gateway_status",
             Self::PairBroker { .. } => "pair_broker",
             Self::ConnectMessenger { .. } => "connect_messenger",
@@ -1978,6 +1988,21 @@ pub struct GatewayInfo {
     /// `SetToolPermission { permission: None }`.
     #[serde(default)]
     pub tool_defaults: bool,
+    /// Compile-time build identifier of the running gateway process.
+    /// `None` when reported by an older gateway.
+    #[serde(default)]
+    pub build: Option<String>,
+}
+impl GatewayInfo {
+    /// Whether this gateway is running a different build than `client_build`,
+    /// including an older gateway that did not report a build identifier.
+    pub fn is_outdated(&self, client_build: &str) -> bool {
+        self.build.as_deref() != Some(client_build)
+    }
+    /// Number of active background runs and downloads in flight.
+    pub fn active_work(&self) -> usize {
+        self.active_runs.saturating_add(self.active_downloads)
+    }
 }
 
 /// User control operations live outside the agent command/tool surface.
@@ -1987,6 +2012,10 @@ pub enum GatewayAction {
     Start,
     Stop,
     Restart,
+    /// Drain new work, wait for active runs and downloads to finish, then restart.
+    RestartWhenIdle,
+    /// Cancel a pending graceful restart and resume accepting work.
+    CancelRestart,
     Reconnect,
 }
 
@@ -1998,6 +2027,8 @@ impl GatewayAction {
             Self::Start => "gateway_start",
             Self::Stop => "gateway_stop",
             Self::Restart => "gateway_restart",
+            Self::RestartWhenIdle => "gateway_restart_when_idle",
+            Self::CancelRestart => "gateway_cancel_restart",
             Self::Reconnect => "gateway_reconnect",
         }
     }
@@ -2019,6 +2050,9 @@ pub struct GatewayReport {
     pub error: Option<String>,
     #[serde(default)]
     pub failure: Option<ErrorReport>,
+    /// A graceful restart is waiting for active background work to finish.
+    #[serde(default)]
+    pub pending_restart: bool,
 }
 impl GatewayReport {
     pub fn new(
@@ -2033,7 +2067,12 @@ impl GatewayReport {
             info,
             error: failure.as_ref().map(ErrorReport::detail),
             failure,
+            pending_restart: false,
         }
+    }
+    pub fn with_pending_restart(mut self, pending_restart: bool) -> Self {
+        self.pending_restart = pending_restart;
+        self
     }
     /// The structured failure, or one recovered from legacy text.
     pub fn failure_report(&self) -> Option<ErrorReport> {
@@ -2556,6 +2595,78 @@ mod tests {
                 .grant
                 .capabilities
                 .is_empty()
+        );
+    }
+    #[test]
+    fn build_id_and_gateway_outdated_detection_handle_legacy_wire_format() {
+        assert!(!BUILD_ID.is_empty());
+        assert!(BUILD_ID.starts_with(env!("CARGO_PKG_VERSION")));
+
+        #[derive(Serialize)]
+        struct LegacyGatewayInfo {
+            pid: u32,
+            version: String,
+            protocol: u16,
+            uptime_seconds: u64,
+            data_dir: String,
+            active_runs: usize,
+            active_downloads: usize,
+            accepting_work: Option<bool>,
+            vault_paired: Option<bool>,
+            tool_defaults: bool,
+        }
+        let legacy = LegacyGatewayInfo {
+            pid: 42,
+            version: "0.1.0".into(),
+            protocol: 1,
+            uptime_seconds: 10,
+            data_dir: "/tmp/gw".into(),
+            active_runs: 1,
+            active_downloads: 2,
+            accepting_work: Some(true),
+            vault_paired: Some(true),
+            tool_defaults: false,
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let decoded: GatewayInfo = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.build, None);
+        assert!(decoded.is_outdated(BUILD_ID));
+        assert_eq!(decoded.active_work(), 3);
+
+        let mut matching = decoded.clone();
+        matching.build = Some(BUILD_ID.into());
+        assert!(!matching.is_outdated(BUILD_ID));
+
+        let mut older = decoded;
+        older.build = Some(format!("0.1.0+{}", Uuid::new_v4().simple()));
+        assert!(older.is_outdated(BUILD_ID));
+
+        #[derive(Serialize)]
+        struct LegacyGatewayReport {
+            target: String,
+            phase: GatewayPhase,
+            info: Option<GatewayInfo>,
+            error: Option<String>,
+            failure: Option<ErrorReport>,
+        }
+        let report_bytes = rmp_serde::to_vec_named(&LegacyGatewayReport {
+            target: "local".into(),
+            phase: GatewayPhase::Running,
+            info: Some(matching),
+            error: None,
+            failure: None,
+        })
+        .unwrap();
+        let report: GatewayReport = rmp_serde::from_slice(&report_bytes).unwrap();
+        assert!(!report.pending_restart);
+        assert!(report.with_pending_restart(true).pending_restart);
+        assert_eq!(
+            GatewayAction::RestartWhenIdle.name(),
+            "gateway_restart_when_idle"
+        );
+        assert_eq!(
+            GatewayAction::CancelRestart.name(),
+            "gateway_cancel_restart"
         );
     }
 }

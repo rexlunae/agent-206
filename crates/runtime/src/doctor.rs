@@ -741,6 +741,7 @@ mod tests {
             accepting_work: Some(true),
             vault_paired: paired,
             tool_defaults: true,
+            build: Some(a206_core::BUILD_ID.into()),
         }
     }
 

@@ -254,8 +254,8 @@ pub(crate) fn can_open_palette(appearance_page: bool, modal_open: bool) -> bool 
     !modal_open && !appearance_page
 }
 
-/// The last command's status, a gateway outage and a dismissible command
-/// failure, above every page.
+/// The last command's status, a gateway outage, build/drain notices, and a
+/// dismissible command failure, above every page.
 #[component]
 fn Notices() -> Element {
     let state = use_context::<State>();
@@ -265,8 +265,201 @@ fn Notices() -> Element {
         if let Some(report) = state.outage.read().clone() {
             div { class: "a206-status", ErrorNotice { report, title: "Gateway unreachable".to_string() } }
         }
+        GatewayNotice {}
         if let Some(report) = state.error.read().clone() {
             div { class: "a206-status", ErrorNotice { report, dismiss: move |_| { let mut error = state.error; error.set(None); } } }
+        }
+    }
+}
+
+pub(crate) fn active_work_label(runs: usize, downloads: usize) -> String {
+    match (runs, downloads) {
+        (0, 0) => String::new(),
+        (1, 0) => "1 agent run".into(),
+        (r, 0) => format!("{r} agent runs"),
+        (0, 1) => "1 download".into(),
+        (0, d) => format!("{d} downloads"),
+        (1, 1) => "1 agent run and 1 download".into(),
+        (1, d) => format!("1 agent run and {d} downloads"),
+        (r, 1) => format!("{r} agent runs and 1 download"),
+        (r, d) => format!("{r} agent runs and {d} downloads"),
+    }
+}
+
+fn is_remote_target(target: &str) -> bool {
+    !target.starts_with("Local")
+}
+
+/// Persistent banner prompting the user when the running gateway is on a
+/// different build or is currently draining for a graceful restart.
+/// Reads only `state.gateway` and `state.gateway_busy` (never `state.data`).
+#[component]
+fn GatewayNotice() -> Element {
+    let state = use_context::<State>();
+    let report = state.gateway.read().clone();
+    let busy = (state.gateway_busy)();
+    rsx! {
+        GatewayNoticeView {
+            report,
+            busy,
+            onaction: move |action| crate::control_gateway(state, action),
+        }
+    }
+}
+
+#[component]
+fn GatewayNoticeView(
+    report: Option<a206_core::GatewayReport>,
+    busy: Option<a206_core::GatewayAction>,
+    onaction: EventHandler<a206_core::GatewayAction>,
+) -> Element {
+    use a206_core::{BUILD_ID, GatewayAction, GatewayPhase};
+    let mut dismissed = use_signal(|| None::<(u32, Option<String>)>);
+    let mut confirm_now = use_signal(|| false);
+
+    let Some(report) = report else {
+        return rsx! {};
+    };
+    if report.phase != GatewayPhase::Running {
+        return rsx! {};
+    }
+    let Some(info) = report.info.as_ref() else {
+        return rsx! {};
+    };
+
+    let active = info.active_work();
+    let work = active_work_label(info.active_runs, info.active_downloads);
+    let draining = report.pending_restart || info.accepting_work == Some(false);
+    let availability = Availability::enabled_when(busy.is_none());
+
+    if draining {
+        let title = if report.pending_restart {
+            "Gateway restarting when idle"
+        } else {
+            "Gateway is draining"
+        };
+        let body = if report.pending_restart {
+            if active > 0 {
+                format!("Waiting for {work} to finish before restarting. New work is paused.")
+            } else {
+                "Background work finished; restarting gateway…".into()
+            }
+        } else if active > 0 {
+            format!("New work is paused while {work} finishes.")
+        } else {
+            "New work is paused. Restart the gateway or resume accepting work.".into()
+        };
+        let confirming = confirm_now();
+        return rsx! {
+            div { class: "a206-status",
+                Alert { tone: AlertTone::Warning, title: rsx! { "{title}" },
+                    p { "{body}" }
+                    Cluster { gap: ClusterGap::S2,
+                        if !report.pending_restart && active > 0 {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::RestartWhenIdle); },
+                                "Restart when idle"
+                            }
+                        }
+                        if active == 0 {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                "Restart now"
+                            }
+                        } else if confirming {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                "Confirm restart (interrupts work)"
+                            }
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                                onclick: move |_| confirm_now.set(false),
+                                "Keep waiting"
+                            }
+                        } else {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
+                                onclick: move |_| confirm_now.set(true),
+                                "Restart now"
+                            }
+                        }
+                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, availability,
+                            onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::CancelRestart); },
+                            if report.pending_restart { "Cancel restart" } else { "Resume accepting work" }
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    if !info.is_outdated(BUILD_ID) {
+        return rsx! {};
+    }
+    let key = (info.pid, info.build.clone());
+    if dismissed.read().as_ref() == Some(&key) {
+        return rsx! {};
+    }
+
+    let remote = is_remote_target(&report.target);
+    let gw_build = info
+        .build
+        .as_deref()
+        .unwrap_or("an older build (build ID not reported)");
+    let title = if remote {
+        "Remote gateway is running a different build"
+    } else {
+        "Gateway is running an older build"
+    };
+    let mut body = if remote {
+        format!(
+            "Remote gateway is {gw_build}; this client is {BUILD_ID}. Update the remote agent206 binary, then restart the gateway."
+        )
+    } else {
+        format!(
+            "Running {gw_build}; this client is {BUILD_ID}. Restart the gateway to use the current build; you will need to pair the vault again."
+        )
+    };
+    if active > 0 {
+        body.push_str(&format!(" {work} in progress."));
+    }
+    let confirming = confirm_now();
+
+    rsx! {
+        div { class: "a206-status",
+            Alert { tone: AlertTone::Warning, title: rsx! { "{title}" },
+                p { "{body}" }
+                Cluster { gap: ClusterGap::S2,
+                    if active == 0 {
+                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                            onclick: move |_| onaction.call(GatewayAction::Restart),
+                            "Restart gateway"
+                        }
+                    } else {
+                        Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
+                            onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::RestartWhenIdle); },
+                            "Restart when idle"
+                        }
+                        if confirming {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
+                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                "Confirm restart (interrupts work)"
+                            }
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                                onclick: move |_| confirm_now.set(false),
+                                "Keep waiting"
+                            }
+                        } else {
+                            Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
+                                onclick: move |_| confirm_now.set(true),
+                                "Restart now"
+                            }
+                        }
+                    }
+                    Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
+                        onclick: move |_| { confirm_now.set(false); dismissed.set(Some(key.clone())); },
+                        "Dismiss"
+                    }
+                }
+            }
         }
     }
 }
@@ -286,11 +479,105 @@ fn SignInGate() -> Element {
 #[cfg(test)]
 mod palette_shortcut_tests {
     use super::*;
+    use a206_core::{GatewayInfo, GatewayPhase, GatewayReport};
 
     #[test]
     fn palette_shortcut_stays_closed_on_the_legacy_appearance_route() {
         assert!(!can_open_palette(true, false));
         assert!(!can_open_palette(false, true));
         assert!(can_open_palette(false, false));
+    }
+
+    fn render_notice(report: Option<GatewayReport>) -> String {
+        #[component]
+        fn Host(report: Option<GatewayReport>) -> Element {
+            rsx! { GatewayNoticeView { report, busy: None, onaction: move |_| {} } }
+        }
+        let mut dom = VirtualDom::new_with_props(Host, HostProps { report });
+        dom.rebuild_in_place();
+        dioxus_ssr::render(&dom)
+    }
+
+    fn info(build: Option<&str>, active_runs: usize, accepting_work: Option<bool>) -> GatewayInfo {
+        GatewayInfo {
+            pid: 123,
+            version: "0.1.0".into(),
+            protocol: 1,
+            uptime_seconds: 10,
+            data_dir: "/tmp/gw".into(),
+            active_runs,
+            active_downloads: 0,
+            accepting_work,
+            vault_paired: Some(true),
+            tool_defaults: true,
+            build: build.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn gateway_notice_hides_when_build_matches_and_not_draining() {
+        let report = GatewayReport::new(
+            "Local · /tmp/gw".into(),
+            GatewayPhase::Running,
+            Some(info(Some(a206_core::BUILD_ID), 0, Some(true))),
+            None,
+        );
+        let html = render_notice(Some(report));
+        assert!(!html.contains("older build"), "{html}");
+        assert!(!html.contains("draining"), "{html}");
+    }
+
+    #[test]
+    fn gateway_notice_prompts_restart_for_older_local_and_remote_gateways() {
+        let legacy_busy = GatewayReport::new(
+            "Local · /tmp/gw".into(),
+            GatewayPhase::Running,
+            Some(info(None, 2, Some(true))),
+            None,
+        );
+        let html = render_notice(Some(legacy_busy));
+        assert!(html.contains("Gateway is running an older build"), "{html}");
+        assert!(html.contains("2 agent runs in progress"), "{html}");
+        assert!(html.contains("Restart when idle"), "{html}");
+        assert!(html.contains("Restart now"), "{html}");
+
+        let remote_outdated = GatewayReport::new(
+            "ssh://example.com".into(),
+            GatewayPhase::Running,
+            Some(info(Some("0.1.0+deadbeef"), 0, Some(true))),
+            None,
+        );
+        let html = render_notice(Some(remote_outdated));
+        assert!(
+            html.contains("Remote gateway is running a different build"),
+            "{html}"
+        );
+        assert!(html.contains("Update the remote agent206 binary"), "{html}");
+    }
+
+    #[test]
+    fn gateway_notice_shows_draining_and_reopened_drain_controls() {
+        let pending = GatewayReport::new(
+            "Local · /tmp/gw".into(),
+            GatewayPhase::Running,
+            Some(info(Some(a206_core::BUILD_ID), 1, Some(false))),
+            None,
+        )
+        .with_pending_restart(true);
+        let html = render_notice(Some(pending));
+        assert!(html.contains("Gateway restarting when idle"), "{html}");
+        assert!(html.contains("1 agent run"), "{html}");
+        assert!(html.contains("Cancel restart"), "{html}");
+
+        let reopened = GatewayReport::new(
+            "Local · /tmp/gw".into(),
+            GatewayPhase::Running,
+            Some(info(Some(a206_core::BUILD_ID), 1, Some(false))),
+            None,
+        );
+        let html = render_notice(Some(reopened));
+        assert!(html.contains("Gateway is draining"), "{html}");
+        assert!(html.contains("Restart when idle"), "{html}");
+        assert!(html.contains("Resume accepting work"), "{html}");
     }
 }
