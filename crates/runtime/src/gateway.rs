@@ -39,6 +39,7 @@ mod operations;
 mod pause;
 mod profiles;
 mod skills;
+mod staffing;
 mod steering;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -2139,9 +2140,11 @@ impl Gateway {
                 id,
                 expected_digest,
             } => {
-                self.delete_agent(id, expected_digest).await?;
+                self.delete_agent(id, expected_digest)?;
                 Ok(Reply::Ok)
             }
+            Command::SetStaffing { staffing, expected } => self.set_staffing(staffing, expected),
+            Command::RemoveStaffing { expected } => self.remove_staffing(expected),
             Command::SaveAgentProfile {
                 draft,
                 expected_digest,

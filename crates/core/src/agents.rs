@@ -5,9 +5,9 @@
 //! ever hold, and standing instructions. Definitions only describe an agent:
 //! the authority it gets on a project comes from staffing (AGT-030), never
 //! from its file, and every field can only narrow.
-use crate::{Capability, Mode, ProfileProblem};
+use crate::{Capability, Id, Mode, ProfileProblem, ToolBudget, ToolPermission};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The gateway profile directory holding one `<id>.toml` per agent (AGT-001).
 pub const DIRECTORY: &str = "agents";
@@ -212,6 +212,30 @@ impl Agents {
     pub fn get(&self, id: &str) -> Option<&AgentSummary> {
         self.agents.iter().find(|a| a.id == id)
     }
+}
+
+/// Most tool permissions one staffing record holds.
+pub const MAX_STAFFED_TOOLS: usize = 1024;
+
+/// An agent staffed on a project: the authority the user gives it there
+/// (AGT-030). Only the user creates, changes or removes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Staffing {
+    /// The agent's ID.
+    pub agent: String,
+    pub project: Id,
+    /// The grant on this project; within the agent's ceiling (AGT-011).
+    pub capabilities: BTreeSet<Capability>,
+    /// Per-tool settings on this project; an unset tool takes its default.
+    pub tool_permissions: BTreeMap<String, ToolPermission>,
+    /// Rounds, tool calls and tokens per run.
+    pub budget: ToolBudget,
+    /// Tokens per day on this project, in the user's zone; `None` sets none.
+    pub daily_tokens: Option<u64>,
+    /// The project's default agent, which answers conversations started
+    /// without naming one (AGT-032). Exactly one staffing record of a
+    /// staffed project is the default.
+    pub default: bool,
 }
 
 #[cfg(test)]

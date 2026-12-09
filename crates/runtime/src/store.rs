@@ -157,6 +157,7 @@ impl Store {
                 extension_proposals: vec![],
                 goals: vec![],
                 work_items: vec![],
+                staffing: vec![],
             }
         };
         let mut store = Self {

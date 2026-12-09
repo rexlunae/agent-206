@@ -19,7 +19,7 @@ pub mod ssh_host;
 pub mod teams;
 pub mod tools;
 pub mod web_search;
-pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function};
+pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, Staffing};
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
@@ -1123,6 +1123,9 @@ pub struct Snapshot {
     /// Work assigned to profiles or teams.
     #[serde(default)]
     pub work_items: Vec<WorkItem>,
+    /// Agents staffed on projects (AGT-030).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staffing: Vec<Staffing>,
 }
 impl Snapshot {
     /// The conversation with this id.
@@ -1603,9 +1606,24 @@ pub enum Command {
         expected_digest: Option<String>,
     },
     /// Delete an agent file, if it is still the version the user opened.
+    /// Refused while the agent is staffed on a project.
     DeleteAgent {
         id: String,
         expected_digest: String,
+    },
+    /// Staff an agent on a project, or change its staffing there.
+    /// `expected` is the record the user opened, absent only for a new one;
+    /// a stale one fails with a conflict. Setting `default` makes this the
+    /// project's only default; the first agent staffed on a project is its
+    /// default whatever `default` says.
+    SetStaffing {
+        staffing: Staffing,
+        expected: Option<Staffing>,
+    },
+    /// Remove an agent's staffing on a project, if it is still the record the
+    /// user opened. The default can be removed only as the project's last.
+    RemoveStaffing {
+        expected: Staffing,
     },
     /// Create or update a profile file. `expected_digest` is absent only for a
     /// new file and prevents overwriting a profile changed since the user read it.
@@ -1787,6 +1805,8 @@ impl Command {
             Self::Agent { .. } => "agent",
             Self::SaveAgent { .. } => "save_agent",
             Self::DeleteAgent { .. } => "delete_agent",
+            Self::SetStaffing { .. } => "set_staffing",
+            Self::RemoveStaffing { .. } => "remove_staffing",
             Self::SaveAgentProfile { .. } => "save_agent_profile",
             Self::SaveAgentTeam { .. } => "save_agent_team",
             Self::ReadSkill { .. } => "read_skill",

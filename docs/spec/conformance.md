@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 7 | 11 | 21 | 4 |
+| Agents | 7 | 12 | 20 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
@@ -87,9 +87,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Missing | Grants and tool permissions are per conversation (`Thread::grant`, `Thread::tool_permissions`) |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); runs do not use them yet, since conversations are not attached to agents, and the daily budget is not enforced |
 | AGT-031 | Missing | |
-| AGT-032 | Conflicts | The project manager is a conversation in Chat mode, not an agent |
+| AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Missing | |
 | AGT-040 | Missing | |
 | AGT-041 | Partial | Work items start on an explicit user "Start", not automatically |
