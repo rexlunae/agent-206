@@ -23,7 +23,7 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 7 | 15 | 17 | 4 |
-| Tickets | 2 | 12 | 29 | 2 |
+| Tickets | 12 | 13 | 20 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
 | Authority | 14 | 8 | 17 | 0 |
@@ -117,31 +117,38 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| TKT-001 | Partial | `WorkItem` has id, project, parent, goal, title, description, status, priority, assignee, revision, thread; lacks key, kind, acceptance, owner/assignee split, requester, depends_on, links, watchers |
-| TKT-002 | Partial | Limits enforced on title, description and blocker reason |
-| TKT-003 | Conflicts | `WorkItem::requested_capabilities` carries capabilities |
-| TKT-004 | Partial | Parent relationships are validated; no depth limit or dependencies |
-| TKT-010 | Partial | One assignee; statuses differ (Backlog, Todo, InProgress, Blocked, Done, Cancelled) |
-| TKT-011 | Partial | Blocked has a reason; no kinds of waiting, no automatic return |
-| TKT-012 | Conflicts | Status is user-maintained; anyone may set In progress |
-| TKT-013 | Partial | Changes are journaled, but no per-item history is kept or shown |
-| TKT-014 | Missing | Goals are a separate type with manual status |
-| TKT-020 | Partial | One linked conversation per work item |
+| TKT-001 | Partial | `Ticket` has every field but `watchers` (step 7); a requester cannot yet be an agent on another gateway. Goals and work items remain beside tickets until the migration (TKT-110) |
+| TKT-002 | Conforms | Drafts, edits and queries refuse unknown fields; every limit is checked by the gateway and reported as `InvalidRequest` naming the field |
+| TKT-003 | Partial | Tickets carry no authority, and an agent owner must be staffed on the project; work items with `requested_capabilities` remain until the migration (TKT-112) |
+| TKT-004 | Conforms | Parent chains, counting a moved ticket's descendants, are at most 8 deep; parents and dependencies cannot form cycles |
+| TKT-010 | Conforms | |
+| TKT-011 | Conforms | Waiting on the user hands the ticket to the user; a ticket waiting on tickets returns to Ready, as the gateway, when they all close |
+| TKT-012 | Partial | No command moves a ticket to Active; the gateway does not start work on tickets yet (AGT-041) |
+| TKT-013 | Conforms | Each change appends history entries (who, when, what) in the transaction that writes the ticket and publishes its event |
+| TKT-014 | Partial | `goal` tickets close without criteria and show their children by status; no run works tickets yet |
+| TKT-020 | Partial | Tickets record each holder's conversation, but no conversation is started for a ticket yet; work items keep one linked conversation |
 | TKT-021 | Partial | `WorkItem::prompt` sends title, description and goal; not marked as ticket content, no history |
 | TKT-022 | Missing | Run state is shown on the item; the item does not change |
 | TKT-023 | Conforms | The linked conversation is an ordinary conversation |
 | TKT-024 | Missing | |
-| TKT-040 – TKT-042 | Missing | |
+| TKT-040 | Conforms | |
+| TKT-041 | Conforms | Cancelling needs a reason |
+| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; agents cannot until the ticket tools (step 6) |
 | TKT-050 – TKT-054 | Missing | |
 | TKT-060 – TKT-062 | Missing | Agents cannot read or change board records |
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |
-| TKT-090 | Partial | Work board per project with status lanes; no ticket page or agent inbox |
-| TKT-093 – TKT-097 | Missing | The work board shows status lanes and the conversation tree; no trail, per-agent queue or handoff view |
-| TKT-091 | Partial | `agent206 work item add|status|assign|start` |
-| TKT-092 | Partial | 1,024 items per project, all in the snapshot |
-| TKT-100 – TKT-103 | Missing | |
+| TKT-090 | Partial | Work board per project with status lanes for work items; clients do not show tickets yet |
+| TKT-093 | Partial | `TicketTrail` returns every holder with how and when each took it and for how long; clients do not show it yet |
+| TKT-094 | Missing | |
+| TKT-095 | Partial | `AgentQueue` groups an agent's tickets as the page needs; clients do not show it yet |
+| TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; no queue page |
+| TKT-097 | Conforms | `agent queue AGENT` and `ticket trail TICKET` print TOML |
+| TKT-091 | Conforms | `agent206 ticket list\|show\|history\|trail\|new\|comment\|assign\|status\|close\|check\|criterion` |
+| TKT-092 | Conforms | Tickets and their history live in their own tables, read in pages; at most 4,096 open per project |
+| TKT-100 | Partial | Tickets carry typed work-item links and the gateway never follows them; clients do not show them yet |
+| TKT-101 – TKT-103 | Missing | |
 | TKT-110 – TKT-112 | Missing | |
 
 ## Triggers

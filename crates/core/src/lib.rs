@@ -17,6 +17,7 @@ pub mod prompts;
 pub mod search;
 pub mod ssh_host;
 pub mod teams;
+pub mod tickets;
 pub mod tools;
 pub mod web_search;
 pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, Staffing};
@@ -30,6 +31,10 @@ pub use profiles::{AgentProfile, AgentProfileDraft, AgentProfiles, ProfileProble
 pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
 pub use teams::{AgentTeam, AgentTeamDraft, AgentTeams, TeamMember, TeamRole, ThreadTeam};
+pub use tickets::{
+    AgentQueue, Ticket, TicketChange, TicketDraft, TicketHistory, TicketPage, TicketQuery,
+    TicketTrail, TicketView,
+};
 pub use tools::{
     ApprovalDecision, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction, ToolBudget,
     ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
@@ -1752,6 +1757,39 @@ pub enum Command {
     StartWorkItem {
         item: Id,
     },
+    /// A page of a project's tickets (TKT-092).
+    Tickets {
+        query: TicketQuery,
+    },
+    /// One ticket with its children's statuses and latest history.
+    Ticket {
+        id: Id,
+    },
+    /// A page of a ticket's history, newest first, before entry `before`.
+    TicketHistory {
+        id: Id,
+        before: Option<u64>,
+        limit: u32,
+    },
+    /// Everyone who has held a ticket, in order (TKT-093).
+    TicketTrail {
+        id: Id,
+    },
+    /// An agent's tickets grouped as its queue page shows them (TKT-095).
+    AgentQueue {
+        agent: String,
+    },
+    /// Open a ticket as the user (TKT-001).
+    OpenTicket {
+        draft: TicketDraft,
+    },
+    /// Change a ticket as the user. `expected_revision` names the revision
+    /// the user read; a stale one fails with a conflict. A comment needs none.
+    ChangeTicket {
+        id: Id,
+        expected_revision: Option<u64>,
+        change: TicketChange,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -1841,6 +1879,13 @@ impl Command {
             Self::SaveGoal { .. } => "save_goal",
             Self::SaveWorkItem { .. } => "save_work_item",
             Self::StartWorkItem { .. } => "start_work_item",
+            Self::Tickets { .. } => "tickets",
+            Self::Ticket { .. } => "ticket",
+            Self::TicketHistory { .. } => "ticket_history",
+            Self::TicketTrail { .. } => "ticket_trail",
+            Self::AgentQueue { .. } => "agent_queue",
+            Self::OpenTicket { .. } => "open_ticket",
+            Self::ChangeTicket { .. } => "change_ticket",
         }
     }
 }
@@ -1876,6 +1921,11 @@ pub enum Reply {
     JobRuns(Vec<JobRun>),
     Goal(Goal),
     WorkItem(Box<WorkItem>),
+    Tickets(TicketPage),
+    Ticket(Box<TicketView>),
+    TicketHistory(TicketHistory),
+    TicketTrail(TicketTrail),
+    AgentQueue(Box<AgentQueue>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

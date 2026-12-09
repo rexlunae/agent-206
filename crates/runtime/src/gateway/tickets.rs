@@ -1,0 +1,830 @@
+//! Tickets: work orders that assign an agent, or the user, to a piece of a
+//! project's work (docs/spec/tickets.md).
+//!
+//! Every change goes through [`Gateway::change_ticket`] or
+//! [`Gateway::open_ticket`], which check it against the stored ticket under
+//! the state lock, append its history and publish it in one transaction. The
+//! user's commands act as [`Actor::User`]; the gateway's own moves, such as
+//! returning a ticket to Ready when what it waited on closed, act as
+//! [`Actor::Gateway`].
+use super::{Gateway, GatewayError, Result, check};
+use crate::{
+    provider::now,
+    store::{Store, StoredTicket, TicketWrite},
+};
+use a206_core::{
+    Id,
+    tickets::{
+        Actor, AgentQueue, Arrival, Criterion, CriterionCheck, Link, MAX_AGENT_ID, MAX_BRIEF,
+        MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON, MAX_DEPTH, MAX_EVIDENCE,
+        MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON, MAX_TITLE, Party,
+        RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft, TicketEdit,
+        TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage, TicketQuery,
+        TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket, key_prefix,
+    },
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// History entries a ticket view carries.
+const RECENT: u32 = 20;
+/// Longest text a ticket list is filtered by.
+const MAX_QUERY_TEXT: usize = 256;
+
+impl Gateway {
+    pub(super) fn tickets(&self, query: TicketQuery) -> Result<TicketPage> {
+        check(
+            query
+                .text
+                .as_ref()
+                .is_none_or(|t| t.len() <= MAX_QUERY_TEXT),
+            GatewayError::Invalid("text: a ticket search is at most 256 bytes"),
+        )?;
+        let store = self.lock()?;
+        project_exists(&store, query.project)?;
+        let closed = query.statuses.iter().any(|s| !s.is_open());
+        let text = query.text.as_deref().map(str::to_lowercase);
+        let limit = usize::try_from(query.limit.clamp(1, MAX_PAGE)).unwrap_or(1);
+        let mut tickets = Vec::with_capacity(limit);
+        let mut next = None;
+        for stored in store.project_tickets(query.project, closed)? {
+            let t = &stored.ticket;
+            let wanted = if query.statuses.is_empty() {
+                t.status.is_open()
+            } else {
+                query.statuses.contains(&t.status)
+            };
+            if !wanted
+                || query.before.is_some_and(|before| stored.number >= before)
+                || query.assignee.as_ref().is_some_and(|a| *a != t.assignee)
+                || query.owner.as_ref().is_some_and(|o| *o != t.owner)
+                || query.parent.is_some_and(|p| t.parent != Some(p))
+                || text.as_deref().is_some_and(|text| {
+                    !(t.key.to_lowercase().contains(text)
+                        || t.title.to_lowercase().contains(text)
+                        || t.brief.to_lowercase().contains(text))
+                })
+            {
+                continue;
+            }
+            if tickets.len() == limit {
+                next = tickets.last().map(|last: &TicketSummary| last.number);
+                break;
+            }
+            tickets.push(TicketSummary::of(t, stored.number));
+        }
+        Ok(TicketPage { tickets, next })
+    }
+
+    pub(super) fn ticket_view(&self, id: Id) -> Result<TicketView> {
+        let store = self.lock()?;
+        view(&store, stored(&store, id)?.ticket)
+    }
+
+    pub(super) fn ticket_history(
+        &self,
+        id: Id,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<TicketHistory> {
+        let store = self.lock()?;
+        stored(&store, id)?;
+        let limit = limit.clamp(1, MAX_PAGE);
+        let mut entries = store.ticket_history(id, before, limit + 1)?;
+        let next = if entries.len() > limit as usize {
+            entries.truncate(limit as usize);
+            entries.last().map(|entry| entry.seq)
+        } else {
+            None
+        };
+        Ok(TicketHistory { entries, next })
+    }
+
+    pub(super) fn ticket_trail(&self, id: Id) -> Result<TicketTrail> {
+        let store = self.lock()?;
+        let ticket = stored(&store, id)?.ticket;
+        let history = store.whole_ticket_history(id)?;
+        Ok(TicketTrail::from_history(&ticket, &history))
+    }
+
+    pub(super) fn agent_queue(&self, agent: String) -> Result<AgentQueue> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.lock()?;
+        let max_active = crate::agents::find(&agents, &agent)?.definition.max_active;
+        let party = Party::Agent(agent.clone());
+        let mut queue = AgentQueue {
+            agent,
+            max_active,
+            active_count: 0,
+            active: vec![],
+            ready: vec![],
+            waiting: vec![],
+            in_review: vec![],
+            reviewing: vec![],
+            recently_closed: vec![],
+        };
+        let mut closed = vec![];
+        for stored in store.all_tickets(true)? {
+            let t = &stored.ticket;
+            let summary = || TicketSummary::of(t, stored.number);
+            let holds = t.assignee == party;
+            let owns = t.owner == party;
+            match t.status {
+                TicketStatus::Active if holds => queue.active.push(summary()),
+                TicketStatus::Ready if holds => queue.ready.push(summary()),
+                TicketStatus::Waiting if owns => queue.waiting.push(WaitingTicket {
+                    ticket: summary(),
+                    on: t.waiting.clone(),
+                }),
+                TicketStatus::Review if owns => queue.in_review.push(summary()),
+                TicketStatus::Review if holds => queue.reviewing.push(summary()),
+                TicketStatus::Done | TicketStatus::Cancelled if owns => closed.push(summary()),
+                _ => {}
+            }
+        }
+        queue.active_count = u32::try_from(queue.active.len()).unwrap_or(u32::MAX);
+        // The order the agent takes them (AGT-040).
+        queue.ready.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then(a.status_since.cmp(&b.status_since))
+                .then(a.number.cmp(&b.number))
+        });
+        closed.sort_by_key(|t| std::cmp::Reverse(t.status_since));
+        closed.truncate(RECENTLY_CLOSED);
+        queue.recently_closed = closed;
+        Ok(queue)
+    }
+
+    pub(super) fn open_ticket(&self, draft: TicketDraft) -> Result<TicketView> {
+        validate_text("title", &draft.title, MAX_TITLE, true)?;
+        validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
+        validate_links(&draft.links)?;
+        check(
+            draft.acceptance.len() <= MAX_CRITERIA,
+            GatewayError::Invalid("acceptance: a ticket has at most 64 criteria"),
+        )?;
+        for criterion in &draft.acceptance {
+            validate_text("acceptance", criterion, MAX_CRITERION, true)?;
+        }
+        let mut store = self.lock()?;
+        let project = store
+            .state
+            .projects
+            .iter()
+            .find(|p| p.id == draft.project)
+            .ok_or(GatewayError::NotFound("project: no such project"))?;
+        let prefix = key_prefix(&project.name);
+        check_party(&store, draft.project, &draft.owner)?;
+        check(
+            store.open_ticket_count(draft.project)? < MAX_OPEN_PER_PROJECT,
+            GatewayError::Conflict("the project already has 4,096 open tickets"),
+        )?;
+        let tickets = project_map(&store, draft.project)?;
+        let id = Id::new_v4();
+        check_relations(&tickets, id, draft.parent, &draft.depends_on)?;
+        let number = store.next_ticket_number(draft.project)?;
+        let at = now();
+        let open_deps = open_among(&tickets, &draft.depends_on);
+        let (status, waiting) = if draft.backlog {
+            (TicketStatus::Backlog, None)
+        } else if open_deps.is_empty() {
+            (TicketStatus::Ready, None)
+        } else {
+            (TicketStatus::Waiting, Some(WaitingOn::Tickets(open_deps)))
+        };
+        let acceptance: Vec<Criterion> = draft
+            .acceptance
+            .into_iter()
+            .zip(1..)
+            .map(|(text, id)| Criterion {
+                id,
+                text: text.trim().to_owned(),
+                check: None,
+            })
+            .collect();
+        let ticket = Ticket {
+            id,
+            key: format!("{prefix}-{number}"),
+            project: draft.project,
+            kind: draft.kind,
+            title: draft.title.trim().to_owned(),
+            brief: draft.brief,
+            next_criterion: u32::try_from(acceptance.len()).unwrap_or(0) + 1,
+            acceptance,
+            status,
+            waiting: waiting.clone(),
+            priority: draft.priority,
+            owner: draft.owner.clone(),
+            assignee: draft.owner.clone(),
+            requester: Requester::User,
+            parent: draft.parent,
+            depends_on: draft.depends_on,
+            links: draft.links,
+            conversations: BTreeMap::new(),
+            opened_at: at,
+            status_since: at,
+            revision: 1,
+        };
+        let mut events = vec![
+            TicketEvent::Opened,
+            TicketEvent::Held {
+                to: draft.owner,
+                how: Arrival::Opened,
+                note: None,
+            },
+        ];
+        if status != TicketStatus::Ready {
+            events.push(TicketEvent::Status {
+                from: TicketStatus::Ready,
+                to: status,
+                waiting,
+                reason: None,
+            });
+        }
+        let write = TicketWrite {
+            entries: entries(1, at, &Actor::User, events),
+            ticket,
+            number,
+            new: true,
+        };
+        store.persist_tickets(std::slice::from_ref(&write))?;
+        view(&store, write.ticket)
+    }
+
+    pub(super) fn change_ticket(
+        &self,
+        id: Id,
+        expected_revision: Option<u64>,
+        change: TicketChange,
+    ) -> Result<TicketView> {
+        let by = Actor::User;
+        let mut store = self.lock()?;
+        let StoredTicket { ticket, number } = stored(&store, id)?;
+        match (&change, expected_revision) {
+            (TicketChange::Comment(_), None) => {}
+            (_, Some(expected)) => check(
+                expected == ticket.revision,
+                GatewayError::Conflict("the ticket changed since it was read"),
+            )?,
+            (_, None) => {
+                return Err(GatewayError::Invalid(
+                    "expected_revision: changes other than comments name the revision they read",
+                ));
+            }
+        }
+        let at = now();
+        let tickets = project_map(&store, ticket.project)?;
+        let mut next = ticket.clone();
+        let mut events = vec![];
+        match change {
+            TicketChange::Edit(edit) => edit_ticket(&tickets, &mut next, edit, at, &mut events)?,
+            TicketChange::Assign { to } => {
+                open(&next)?;
+                check(
+                    next.status != TicketStatus::Active,
+                    GatewayError::Conflict(
+                        "a ticket cannot be reassigned while a run works it; move it to Waiting first",
+                    ),
+                )?;
+                check_party(&store, next.project, &to)?;
+                check(
+                    next.owner != to || next.assignee != to,
+                    GatewayError::Conflict("the ticket is already assigned there"),
+                )?;
+                if next.owner != to {
+                    events.push(TicketEvent::Owner {
+                        from: next.owner.clone(),
+                        to: to.clone(),
+                    });
+                    next.owner = to.clone();
+                }
+                // The user answered by reassigning: it no longer waits on them.
+                if next.waiting == Some(WaitingOn::User) {
+                    ready(&tickets, &mut next, at, &mut events);
+                }
+                hold(&mut next, to, Arrival::Assigned, None, &mut events);
+            }
+            TicketChange::Status(status) => {
+                move_status(&tickets, &mut next, status, at, &mut events)?
+            }
+            TicketChange::Comment(text) => {
+                validate_text("comment", &text, MAX_COMMENT, true)?;
+                events.push(TicketEvent::Comment(text));
+            }
+            TicketChange::AddCriterion(text) => {
+                open(&next)?;
+                validate_text("acceptance", &text, MAX_CRITERION, true)?;
+                check(
+                    next.acceptance.len() < MAX_CRITERIA,
+                    GatewayError::Invalid("acceptance: a ticket has at most 64 criteria"),
+                )?;
+                let id = next.next_criterion;
+                next.next_criterion = id.checked_add(1).ok_or(GatewayError::Conflict(
+                    "the ticket's criterion ids are exhausted",
+                ))?;
+                let text = text.trim().to_owned();
+                next.acceptance.push(Criterion {
+                    id,
+                    text: text.clone(),
+                    check: None,
+                });
+                events.push(TicketEvent::CriterionAdded { id, text });
+            }
+            TicketChange::RemoveCriterion(id) => {
+                open(&next)?;
+                let at = next
+                    .acceptance
+                    .iter()
+                    .position(|c| c.id == id)
+                    .ok_or(GatewayError::NotFound("acceptance: no such criterion"))?;
+                let removed = next.acceptance.remove(at);
+                events.push(TicketEvent::CriterionRemoved {
+                    id,
+                    text: removed.text,
+                });
+            }
+            TicketChange::Check {
+                criterion,
+                evidence,
+            } => {
+                open(&next)?;
+                validate_text("evidence", &evidence, MAX_EVIDENCE, true)?;
+                let c = next
+                    .acceptance
+                    .iter_mut()
+                    .find(|c| c.id == criterion)
+                    .ok_or(GatewayError::NotFound("acceptance: no such criterion"))?;
+                check(
+                    c.check.is_none(),
+                    GatewayError::Conflict("the criterion is already checked"),
+                )?;
+                c.check = Some(CriterionCheck {
+                    evidence: evidence.clone(),
+                    by: by.clone(),
+                    at,
+                });
+                events.push(TicketEvent::Checked {
+                    id: criterion,
+                    evidence,
+                });
+            }
+        }
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
+        let first = store.last_ticket_entry(id)? + 1;
+        let mut writes = vec![TicketWrite {
+            entries: entries(first, at, &by, events),
+            ticket: next.clone(),
+            number,
+            new: false,
+        }];
+        if ticket.status.is_open() && !next.status.is_open() {
+            writes.extend(released(&store, &tickets, &next, at)?);
+        }
+        store.persist_tickets(&writes)?;
+        view(&store, next)
+    }
+}
+
+fn stored(store: &Store, id: Id) -> Result<StoredTicket> {
+    store
+        .ticket(id)?
+        .ok_or(GatewayError::NotFound("ticket: no such ticket"))
+}
+
+fn project_exists(store: &Store, project: Id) -> Result<()> {
+    check(
+        store.state.projects.iter().any(|p| p.id == project),
+        GatewayError::NotFound("project: no such project"),
+    )
+}
+
+/// Every ticket of a project by id, open and closed.
+fn project_map(store: &Store, project: Id) -> Result<BTreeMap<Id, Ticket>> {
+    Ok(store
+        .project_tickets(project, true)?
+        .into_iter()
+        .map(|stored| (stored.ticket.id, stored.ticket))
+        .collect())
+}
+
+fn view(store: &Store, ticket: Ticket) -> Result<TicketView> {
+    let mut children = BTreeMap::new();
+    for child in store
+        .project_tickets(ticket.project, true)?
+        .iter()
+        .filter(|s| s.ticket.parent == Some(ticket.id))
+    {
+        *children.entry(child.ticket.status).or_insert(0) += 1;
+    }
+    Ok(TicketView {
+        recent: store.ticket_history(ticket.id, None, RECENT)?,
+        ticket,
+        children,
+    })
+}
+
+fn entries(first: u64, at: u64, by: &Actor, events: Vec<TicketEvent>) -> Vec<TicketEntry> {
+    events
+        .into_iter()
+        .zip(first..)
+        .map(|(event, seq)| TicketEntry {
+            seq,
+            at,
+            by: by.clone(),
+            event,
+        })
+        .collect()
+}
+
+fn validate_text(field: &'static str, text: &str, max: usize, required: bool) -> Result<()> {
+    let message = match field {
+        "title" => "title: a ticket title is 1–160 bytes",
+        "brief" => "brief: a ticket brief is at most 16 KiB",
+        "acceptance" => "acceptance: a criterion is 1–1,024 bytes",
+        "comment" => "comment: a comment is 1–8 KiB",
+        "evidence" => "evidence: evidence is 1–4 KiB",
+        "reason" => "reason: a reason is 1–2 KiB",
+        _ => "a ticket field is out of bounds",
+    };
+    check(
+        text.len() <= max && (!required || !text.trim().is_empty()),
+        GatewayError::Invalid(message),
+    )
+}
+
+fn validate_links(links: &[Link]) -> Result<()> {
+    check(
+        links.len() <= MAX_LINKS
+            && links.iter().all(|link| {
+                let target = link.target();
+                !target.trim().is_empty()
+                    && target.len() <= MAX_LINK
+                    && !target.chars().any(char::is_control)
+            }),
+        GatewayError::Invalid("links: a ticket has at most 32 links of 1–2,048 bytes each"),
+    )
+}
+
+/// An agent owner or assignee must be staffed on the ticket's project: a
+/// ticket carries no authority, so whoever works it does so under their own
+/// staffing (TKT-003).
+fn check_party(store: &Store, project: Id, party: &Party) -> Result<()> {
+    if let Party::Agent(agent) = party {
+        check(
+            !agent.is_empty() && agent.len() <= MAX_AGENT_ID,
+            GatewayError::Invalid("owner: an agent id is 1–64 bytes"),
+        )?;
+        check(
+            store
+                .state
+                .staffing
+                .iter()
+                .any(|s| s.project == project && s.agent == *agent),
+            GatewayError::Conflict("the agent is not staffed on the ticket's project"),
+        )?;
+    }
+    Ok(())
+}
+
+fn open(ticket: &Ticket) -> Result<()> {
+    check(
+        ticket.status.is_open(),
+        GatewayError::Conflict("the ticket is closed; reopen it first"),
+    )
+}
+
+/// TKT-004: the parent is another ticket of the project, the chain through
+/// it is at most [`MAX_DEPTH`] deep counting the ticket's own descendants,
+/// and neither the parents nor the dependencies form a cycle.
+fn check_relations(
+    tickets: &BTreeMap<Id, Ticket>,
+    id: Id,
+    parent: Option<Id>,
+    depends_on: &BTreeSet<Id>,
+) -> Result<()> {
+    if let Some(parent) = parent {
+        check(
+            parent != id && tickets.contains_key(&parent),
+            GatewayError::Invalid("parent: the parent must be another ticket of the project"),
+        )?;
+        // The ticket's own level plus its ancestors.
+        let mut above = 1;
+        let mut current = Some(parent);
+        while let Some(at) = current {
+            check(
+                at != id,
+                GatewayError::Invalid("parent: tickets cannot be their own ancestors"),
+            )?;
+            above += 1;
+            check(
+                above <= MAX_DEPTH,
+                GatewayError::Invalid("parent: tickets nest at most 8 deep"),
+            )?;
+            current = tickets.get(&at).and_then(|t| t.parent);
+        }
+        check(
+            above + below(tickets, id, 0) <= MAX_DEPTH,
+            GatewayError::Invalid("parent: tickets nest at most 8 deep"),
+        )?;
+    }
+    check(
+        depends_on.len() <= MAX_DEPENDS_ON,
+        GatewayError::Invalid("depends_on: a ticket depends on at most 32 tickets"),
+    )?;
+    check(
+        depends_on
+            .iter()
+            .all(|dep| *dep != id && tickets.contains_key(dep)),
+        GatewayError::Invalid("depends_on: dependencies must be other tickets of the project"),
+    )?;
+    // Does anything the ticket would depend on depend on it?
+    let mut seen = BTreeSet::new();
+    let mut stack: Vec<Id> = depends_on.iter().copied().collect();
+    while let Some(at) = stack.pop() {
+        check(
+            at != id,
+            GatewayError::Invalid("depends_on: dependencies cannot form a cycle"),
+        )?;
+        if seen.insert(at)
+            && let Some(t) = tickets.get(&at)
+        {
+            stack.extend(t.depends_on.iter().copied());
+        }
+    }
+    Ok(())
+}
+
+/// Levels of descendants below `id`.
+fn below(tickets: &BTreeMap<Id, Ticket>, id: Id, depth: usize) -> usize {
+    if depth > MAX_DEPTH {
+        return depth;
+    }
+    tickets
+        .values()
+        .filter(|t| t.parent == Some(id))
+        .map(|child| 1 + below(tickets, child.id, depth + 1))
+        .max()
+        .unwrap_or(0)
+}
+
+fn open_among(tickets: &BTreeMap<Id, Ticket>, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
+    ids.iter()
+        .copied()
+        .filter(|id| tickets.get(id).is_some_and(|t| t.status.is_open()))
+        .collect()
+}
+
+fn edit_ticket(
+    tickets: &BTreeMap<Id, Ticket>,
+    next: &mut Ticket,
+    edit: TicketEdit,
+    at: u64,
+    events: &mut Vec<TicketEvent>,
+) -> Result<()> {
+    open(next)?;
+    validate_text("title", &edit.title, MAX_TITLE, true)?;
+    validate_text("brief", &edit.brief, MAX_BRIEF, false)?;
+    validate_links(&edit.links)?;
+    check_relations(tickets, next.id, edit.parent, &edit.depends_on)?;
+    let title = edit.title.trim().to_owned();
+    let mut fields = vec![];
+    if title != next.title {
+        fields.push(TicketField::Title);
+    }
+    if edit.brief != next.brief {
+        fields.push(TicketField::Brief);
+    }
+    if edit.priority != next.priority {
+        fields.push(TicketField::Priority);
+    }
+    if edit.parent != next.parent {
+        fields.push(TicketField::Parent);
+    }
+    if edit.depends_on != next.depends_on {
+        fields.push(TicketField::DependsOn);
+    }
+    if edit.links != next.links {
+        fields.push(TicketField::Links);
+    }
+    check(
+        !fields.is_empty(),
+        GatewayError::Conflict("the edit changes nothing"),
+    )?;
+    next.title = title;
+    next.brief = edit.brief;
+    next.priority = edit.priority;
+    next.parent = edit.parent;
+    next.depends_on = edit.depends_on;
+    next.links = edit.links;
+    events.push(TicketEvent::Edited { fields });
+    // A ready ticket that now depends on open tickets waits for them.
+    if next.status == TicketStatus::Ready {
+        let open_deps = open_among(tickets, &next.depends_on);
+        if !open_deps.is_empty() {
+            set_status(
+                next,
+                TicketStatus::Waiting,
+                Some(WaitingOn::Tickets(open_deps)),
+                None,
+                at,
+                events,
+            );
+        }
+    }
+    Ok(())
+}
+
+fn move_status(
+    tickets: &BTreeMap<Id, Ticket>,
+    next: &mut Ticket,
+    change: StatusChange,
+    at: u64,
+    events: &mut Vec<TicketEvent>,
+) -> Result<()> {
+    use TicketStatus::*;
+    let from = next.status;
+    match change {
+        StatusChange::Backlog => {
+            check(
+                matches!(from, Ready | Waiting),
+                GatewayError::Conflict("only a Ready or Waiting ticket moves to the Backlog"),
+            )?;
+            resume_owner(next, events);
+            set_status(next, Backlog, None, None, at, events);
+        }
+        StatusChange::Ready => {
+            check(
+                matches!(from, Backlog | Waiting),
+                GatewayError::Conflict("only a Backlog or Waiting ticket moves to Ready"),
+            )?;
+            check(
+                from != Waiting || open_among(tickets, &next.depends_on).is_empty(),
+                GatewayError::Conflict("the ticket still waits on open tickets it depends on"),
+            )?;
+            ready(tickets, next, at, events);
+        }
+        StatusChange::Wait(on) => {
+            check(
+                matches!(from, Ready | Active),
+                GatewayError::Conflict("only a Ready or Active ticket can wait"),
+            )?;
+            match &on {
+                WaitingOn::User => {}
+                WaitingOn::Outside(reason) => validate_text("reason", reason, MAX_REASON, true)?,
+                WaitingOn::Tickets(ids) => {
+                    check(
+                        !ids.is_empty()
+                            && ids.len() <= MAX_DEPENDS_ON
+                            && ids.iter().all(|t| *t != next.id && tickets.contains_key(t)),
+                        GatewayError::Invalid(
+                            "waiting: a ticket waits on 1–32 other tickets of the project",
+                        ),
+                    )?;
+                    check(
+                        !open_among(tickets, ids).is_empty(),
+                        GatewayError::Conflict("those tickets have all closed"),
+                    )?;
+                }
+            }
+            let user = on == WaitingOn::User;
+            set_status(next, Waiting, Some(on), None, at, events);
+            if user {
+                hold(next, Party::User, Arrival::AskedUser, None, events);
+            }
+        }
+        StatusChange::Done => {
+            open(next)?;
+            check(
+                next.kind == TicketKind::Goal || next.acceptance.iter().all(|c| c.check.is_some()),
+                GatewayError::Conflict(
+                    "every acceptance criterion needs its evidence before the ticket is Done",
+                ),
+            )?;
+            set_status(next, Done, None, None, at, events);
+        }
+        StatusChange::Cancel { reason } => {
+            open(next)?;
+            validate_text("reason", &reason, MAX_REASON, true)?;
+            set_status(next, Cancelled, None, Some(reason), at, events);
+        }
+        StatusChange::Reopen => {
+            check(
+                !from.is_open(),
+                GatewayError::Conflict("only a closed ticket can be reopened"),
+            )?;
+            check(
+                tickets.values().filter(|t| t.status.is_open()).count() < MAX_OPEN_PER_PROJECT,
+                GatewayError::Conflict("the project already has 4,096 open tickets"),
+            )?;
+            ready(tickets, next, at, events);
+        }
+    }
+    Ok(())
+}
+
+/// Move to Ready, or to Waiting on the dependencies still open; a ticket that
+/// waited on the user goes back to its owner.
+fn ready(
+    tickets: &BTreeMap<Id, Ticket>,
+    next: &mut Ticket,
+    at: u64,
+    events: &mut Vec<TicketEvent>,
+) {
+    resume_owner(next, events);
+    let open_deps = open_among(tickets, &next.depends_on);
+    if open_deps.is_empty() {
+        set_status(next, TicketStatus::Ready, None, None, at, events);
+    } else {
+        let waiting = Some(WaitingOn::Tickets(open_deps));
+        if next.status != TicketStatus::Waiting || next.waiting != waiting {
+            set_status(next, TicketStatus::Waiting, waiting, None, at, events);
+        }
+    }
+}
+
+/// A ticket the user was asked about returns to its owner.
+fn resume_owner(next: &mut Ticket, events: &mut Vec<TicketEvent>) {
+    if next.assignee != next.owner {
+        let owner = next.owner.clone();
+        hold(next, owner, Arrival::Resumed, None, events);
+    }
+}
+
+fn hold(
+    next: &mut Ticket,
+    to: Party,
+    how: Arrival,
+    note: Option<String>,
+    events: &mut Vec<TicketEvent>,
+) {
+    if next.assignee != to {
+        next.assignee = to.clone();
+        events.push(TicketEvent::Held { to, how, note });
+    }
+}
+
+fn set_status(
+    next: &mut Ticket,
+    to: TicketStatus,
+    waiting: Option<WaitingOn>,
+    reason: Option<String>,
+    at: u64,
+    events: &mut Vec<TicketEvent>,
+) {
+    events.push(TicketEvent::Status {
+        from: next.status,
+        to,
+        waiting: waiting.clone(),
+        reason,
+    });
+    next.status = to;
+    next.waiting = waiting;
+    next.status_since = at;
+}
+
+/// TKT-011: tickets waiting on `closed` that have nothing left open to wait
+/// for return to Ready.
+fn released(
+    store: &Store,
+    tickets: &BTreeMap<Id, Ticket>,
+    closed: &Ticket,
+    at: u64,
+) -> Result<Vec<TicketWrite>> {
+    let mut now_closed = tickets.clone();
+    now_closed.insert(closed.id, closed.clone());
+    let mut writes = vec![];
+    for ticket in tickets.values() {
+        let Some(WaitingOn::Tickets(ids)) = &ticket.waiting else {
+            continue;
+        };
+        if ticket.status != TicketStatus::Waiting
+            || !ids.contains(&closed.id)
+            || !open_among(&now_closed, ids).is_empty()
+        {
+            continue;
+        }
+        let mut next = ticket.clone();
+        let mut events = vec![];
+        ready(&now_closed, &mut next, at, &mut events);
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
+        let number = store.ticket(next.id)?.map_or(0, |stored| stored.number);
+        writes.push(TicketWrite {
+            entries: entries(
+                store.last_ticket_entry(next.id)? + 1,
+                at,
+                &Actor::Gateway,
+                events,
+            ),
+            ticket: next,
+            number,
+            new: false,
+        });
+    }
+    Ok(writes)
+}
