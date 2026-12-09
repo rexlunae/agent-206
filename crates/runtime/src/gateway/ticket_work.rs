@@ -15,7 +15,7 @@ use crate::{
     store::{Store, StoredTicket, TicketWrite},
 };
 use a206_core::{
-    EventKind, Id, Reply, RunState,
+    EventKind, Id, RunState, Thread,
     tickets::{
         Actor, Arrival, MAX_COMMENT, MAX_DEPTH, Party, Requester, Ticket, TicketEntry, TicketEvent,
         TicketKind, TicketStatus, WaitingOn,
@@ -30,6 +30,11 @@ const RECHECK: Duration = Duration::from_secs(60);
 const BRIEF_HISTORY: usize = 8 * 1024;
 /// The longest conversation title.
 const MAX_THREAD_TITLE: usize = 512;
+/// The most of one link's target a brief carries.
+const BRIEF_LINK: usize = 512;
+/// The most of the ticket's content a brief carries, below the 128 KiB a
+/// message may have, with room for the wrapping around it.
+const BRIEF_CONTENT: usize = 120 * 1024;
 
 /// A ticket the gateway started: its conversation and the run working it.
 pub struct StartedTicket {
@@ -50,6 +55,11 @@ struct Start {
 impl Gateway {
     /// Start Ready tickets as agents can take them, until the gateway stops.
     pub async fn supervise_tickets(&self) {
+        // Tickets whose run the last restart interrupted go to the user
+        // first, so none holds its agent's slot with nothing working it.
+        if let Err(error) = self.settle_interrupted() {
+            crate::error::handle("settle_interrupted", &error);
+        }
         loop {
             if let Err(error) = self.work_ready_tickets().await {
                 crate::error::handle("work_ready_tickets", &error);
@@ -152,15 +162,21 @@ impl Gateway {
             return Ok(None);
         }
         // Work resumes in the conversation the agent had for the ticket, if
-        // it still has it (TKT-020).
-        let kept = ticket.conversations.get(agent).copied().filter(|c| {
-            store.thread(*c).is_ok_and(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.id == agent && !a.deleted)
-                    && t.state != RunState::Running
-            })
-        });
+        // it still has it (TKT-020); while a run still works there, the
+        // ticket waits for it rather than starting a second.
+        let mut kept = None;
+        if let Some(&conversation) = ticket.conversations.get(agent)
+            && let Ok(thread) = store.thread(conversation)
+            && thread
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.id == agent && !a.deleted)
+        {
+            if thread.state == RunState::Running {
+                return Ok(None);
+            }
+            kept = Some(conversation);
+        }
         let created = match kept {
             Some(_) => None,
             None => {
@@ -220,70 +236,158 @@ impl Gateway {
         }))
     }
 
-    /// Send the brief and record how the run ended (TKT-022).
+    /// Send the brief. How the run ends is recorded when it ends, as for
+    /// every run in a ticket conversation ([`Gateway::settle_ticket_run`]);
+    /// here only a run that could not start is.
     fn run_ticket(&self, start: Start, work: BackgroundWork) -> tokio::task::JoinHandle<()> {
         let gateway = self.clone();
         tokio::spawn(async move {
             let _work = work;
-            let ended = gateway
-                .send(start.conversation, start.brief, vec![], vec![], None)
-                .await;
-            if let Err(error) = gateway.ticket_run_ended(start.ticket, &start.agent, ended) {
-                crate::error::handle("ticket_run", &error);
+            // Moved by the user since it started: nothing to send.
+            match gateway.still_started(&start) {
+                Ok(true) => {
+                    let sent = gateway
+                        .send(
+                            start.conversation,
+                            start.brief.clone(),
+                            vec![],
+                            vec![],
+                            None,
+                        )
+                        .await;
+                    if let Err(error) = sent
+                        && let Err(error) = gateway.run_not_started(&start, &error)
+                    {
+                        crate::error::handle("ticket_run", &error);
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    crate::error::handle("ticket_run", &error);
+                }
             }
             // Its slot may be free now, or the ticket back with the user.
             gateway.tickets_changed();
         })
     }
 
-    /// Record a ticket run's outcome. A run that ended without changing the
-    /// ticket leaves it Active with a history entry; one that failed, or
-    /// could not start, sends the ticket to the user with the report.
-    fn ticket_run_ended(&self, id: Id, agent: &str, ended: Result<Reply>) -> Result<()> {
-        let (text, failed) = match ended {
-            Err(error) => {
-                let report = crate::error::handle("ticket_run", &error);
-                (format!("The run could not start: {}", report.message), true)
-            }
-            Ok(Reply::Thread(thread)) => match thread.state {
-                RunState::Failed => (
-                    format!(
-                        "The run failed: {}",
-                        thread
-                            .error
-                            .as_ref()
-                            .map_or("no report", |e| e.message.as_str())
-                    ),
-                    true,
-                ),
-                RunState::Cancelled => (
-                    "The run was stopped before it changed the ticket.".to_owned(),
-                    false,
-                ),
-                _ => (
-                    "The run ended without changing the ticket's status.".to_owned(),
-                    false,
-                ),
-            },
-            Ok(_) => ("The run ended without a report.".to_owned(), true),
-        };
+    /// The started ticket is still Active, its agent's, in this
+    /// conversation.
+    fn still_started(&self, start: &Start) -> Result<bool> {
+        let store = self.lock()?;
+        let ticket = stored(&store, start.ticket)?.ticket;
+        Ok(ticket.status == TicketStatus::Active
+            && ticket.assignee == Party::Agent(start.agent.clone())
+            && ticket.conversations.get(&start.agent) == Some(&start.conversation))
+    }
+
+    /// The brief was refused before a run began: the user decides, unless
+    /// the ticket moved meanwhile or another run works it.
+    fn run_not_started(&self, start: &Start, error: &GatewayError) -> Result<()> {
+        let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
-        let StoredTicket { ticket, number } = stored(&store, id)?;
-        // Moved meanwhile, by the user or the agent: that change stands.
-        if ticket.status != TicketStatus::Active || ticket.assignee != Party::Agent(agent.into()) {
+        let StoredTicket { ticket, number } = stored(&store, start.ticket)?;
+        let running = store
+            .thread(start.conversation)
+            .is_ok_and(|t| t.state == RunState::Running);
+        if ticket.status != TicketStatus::Active
+            || ticket.assignee != Party::Agent(start.agent.clone())
+            || ticket.conversations.get(&start.agent) != Some(&start.conversation)
+            || running
+        {
             return Ok(());
         }
-        if failed {
-            ask_user(&mut store, ticket, number, text)
-        } else {
-            write(
+        let text = format!("The run could not start: {}", report.message);
+        ask_user(&mut store, ticket, number, text)
+    }
+
+    /// Record how a run in a ticket conversation ended (TKT-022), whatever
+    /// started it, the brief or a later message: one that ended without
+    /// changing the ticket leaves it Active with a history entry; one that
+    /// failed sends the ticket to the user with the report. Only an Active
+    /// ticket the conversation's agent holds is touched: a change made
+    /// meanwhile, by the user or the agent, stands. Called under the state
+    /// lock as the run's end is saved; the run has ended either way, so a
+    /// failure here is logged.
+    pub(super) fn settle_ticket_run(&self, store: &mut Store, thread: &Thread) {
+        match settle_run(store, thread) {
+            Ok(true) => self.tickets_changed(),
+            Ok(false) => {}
+            Err(error) => {
+                crate::error::handle("settle_ticket_run", &error);
+            }
+        }
+    }
+
+    /// Send to the user every Active ticket worked in a conversation whose
+    /// run the last restart interrupted: no run works it any more.
+    fn settle_interrupted(&self) -> Result<()> {
+        let mut store = self.lock()?;
+        let interrupted = std::mem::take(&mut store.interrupted);
+        let mut changed = false;
+        for conversation in interrupted {
+            let Some(agent) = store
+                .thread(conversation)
+                .ok()
+                .and_then(|t| t.agent.as_ref().map(|a| a.id.clone()))
+            else {
+                continue;
+            };
+            let Some(id) = store.open_ticket_worked_in(&agent, conversation)? else {
+                continue;
+            };
+            let StoredTicket { ticket, number } = stored(&store, id)?;
+            if ticket.status != TicketStatus::Active {
+                continue;
+            }
+            ask_user(
                 &mut store,
                 ticket,
                 number,
-                vec![TicketEvent::Comment(clip(text))],
-            )
+                "The gateway restarted while a run worked this ticket.".to_owned(),
+            )?;
+            changed = true;
+        }
+        if changed {
+            self.tickets_changed();
+        }
+        Ok(())
+    }
+}
+
+/// [`Gateway::settle_ticket_run`]; whether a ticket changed.
+fn settle_run(store: &mut Store, thread: &Thread) -> Result<bool> {
+    let Some(agent) = thread.agent.as_ref().map(|a| a.id.clone()) else {
+        return Ok(false);
+    };
+    let Some(id) = store.open_ticket_worked_in(&agent, thread.id)? else {
+        return Ok(false);
+    };
+    let StoredTicket { ticket, number } = stored(store, id)?;
+    if ticket.status != TicketStatus::Active {
+        return Ok(false);
+    }
+    match thread.state {
+        RunState::Failed => {
+            let text = format!(
+                "The run failed: {}",
+                thread
+                    .error
+                    .as_ref()
+                    .map_or("no report", |e| e.message.as_str())
+            );
+            ask_user(store, ticket, number, text)?;
+        }
+        RunState::Cancelled => {
+            let text = "The run was stopped before it changed the ticket.".to_owned();
+            write(store, ticket, number, vec![TicketEvent::Comment(text)])?;
+        }
+        _ => {
+            let text = "The run ended without changing the ticket's status.".to_owned();
+            write(store, ticket, number, vec![TicketEvent::Comment(text)])?;
         }
     }
+    Ok(true)
 }
 
 /// Send `ticket` to the user, waiting on them, with `text` as the reason.
@@ -328,9 +432,14 @@ fn write(store: &mut Store, mut next: Ticket, number: u64, events: Vec<TicketEve
 }
 
 /// `text` cut to a comment's length, on a character boundary.
-fn clip(mut text: String) -> String {
-    if text.len() > MAX_COMMENT {
-        let mut end = MAX_COMMENT;
+fn clip(text: String) -> String {
+    clip_to(text, MAX_COMMENT)
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn clip_to(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
@@ -340,15 +449,7 @@ fn clip(mut text: String) -> String {
 }
 
 fn thread_title(ticket: &Ticket) -> String {
-    let mut title = format!("{} {}", ticket.key, ticket.title);
-    if title.len() > MAX_THREAD_TITLE {
-        let mut end = MAX_THREAD_TITLE;
-        while !title.is_char_boundary(end) {
-            end -= 1;
-        }
-        title.truncate(end);
-    }
-    title
+    clip_to(format!("{} {}", ticket.key, ticket.title), MAX_THREAD_TITLE)
 }
 
 /// The first message of a ticket conversation (TKT-021): the ticket's key,
@@ -403,7 +504,13 @@ fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
     if !ticket.links.is_empty() {
         content.push_str("\n## Links\n");
         for link in &ticket.links {
-            content.push_str(&format!("- {}\n", link.target()));
+            let target = link.target();
+            if target.len() > BRIEF_LINK {
+                let cut = clip_to(target.to_owned(), BRIEF_LINK);
+                content.push_str(&format!("- {cut}… (cut)\n"));
+            } else {
+                content.push_str(&format!("- {target}\n"));
+            }
         }
     }
     let history = recent_history(store, ticket.id)?;
@@ -413,7 +520,12 @@ fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
             content.push_str(&format!("- {line}\n"));
         }
     }
-    let (content, _) = a206_injection_scan::remove_hidden(content);
+    let (mut content, _) = a206_injection_scan::remove_hidden(content);
+    if content.len() > BRIEF_CONTENT {
+        const CUT: &str = "\n(The rest of the ticket is cut here.)\n";
+        content = clip_to(content, BRIEF_CONTENT - CUT.len());
+        content.push_str(CUT);
+    }
     let fence = Id::new_v4().simple().to_string();
     Ok(format!(
         "You are assigned ticket {key}. Work on it in this conversation. \
@@ -489,4 +601,133 @@ fn describe(entry: &TicketEntry) -> String {
         }
     };
     format!("{by} {what}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{
+        AgentDraft, Command, Function, Mode, Reply, Staffing, ToolBudget,
+        agents::ThreadAgent,
+        tickets::{TicketDraft, TicketPriority},
+    };
+    use std::collections::BTreeSet;
+
+    fn nonce() -> String {
+        Id::new_v4().simple().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_run_a_restart_interrupted_goes_to_the_user() {
+        let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let gateway = Gateway::open(state.path()).unwrap();
+        let Reply::Project(project) = gateway
+            .handle(Command::CreateProject {
+                name: nonce(),
+                root: workspace.path().to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("no project");
+        };
+        let agent = format!("a{}", &nonce()[..12]);
+        let draft = AgentDraft {
+            id: agent.clone(),
+            name: nonce(),
+            role: nonce(),
+            personality: None,
+            function: Function::Code,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = gateway.handle(Command::SaveAgent {
+            draft,
+            expected_digest: None,
+        });
+        assert_eq!(saved.await.unwrap(), Reply::Ok);
+        let staffing = Staffing {
+            agent: agent.clone(),
+            project: project.id,
+            capabilities: BTreeSet::new(),
+            tool_permissions: Default::default(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: false,
+        };
+        let staffed = gateway.handle(Command::SetStaffing {
+            staffing,
+            expected: None,
+        });
+        assert_eq!(staffed.await.unwrap(), Reply::Ok);
+        let draft = TicketDraft {
+            project: project.id,
+            kind: TicketKind::Task,
+            title: nonce(),
+            brief: nonce(),
+            acceptance: vec![],
+            priority: TicketPriority::Normal,
+            owner: Party::Agent(agent.clone()),
+            parent: None,
+            depends_on: BTreeSet::new(),
+            links: vec![],
+            backlog: false,
+        };
+        let Reply::Ticket(view) = gateway.handle(Command::OpenTicket { draft }).await.unwrap()
+        else {
+            panic!("no ticket");
+        };
+        let id = view.ticket.id;
+
+        // Active in its agent's conversation, as a start leaves it, with
+        // the run there cut short by a restart.
+        let agents = gateway.state_dir(a206_core::agents::DIRECTORY).unwrap();
+        let definition = crate::agents::find(&agents, &agent).unwrap();
+        let mut thread = a206_core::Thread::new(nonce(), Mode::Code);
+        thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+        let conversation = thread.id;
+        {
+            let mut store = gateway.lock().unwrap();
+            store.state.threads.push(thread);
+            store.persist(None).unwrap();
+            let StoredTicket { ticket, number } = stored(&store, id).unwrap();
+            let mut next = ticket;
+            let mut events = vec![];
+            set_status(
+                &mut next,
+                TicketStatus::Active,
+                None,
+                None,
+                now(),
+                &mut events,
+            );
+            next.conversations.insert(agent.clone(), conversation);
+            write(&mut store, next, number, events).unwrap();
+            store.interrupted.push(conversation);
+        }
+
+        gateway.settle_interrupted().unwrap();
+        let store = gateway.lock().unwrap();
+        let ticket = stored(&store, id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Waiting);
+        assert_eq!(ticket.waiting, Some(WaitingOn::User));
+        assert_eq!(ticket.assignee, Party::User);
+        assert!(store.interrupted.is_empty());
+    }
+
+    #[test]
+    fn clipping_keeps_whole_characters() {
+        let text = "é".repeat(10);
+        assert_eq!(clip_to(text.clone(), 5), "éé");
+        assert_eq!(clip_to(text.clone(), 100), text);
+    }
 }

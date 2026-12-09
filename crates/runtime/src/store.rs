@@ -112,6 +112,9 @@ pub struct Store {
     db: Connection,
     pub state: Snapshot,
     pub root: PathBuf,
+    /// Agent conversations whose run the last restart interrupted; the
+    /// ticket supervisor settles the tickets they worked (TKT-022).
+    pub interrupted: Vec<Id>,
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
@@ -168,6 +171,7 @@ impl Store {
             db,
             state,
             root: root.to_owned(),
+            interrupted: vec![],
             _lock: lock,
         };
         crate::provider::validate_presets(&store.state.settings.provider_presets)
@@ -218,6 +222,9 @@ impl Store {
             if let Some(prior) = thread.compacting.take() {
                 thread.state = prior;
             } else if thread.state == RunState::Running {
+                if thread.agent.is_some() {
+                    store.interrupted.push(thread.id);
+                }
                 thread.state = RunState::Failed;
                 thread.error = Some(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Unavailable,

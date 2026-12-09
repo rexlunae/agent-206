@@ -1530,6 +1530,7 @@ impl Gateway {
                 thread: id,
                 state: thread.state.clone(),
             }))?;
+            self.settle_ticket_run(&mut store, &thread);
             return Ok(Reply::Thread(Box::new(thread)));
         };
         let (sender, mut progress) = tokio::sync::mpsc::channel(32);
@@ -1655,6 +1656,7 @@ impl Gateway {
             thread: id,
             state: thread.state.clone(),
         }))?;
+        self.settle_ticket_run(&mut store, &thread);
         Ok(Reply::Thread(Box::new(thread)))
     }
 

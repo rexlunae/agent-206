@@ -508,6 +508,22 @@ impl Gateway {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
         store.persist_tickets(&writes)?;
+        // A run works a ticket only while it is Active: moved elsewhere by
+        // the user, the agent's run in its conversation stops, under the
+        // same lock, so its outcome is never recorded against the move.
+        if ticket.status == TicketStatus::Active
+            && next.status != TicketStatus::Active
+            && let Party::Agent(agent) = &ticket.assignee
+            && let Some(&conversation) = ticket.conversations.get(agent)
+        {
+            match super::delegation::cancel_locked(self, &store, conversation) {
+                Ok(_) | Err(GatewayError::NotFound(_)) => {}
+                // The change is saved; the run ends on its own.
+                Err(error) => {
+                    crate::error::handle("ticket_run_cancel", &error);
+                }
+            }
+        }
         // Counted before the state lock is released, so a reopen or lend
         // after this write waits for the cleanup that follows it.
         let closure = closure

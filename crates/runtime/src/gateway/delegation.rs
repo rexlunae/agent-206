@@ -482,7 +482,7 @@ pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Resul
     Ok(Reply::Ok)
 }
 
-fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> {
+pub(super) fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> {
     let running = gateway.running.lock().map_err(poisoned("run"))?;
     let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
     let tokens = |id: Id| {

@@ -289,3 +289,86 @@ async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
         TicketStatus::Ready
     );
 }
+
+#[tokio::test]
+async fn moving_an_active_ticket_stops_its_run_and_a_follow_up_is_recorded() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    let conversation = run.conversation;
+    // The run is with the provider when the user cancels the ticket.
+    let opened = next_request(&mut requests).await;
+    desk.status(ticket.ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    ended(run).await;
+    drop(opened);
+    let now = desk.get(ticket.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Cancelled);
+    // The stopped run is not recorded against the cancelled ticket.
+    assert!(
+        !now.recent
+            .iter()
+            .any(|entry| matches!(entry.by, Actor::Gateway)
+                && matches!(entry.event, TicketEvent::Comment(_)))
+    );
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let thread = snapshot.threads.iter().find(|t| t.id == conversation);
+    assert_eq!(thread.map(|t| &t.state), Some(&RunState::Cancelled));
+
+    // Reopened and back to Ready, it resumes there; a later message the
+    // user sends in that conversation has its outcome recorded too.
+    desk.status(ticket.ticket.id, StatusChange::Reopen).await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert_eq!(run.conversation, conversation);
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    let before = desk.get(ticket.ticket.id).await.ticket.revision;
+    let follow_up = send(&desk.gateway, conversation);
+    next_request(&mut requests).await.refuse(400, None);
+    finished(follow_up).await;
+    let now = desk.get(ticket.ticket.id).await;
+    assert!(now.ticket.revision > before);
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert!(gateway_comment(&now).contains("failed"));
+}
+
+#[tokio::test]
+async fn the_largest_ticket_still_fits_in_its_brief() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.brief = "b".repeat(tickets::MAX_BRIEF);
+    draft.acceptance = (0..tickets::MAX_CRITERIA)
+        .map(|_| "c".repeat(tickets::MAX_CRITERION))
+        .collect();
+    draft.links = (0..tickets::MAX_LINKS)
+        .map(|_| tickets::Link::Url(format!("https://{}", "l".repeat(tickets::MAX_LINK - 8))))
+        .collect();
+    let ticket = desk.ticket(draft).await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    // The brief was sent, not refused for its size.
+    let opened = next_request(&mut requests).await;
+    assert!(opened.body.to_string().contains(&ticket.ticket.key));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    let now = desk.get(ticket.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Active);
+    assert!(gateway_comment(&now).contains("without changing"));
+}
