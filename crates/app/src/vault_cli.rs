@@ -230,6 +230,50 @@ pub enum LeaseDecision {
     Revoke,
 }
 
+/// `vault leases` output: one `[[leases]]` table per lease, with its state
+/// in words, and an empty `leases` array when there are none.
+fn leases_toml(leases: Vec<a206_vault::Lease>, now: u64) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Row {
+        id: String,
+        credential: String,
+        lender: String,
+        recipient: String,
+        ticket: String,
+        destinations: Vec<String>,
+        expires: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max_uses: Option<u32>,
+        uses: u32,
+        state: String,
+        business_case: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Listing {
+        leases: Vec<Row>,
+    }
+    let leases = leases
+        .into_iter()
+        .map(|lease| Row {
+            id: lease.id.to_string(),
+            state: lease_state(&lease, now),
+            expires: i64::try_from(lease.terms.expires_at)
+                .ok()
+                .and_then(|s| jiff::Timestamp::from_second(s).ok())
+                .map_or_else(|| lease.terms.expires_at.to_string(), |t| t.to_string()),
+            credential: lease.terms.credential,
+            lender: lease.lender,
+            recipient: lease.terms.recipient,
+            ticket: lease.terms.ticket.to_string(),
+            destinations: lease.terms.destinations,
+            max_uses: lease.terms.max_uses,
+            uses: lease.uses,
+            business_case: lease.terms.business_case,
+        })
+        .collect();
+    Ok(toml::to_string(&Listing { leases })?)
+}
+
 fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
     use a206_vault::{LeaseEnd, LeaseState};
     match lease.state {
@@ -856,31 +900,7 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                             .is_none_or(|a| *a == l.lender || *a == l.terms.recipient)
                         && ticket.is_none_or(|t| t == l.terms.ticket)
                 });
-                if leases.is_empty() {
-                    println!("No leases");
-                }
-                let now = a206_vault::unix_now();
-                for lease in leases {
-                    let uses = match lease.terms.max_uses {
-                        Some(max) => format!("{}/{max} uses", lease.uses),
-                        None => format!("{} uses", lease.uses),
-                    };
-                    let expires = i64::try_from(lease.terms.expires_at)
-                        .ok()
-                        .and_then(|s| jiff::Timestamp::from_second(s).ok())
-                        .map_or_else(|| lease.terms.expires_at.to_string(), |t| t.to_string());
-                    println!(
-                        "{}\t{}\t{} -> {}\tticket {}\t{}\texpires {expires}\t{uses}\t{}\n\t{}",
-                        lease.id,
-                        lease.terms.credential,
-                        lease.lender,
-                        lease.terms.recipient,
-                        lease.terms.ticket,
-                        lease.terms.destinations.join(" "),
-                        lease_state(&lease, now),
-                        lease.terms.business_case,
-                    );
-                }
+                print!("{}", leases_toml(leases, a206_vault::unix_now())?);
             }
             VaultAction::Lease { decision, id } => {
                 lease_version(&client)?;
@@ -1156,5 +1176,35 @@ mod access_list_tests {
         }
         let read: Listing = toml::from_str(&agents_toml(list.clone()).unwrap()).unwrap();
         assert_eq!(read.agents, list);
+    }
+
+    #[test]
+    fn leases_print_as_toml_with_their_state() {
+        let empty: toml::Table = toml::from_str(&leases_toml(vec![], 0).unwrap()).unwrap();
+        assert!(empty["leases"].as_array().unwrap().is_empty());
+        let lease = a206_vault::Lease {
+            id: uuid::Uuid::new_v4(),
+            lender: "lead".into(),
+            terms: a206_vault::LeaseTerms {
+                credential: "gh".into(),
+                recipient: "writer".into(),
+                ticket: uuid::Uuid::new_v4(),
+                destinations: vec!["https://api.github.com".into()],
+                expires_at: 2_000,
+                max_uses: Some(2),
+                business_case: "Open the release PR".into(),
+            },
+            made_at: 1_000,
+            uses: 1,
+            spent_at: None,
+            state: a206_vault::LeaseState::Live,
+        };
+        let read: toml::Table =
+            toml::from_str(&leases_toml(vec![lease.clone()], 1_500).unwrap()).unwrap();
+        let row = read["leases"][0].as_table().unwrap();
+        assert_eq!(row["id"].as_str(), Some(lease.id.to_string().as_str()));
+        assert_eq!(row["state"].as_str(), Some("live"));
+        assert_eq!(row["uses"].as_integer(), Some(1));
+        assert_eq!(row["business_case"].as_str(), Some("Open the release PR"));
     }
 }

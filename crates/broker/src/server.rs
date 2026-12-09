@@ -184,6 +184,7 @@ fn agent_use(
         destination,
         unix_now(),
     );
+    let lease = checked.as_ref().ok().and_then(Option::as_ref);
     tracing::info!(
         credential,
         destination,
@@ -191,9 +192,12 @@ fn agent_use(
         conversation = %on_behalf.conversation,
         ticket = on_behalf.ticket.map(tracing::field::display),
         allowed = checked.is_ok(),
+        lease = lease.map(|l| tracing::field::display(l.id)),
+        lender = lease.map(|l| l.lender.as_str()),
+        business_case = lease.map(|l| l.terms.business_case.as_str()),
         "agent credential use"
     );
-    checked.map_err(vault_error)
+    checked.map(drop).map_err(vault_error)
 }
 
 /// Record a lease change with everything the user needs to judge it,
@@ -885,7 +889,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         Request::AgentLeases { agent } => {
             lease_version(session)?;
             let (vault, _) = paired(shared, session)?;
-            let mut leases = vault.leases().map_err(vault_error)?;
+            let mut leases = vault.listed_leases(unix_now()).map_err(vault_error)?;
             leases.retain(|l| l.lender == agent || l.terms.recipient == agent);
             Ok(Outcome::Reply(Reply::Leases(leases)))
         }
@@ -916,7 +920,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             lease_version(session)?;
             let vault = shared.vault();
             Ok(Outcome::Reply(Reply::Leases(
-                vault.leases().map_err(vault_error)?,
+                vault.listed_leases(unix_now()).map_err(vault_error)?,
             )))
         }
         Request::DecideLease { id, approve } => {

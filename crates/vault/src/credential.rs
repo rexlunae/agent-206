@@ -147,8 +147,8 @@ impl Vault {
 
     /// Replace a credential's agent access list. Only the broker calls this,
     /// for the user after step-up (AUTH-083).
-    /// An agent that loses its `lend` level loses the leases it gave
-    /// (AUTH-088), in the same call.
+    /// An agent that loses its `lend` level, or whose entry is disabled,
+    /// loses the leases it gave (AUTH-088, AUTH-097), in the same call.
     pub fn set_agent_list(
         &mut self,
         name: &str,
@@ -164,9 +164,11 @@ impl Vault {
                 serde_json::to_string(list).map_err(|_| Error::Corrupted)?,
             ))
         };
+        // Losing the level or having the entry disabled both end what it
+        // lent (AUTH-088, AUTH-097).
         let lends = |list: &crate::AgentList, agent: &str| {
             list.get(agent)
-                .is_some_and(|e| e.level == crate::AgentLevel::Lend)
+                .is_some_and(|e| e.level == crate::AgentLevel::Lend && e.disabled.is_none())
         };
         let lost: Vec<&String> = before
             .keys()
@@ -688,7 +690,7 @@ mod tests {
             0,
         ) {
             Err(Error::Denied(d)) => Some(d),
-            Ok(()) => None,
+            Ok(_) => None,
             Err(other) => panic!("unexpected {other:?}"),
         };
         assert_eq!(
@@ -783,15 +785,38 @@ mod tests {
         assert_eq!(vault.leases().unwrap(), vec![lease.clone()]);
         assert_eq!(vault.names().unwrap(), Vec::<String>::new());
         // One use allowed, and the count survives a lock.
-        vault
+        let used = vault
             .check_agent_use(&name, "leaser", Some(ticket), &api, now)
             .unwrap();
+        // The use names the lease it relied on, for the record.
+        assert_eq!(used.map(|l| (l.id, l.uses)), Some((lease.id, 1)));
+        // Spent, it ages from its last use, not from its expiry.
+        assert_eq!(vault.leases().unwrap()[0].spent_at, Some(now));
+        assert_eq!(vault.listed_leases(now).unwrap().len(), 1);
+        let aged = now + a206_vault_types::KEEP_ENDED_SECS + 1;
+        assert!(vault.listed_leases(aged).unwrap().is_empty());
         vault.lock();
         vault.unlock(&password).unwrap();
         assert!(matches!(
             vault.check_agent_use(&name, "leaser", Some(ticket), &api, now),
             Err(Error::Denied(Denial::LeaseRequired))
         ));
+        // Disabling the lender's entry ends what it lent, though its level
+        // stays `lend`.
+        let first = vault.lend("lender", terms.clone(), now).unwrap();
+        let mut paused = list.clone();
+        paused.get_mut("lender").unwrap().disabled = Some(crate::EntryDisabler::User);
+        vault.set_agent_list(&name, &paused, now).unwrap();
+        let ended = vault.leases().unwrap();
+        let first = ended.iter().find(|l| l.id == first.id).unwrap();
+        assert_eq!(
+            first.state,
+            crate::LeaseState::Revoked {
+                by: crate::LeaseEnd::LendRemoved,
+                at: now
+            }
+        );
+        vault.set_agent_list(&name, &list, now).unwrap();
         // Taking away the lender's `lend` ends what it lent.
         let second = vault.lend("lender", terms.clone(), now).unwrap();
         let demoted = crate::AgentList::from([

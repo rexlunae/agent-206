@@ -20,6 +20,15 @@ impl Vault {
         }
     }
 
+    /// The leases to show at `now`: those ended more than
+    /// [`a206_vault_types::KEEP_ENDED_SECS`] ago are left out, as the next
+    /// write forgets them.
+    pub fn listed_leases(&self, now: u64) -> Result<Vec<Lease>, Error> {
+        let mut leases = self.leases()?;
+        a206_vault_types::forget_old(&mut leases, now);
+        Ok(leases)
+    }
+
     pub(crate) fn store_leases(&mut self, leases: &[Lease]) -> Result<(), Error> {
         let json = leases_json(leases)?;
         self.commit(|inner| write_leases(inner, json.as_deref()))
@@ -97,7 +106,8 @@ impl Vault {
     /// credential is enabled, and the agent is listed `use` or `lend` with
     /// its entry enabled or holds a live lease for that ticket and
     /// destination, and the credential's policy passes. A leased use is
-    /// counted against the lease. The destination binding check follows.
+    /// counted against the lease, which is returned so the use can be
+    /// recorded with it (AUTH-089). The destination binding check follows.
     pub fn check_agent_use(
         &mut self,
         name: &str,
@@ -105,7 +115,7 @@ impl Vault {
         ticket: Option<Uuid>,
         destination: &str,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Lease>, Error> {
         if !self.agent_access()? {
             return Err(crate::Denial::AgentAccessDisabled.into());
         }
@@ -121,11 +131,13 @@ impl Vault {
         // alike; no approval or authentication travels with an agent's use
         // yet, so only `Always` passes.
         meta.authorize(true, &crate::AccessContext::default())?;
-        if let Some(index) = leased {
-            leases[index].uses = leases[index].uses.saturating_add(1);
-            self.store_leases(&leases)?;
-        }
-        Ok(())
+        let Some(index) = leased else {
+            return Ok(None);
+        };
+        leases[index].count_use(now);
+        let lease = leases[index].clone();
+        self.store_leases(&leases)?;
+        Ok(Some(lease))
     }
 }
 

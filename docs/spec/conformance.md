@@ -220,15 +220,15 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`. Agents have no lending tool yet and the gateway does not yet end leases when a ticket closes |
 | AUTH-086 | Partial | A lease to a listed recipient is live at once; any other waits, and `vault leases` shows lender, recipient, ticket, destinations, expiry and business case; `vault lease approve` (step-up) or `refuse` decides it. No desktop view or notification yet |
 | AUTH-087 | Conforms | A lease makes no one able to lend: lending needs the lender's own `lend` entry. Leases live in one gateway's vault |
-| AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend` ends its leases in the same vault write. Lenders have no revoke tool yet |
-| AUTH-089 | Partial | Leases, approvals, refusals, revocations and leased uses are recorded with their business case in the broker's structured log, not yet a vault audit log; `vault leases --credential/--agent/--ticket` lists them |
+| AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend`, or disabling its entry, ends its leases in the same vault write. Lenders have no revoke tool yet |
+| AUTH-089 | Partial | Leases, approvals, refusals, revocations and leased uses (with the lease's id, lender and business case) are recorded in the broker's structured log, not yet a vault audit log; `vault leases --credential/--agent/--ticket` lists them as TOML, leaving out those ended over 7 days ago; a spent lease ages from its last use |
 | AUTH-090 | Missing | No credential tools for agents |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
 | AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents` prints it as TOML), changed one agent at a time; no client shows lists yet |
-| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use; managers cannot change entries yet |
+| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use and ends the leases it gave; managers cannot change entries yet |
 | AUTH-098 | Missing | |
 
 ## Gateways and clients

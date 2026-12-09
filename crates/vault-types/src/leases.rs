@@ -73,6 +73,9 @@ pub struct Lease {
     pub made_at: u64,
     #[serde(default)]
     pub uses: u32,
+    /// When its last allowed use was spent, for a lease with `max_uses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_at: Option<u64>,
     pub state: LeaseState,
 }
 
@@ -98,9 +101,21 @@ impl Lease {
         match self.state {
             LeaseState::Refused { at } | LeaseState::Revoked { at, .. } => Some(at),
             _ if self.is_open(now) => None,
-            // Used up: the last use was before the expiry; keep it as long
-            // as an expired one, which is conservative.
-            _ => Some(self.terms.expires_at.min(now)),
+            // Used up: it ended with its last use.
+            _ => Some(
+                self.spent_at
+                    .unwrap_or(self.terms.expires_at)
+                    .min(self.terms.expires_at)
+                    .min(now),
+            ),
+        }
+    }
+
+    /// Count one use at `now` relying on this lease.
+    pub fn count_use(&mut self, now: u64) {
+        self.uses = self.uses.saturating_add(1);
+        if self.terms.max_uses.is_some_and(|max| self.uses >= max) {
+            self.spent_at = Some(now);
         }
     }
 }
@@ -123,7 +138,9 @@ pub enum LeaseRefusal {
     MaxUses,
     #[error("a lease needs a business case of 1 byte to 2 KiB")]
     BusinessCase,
-    #[error("the vault holds as many leases as it can; revoke some first")]
+    #[error(
+        "the vault already keeps 256 leases, counting those that ended in the last 7 days; a new one fits once an ended lease is more than 7 days old"
+    )]
     TooMany,
     #[error("no such lease")]
     NotFound,
@@ -191,13 +208,15 @@ pub fn lend(
         terms,
         made_at: now,
         uses: 0,
+        spent_at: None,
         state,
     };
     leases.push(lease.clone());
     Ok(lease)
 }
 
-/// Drop leases that ended more than [`KEEP_ENDED_SECS`] ago.
+/// Drop leases that ended more than [`KEEP_ENDED_SECS`] ago. Listings apply
+/// it too, so an old lease is never shown even before the next write.
 pub fn forget_old(leases: &mut Vec<Lease>, now: u64) {
     leases.retain(|l| {
         l.ended_at(now)
