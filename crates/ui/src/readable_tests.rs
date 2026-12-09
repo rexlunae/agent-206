@@ -335,7 +335,7 @@ fn document(body: &str) -> String {
          <script>{READABLE_TEXT_SCRIPT}</script>\
          <script>addEventListener('load', () => {{\
          for (const d of document.querySelectorAll('dialog[open]')) {{ d.close(); d.showModal(); }}\
-         for (const a of document.getAnimations()) a.finish();\
+         for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();\
          const out = document.createElement('pre'); out.id = 'readable-result'; \
          out.textContent = JSON.stringify(window.fcReadableText(document.body)); \
          out.hidden = true; document.body.append(out);}});</script></body></html>"
@@ -427,7 +427,8 @@ fn narrow(
 ) -> serde_json::Value {
     const MEASURE: &str = r#"addEventListener('load', () => {
         for (const d of document.querySelectorAll('dialog[open]')) { d.close(); d.showModal(); }
-        for (const a of document.getAnimations()) a.finish();
+        // A spinner loops forever, and finishing one throws.
+        for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();
         const box = e => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
         const title = document.querySelector('h1');
         const page = title && document.querySelector('[aria-labelledby="' + title.id + '"]');
