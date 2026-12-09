@@ -4565,11 +4565,16 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
     })
     .await
     .unwrap();
-    let read = |reply: Reply| match reply {
-        Reply::AgentList(list) => list,
+    let read_both = |reply: Reply| match reply {
+        Reply::AgentList {
+            incarnation,
+            agents,
+        } => (incarnation, agents),
         other => panic!("unexpected {other:?}"),
     };
-    assert!(read(a.call(list(&name)).await.unwrap()).is_empty());
+    let read = |reply: Reply| read_both(reply).1;
+    let (first, empty) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(first.is_some() && empty.is_empty());
     let writer = AgentList::from([(
         "writer".to_owned(),
         AgentEntry {
@@ -4577,8 +4582,17 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
             disabled: None,
         },
     )]);
+    let set_on = |incarnation: &Option<String>, expected: &AgentList, agents: &AgentList| {
+        Request::SetAgentList {
+            name: name.clone(),
+            incarnation: incarnation.clone(),
+            expected: expected.clone(),
+            agents: agents.clone(),
+        }
+    };
     let set = |expected: &AgentList, agents: &AgentList| Request::SetAgentList {
         name: name.clone(),
+        incarnation: first.clone(),
         expected: expected.clone(),
         agents: agents.clone(),
     };
@@ -4614,6 +4628,40 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
     );
     a.call(set(&writer, &lender)).await.unwrap();
     assert_eq!(read(b.call(list(&name)).await.unwrap()), lender);
+
+    // An edit read from a credential that was then deleted and added again
+    // under the same name does not land on the new one, even when both
+    // lists are empty.
+    a.call(Request::DeleteCredential { name: name.clone() })
+        .await
+        .unwrap();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let (second, again) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(again.is_empty() && second.is_some() && second != first);
+    assert_eq!(
+        denied(a.call(set_on(&first, &AgentList::new(), &writer)).await),
+        BrokerError::AgentListChanged
+    );
+    a.call(set_on(&second, &AgentList::new(), &writer))
+        .await
+        .unwrap();
+    // Replacing a credential's value keeps it the same credential.
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_both(a.call(list(&name)).await.unwrap()).0, second);
 
     // A client that greeted with an older version cannot use the requests.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
