@@ -298,6 +298,21 @@ async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> 
         &project,
     ];
     ensure!(!capture(app.command(&unapplied)).await?.status.success());
+    // Nor is it offered with --toml, whose output may be kept in a file.
+    let as_toml = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--apply",
+        "--skip-vault",
+        "--toml",
+        "--personality-project",
+        &project,
+    ];
+    let output = capture(app.command(&as_toml)).await?;
+    ensure!(!output.status.success());
+    ensure!(!String::from_utf8(output.stdout)?.contains(&soul.to_string()));
+    ensure!(!app.root.join("imports").exists());
 
     // A project with no default agent is refused before anything is imported.
     let elsewhere = format!("none-{}", uuid::Uuid::new_v4().simple());

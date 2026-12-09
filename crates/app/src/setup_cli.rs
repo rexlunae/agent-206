@@ -53,8 +53,9 @@ pub enum ImportSource {
         toml: bool,
         /// With --apply, offer the source's SOUL.md and IDENTITY.md as the
         /// personality of this project's default agent, saved only if you
-        /// answer yes (ID or exact name).
-        #[arg(long, requires = "apply")]
+        /// answer yes (ID or exact name). Not with --toml, whose output is
+        /// for files and logs, while the offer shows the text.
+        #[arg(long, requires = "apply", conflicts_with = "toml")]
         personality_project: Option<String>,
     },
 }
