@@ -251,7 +251,7 @@ pub(crate) fn AgentDialog(
         .filter(|chosen| models.read().iter().all(|(choice, _)| choice != chosen))
         .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
     let ceiling = function().ceiling();
-    let mut teammates: Vec<MultiOption> = others
+    let teammates: Vec<MultiOption> = others
         .value
         .read()
         .iter()
@@ -264,18 +264,12 @@ pub(crate) fn AgentDialog(
             availability: Availability::Enabled,
         })
         .collect();
-    // An agent it names that the gateway no longer lists stays a choice, so
-    // the name can still be taken off.
-    for missing in routes().into_iter().chain(reviewers()) {
-        if others.value.read().is_some() && teammates.iter().all(|option| option.value != missing) {
-            teammates.push(MultiOption {
-                title: missing.clone(),
-                description: Some("Not listed now".to_owned()),
-                value: missing,
-                availability: Availability::Enabled,
-            });
-        }
-    }
+    // An agent a field names that the gateway no longer lists stays a
+    // choice in that field only, so it can be taken off there and is not
+    // offered anywhere new.
+    let listed = others.value.read().is_some();
+    let route_options = with_missing(&teammates, &routes(), listed);
+    let reviewer_options = with_missing(&teammates, &reviewers(), listed);
 
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Lg, scrollable: true,
         title: rsx! { if creating { "New agent" } else { "Edit {kept.name}" } },
@@ -368,11 +362,11 @@ pub(crate) fn AgentDialog(
                     }
                     Field { label: rsx! { "Hands tickets to" }, hint: rsx! { "The agents it may pass work on to. It hands tickets to no one else." },
                         MultiSelect { label: rsx! { "Agents it hands tickets to" }, legend: rsx! { "Hands tickets to" }, name: "routes",
-                            options: teammates.clone(), values: ReadSignal::from(routes), onchange: move |chosen| routes.set(chosen) }
+                            options: route_options, values: ReadSignal::from(routes), onchange: move |chosen| routes.set(chosen) }
                     }
                     Field { label: rsx! { "Reviewed by" }, hint: rsx! { "Agents that review its tickets before they close." },
                         MultiSelect { label: rsx! { "Agents that review its tickets" }, legend: rsx! { "Reviewed by" }, name: "reviewers",
-                            options: teammates, values: ReadSignal::from(reviewers), onchange: move |chosen| reviewers.set(chosen) }
+                            options: reviewer_options, values: ReadSignal::from(reviewers), onchange: move |chosen| reviewers.set(chosen) }
                     }
                     Field { label: rsx! { "Tickets at once" }, hint: rsx! { "How many tickets it works at the same time." },
                         Select { label: name!("Tickets it works at once"), value: ReadSignal::from(active_value),
@@ -408,8 +402,45 @@ fn PartStep(part: Part, current: bool, state: StepState, onchoose: EventHandler<
     rsx! { Step { state, current, action: StepAction::Button(choose), "{part.title()}" } }
 }
 
+/// `teammates`, and each of `chosen` the gateway no longer lists, marked
+/// so, once the listing has been read.
+fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> Vec<MultiOption> {
+    let mut options = teammates.to_vec();
+    if listed {
+        for missing in chosen {
+            if options.iter().all(|option| option.value != *missing) {
+                options.push(MultiOption {
+                    title: missing.clone(),
+                    description: Some("Not listed now".to_owned()),
+                    value: missing.clone(),
+                    availability: Availability::Enabled,
+                });
+            }
+        }
+    }
+    options
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_missing_agent_stays_only_where_it_is_chosen() {
+        let listed = vec![super::MultiOption {
+            value: "rae".into(),
+            title: "Rae".into(),
+            description: None,
+            availability: super::Availability::Enabled,
+        }];
+        let routes = super::with_missing(&listed, &["sam".to_owned()], true);
+        let reviewers = super::with_missing(&listed, &[], true);
+        assert!(routes.iter().any(|option| option.value == "sam"));
+        assert!(reviewers.iter().all(|option| option.value != "sam"));
+        // Before the listing is read, nothing is marked missing.
+        assert_eq!(
+            super::with_missing(&listed, &["sam".to_owned()], false).len(),
+            1
+        );
+    }
     use super::*;
 
     fn fields() -> Fields {
