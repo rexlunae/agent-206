@@ -1,0 +1,322 @@
+//! Credential tools for agents (AUTH-090): `credential_lend`,
+//! `credential_leases` and `credential_revoke`. A manager lends a vault
+//! credential to another agent of this gateway for the ticket it works on,
+//! sees the leases it gave and received, and revokes those it gave.
+//!
+//! They are offered only to an agent's conversation whose grant holds
+//! ManageCredentials, and only while the user has a vault, so a specialist
+//! such as a coder never sees them named (RUN-025). Credential values never
+//! pass through them: the broker checks and stores each lease (AUTH-085 –
+//! AUTH-088), and the gateway names the lender and the ticket itself.
+use crate::{
+    gateway::{LendTerms, Lending},
+    tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
+};
+use a206_core::{Capability, ErrorKind, ErrorReport, ToolPermission};
+use futures_util::future::BoxFuture;
+use serde_json::{Map, Value, json};
+
+pub const LEND: &str = "credential_lend";
+pub const LEASES: &str = "credential_leases";
+pub const REVOKE: &str = "credential_revoke";
+/// The longest a lease may be asked for, in hours (AUTH-085).
+const MAX_HOURS: u64 = a206_vault::MAX_LEASE_SECS / 3600;
+
+/// Why a credential tool call was refused before the gateway saw it.
+#[derive(Debug, thiserror::Error)]
+pub enum CredentialToolError {
+    #[error("`{0}` is required")]
+    Missing(&'static str),
+    #[error("`{0}` has the wrong type or is out of range")]
+    Type(&'static str),
+    #[error("unknown argument `{0}`")]
+    Unknown(String),
+    #[error("unknown credential tool `{0}`")]
+    UnknownTool(String),
+    #[error("credential tools work only in an agent's conversation")]
+    NoAgent,
+    #[error("this conversation may not manage credentials")]
+    NotGranted,
+}
+impl crate::error::Classified for CredentialToolError {
+    fn kind(&self) -> Option<ErrorKind> {
+        Some(match self {
+            Self::UnknownTool(_) => ErrorKind::NotFound,
+            Self::NoAgent | Self::NotGranted => ErrorKind::PermissionDenied,
+            _ => ErrorKind::InvalidRequest,
+        })
+    }
+}
+fn fail(error: CredentialToolError) -> ErrorReport {
+    crate::error::report(&error)
+}
+
+/// Offers the credential tools to managers.
+pub struct CredentialHost {
+    lending: Lending,
+}
+impl CredentialHost {
+    pub fn new(lending: Lending) -> Self {
+        Self { lending }
+    }
+
+    /// Whether `scope` may be offered the tools at all.
+    pub fn offered(scope: &ToolScope) -> bool {
+        scope.agent.is_some() && scope.capabilities.contains(&Capability::ManageCredentials)
+    }
+
+    pub fn specs() -> Vec<ToolSpec> {
+        let spec = |name: &str, description: String, parameters: Value, side_effects| ToolSpec {
+            name: name.into(),
+            description,
+            parameters,
+            capabilities: [Capability::ManageCredentials].into(),
+            permission: ToolPermission::Ask,
+            whole_output: true,
+            side_effects,
+            waits_for_user: false,
+        };
+        vec![
+            spec(
+                LEND,
+                format!(
+                    "Lend a vault credential you may lend to another agent of this gateway, for the ticket you work on in this conversation. The lease ends when the ticket closes, when its time runs out (at most {MAX_HOURS} hours), after its maximum uses, or when you or the user revoke it. A recipient not on the credential's access list gets it only once the user approves. Values are never shown; the recipient's tools use the credential through the vault."
+                ),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "credential": {"type": "string", "description": "The credential's name in the vault."},
+                        "recipient": {"type": "string", "description": "The ID of the agent to lend it to."},
+                        "destinations": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Where the recipient may use it: some or all of the credential's destinations, each once."},
+                        "hours": {"type": "integer", "minimum": 1, "maximum": MAX_HOURS, "description": "How long the lease lasts."},
+                        "max_uses": {"type": "integer", "minimum": 1, "maximum": u32::MAX, "description": "The most uses it allows; leave out for no limit."},
+                        "business_case": {"type": "string", "minLength": 1, "maxLength": a206_vault::MAX_BUSINESS_CASE, "description": "Why the ticket needs the recipient to have it. The user sees this."}
+                    },
+                    "required": ["credential", "recipient", "destinations", "hours", "business_case"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
+            spec(
+                LEASES,
+                "List the credential leases you gave and received, open and recently ended, with their terms and state. Values are never shown.".into(),
+                json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                false,
+            ),
+            spec(
+                REVOKE,
+                "Revoke a credential lease you gave, by its ID from `credential_leases`. The recipient's uses stop at once.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {"lease": {"type": "string", "description": "The lease's ID."}},
+                    "required": ["lease"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
+        ]
+    }
+
+    async fn run(&self, scope: &ToolScope, request: &ToolRequest) -> Result<Value, ErrorReport> {
+        let allowed: &[&str] = match request.name.as_str() {
+            LEND => &[
+                "credential",
+                "recipient",
+                "destinations",
+                "hours",
+                "max_uses",
+                "business_case",
+            ],
+            LEASES => &[],
+            REVOKE => &["lease"],
+            other => return Err(fail(CredentialToolError::UnknownTool(other.to_owned()))),
+        };
+        // The gateway denies the call without the grant; never act on one.
+        if !scope.capabilities.contains(&Capability::ManageCredentials) {
+            return Err(fail(CredentialToolError::NotGranted));
+        }
+        let agent = scope
+            .agent
+            .as_deref()
+            .ok_or_else(|| fail(CredentialToolError::NoAgent))?;
+        let args = &request.arguments;
+        if let Some(key) = args.keys().find(|key| !allowed.contains(&key.as_str())) {
+            return Err(fail(CredentialToolError::Unknown(key.clone())));
+        }
+        let report = |error: crate::gateway::GatewayError| crate::error::report(&error);
+        match request.name.as_str() {
+            LEND => {
+                let terms = lend_terms(args)?;
+                let lease = self
+                    .lending
+                    .lend(agent, scope.ticket, terms)
+                    .await
+                    .map_err(report)?;
+                Ok(json!({ "lease": lease }))
+            }
+            LEASES => {
+                let leases = self.lending.leases(agent).await.map_err(report)?;
+                Ok(json!({ "leases": leases }))
+            }
+            _ => {
+                let id = text(args, "lease")?
+                    .parse()
+                    .map_err(|_| fail(CredentialToolError::Type("lease")))?;
+                self.lending.revoke(agent, id).await.map_err(report)?;
+                Ok(json!({ "revoked": id }))
+            }
+        }
+    }
+}
+
+/// The terms a `credential_lend` call asks for.
+fn lend_terms(args: &Map<String, Value>) -> Result<LendTerms, ErrorReport> {
+    let destinations = args
+        .get("destinations")
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| fail(CredentialToolError::Missing("destinations")))?
+        .as_array()
+        .and_then(|list| {
+            list.iter()
+                .map(|d| d.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .ok_or_else(|| fail(CredentialToolError::Type("destinations")))?;
+    let hours = whole(args, "hours")?.ok_or_else(|| fail(CredentialToolError::Missing("hours")))?;
+    if !(1..=MAX_HOURS).contains(&hours) {
+        return Err(fail(CredentialToolError::Type("hours")));
+    }
+    let max_uses = whole(args, "max_uses")?
+        .map(|uses| u32::try_from(uses).ok().filter(|uses| *uses > 0))
+        .map(|uses| uses.ok_or_else(|| fail(CredentialToolError::Type("max_uses"))))
+        .transpose()?;
+    Ok(LendTerms {
+        credential: text(args, "credential")?.to_owned(),
+        recipient: text(args, "recipient")?.to_owned(),
+        destinations,
+        lasts_secs: hours * 3600,
+        max_uses,
+        business_case: text(args, "business_case")?.to_owned(),
+    })
+}
+
+fn text<'a>(args: &'a Map<String, Value>, name: &'static str) -> Result<&'a str, ErrorReport> {
+    args.get(name)
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| fail(CredentialToolError::Missing(name)))?
+        .as_str()
+        .ok_or_else(|| fail(CredentialToolError::Type(name)))
+}
+
+fn whole(args: &Map<String, Value>, name: &'static str) -> Result<Option<u64>, ErrorReport> {
+    match args.get(name).filter(|value| !value.is_null()) {
+        None => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| fail(CredentialToolError::Type(name))),
+    }
+}
+
+impl ToolHost for CredentialHost {
+    fn list<'a>(&'a self, scope: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
+        Box::pin(async move {
+            ToolListing {
+                tools: if Self::offered(scope) && self.lending.has_vault() {
+                    Self::specs()
+                } else {
+                    vec![]
+                },
+                unavailable: vec![],
+            }
+        })
+    }
+    fn call<'a>(
+        &'a self,
+        scope: &'a ToolScope,
+        request: ToolRequest,
+    ) -> BoxFuture<'a, Result<ToolOutput, ErrorReport>> {
+        Box::pin(async move {
+            self.run(scope, &request).await.map(|value| ToolOutput {
+                text: value.to_string(),
+                is_error: false,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn lend_terms_take_hours_uses_and_destinations() {
+        let destination = uuid::Uuid::new_v4().to_string();
+        let terms = lend_terms(&args(json!({
+            "credential": "deploy",
+            "recipient": "coder",
+            "destinations": [destination],
+            "hours": 2,
+            "max_uses": 3,
+            "business_case": "ship the fix",
+        })))
+        .unwrap();
+        assert_eq!(terms.lasts_secs, 7200);
+        assert_eq!(terms.max_uses, Some(3));
+        assert_eq!(terms.destinations, vec![destination]);
+    }
+
+    #[test]
+    fn lend_terms_refuse_what_the_vault_would_refuse_later() {
+        let base = json!({
+            "credential": "deploy",
+            "recipient": "coder",
+            "destinations": ["https://example.invalid"],
+            "hours": 1,
+            "business_case": "why",
+        });
+        for (key, bad) in [
+            ("hours", json!(0)),
+            ("hours", json!(MAX_HOURS + 1)),
+            ("hours", json!(-1)),
+            ("max_uses", json!(0)),
+            ("max_uses", json!(u64::from(u32::MAX) + 1)),
+            ("destinations", json!("https://example.invalid")),
+            ("destinations", json!([1])),
+        ] {
+            let mut call = base.clone();
+            call[key] = bad.clone();
+            assert!(lend_terms(&args(call)).is_err(), "{key} = {bad}");
+        }
+        let mut call = base.clone();
+        call.as_object_mut().unwrap().remove("hours");
+        assert!(lend_terms(&args(call)).is_err());
+        assert!(lend_terms(&args(base)).is_ok());
+    }
+
+    #[test]
+    fn specialists_are_not_offered_the_tools() {
+        let mut scope = ToolScope {
+            thread: uuid::Uuid::new_v4(),
+            workspace: None,
+            capabilities: [Capability::UseSecret].into(),
+            programs: vec![],
+            agent: Some("coder".into()),
+            ticket: None,
+        };
+        assert!(!CredentialHost::offered(&scope));
+        scope.capabilities.insert(Capability::ManageCredentials);
+        assert!(CredentialHost::offered(&scope));
+        // Outside an agent's conversation there is no lender to name.
+        scope.agent = None;
+        assert!(!CredentialHost::offered(&scope));
+        for spec in CredentialHost::specs() {
+            assert_eq!(spec.capabilities, [Capability::ManageCredentials].into());
+            assert!(serde_json::to_vec(&spec.parameters).unwrap().len() < 4096);
+        }
+    }
+}

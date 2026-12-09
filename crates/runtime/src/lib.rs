@@ -7,6 +7,7 @@ pub mod backends;
 pub mod client;
 pub mod connection;
 pub mod control;
+pub mod credential_tool;
 pub mod delegation_tool;
 pub mod doctor;
 pub mod error;

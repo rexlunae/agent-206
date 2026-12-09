@@ -1054,3 +1054,219 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         .unwrap()
         .unwrap();
 }
+
+/// A manager lends through its credential tools for the ticket it works
+/// on (AUTH-085, AUTH-090): only to agents of this gateway, never outside a
+/// ticket, and the lease ends when the ticket closes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_manager_lends_for_its_ticket_through_its_tools() {
+    use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
+    use a206_core::Capability;
+    use a206_runtime::{
+        credential_tool::{CredentialHost, LEASES, LEND, REVOKE},
+        tools::{ToolHost, ToolRequest, ToolScope},
+    };
+    use a206_vault::{
+        AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, Lease,
+        LeaseEnd, LeaseState,
+    };
+    use serde_json::{Value, json};
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = profile.path().to_owned();
+    let board = board(&root, workspace.path()).await;
+    let host = CredentialHost::new(board.gateway.lending());
+    let ticket = view(board.open(board.draft("Needs a deploy key")).await).ticket;
+    let scope = |capabilities: &[Capability], ticket: Option<Id>| ToolScope {
+        thread: Id::new_v4(),
+        workspace: None,
+        capabilities: capabilities.iter().copied().collect(),
+        programs: vec![],
+        agent: Some(board.agent.clone()),
+        ticket,
+    };
+    let manager = scope(&[Capability::ManageCredentials], Some(ticket.id));
+    // Without a vault there is nothing to lend, so nothing is offered.
+    assert!(host.list(&manager).await.tools.is_empty());
+
+    let serving = root.clone();
+    let broker = tokio::spawn(async move { a206_broker::serve(&serving).await });
+    let mut user = None;
+    for _ in 0..500 {
+        if broker.is_finished() {
+            broker.await.unwrap().unwrap();
+            panic!("the broker stopped before serving");
+        }
+        if let Ok(client) = Client::connect(&root, Role::User).await {
+            user = Some(client);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut user = user.expect("the broker never started");
+    user.call(BrokerRequest::Unlock {
+        password: WireSecret::new(nonce()),
+        totp: None,
+        create: true,
+    })
+    .await
+    .unwrap();
+    let origin = "https://api.example.test".to_owned();
+    let name = nonce();
+    user.call(BrokerRequest::PutCredential {
+        name: name.clone(),
+        meta: CredentialMeta {
+            label: nonce(),
+            kind: CredentialKind::ApiKey,
+            policy: AccessPolicy::Always,
+            description: None,
+            disabled: false,
+            destinations: vec![origin.clone()],
+        },
+        value: a206_broker::WireValue::Single(WireSecret::new(nonce())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let BrokerReply::AgentList { incarnation, .. } = user
+        .call(BrokerRequest::AgentList { name: name.clone() })
+        .await
+        .unwrap()
+    else {
+        panic!("no access list");
+    };
+    user.call(BrokerRequest::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let recipient = "coder".to_owned();
+    hire(&board.gateway, board.project, &recipient).await;
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    user.call(BrokerRequest::SetAgentList {
+        name: name.clone(),
+        incarnation,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            (board.agent.clone(), entry(AgentLevel::Lend)),
+            (recipient.clone(), entry(AgentLevel::Lease)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let BrokerReply::GatewayPairing { token } =
+        user.call(BrokerRequest::PairGateway).await.unwrap()
+    else {
+        panic!("no pairing");
+    };
+    assert_eq!(
+        send(
+            &board.gateway,
+            Command::PairBroker {
+                pairing: a206_core::BrokerPairing::new(token.expose().to_owned()),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+
+    // Offered to a manager, never to a specialist (RUN-025).
+    let offered: BTreeSet<String> = host
+        .list(&manager)
+        .await
+        .tools
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(offered, [LEND, LEASES, REVOKE].map(str::to_owned).into());
+    let coder = scope(&[Capability::UseSecret], Some(ticket.id));
+    assert!(host.list(&coder).await.tools.is_empty());
+
+    let call = async |scope: &ToolScope, name: &str, arguments: Value| {
+        host.call(
+            scope,
+            ToolRequest {
+                call: nonce(),
+                name: name.into(),
+                arguments: arguments.as_object().cloned().unwrap(),
+                approved: true,
+            },
+        )
+        .await
+        .map(|output| serde_json::from_str::<Value>(&output.text).unwrap())
+    };
+    let lend = |to: &str| {
+        json!({
+            "credential": name,
+            "recipient": to,
+            "destinations": [origin],
+            "hours": 2,
+            "business_case": "run the release checks",
+        })
+    };
+    // The grant is checked again on each call.
+    let refused = call(&coder, LEND, lend(&recipient)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    // A lease names one ticket, so a conversation working none lends nothing.
+    let refused = call(
+        &scope(&[Capability::ManageCredentials], None),
+        LEND,
+        lend(&recipient),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    // Only to agents of this gateway.
+    let refused = call(&manager, LEND, lend("stranger")).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotFound);
+
+    let lent = call(&manager, LEND, lend(&recipient)).await.unwrap();
+    let lease: Lease = serde_json::from_value(lent["lease"].clone()).unwrap();
+    assert_eq!(lease.lender, board.agent);
+    assert_eq!(lease.terms.ticket, ticket.id);
+    assert_eq!(lease.state, LeaseState::Live);
+    let listed = call(&manager, LEASES, json!({})).await.unwrap();
+    let listed: Vec<Lease> = serde_json::from_value(listed["leases"].clone()).unwrap();
+    assert_eq!(listed, vec![lease.clone()]);
+    call(&manager, REVOKE, json!({"lease": lease.id.to_string()}))
+        .await
+        .unwrap();
+    let state = async |user: &mut Client, id| -> LeaseState {
+        let BrokerReply::Leases(leases) = user.call(BrokerRequest::Leases).await.unwrap() else {
+            panic!("no leases");
+        };
+        leases.iter().find(|lease| lease.id == id).unwrap().state
+    };
+    assert!(matches!(
+        state(&mut user, lease.id).await,
+        LeaseState::Revoked {
+            by: LeaseEnd::Lender,
+            ..
+        }
+    ));
+
+    // Closing the ticket ends what was lent for it, and nothing more is.
+    let again = call(&manager, LEND, lend(&recipient)).await.unwrap();
+    let again: Lease = serde_json::from_value(again["lease"].clone()).unwrap();
+    let cancelled = board
+        .status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
+    assert!(matches!(
+        state(&mut user, again.id).await,
+        LeaseState::Revoked {
+            by: LeaseEnd::TicketClosed,
+            ..
+        }
+    ));
+    let refused = call(&manager, LEND, lend(&recipient)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+
+    user.call(BrokerRequest::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

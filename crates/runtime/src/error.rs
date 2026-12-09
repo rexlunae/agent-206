@@ -137,6 +137,7 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         crate::schedule_tool::ScheduleToolError,
         crate::plan_tool::PlanToolError,
         crate::status_tool::StatusError,
+        crate::credential_tool::CredentialToolError,
         crate::search_tool::SearchToolError,
         a206_extensions::abi::HostFailure,
         a206_mcp::McpError,

@@ -85,7 +85,7 @@ impl Function {
         }
     }
     /// The most an agent of this function may ever hold (AGT-010), fixed by
-    /// the application. Manage's ManageCredentials does not exist yet.
+    /// the application.
     pub fn ceiling(self) -> BTreeSet<Capability> {
         use Capability::*;
         let grants: &[Capability] = match self {
@@ -99,7 +99,13 @@ impl Function {
                 UseSecret,
                 SpawnAgent,
             ],
-            Self::Manage => &[ReadHarness, ReadWorkspace, GitRead, SpawnAgent],
+            Self::Manage => &[
+                ReadHarness,
+                ReadWorkspace,
+                GitRead,
+                SpawnAgent,
+                ManageCredentials,
+            ],
             function => {
                 return function.mode().map(Mode::ceiling).unwrap_or_default();
             }
@@ -320,6 +326,13 @@ mod tests {
         let manage = Function::Manage.ceiling();
         assert!(manage.contains(&Capability::SpawnAgent));
         assert!(!manage.contains(&Capability::WriteWorkspace));
+        // Only managers manage credentials (D-11).
+        assert!(manage.contains(&Capability::ManageCredentials));
+        for function in Function::ALL {
+            if function != Function::Manage {
+                assert!(!function.ceiling().contains(&Capability::ManageCredentials));
+            }
+        }
     }
 
     #[test]

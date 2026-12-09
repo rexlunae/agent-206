@@ -567,6 +567,101 @@ pub async fn end_ticket_leases(
 ) -> Result<(), ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// A broker that makes leases, or `BrokerTooOld`.
+#[cfg(unix)]
+async fn lease_client(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+) -> Result<a206_broker::Client, ProviderError> {
+    let client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::LEASE_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    Ok(client)
+}
+/// `lender` lends a credential on `terms` (AUTH-085); the lease made, live
+/// or waiting for the user's approval.
+#[cfg(unix)]
+pub async fn lend(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    lender: String,
+    terms: a206_vault::LeaseTerms,
+) -> Result<a206_vault::Lease, ProviderError> {
+    let mut client = lease_client(root, pairing).await?;
+    match client
+        .call(a206_broker::Request::Lend { lender, terms })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Lease(lease) => Ok(*lease),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn lend(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: String,
+    _: a206_vault::LeaseTerms,
+) -> Result<a206_vault::Lease, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
+/// The leases `agent` gave or received, as the vault lists them.
+#[cfg(unix)]
+pub async fn agent_leases(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: String,
+) -> Result<Vec<a206_vault::Lease>, ProviderError> {
+    let mut client = lease_client(root, pairing).await?;
+    match client
+        .call(a206_broker::Request::AgentLeases { agent })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Leases(leases) => Ok(leases),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn agent_leases(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: String,
+) -> Result<Vec<a206_vault::Lease>, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
+/// `lender` revokes a lease it gave (AUTH-088).
+#[cfg(unix)]
+pub async fn revoke_lease(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    lender: String,
+    id: uuid::Uuid,
+) -> Result<(), ProviderError> {
+    let mut client = lease_client(root, pairing).await?;
+    match client
+        .call(a206_broker::Request::RevokeLease {
+            id,
+            lender: Some(lender),
+        })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Ok => Ok(()),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn revoke_lease(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: String,
+    _: uuid::Uuid,
+) -> Result<(), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// The connection that first proved a pairing. The broker voids the pairing
 /// when it closes, so the gateway holds it for as long as it keeps the pairing.
 pub struct PairingAnchor {
