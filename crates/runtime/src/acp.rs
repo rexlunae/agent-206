@@ -15,6 +15,10 @@ use a206_core::{
 use agent_client_protocol::schema::{ProtocolVersion, v1::*};
 use agent_client_protocol::{Agent, ConnectTo, Stdio};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 /// The ACP connection failed or closed with an error.
@@ -26,6 +30,8 @@ pub struct AcpError(#[source] agent_client_protocol::Error);
 const POLL: Duration = Duration::from_millis(150);
 /// The most tool output one update carries to the editor.
 const MAX_OUTPUT: usize = 64 * 1024;
+/// The longest attachment name the gateway takes.
+const MAX_NAME: usize = 255;
 
 /// What the ACP agent needs of a gateway: its commands. `None` means the
 /// gateway could not be reached.
@@ -62,6 +68,10 @@ pub async fn serve_on<G: Gateway>(
     let for_prompt = session.clone();
     let for_cancel = session.clone();
     let cancel_gateway = gateway.clone();
+    // Set when the editor cancels the current prompt, which may not have
+    // reached the gateway yet.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel_prompt = cancelled.clone();
     Agent
         .builder()
         .name("Agent 206")
@@ -99,8 +109,19 @@ pub async fn serve_on<G: Gateway>(
                 let gateway = gateway.clone();
                 let session = for_prompt.clone();
                 let task = connection.clone();
+                cancelled.store(false, Ordering::SeqCst);
+                let cancelled = cancelled.clone();
                 connection.spawn(async move {
-                    match prompt(&gateway, thread, &session, request.prompt, &task).await {
+                    match prompt(
+                        &gateway,
+                        thread,
+                        &session,
+                        request.prompt,
+                        &task,
+                        &cancelled,
+                    )
+                    .await
+                    {
                         Ok(stop) => responder.respond(PromptResponse::new(stop)),
                         Err(error) => responder.respond_with_error(error),
                     }
@@ -111,10 +132,10 @@ pub async fn serve_on<G: Gateway>(
         .on_receive_notification(
             async move |request: CancelNotification, _connection| {
                 if request.session_id == for_cancel {
-                    cancel_gateway
-                        .call(Command::CancelRun { thread })
-                        .await
-                        .ok_or_else(Error::internal_error)?;
+                    cancel_prompt.store(true, Ordering::SeqCst);
+                    // Before the run is admitted there is nothing to stop
+                    // yet; the prompt keeps asking until there is.
+                    cancel_gateway.call(Command::CancelRun { thread }).await;
                 }
                 Ok(())
             },
@@ -134,6 +155,7 @@ async fn prompt<G: Gateway>(
     session: &SessionId,
     blocks: Vec<ContentBlock>,
     connection: &Connection,
+    cancelled: &AtomicBool,
 ) -> Result<StopReason, Error> {
     let (text, attachments, images) = message(gateway, blocks).await?;
     let (mut cursor, before) = match gateway.call(Command::Snapshot).await {
@@ -148,6 +170,11 @@ async fn prompt<G: Gateway>(
         _ => return Err(Error::internal_error().data("Gateway unavailable")),
     };
     let mut mirror = before;
+    // Cancelled while the message was being prepared: it is never sent.
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(StopReason::Cancelled);
+    }
+    let mut stopped = false;
     let sending = tokio::spawn({
         let gateway = gateway.clone();
         async move {
@@ -166,6 +193,11 @@ async fn prompt<G: Gateway>(
         tokio::select! {
             reply = &mut sending => break reply.ok().flatten(),
             () = tokio::time::sleep(POLL) => {
+                // A cancellation that arrived before the run was admitted
+                // found nothing to stop; stop it now.
+                if cancelled.load(Ordering::SeqCst) && !stopped {
+                    stopped = matches!(gateway.call(Command::CancelRun { thread }).await, Some(Reply::Ok));
+                }
                 let (changed, activity) = match gateway.call(Command::Events { after: cursor }).await {
                     Some(Reply::Events(events)) => {
                         if let Some(last) = events.last() {
@@ -276,7 +308,7 @@ fn ask<G: Gateway>(
     let asking = connection.clone();
     connection.spawn(async move {
         let call = ToolCallUpdate::new(
-            approval.call.clone(),
+            call_id(approval.message, &approval.call),
             ToolCallUpdateFields::new()
                 .title(approval.tool.clone())
                 .kind(kind(&approval.tool))
@@ -331,7 +363,7 @@ async fn message<G: Gateway>(
             ContentBlock::Resource(resource) => match resource.resource {
                 EmbeddedResourceResource::TextResourceContents(contents) => {
                     attachments.push(TextAttachment {
-                        name: contents.uri,
+                        name: name(&contents.uri, "attachment"),
                         text: contents.text,
                     })
                 }
@@ -343,10 +375,27 @@ async fn message<G: Gateway>(
                 if images.len() == a206_core::MAX_IMAGES {
                     return Err(Error::invalid_params().data("Too many images"));
                 }
+                // Refused here, as the gateway would refuse it: an image
+                // over the limit also cannot travel to the gateway at all.
+                let too_large = || {
+                    Error::invalid_params().data(format!(
+                        "Images can be at most {} MiB",
+                        a206_core::MAX_IMAGE_BYTES / (1024 * 1024)
+                    ))
+                };
+                if image.data.len() > a206_core::MAX_IMAGE_BYTES.div_ceil(3) * 4 + 4 {
+                    return Err(too_large());
+                }
                 let data = base64::engine::general_purpose::STANDARD
                     .decode(image.data.as_bytes())
                     .map_err(|_| Error::invalid_params().data("Image data is not base64"))?;
-                let name = image.uri.unwrap_or_else(|| "image".into());
+                if data.len() > a206_core::MAX_IMAGE_BYTES {
+                    return Err(too_large());
+                }
+                let name = image
+                    .uri
+                    .as_deref()
+                    .map_or_else(|| "image".to_owned(), |uri| name(uri, "image"));
                 match gateway.call(Command::StageImage { name, data }).await {
                     Some(Reply::Image(image)) => images.push(image),
                     Some(Reply::Error(error)) => {
@@ -408,9 +457,10 @@ impl Mirror {
             }
             for call in &message.tool_calls {
                 let status = status(&call.state);
-                match self.calls.insert(call.id.clone(), call.state) {
+                let id = call_id(message.id, &call.id);
+                match self.calls.insert(id.clone(), call.state) {
                     None => updates.push(SessionUpdate::ToolCall(
-                        ToolCall::new(call.id.clone(), call.tool.clone())
+                        ToolCall::new(id, call.tool.clone())
                             .kind(kind(&call.tool))
                             .status(status)
                             .raw_input(arguments(&call.arguments))
@@ -418,7 +468,7 @@ impl Mirror {
                     )),
                     Some(previous) if previous != call.state => {
                         updates.push(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                            call.id.clone(),
+                            id,
                             ToolCallUpdateFields::new()
                                 .status(status)
                                 .content(output(call)),
@@ -484,6 +534,33 @@ fn output(call: &a206_core::ToolCall) -> Vec<ToolCallContent> {
     vec![ToolCallContent::from(text)]
 }
 
+/// The editor's ID for a call: providers may reuse their call IDs in
+/// later rounds, and ACP needs one per call in the session.
+fn call_id(message: Id, call: &str) -> String {
+    format!("{message}/{call}")
+}
+
+/// A bounded attachment name from a resource's URI: its last path segment,
+/// as the app names a chosen file.
+fn name(uri: &str, fallback: &str) -> String {
+    let path = uri.split(['?', '#']).next().unwrap_or_default();
+    let last = path
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    let mut name = last.trim().to_owned();
+    if name.is_empty() || name.ends_with(':') {
+        return fallback.to_owned();
+    }
+    let mut end = name.len().min(MAX_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    name
+}
+
 fn arguments(text: &str) -> serde_json::Value {
     serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_owned()))
 }
@@ -533,6 +610,9 @@ mod tests {
     struct Scripted {
         state: Arc<Mutex<(Thread, u64, Vec<Event>)>>,
         decided: Arc<tokio::sync::Notify>,
+        /// Held closed, image staging waits for it.
+        staging: Option<Arc<tokio::sync::Notify>>,
+        staged: Arc<Mutex<usize>>,
         decisions: Arc<Mutex<Vec<(Id, String, ApprovalDecision)>>>,
         sent: Arc<Mutex<Vec<Command>>>,
     }
@@ -549,6 +629,8 @@ mod tests {
             Self {
                 state: Arc::new(Mutex::new((thread, 0, Vec::new()))),
                 decided: Arc::default(),
+                staging: None,
+                staged: Arc::default(),
                 decisions: Arc::default(),
                 sent: Arc::default(),
             }
@@ -638,12 +720,18 @@ mod tests {
                             .collect(),
                     ))
                 }
-                Command::StageImage { name, data } => Some(Reply::Image(ImageAttachment {
-                    name,
-                    media_type: a206_core::ImageType::sniff(&data)?,
-                    digest: "image-digest".into(),
-                    size: data.len() as u64,
-                })),
+                Command::StageImage { name, data } => {
+                    if let Some(gate) = &self.staging {
+                        gate.notified().await;
+                    }
+                    *self.staged.lock().unwrap() += 1;
+                    Some(Reply::Image(ImageAttachment {
+                        name,
+                        media_type: a206_core::ImageType::sniff(&data)?,
+                        digest: "image-digest".into(),
+                        size: data.len() as u64,
+                    }))
+                }
                 Command::ResolveApproval {
                     approval,
                     digest,
@@ -669,7 +757,6 @@ mod tests {
     /// Drive the scripted conversation from an editor that answers its
     /// permission request with `option`; returns what the editor was shown.
     async fn drive(gateway: Scripted, option: &'static str) -> (StopReason, Vec<SessionUpdate>) {
-        use base64::Engine as _;
         let (agent, editor) = agent_client_protocol::Channel::duplex();
         let thread = gateway.id();
         tokio::spawn(serve_on(gateway, thread, agent));
@@ -705,15 +792,12 @@ mod tests {
                     .send_request(NewSessionRequest::new("/"))
                     .block_task()
                     .await?;
-                // The smallest PNG signature is enough for the gateway's sniffing.
-                let png = base64::engine::general_purpose::STANDARD
-                    .encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
                 let response = connection
                     .send_request(PromptRequest::new(
                         session.session_id,
                         vec![
                             ContentBlock::from("List the files"),
-                            ContentBlock::Image(ImageContent::new(png, "image/png")),
+                            ContentBlock::Image(ImageContent::new(png(), "image/png")),
                             ContentBlock::Resource(EmbeddedResource::new(
                                 EmbeddedResourceResource::TextResourceContents(
                                     TextResourceContents::new("fn main() {}", "file:///main.rs"),
@@ -771,7 +855,8 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(started.tool_call_id.0.as_ref(), "call-1");
+        // Named per message, as providers may reuse call IDs across rounds.
+        assert!(started.tool_call_id.0.ends_with("/call-1"));
         assert_eq!(started.kind, ToolKind::Execute);
         assert_eq!(started.status, ToolCallStatus::Pending);
         let finished = shown
@@ -799,7 +884,7 @@ mod tests {
             panic!("expected a send");
         };
         assert_eq!(text, "List the files");
-        assert_eq!(attachments[0].name, "file:///main.rs");
+        assert_eq!(attachments[0].name, "main.rs");
         assert_eq!(attachments[0].text, "fn main() {}");
         assert_eq!(images.len(), 1);
     }
@@ -817,6 +902,82 @@ mod tests {
             u,
             SessionUpdate::ToolCallUpdate(update) if update.fields.status == Some(ToolCallStatus::Failed)
         )));
+    }
+
+    /// The smallest PNG signature is enough for the gateway's sniffing.
+    fn png() -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
+    }
+
+    #[tokio::test]
+    async fn a_prompt_cancelled_while_it_is_prepared_is_never_sent() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let gateway = Scripted {
+            staging: Some(gate.clone()),
+            ..Scripted::new()
+        };
+        let (agent, editor) = agent_client_protocol::Channel::duplex();
+        tokio::spawn(serve_on(gateway.clone(), gateway.id(), agent));
+        let staged = gateway.staged.clone();
+        let stop = agent_client_protocol::Client
+            .builder()
+            .connect_with(editor, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new("/"))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let reply = connection.send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![
+                        ContentBlock::from("Describe this"),
+                        ContentBlock::Image(ImageContent::new(png(), "image/png")),
+                    ],
+                ));
+                // Cancel while the image is still being staged.
+                tokio::time::sleep(POLL).await;
+                connection.send_notification(CancelNotification::new(session))?;
+                tokio::time::sleep(POLL).await;
+                gate.notify_one();
+                Ok(reply.block_task().await?.stop_reason)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::Cancelled);
+        assert_eq!(*staged.lock().unwrap(), 1);
+        assert!(gateway.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_images_are_refused_before_the_gateway() {
+        use base64::Engine as _;
+        let gateway = Scripted::new();
+        let huge =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; a206_core::MAX_IMAGE_BYTES + 1]);
+        let refused = message(
+            &gateway,
+            vec![ContentBlock::Image(ImageContent::new(huge, "image/png"))],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(*gateway.staged.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn attachments_are_named_by_their_file() {
+        let deep = format!("file:///{}/main%20file.rs?x=1#L3", "deep/".repeat(60));
+        assert!(deep.len() > MAX_NAME);
+        assert_eq!(name(&deep, "attachment"), "main%20file.rs");
+        assert_eq!(name("file:///", "attachment"), "attachment");
+        assert_eq!(name("untitled:", "attachment"), "attachment");
+        assert!(name(&format!("file:///{}", "é".repeat(300)), "x").len() <= MAX_NAME);
     }
 
     #[test]
