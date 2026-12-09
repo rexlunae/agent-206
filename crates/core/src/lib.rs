@@ -404,6 +404,11 @@ pub struct Settings {
     /// The vault credentials `git_push` sends to each forge, by origin.
     #[serde(default)]
     pub git_credentials: Vec<GitCredential>,
+    /// Conversations the user pinned to the top of the conversation list,
+    /// most recently pinned first. Every client shows the same pins; an id
+    /// whose conversation is gone is ignored.
+    #[serde(default)]
+    pub pinned_threads: Vec<Id>,
     pub prompts: Vec<ModePrompt>,
     pub theme_design: String,
     pub theme_palette: Option<String>,
@@ -424,6 +429,7 @@ impl Default for Settings {
             enabled_project_skills: Default::default(),
             program_directories: vec![],
             git_credentials: vec![],
+            pinned_threads: vec![],
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
@@ -829,6 +835,12 @@ pub struct Thread {
     /// The agent team this subagent coordinates or works for, if any.
     #[serde(default)]
     pub team: Option<Box<ThreadTeam>>,
+    /// The tools a helper's delegator named for its task (INV-011), when a
+    /// model started it. A tool outside this set that the user has not set
+    /// on this conversation is denied here and in every conversation it
+    /// delegates to, instead of taking its own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_tools: Option<BTreeSet<String>>,
 }
 /// One step of a conversation's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -910,6 +922,7 @@ impl Thread {
             plan: vec![],
             profile: None,
             team: None,
+            named_tools: None,
         }
     }
 }

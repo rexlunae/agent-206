@@ -1108,6 +1108,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pinned_conversation_leads_the_list_and_its_bar_offers_to_unpin_it() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id: Uuid::new_v4(),
+            label: "Local".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        let pinned = a206_core::Thread::new("Pinned plan".into(), a206_core::Mode::Chat);
+        let other = a206_core::Thread::new("Other chat".into(), a206_core::Mode::Chat);
+        snapshot.settings.pinned_threads = vec![pinned.id];
+        let (pinned_id, other_id) = (pinned.id, other.id);
+        snapshot.threads = vec![pinned, other];
+        let mut app = Live::app(&format!("/conversations/{pinned_id}"), snapshot.clone());
+        app.settle();
+        let html = app.html();
+        assert!(
+            html.contains("aria-label=\"Pinned conversations\""),
+            "{html}"
+        );
+        assert!(html.find("Pinned plan") < html.find("Other chat"), "{html}");
+        assert!(html.contains("aria-label=\"Unpin conversation\""), "{html}");
+        let mut app = Live::app(&format!("/conversations/{other_id}"), snapshot);
+        app.settle();
+        assert!(app.html().contains("aria-label=\"Pin conversation\""));
+    }
+
+    #[test]
     fn deep_links_wait_for_gateway_and_unknown_routes_offer_recovery() {
         let (dom, _) = app_at(&format!("/conversations/{}", Uuid::new_v4()));
         let html = dioxus_ssr::render(&dom);
@@ -1518,6 +1547,21 @@ pub(crate) mod tests {
                     .is_some_and(|own| own.ends_with(ending))
             });
             self.click_on(self.one(ending, found));
+        }
+        /// Open the selector named `label` and choose its option `value`.
+        pub(crate) fn choose(&mut self, label: &str, value: &str) {
+            let selector = self.found(|attributes| {
+                attributes.get("aria-label").is_some_and(|own| own == label)
+                    && attributes.contains_key("aria-expanded")
+            });
+            self.click_on(self.one(label, selector));
+            let option = self.found(|attributes| {
+                attributes
+                    .get("data-fc-value")
+                    .is_some_and(|own| own == value)
+                    && !attributes.contains_key("aria-expanded")
+            });
+            self.click_on(self.one(value, option));
         }
         /// Type `text` into the one field with `classes`.
         pub(crate) fn type_into(&mut self, classes: &str, text: &str) {

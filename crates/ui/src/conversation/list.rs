@@ -16,6 +16,8 @@ struct Listed {
     /// How many conversations it delegated.
     helpers: usize,
     status: Status,
+    /// Where it is among the pinned conversations, if the user pinned it.
+    pinned: Option<usize>,
 }
 
 /// What a conversation needs or is doing, most urgent first.
@@ -99,8 +101,44 @@ fn listed(snapshot: &Snapshot) -> Vec<Listed> {
                 .filter(|other| other.parent == Some(thread.id))
                 .count(),
             status: status(thread),
+            pinned: snapshot
+                .settings
+                .pinned_threads
+                .iter()
+                .position(|pinned| *pinned == thread.id),
         })
         .collect()
+}
+
+/// Pin conversation `id` to the top of the list, or unpin it, for every
+/// client of the gateway.
+pub(crate) fn toggle_pin(state: State, id: Uuid) {
+    let existing: std::collections::BTreeSet<Uuid> = state
+        .data
+        .peek()
+        .threads
+        .iter()
+        .map(|thread| thread.id)
+        .collect();
+    state.save_settings(|settings| toggled(&mut settings.pinned_threads, id, &existing));
+}
+
+/// `pins` with `id` pinned first, or taken out if it was pinned. Pins of
+/// conversations that no longer exist are dropped on the way.
+fn toggled(pins: &mut Vec<Uuid>, id: Uuid, existing: &std::collections::BTreeSet<Uuid>) {
+    let was_pinned = pins.contains(&id);
+    pins.retain(|pinned| *pinned != id && existing.contains(pinned));
+    if !was_pinned {
+        pins.insert(0, id);
+    }
+}
+
+/// The pinned rows of `rows` in the order they were pinned, then the rest.
+fn pinned_first(rows: Vec<Listed>) -> (Vec<Listed>, Vec<Listed>) {
+    let (mut pinned, rest): (Vec<Listed>, Vec<Listed>) =
+        rows.into_iter().partition(|row| row.pinned.is_some());
+    pinned.sort_by_key(|row| row.pinned);
+    (pinned, rest)
 }
 
 /// The rows to show: those whose title holds `query`, without delegated
@@ -108,7 +146,10 @@ fn listed(snapshot: &Snapshot) -> Vec<Listed> {
 fn matching(all: &[Listed], query: &str, delegated: bool) -> Vec<Listed> {
     let query = query.trim().to_lowercase();
     all.iter()
-        .filter(|row| delegated || !query.is_empty() || row.delegated_from.is_none())
+        // A pinned conversation is listed even if it was delegated.
+        .filter(|row| {
+            delegated || !query.is_empty() || row.delegated_from.is_none() || row.pinned.is_some()
+        })
         .filter(|row| row.title.to_lowercase().contains(&query))
         .cloned()
         .collect()
@@ -138,8 +179,10 @@ fn ConversationPane() -> Element {
     let rows = matching(&all, &query.read(), delegated());
     let hidden = all
         .iter()
-        .filter(|row| row.delegated_from.is_some())
+        .filter(|row| row.delegated_from.is_some() && row.pinned.is_none())
         .count();
+    let none_match = rows.is_empty();
+    let (pinned, rows) = pinned_first(rows);
     let open = match route {
         Route::Chat { id, .. } => Some(id),
         _ => None,
@@ -170,8 +213,19 @@ fn ConversationPane() -> Element {
             }
         },
         PaneBody {
-            if rows.is_empty() {
+            if none_match {
                 Text { tone: TextTone::Muted, if all.is_empty() { "No conversations yet. Start one with New chat." } else { "No conversation matches this title." } }
+            }
+            if !pinned.is_empty() {
+                Stack { gap: StackGap::S1,
+                    Text { tag: HtmlTag::H2, utilities: vec![Utility::Overline], "Pinned" }
+                    List { dense: true, aria_label: "Pinned conversations",
+                        for row in pinned {
+                            ConversationRow { key: "{row.id}", current: open == Some(row.id), row }
+                        }
+                    }
+                    if !rows.is_empty() { Text { tag: HtmlTag::H2, utilities: vec![Utility::Overline], "All conversations" } }
+                }
             }
             List { dense: true,
                 for row in rows {
@@ -188,6 +242,9 @@ fn ConversationRow(row: Listed, current: bool) -> Element {
     let mut said = row.status.word().to_owned();
     if let Some(parent) = &row.delegated_from {
         said.push_str(&format!(", delegated by {parent}"));
+    }
+    if row.pinned.is_some() {
+        said.push_str(", pinned");
     }
     match row.helpers {
         0 => {}
@@ -258,6 +315,38 @@ mod tests {
         // A title typed in full finds a delegated conversation without the toggle.
         assert_eq!(titles("  CHANGELOG ", false), ["Check the changelog"]);
         assert!(titles("no such title", true).is_empty());
+    }
+
+    #[test]
+    fn pinned_conversations_come_first_in_the_order_they_were_pinned() {
+        let parent = Thread::new("Plan the release".to_string(), Mode::Chat);
+        let mut child = Thread::new("Check the changelog".to_string(), Mode::Chat);
+        child.parent = Some(parent.id);
+        let other = Thread::new("Lunch".to_string(), Mode::Chat);
+        let mut snapshot = crate::empty_snapshot();
+        // The delegated one was pinned last, so it is first; a pin whose
+        // conversation is gone is ignored.
+        snapshot.settings.pinned_threads = vec![child.id, Uuid::new_v4(), parent.id];
+        snapshot.threads = vec![parent, child, other];
+        let all = listed(&snapshot);
+        let (pinned, rest) = pinned_first(matching(&all, "", false));
+        let titles = |rows: &[Listed]| rows.iter().map(|row| row.title.clone()).collect::<Vec<_>>();
+        // Pinned, a delegated conversation is listed without the toggle.
+        assert_eq!(titles(&pinned), ["Check the changelog", "Plan the release"]);
+        assert_eq!(titles(&rest), ["Lunch"]);
+        // Its row says it is pinned.
+        assert!(rendered(pinned).contains(", pinned"));
+    }
+
+    #[test]
+    fn pinning_puts_a_conversation_first_and_unpinning_takes_it_out() {
+        let (a, b, gone) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let existing = [a, b].into_iter().collect();
+        let mut pins = vec![gone, a];
+        toggled(&mut pins, b, &existing);
+        assert_eq!(pins, [b, a], "pinned first, and the missing one dropped");
+        toggled(&mut pins, a, &existing);
+        assert_eq!(pins, [b]);
     }
 
     #[test]

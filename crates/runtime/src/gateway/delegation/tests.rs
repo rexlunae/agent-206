@@ -182,3 +182,45 @@ async fn waiting_follows_a_run_the_subagent_tools_did_not_start() {
     assert!(status.get("waited_seconds").is_none());
     assert!(started.elapsed() < Duration::from_secs(4));
 }
+
+#[tokio::test]
+async fn a_subagent_gets_only_the_tools_its_delegator_named() {
+    let state = tempfile::tempdir().unwrap();
+    let g = Gateway::open(state.path()).unwrap();
+    let (parent, child) = family(&g).await;
+    {
+        let mut store = g.lock().unwrap();
+        let caller = store.thread_mut(parent).unwrap();
+        for (tool, permission) in [
+            ("read_file", ToolPermission::Allow),
+            ("write_file", ToolPermission::Ask),
+            ("run_command", ToolPermission::Allow),
+            (crate::delegation_tool::SPAWN, ToolPermission::Allow),
+        ] {
+            caller.tool_permissions.insert(tool.into(), permission);
+        }
+    }
+    let named: BTreeSet<String> = ["read_file", "write_file", "search_web"]
+        .map(String::from)
+        .into();
+    let summary = g
+        .delegator()
+        .inherit(parent, child, named.clone(), &crate::delegation_tool::ALL)
+        .unwrap();
+    assert_eq!(summary.tools.as_ref(), Some(&named));
+    let store = g.lock().unwrap();
+    let thread = store.thread(child).unwrap();
+    // Named tools keep the caller's setting (or none, so its default); the
+    // caller's other settings are not copied; the subagent tools are denied.
+    let mut expected: BTreeMap<String, ToolPermission> = [
+        ("read_file", ToolPermission::Allow),
+        ("write_file", ToolPermission::Ask),
+    ]
+    .map(|(tool, permission)| (tool.to_owned(), permission))
+    .into();
+    for tool in crate::delegation_tool::ALL {
+        expected.insert(tool.to_owned(), ToolPermission::Deny);
+    }
+    assert_eq!(thread.tool_permissions, expected);
+    assert_eq!(thread.named_tools.as_ref(), Some(&named));
+}
