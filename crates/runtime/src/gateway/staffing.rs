@@ -13,9 +13,14 @@ use a206_core::{
 };
 
 /// Refuse a run of an agent's conversation, or of a helper under one,
-/// unless the agent is staffed on the conversation's project (AGT-031).
-/// Other conversations pass.
-pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
+/// unless the agent is staffed on the conversation's project (AGT-031) and
+/// not disabled (AGT-007), as its definition in `agents` says now. Other
+/// conversations pass.
+pub(super) fn check_staffed(
+    state: &Snapshot,
+    thread: &Thread,
+    agents: &std::path::Path,
+) -> Result<()> {
     // The conversation and each ancestor, so a helper stops with its agent.
     let mut current = Some(thread);
     let mut depth = 0;
@@ -35,6 +40,11 @@ pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
                 GatewayError::Denied(
                     "this agent is no longer staffed on the conversation's project",
                 ),
+            )?;
+            let definition: Agent = crate::agents::find(agents, &agent.id)?;
+            check(
+                !definition.definition.disabled,
+                GatewayError::Denied("this conversation's agent is disabled"),
             )?;
         }
         depth += 1;
