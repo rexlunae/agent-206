@@ -2162,6 +2162,9 @@ impl Gateway {
                 draft,
                 expected_digest,
             } => {
+                if expected_digest.is_none() {
+                    self.check_reused_agent_id(&draft.id).await?;
+                }
                 self.save_agent(draft, expected_digest)?;
                 Ok(Reply::Ok)
             }
@@ -2169,10 +2172,6 @@ impl Gateway {
                 id,
                 expected_digest,
             } => {
-                self.check_agent_deletable(&id, &expected_digest)?;
-                // Scrub the vault first: if this fails the agent stays, with
-                // its access, and the user can retry once the vault is open.
-                self.forget_agent_credentials(&id).await?;
                 self.delete_agent(id, expected_digest)?;
                 Ok(Reply::Ok)
             }

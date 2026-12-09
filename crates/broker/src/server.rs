@@ -452,9 +452,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
             | Request::SshAgent(_)
-            | Request::AgentUse { .. },
-        )
-        | (Role::Gateway | Role::User, Request::ForgetAgent { .. }) => {}
+            | Request::AgentUse { .. }
+            | Request::AgentNamed { .. },
+        ) => {}
         (Role::Gateway, _)
         | (
             Role::User,
@@ -466,7 +466,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
             | Request::SshAgent(_)
-            | Request::AgentUse { .. },
+            | Request::AgentUse { .. }
+            | Request::AgentNamed { .. },
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -827,6 +828,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         }
         Request::AgentUse {
             credential,
+            destination,
             on_behalf,
         } => {
             if session.version < crate::proto::AGENT_USE_VERSION {
@@ -834,18 +836,30 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             let (vault, _) = paired(shared, session)?;
             agent_use(&vault, session, &credential, Some(&on_behalf))?;
+            // The session the gateway sends through must still go where the
+            // user bound the credential.
+            vault
+                .check_destination(&credential, &destination)
+                .map_err(vault_error)?;
             ok()
+        }
+        Request::AgentNamed { agent } => {
+            if session.version < crate::proto::AGENT_USE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let (vault, _) = paired(shared, session)?;
+            Ok(Outcome::Reply(Reply::AgentNamed(
+                vault.agent_named(&agent).map_err(vault_error)?,
+            )))
         }
         Request::ForgetAgent { agent } => {
             if session.version < crate::proto::AGENT_USE_VERSION {
                 return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
             }
-            // The gateway must hold the current pairing; the user needs no
-            // step-up, since this only takes access away.
-            let mut vault = match session.role {
-                Some(Role::Gateway) => paired(shared, session)?.0,
-                _ => shared.vault(),
-            };
+            // It changes what the user granted, so it needs the user's
+            // step-up, like any access list change.
+            let mut vault = shared.vault();
+            require_step_up(session, vault.generation())?;
             let lists = vault.forget_agent(&agent).map_err(vault_error)?;
             tracing::info!(
                 agent = agent.as_str(),

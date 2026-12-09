@@ -216,15 +216,37 @@ pub fn save(
     Ok(agent)
 }
 
+/// The marker left beside a deleted agent's file: `<id>.retired`.
+const RETIRED: &str = "retired";
+
 /// Delete agent `id`, only when its file is still the version the user
-/// reviewed. Agents hold no tickets yet, so nothing else is checked.
+/// reviewed. The id is marked retired first, so an agent created later with
+/// it is checked against the vault before it starts ([`retired`]).
 pub fn delete(dir: &Path, id: &str, expected_digest: &str) -> Result<(), AgentError> {
+    match agent_profiles::source(dir, id, MAX_FILE)? {
+        Some(source) if source.digest == expected_digest => {}
+        _ => return Err(ProfileError::Conflict.into()),
+    }
+    agent_profiles::set_mark(dir, id, RETIRED, true)?;
     Ok(agent_profiles::remove_file(
         dir,
         id,
         expected_digest,
         MAX_FILE,
     )?)
+}
+
+/// Whether an agent with id `id` was deleted and no agent has been created
+/// with it since. The vault may still name a deleted agent: the user's
+/// access lists and leases are the user's to change, so deleting an agent
+/// does not touch them.
+pub fn retired(dir: &Path, id: &str) -> Result<bool, AgentError> {
+    Ok(agent_profiles::marked(dir, id, RETIRED)?)
+}
+
+/// Clear `id`'s retired mark, once an agent has been created with it.
+pub fn unretire(dir: &Path, id: &str) -> Result<(), AgentError> {
+    Ok(agent_profiles::set_mark(dir, id, RETIRED, false)?)
 }
 
 /// `names` checked as `field`: at most `limit`, none repeated, each passing

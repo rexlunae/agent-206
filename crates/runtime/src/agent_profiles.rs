@@ -461,6 +461,61 @@ pub(crate) fn remove_file(
     sync_directory(&directory)
 }
 
+/// Whether the empty marker file `<id>.<suffix>` is in a protected gateway
+/// directory.
+pub(crate) fn marked(dir: &Path, id: &str, suffix: &str) -> Result<bool, ProfileError> {
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    match std::fs::symlink_metadata(dir.join(format!("{id}.{suffix}"))) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ProfileError::Directory {
+            path: dir.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Create (`present`) or remove the empty marker file `<id>.<suffix>` in a
+/// protected gateway directory, durably. Either is a no-op when the marker
+/// already is that way.
+pub(crate) fn set_mark(
+    dir: &Path,
+    id: &str,
+    suffix: &str,
+    present: bool,
+) -> Result<(), ProfileError> {
+    let _writer = WRITE_LOCK
+        .lock()
+        .map_err(|_| ProfileError::WriterPoisoned)?;
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    let directory = open_write_dir(dir)?;
+    let name = format!("{id}.{suffix}");
+    let changed = if present {
+        let mut options = cap_std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        match directory.open_with(&name, &options) {
+            Ok(file) => file.sync_all().map(|()| true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    } else {
+        match directory.remove_file(&name) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+    .map_err(ProfileError::Write)?;
+    if changed {
+        sync_directory(&directory)?;
+    }
+    Ok(())
+}
+
 struct StagedFile<'a> {
     directory: &'a cap_std::fs::Dir,
     name: String,

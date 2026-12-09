@@ -120,6 +120,11 @@ pub enum VaultAction {
         #[arg(value_enum)]
         change: AgentChange,
     },
+    /// Take a deleted agent off every credential's access list (needs
+    /// step-up), so an agent created with its ID starts without its access.
+    ForgetAgent {
+        agent: String,
+    },
     /// Print a credential's value after step-up authentication.
     Reveal {
         name: String,
@@ -773,6 +778,16 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                     })
                     .await?;
                 println!("Access list updated");
+            }
+            VaultAction::ForgetAgent { agent } => {
+                if client.version() < a206_broker::AGENT_USE_VERSION {
+                    bail!(
+                        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+                    );
+                }
+                step_up(&mut client).await?;
+                client.call(Request::ForgetAgent { agent }).await?;
+                println!("Agent taken off every access list");
             }
             VaultAction::Reveal { name } => {
                 step_up(&mut client).await?;

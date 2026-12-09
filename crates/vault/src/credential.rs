@@ -159,8 +159,7 @@ impl Vault {
 
     /// Take `agent` off every credential's access list, in one write, because
     /// the agent was deleted: an agent created later with the same id starts
-    /// with no access (AUTH-080). Only narrows access, so it needs no
-    /// step-up. Returns how many lists named it.
+    /// with no access (AUTH-080). Returns how many lists named it.
     pub fn forget_agent(&mut self, agent: &str) -> Result<usize, Error> {
         let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
         for (name, _) in self.credentials()? {
@@ -189,6 +188,31 @@ impl Vault {
             })?;
         }
         Ok(count)
+    }
+
+    /// Whether any credential's access list names `agent`, enabled or not.
+    pub fn agent_named(&self, agent: &str) -> Result<bool, Error> {
+        for (name, _) in self.credentials()? {
+            if self.agent_list(&name)?.contains_key(agent) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Refuse unless credential `name` is bound to `origin`, for a use
+    /// through a session the gateway holds, whose value the broker already
+    /// gave out when the session opened.
+    pub fn check_destination(&self, name: &str, origin: &str) -> Result<(), Error> {
+        if !self
+            .credential(name)?
+            .destinations
+            .iter()
+            .any(|d| d == origin)
+        {
+            return Err(crate::Denial::DestinationNotBound.into());
+        }
+        Ok(())
     }
 
     /// Whether `agent` may have the broker use credential `name` in its work
@@ -692,8 +716,12 @@ mod tests {
             }
             vault.set_agent_list(name, &list).unwrap();
         }
+        assert!(vault.agent_named("gone").unwrap());
+        assert!(!vault.agent_named(&random()).unwrap());
         assert_eq!(vault.forget_agent("gone").unwrap(), 3);
         assert_eq!(vault.forget_agent("gone").unwrap(), 0);
+        assert!(!vault.agent_named("gone").unwrap());
+        assert!(vault.agent_named("kept").unwrap());
         vault.lock();
         vault.unlock(&password).unwrap();
         assert!(vault.agent_list(&names[0]).unwrap().is_empty());
@@ -943,12 +971,17 @@ mod tests {
             send(&vault, &origin),
             Err(Error::Denied(Denial::DestinationNotBound))
         ));
+        assert!(matches!(
+            vault.check_destination(&name, &origin),
+            Err(Error::Denied(Denial::DestinationNotBound))
+        ));
         held.destinations = vec![origin.clone()];
         vault
             .update_credential(&name, |m| *m = held.clone())
             .unwrap();
         // Agent access stays off: this path never hands the value to an agent.
         assert_eq!(send(&vault, &origin).unwrap(), value);
+        vault.check_destination(&name, &origin).unwrap();
         for other in [
             format!("{origin}:8443"),
             origin.replace("https", "http"),

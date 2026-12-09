@@ -512,10 +512,16 @@ pub enum Request {
     Reveal {
         name: String,
     },
-    /// Gateway or user role, version 26: take a deleted agent off every
+    /// User role, version 26, after step-up: take a deleted agent off every
     /// credential's access list, so an agent created later with its id
-    /// starts with no access. Only narrows access. Answered `Ok`.
+    /// starts with no access. Answered `Ok`.
     ForgetAgent {
+        agent: String,
+    },
+    /// Gateway role, version 26: whether any credential's access list names
+    /// `agent`, asked before an agent is created with a deleted agent's id.
+    /// Answered `AgentNamed`.
+    AgentNamed {
         agent: String,
     },
     /// Gateway role, version 26: check and record an agent's use of a
@@ -524,6 +530,9 @@ pub enum Request {
     /// `Denied` with the reason.
     AgentUse {
         credential: String,
+        /// The origin the session sends to, which the credential must be
+        /// bound to, as for a `Provider` call.
+        destination: String,
         on_behalf: UseFor,
     },
     /// Mint the gateway pairing for this unlock (user role, step-up). It
@@ -604,6 +613,7 @@ impl std::fmt::Debug for Request {
             Self::Reveal { .. } => "Reveal",
             Self::ForgetAgent { .. } => "ForgetAgent",
             Self::AgentUse { .. } => "AgentUse",
+            Self::AgentNamed { .. } => "AgentNamed",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
             Self::Provider(_) => "Provider",
@@ -832,6 +842,8 @@ pub enum Reply {
     GatewayPairing {
         token: WireSecret,
     },
+    /// Whether any access list names the agent asked about, since version 26.
+    AgentNamed(bool),
     Provider {
         status: u16,
         #[serde(with = "serde_bytes")]
