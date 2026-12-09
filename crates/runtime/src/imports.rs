@@ -35,6 +35,24 @@ fn protect(
     exposure: Exposure,
     settings: &Settings,
 ) -> Result<Preview, ReaderError> {
+    // Personality text is the user's own writing, shown only in the terminal
+    // that offers it. A shared review leaves it out, and so does a terminal
+    // preview when it holds a credential, rather than refusing the whole
+    // preview below; either way it is reported as not imported.
+    if let Some(personality) = &preview.personality
+        && (matches!(exposure, Exposure::SettingsReview)
+            || a206_leak_scan::redact(&personality.text).is_some())
+    {
+        preview.personality = None;
+        if !preview
+            .unsupported
+            .contains(&a206_import::Unsupported::WorkspaceInstructions)
+        {
+            preview
+                .unsupported
+                .push(a206_import::Unsupported::WorkspaceInstructions);
+        }
+    }
     if matches!(exposure, Exposure::SettingsReview) {
         let presets = settings.provider_presets.all();
         for (index, provider) in preview.providers.iter_mut().enumerate() {
@@ -393,6 +411,7 @@ mod tests {
             messengers: vec![],
             inactive: vec![],
             unsupported: vec![],
+            personality: None,
         };
         let mut output = Vec::new();
         send_result(&mut output, id, Ok(preview)).await.unwrap();
@@ -403,6 +422,44 @@ mod tests {
         assert_eq!(failure.correlation, Some(id));
         assert!(failure.message.contains("frame exceeds"));
     }
+    #[test]
+    fn personality_text_stays_in_the_terminal_and_never_carries_a_credential() {
+        let text = uuid::Uuid::new_v4().to_string();
+        let with = |text: String| Preview {
+            version: a206_import::PREVIEW_VERSION,
+            tool: a206_import::Tool::RustyClaw,
+            source: PathBuf::from("/source"),
+            config_sha256: None,
+            vault: None,
+            providers: vec![],
+            messengers: vec![],
+            inactive: vec![],
+            unsupported: vec![],
+            personality: Some(a206_import::PersonalityImport {
+                files: vec![PathBuf::from("/source/workspace/SOUL.md")],
+                text,
+            }),
+        };
+        let settings = Settings::default();
+        let shown = protect(with(text.clone()), Exposure::Terminal, &settings).unwrap();
+        assert_eq!(shown.personality.unwrap().text, text);
+        assert!(shown.unsupported.is_empty());
+        let left_out = |preview: Preview| {
+            assert!(preview.personality.is_none());
+            assert_eq!(
+                preview.unsupported,
+                [a206_import::Unsupported::WorkspaceInstructions]
+            );
+        };
+        left_out(protect(with(text.clone()), Exposure::SettingsReview, &settings).unwrap());
+        let key = format!(
+            "{text} sk-ant-{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        left_out(protect(with(key), Exposure::Terminal, &settings).unwrap());
+    }
+
     #[test]
     fn target_snapshot_does_not_forward_private_configuration() {
         let private = uuid::Uuid::new_v4().to_string();

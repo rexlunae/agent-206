@@ -5,7 +5,7 @@ use crate::{
     error::ErrorNotice,
     forms::PageSection,
     fresh::{unexpected, use_fresh},
-    tickets::{TicketGroup, party_name, plain, waiting_text},
+    tickets::{TicketGroup, asked, party_name, waiting_text},
 };
 use a206_core::{AgentQueue, Command, ErrorReport, Reply, tickets::AgentBlock};
 use fc_dioxus::prelude::*;
@@ -42,21 +42,16 @@ pub(super) fn Queue(agent: String) -> Element {
     let now = crate::catalogs::now();
     let shown = queue.value.read().clone();
     let names = agents.value.read().clone();
+    let agents_known = names.clone();
     let with = move |tickets: &[a206_core::tickets::TicketSummary],
                      say: fn(&a206_core::tickets::TicketSummary) -> &a206_core::tickets::Party,
                      prefix: &str| {
-        tickets
-            .iter()
-            .map(|ticket| {
-                (
-                    ticket.clone(),
-                    Some(format!(
-                        "{prefix} {}",
-                        party_name(say(ticket), names.as_ref())
-                    )),
-                )
-            })
-            .collect::<Vec<_>>()
+        asked(tickets, agents_known.as_ref(), |ticket| {
+            Some(format!(
+                "{prefix} {}",
+                party_name(say(ticket), agents_known.as_ref())
+            ))
+        })
     };
     rsx! { PageSection { title: "Queue",
         note: match &shown {
@@ -76,13 +71,13 @@ pub(super) fn Queue(agent: String) -> Element {
                     body: rsx! { "Tickets assigned to this agent, and tickets it reviews, show here." } }
             },
             Some(q) => rsx! {
-                TicketGroup { title: "Active", rows: plain(&q.active), now }
-                TicketGroup { title: "Ready", rows: plain(&q.ready), now, ordered: true }
+                TicketGroup { title: "Active", rows: asked(&q.active, names.as_ref(), |_| None), now }
+                TicketGroup { title: "Ready", rows: asked(&q.ready, names.as_ref(), |_| None), now, ordered: true }
                 TicketGroup { title: "Waiting", now,
-                    rows: q.waiting.iter().map(|w| (w.ticket.clone(), Some(held_up(w.on.as_ref(), w.blocked)))).collect::<Vec<_>>() }
+                    rows: q.waiting.iter().flat_map(|w| asked(std::slice::from_ref(&w.ticket), names.as_ref(), |_| Some(held_up(w.on.as_ref(), w.blocked)))).collect::<Vec<_>>() }
                 TicketGroup { title: "In review", rows: with(&q.in_review, |t| &t.assignee, "Reviewer:"), now }
                 TicketGroup { title: "Reviewing", rows: with(&q.reviewing, |t| &t.owner, "For"), now }
-                TicketGroup { title: "Recently closed", rows: plain(&q.recently_closed), now }
+                TicketGroup { title: "Recently closed", rows: asked(&q.recently_closed, names.as_ref(), |_| None), now }
             },
         }
     } }

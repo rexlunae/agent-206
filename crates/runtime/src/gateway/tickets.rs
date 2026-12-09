@@ -15,12 +15,12 @@ use crate::{
 use a206_core::{
     Id,
     tickets::{
-        Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, Link, MAX_AGENT_ID,
-        MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON, MAX_DEPTH,
-        MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON, MAX_TITLE,
-        Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft,
-        TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage,
-        TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
+        Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link,
+        MAX_AGENT_ID, MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON,
+        MAX_DEPTH, MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON,
+        MAX_TITLE, Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange,
+        TicketDraft, TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind,
+        TicketPage, TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
         WaitingTicket, key_prefix,
     },
 };
@@ -236,6 +236,12 @@ impl Gateway {
             depends_on: draft.depends_on,
             links: draft.links,
             conversations: BTreeMap::new(),
+            last_held: Some(LastHeld {
+                from: None,
+                to: draft.owner.clone(),
+                how: Arrival::Opened,
+                at,
+            }),
             opened_at: at,
             status_since: at,
             revision: 1,
@@ -261,6 +267,7 @@ impl Gateway {
             ticket,
             number,
             new: true,
+            closure: None,
         };
         store.persist_tickets(std::slice::from_ref(&write))?;
         view(&store, write.ticket)
@@ -279,7 +286,7 @@ impl Gateway {
             let unconfirmed = {
                 let store = self.lock()?;
                 let ticket = stored(&store, id)?.ticket;
-                !ticket.status.is_open() && !store.ticket_leases_ended(id, ticket.status_since)?
+                !ticket.status.is_open() && !store.ticket_closure_confirmed(id)?
             };
             if unconfirmed {
                 // Ending them when it closed failed: a lease lent before
@@ -289,18 +296,13 @@ impl Gateway {
             }
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
-        if reopening && view.ticket.status.is_open() {
-            self.lock()?.clear_ticket_leases_ended(id)?;
-        }
-        if closed {
+        if let Some(closure) = closed {
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
             // credential use, so its leases cannot be spent; they end at
             // their own time limit, or before the ticket reopens.
             match self.try_end_ticket_leases(id).await {
-                Ok(()) => self
-                    .lock()?
-                    .set_ticket_leases_ended(id, view.ticket.status_since)?,
+                Ok(()) => self.lock()?.confirm_ticket_closure(id, closure)?,
                 Err(error) => {
                     crate::error::handle("end_ticket_leases", &error);
                 }
@@ -321,13 +323,13 @@ impl Gateway {
         Ok(())
     }
 
-    /// Write a change and say whether it closed the ticket.
+    /// Write a change; when it closed the ticket, the closure it began.
     fn write_ticket_change(
         &self,
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
-    ) -> Result<(TicketView, bool)> {
+    ) -> Result<(TicketView, Option<Id>)> {
         let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -370,7 +372,7 @@ impl Gateway {
                     });
                     next.owner = to.clone();
                 }
-                hold(&mut next, to, Arrival::Assigned, None, &mut events);
+                hold(&mut next, to, Arrival::Assigned, None, at, &mut events);
                 // The user answered by reassigning: it no longer waits on them.
                 if next.waiting == Some(WaitingOn::User) {
                     ready(&tickets, &mut next, at, &mut events);
@@ -446,11 +448,15 @@ impl Gateway {
             .checked_add(1)
             .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
         let first = store.last_ticket_entry(id)? + 1;
+        // Each closure is told apart, so a late confirmation from an
+        // earlier one cannot vouch for this one.
+        let closure = (ticket.status.is_open() && !next.status.is_open()).then(Id::new_v4);
         let mut writes = vec![TicketWrite {
             entries: entries(first, at, &by, events),
             ticket: next.clone(),
             number,
             new: false,
+            closure,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
         // to Ready when it closes, and Ready tickets that depend on it wait
@@ -460,9 +466,8 @@ impl Gateway {
         if ticket.status.is_open() != next.status.is_open() {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
-        let closed = ticket.status.is_open() && !next.status.is_open();
         store.persist_tickets(&writes)?;
-        Ok((view(&store, next)?, closed))
+        Ok((view(&store, next)?, closure))
     }
 }
 
@@ -735,7 +740,7 @@ fn move_status(
                 matches!(from, Ready | Waiting),
                 GatewayError::Conflict("only a Ready or Waiting ticket moves to the Backlog"),
             )?;
-            resume_owner(next, events);
+            resume_owner(next, at, events);
             set_status(next, Backlog, None, None, at, events);
         }
         StatusChange::Ready => {
@@ -775,7 +780,7 @@ fn move_status(
             let user = on == WaitingOn::User;
             set_status(next, Waiting, Some(on), None, at, events);
             if user {
-                hold(next, Party::User, Arrival::AskedUser, None, events);
+                hold(next, Party::User, Arrival::AskedUser, None, at, events);
             }
         }
         StatusChange::Done => {
@@ -811,7 +816,7 @@ fn move_status(
 /// Move to Ready, or to Waiting on the dependencies still open; a ticket that
 /// waited on the user goes back to its owner.
 fn ready(tickets: &Map, next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
-    resume_owner(next, events);
+    resume_owner(next, at, events);
     let open_deps = open_among(tickets, &next.depends_on);
     if open_deps.is_empty() {
         set_status(next, TicketStatus::Ready, None, None, at, events);
@@ -824,10 +829,10 @@ fn ready(tickets: &Map, next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent
 }
 
 /// A ticket the user was asked about returns to its owner.
-fn resume_owner(next: &mut Ticket, events: &mut Vec<TicketEvent>) {
+fn resume_owner(next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
     if next.assignee != next.owner {
         let owner = next.owner.clone();
-        hold(next, owner, Arrival::Resumed, None, events);
+        hold(next, owner, Arrival::Resumed, None, at, events);
     }
 }
 
@@ -836,10 +841,16 @@ fn hold(
     to: Party,
     how: Arrival,
     note: Option<String>,
+    at: u64,
     events: &mut Vec<TicketEvent>,
 ) {
     if next.assignee != to {
-        next.assignee = to.clone();
+        next.last_held = Some(LastHeld {
+            from: Some(std::mem::replace(&mut next.assignee, to.clone())),
+            to: to.clone(),
+            how,
+            at,
+        });
         events.push(TicketEvent::Held { to, how, note });
     }
 }
@@ -905,6 +916,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             ticket: next,
             number: stored.number,
             new: false,
+            closure: None,
         });
     }
     Ok(writes)

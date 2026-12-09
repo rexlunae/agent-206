@@ -1,9 +1,10 @@
 //! A project's tickets on the Work board: grouped by status (TKT-090), and
-//! in motion, by who holds each one now (TKT-094). Both read one list,
-//! read again whenever the gateway records a change.
+//! in motion, by who holds each one now and how it last changed hands
+//! (TKT-094). Each reads its own pages, read again whenever the gateway
+//! records a change.
 use super::{
-    TicketGroup, decode_page, new::NewTicketDialog, party_mid, party_name, party_value,
-    waiting_text,
+    TicketGroup, decode_page, last_handoff, new::NewTicketDialog, party_mid, party_name,
+    party_value, waiting_text,
 };
 use crate::{
     agent_files::Toggle,
@@ -210,15 +211,15 @@ fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
         for holder in shown {
             TicketGroup { key: "{party_value(holder)}", title: party_name(holder, names.as_ref()), now,
                 rows: moving.iter().filter(|t| &t.assignee == holder)
-                    .map(|t| (t.clone(), Some(motion_detail(t, names.as_ref())))).collect::<Vec<_>>() }
+                    .map(|t| (t.clone(), Some(motion_detail(t, now, names.as_ref())))).collect::<Vec<_>>() }
         }
         Older { tickets, pages }
     } }
 }
 
 /// Beside a ticket in motion: whose it is, when another holds it for them,
-/// and what it waits on.
-fn motion_detail(ticket: &TicketSummary, agents: Option<&a206_core::Agents>) -> String {
+/// what it waits on, and how it last changed hands (TKT-094).
+fn motion_detail(ticket: &TicketSummary, now: u64, agents: Option<&a206_core::Agents>) -> String {
     let mut parts = Vec::new();
     if ticket.owner != ticket.assignee {
         parts.push(format!("For {}", party_mid(&ticket.owner, agents)));
@@ -228,6 +229,9 @@ fn motion_detail(ticket: &TicketSummary, agents: Option<&a206_core::Agents>) -> 
     }
     if parts.is_empty() {
         parts.push("Its owner holds it".to_owned());
+    }
+    if let Some(last) = &ticket.last_held {
+        parts.push(last_handoff(last, now, agents));
     }
     parts.join(" · ")
 }

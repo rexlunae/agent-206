@@ -4,8 +4,8 @@
 //! (TKT-096). It is read again whenever the gateway records a change, so a
 //! handoff shows while the dialog is open.
 use super::{
-    Opened, party_from, party_mid, party_name, party_value, priority_tone, status_tone,
-    takes_tickets, waiting_text,
+    Opened, party_from, party_mid, party_name, party_value, priority_tone, requester_name,
+    sentence_case, status_tone, takes_tickets, waiting_text,
 };
 use crate::{
     conversation::markdown::Markdown,
@@ -14,9 +14,9 @@ use crate::{
     route::Route,
 };
 use a206_core::tickets::{
-    Actor, Link, MAX_EVIDENCE, Party, Requester, StatusChange, TicketChange, TicketEdit,
-    TicketEntry, TicketEvent, TicketKind, TicketPriority, TicketStatus, TicketTrail, TicketView,
-    TrailStep, WaitingOn,
+    Actor, Link, MAX_EVIDENCE, Party, StatusChange, TicketChange, TicketEdit, TicketEntry,
+    TicketEvent, TicketKind, TicketPriority, TicketStatus, TicketTrail, TicketView, TrailStep,
+    WaitingOn,
 };
 use a206_core::{Agents, Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
@@ -403,27 +403,11 @@ fn step_hint(step: &TrailStep, now: u64) -> String {
             super::duration(now.saturating_sub(step.since))
         ),
     };
-    let mut hint = format!("{}, {held}", capitalized(step.how.label()));
+    let mut hint = format!("{}, {held}", sentence_case(step.how.label()));
     if let Some(note) = &step.note {
         hint.push_str(&format!(": {note}"));
     }
     hint
-}
-
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-fn requester_name(requester: &Requester, agents: Option<&Agents>) -> String {
-    match requester {
-        Requester::User => "You".to_owned(),
-        Requester::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
-        Requester::Trigger(_) => "A trigger".to_owned(),
-    }
 }
 
 fn actor_name(actor: &Actor, agents: Option<&Agents>) -> String {
@@ -466,7 +450,11 @@ fn describe(entry: &TicketEntry, agents: Option<&Agents>) -> String {
             None => format!("Moved to {}", to.label()),
         },
         TicketEvent::Held { to, how, note } => {
-            let line = format!("{} to {}", capitalized(how.label()), party_mid(to, agents));
+            let line = format!(
+                "{} to {}",
+                sentence_case(how.label()),
+                party_mid(to, agents)
+            );
             match note {
                 Some(note) => format!("{line}: {note}"),
                 None => line,

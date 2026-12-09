@@ -146,7 +146,7 @@ pub(crate) mod tests {
         Agent, AgentDraft, AgentQueue, AgentSummary, Agents, Command, Function, Project, Reply,
         Snapshot, Staffing, ToolBudget,
         tickets::{
-            Actor, AgentBlock, Arrival, Criterion, Party, Requester, Ticket, TicketEntry,
+            Actor, AgentBlock, Arrival, Criterion, LastHeld, Party, Requester, Ticket, TicketEntry,
             TicketEvent, TicketKind, TicketPage, TicketPriority, TicketStatus, TicketSummary,
             TicketTrail, TicketView, TrailStep, WaitingOn, WaitingTicket,
         },
@@ -200,6 +200,8 @@ pub(crate) mod tests {
             // Two hours in its status.
             status_since: crate::catalogs::now().saturating_sub(7_200),
             revision: 1,
+            requester: Requester::User,
+            last_held: None,
         }
     }
 
@@ -252,7 +254,8 @@ pub(crate) mod tests {
             priority: summary.priority,
             owner: summary.owner.clone(),
             assignee: summary.assignee.clone(),
-            requester: Requester::User,
+            requester: summary.requester.clone(),
+            last_held: summary.last_held.clone(),
             parent: None,
             depends_on: Default::default(),
             links: Vec::new(),
@@ -272,6 +275,14 @@ pub(crate) mod tests {
         let mut waiting = ticket(project, 5, "Sign the installer", TicketStatus::Waiting);
         waiting.waiting = Some(WaitingOn::User);
         waiting.assignee = Party::User;
+        waiting.requester = Requester::Agent("rae".into());
+        // Rae asked the user a quarter of an hour ago.
+        waiting.last_held = Some(LastHeld {
+            from: Some(Party::Agent("rae".into())),
+            to: Party::User,
+            how: Arrival::AskedUser,
+            at: crate::catalogs::now().saturating_sub(900),
+        });
         move |command| match command {
             Command::Agents => Some(Reply::Agents(Agents {
                 agents: vec![AgentSummary::from(&rae)],
@@ -371,7 +382,15 @@ pub(crate) mod tests {
         );
         assert!(html.contains("Tag the release"), "{html}");
         assert!(html.contains("Write the changelog"), "{html}");
-        assert!(html.contains("Waiting on you"), "{html}");
+        // Each with who asked for it.
+        assert!(
+            html.contains("Active for 2 hours · Asked for by you"),
+            "{html}"
+        );
+        assert!(
+            html.contains("Waiting on you · Asked for by Rae Lindqvist"),
+            "{html}"
+        );
         // Where it works, and what it is.
         assert!(html.contains("Shipyard"), "{html}");
         assert!(html.contains(">Default<"), "{html}");

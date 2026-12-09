@@ -474,6 +474,7 @@ mod tests {
             status_since: 2,
             revision: 3,
             next_criterion: 1,
+            last_held: None,
         };
         let recent = vec![
             TicketEntry {

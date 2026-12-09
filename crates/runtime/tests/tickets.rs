@@ -2,9 +2,9 @@
 use a206_core::{
     AgentDraft, Command, ErrorKind, Function, Id, Reply, Staffing, ToolBudget,
     tickets::{
-        Actor, AgentBlock, Arrival, Link, Party, StatusChange, TicketChange, TicketDraft,
-        TicketEdit, TicketEvent, TicketKind, TicketPriority, TicketQuery, TicketStatus, TicketView,
-        WaitingOn,
+        Actor, AgentBlock, Arrival, Link, Party, Requester, StatusChange, TicketChange,
+        TicketDraft, TicketEdit, TicketEvent, TicketKind, TicketPriority, TicketQuery,
+        TicketStatus, TicketView, WaitingOn,
     },
 };
 use a206_protocol::Request;
@@ -591,6 +591,19 @@ async fn the_trail_and_queue_show_who_holds_each_ticket() {
         page.tickets.iter().map(|t| t.id).collect::<Vec<_>>(),
         [mine.id, urgent.id]
     );
+    // Each summary names who asked and the latest handoff (TKT-094/095).
+    let summary = &page.tickets[0];
+    assert_eq!(summary.requester, Requester::User);
+    let last = summary.last_held.as_ref().unwrap();
+    assert_eq!(
+        (last.from.clone(), last.to.clone(), last.how),
+        (Some(Party::User), writer.clone(), Arrival::Assigned)
+    );
+    let opened = page.tickets[1].last_held.as_ref().unwrap();
+    assert_eq!(
+        (opened.from.clone(), opened.to.clone(), opened.how),
+        (None, writer.clone(), Arrival::Opened)
+    );
     let Reply::Tickets(rest) = send(
         &board.gateway,
         Command::Tickets {
@@ -873,6 +886,11 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let broker = tokio::spawn(async move { a206_broker::serve(&serving).await });
     let mut user = None;
     for _ in 0..500 {
+        // A broker that could not start says why.
+        if broker.is_finished() {
+            broker.await.unwrap().unwrap();
+            panic!("the broker stopped before serving");
+        }
         if let Ok(client) = Client::connect(&root, Role::User).await {
             user = Some(client);
             break;
@@ -989,7 +1007,12 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let cancelled = board.status(unpaired.id, cancel.clone()).await;
     assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
     assert_eq!(state(&mut user, survives).await, LeaseState::Live);
-    assert!(kind(board.status(unpaired.id, StatusChange::Reopen).await).is_some());
+    // Refused as unavailable, the gateway having no pairing to reach the
+    // vault with.
+    assert_eq!(
+        kind(board.status(unpaired.id, StatusChange::Reopen).await),
+        Some(ErrorKind::Unavailable)
+    );
     assert_eq!(
         board.get(unpaired.id).await.ticket.status,
         TicketStatus::Cancelled

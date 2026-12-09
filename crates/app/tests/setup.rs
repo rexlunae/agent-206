@@ -287,7 +287,8 @@ async fn doctor_and_import_against_a_running_gateway() -> Result<()> {
     );
     ensure!(preview.contains("stays behind"), "{preview}");
     ensure!(
-        preview.contains("not imported yet: workspace instructions"),
+        !preview.contains("not imported yet: workspace instructions")
+            && preview.contains("personality from"),
         "{preview}"
     );
     ensure!(app.snapshot().await?.settings.providers.is_empty());

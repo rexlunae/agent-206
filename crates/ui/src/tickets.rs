@@ -2,7 +2,9 @@
 //! project's work (docs/spec/tickets.md). They live in the gateway's
 //! database, not the snapshot, so views read them fresh and follow changes.
 use crate::fresh::unexpected;
-use a206_core::tickets::{Party, TicketPriority, TicketStatus, TicketSummary, WaitingOn};
+use a206_core::tickets::{
+    Arrival, LastHeld, Party, Requester, TicketPriority, TicketStatus, TicketSummary, WaitingOn,
+};
 use a206_core::{Agents, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
@@ -54,6 +56,50 @@ pub(crate) fn party_mid(party: &Party, agents: Option<&Agents>) -> String {
     match party {
         Party::User => "you".to_owned(),
         Party::Agent(_) => party_name(party, agents),
+    }
+}
+
+/// Who asked for a ticket, as a name.
+pub(crate) fn requester_name(requester: &Requester, agents: Option<&Agents>) -> String {
+    match requester {
+        Requester::User => "You".to_owned(),
+        Requester::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
+        Requester::Trigger(_) => "A trigger".to_owned(),
+    }
+}
+
+/// Beside a ticket: who asked for it (TKT-095).
+pub(crate) fn asked_by(ticket: &TicketSummary, agents: Option<&Agents>) -> String {
+    let who = match &ticket.requester {
+        Requester::User => "you".to_owned(),
+        Requester::Agent(id) => party_name(&Party::Agent(id.clone()), agents),
+        Requester::Trigger(_) => "a trigger".to_owned(),
+    };
+    format!("Asked for by {who}")
+}
+
+/// How a ticket last changed hands and how long ago (TKT-094).
+pub(crate) fn last_handoff(last: &LastHeld, now: u64, agents: Option<&Agents>) -> String {
+    let ago = format!("{} ago", duration(now.saturating_sub(last.at)));
+    match (&last.how, &last.from) {
+        (Arrival::AskedUser, Some(from)) => {
+            format!("{} asked you {ago}", party_name(from, agents))
+        }
+        (how, Some(from)) => format!(
+            "{} from {} {ago}",
+            sentence_case(how.label()),
+            party_mid(from, agents)
+        ),
+        (how, None) => format!("{} {ago}", sentence_case(how.label())),
+    }
+}
+
+/// `text` with its first letter capitalized.
+pub(crate) fn sentence_case(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -166,11 +212,22 @@ pub(crate) fn TicketGroup(
     } }
 }
 
-/// Tickets with nothing more to say about them.
-pub(crate) fn plain(tickets: &[TicketSummary]) -> Vec<(TicketSummary, Option<String>)> {
+/// Tickets in a queue, each with who asked for it after `say`'s words.
+pub(crate) fn asked(
+    tickets: &[TicketSummary],
+    agents: Option<&Agents>,
+    say: impl Fn(&TicketSummary) -> Option<String>,
+) -> Vec<(TicketSummary, Option<String>)> {
     tickets
         .iter()
-        .map(|ticket| (ticket.clone(), None))
+        .map(|ticket| {
+            let asked = asked_by(ticket, agents);
+            let detail = match say(ticket) {
+                Some(said) => format!("{said} · {asked}"),
+                None => asked,
+            };
+            (ticket.clone(), Some(detail))
+        })
         .collect()
 }
 
@@ -212,7 +269,30 @@ mod tests {
 
 #[cfg(test)]
 mod owner_tests {
-    use super::takes_tickets;
+    use super::{Arrival, LastHeld, Party, last_handoff, takes_tickets};
+
+    #[test]
+    fn a_handoff_says_how_from_whom_and_when() {
+        let rae = Party::Agent("rae".into());
+        let last = |from: Option<Party>, how| LastHeld {
+            from,
+            to: Party::User,
+            how,
+            at: 1_000,
+        };
+        assert_eq!(
+            last_handoff(&last(Some(rae.clone()), Arrival::AskedUser), 1_900, None),
+            "rae asked you 15 minutes ago"
+        );
+        assert_eq!(
+            last_handoff(&last(Some(Party::User), Arrival::HandedOff), 8_200, None),
+            "Handed off from you 2 hours ago"
+        );
+        assert_eq!(
+            last_handoff(&last(None, Arrival::Opened), 1_010, None),
+            "Opened under a minute ago"
+        );
+    }
 
     #[test]
     fn a_disabled_agent_takes_no_tickets() {
@@ -253,8 +333,11 @@ mod app_tests {
         app.click_id("motion");
         let html = app.html();
         assert!(html.contains("Its owner holds it"), "{html}");
+        // Each with how it last changed hands.
         assert!(
-            html.contains("For Rae Lindqvist · Waiting on you"),
+            html.contains(
+                "For Rae Lindqvist · Waiting on you · Rae Lindqvist asked you 15 minutes ago"
+            ),
             "{html}"
         );
         // The goals and work items are a tab of their own.
