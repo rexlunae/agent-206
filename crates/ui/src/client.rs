@@ -219,6 +219,39 @@ pub(crate) fn submit(mut state: State, command: Command, saving: Saving) {
     });
 }
 
+/// Sends a change made from a page or dialog as the app's own, so it is
+/// seen through even if that view is left before the answer. While that is still shown, it
+/// learns how it went (`busy` and `failure`) and `done` runs on success;
+/// once it is gone, a refusal goes to the shell's error notice instead.
+pub(crate) fn send_from(
+    mut state: State,
+    command: Command,
+    mut busy: Signal<bool>,
+    mut failure: Signal<Option<ErrorReport>>,
+    done: impl FnOnce() + 'static,
+) {
+    dioxus::core::spawn_forever(async move {
+        let outcome = match call(command).await {
+            Ok(Reply::Error(report)) | Err(report) => Err(report),
+            Ok(_) => Ok(()),
+        };
+        let shown = busy.try_write().map(|mut busy| *busy = false).is_ok();
+        match outcome {
+            Ok(()) if shown => done(),
+            Ok(()) => {}
+            Err(report) => {
+                let told = failure
+                    .try_write()
+                    .map(|mut failure| *failure = Some(report.clone()))
+                    .is_ok();
+                if !told {
+                    state.error.set(Some(report));
+                }
+            }
+        }
+    });
+}
+
 /// Sends `command` to the gateway and takes in what it answers. The command
 /// is the app's, not the caller's: it is seen through even when the
 /// component that sent it is gone, as a dialog is once its form is submitted.

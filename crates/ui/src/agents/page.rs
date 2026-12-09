@@ -1,6 +1,6 @@
 //! One agent's page: what it is, the projects it is staffed on and its
 //! queue of tickets (TKT-095), with Edit, Disable and Delete.
-use super::{AgentAvatar, AgentDialog, decode_agent, purpose, send};
+use super::{AgentAvatar, AgentDialog, decode_agent, purpose};
 use crate::{
     PageColumn, State, View, error::ErrorNotice, forms::PageSection, fresh::use_fresh, route::Route,
 };
@@ -57,7 +57,7 @@ fn AgentPage(id: String) -> Element {
             let expected_digest = Some(shown.digest.clone());
             busy.set(true);
             failure.set(None);
-            send(
+            crate::send_from(
                 state,
                 Command::SaveAgent {
                     draft,
@@ -212,7 +212,7 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
         };
         busy.set(true);
         failure.set(None);
-        send(state, command, busy, failure, move || {
+        crate::send_from(state, command, busy, failure, move || {
             navigator.push(Route::Prompts {});
         });
     };

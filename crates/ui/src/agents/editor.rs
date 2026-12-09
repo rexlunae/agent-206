@@ -242,7 +242,7 @@ pub(crate) fn AgentDialog(
         let expected_digest = digest.clone();
         busy.set(true);
         failure.set(None);
-        super::send(
+        crate::send_from(
             state,
             Command::SaveAgent {
                 draft,
