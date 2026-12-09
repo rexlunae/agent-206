@@ -154,8 +154,6 @@ enum Outcome {
 
 type Handled = Result<Outcome, BrokerError>;
 
-/// Agent access lists are new in [`crate::proto::AGENT_LIST_VERSION`]; an
-/// older client never sends them, and a broker refuses them below it.
 /// Refuse an agent's use of `credential` unless the vault lets that agent
 /// use it (AUTH-081), and record the use with whose work it was for
 /// (AUTH-082). The gateway's own uses name no agent and pass.
@@ -179,6 +177,8 @@ fn agent_use(
     checked.map_err(vault_error)
 }
 
+/// Agent access lists are new in [`crate::proto::AGENT_LIST_VERSION`]; an
+/// older client never sends them, and a broker refuses them below it.
 fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::AGENT_LIST_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
