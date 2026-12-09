@@ -172,6 +172,17 @@ pub enum Policy {
     Trigger,
 }
 
+/// `vault agents` output: the credential's access list as TOML, one
+/// `[agents.<id>]` table per listed agent, and an empty `agents` table when
+/// none is listed.
+fn agents_toml(agents: AgentList) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Listing {
+        agents: AgentList,
+    }
+    Ok(toml::to_string(&Listing { agents })?)
+}
+
 /// A change to one agent's entry on a credential's access list.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum AgentChange {
@@ -742,20 +753,8 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                 );
             }
             VaultAction::Agents { name } => {
-                let (_, list) = agent_list(&mut client, name).await?;
-                if list.is_empty() {
-                    println!("No agent may use this credential");
-                }
-                for (agent, entry) in list {
-                    let state = match entry.disabled {
-                        None => String::new(),
-                        Some(EntryDisabler::User) => "\tdisabled by you".to_owned(),
-                        Some(EntryDisabler::Manager { agent, reason }) => {
-                            format!("\tdisabled by {agent}: {reason}")
-                        }
-                    };
-                    println!("{agent}\t{:?}{state}", entry.level);
-                }
+                let (_, agents) = agent_list(&mut client, name).await?;
+                print!("{}", agents_toml(agents)?);
             }
             VaultAction::Agent {
                 name,
@@ -1000,5 +999,24 @@ mod access_list_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_access_list_prints_as_toml_that_reads_back() {
+        let empty = agents_toml(AgentList::new()).unwrap();
+        let read: toml::Table = toml::from_str(&empty).unwrap();
+        assert!(read["agents"].as_table().unwrap().is_empty());
+        let mut list = changed_list(AgentList::new(), "writer", AgentChange::Lend).unwrap();
+        list.get_mut("writer").unwrap().disabled = Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "Paused".into(),
+        });
+        list = changed_list(list, "reader", AgentChange::Use).unwrap();
+        #[derive(serde::Deserialize)]
+        struct Listing {
+            agents: AgentList,
+        }
+        let read: Listing = toml::from_str(&agents_toml(list.clone()).unwrap()).unwrap();
+        assert_eq!(read.agents, list);
     }
 }
