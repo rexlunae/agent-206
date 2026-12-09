@@ -228,8 +228,11 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
     );
     // A task dialog opened while the command was out (Import from the menu,
     // say) keeps its place: moving to the new conversation would close it
-    // with its work unshown. The conversation is in the list either way.
+    // with its work unshown. The conversation is in the list either way. A
+    // task that sent the command itself, Get started's first conversation,
+    // still moves on to it.
     let tasks: Option<crate::tasks::Tasks> = try_consume_context();
+    let sent_from = tasks.and_then(crate::tasks::Tasks::current);
     dioxus::core::spawn_forever(async move {
         let mut destination = None;
         let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
@@ -263,8 +266,9 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             }
         }
         refresh(state).await;
-        let task_open = tasks.is_some_and(|tasks| tasks.is_open());
-        if let Some(route) = destination.filter(|_| !task_open) {
+        let now = tasks.and_then(crate::tasks::Tasks::current);
+        let moves_on = crate::tasks::may_leave(sent_from, now);
+        if let Some(route) = destination.filter(|_| moves_on) {
             state.navigator.push(route);
         }
     });

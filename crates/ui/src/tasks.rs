@@ -20,13 +20,24 @@ impl Tasks {
     pub(crate) fn listener() -> Option<Self> {
         try_use_context::<Self>()
     }
+    /// The task dialog open now, read without subscribing.
+    pub(crate) fn current(self) -> Option<Task> {
+        *self.0.peek()
+    }
     /// Whether a task dialog is open now. Read without subscribing.
     pub(crate) fn is_open(self) -> bool {
-        self.0.peek().is_some()
+        self.current().is_some()
     }
     pub(crate) fn open(mut self, task: Task) {
         self.0.set(Some(task));
     }
+}
+
+/// Whether a command sent while `sent_from` was open may move to another
+/// page once it is answered, with `now` open. Moving closes the open task,
+/// so only one that sent the command, or none, gives way.
+pub(crate) fn may_leave(sent_from: Option<Task>, now: Option<Task>) -> bool {
+    now.is_none() || now == sent_from
 }
 
 /// Opens `task` from a button: does nothing outside the shell.
@@ -94,4 +105,22 @@ pub(crate) fn OpenOver(task: Task, over: Route) -> Element {
         navigator.replace(over);
     });
     rsx! {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Task, may_leave};
+
+    #[test]
+    fn only_a_task_opened_meanwhile_holds_the_page() {
+        // Nothing open: the new conversation opens.
+        assert!(may_leave(None, None));
+        // Get started sent it and is still open: it gives way, as before.
+        assert!(may_leave(Some(Task::GetStarted), Some(Task::GetStarted)));
+        // The sender closed itself meanwhile: nothing is in the way.
+        assert!(may_leave(Some(Task::GetStarted), None));
+        // Import opened while the command was out: it stays.
+        assert!(!may_leave(None, Some(Task::Import)));
+        assert!(!may_leave(Some(Task::GetStarted), Some(Task::Import)));
+    }
 }
