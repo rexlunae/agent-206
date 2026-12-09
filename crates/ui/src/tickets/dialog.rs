@@ -122,11 +122,15 @@ fn Loaded(
                 expected_revision: revision,
                 change,
             };
-            crate::send_from(state, command, busy, failure, move || {
-                if let Some(mut field) = after {
-                    field.set(String::new());
+            crate::send_from(state, command, busy, failure, None, move |taken| {
+                if taken {
+                    if let Some(mut field) = after {
+                        field.set(String::new());
+                    }
+                    cancelling.set(false);
                 }
-                cancelling.set(false);
+                // Read again whatever the outcome: a change whose answer
+                // was lost may still have been made.
                 view.reload();
                 trail.reload();
             });
