@@ -826,8 +826,7 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let root = profile.path().to_owned();
     let serving = root.clone();
-    // Detached: the broker serves until the test's runtime shuts down.
-    tokio::spawn(async move { a206_broker::serve(&serving).await.unwrap() });
+    let broker = tokio::spawn(async move { a206_broker::serve(&serving).await });
     let mut user = None;
     for _ in 0..500 {
         if let Ok(client) = Client::connect(&root, Role::User).await {
@@ -989,4 +988,10 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         }
     ));
     assert_eq!(state(&mut user, stays).await, LeaseState::Live);
+    user.call(BrokerRequest::Shutdown).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), broker)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }
