@@ -447,6 +447,28 @@ impl Delegator {
 /// including runs reserved and not yet admitted.
 pub(super) fn cancel_run(gateway: &Gateway, thread: Id) -> Result<Reply> {
     let store = gateway.lock()?;
+    cancel_locked(gateway, &store, thread)
+}
+
+/// Cancel `thread`'s run only if `message` started it. The store lock is
+/// held from the check to the cancellation, as it is when a run is admitted
+/// and its message recorded, so no other run can be stopped in between.
+pub(super) fn cancel_run_of(gateway: &Gateway, thread: Id, message: Id) -> Result<Reply> {
+    let store = gateway.lock()?;
+    let started = gateway
+        .origins
+        .lock()
+        .map_err(poisoned("run"))?
+        .get(&thread)
+        .is_some_and(|origin| *origin == message);
+    check(
+        started,
+        GatewayError::NotFound("that message's run is not the conversation's latest"),
+    )?;
+    cancel_locked(gateway, &store, thread)
+}
+
+fn cancel_locked(gateway: &Gateway, store: &Store, thread: Id) -> Result<Reply> {
     let running = gateway.running.lock().map_err(poisoned("run"))?;
     let reserved = gateway.reserved.lock().map_err(poisoned("run"))?;
     let tokens = |id: Id| {
@@ -463,7 +485,7 @@ pub(super) fn cancel_run(gateway: &Gateway, thread: Id) -> Result<Reply> {
         found = true;
     }
     check(found, GatewayError::NotFound("thread is not running"))?;
-    for id in descendants(&store, thread) {
+    for id in descendants(store, thread) {
         tokens(id).for_each(CancellationToken::cancel);
     }
     Ok(Reply::Ok)

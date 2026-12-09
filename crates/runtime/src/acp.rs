@@ -131,9 +131,9 @@ pub async fn serve_on<G: Gateway>(
         .on_receive_notification(
             async move |request: CancelNotification, _connection| {
                 if request.session_id == for_cancel {
-                    // The prompt stops its own run once it sees it running:
-                    // the gateway cancels whatever runs in the conversation,
-                    // which may be a run the app started.
+                    // The prompt stops its own run once it has seen the
+                    // message that started it, and only that run: the app
+                    // may have started another since.
                     cancel_prompt.store(true, Ordering::SeqCst);
                 }
                 Ok(())
@@ -192,12 +192,14 @@ async fn prompt<G: Gateway>(
         tokio::select! {
             reply = &mut sending => break reply.ok().flatten(),
             () = tokio::time::sleep(POLL) => {
-                // Stop the run only while it is this prompt's: running, with
-                // this prompt's message the latest from the user.
+                // Stop the run this prompt's message started, once the
+                // message is in the conversation; the gateway refuses if
+                // another run has started since.
                 if cancelled.load(Ordering::SeqCst) && !stopped {
-                    let seen = refresh(gateway, thread, session, &mut mirror, connection).await?;
-                    if seen.is_some_and(|seen| seen.ours_running) {
-                        stopped = matches!(gateway.call(Command::CancelRun { thread }).await, Some(Reply::Ok));
+                    refresh(gateway, thread, session, &mut mirror, connection).await?;
+                    if let Some(message) = mirror.ours {
+                        stopped = true;
+                        gateway.call(Command::CancelRunOf { thread, message }).await;
                     }
                 }
                 let (changed, activity) = match gateway.call(Command::Events { after: cursor }).await {
@@ -216,7 +218,7 @@ async fn prompt<G: Gateway>(
                 if changed {
                     cursor = refresh(gateway, thread, session, &mut mirror, connection)
                         .await?
-                        .map_or(cursor, |seen| seen.cursor);
+                        .unwrap_or(cursor);
                 }
             }
         }
@@ -240,47 +242,34 @@ async fn prompt<G: Gateway>(
     }
 }
 
-/// What one look at the conversation found.
-#[derive(Debug, Clone, Copy)]
-struct Seen {
-    /// The journal position it was read at.
-    cursor: u64,
-    /// A run is going whose message came after this prompt began: this
-    /// prompt's own, not one the app started.
-    ours_running: bool,
-}
-
-/// Read the conversation and pass on what changed.
+/// Read the conversation and pass on what changed; returns the journal
+/// position it was read at.
 async fn refresh<G: Gateway>(
     gateway: &G,
     thread: Id,
     session: &SessionId,
     mirror: &mut Mirror,
     connection: &Connection,
-) -> Result<Option<Seen>, Error> {
+) -> Result<Option<u64>, Error> {
     let Some(Reply::Snapshot(snapshot)) = gateway.call(Command::Snapshot).await else {
         return Ok(None);
     };
     let Some(current) = snapshot.threads.iter().find(|t| t.id == thread) else {
-        return Ok(Some(Seen {
-            cursor: snapshot.last_event,
-            ours_running: false,
-        }));
+        return Ok(Some(snapshot.last_event));
     };
-    let users = || {
-        current
+    // The prompt's message is the first new one from the user with its
+    // text; steering messages come after it.
+    if mirror.ours.is_none() {
+        mirror.ours = current
             .messages
             .iter()
-            .filter(|message| message.role == Role::User)
-    };
-    if mirror.ours.is_none() {
-        mirror.ours = users()
-            .find(|message| !mirror.earlier.contains(&message.id) && message.text == mirror.text)
+            .find(|message| {
+                message.role == Role::User
+                    && !mirror.earlier.contains(&message.id)
+                    && message.text == mirror.text
+            })
             .map(|message| message.id);
     }
-    let ours_running = current.state == RunState::Running
-        && mirror.ours.is_some()
-        && users().next_back().map(|message| message.id) == mirror.ours;
     for update in mirror.update(current) {
         notify(connection, session, update)?;
     }
@@ -293,10 +282,7 @@ async fn refresh<G: Gateway>(
             connection.clone(),
         )?;
     }
-    Ok(Some(Seen {
-        cursor: snapshot.last_event,
-        ours_running,
-    }))
+    Ok(Some(snapshot.last_event))
 }
 
 fn notify(
@@ -682,6 +668,8 @@ mod tests {
         staging: Option<Arc<tokio::sync::Notify>>,
         staged: Arc<Mutex<usize>>,
         cancels: Arc<Mutex<usize>>,
+        /// The message that started the latest run.
+        origin: Arc<Mutex<Option<Id>>>,
         /// The reply runs until it is cancelled.
         until_cancelled: bool,
         /// The reply ends, then the app starts a run before the reply
@@ -706,6 +694,7 @@ mod tests {
                 staging: None,
                 staged: Arc::default(),
                 cancels: Arc::default(),
+                origin: Arc::default(),
                 until_cancelled: false,
                 app_after: false,
                 decisions: Arc::default(),
@@ -728,28 +717,34 @@ mod tests {
             state.2.push(event);
         }
         async fn reply(&self, text: String) -> Reply {
+            let message = Message::new(Role::User, text, 1, CodingBackend::Native);
+            *self.origin.lock().unwrap() = Some(message.id);
             self.change(|thread| {
-                thread
-                    .messages
-                    .push(Message::new(Role::User, text, 1, CodingBackend::Native));
+                thread.messages.push(message);
                 thread.state = RunState::Running;
             });
             if self.app_after {
                 self.change(|thread| thread.state = RunState::Complete);
                 let ended = self.state.lock().unwrap().0.clone();
+                let app = Message::new(Role::User, "from the app".into(), 2, CodingBackend::Native);
+                *self.origin.lock().unwrap() = Some(app.id);
                 self.change(|thread| {
-                    thread.messages.push(Message::new(
-                        Role::User,
-                        "from the app".into(),
-                        2,
-                        CodingBackend::Native,
-                    ));
+                    thread.messages.push(app);
                     thread.state = RunState::Running;
                 });
                 tokio::time::sleep(POLL * 6).await;
                 return Reply::Thread(Box::new(ended));
             }
             if self.until_cancelled {
+                // The app steers the run; the same run goes on.
+                self.change(|thread| {
+                    thread.messages.push(Message::new(
+                        Role::User,
+                        "Focus on the client tests".into(),
+                        2,
+                        CodingBackend::Native,
+                    ))
+                });
                 while *self.cancels.lock().unwrap() == 0 {
                     tokio::time::sleep(POLL / 3).await;
                 }
@@ -850,9 +845,14 @@ mod tests {
                     self.decided.notify_one();
                     Some(Reply::Ok)
                 }
-                Command::CancelRun { .. } => {
-                    *self.cancels.lock().unwrap() += 1;
-                    Some(Reply::Ok)
+                Command::CancelRunOf { message, .. } => {
+                    // As the gateway does: only the run that message started.
+                    if *self.origin.lock().unwrap() == Some(message) {
+                        *self.cancels.lock().unwrap() += 1;
+                        Some(Reply::Ok)
+                    } else {
+                        None
+                    }
                 }
                 Command::Send {
                     thread,

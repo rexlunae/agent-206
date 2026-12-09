@@ -420,6 +420,9 @@ pub struct Gateway {
     extensions: crate::extension_host::ExtensionHost,
     downloads: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
     running: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>>,
+    /// The user message that started each conversation's latest run;
+    /// changed under the store lock.
+    origins: Arc<Mutex<BTreeMap<Id, Id>>>,
     work_starts: Arc<Mutex<BTreeSet<Id>>>,
     /// Native runs taking `Steer` messages; changed under the store lock.
     accepting: Arc<Mutex<BTreeSet<Id>>>,
@@ -646,6 +649,7 @@ impl Gateway {
             staged: Arc::default(),
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
+            origins: Arc::default(),
             work_starts: Arc::default(),
             accepting: Arc::new(Mutex::new(BTreeSet::new())),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -1246,8 +1250,9 @@ impl Gateway {
             let root = store.root.clone();
             let previous = work_item.map(|_| store.thread(id).cloned()).transpose()?;
             let thread = store.thread_mut(id)?;
+            let origin = Id::new_v4();
             thread.messages.push(Message {
-                id: Id::new_v4(),
+                id: origin,
                 role: Role::User,
                 text,
                 attachments,
@@ -1287,6 +1292,10 @@ impl Gateway {
                     return Err(error);
                 }
             };
+            self.origins
+                .lock()
+                .map_err(poisoned("run"))?
+                .insert(id, origin);
             let admitted = (|| -> Result<()> {
                 if backend.is_none() {
                     self.open_steering(id)?;
@@ -1828,6 +1837,9 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
+            Command::CancelRunOf { thread, message } => {
+                delegation::cancel_run_of(self, thread, message)
+            }
             Command::CreateProject { name, root } => {
                 check(
                     !name.trim().is_empty(),
@@ -3223,6 +3235,13 @@ mod tests {
             (
                 Command::CancelRun {
                     thread: Id::new_v4(),
+                },
+                ErrorKind::NotFound,
+            ),
+            (
+                Command::CancelRunOf {
+                    thread: Id::new_v4(),
+                    message: Id::new_v4(),
                 },
                 ErrorKind::NotFound,
             ),
