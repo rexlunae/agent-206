@@ -229,7 +229,19 @@ fn ActivityList(now: u64, events: Vec<Event>) -> Element {
                         leading: rsx! { Icon { name: entry.icon, size: IconSize::Sm } },
                         headline: rsx! { "{entry.text}" },
                         supporting: rsx! { "{ago(now, event.at)}" },
-                        action: entry.link.map_or(ListAction::None, |route| ListAction::Link(route.to_string())),
+                        action: match entry.link {
+                            Some(describe::Link::Page(route)) => ListAction::Link(route.to_string()),
+                            Some(describe::Link::Settings(section)) => ListAction::Button(
+                                EventHandler::new(move |_| {
+                                    if let Some(overlays) =
+                                        try_consume_context::<crate::overlays::Overlays>()
+                                    {
+                                        overlays.open_settings(section);
+                                    }
+                                }),
+                            ),
+                            None => ListAction::None,
+                        },
                     }
                 } }
             }
@@ -362,11 +374,11 @@ mod tests {
         let entry = describe(&EventKind::ThreadCreated { id }, &snapshot);
         assert_eq!(
             entry.link,
-            Some(Route::Chat {
+            Some(describe::Link::Page(Route::Chat {
                 id,
                 split: None,
                 message: None
-            })
+            }))
         );
     }
 
@@ -402,11 +414,11 @@ mod tests {
         );
         assert_eq!(
             entry.link,
-            Some(Route::Chat {
+            Some(describe::Link::Page(Route::Chat {
                 id: thread.id,
                 split: None,
                 message: None,
-            })
+            }))
         );
         let removed = describe(&EventKind::JobChanged { id: Id::new_v4() }, &snapshot);
         assert_eq!(removed.text, "A removed scheduled message changed");

@@ -40,13 +40,29 @@ impl Progress {
     }
 }
 
+/// Where a setup step leads when not completed inline inside Get started.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Target {
+    Page(Route),
+    Settings(crate::overlays::SettingsSection),
+}
+
+impl Target {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::Page(route) => route.label(),
+            Self::Settings(section) => section.label(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Step {
     pub(super) title: &'static str,
     pub(super) detail: String,
     pub(super) progress: Progress,
-    /// The page where this step is done, when it is not on this one.
-    pub(super) page: Option<Route>,
+    /// Where this step is done when it is not completed inline here.
+    pub(super) page: Option<Target>,
 }
 impl Step {
     pub(super) fn new(title: &'static str, progress: Progress, detail: impl Into<String>) -> Self {
@@ -58,7 +74,11 @@ impl Step {
         }
     }
     pub(super) fn on(mut self, page: Route) -> Self {
-        self.page = Some(page);
+        self.page = Some(Target::Page(page));
+        self
+    }
+    pub(super) fn on_settings(mut self, section: crate::overlays::SettingsSection) -> Self {
+        self.page = Some(Target::Settings(section));
         self
     }
 }
@@ -79,22 +99,19 @@ pub(super) fn gateway_step(gateway: Option<&GatewayReport>) -> Step {
             GatewayPhase::Stopped => Step::new(
                 "Choose and start a gateway",
                 Progress::ToDo,
-                format!(
-                    "Stopped: {}. Start it from the Gateway page.",
-                    report.target
-                ),
+                format!("Stopped: {}. Start it from the Gateway tab.", report.target),
             ),
             GatewayPhase::Offline => Step::new(
                 "Choose and start a gateway",
                 Progress::ToDo,
                 format!(
-                    "Not reachable: {}. The Gateway page shows why.",
+                    "Not reachable: {}. The Gateway tab shows why.",
                     report.target
                 ),
             ),
         },
     };
-    step.on(Route::Gateway {})
+    step.on_settings(crate::overlays::SettingsSection::Gateway)
 }
 
 pub(super) fn vault_steps(vault: Option<VaultSeen>, gateway: Option<&GatewayReport>) -> [Step; 3] {
@@ -209,7 +226,7 @@ pub(super) fn provider_step(snapshot: &Snapshot, now: u64) -> Step {
             format!("Connections: {connections}. Models listed by their APIs: {models}."),
         ),
     };
-    step.on(Route::Providers {})
+    step.on_settings(crate::overlays::SettingsSection::Connections)
 }
 
 pub(super) fn conversation_step(snapshot: &Snapshot) -> Step {
@@ -335,7 +352,7 @@ pub(super) fn extras(
                     .map(|m| format!("{}: {}", m.name, state(&m.name).label()))
                     .collect();
                 format!(
-                    "Turned on but not connected ({}). The Messengers page shows why.",
+                    "Turned on but not connected ({}). The Messengers tab shows why.",
                     states.join(", ")
                 )
             },
@@ -350,7 +367,7 @@ pub(super) fn extras(
                 .into(),
         )
         .on(Route::Projects {}),
-        messenger.on(Route::Messengers {}),
+        messenger.on_settings(crate::overlays::SettingsSection::Messengers),
         skill_step(skills, done_or).on(Route::Extensions {}),
     ]
 }

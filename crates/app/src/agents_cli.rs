@@ -6,7 +6,7 @@
 //! file and, on stderr, its digest; `edit` sends the change guarded by the
 //! digest of the version the user opened, so an agent changed elsewhere in
 //! between is refused with a conflict rather than overwritten.
-use a206_core::{Agent, AgentDraft, Agents, Command, PersonalityProposal, Reply};
+use a206_core::{Agent, AgentDraft, Agents, Command, Reply};
 use a206_runtime::{agents, client::Client};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -165,14 +165,11 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
                 Reply::Error(report) => return Err(report.into()),
                 _ => bail!("gateway did not send a personality proposal"),
             };
-            print!("{}", review(&proposal));
-            if !confirmed()? {
-                eprintln!("nothing was saved");
-                return Ok(());
+            let files: Vec<&str> = proposal.files.iter().map(|f| f.path.as_str()).collect();
+            match accepted(&proposal.agent, &proposal.personality, &files.join(" and "))? {
+                Some(draft) => save(client, draft, Some(proposal.agent.digest)).await,
+                None => Ok(()),
             }
-            let mut draft = proposal.agent.definition;
-            draft.personality = Some(proposal.personality);
-            save(client, draft, Some(proposal.agent.digest)).await
         }
         AgentsAction::Start { id, project, title } => {
             let project = crate::native::project_id(client, &project).await?;
@@ -345,18 +342,32 @@ fn edited(text: &str) -> Result<Option<Edit>> {
     }))
 }
 
+/// Show `personality`, read from `sources`, beside `agent`'s current one
+/// and ask whether it should replace it (AGT-024). On a yes, the update to
+/// save, guarded by `agent.digest`; otherwise `None`, and nothing is saved.
+pub(crate) fn accepted(
+    agent: &Agent,
+    personality: &str,
+    sources: &str,
+) -> Result<Option<AgentDraft>> {
+    print!("{}", review(agent, personality, sources));
+    if !confirmed()? {
+        eprintln!("nothing was saved");
+        return Ok(None);
+    }
+    let mut draft = agent.definition.clone();
+    draft.personality = Some(personality.to_owned());
+    Ok(Some(draft))
+}
+
 /// What the user reviews before a proposed personality replaces the
 /// agent's current one.
-fn review(proposal: &PersonalityProposal) -> String {
-    let agent = &proposal.agent.definition;
-    let files: Vec<&str> = proposal.files.iter().map(|f| f.path.as_str()).collect();
+fn review(agent: &Agent, personality: &str, sources: &str) -> String {
+    let agent = &agent.definition;
     let current = agent.personality.as_deref().unwrap_or("(none)");
     crate::native::terminal_safe(&format!(
-        "Default agent: {} ({})\n\nCurrent personality:\n{current}\n\nProposed personality, from {}:\n{}\n\n",
-        agent.name,
-        agent.id,
-        files.join(" and "),
-        proposal.personality
+        "Default agent: {} ({})\n\nCurrent personality:\n{current}\n\nProposed personality, from {sources}:\n{personality}\n\n",
+        agent.name, agent.id,
     ))
 }
 

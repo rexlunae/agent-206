@@ -228,6 +228,7 @@ pub fn preview(root: &Path, settings: &Settings) -> Result<Preview> {
         } else {
             vec![]
         },
+        personality: None,
     })
 }
 

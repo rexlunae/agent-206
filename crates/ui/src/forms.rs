@@ -30,10 +30,10 @@ pub(crate) fn FormDialog(
         }
     });
     let sending = saving.sending();
-    rsx! { Dialog { open: true, onclose, title: rsx! { "{title}" }, size, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |()| if !saving.sending() { onclose.call(()); }, title: rsx! { "{title}" }, size, scrollable: true,
         description: description.map(|text| rsx! { "{text}" }),
         footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!sending), onclick: move |_| if !saving.sending() { onclose.call(()); }, "Cancel" }
             Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(ready && !sending),
                 onclick: move |_| onsubmit.call(saving),
                 if sending { "Saving…" } else { "{submit}" }
@@ -59,7 +59,7 @@ pub(crate) fn PageSection(
 ) -> Element {
     let id = use_id();
     rsx! { Card { as_: CardTag::Section, aria_labelledby: "{id}",
-        CardHeader {
+        CardHeader { class: "a206-section-header",
             CardHeading {
                 CardTitle { level: HeadingLevel::H2, id: "{id}", "{title}" }
                 if let Some(note) = note { CardSubtitle { "{note}" } }

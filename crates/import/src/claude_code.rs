@@ -187,6 +187,7 @@ pub fn preview(root: &Path, settings: &Settings) -> Result<Preview> {
         messengers: vec![],
         inactive,
         unsupported: vec![],
+        personality: None,
     })
 }
 

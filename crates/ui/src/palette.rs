@@ -14,6 +14,8 @@ pub(crate) struct Open(pub(crate) Signal<bool>);
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
     Open(Route),
+    Settings(crate::overlays::SettingsSection),
+    ModePrompts,
     Appearance,
     /// A task's dialog, over the page where the palette was opened.
     Task(crate::tasks::Task),
@@ -146,17 +148,39 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
             Action::Open(page.clone()),
         )
     }));
+    for section in crate::overlays::SettingsSection::ALL {
+        let title = if section == crate::overlays::SettingsSection::General {
+            "Settings"
+        } else {
+            section.label()
+        };
+        entries.push(Entry::new(
+            title,
+            "Settings",
+            section.icon(),
+            Action::Settings(section),
+        ));
+    }
+    entries.push(
+        Entry::new(
+            "Mode prompts",
+            "Settings",
+            IconName::Edit,
+            Action::ModePrompts,
+        )
+        .detail("The system prompt each conversation mode starts from"),
+    );
     entries.push(Entry::new(
         "Appearance",
         "Actions",
-        IconName::Settings,
+        IconName::Sun,
         Action::Appearance,
     ));
     entries.push(
         Entry::new(
             "Get started",
             "Actions",
-            IconName::Check,
+            IconName::Star,
             Action::Task(crate::tasks::Task::GetStarted),
         )
         .detail("The vault, an authenticator and a model provider"),
@@ -165,7 +189,7 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
         Entry::new(
             "Import settings",
             "Actions",
-            IconName::Download,
+            IconName::Upload,
             Action::Task(crate::tasks::Task::Import),
         )
         .detail("From RustyClaw, Claude Code or Codex"),
@@ -249,8 +273,30 @@ pub(crate) fn run(mut state: State, action: Action) {
         Action::Open(route) => {
             state.navigator.push(route);
         }
-        Action::Appearance => state.appearance.set(true),
-        Action::Task(task) => crate::tasks::open(try_consume_context(), task),
+        Action::Settings(section) => {
+            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                overlays.open_settings(section);
+            }
+        }
+        Action::ModePrompts => {
+            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                overlays.open_mode_prompts();
+            }
+        }
+        Action::Appearance => {
+            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                overlays.open_appearance();
+            } else {
+                state.appearance.set(true);
+            }
+        }
+        Action::Task(task) => {
+            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                overlays.open_task(task);
+            } else {
+                crate::tasks::open(try_consume_context(), task);
+            }
+        }
         Action::NewConversation => dispatch(
             state,
             Command::CreateThread {
@@ -424,37 +470,59 @@ mod tests {
         let navigation = Route::navigation()
             .into_iter()
             .flat_map(|section| section.items);
-        for page in navigation.chain([
-            Route::Settings {},
-            Route::Providers {},
-            Route::Messengers {},
-            Route::Joshua {},
-            Route::Gateway {},
-            Route::Security {},
-        ]) {
+        for page in navigation {
             assert_eq!(
                 opened.contains(&page),
                 page != Route::Activity {},
                 "{page:?}"
             );
         }
-        assert!(!opened.contains(&Route::Appearance {}));
-        // Occasional tasks are dialogs, offered as actions rather than pages.
-        for page in [Route::Welcome {}, Route::Imports {}] {
-            assert!(!opened.contains(&page), "{page:?}");
+        // Modal dialogs are never offered as page routes.
+        for modal_route in [
+            Route::Settings {},
+            Route::Providers {},
+            Route::Messengers {},
+            Route::Joshua {},
+            Route::Tools {},
+            Route::Security {},
+            Route::Gateway {},
+            Route::Appearance {},
+            Route::Welcome {},
+            Route::Imports {},
+        ] {
+            assert!(!opened.contains(&modal_route), "{modal_route:?}");
         }
-        for task in [crate::tasks::Task::GetStarted, crate::tasks::Task::Import] {
+        for section in crate::overlays::SettingsSection::ALL {
             assert!(
                 entries
                     .iter()
-                    .any(|entry| entry.action == Action::Task(task)),
-                "{task:?}"
+                    .any(|e| e.action == Action::Settings(section) && e.icon == section.icon()),
+                "missing settings section {section:?}"
             );
         }
         assert!(
             entries
                 .iter()
-                .any(|entry| entry.action == Action::Appearance)
+                .any(|e| e.action == Action::ModePrompts && e.icon == IconName::Edit),
+            "Mode prompts must use IconName::Edit"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.action == Action::Appearance && e.icon == IconName::Sun),
+            "Appearance must use IconName::Sun"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.action == Action::Task(crate::tasks::Task::GetStarted) && e.icon == IconName::Star
+            }),
+            "Get started must use IconName::Star"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.action == Action::Task(crate::tasks::Task::Import) && e.icon == IconName::Upload
+            }),
+            "Import settings must use IconName::Upload"
         );
         for t in &threads {
             assert!(titles(&entries).contains(&t.title.as_str()));
@@ -463,6 +531,24 @@ mod tests {
         let here = entries_for(&snap, chat(threads[0].id));
         assert!(!titles(&here).contains(&threads[0].title.as_str()));
         assert!(titles(&here).contains(&threads[1].title.as_str()));
+    }
+
+    #[test]
+    fn static_palette_entries_have_no_duplicate_icons_within_actions_and_settings() {
+        let entries = entries(&crate::empty_snapshot(), &Route::Workspace {}, true);
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries
+            .iter()
+            .filter(|e| e.group == "Settings" || e.group == "Actions")
+        {
+            assert!(
+                seen.insert(entry.icon),
+                "duplicate palette icon {:?} on {:?} ({})",
+                entry.icon,
+                entry.title,
+                entry.group
+            );
+        }
     }
 
     fn entries_for(snap: &Snapshot, route: Route) -> Vec<Entry> {

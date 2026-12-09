@@ -119,6 +119,7 @@ pub(crate) fn HealthChecks() -> Element {
         });
     };
     let busy = running() || repairing.read().is_some();
+    crate::overlays::DialogBusy::use_guard(busy);
     rsx! { Card { variant: CardVariant::Subtle,
         CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Info, size: IconSize::Sm } "Health checks" } } }
         CardBody {

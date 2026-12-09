@@ -7,6 +7,9 @@ mod prompts;
 mod providers;
 mod tools;
 pub(crate) use appearance::{Appearance, AppearanceDialog};
-pub(crate) use prompts::Prompts;
-pub(crate) use providers::Providers;
-pub(crate) use tools::Tools;
+#[allow(unused_imports)]
+pub(crate) use prompts::{ModePromptsDialog, ModePromptsEditor, Prompts};
+#[allow(unused_imports)]
+pub(crate) use providers::{Providers, ProvidersContent};
+#[allow(unused_imports)]
+pub(crate) use tools::{Tools, ToolsContent};

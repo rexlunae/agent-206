@@ -6,8 +6,9 @@
 //! is kept.
 use crate::{
     ImportError, Inactive, InactiveCategory, MAX_CONFIG_BYTES, MessengerAction, MessengerImport,
-    PREVIEW_VERSION, Preview, ProviderAction, ProviderImport, Result, Tool, Unsupported,
-    UnsupportedMessenger, UnsupportedProvider, VaultPlan, VaultProtection, VaultSource,
+    PREVIEW_VERSION, PersonalityImport, Preview, ProviderAction, ProviderImport, Result, Tool,
+    Unsupported, UnsupportedMessenger, UnsupportedProvider, VaultPlan, VaultProtection,
+    VaultSource,
 };
 use a206_core::messengers::{
     IRCS_PORT, IrcServer, MAX_ALLOWED_CHATS, irc_lowercase, valid_field, valid_irc_channel,
@@ -464,6 +465,86 @@ fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// `path` with `.` and `..` components applied to the components before
+/// them, without touching the filesystem; a `..` past the root stays.
+fn normalized(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.push(component);
+                } else {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Where `path` is, spelled under `root`, when its directory (links
+/// followed and `..` taken as the filesystem takes it) is inside `root`;
+/// `None` when it is elsewhere. A directory that does not exist is judged by
+/// its spelling, since there is nothing in it to read.
+fn located(root: &Path, path: &Path) -> Option<PathBuf> {
+    let (name, parent) = (path.file_name()?, path.parent()?);
+    match std::fs::canonicalize(parent) {
+        Ok(real) => {
+            let inner = real.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?;
+            Some(root.join(inner).join(name))
+        }
+        // Kept as spelled, never normalized: `missing/../SOUL.md` must not
+        // become a `SOUL.md` that does exist.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            normalized(path).starts_with(root).then(|| path.to_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+/// The personality text in `paths`: each existing file's trimmed UTF-8
+/// text, joined in order. `None` when there is none, or when a file cannot
+/// be read in full as text or the whole exceeds the personality limit, so
+/// that it is never offered cut short. Each file must be a regular file
+/// (never a link) whose directory resolves inside `root`, and is read
+/// through a bounded read of the handle that was checked.
+fn personality(root: &Path, paths: &[PathBuf]) -> Option<PersonalityImport> {
+    use a206_core::agents::MAX_PERSONALITY;
+    let root = std::fs::canonicalize(root).ok()?;
+    let mut files = vec![];
+    let mut parts = vec![];
+    for path in paths {
+        // A linked directory on the way could lead out of the source.
+        match path.parent().map(std::fs::canonicalize) {
+            Some(Ok(parent)) if parent.starts_with(&root) => {}
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return None,
+        }
+        let bytes = match crate::read_bounded(path, MAX_PERSONALITY as u64 * 4) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            // A link, a non-regular file, an oversized or unreadable one.
+            Err(_) => return None,
+        };
+        let text = String::from_utf8(bytes).ok()?;
+        let text = text.trim();
+        if text.contains('\0') {
+            return None;
+        }
+        if !text.is_empty() {
+            files.push(path.clone());
+            parts.push(text.to_owned());
+        }
+    }
+    let text = parts.join("\n\n");
+    (!parts.is_empty() && text.len() <= MAX_PERSONALITY)
+        .then_some(PersonalityImport { files, text })
+}
+
 fn count_dir(path: &Path) -> usize {
     std::fs::read_dir(path).map_or(0, |entries| entries.flatten().count())
 }
@@ -622,7 +703,27 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
 
     let mut unsupported = vec![];
     let soul = resolve(root, config.soul_path.as_ref(), workspace.join("SOUL.md"));
-    if exists(&soul) || exists(&workspace.join("AGENTS.md")) {
+    // SOUL.md and IDENTITY.md are offered as personality (AGT-024); when
+    // they cannot be, they are listed as not importable like AGENTS.md.
+    // Only files inside the selected directory are read: the isolated
+    // reader is granted nothing else, so a file the configuration places
+    // elsewhere is reported rather than silently missed, and the others are
+    // still offered.
+    let mut personal: Vec<PathBuf> = vec![];
+    let mut outside = false;
+    for path in [soul, workspace.join("IDENTITY.md")] {
+        match located(root, &path) {
+            // The same file named twice is read once.
+            Some(path) if !personal.contains(&path) => personal.push(path),
+            Some(_) => {}
+            None => outside = true,
+        }
+    }
+    let personality = personality(root, &personal);
+    if outside
+        || (personality.is_none() && personal.iter().any(|p| exists(p)))
+        || exists(&workspace.join("AGENTS.md"))
+    {
         unsupported.push(Unsupported::WorkspaceInstructions);
     }
     if exists(&root.join("agents")) || exists(&root.join("threads.json")) {
@@ -645,6 +746,7 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
         messengers: plan_messengers(settings, config.messengers),
         inactive,
         unsupported,
+        personality,
     })
 }
 
@@ -713,6 +815,150 @@ execute_command = "Deny"
         dir
     }
 
+    #[test]
+    fn personality_files_outside_the_source_are_reported_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(&elsewhere.path().join("SOUL.md"), &random());
+        write(
+            &dir.path().join("config.toml"),
+            &format!("workspace_dir = \"{}\"\n", elsewhere.path().display()),
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
+        // A SOUL.md inside the source, named through `..`, is still offered
+        // beside the outside workspace's IDENTITY.md being reported.
+        let soul = random();
+        write(&dir.path().join("SOUL.md"), &soul);
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            &format!(
+                "workspace_dir = \"{}\"\nsoul_path = \"sub/../SOUL.md\"\n",
+                elsewhere.path().display()
+            ),
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        let offered = preview.personality.expect("in-source SOUL.md offered");
+        assert_eq!(offered.text, soul);
+        assert_eq!(offered.files, [dir.path().join("SOUL.md")]);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
+        // One that escapes through `..` is not read.
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
+    }
+
+    #[test]
+    fn personality_files_are_offered_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (soul, identity) = (dir.path().join("SOUL.md"), dir.path().join("IDENTITY.md"));
+        let paths = [soul.clone(), identity.clone()];
+        assert_eq!(personality(dir.path(), &paths), None, "neither exists");
+        let (a, b) = (random(), random());
+        write(&soul, &format!("  {a}\n"));
+        write(&identity, "\n");
+        let offered = personality(dir.path(), &paths).unwrap();
+        assert_eq!(
+            (offered.text.as_str(), offered.files.as_slice()),
+            (a.as_str(), &paths[..1])
+        );
+        write(&identity, &b);
+        assert_eq!(
+            personality(dir.path(), &paths).unwrap().text,
+            format!("{a}\n\n{b}")
+        );
+        // Too long together, not text, or not a file: not offered.
+        write(&identity, &"x".repeat(a206_core::agents::MAX_PERSONALITY));
+        assert_eq!(personality(dir.path(), &paths), None);
+        std::fs::write(&identity, [0xff, 0xfe]).unwrap();
+        assert_eq!(personality(dir.path(), &paths), None);
+        std::fs::remove_file(&identity).unwrap();
+        std::fs::create_dir(&identity).unwrap();
+        assert_eq!(personality(dir.path(), &paths), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personality_files_reached_through_a_link_are_not_read() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (random(), random());
+        write(&dir.path().join("notes.md"), &a);
+        write(&elsewhere.path().join("SOUL.md"), &b);
+        let soul = dir.path().join("SOUL.md");
+        // A link to another file in the source is refused like any link.
+        std::os::unix::fs::symlink(dir.path().join("notes.md"), &soul).unwrap();
+        assert_eq!(personality(dir.path(), std::slice::from_ref(&soul)), None);
+        // So is a file under a linked directory that leads out of it.
+        let linked = dir.path().join("workspace");
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        assert_eq!(personality(dir.path(), &[linked.join("SOUL.md")]), None);
+        // In a preview, a SOUL.md in the source is still offered beside an
+        // IDENTITY.md under that linked workspace, which is reported.
+        std::fs::remove_file(&soul).unwrap();
+        write(&soul, &a);
+        write(&elsewhere.path().join("IDENTITY.md"), &b);
+        write(&dir.path().join("config.toml"), "soul_path = \"SOUL.md\"\n");
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality.expect("in-source SOUL.md").text, a);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
+        // `..` after a linked directory is taken as the filesystem takes it.
+        std::fs::remove_file(&linked).unwrap();
+        let (other, c) = (dir.path().join("other"), random());
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        write(&other.join("SOUL.md"), &c);
+        std::os::unix::fs::symlink(other.join("sub"), &linked).unwrap();
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"workspace/../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality.expect("other/SOUL.md").text, c);
+    }
+
+    #[test]
+    fn a_personality_path_through_a_missing_directory_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("SOUL.md"), &random());
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"missing/../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
+    }
+
+    #[test]
+    fn a_personality_file_named_twice_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = random();
+        write(&dir.path().join("workspace").join("IDENTITY.md"), &identity);
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"workspace/IDENTITY.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        let offered = preview.personality.expect("IDENTITY.md offered");
+        assert_eq!(offered.text, identity);
+        assert_eq!(offered.files.len(), 1);
+    }
+
     fn rand_port() -> u16 {
         (uuid::Uuid::new_v4().as_u128() % 20_000) as u16
     }
@@ -773,10 +1019,18 @@ execute_command = "Deny"
                 "{category:?}"
             );
         }
+        // SOUL.md is offered as personality, not listed as instructions.
         assert!(
-            preview
+            !preview
                 .unsupported
                 .contains(&Unsupported::WorkspaceInstructions)
+        );
+        let soul = std::fs::read_to_string(dir.path().join("workspace").join("SOUL.md")).unwrap();
+        let personality = preview.personality.as_ref().expect("personality offered");
+        assert_eq!(personality.text, soul);
+        assert_eq!(
+            personality.files,
+            [dir.path().join("workspace").join("SOUL.md")]
         );
         assert!(preview.unsupported.contains(&Unsupported::SystemPrompt));
         // Neither the token nor the MCP command reaches the preview, in
