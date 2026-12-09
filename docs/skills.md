@@ -166,7 +166,11 @@ from the next request. A listed skill that is missing, unapproved or changed is
 left out. The folders are read like a skill tool call, under the same time limit
 and bound on outstanding reads, and a cancelled run stops waiting for them; a
 folder that cannot be read in time leaves the section out and is logged rather
-than failing the run. The list is the one the definition had when the
+than failing the run. The folders are read only when the Skills extension is on
+and at least one listed skill is approved; if approvals or project access change
+while they are read, the section is left out of that request. Whole entries are
+kept, in order, while the section fits the 64 KiB a `skill_list` result may
+take; the rest are counted as left out, and `skill_list` still names them. The list is the one the definition had when the
 conversation started (AGT-006); conversations started before agents recorded it
 offer none. The section carries each skill's name and description, with
 credentials removed as from skill tool results, so approving a skill an agent

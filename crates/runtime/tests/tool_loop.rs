@@ -3868,7 +3868,13 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     );
     // A PEM header without its end marker stays within its own entry.
     let described = format!("{description} {key} -----BEGIN PRIVATE KEY-----");
-    for (name, about) in [(&listed, &described), (&unlisted, &other_description)] {
+    // One listed skill too long to fit the section is left out whole.
+    let (big, long) = (nonce(), "word ".repeat(14_000));
+    for (name, about) in [
+        (&listed, &described),
+        (&unlisted, &other_description),
+        (&big, &long),
+    ] {
         let dir = rig._state.path().join("skills").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3915,7 +3921,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
         capabilities: None,
         routes: vec![],
         reviewers: vec![],
-        skills: vec![missing.clone(), listed.clone()],
+        skills: vec![missing.clone(), listed.clone(), big.clone()],
         max_active: 1,
         accepts_from: vec![],
         avatar: None,
@@ -3979,6 +3985,11 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     // Only what it lists, and only what the user approved.
     assert!(!section.contains(&unlisted) && !section.contains(&other_description));
     assert!(!section.contains(&missing));
+    assert!(!section.contains(&big), "{section}");
+    assert!(
+        section.contains("1 more listed skills were left out"),
+        "{section}"
+    );
     // After the agent's own instructions.
     let instructions = thread.agent.as_ref().unwrap().instructions.clone();
     assert!(system.find(&instructions).unwrap() < system.find("## Offered skills").unwrap());

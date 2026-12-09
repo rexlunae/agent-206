@@ -211,6 +211,9 @@ fn bounded_output(mut text: String, limit: usize) -> String {
 }
 /// Most ancestors followed when combining delegated permissions.
 const MAX_LINEAGE: usize = 32;
+/// The most an agent's offered-skills section may take in each request:
+/// the size a `skill_list` result may have.
+const OFFERED_SKILLS_LIMIT: usize = crate::tools::MAX_OUTPUT;
 /// A thread followed by each of its ancestors, nearest first.
 pub(super) fn lineage(store: &Store, id: Id) -> Result<Vec<&Thread>> {
     let mut lineage = vec![store.thread(id)?];
@@ -881,12 +884,27 @@ impl Gateway {
     /// read in time offers none and is logged rather than failing the run.
     /// Credentials in the descriptions are removed, as from skill tool
     /// results. `None` when the run is cancelled while reading.
+    fn skills_extension_enabled(&self) -> Result<bool> {
+        Ok(self
+            .lock()?
+            .state
+            .plugins
+            .iter()
+            .any(|p| p.id == crate::skill_tool::EXTENSION && p.enabled))
+    }
     async fn offered_skills(&self, id: Id, cancel: &CancellationToken) -> Result<Option<String>> {
         let Some(agent) = self.view(id)?.thread.agent.filter(|a| !a.skills.is_empty()) else {
             return Ok(Some(String::new()));
         };
         let sources = self.skill_sources(id)?;
-        let read = crate::skill_tool::io(move || Ok(crate::skill_tool::offers(&sources)?));
+        // Only when one of the agent's skills is approved and the Skills
+        // extension that loads them is on does a scan take one of the
+        // shared read slots.
+        if !sources.approves_any(agent.skills.iter()) || !self.skills_extension_enabled()? {
+            return Ok(Some(String::new()));
+        }
+        let scanned = sources.clone();
+        let read = crate::skill_tool::io(move || Ok(crate::skill_tool::offers(&scanned)?));
         let offers = tokio::select! {
             () = cancel.cancelled() => return Ok(None),
             read = read => match read {
@@ -897,6 +915,11 @@ impl Gateway {
                 }
             },
         };
+        // An approval withdrawn, or project access lost, while the scan ran
+        // leaves the section out of this round; the next round scans again.
+        if self.skill_sources(id)? != sources {
+            return Ok(Some(String::new()));
+        }
         let offered: Vec<_> = agent
             .skills
             .iter()
@@ -925,11 +948,29 @@ impl Gateway {
         if described.is_empty() {
             return Ok(Some(String::new()));
         }
-        let index = a206_skills::index(
-            described
-                .iter()
-                .map(|(name, description)| (*name, description.as_deref())),
-        );
+        // Whole entries, in the agent's order, while the index stays within
+        // the limit a skill_list result has; the rest are named as left out
+        // so the model can still find them with skill_list.
+        let mut index = String::new();
+        let mut kept = 0;
+        for count in 1..=described.len() {
+            let next = a206_skills::index(
+                described[..count]
+                    .iter()
+                    .map(|(name, description)| (*name, description.as_deref())),
+            );
+            if next.len() > OFFERED_SKILLS_LIMIT {
+                break;
+            }
+            (index, kept) = (next, count);
+        }
+        if kept < described.len() {
+            index = format!(
+                "{}\n\n{} more listed skills were left out for length; skill_list names them.",
+                index.trim_end(),
+                described.len() - kept
+            );
+        }
         Ok(Some(format!(
             "\n\n## Offered skills\n\n{}",
             index.trim_end()
