@@ -826,6 +826,7 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let root = profile.path().to_owned();
     let serving = root.clone();
+    // Detached: the broker serves until the test's runtime shuts down.
     tokio::spawn(async move { a206_broker::serve(&serving).await.unwrap() });
     let mut user = None;
     for _ in 0..500 {
@@ -894,16 +895,6 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         panic!("no pairing");
     };
     let board = board(&root, workspace.path()).await;
-    assert_eq!(
-        send(
-            &board.gateway,
-            Command::PairBroker {
-                pairing: a206_core::BrokerPairing::new(token.expose().to_owned()),
-            },
-        )
-        .await,
-        Reply::Ok
-    );
     let mut lender = Client::connect(&root, Role::Gateway).await.unwrap();
     lender
         .call(BrokerRequest::GatewayAuth {
@@ -912,6 +903,7 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         .await
         .unwrap();
     let closing = view(board.open(board.draft("Closes")).await).ticket;
+    let unpaired = view(board.open(board.draft("Closes unpaired")).await).ticket;
     let staying = view(board.open(board.draft("Stays open")).await).ticket;
     let now = a206_vault::unix_now();
     let mut lend = async |ticket: Id| match lender
@@ -935,8 +927,8 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     };
     let ends = lend(closing.id).await;
     let stays = lend(staying.id).await;
+    let survives = lend(unpaired.id).await;
 
-    // A comment closes nothing; cancelling does.
     let state = async |user: &mut Client, id| -> LeaseState {
         let BrokerReply::Leases(leases) = user.call(BrokerRequest::Leases).await.unwrap() else {
             panic!("no leases");
@@ -944,6 +936,42 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         let lease: &Lease = leases.iter().find(|lease| lease.id == id).unwrap();
         lease.state
     };
+
+    // A ticket closed while the gateway cannot reach the vault keeps its
+    // lease for now (no use names a closed ticket), but cannot reopen
+    // until the lease has ended.
+    let cancel = StatusChange::Cancel {
+        reason: "not needed".into(),
+    };
+    let cancelled = board.status(unpaired.id, cancel.clone()).await;
+    assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
+    assert_eq!(state(&mut user, survives).await, LeaseState::Live);
+    assert!(kind(board.status(unpaired.id, StatusChange::Reopen).await).is_some());
+    assert_eq!(
+        board.get(unpaired.id).await.ticket.status,
+        TicketStatus::Cancelled
+    );
+    assert_eq!(
+        send(
+            &board.gateway,
+            Command::PairBroker {
+                pairing: a206_core::BrokerPairing::new(token.expose().to_owned()),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let reopened = board.status(unpaired.id, StatusChange::Reopen).await;
+    assert_eq!(view(reopened).ticket.status, TicketStatus::Ready);
+    assert!(matches!(
+        state(&mut user, survives).await,
+        LeaseState::Revoked {
+            by: LeaseEnd::TicketClosed,
+            ..
+        }
+    ));
+
+    // A comment closes nothing; cancelling does.
     assert!(matches!(
         board
             .change(closing.id, None, TicketChange::Comment("first pass".into()))
@@ -951,14 +979,7 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
         Reply::Ticket(_)
     ));
     assert_eq!(state(&mut user, ends).await, LeaseState::Live);
-    let cancelled = board
-        .status(
-            closing.id,
-            StatusChange::Cancel {
-                reason: "not needed".into(),
-            },
-        )
-        .await;
+    let cancelled = board.status(closing.id, cancel).await;
     assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
     assert!(matches!(
         state(&mut user, ends).await,
