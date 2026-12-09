@@ -5,7 +5,7 @@
 //! handoff shows while the dialog is open.
 use super::{
     Opened, party_from, party_mid, party_name, party_value, priority_tone, status_tone,
-    waiting_text,
+    takes_tickets, waiting_text,
 };
 use crate::{
     call,
@@ -15,8 +15,9 @@ use crate::{
     route::Route,
 };
 use a206_core::tickets::{
-    Actor, Link, Party, Requester, StatusChange, TicketChange, TicketEdit, TicketEntry,
-    TicketEvent, TicketPriority, TicketStatus, TicketTrail, TicketView, TrailStep, WaitingOn,
+    Actor, Link, MAX_EVIDENCE, Party, Requester, StatusChange, TicketChange, TicketEdit,
+    TicketEntry, TicketEvent, TicketKind, TicketPriority, TicketStatus, TicketTrail, TicketView,
+    TrailStep, WaitingOn,
 };
 use a206_core::{Agents, Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
@@ -107,6 +108,8 @@ fn Loaded(
     let mut cancelling = use_signal(|| false);
     let mut reason = use_signal(String::new);
     let mut comment = use_signal(String::new);
+    let mut picked = use_signal(|| None::<u32>);
+    let mut evidence = use_signal(String::new);
     // Every change names the revision it read; a comment needs none.
     let mut change =
         move |change: TicketChange, revision: Option<u64>, after: Option<Signal<String>>| {
@@ -153,7 +156,9 @@ fn Loaded(
             staffed
                 .read()
                 .iter()
-                .filter(|(project, _)| *project == ticket.project)
+                .filter(|(project, agent)| {
+                    *project == ticket.project && takes_tickets(agent, names.as_ref())
+                })
                 .map(|(_, agent)| Party::Agent(agent.clone())),
         )
         .chain((ticket.owner != Party::User).then(|| ticket.owner.clone()))
@@ -175,9 +180,30 @@ fn Loaded(
         depends_on: ticket.depends_on.clone(),
         links: ticket.links.clone(),
     };
+    // The criteria still to check; a task is Done only once there are none.
+    let unchecked: Vec<(u32, String)> = ticket
+        .acceptance
+        .iter()
+        .filter(|c| c.check.is_none())
+        .map(|c| (c.id, c.text.clone()))
+        .collect();
+    let blocked = blocks_done(ticket.kind, unchecked.len());
     let mut entries: Vec<MenuEntry> = moves(ticket.status)
         .into_iter()
-        .map(|(_, label)| MenuEntry::item(label, label))
+        .map(|(to, label)| {
+            let waits = blocked && to == StatusChange::Done;
+            MenuEntry::Item {
+                id: label.into(),
+                label: if waits {
+                    "Done, once every criterion is checked".into()
+                } else {
+                    label.into()
+                },
+                shortcut: None,
+                danger: false,
+                disabled: waits,
+            }
+        })
         .collect();
     if ticket.status.is_open() {
         entries.push(MenuEntry::Item {
@@ -190,6 +216,19 @@ fn Loaded(
     }
     let status = ticket.status;
     let now = crate::catalogs::now();
+    let criterion_now = picked()
+        .filter(|id| unchecked.iter().any(|(open, _)| open == id))
+        .or_else(|| unchecked.first().map(|(id, _)| *id));
+    let criterion_value = criterion_now.map(|id| id.to_string());
+    let criterion_shown = use_memo(use_reactive!(|criterion_value| criterion_value));
+    let criterion_choices: Vec<SelectChoice> = unchecked
+        .iter()
+        .map(|(id, text)| SelectChoice::new(id.to_string(), text.clone()))
+        .collect();
+    let evidence_fits = {
+        let evidence = evidence.read();
+        !evidence.trim().is_empty() && evidence.len() <= MAX_EVIDENCE
+    };
     let checked = ticket
         .acceptance
         .iter()
@@ -200,7 +239,7 @@ fn Loaded(
         description: rsx! { Cluster { tag: HtmlTag::Span, inline: true,
             Badge { tone: status_tone(ticket.status), "{ticket.status.label()}" }
             Badge { tone: priority_tone(ticket.priority), "{ticket.priority.label()} priority" }
-            if ticket.kind == a206_core::tickets::TicketKind::Goal { Badge { "Goal" } }
+            if ticket.kind == TicketKind::Goal { Badge { "Goal" } }
         } },
         footer: rsx! { Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Close" } },
         if let Some(report) = failure() {
@@ -229,7 +268,7 @@ fn Loaded(
                     onchange: move |value: String| change(TicketChange::Assign { to: party_from(&value) }, revision, None) } }
             Field { label: rsx! { "Priority" },
                 Select { label: name!("Ticket priority"), value: ReadSignal::from(priority_shown),
-                    availability: Availability::enabled_when(ready),
+                    availability: Availability::enabled_when(ready && status.is_open()),
                     options: TicketPriority::ALL.into_iter().map(|p| SelectChoice::new(format!("{p:?}"), p.label())).collect(),
                     onchange: {
                         let edit = edit.clone();
@@ -286,6 +325,21 @@ fn Loaded(
                             leading_label: if criterion.check.is_some() { name!("Checked") } else { name!("Not checked") },
                             headline: rsx! { "{criterion.text}" },
                             supporting: criterion.check.as_ref().map(|check| rsx! { "{check.evidence}" }) }
+                    }
+                }
+                if status.is_open() && !unchecked.is_empty() {
+                    Field { label: rsx! { "Criterion to check" },
+                        Select { label: name!("Criterion to check"), value: ReadSignal::from(criterion_shown), options: criterion_choices,
+                            onchange: move |value: String| picked.set(value.parse().ok()) } }
+                    Field { label: rsx! { "Evidence" }, hint: rsx! { "What was run or seen, and its result." },
+                        Textarea { value: ReadSignal::from(evidence), oninput: move |value| evidence.set(value), rows: "2" } }
+                    Cluster {
+                        Button { variant: ButtonVariant::Secondary,
+                            availability: Availability::enabled_when(ready && evidence_fits && criterion_now.is_some()),
+                            onclick: move |_| if let Some(criterion) = criterion_now {
+                                change(TicketChange::Check { criterion, evidence: evidence.peek().trim().to_owned() }, revision, Some(evidence));
+                            },
+                            "Check it" }
                     }
                 }
             }
@@ -390,6 +444,12 @@ fn link_kind(link: &Link) -> &'static str {
     }
 }
 
+/// Whether a ticket of `kind` with `unchecked` criteria left must wait for
+/// them before it is Done: a task must; a goal is done when its owner says.
+fn blocks_done(kind: TicketKind, unchecked: usize) -> bool {
+    kind == TicketKind::Task && unchecked > 0
+}
+
 /// One history entry in words.
 fn describe(entry: &TicketEntry, agents: Option<&Agents>) -> String {
     match &entry.event {
@@ -439,6 +499,13 @@ mod tests {
                     .all(|(to, _)| !matches!(to, StatusChange::Reopen) || !status.is_open())
             );
         }
+    }
+
+    #[test]
+    fn only_a_task_waits_for_its_criteria() {
+        assert!(blocks_done(TicketKind::Task, 1));
+        assert!(!blocks_done(TicketKind::Task, 0));
+        assert!(!blocks_done(TicketKind::Goal, 2));
     }
 
     #[test]

@@ -7,9 +7,10 @@ use super::{
 };
 use crate::{
     agent_files::Toggle,
+    call,
     error::ErrorNotice,
     forms::PageSection,
-    fresh::{Fresh, use_fresh},
+    fresh::{Fresh, Read, use_fresh_read},
 };
 use a206_core::Command;
 use a206_core::tickets::{MAX_PAGE, Party, TicketPage, TicketQuery, TicketStatus, TicketSummary};
@@ -17,7 +18,8 @@ use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-/// Which of a project's tickets to read: the open ones, or every one.
+/// Which of a project's tickets the Tickets tab reads: the open ones, or
+/// every one.
 fn query(project: Uuid, closed: bool) -> TicketQuery {
     TicketQuery {
         project,
@@ -31,22 +33,81 @@ fn query(project: Uuid, closed: bool) -> TicketQuery {
     }
 }
 
-/// The two ticket tabs of a project's Work board, sharing one read.
+/// The tickets In motion reads: open and out of the backlog, so neither the
+/// backlog nor closed tickets take its pages.
+fn moving_query(project: Uuid) -> TicketQuery {
+    TicketQuery {
+        project,
+        statuses: TicketStatus::ALL
+            .into_iter()
+            .filter(|status| status.is_open() && *status != TicketStatus::Backlog)
+            .collect(),
+        limit: MAX_PAGE,
+        ..TicketQuery::default()
+    }
+}
+
+/// The first `pages` pages of what `query` matches, newest first, as one
+/// page whose `next` reads on past them.
+fn read_pages(query: TicketQuery, pages: u32) -> Read<TicketPage> {
+    Box::pin(async move {
+        let mut all = TicketPage {
+            tickets: Vec::new(),
+            next: None,
+        };
+        let mut before = None;
+        for _ in 0..pages.max(1) {
+            let query = TicketQuery {
+                before,
+                ..query.clone()
+            };
+            let page = call(Command::Tickets { query })
+                .await
+                .and_then(decode_page)?;
+            all.tickets.extend(page.tickets);
+            all.next = page.next;
+            match page.next {
+                Some(next) => before = Some(next),
+                None => break,
+            }
+        }
+        Ok(all)
+    })
+}
+
+/// As many pages of a ticket list as the user has asked to see, read again
+/// whenever the gateway records a change.
+fn use_pages(query: impl Fn() -> TicketQuery + 'static) -> (Fresh<TicketPage>, Signal<u32>) {
+    let pages = use_signal(|| 1u32);
+    let tickets = use_fresh_read(true, move || read_pages(query(), *pages.peek()));
+    (tickets, pages)
+}
+
+/// The two ticket tabs of a project's Work board.
 #[component]
 pub(crate) fn TicketsBoard(project: Uuid) -> Element {
-    let closed = use_signal(|| false);
-    let tickets = use_fresh(
-        true,
-        move || Command::Tickets {
-            query: query(project, *closed.peek()),
-        },
-        decode_page,
-    );
     let agents = crate::agents::use_agents();
     rsx! {
-        TabPanel { value: "tickets", keep_mounted: true, Board { project, tickets, closed, agents } }
-        TabPanel { value: "motion", keep_mounted: true, InMotion { project, tickets, agents } }
+        TabPanel { value: "tickets", keep_mounted: true, Board { project, agents } }
+        TabPanel { value: "motion", keep_mounted: true, InMotion { project, agents } }
     }
+}
+
+/// Reads one more page of `tickets`, when there is one.
+#[component]
+fn Older(tickets: Fresh<TicketPage>, pages: Signal<u32>) -> Element {
+    let mut pages = pages;
+    let page = tickets.value.read();
+    let Some(page) = page.as_ref().filter(|page| page.next.is_some()) else {
+        return rsx! {};
+    };
+    let shown = page.tickets.len();
+    rsx! { Cluster {
+        Text { tone: TextTone::Muted, "Showing the newest {shown}." }
+        Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
+            onclick: move |_| { pages += 1; tickets.reload(); },
+            "Show older tickets" }
+    } }
 }
 
 /// What to say beside a ticket on the board: who has it, and what it waits on.
@@ -59,14 +120,10 @@ fn beside(ticket: &TicketSummary, agents: Option<&a206_core::Agents>) -> String 
 }
 
 #[component]
-fn Board(
-    project: Uuid,
-    tickets: Fresh<TicketPage>,
-    closed: Signal<bool>,
-    agents: Fresh<a206_core::Agents>,
-) -> Element {
+fn Board(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
     let mut creating = use_signal(|| false);
-    let mut closed = closed;
+    let mut closed = use_signal(|| false);
+    let (tickets, mut pages) = use_pages(move || query(project, *closed.peek()));
     let now = crate::catalogs::now();
     let page = tickets.value.read().clone();
     let names = agents.value.read().clone();
@@ -78,7 +135,7 @@ fn Board(
                 Icon { name: IconName::Plus, size: IconSize::Sm } "New ticket" }
         },
         Toggle { label: rsx! { "Show done and cancelled tickets" }, selected: closed(),
-            onchange: move |show: bool| { closed.set(show); tickets.reload(); } }
+            onchange: move |show: bool| { closed.set(show); pages.set(1); tickets.reload(); } }
         if let Some(report) = (tickets.failure)() {
             ErrorNotice { report, title: "Tickets unavailable".to_string() }
         }
@@ -95,9 +152,7 @@ fn Board(
                         rows: page.tickets.iter().filter(|t| t.status == status)
                             .map(|t| (t.clone(), Some(beside(t, names.as_ref())))).collect::<Vec<_>>() }
                 }
-                if page.next.is_some() {
-                    Text { tone: TextTone::Muted, "Showing the newest {page.tickets.len()} tickets." }
-                }
+                Older { tickets, pages }
             },
         }
         if creating() {
@@ -109,11 +164,8 @@ fn Board(
 /// Every open ticket that is not in the backlog, by who holds it now, so
 /// work can be followed as it passes from agent to agent.
 #[component]
-fn InMotion(
-    project: Uuid,
-    tickets: Fresh<TicketPage>,
-    agents: Fresh<a206_core::Agents>,
-) -> Element {
+fn InMotion(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
+    let (tickets, pages) = use_pages(move || moving_query(project));
     let mut only = use_signal(String::new);
     let now = crate::catalogs::now();
     let names = agents.value.read().clone();
@@ -122,7 +174,6 @@ fn InMotion(
         .read()
         .iter()
         .flat_map(|page| page.tickets.iter())
-        .filter(|t| t.status.is_open() && t.status != TicketStatus::Backlog)
         .cloned()
         .collect();
     // Each holder once, in the order first met.
@@ -153,7 +204,7 @@ fn InMotion(
         if let Some(report) = (tickets.failure)() {
             ErrorNotice { report, title: "Tickets unavailable".to_string() }
         }
-        if moving.is_empty() {
+        if moving.is_empty() && tickets.value.read().is_some() {
             Text { tone: TextTone::Muted, "No ticket is moving: none is ready, active, waiting or in review." }
         }
         for holder in shown {
@@ -161,6 +212,7 @@ fn InMotion(
                 rows: moving.iter().filter(|t| &t.assignee == holder)
                     .map(|t| (t.clone(), Some(motion_detail(t, names.as_ref())))).collect::<Vec<_>>() }
         }
+        Older { tickets, pages }
     } }
 }
 
@@ -190,5 +242,13 @@ mod tests {
         assert!(query(project, false).statuses.is_empty());
         assert_eq!(query(project, true).statuses.len(), TicketStatus::ALL.len());
         assert_eq!(query(project, true).limit, MAX_PAGE);
+    }
+
+    #[test]
+    fn in_motion_reads_neither_the_backlog_nor_closed_tickets() {
+        let statuses = moving_query(Uuid::new_v4()).statuses;
+        assert!(!statuses.contains(&TicketStatus::Backlog));
+        assert!(statuses.iter().all(|status| status.is_open()));
+        assert!(statuses.contains(&TicketStatus::Review));
     }
 }

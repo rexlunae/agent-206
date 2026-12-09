@@ -1,6 +1,6 @@
 //! Opening a ticket in a project: what is wanted, how to tell it is done,
 //! and who owns it (TKT-001).
-use super::{party_from, party_name, party_value};
+use super::{party_from, party_name, party_value, takes_tickets};
 use crate::{Saving, State, agent_files::Toggle, forms::FormDialog};
 use a206_core::Command;
 use a206_core::tickets::{
@@ -64,19 +64,28 @@ pub(super) fn NewTicketDialog(project: Uuid, onclose: EventHandler<()>) -> Eleme
     let mut acceptance = use_signal(String::new);
     let mut kind = use_signal(|| TicketKind::Task);
     let mut priority = use_signal(|| TicketPriority::Normal);
-    let mut owner = use_signal(|| {
-        staffed
-            .peek()
-            .first()
-            .map_or(Party::User, |(id, _)| Party::Agent(id.clone()))
-    });
+    // None until the user picks: the first staffed agent that takes
+    // tickets, else the user.
+    let mut owner = use_signal(|| None::<Party>);
     let mut backlog = use_signal(|| false);
     let kind_value = use_memo(move || Some(format!("{:?}", kind())));
     let priority_value = use_memo(move || Some(format!("{:?}", priority())));
-    let owner_shown = use_memo(move || Some(party_value(&owner())));
     let names = agents.value.read().clone();
+    let eligible: Vec<String> = staffed
+        .read()
+        .iter()
+        .filter(|(id, _)| takes_tickets(id, names.as_ref()))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let chosen = owner().unwrap_or_else(|| {
+        eligible
+            .first()
+            .map_or(Party::User, |id| Party::Agent(id.clone()))
+    });
+    let chosen_value = party_value(&chosen);
+    let owner_shown = use_memo(use_reactive!(|chosen_value| Some(chosen_value)));
     let owners: Vec<SelectChoice> = std::iter::once(SelectChoice::new("user", "You"))
-        .chain(staffed.read().iter().map(|(id, _)| {
+        .chain(eligible.iter().map(|id| {
             let party = Party::Agent(id.clone());
             SelectChoice::new(party_value(&party), party_name(&party, names.as_ref()))
         }))
@@ -95,7 +104,7 @@ pub(super) fn NewTicketDialog(project: Uuid, onclose: EventHandler<()>) -> Eleme
                 brief: brief.peek().clone(),
                 acceptance: criteria(&acceptance.peek()),
                 priority: priority(),
-                owner: owner.peek().clone(),
+                owner: chosen.clone(),
                 parent: None,
                 depends_on: Default::default(),
                 links: Vec::new(),
@@ -112,7 +121,7 @@ pub(super) fn NewTicketDialog(project: Uuid, onclose: EventHandler<()>) -> Eleme
         Cluster {
             Field { label: rsx! { "Owner" },
                 Select { label: name!("Ticket owner"), value: ReadSignal::from(owner_shown), options: owners,
-                    onchange: move |value: String| owner.set(party_from(&value)) } }
+                    onchange: move |value: String| owner.set(Some(party_from(&value))) } }
             Field { label: rsx! { "Priority" },
                 Select { label: name!("Ticket priority"), value: ReadSignal::from(priority_value),
                     options: TicketPriority::ALL.into_iter().map(|p| SelectChoice::new(format!("{p:?}"), p.label())).collect(),

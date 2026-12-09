@@ -42,6 +42,13 @@ pub(crate) fn party_name(party: &Party, agents: Option<&Agents>) -> String {
     }
 }
 
+/// Whether a staffed agent can be given a ticket now: not while it is
+/// disabled (AGT-007). While the agents are still being read, it is offered
+/// and the gateway decides.
+pub(crate) fn takes_tickets(id: &str, agents: Option<&Agents>) -> bool {
+    agents.is_none_or(|agents| agents.get(id).is_some_and(|agent| !agent.disabled))
+}
+
 /// Who `party` is, inside a sentence: "you" for the user.
 pub(crate) fn party_mid(party: &Party, agents: Option<&Agents>) -> String {
     match party {
@@ -204,6 +211,24 @@ mod tests {
 }
 
 #[cfg(test)]
+mod owner_tests {
+    use super::takes_tickets;
+
+    #[test]
+    fn a_disabled_agent_takes_no_tickets() {
+        let mut agents = a206_core::Agents::default();
+        let mut rae = a206_core::AgentSummary::from(&crate::agents::tests::agent("rae", "Rae"));
+        agents.agents.push(rae.clone());
+        assert!(takes_tickets("rae", Some(&agents)));
+        rae.disabled = true;
+        agents.agents[0] = rae;
+        assert!(!takes_tickets("rae", Some(&agents)));
+        assert!(!takes_tickets("nobody", Some(&agents)));
+        assert!(takes_tickets("rae", None));
+    }
+}
+
+#[cfg(test)]
 mod app_tests {
     use super::Opened;
     use crate::agents::tests::{answers, staffed};
@@ -272,6 +297,9 @@ mod app_tests {
         assert!(html.contains("<strong>main</strong>"), "{html}");
         assert!(html.contains("0 of 1 checked"), "{html}");
         assert!(html.contains("The tag is signed"), "{html}");
+        // Its unchecked criterion can be checked here, with evidence.
+        assert!(html.contains("Criterion to check"), "{html}");
+        assert!(html.contains("Check it"), "{html}");
         // What can be done with it.
         assert!(html.contains("Move to"), "{html}");
         assert!(html.contains("Add comment"), "{html}");
