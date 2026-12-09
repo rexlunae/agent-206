@@ -3,11 +3,11 @@
 //! above or below it. Navigation does not restart the gateway connection or
 //! its polling.
 use crate::{
-    State, appearance_navigation,
+    State,
     client::{refresh, setup_required},
     conversation, empty_snapshot,
     error::ErrorNotice,
-    palette,
+    overlays, palette,
     route::Route,
     settings,
     state::{preloaded, theme_from},
@@ -36,7 +36,7 @@ fn use_state_provider() -> State {
         gateway_generation: use_signal(|| 0),
         loaded: use_signal(|| shown),
         theme: use_context::<Signal<ThemeChoice>>(),
-        appearance: use_context::<appearance_navigation::Open>().0,
+        appearance: use_context::<overlays::Open>().appearance,
         setup: use_signal(setup_required),
         #[cfg(target_arch = "wasm32")]
         sign_in: use_signal(|| false),
@@ -121,32 +121,67 @@ pub(crate) fn Shell() -> Element {
     let setup = (state.setup)();
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
-    use_context_provider(crate::tasks::Tasks::new);
+    let tasks = use_context_provider(crate::tasks::Tasks::new);
+    let details = use_context::<conversation::Details>();
+    let open = use_context::<overlays::Open>();
+    let busy = use_context_provider(|| open.busy);
+    let mode_prompts = use_signal(|| false);
+    let overlays = use_context_provider(|| {
+        overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
+    });
     let opened = crate::tickets::Opened::use_new();
     use_context_provider(|| opened);
     // Here, not in the sidebar, so each width outlives the sidebar while
     // setup hides it, and the menu bar can fold it too.
     use_context_provider(NavWidths::new);
     let route = use_route::<Route>();
-    use_context::<conversation::Details>().use_closed_when_hidden(&route);
+    details.use_closed_when_hidden(&route);
     let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup;
-    appearance_navigation::use_open_pending(navigable);
-    // Close it when they do, so it does not reappear unasked afterwards.
+    overlays::use_open_pending(navigable);
+    // Close overlays when sign-in or setup replaces the workspace, so they do
+    // not reappear unasked afterwards.
     use_effect(move || {
         #[cfg(target_arch = "wasm32")]
         let gated = (state.sign_in)() || (state.setup)();
         #[cfg(not(target_arch = "wasm32"))]
         let gated = (state.setup)();
-        if gated && *palette.peek() {
-            palette.set(false);
-        }
-        if gated && *state.appearance.peek() {
-            let mut appearance = state.appearance;
-            appearance.set(false);
+        if gated {
+            overlays.close_all();
         }
     });
+    // Ensure overlays opened via history interception or deep-link replay
+    // never collide with sibling overlays.
+    use_effect(move || {
+        let settings_open = (open.settings)().is_some();
+        let appearance_open = (open.appearance)();
+        if settings_open || appearance_open {
+            if *palette.peek() {
+                palette.set(false);
+            }
+            if details.open.peek().is_some() {
+                let mut details_open = details.open;
+                details_open.set(None);
+            }
+            if *mode_prompts.peek() {
+                let mut mp = mode_prompts;
+                mp.set(false);
+            }
+            if tasks.current().is_some() {
+                tasks.close();
+            }
+        }
+    });
+    // Navigation to another route closes mode prompts (settings & appearance
+    // are already closed by OverlayNavigation on route changes).
+    let mut last_route = use_signal(|| route.clone());
+    use_effect(use_reactive!(|route| {
+        if *last_route.peek() != route {
+            last_route.set(route);
+            overlays.close_mode_prompts();
+        }
+    }));
     let mut frame = use_signal(|| None::<std::rc::Rc<MountedData>>);
     // A menu item that changes the page can take the focused control away
     // with the page it leaves, which leaves later keys with the document
@@ -179,23 +214,25 @@ pub(crate) fn Shell() -> Element {
                 }
                 if navigable && palette::opens(&event) {
                     event.prevent_default();
-                    if can_open_palette(appearance_page, *state.appearance.peek()) {
+                    if can_open_palette(appearance_page, overlays.any_modal_open()) {
                         palette.set(true);
                     }
                 }
             },
             crate::menu::MenuBar {}
             if navigable { Sidebar {} }
-            if navigable { palette::CommandPalette { open: palette, route } }
-            if navigable { crate::tasks::TaskDialog {} }
-            if navigable { crate::tickets::TicketDialog {} }
-            if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             AppMain {
                 Notices {}
                 AppView { id: "workspace-main",
                     if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
                 }
             }
+            if navigable { palette::CommandPalette { open: palette, route } }
+            if navigable { crate::tasks::TaskDialog {} }
+            if navigable { crate::tickets::TicketDialog {} }
+            if navigable { crate::settings_hub::SettingsDialog {} }
+            if navigable { settings::ModePromptsDialog {} }
+            if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
         }
     }
 }
@@ -216,8 +253,8 @@ async fn focus_frame(frame: std::rc::Rc<MountedData>) {
     }
 }
 
-pub(crate) fn can_open_palette(appearance_page: bool, appearance_open: bool) -> bool {
-    !appearance_open && !appearance_page
+pub(crate) fn can_open_palette(appearance_page: bool, modal_open: bool) -> bool {
+    !modal_open && !appearance_page
 }
 
 /// The last command's status, a gateway outage and a dismissible command

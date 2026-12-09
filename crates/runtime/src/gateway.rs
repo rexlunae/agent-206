@@ -1228,7 +1228,11 @@ impl Gateway {
                 GatewayError::Conflict("thread is already running"),
             )?;
             // An agent converses only where it is staffed (AGT-031).
-            staffing::check_staffed(&store.state, current)?;
+            staffing::check_staffed(
+                &store.state,
+                current,
+                &store.root.join(a206_core::agents::DIRECTORY),
+            )?;
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {

@@ -92,13 +92,13 @@ pub(crate) fn Overview() -> Element {
                 } }
             }
             GridAuto {
-                Glance { route: Route::Inbox {}, label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
+                Glance { target: GlanceTarget::Page(Route::Inbox {}), label: name!("Waiting on you"), title: "Waiting on you", count: summary.waiting,
                     note: if summary.waiting == 0 { "No approvals or questions" } else { "Approvals and questions to answer" }, urgent: summary.waiting > 0 }
-                Glance { route: Route::Running {}, label: name!("Running"), title: "Running", count: summary.running,
+                Glance { target: GlanceTarget::Page(Route::Running {}), label: name!("Running"), title: "Running", count: summary.running,
                     note: "Responses in progress", urgent: false }
-                Glance { route: Route::Projects {}, label: name!("Projects"), title: "Projects", count: summary.projects,
+                Glance { target: GlanceTarget::Page(Route::Projects {}), label: name!("Projects"), title: "Projects", count: summary.projects,
                     note: "Workspaces with a board and memory", urgent: false }
-                Glance { route: Route::Providers {}, label: name!("Connections"), title: "Connections", count: summary.providers,
+                Glance { target: GlanceTarget::Settings(crate::overlays::SettingsSection::Connections), label: name!("Connections"), title: "Connections", count: summary.providers,
                     note: "Model providers configured", urgent: false }
             }
             Card { variant: CardVariant::Elevated,
@@ -142,21 +142,55 @@ fn at_a_glance(waiting: usize, running: usize) -> String {
     format!("{waiting}, and {running}.")
 }
 
-/// One count on Home, linking to the page that holds what it counts.
+/// Where a Home metric tile leads: either a workspace page or a Settings dialog tab.
+#[derive(Clone, PartialEq)]
+enum GlanceTarget {
+    Page(Route),
+    Settings(crate::overlays::SettingsSection),
+}
+
+impl GlanceTarget {
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Page(route) => route.icon(),
+            Self::Settings(section) => section.icon(),
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Page(route) => route.label(),
+            Self::Settings(section) => section.label(),
+        }
+    }
+}
+
+/// One count on Home, leading to the page or settings section that holds what it counts.
 #[component]
 fn Glance(
-    route: Route,
+    target: GlanceTarget,
     label: AccessibleName,
     title: &'static str,
     count: usize,
     note: String,
     urgent: bool,
 ) -> Element {
+    let icon = target.icon();
+    let target_label = target.label();
     rsx! { Metric { label,
         status: urgent.then(|| rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Needs you" } }),
-        title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: route.icon(), size: IconSize::Sm } "{title}" } },
+        title: rsx! { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: icon, size: IconSize::Sm } "{title}" } },
         value: Some(count as f64), display: count.to_string(), meta: rsx! { "{note}" },
-        actions: rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: route.to_string(), "Open {route.label()}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } }
+        actions: match target {
+            GlanceTarget::Page(route) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: route.to_string(), "Open {target_label}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm } } },
+            GlanceTarget::Settings(section) => rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                        overlays.open_settings(section);
+                    }
+                },
+                "Open {target_label}" Icon { name: IconName::ArrowEnd, size: IconSize::Sm }
+            } },
+        }
     } }
 }
 #[component]
@@ -291,15 +325,28 @@ pub(crate) fn Documents() -> Element {
     } }
 }
 #[component]
-pub(crate) fn Security() -> Element {
-    rsx! { PageFrame { icon: IconName::Lock, title: "Security", description: "Manage vault authentication and gateway access.",
+#[allow(dead_code)]
+pub(crate) fn SecurityContent() -> Element {
+    let overlays = crate::overlays::Overlays::listener();
+    let navigator = use_navigator();
+    rsx! { Stack {
         GridAuto {
             Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
             Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
             Card { CardHeader { CardTitle { "Verified SSH" } } CardBody { p { "Remote connections use your OpenSSH configuration and verified host keys. Gateway setup shows an unknown host's fingerprint and trusts it only after you confirm it." } } }
         }
         VaultControls { flows_in_dialog: true }
-        GatewayControls {}
+        Card { variant: CardVariant::Subtle,
+            CardHeader { CardTitle { "Gateway lifecycle" } }
+            CardBody { p { "Start, stop, restart or change the shared gateway from the Gateway tab." } }
+            CardFooter { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
+                if let Some(overlays) = overlays {
+                    overlays.open_settings(crate::overlays::SettingsSection::Gateway);
+                } else {
+                    navigator.push(Route::Gateway {});
+                }
+            }, "Open Gateway" } }
+        }
         Alert { title: rsx! { "Other credential operations" },
             if crate::terminal_mode() {
                 "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host for credential operations. Agent-requested credential use is unavailable."
@@ -307,6 +354,13 @@ pub(crate) fn Security() -> Element {
                 "Security can list and delete credentials, edit their policies and destinations, enable or disable them, add API keys, and remove an enrolled authenticator after password and code verification. Use `agent206 vault` on the gateway host for other entry kinds. Agent-requested credential use is unavailable."
             }
         }
+    } }
+}
+
+#[component]
+pub(crate) fn Security() -> Element {
+    rsx! { PageFrame { icon: IconName::Lock, title: "Security", description: "Manage vault authentication and gateway access.",
+        SecurityContent {}
     } }
 }
 /// Shared vault controls, with an explicit refusal on unsupported renderers.
@@ -317,11 +371,14 @@ pub(crate) fn VaultControls(#[props(default)] flows_in_dialog: bool) -> Element 
     rsx! { crate::vault::VaultSection { flows_in_dialog } }
 }
 #[component]
-pub(crate) fn Gateway() -> Element {
+#[allow(dead_code)]
+pub(crate) fn GatewayContent() -> Element {
     let state = use_context::<State>();
+    let overlays = crate::overlays::Overlays::listener();
+    let navigator = use_navigator();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
+    rsx! { Stack {
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
@@ -342,7 +399,26 @@ pub(crate) fn Gateway() -> Element {
                     ErrorNotice { report: error, title: "Connection needs attention".to_string() }
                 }
             }
-            CardFooter { Button { variant: ButtonVariant::Secondary, onclick: move |_| { let mut setup = state.setup; setup.set(true); }, "Change gateway" } }
+            CardFooter { Button {
+                variant: ButtonVariant::Secondary,
+                availability: Availability::enabled_when(
+                    (state.gateway_busy)().is_none()
+                        && !overlays.is_some_and(|o| o.settings_busy()),
+                ),
+                onclick: move |_| {
+                    if state.gateway_busy.peek().is_some()
+                        || overlays.is_some_and(|o| o.settings_is_busy())
+                    {
+                        return;
+                    }
+                    if let Some(overlays) = overlays {
+                        overlays.close_all();
+                    }
+                    let mut setup = state.setup;
+                    setup.set(true);
+                },
+                "Change gateway"
+            } }
         }
         HealthChecks {}
         Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Security setup" } }
@@ -350,12 +426,25 @@ pub(crate) fn Gateway() -> Element {
                 if crate::terminal_mode() {
                     "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host to create, unlock and pair the vault, enroll two-factor authentication and add credentials. A running gateway is not proof that the vault is set up."
                 } else {
-                    "The separate vault broker holds API keys and performs authenticated provider requests, so the gateway never sees them. Create, unlock and pair it, and enroll two-factor authentication, from the Security page or with `agent206 vault`; add credentials with `agent206 vault add`. A running gateway is not proof that the vault is set up."
+                    "The separate vault broker holds API keys and performs authenticated provider requests, so the gateway never sees them. Create, unlock and pair it, and enroll two-factor authentication, from Security or with `agent206 vault`; add credentials with `agent206 vault add`. A running gateway is not proof that the vault is set up."
                 }
             } }
-            CardFooter { LinkButton { href: Route::Security {}.to_string(), variant: ButtonVariant::Secondary, "Open Security" } }
+            CardFooter { Button { id: "gateway-open-security", variant: ButtonVariant::Secondary, onclick: move |_| {
+                if let Some(overlays) = overlays {
+                    overlays.open_settings(crate::overlays::SettingsSection::Security);
+                } else {
+                    navigator.push(Route::Security {});
+                }
+            }, "Open Security" } }
         }
         Alert { title: rsx! { "Shared service" }, "Stop and restart interrupt work for every connected client. Owned agent runs, downloads and the local Joshua child are cleaned up before stop is acknowledged. Start is always an explicit action after a stop; reconnect only attaches to an existing gateway." }
+    } }
+}
+
+#[component]
+pub(crate) fn Gateway() -> Element {
+    rsx! { PageFrame { icon: IconName::Globe, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
+        GatewayContent {}
     } }
 }
 #[component]
@@ -363,6 +452,7 @@ fn GatewayControls() -> Element {
     use a206_core::{GatewayAction, GatewayPhase};
     let state = use_context::<State>();
     let busy = (state.gateway_busy)();
+    crate::overlays::DialogBusy::use_guard(busy.is_some());
     let running = state
         .gateway
         .read()

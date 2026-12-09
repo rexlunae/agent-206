@@ -230,6 +230,7 @@ mod tests {
                 poll_failure: Signal::new(None),
                 notice: Signal::new(None),
                 busy: Signal::new(false),
+                interactive_busy: Signal::new(false),
                 flow: Signal::new(Flow::Idle),
                 held: Signal::new(None),
                 enrollment: Signal::new(None),

@@ -247,7 +247,7 @@ struct Page {
 fn Root() -> Element {
     let page = use_context::<Page>();
     // As in `App`: the shell reads the appearance dialog's open state.
-    crate::appearance_navigation::use_navigation();
+    crate::overlays::use_navigation();
     let choice = use_signal(|| ThemeChoice::from_design(page.design));
     use_context_provider(|| choice);
     rsx! {
@@ -259,15 +259,16 @@ fn Root() -> Element {
     }
 }
 
-/// How much of a conversation's details a page shows. They are closed until
-/// asked for.
+/// How much of a conversation's details or shell modal overlays a page shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Details {
     Closed,
-    /// The dialog, with its sections as they start.
+    /// The conversation details dialog, with its sections as they start.
     Dialog,
-    /// The dialog with every section open.
+    /// The conversation details dialog with every section open.
     Sections,
+    /// The Mode prompts modal dialog open over the page.
+    ModePrompts,
 }
 
 /// The page at `path`, showing as much of a conversation's `details`.
@@ -345,7 +346,19 @@ fn render(path: &str, page: Page, details: Details) -> String {
             "the agent page at {path} did not show its queue"
         );
     }
-    if details != Details::Closed
+    if details == Details::ModePrompts
+        && let Some(overlays) = crate::state::provided::<crate::overlays::Overlays>(&dom)
+    {
+        dom.in_scope(ScopeId::ROOT, || overlays.open_mode_prompts());
+        for _ in 0..3 {
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        }
+        let html = dioxus_ssr::render(&dom);
+        assert!(
+            html.contains("Mode prompts</h2>") && html.contains("Save prompt"),
+            "Mode prompts dialog did not open on {path}"
+        );
+    } else if details != Details::Closed
         && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
     {
         // The details are those of the conversation the address names.
@@ -394,9 +407,12 @@ fn document(body: &str) -> String {
     format!(
         "<!DOCTYPE html><html lang=\"en\" {theme}><head><meta charset=\"utf-8\"></head><body>{body}\
          <script>{READABLE_TEXT_SCRIPT}</script>\
-         <script>const out = document.createElement('pre'); out.id = 'readable-result'; \
+         <script>addEventListener('load', () => {{\
+         for (const d of document.querySelectorAll('dialog[open]')) {{ d.close(); d.showModal(); }}\
+         for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();\
+         const out = document.createElement('pre'); out.id = 'readable-result'; \
          out.textContent = JSON.stringify(window.fcReadableText(document.body)); \
-         out.hidden = true; document.body.append(out);</script></body></html>"
+         out.hidden = true; document.body.append(out);}});</script></body></html>"
     )
 }
 
@@ -484,16 +500,27 @@ fn narrow(
     (width, height): (u32, u32),
 ) -> serde_json::Value {
     const MEASURE: &str = r#"addEventListener('load', () => {
+        for (const d of document.querySelectorAll('dialog[open]')) { d.close(); d.showModal(); }
+        // A spinner loops forever, and finishing one throws.
+        for (const a of document.getAnimations()) if (a.effect?.getComputedTiming().endTime !== Infinity) a.finish();
         const box = e => { const b = e.getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width, height: b.height }; };
         const title = document.querySelector('h1');
         const page = title && document.querySelector('[aria-labelledby="' + title.id + '"]');
         const header = page && page.querySelector('header');
         const body = header && header.nextElementSibling;
         const control = body && body.querySelector('button, select, input, textarea, a[href]');
+        const dialog = document.querySelector('dialog[open]');
+        const dialogBody = dialog && dialog.querySelector('.fc-dialog__body');
         parent.postMessage(JSON.stringify({
             window: { width: innerWidth, height: innerHeight },
             scroll: document.documentElement.scrollWidth,
             title: title && box(title), body: body && box(body), control: control && box(control),
+            dialog: dialog && Object.assign(box(dialog), {
+                scrollWidth: dialog.scrollWidth,
+                clientWidth: dialog.clientWidth,
+                bodyScrollWidth: dialogBody ? dialogBody.scrollWidth : 0,
+                bodyClientWidth: dialogBody ? dialogBody.clientWidth : 0,
+            }),
         }), '*');
     });"#;
     let theme = root_theme_attributes(body);
@@ -584,6 +611,25 @@ fn every_page_is_readable_in_light_and_dark() {
             for failure in result["failures"].as_array().into_iter().flatten() {
                 failures.push(format!("{path} ({scheme}): {failure}"));
             }
+        }
+    }
+    // Mode prompts opens as a modal dialog over the current page (no dedicated URL).
+    for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+        let body = render(
+            "/",
+            Page {
+                snapshot: snapshot.clone(),
+                theme,
+                design: Design::Helix,
+            },
+            Details::ModePrompts,
+        );
+        let name = format!("mode-prompts-{scheme}");
+        let result = measure(&chrome, &document(&body), &dir, &name);
+        let checked = result["checked"].as_u64().unwrap_or(0);
+        assert!(checked > 0, "mode-prompts ({scheme}) measured no text");
+        for failure in result["failures"].as_array().into_iter().flatten() {
+            failures.push(format!("mode-prompts ({scheme}): {failure}"));
         }
     }
     // Leave the pages behind on failure so they can be opened and inspected.
@@ -757,10 +803,12 @@ fn capture_every_page() {
     // The open conversation is captured again with its details open,
     // and once more with every section of it open.
     let open = format!("/conversations/{chat}");
-    let pages = paths
-        .iter()
-        .map(|path| (path, Details::Closed))
-        .chain([(&open, Details::Dialog), (&open, Details::Sections)]);
+    let home = "/".to_string();
+    let pages = paths.iter().map(|path| (path, Details::Closed)).chain([
+        (&open, Details::Dialog),
+        (&open, Details::Sections),
+        (&home, Details::ModePrompts),
+    ]);
     for (path, details) in pages {
         for (scheme, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
             let body = render(
@@ -783,6 +831,7 @@ fn capture_every_page() {
                 Details::Closed => name,
                 Details::Dialog => format!("{name}-details"),
                 Details::Sections => format!("{name}-details-open"),
+                Details::ModePrompts => "mode-prompts".to_string(),
             };
             std::fs::write(out.join(format!("{name}-{scheme}.html")), document(&body)).unwrap();
         }
@@ -799,17 +848,23 @@ fn pages_stay_usable_in_a_narrow_window() {
     let dir = std::env::temp_dir().join(format!("a206-narrow-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let (snapshot, chat) = snapshot();
-    let paths = [
-        "/".to_string(),
-        "/extensions".to_string(),
-        "/settings".to_string(),
-        "/settings/tools".to_string(),
-        "/agents".to_string(),
-        "/agents/rae".to_string(),
-        format!("/conversations/{chat}"),
+    let cases = [
+        ("/".to_string(), Details::Closed),
+        ("/extensions".to_string(), Details::Closed),
+        ("/settings".to_string(), Details::Closed),
+        ("/connections".to_string(), Details::Closed),
+        ("/messengers".to_string(), Details::Closed),
+        ("/joshua".to_string(), Details::Closed),
+        ("/settings/tools".to_string(), Details::Closed),
+        ("/settings/security".to_string(), Details::Closed),
+        ("/gateway".to_string(), Details::Closed),
+        ("/".to_string(), Details::ModePrompts),
+        ("/agents".to_string(), Details::Closed),
+        ("/agents/rae".to_string(), Details::Closed),
+        (format!("/conversations/{chat}"), Details::Closed),
     ];
     let mut failures = Vec::new();
-    for path in &paths {
+    for (path, details) in &cases {
         let body = render(
             path,
             Page {
@@ -817,15 +872,20 @@ fn pages_stay_usable_in_a_narrow_window() {
                 theme: Theme::Light,
                 design: Design::Helix,
             },
-            Details::Closed,
+            *details,
         );
         for size in [(390, 844), (320, 700)] {
-            let name = format!("{}-{}", path.trim_matches('/').replace('/', "-"), size.0);
+            let label = if *details == Details::ModePrompts {
+                "mode-prompts".to_string()
+            } else {
+                path.trim_matches('/').replace('/', "-")
+            };
+            let name = format!("{label}-{}", size.0);
             let seen = narrow(&chrome, &body, &dir, &name, size);
             let width = seen["window"]["width"].as_f64().unwrap_or(0.0);
             let mut check = |ok: bool, what: &str| {
                 if !ok {
-                    failures.push(format!("{path} at {}px: {what}: {seen}", size.0));
+                    failures.push(format!("{label} at {}px: {what}: {seen}", size.0));
                 }
             };
             check(
@@ -849,6 +909,37 @@ fn pages_stay_usable_in_a_narrow_window() {
                     fits,
                     &format!("the page's {part} has no usable room in the window"),
                 );
+            }
+            if !seen["dialog"].is_null() {
+                let d = &seen["dialog"];
+                let fits = matches!(
+                    (
+                        d["left"].as_f64(),
+                        d["right"].as_f64(),
+                        d["width"].as_f64(),
+                        d["height"].as_f64(),
+                        d["scrollWidth"].as_f64(),
+                        d["clientWidth"].as_f64(),
+                        d["bodyScrollWidth"].as_f64(),
+                        d["bodyClientWidth"].as_f64(),
+                    ),
+                    (
+                        Some(left),
+                        Some(right),
+                        Some(wide),
+                        Some(tall),
+                        Some(sw),
+                        Some(cw),
+                        Some(bsw),
+                        Some(bcw),
+                    ) if left >= -0.5
+                        && right <= width + 0.5
+                        && wide >= 200.0
+                        && tall > 0.0
+                        && sw <= cw + 0.5
+                        && bsw <= bcw + 0.5
+                );
+                check(fits, "the open dialog overflows or has no usable room");
             }
         }
     }

@@ -7,7 +7,6 @@
 mod activity;
 mod agent_files;
 mod agents;
-mod appearance_navigation;
 mod audit;
 mod budgets;
 mod catalogs;
@@ -28,6 +27,7 @@ mod memory;
 mod menu;
 mod messengers;
 mod operations;
+mod overlays;
 mod pages;
 mod palette;
 mod profiles;
@@ -127,7 +127,7 @@ pub fn App() -> Element {
             provide_history_context(Rc::new(MemoryHistory::default()));
         }
     });
-    appearance_navigation::use_navigation();
+    overlays::use_navigation();
     let theme = use_signal(|| ThemeChoice::from_design(Design::Helix));
     use_context_provider(|| theme);
     let picked = theme();

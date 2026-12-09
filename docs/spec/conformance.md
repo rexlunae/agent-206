@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 7 | 17 | 17 | 2 |
+| Agents | 8 | 16 | 17 | 2 |
 | Tickets | 13 | 13 | 19 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
@@ -78,7 +78,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
 | AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); `agent206 agents` lists, shows, creates and edits (from a file or in `$EDITOR`, guarded by the digest of the version shown), disables, enables and deletes them (`crates/app/tests/agents.rs`); the desktop and web app create (a step-by-step dialog), edit, disable and delete agents on the Agents page and each agent's page (UI tests); the terminal client does not; delete is refused while the agent is staffed or owns or holds an open ticket |
 | AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
-| AGT-007 | Partial | A disabled agent cannot start new conversations and the gateway refuses it as a new ticket owner or assignee; its existing conversations still run |
+| AGT-007 | Conforms | A disabled agent starts no conversations and no runs: sending to or compacting its conversations, or a helper under one, is refused (`staffing::check_staffed` reads the definition at admission); it takes no new tickets and its open tickets stay assigned, shown as waiting on a disabled agent; deleting it is refused while it has open tickets |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |

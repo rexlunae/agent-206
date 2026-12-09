@@ -447,7 +447,11 @@ impl Gateway {
             )?;
             // Summarizing sends the history to a model: only an agent
             // still staffed (and not deleted) may do that (AGT-031).
-            super::staffing::check_staffed(&store.state, current)?;
+            super::staffing::check_staffed(
+                &store.state,
+                current,
+                &store.root.join(a206_core::agents::DIRECTORY),
+            )?;
             let (config, info) = super::native_model(&store.state, current)?;
             // Refuse before any request when there is nothing to summarize.
             plan(current, KEEP_BETWEEN_RUNS)?;
