@@ -550,10 +550,12 @@ fn open(
     let file = match directory.open_with(path, &options) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A dangling symlink is reported, a missing file is not.
+            // A dangling symlink is reported, a missing file is not, and
+            // any other failure to look is reported as itself.
             return match directory.symlink_metadata(path) {
                 Ok(_) => Err(InstructionError::Outside(error)),
-                Err(_) => Ok(None),
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(other) => Err(InstructionError::Read(other)),
             };
         }
         // cap-std refuses symlinks that leave the directory.

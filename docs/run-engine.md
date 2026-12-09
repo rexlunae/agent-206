@@ -1065,7 +1065,8 @@ prefix are taken to be copies),
 and `agent206 agents personality --project P` shows them, joined in that order,
 beside the personality of the project's default agent and saves them as its
 personality only when the user answers yes (an agent update guarded by the digest
-shown). RustyClaw's `USER.md`,
+of the agent version the proposal was built from, so an agent changed meanwhile
+is refused with a conflict). RustyClaw's `USER.md`,
 `MEMORY.md`, `HEARTBEAT.md` and daily memory files are personal or scheduling state
 and are not read into the prompt; a conversation the user lets use the bundled
 `agent206.memory` tools can search and read `MEMORY.md` and `memory/` on demand.
