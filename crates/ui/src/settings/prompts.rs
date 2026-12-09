@@ -85,7 +85,21 @@ pub(crate) fn ModePromptsDialog() -> Element {
 #[component]
 fn PromptEditor(mode: Mode, initial: String) -> Element {
     let state = use_context::<State>();
-    let mut prompt = use_signal(|| initial);
+    let mut base = use_signal(|| initial.clone());
+    let mut prompt = use_signal(|| initial.clone());
+    let mut conflict = use_signal(|| None::<String>);
+    if initial != *base.peek() {
+        let current = prompt.peek().clone();
+        if current == *base.peek() {
+            prompt.set(initial.clone());
+            conflict.set(None);
+        } else if current == initial {
+            conflict.set(None);
+        } else {
+            conflict.set(Some(initial.clone()));
+        }
+        base.set(initial);
+    }
     let surface = mode
         .ceiling()
         .iter()
@@ -96,8 +110,32 @@ fn PromptEditor(mode: Mode, initial: String) -> Element {
         summary: rsx! { Cluster { strong { "{mode.label()}" } if prompt.read().trim().is_empty() { Badge { "No prompt" } } else { Badge { tone: BadgeTone::Success, "Prompt set" } } } },
         Stack {
             Text { tone: TextTone::Muted, "May be granted at most: {surface}." }
-            Field { label: rsx! { "System prompt" }, Textarea { value: ReadSignal::from(prompt), oninput: move |v| prompt.set(v), rows: "6" } }
-            Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| { state.save_settings(|settings| { if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) { entry.prompt = prompt(); } }); }, "Save prompt" } }
+            if conflict().is_some() {
+                Alert { tone: AlertTone::Warning, title: rsx! { "Prompt changed elsewhere" },
+                    p { "Another view saved a different prompt for {mode.label()}. Save to keep your edits, or load the saved prompt." }
+                    Cluster { Button { id: "load-saved-{mode.label()}", size: ButtonSize::Sm, variant: ButtonVariant::Secondary,
+                        onclick: move |_| {
+                            prompt.set(base());
+                            conflict.set(None);
+                        },
+                        "Load saved prompt"
+                    } }
+                }
+            }
+            Field { label: rsx! { "System prompt" }, Textarea { value: ReadSignal::from(prompt), oninput: move |v: String| {
+                if v == *base.peek() && conflict.peek().is_some() {
+                    conflict.set(None);
+                }
+                prompt.set(v);
+            }, rows: "6" } }
+            Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
+                conflict.set(None);
+                state.save_settings(|settings| {
+                    if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
+                        entry.prompt = prompt();
+                    }
+                });
+            }, if conflict().is_some() { "Overwrite saved prompt" } else { "Save prompt" } } }
         }
     } }
 }
@@ -112,15 +150,17 @@ mod tests {
     fn mode_prompts_dialog_stays_mounted_when_closed_and_edits_when_open() {
         #[component]
         fn Host() -> Element {
+            let busy = DialogBusy::new();
             let overlays = use_context_provider(|| {
                 Overlays::new(
                     Open {
                         appearance: Signal::new(false),
                         settings: Signal::new(None),
                         pending: Signal::new(None),
+                        busy,
                     },
                     Signal::new(false),
-                    DialogBusy::new(),
+                    busy,
                     Signal::new(false),
                     crate::tasks::Tasks::new(),
                     crate::conversation::Details {
@@ -195,5 +235,43 @@ mod tests {
             1,
             "the edit was lost with its tab"
         );
+    }
+
+    #[test]
+    fn prompt_editor_syncs_pristine_and_flags_dirty_conflict() {
+        #[component]
+        fn SyncHost() -> Element {
+            let mut state = use_context::<State>();
+            rsx! {
+                Button { id: "external-empty", onclick: move |_| {
+                    state.data.write().settings.prompts[0].prompt.clear();
+                }, "External clear" }
+                Button { id: "external-other", onclick: move |_| {
+                    state.data.write().settings.prompts[0].prompt = "Saved elsewhere".to_owned();
+                }, "External save" }
+                ModePromptsEditor {}
+            }
+        }
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { SyncHost {} });
+        // Pristine editor follows an external clear immediately.
+        assert_eq!(page.html().matches("No prompt").count(), 0);
+        page.click_id("external-empty");
+        assert_eq!(
+            page.html().matches("No prompt").count(),
+            1,
+            "pristine editor must reflect external change"
+        );
+        // Dirty local edit is preserved when another view saves a conflicting prompt.
+        page.type_into_first("fc-input", "My unsaved local draft");
+        assert_eq!(page.html().matches("No prompt").count(), 0);
+        page.click_id("external-other");
+        let conflicted = page.html();
+        assert!(
+            conflicted.contains("Prompt changed elsewhere"),
+            "dirty draft conflict must be surfaced: {conflicted}"
+        );
+        // Loading the saved prompt resolves the conflict.
+        page.click_id("load-saved-Chat");
+        assert!(!page.html().contains("Prompt changed elsewhere"));
     }
 }

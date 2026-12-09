@@ -128,6 +128,12 @@ impl Panel {
         if !status.unlocked {
             self.forget_credentials();
         }
+        // Once a vault exists, vault-import migration is no longer shown or
+        // valid, so discard any stale preview rather than holding a hidden lock.
+        if status.exists && self.import_review.peek().is_some() {
+            self.import_review.set(None);
+            self.import_totp.set(false);
+        }
         self.report(VaultSeen::Facts(VaultFacts {
             exists: status.exists,
             unlocked: status.unlocked,

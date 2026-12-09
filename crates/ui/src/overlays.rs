@@ -102,6 +102,7 @@ pub(crate) struct Open {
     pub(crate) appearance: Signal<bool>,
     pub(crate) settings: Signal<Option<SettingsSection>>,
     pub(crate) pending: Signal<Option<Pending>>,
+    pub(crate) busy: DialogBusy,
 }
 
 /// Counts active child modals or in-flight async requests inside `SettingsDialog`
@@ -357,6 +358,7 @@ pub(crate) fn use_navigation() {
     let appearance = use_signal(|| false);
     let settings = use_signal(|| None::<SettingsSection>);
     let mut pending = use_signal(|| None::<Pending>);
+    let busy = use_hook(DialogBusy::new);
     let (host_navigation, host_events) = use_hook(|| {
         let (context, events) = dioxus::dioxus_core::ReactiveContext::new();
         (
@@ -393,6 +395,7 @@ pub(crate) fn use_navigation() {
             inner,
             appearance,
             settings,
+            busy,
             host_navigation: history_events,
         }) as Rc<dyn History>;
         dioxus::dioxus_core::provide_root_context(history.clone());
@@ -402,6 +405,7 @@ pub(crate) fn use_navigation() {
         appearance,
         settings,
         pending,
+        busy,
     });
     use_context_provider(|| history);
 }
@@ -427,6 +431,7 @@ struct OverlayNavigation {
     inner: Rc<dyn History>,
     appearance: Signal<bool>,
     settings: Signal<Option<SettingsSection>>,
+    busy: DialogBusy,
     host_navigation: Arc<dioxus::dioxus_core::ReactiveContext>,
 }
 
@@ -443,6 +448,9 @@ impl OverlayNavigation {
     }
 
     fn apply(&self, target: Pending) {
+        if self.busy.is_busy() {
+            return;
+        }
         match target {
             Pending::Appearance => {
                 if self.settings.peek().is_some() {
@@ -570,10 +578,12 @@ mod tests {
                 pending.set(Some(target));
             }
             let (context, _events) = dioxus::dioxus_core::ReactiveContext::new();
+            let busy = DialogBusy::new();
             let nav = OverlayNavigation {
                 inner: history.clone() as Rc<dyn History>,
                 appearance,
                 settings,
+                busy,
                 host_navigation: Arc::new(context),
             };
             (
@@ -581,6 +591,7 @@ mod tests {
                     appearance,
                     settings,
                     pending,
+                    busy,
                 },
                 nav,
             )
@@ -594,6 +605,16 @@ mod tests {
         nav.push("/settings/security".to_owned());
         assert_eq!((open.settings)(), Some(SettingsSection::Security));
         assert_eq!(history.current_route(), "/");
+        // While DialogBusy is held, same-workspace legacy route pushes cannot switch tabs.
+        let mut busy_sig = open.busy.0;
+        dom.in_scope(ScopeId::ROOT, || busy_sig.set(1));
+        nav.push("/connections".to_owned());
+        assert_eq!(
+            (open.settings)(),
+            Some(SettingsSection::Security),
+            "busy lock must block legacy-route tab switch"
+        );
+        dom.in_scope(ScopeId::ROOT, || busy_sig.set(0));
         // Pushing a normal page closes the overlay and navigates.
         nav.push("/projects".to_owned());
         assert_eq!((open.settings)(), None);
@@ -611,12 +632,13 @@ mod tests {
     fn busy_lock_blocks_close_and_tab_switch_until_released() {
         let dom = VirtualDom::new(|| rsx! {});
         dom.in_scope(ScopeId::ROOT, || {
+            let mut busy = DialogBusy::new();
             let open = Open {
                 appearance: Signal::new(false),
                 settings: Signal::new(None),
                 pending: Signal::new(None),
+                busy,
             };
-            let mut busy = DialogBusy::new();
             let overlays = Overlays::new(
                 open,
                 Signal::new(false),
@@ -649,10 +671,12 @@ mod tests {
     fn opening_one_overlay_closes_others() {
         let dom = VirtualDom::new(|| rsx! {});
         dom.in_scope(ScopeId::ROOT, || {
+            let busy = DialogBusy::new();
             let open = Open {
                 appearance: Signal::new(false),
                 settings: Signal::new(None),
                 pending: Signal::new(None),
+                busy,
             };
             let tasks = Tasks::new();
             let palette = Signal::new(true);
@@ -660,14 +684,7 @@ mod tests {
                 open: Signal::new(Some(uuid::Uuid::new_v4())),
                 expanded: Signal::new(false),
             };
-            let overlays = Overlays::new(
-                open,
-                Signal::new(false),
-                DialogBusy::new(),
-                palette,
-                tasks,
-                details,
-            );
+            let overlays = Overlays::new(open, Signal::new(false), busy, palette, tasks, details);
             overlays.open_settings(SettingsSection::General);
             assert_eq!(overlays.settings(), Some(SettingsSection::General));
             assert!(!palette());

@@ -123,9 +123,9 @@ pub(crate) fn Shell() -> Element {
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
     let tasks = use_context_provider(crate::tasks::Tasks::new);
     let details = use_context::<conversation::Details>();
-    let busy = use_context_provider(overlays::DialogBusy::new);
-    let mode_prompts = use_signal(|| false);
     let open = use_context::<overlays::Open>();
+    let busy = use_context_provider(|| open.busy);
+    let mode_prompts = use_signal(|| false);
     let overlays = use_context_provider(|| {
         overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
     });

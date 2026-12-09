@@ -401,9 +401,14 @@ pub(crate) fn GatewayContent() -> Element {
             }
             CardFooter { Button {
                 variant: ButtonVariant::Secondary,
-                availability: Availability::enabled_when((state.gateway_busy)().is_none()),
+                availability: Availability::enabled_when(
+                    (state.gateway_busy)().is_none()
+                        && !overlays.is_some_and(|o| o.settings_busy()),
+                ),
                 onclick: move |_| {
-                    if state.gateway_busy.peek().is_some() {
+                    if state.gateway_busy.peek().is_some()
+                        || overlays.is_some_and(|o| o.settings_is_busy())
+                    {
                         return;
                     }
                     if let Some(overlays) = overlays {

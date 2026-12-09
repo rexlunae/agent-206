@@ -17,10 +17,18 @@ enum Opened {
 #[component]
 pub(crate) fn ProvidersContent() -> Element {
     // One connection editor is open at a time.
-    let editing = use_signal(|| None::<Uuid>);
+    let mut editing = use_signal(|| None::<Uuid>);
     let mut opened = use_signal(|| None::<Opened>);
-    crate::overlays::DialogBusy::use_guard(opened().is_some() || editing().is_some());
     let providers = crate::use_snapshot(|snapshot| snapshot.settings.providers.clone());
+    let editing_present = editing().is_some_and(|id| providers.read().iter().any(|p| p.id == id));
+    use_effect(move || {
+        if let Some(id) = editing()
+            && !providers.read().iter().any(|p| p.id == id)
+        {
+            editing.set(None);
+        }
+    });
+    crate::overlays::DialogBusy::use_guard(opened().is_some() || editing_present);
     let tasks = crate::tasks::Tasks::listener();
     rsx! { Stack {
         PageSection { title: "Model providers", note: "An API endpoint and its vault credential. Its models and reported limits are discovered live.",
@@ -187,7 +195,7 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
             }
         }
         CardFooter {
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
+            Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::RefreshCatalog { provider: provider_id }), Icon { name: IconName::Refresh, size: IconSize::Sm } "Refresh models" }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| state.save_settings(|settings| settings.providers.retain(|p| p.id != provider_id)), Icon { name: IconName::Trash, size: IconSize::Sm } "Remove connection" }
         }

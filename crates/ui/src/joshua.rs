@@ -232,15 +232,17 @@ mod tests {
 
         #[component]
         fn Host() -> Element {
+            let busy = DialogBusy::new();
             let overlays = use_context_provider(|| {
                 Overlays::new(
                     Open {
                         appearance: Signal::new(false),
                         settings: Signal::new(Some(SettingsSection::Joshua)),
                         pending: Signal::new(None),
+                        busy,
                     },
                     Signal::new(false),
-                    DialogBusy::new(),
+                    busy,
                     Signal::new(false),
                     crate::tasks::Tasks::new(),
                     crate::conversation::Details {

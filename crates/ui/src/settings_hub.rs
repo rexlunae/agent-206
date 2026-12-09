@@ -158,16 +158,19 @@ fn Shortcut(icon: IconName, title: &'static str, note: &'static str, children: E
 }
 
 /// Fallback route component when a legacy settings URL is reached directly
-/// without `OverlayNavigation` intercepting it first.
+/// (for example via a pre-existing browser history entry) without
+/// `OverlayNavigation` intercepting it first.
 #[component]
 pub(crate) fn OpenSettings(section: SettingsSection) -> Element {
     let overlays = Overlays::listener();
     let navigator = use_navigator();
     use_hook(move || {
+        // Normalize the route before opening so `OverlayNavigation::replace("/")`
+        // does not clear the section we are opening.
+        navigator.replace(crate::route::Route::Workspace {});
         if let Some(overlays) = overlays {
             overlays.open_settings(section);
         }
-        navigator.replace(crate::route::Route::Workspace {});
     });
     rsx! {}
 }
@@ -187,6 +190,7 @@ mod tests {
                     appearance: Signal::new(false),
                     settings: Signal::new(initial),
                     pending: Signal::new(None),
+                    busy,
                 },
                 Signal::new(false),
                 busy,
@@ -332,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn change_gateway_is_disabled_while_gateway_action_is_busy() {
+    fn change_gateway_is_disabled_while_gateway_or_dialog_is_busy() {
         #[component]
         fn BusyGatewayHost() -> Element {
             let mut state = use_context::<State>();
@@ -343,16 +347,63 @@ mod tests {
             });
             rsx! { Host { initial: Some(SettingsSection::Gateway), busy_initial: 0 } }
         }
+        let disabled_for = |html: &str| {
+            html.split("Change gateway</button>")
+                .next()
+                .and_then(|before| before.rsplit("<button").next())
+                .expect("Change gateway button")
+                .contains("disabled")
+        };
         let page = Live::page(crate::empty_snapshot(), || rsx! { BusyGatewayHost {} });
-        let html = page.html();
-        let btn = html
-            .split("Change gateway</button>")
-            .next()
-            .and_then(|before| before.rsplit("<button").next())
-            .expect("Change gateway button");
         assert!(
-            btn.contains("disabled"),
-            "Change gateway must be disabled while gateway action is running: {btn}"
+            disabled_for(&page.html()),
+            "Change gateway must be disabled while gateway action is running"
+        );
+        // Holding DialogBusy (e.g. a running HealthChecks repair) also disables it.
+        let busy_dialog = Live::page(crate::empty_snapshot(), || {
+            rsx! { Host { initial: Some(SettingsSection::Gateway), busy_initial: 1 } }
+        });
+        assert!(
+            disabled_for(&busy_dialog.html()),
+            "Change gateway must be disabled while DialogBusy is active"
+        );
+    }
+
+    #[test]
+    fn removing_edited_provider_releases_dialog_busy() {
+        #[component]
+        fn ProviderRemovalHost() -> Element {
+            let mut state = use_context::<State>();
+            rsx! {
+                Button { id: "drop-providers", onclick: move |_| {
+                    state.data.write().settings.providers.clear();
+                }, "Drop providers" }
+                Host { initial: Some(SettingsSection::Connections), busy_initial: 0 }
+            }
+        }
+        let mut snapshot = crate::empty_snapshot();
+        let id = uuid::Uuid::new_v4();
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id,
+            label: "Transient".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        let mut page = Live::page(snapshot, || rsx! { ProviderRemovalHost {} });
+        page.click_id(&format!("edit-provider-{id}"));
+        // While editing the existing provider, switching tabs is blocked.
+        page.click_id("security");
+        assert!(
+            page.html().contains("Model providers"),
+            "active provider editor must hold DialogBusy"
+        );
+        // Removing the provider clears editing and releases DialogBusy.
+        page.click_id("drop-providers");
+        page.click_id("security");
+        assert!(
+            page.html().contains("Encrypted vault"),
+            "removing the edited provider must release DialogBusy"
         );
     }
 }
