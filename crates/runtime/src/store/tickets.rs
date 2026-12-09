@@ -15,7 +15,7 @@ pub(super) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS tickets_by_assignee ON tickets(assignee, open);
     CREATE TABLE IF NOT EXISTS ticket_numbers(project TEXT PRIMARY KEY, next INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));
-    CREATE TABLE IF NOT EXISTS ticket_leases_ended(ticket TEXT PRIMARY KEY, closed_at INTEGER NOT NULL);";
+    CREATE TABLE IF NOT EXISTS ticket_closures(ticket TEXT PRIMARY KEY, closure TEXT NOT NULL, leases_ended INTEGER NOT NULL);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -136,38 +136,47 @@ impl Store {
     }
 
     /// Open tickets `party` owns or holds, across projects.
-    /// Record that the broker ended a closed ticket's leases for the
-    /// closure that began at `closed_at` (its `status_since`).
-    pub fn set_ticket_leases_ended(&self, ticket: Id, closed_at: u64) -> Result<()> {
+    /// Begin a closed ticket's closure, replacing any earlier one: its
+    /// leases have not been seen to end yet.
+    pub fn begin_ticket_closure(&self, ticket: Id, closure: Id) -> Result<()> {
         self.db.execute(
-            "INSERT INTO ticket_leases_ended(ticket, closed_at) VALUES(?1, ?2) ON CONFLICT(ticket) DO UPDATE SET closed_at=excluded.closed_at",
-            params![ticket.to_string(), closed_at],
+            "INSERT INTO ticket_closures(ticket, closure, leases_ended) VALUES(?1, ?2, 0) ON CONFLICT(ticket) DO UPDATE SET closure=excluded.closure, leases_ended=0",
+            params![ticket.to_string(), closure.to_string()],
         )?;
         Ok(())
     }
 
-    /// Forget that record once the ticket reopens, so a later closure is
-    /// confirmed on its own.
-    pub fn clear_ticket_leases_ended(&self, ticket: Id) -> Result<()> {
+    /// Record that the broker ended the ticket's leases during `closure`;
+    /// nothing changes once a later closure or a reopen replaced it.
+    pub fn confirm_ticket_closure(&self, ticket: Id, closure: Id) -> Result<()> {
         self.db.execute(
-            "DELETE FROM ticket_leases_ended WHERE ticket=?1",
+            "UPDATE ticket_closures SET leases_ended=1 WHERE ticket=?1 AND closure=?2",
+            params![ticket.to_string(), closure.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the ticket's closure once it reopens.
+    pub fn end_ticket_closure(&self, ticket: Id) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM ticket_closures WHERE ticket=?1",
             [ticket.to_string()],
         )?;
         Ok(())
     }
 
-    /// Whether the broker ended the ticket's leases during the closure that
-    /// began at `closed_at`.
-    pub fn ticket_leases_ended(&self, ticket: Id, closed_at: u64) -> Result<bool> {
+    /// Whether the broker ended the ticket's leases during its current
+    /// closure.
+    pub fn ticket_closure_confirmed(&self, ticket: Id) -> Result<bool> {
         Ok(self
             .db
             .query_row(
-                "SELECT closed_at FROM ticket_leases_ended WHERE ticket=?1",
+                "SELECT leases_ended FROM ticket_closures WHERE ticket=?1",
                 [ticket.to_string()],
-                |row| row.get::<_, u64>(0),
+                |row| row.get::<_, bool>(0),
             )
             .optional()?
-            == Some(closed_at))
+            .unwrap_or(false))
     }
 
     /// The open ticket agent `agent` holds and works in `conversation`, the
@@ -394,5 +403,23 @@ mod tests {
             }])
             .unwrap();
         assert_eq!(store.open_ticket_worked_in("coder", worked).unwrap(), None);
+    }
+
+    #[test]
+    fn a_late_confirmation_does_not_vouch_for_a_later_closure() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let (ticket, first, second) = (Id::new_v4(), Id::new_v4(), Id::new_v4());
+        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
+        store.begin_ticket_closure(ticket, first).unwrap();
+        // Reopened and closed again before the first cleanup reported.
+        store.end_ticket_closure(ticket).unwrap();
+        store.begin_ticket_closure(ticket, second).unwrap();
+        store.confirm_ticket_closure(ticket, first).unwrap();
+        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
+        store.confirm_ticket_closure(ticket, second).unwrap();
+        assert!(store.ticket_closure_confirmed(ticket).unwrap());
+        store.end_ticket_closure(ticket).unwrap();
+        assert!(!store.ticket_closure_confirmed(ticket).unwrap());
     }
 }
