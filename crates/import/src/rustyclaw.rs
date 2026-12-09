@@ -489,23 +489,27 @@ fn normalized(path: &Path) -> PathBuf {
 /// The personality text in `paths`: each existing file's trimmed UTF-8
 /// text, joined in order. `None` when there is none, or when a file cannot
 /// be read in full as text or the whole exceeds the personality limit, so
-/// that it is never offered cut short.
-fn personality(paths: &[PathBuf]) -> Option<PersonalityImport> {
+/// that it is never offered cut short. Each file must be a regular file
+/// (never a link) whose directory resolves inside `root`, and is read
+/// through a bounded read of the handle that was checked.
+fn personality(root: &Path, paths: &[PathBuf]) -> Option<PersonalityImport> {
     use a206_core::agents::MAX_PERSONALITY;
+    let root = std::fs::canonicalize(root).ok()?;
     let mut files = vec![];
     let mut parts = vec![];
     for path in paths {
-        let Ok(metadata) = std::fs::metadata(path) else {
-            if exists(path) {
-                // A dangling or unreadable link: not offered.
-                return None;
-            }
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > MAX_PERSONALITY as u64 * 4 {
-            return None;
+        // A linked directory on the way could lead out of the source.
+        match path.parent().map(std::fs::canonicalize) {
+            Some(Ok(parent)) if parent.starts_with(&root) => {}
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => return None,
         }
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = match crate::read_bounded(path, MAX_PERSONALITY as u64 * 4) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            // A link, a non-regular file, an oversized or unreadable one.
+            Err(_) => return None,
+        };
         let text = String::from_utf8(bytes).ok()?;
         let text = text.trim();
         if text.contains('\0') {
@@ -689,7 +693,7 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
         .into_iter()
         .map(|path| normalized(&path))
         .partition(|path| path.starts_with(root));
-    let personality = personality(&personal);
+    let personality = personality(root, &personal);
     if !outside.is_empty()
         || (personality.is_none() && personal.iter().any(|p| exists(p)))
         || exists(&workspace.join("AGENTS.md"))
@@ -836,25 +840,45 @@ execute_command = "Deny"
         let dir = tempfile::tempdir().unwrap();
         let (soul, identity) = (dir.path().join("SOUL.md"), dir.path().join("IDENTITY.md"));
         let paths = [soul.clone(), identity.clone()];
-        assert_eq!(personality(&paths), None, "neither exists");
+        assert_eq!(personality(dir.path(), &paths), None, "neither exists");
         let (a, b) = (random(), random());
         write(&soul, &format!("  {a}\n"));
         write(&identity, "\n");
-        let offered = personality(&paths).unwrap();
+        let offered = personality(dir.path(), &paths).unwrap();
         assert_eq!(
             (offered.text.as_str(), offered.files.as_slice()),
             (a.as_str(), &paths[..1])
         );
         write(&identity, &b);
-        assert_eq!(personality(&paths).unwrap().text, format!("{a}\n\n{b}"));
+        assert_eq!(
+            personality(dir.path(), &paths).unwrap().text,
+            format!("{a}\n\n{b}")
+        );
         // Too long together, not text, or not a file: not offered.
         write(&identity, &"x".repeat(a206_core::agents::MAX_PERSONALITY));
-        assert_eq!(personality(&paths), None);
+        assert_eq!(personality(dir.path(), &paths), None);
         std::fs::write(&identity, [0xff, 0xfe]).unwrap();
-        assert_eq!(personality(&paths), None);
+        assert_eq!(personality(dir.path(), &paths), None);
         std::fs::remove_file(&identity).unwrap();
         std::fs::create_dir(&identity).unwrap();
-        assert_eq!(personality(&paths), None);
+        assert_eq!(personality(dir.path(), &paths), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personality_files_reached_through_a_link_are_not_read() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (random(), random());
+        write(&dir.path().join("notes.md"), &a);
+        write(&elsewhere.path().join("SOUL.md"), &b);
+        let soul = dir.path().join("SOUL.md");
+        // A link to another file in the source is refused like any link.
+        std::os::unix::fs::symlink(dir.path().join("notes.md"), &soul).unwrap();
+        assert_eq!(personality(dir.path(), &[soul]), None);
+        // So is a file under a linked directory that leads out of it.
+        let linked = dir.path().join("workspace");
+        std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
+        assert_eq!(personality(dir.path(), &[linked.join("SOUL.md")]), None);
     }
 
     fn rand_port() -> u16 {

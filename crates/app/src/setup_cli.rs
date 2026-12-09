@@ -627,7 +627,7 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     // The agent a personality is offered to, checked before anything is
     // imported, so a mistyped project changes nothing.
     let personality_agent = personality_project
-        .map(|project| default_agent(&snapshot, &project))
+        .map(|project| default_agent(&snapshot, &project).map(|agent| (project, agent)))
         .transpose()?;
     // The vault belongs to the gateway host; only a local profile can check it.
     let vault_exists = match target {
@@ -638,7 +638,14 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     };
     let preview = a206_runtime::imports::preview(&path, &snapshot.settings, vault_exists).await?;
     if toml {
-        print!("{}", toml::to_string_pretty(&preview)?);
+        // Machine-readable output may be redirected into logs or files, so
+        // it names the personality files without their text, which only the
+        // terminal offer below shows.
+        let mut listed = preview.clone();
+        if let Some(personality) = &mut listed.personality {
+            personality.text.clear();
+        }
+        print!("{}", toml::to_string_pretty(&listed)?);
     } else {
         print_preview(&preview);
     }
@@ -748,8 +755,8 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
         }
     }
     // Last, once every account's setup guidance is printed.
-    if let Some(agent) = personality_agent {
-        offer_personality(&client, &preview, agent).await?;
+    if let Some((project, agent)) = personality_agent {
+        offer_personality(&client, &preview, &project, agent).await?;
     }
     Ok(())
 }
@@ -771,6 +778,7 @@ fn default_agent(snapshot: &a206_core::Snapshot, selector: &str) -> Result<Strin
 async fn offer_personality(
     client: &a206_runtime::control::GatewayController,
     preview: &a206_import::Preview,
+    project: &str,
     agent: String,
 ) -> Result<()> {
     let Some(personality) = &preview.personality else {
@@ -794,6 +802,17 @@ async fn offer_personality(
     else {
         return Ok(());
     };
+    // The yes was for this project's default agent: if staffing changed
+    // while it was asked, nothing is saved.
+    let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?.into_result()? else {
+        bail!("gateway did not return its settings");
+    };
+    if default_agent(&snapshot, project).ok().as_deref() != Some(agent.definition.id.as_str()) {
+        bail!(
+            "{} is no longer that project's default agent; nothing was saved",
+            agent.definition.id
+        );
+    }
     client
         .call(Command::SaveAgent {
             draft,
