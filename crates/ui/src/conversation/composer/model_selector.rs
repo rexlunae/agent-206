@@ -337,6 +337,7 @@ pub(super) fn ModelSelector(
         provider().is_some_and(|provider| load.read().pending(&state.data.read(), provider))
     });
     let current = provider().filter(|_| shown_agent.read().is_none());
+    let on_agent = agent.is_some();
     rsx! {
         div { class: "a206-model-picker",
             Select {
@@ -360,7 +361,9 @@ pub(super) fn ModelSelector(
                     // Back on the conversation's own provider nothing is held
                     // back; on another, sending waits for one of its models.
                     let own = Some(chosen) == model.as_ref().map(|model| model.provider);
-                    if leaving_agent && own {
+                    // The conversation still runs on its agent while another
+                    // connection's list is only being looked at.
+                    if on_agent && own {
                         // The conversation's own model is chosen already: back
                         // to the gateway's own engine, which replies through it.
                         let capabilities = kept_grants(&state.data.peek(), id, CodingBackend::Native);
@@ -383,7 +386,7 @@ pub(super) fn ModelSelector(
                     // and subagent scope changes and refusing stale catalog choices.
                     let Some(model) = selection(&state.data.peek(), &chosen) else { return };
                     let Some(command) = configure(&state.data.peek(), id, model) else { return };
-                    if agent.is_none() {
+                    if !on_agent {
                         dispatch(state, command);
                         return;
                     }
@@ -391,7 +394,9 @@ pub(super) fn ModelSelector(
                     // conversation move to the gateway's own engine, so a switch
                     // left unfinished keeps it on the agent.
                     let capabilities = kept_grants(&state.data.peek(), id, CodingBackend::Native);
-                    spawn(async move {
+                    // Like `dispatch`, it outlives this selector: leaving the
+                    // conversation must not stop it between the two steps.
+                    dioxus::core::spawn_forever(async move {
                         let moved = async {
                             crate::call(command).await?;
                             crate::call(Command::SetBackend { thread: id, backend: CodingBackend::Native, capabilities }).await
