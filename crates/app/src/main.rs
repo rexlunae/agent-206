@@ -477,7 +477,7 @@ mod native {
             project: Option<String>,
         },
     }
-    fn terminal_safe(text: &str) -> String {
+    pub(crate) fn terminal_safe(text: &str) -> String {
         use std::fmt::Write as _;
 
         let mut safe = String::with_capacity(text.len());
