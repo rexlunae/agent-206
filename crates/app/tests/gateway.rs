@@ -712,3 +712,63 @@ async fn project_skills_are_listed_reviewed_and_approved_by_project() -> Result<
     ensure!(!missing.status.success());
     app.shutdown().await
 }
+
+#[tokio::test]
+async fn status_reports_build_id_and_graceful_restart_and_cancel_work_over_cli() -> Result<()> {
+    let mut app = App::start(tempfile::tempdir()?, BTreeMap::new()).await?;
+    let status_toml = app.cli(&["status"]).await?;
+    let status: toml::Value = toml::from_str(&status_toml)?;
+    ensure!(
+        status.get("client_build").and_then(|v| v.as_str()) == Some(a206_core::BUILD_ID),
+        "{status_toml}"
+    );
+    ensure!(
+        status.get("gateway_outdated").and_then(|v| v.as_bool()) == Some(false),
+        "{status_toml}"
+    );
+    let info = status
+        .get("gateway")
+        .and_then(|g| g.get("info"))
+        .context("gateway info")?;
+    let initial_pid = info
+        .get("pid")
+        .and_then(|v| v.as_integer())
+        .context("initial pid")?;
+    ensure!(
+        info.get("build").and_then(|v| v.as_str()) == Some(a206_core::BUILD_ID),
+        "{status_toml}"
+    );
+
+    // Drain directly via socket, verify new work is rejected, then cancel-restart via CLI.
+    let drained = socket_request(&app, uuid::Uuid::new_v4(), Command::Drain).await?;
+    ensure!(drained == Reply::Ok, "{drained:?}");
+    let blocked = socket_request(
+        &app,
+        uuid::Uuid::new_v4(),
+        Command::CreateThread {
+            title: "Blocked".into(),
+            mode: a206_core::Mode::Chat,
+        },
+    )
+    .await?;
+    ensure!(
+        matches!(blocked, Reply::Error(ref e) if e.kind == a206_core::ErrorKind::Unavailable),
+        "{blocked:?}"
+    );
+
+    let resumed: GatewayReport = toml::from_str(&app.cli(&["gateway", "cancel-restart"]).await?)?;
+    ensure!(resumed.phase == GatewayPhase::Running);
+    ensure!(!resumed.pending_restart);
+    ensure!(
+        resumed.info.as_ref().and_then(|i| i.accepting_work) == Some(true),
+        "{resumed:?}"
+    );
+
+    // Graceful restart when idle restarts immediately into a new process.
+    let restarted = report(&app, "restart").await?;
+    ensure!(restarted.phase == GatewayPhase::Running);
+    let new_pid = i64::from(restarted.info.as_ref().context("new info")?.pid);
+    ensure!(new_pid != initial_pid, "expected a new gateway process");
+
+    app.shutdown().await
+}

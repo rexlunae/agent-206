@@ -303,7 +303,7 @@ impl Host for Recorder {
             .entry(chat.clone())
             .or_insert_with(Id::new_v4))
     }
-    async fn converse(&self, thread: Id, text: String) -> Result<Option<String>> {
+    async fn converse(&self, thread: Id, text: String, _: &TurnGuard) -> Result<Option<String>> {
         self.turns.lock().unwrap().push((thread, text.clone()));
         Ok(Some(format!("reply to {text}")))
     }

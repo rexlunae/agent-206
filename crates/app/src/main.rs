@@ -440,7 +440,15 @@ mod native {
         Status,
         Start,
         Stop,
-        Restart,
+        /// Restart the gateway. Waits for active runs and downloads to finish
+        /// by default; pass `--now` to interrupt active work immediately.
+        Restart {
+            /// Interrupt active runs and downloads immediately instead of draining.
+            #[arg(long)]
+            now: bool,
+        },
+        /// Cancel a pending graceful restart and resume accepting new work.
+        CancelRestart,
         Reconnect,
     }
     #[derive(Subcommand)]
@@ -949,6 +957,9 @@ mod native {
                         .await?;
                     #[derive(serde::Serialize)]
                     struct SystemStatus {
+                        client_build: &'static str,
+                        #[serde(skip_serializing_if = "Option::is_none")]
+                        gateway_outdated: Option<bool>,
                         gateway: a206_core::GatewayReport,
                         #[serde(skip_serializing_if = "Option::is_none")]
                         workspace: Option<WorkspaceStatus>,
@@ -975,13 +986,30 @@ mod native {
                         None
                     };
                     if status {
+                        let gateway_outdated = gateway
+                            .info
+                            .as_ref()
+                            .map(|info| info.is_outdated(a206_core::BUILD_ID));
                         print!(
                             "{}",
                             toml::to_string_pretty(&SystemStatus {
+                                client_build: a206_core::BUILD_ID,
+                                gateway_outdated,
                                 gateway: gateway.clone(),
-                                workspace
+                                workspace,
                             })?
                         );
+                        if gateway_outdated == Some(true) {
+                            let running_build = gateway
+                                .info
+                                .as_ref()
+                                .and_then(|info| info.build.as_deref())
+                                .unwrap_or("unreported (older build)");
+                            eprintln!(
+                                "Note: gateway is running build {running_build}, while this client is {}. Run `agent206 gateway restart` when ready.",
+                                a206_core::BUILD_ID
+                            );
+                        }
                     } else {
                         print!("{}", toml::to_string_pretty(&gateway)?);
                     }
@@ -1009,15 +1037,36 @@ mod native {
                             remote()?,
                         );
                         // Status/reconnect/stop must not launch a missing gateway.
-                        let action = match action {
+                        let (control_action, wait_for_drain) = match action {
                             GatewayAction::Setup { .. } => anyhow::bail!("setup was not handled"),
-                            GatewayAction::Status => Control::Status,
-                            GatewayAction::Start => Control::Start,
-                            GatewayAction::Stop => Control::Stop,
-                            GatewayAction::Restart => Control::Restart,
-                            GatewayAction::Reconnect => Control::Reconnect,
+                            GatewayAction::Status => (Control::Status, false),
+                            GatewayAction::Start => (Control::Start, false),
+                            GatewayAction::Stop => (Control::Stop, false),
+                            GatewayAction::Restart { now: true } => (Control::Restart, false),
+                            GatewayAction::Restart { now: false } => {
+                                (Control::RestartWhenIdle, true)
+                            }
+                            GatewayAction::CancelRestart => (Control::CancelRestart, false),
+                            GatewayAction::Reconnect => (Control::Reconnect, false),
                         };
-                        let report = controller.control(action).await?;
+                        let mut report = controller.control(control_action).await?;
+                        if wait_for_drain && report.pending_restart {
+                            let active = report
+                                .info
+                                .as_ref()
+                                .map(a206_core::GatewayInfo::active_work)
+                                .unwrap_or(0);
+                            eprintln!(
+                                "Gateway is draining for restart ({active} active); waiting for background work to finish (Ctrl+C to stop waiting; gateway stays draining)..."
+                            );
+                            loop {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                report = controller.control(Control::Status).await?;
+                                if !report.pending_restart || report.failure_report().is_some() {
+                                    break;
+                                }
+                            }
+                        }
                         print!("{}", toml::to_string_pretty(&report)?);
                         if let Some(error) = report.failure_report() {
                             return Err(error.into());
@@ -1804,6 +1853,36 @@ mod native {
                 terminal_safe("hello\n\u{001b}[31m\u{202e}world"),
                 "hello\n\\u{001B}[31m\\u{202E}world"
             );
+        }
+        #[test]
+        fn gateway_restart_flags_parse_graceful_and_immediate_modes() {
+            use super::{Action, Args, GatewayAction};
+            use clap::Parser;
+            let graceful = Args::try_parse_from(["agent206", "gateway", "restart"]).unwrap();
+            assert!(matches!(
+                graceful.command,
+                Some(Action::Gateway {
+                    command: Some(GatewayAction::Restart { now: false }),
+                    ..
+                })
+            ));
+            let immediate =
+                Args::try_parse_from(["agent206", "gateway", "restart", "--now"]).unwrap();
+            assert!(matches!(
+                immediate.command,
+                Some(Action::Gateway {
+                    command: Some(GatewayAction::Restart { now: true }),
+                    ..
+                })
+            ));
+            let cancel = Args::try_parse_from(["agent206", "gateway", "cancel-restart"]).unwrap();
+            assert!(matches!(
+                cancel.command,
+                Some(Action::Gateway {
+                    command: Some(GatewayAction::CancelRestart),
+                    ..
+                })
+            ));
         }
     }
 }

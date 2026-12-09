@@ -453,6 +453,8 @@ mod tests {
             accepting_work: None,
             vault_paired,
             tool_defaults: true,
+            build: Some(a206_core::BUILD_ID.into()),
+            active_background: 0,
         };
         GatewayReport::new(text(), GatewayPhase::Running, Some(info), None)
     }

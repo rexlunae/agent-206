@@ -236,6 +236,12 @@ impl Gateway {
 }
 
 impl Host for Gateway {
+    fn begin_turn(&self) -> Result<Option<crate::messengers::TurnGuard>, MessengerError> {
+        let conversation = |e: GatewayError| MessengerError::Conversation(Box::new(e));
+        self.begin_background_work()
+            .map(|guard| guard.map(crate::messengers::TurnGuard::new))
+            .map_err(conversation)
+    }
     fn root(&self) -> std::path::PathBuf {
         match self.lock() {
             Ok(store) => store.root.clone(),
@@ -289,25 +295,34 @@ impl Host for Gateway {
             .map_err(|e| conversation(e.into()))?;
         Ok(id)
     }
-    async fn converse(&self, thread: Id, text: String) -> Result<Option<String>, MessengerError> {
+    async fn converse(
+        &self,
+        thread: Id,
+        text: String,
+        turn: &crate::messengers::TurnGuard,
+    ) -> Result<Option<String>, MessengerError> {
         let gateway = self.clone();
+        let turn = turn.clone();
         // The turn runs as its own task: `Send` is not cancel-safe (its run
         // registration and thread state are cleaned up only when it
         // completes), so a messenger that is stopped mid-turn drops this
         // handle, detaching the turn, which then ends on its own or through
         // shutdown's cancellation of registered runs.
         let response = tokio::spawn(async move {
-            gateway
-                .request(a206_protocol::Request {
-                    id: Id::new_v4(),
-                    body: Command::Send {
-                        thread,
-                        text,
-                        attachments: vec![],
-                        images: vec![],
-                    },
-                })
-                .await
+            let request = a206_protocol::Request {
+                id: Id::new_v4(),
+                body: Command::Send {
+                    thread,
+                    text,
+                    attachments: vec![],
+                    images: vec![],
+                },
+            };
+            if let Some(work) = turn.downcast_ref::<super::BackgroundWork>() {
+                gateway.request_admitted(request, work).await
+            } else {
+                gateway.request(request).await
+            }
         })
         .await
         .map_err(MessengerError::TurnAborted)?;
