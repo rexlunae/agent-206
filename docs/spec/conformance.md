@@ -26,7 +26,7 @@ structure:
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
-| Authority | 15 | 10 | 14 | 0 |
+| Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 27 | 9 | 5 | 0 |
@@ -213,11 +213,16 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
 | AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081) |
-| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled (`Vault::check_agent_use`); `lease` needs a lease, which does not exist yet |
-| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The ticket is not named yet; model calls and messengers are the gateway's own uses and name no agent |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled (`Vault::check_agent_use`); `lease`, or an agent not on the list, needs a live lease for the use's ticket and destination (`a206_vault_types::may_use`); a disabled entry refuses even a leased use |
+| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The gateway does not name the ticket yet, so no leased use can succeed until it does; model calls and messengers are the gateway's own uses and name no agent |
 | AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
-| AUTH-085 – AUTH-090 | Missing | No leases |
+| AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`. Agents have no lending tool yet and the gateway does not yet end leases when a ticket closes |
+| AUTH-086 | Partial | A lease to a listed recipient is live at once; any other waits, and `vault leases` shows lender, recipient, ticket, destinations, expiry and business case; `vault lease approve` (step-up) or `refuse` decides it. No desktop view or notification yet |
+| AUTH-087 | Conforms | A lease makes no one able to lend: lending needs the lender's own `lend` entry. Leases live in one gateway's vault |
+| AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend` ends its leases in the same vault write. Lenders have no revoke tool yet |
+| AUTH-089 | Partial | Leases, approvals, refusals, revocations and leased uses are recorded with their business case in the broker's structured log, not yet a vault audit log; `vault leases --credential/--agent/--ticket` lists them |
+| AUTH-090 | Missing | No credential tools for agents |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |

@@ -158,16 +158,24 @@ type Handled = Result<Outcome, BrokerError>;
 /// use it (AUTH-081), and record the use with whose work it was for
 /// (AUTH-082). The gateway's own uses name no agent and pass.
 fn agent_use(
-    vault: &a206_vault::Vault,
+    vault: &mut a206_vault::Vault,
     credential: &str,
+    destination: &str,
     on_behalf: Option<&UseFor>,
 ) -> Result<(), BrokerError> {
     let Some(on_behalf) = on_behalf else {
         return Ok(());
     };
-    let checked = vault.check_agent_use(credential, &on_behalf.agent);
+    let checked = vault.check_agent_use(
+        credential,
+        &on_behalf.agent,
+        on_behalf.ticket,
+        destination,
+        unix_now(),
+    );
     tracing::info!(
         credential,
+        destination,
         agent = on_behalf.agent.as_str(),
         conversation = %on_behalf.conversation,
         ticket = on_behalf.ticket.map(tracing::field::display),
@@ -175,6 +183,33 @@ fn agent_use(
         "agent credential use"
     );
     checked.map_err(vault_error)
+}
+
+/// Record a lease change with everything the user needs to judge it,
+/// business case included (AUTH-089). No credential value is involved.
+fn record_lease(change: &'static str, lease: &a206_vault::Lease) {
+    tracing::info!(
+        change,
+        lease = %lease.id,
+        credential = lease.terms.credential.as_str(),
+        lender = lease.lender.as_str(),
+        recipient = lease.terms.recipient.as_str(),
+        ticket = %lease.terms.ticket,
+        destinations = ?lease.terms.destinations,
+        expires_at = lease.terms.expires_at,
+        max_uses = lease.terms.max_uses,
+        state = ?lease.state,
+        business_case = lease.terms.business_case.as_str(),
+        "credential lease"
+    );
+}
+
+/// Leases are new in [`crate::proto::LEASE_VERSION`].
+fn lease_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::LEASE_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
 }
 
 /// Agent access lists are new in [`crate::proto::AGENT_LIST_VERSION`]; an
@@ -201,6 +236,7 @@ fn vault_error(error: VaultError) -> BrokerError {
         VaultError::Locked => BrokerError::Locked,
         VaultError::NotFound => BrokerError::NotFound,
         VaultError::Denied(denial) => BrokerError::Denied(denial),
+        VaultError::Lease(refusal) => BrokerError::Lease(refusal),
         VaultError::InvalidName => BrokerError::Invalid(I::Name),
         VaultError::KindMismatch => BrokerError::Invalid(I::KindMismatch),
         VaultError::TotpEnrolled => BrokerError::Invalid(I::TotpEnrolled),
@@ -440,8 +476,12 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
-            | Request::SshAgent(_),
-        ) => {}
+            | Request::SshAgent(_)
+            | Request::Lend { .. }
+            | Request::AgentLeases { .. }
+            | Request::EndTicketLeases { .. },
+        )
+        | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
         (Role::Gateway, _)
         | (
             Role::User,
@@ -452,7 +492,10 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
-            | Request::SshAgent(_),
+            | Request::SshAgent(_)
+            | Request::Lend { .. }
+            | Request::AgentLeases { .. }
+            | Request::EndTicketLeases { .. },
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -802,7 +845,71 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             if vault.agent_list(&name).map_err(vault_error)? != expected {
                 return Err(BrokerError::AgentListChanged);
             }
-            vault.set_agent_list(&name, &agents).map_err(vault_error)?;
+            vault
+                .set_agent_list(&name, &agents, unix_now())
+                .map_err(vault_error)?;
+            ok()
+        }
+        Request::Lend { lender, terms } => {
+            lease_version(session)?;
+            let (mut vault, _) = paired(shared, session)?;
+            let made = vault.lend(&lender, terms, unix_now());
+            if let Ok(lease) = &made {
+                record_lease("lent", lease);
+            }
+            Ok(Outcome::Reply(Reply::Lease(Box::new(
+                made.map_err(vault_error)?,
+            ))))
+        }
+        Request::AgentLeases { agent } => {
+            lease_version(session)?;
+            let (vault, _) = paired(shared, session)?;
+            let mut leases = vault.leases().map_err(vault_error)?;
+            leases.retain(|l| l.lender == agent || l.terms.recipient == agent);
+            Ok(Outcome::Reply(Reply::Leases(leases)))
+        }
+        Request::EndTicketLeases { ticket } => {
+            lease_version(session)?;
+            let (mut vault, _) = paired(shared, session)?;
+            let ended = vault
+                .end_ticket_leases(ticket, unix_now())
+                .map_err(vault_error)?;
+            tracing::info!(%ticket, ended, "leases ended with their ticket");
+            ok()
+        }
+        Request::RevokeLease { id, lender } => {
+            lease_version(session)?;
+            // The gateway revokes for a lender; the user for no one else.
+            let mut vault = match (session.role, &lender) {
+                (Some(Role::Gateway), Some(_)) => paired(shared, session)?.0,
+                (Some(Role::User), None) => shared.vault(),
+                _ => return Err(BrokerError::Forbidden),
+            };
+            let lease = vault
+                .revoke_lease(id, lender.as_deref(), unix_now())
+                .map_err(vault_error)?;
+            record_lease("revoked", &lease);
+            ok()
+        }
+        Request::Leases => {
+            lease_version(session)?;
+            let vault = shared.vault();
+            Ok(Outcome::Reply(Reply::Leases(
+                vault.leases().map_err(vault_error)?,
+            )))
+        }
+        Request::DecideLease { id, approve } => {
+            lease_version(session)?;
+            let mut vault = shared.vault();
+            // Approving widens access, so it needs the user's step-up;
+            // refusing only narrows it.
+            if approve {
+                require_step_up(session, vault.generation())?;
+            }
+            let lease = vault
+                .decide_lease(id, approve, unix_now())
+                .map_err(vault_error)?;
+            record_lease(if approve { "approved" } else { "refused" }, &lease);
             ok()
         }
         Request::Reveal { name } => {
@@ -951,7 +1058,7 @@ fn socket(shared: &Shared, session: &Session, call: SocketCall) -> Handled {
 
 /// Validate a provider call and attach its credential for the exact origin.
 fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool) -> Handled {
-    let (vault, epoch) = paired(shared, session)?;
+    let (mut vault, epoch) = paired(shared, session)?;
     let url = request_url(&call.url)?;
     if call
         .body
@@ -964,7 +1071,12 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         return Err(BrokerError::Invalid(InvalidRequest::WebhookPath));
     }
     let origin = url.origin().ascii_serialization();
-    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
+    agent_use(
+        &mut vault,
+        &call.credential,
+        &origin,
+        call.on_behalf.as_ref(),
+    )?;
     // The epoch was read with the pairing check, so a later lock,
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
@@ -1034,7 +1146,7 @@ impl GitService {
 
 fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -> Handled {
     use base64::Engine as _;
-    let (vault, epoch) = paired(shared, session)?;
+    let (mut vault, epoch) = paired(shared, session)?;
     let invalid = || BrokerError::Invalid(InvalidRequest::GitRepository);
     let mut url = request_url(&call.repository).map_err(|_| invalid())?;
     if url.query().is_some() || !url.username().is_empty() || url.password().is_some() {
@@ -1055,7 +1167,12 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         return Err(BrokerError::Invalid(InvalidRequest::ProviderBody));
     }
     let origin = url.origin().ascii_serialization();
-    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
+    agent_use(
+        &mut vault,
+        &call.credential,
+        &origin,
+        call.on_behalf.as_ref(),
+    )?;
     let cancel = shared.in_flight(epoch);
     let value = vault
         .use_for_destination(&call.credential, &origin, |s| {
@@ -1110,8 +1227,13 @@ fn ssh_agent(shared: &Shared, session: &Session, call: SshAgentCall) -> Handled 
     {
         return Err(invalid());
     }
-    let (vault, _) = paired(shared, session)?;
-    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
+    let (mut vault, _) = paired(shared, session)?;
+    agent_use(
+        &mut vault,
+        &call.credential,
+        &destination,
+        call.on_behalf.as_ref(),
+    )?;
     let used = vault
         .ssh_for_destination(&call.credential, &destination, call.sign.as_deref())
         .map_err(vault_error)?;

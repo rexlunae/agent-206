@@ -5,6 +5,9 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 
+mod leases;
+pub use leases::*;
+
 /// What kind of secret a credential holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

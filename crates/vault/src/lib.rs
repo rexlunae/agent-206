@@ -6,6 +6,7 @@
 mod auth;
 mod credential;
 mod import;
+mod leases;
 mod policy;
 mod ssh;
 mod totp;
@@ -15,7 +16,9 @@ pub use credential::CredentialValue;
 pub use import::{ImportCheck, ImportIdentity, MAX_IMPORT_BYTES, ReviewedImportError};
 pub use policy::{
     AccessContext, AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta,
-    Denial, EntryDisabler, agent_may_use, valid_agent_id, valid_agent_list,
+    Denial, EntryDisabler, KEEP_ENDED_SECS, Lease, LeaseEnd, LeaseRefusal, LeaseState, LeaseTerms,
+    MAX_BUSINESS_CASE, MAX_LEASE_SECS, MAX_LEASES, agent_may_use, end_where, valid_agent_id,
+    valid_agent_list,
 };
 pub use ssh::{SshKeyError, SshUse, UserAuthDefect, generate_ssh_key, prepare_ssh_key};
 pub use totp::{PendingTotp, TotpOutcome, unix_now};
@@ -57,6 +60,8 @@ pub enum Error {
     Corrupted,
     #[error("credential access denied: {0}")]
     Denied(#[from] Denial),
+    #[error("lease refused: {0}")]
+    Lease(#[from] LeaseRefusal),
     #[error("SSH key: {0}")]
     SshKey(#[from] SshKeyError),
     #[error("credential value does not match its kind")]

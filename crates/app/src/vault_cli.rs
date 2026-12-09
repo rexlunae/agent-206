@@ -120,6 +120,26 @@ pub enum VaultAction {
         #[arg(value_enum)]
         change: AgentChange,
     },
+    /// List credential leases: who lent what to whom, for which ticket,
+    /// why, and whether each is live, waiting for you or ended.
+    Leases {
+        /// Only leases of this credential.
+        #[arg(long)]
+        credential: Option<String>,
+        /// Only leases this agent gave or received.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only leases for this ticket.
+        #[arg(long)]
+        ticket: Option<uuid::Uuid>,
+    },
+    /// Approve a lease waiting for you (needs step-up), refuse it, or
+    /// revoke a lease at once.
+    Lease {
+        #[arg(value_enum)]
+        decision: LeaseDecision,
+        id: uuid::Uuid,
+    },
     /// Print a credential's value after step-up authentication.
     Reveal {
         name: String,
@@ -186,6 +206,37 @@ pub enum AgentChange {
     Remove,
 }
 
+/// What the user does with one lease.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LeaseDecision {
+    Approve,
+    Refuse,
+    Revoke,
+}
+
+fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
+    use a206_vault::{LeaseEnd, LeaseState};
+    match lease.state {
+        LeaseState::Pending if lease.is_open(now) => "waiting for you".to_owned(),
+        LeaseState::Live if lease.is_live(now) => "live".to_owned(),
+        LeaseState::Pending | LeaseState::Live => {
+            if now >= lease.terms.expires_at {
+                "expired".to_owned()
+            } else {
+                "used up".to_owned()
+            }
+        }
+        LeaseState::Refused { .. } => "refused".to_owned(),
+        LeaseState::Revoked { by, .. } => match by {
+            LeaseEnd::User => "revoked by you",
+            LeaseEnd::Lender => "revoked by its lender",
+            LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
+            LeaseEnd::TicketClosed => "ended: its ticket closed",
+        }
+        .to_owned(),
+    }
+}
+
 /// `list` with `change` made to `agent`'s entry.
 fn changed_list(mut list: AgentList, agent: &str, change: AgentChange) -> Result<AgentList> {
     let level = match change {
@@ -215,6 +266,15 @@ fn changed_list(mut list: AgentList, agent: &str, change: AgentChange) -> Result
     // The user's choice replaces a manager's (AUTH-098).
     entry.disabled = (change == AgentChange::Disable).then_some(EntryDisabler::User);
     Ok(list)
+}
+
+fn lease_version(client: &Client) -> Result<()> {
+    if client.version() < a206_broker::LEASE_VERSION {
+        bail!(
+            "the running vault broker is too old for leases; run `agent206 vault stop` and unlock again"
+        );
+    }
+    Ok(())
 }
 
 async fn agent_list(client: &mut Client, name: String) -> Result<AgentList> {
@@ -769,6 +829,68 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                     })
                     .await?;
                 println!("Access list updated");
+            }
+            VaultAction::Leases {
+                credential,
+                agent,
+                ticket,
+            } => {
+                lease_version(&client)?;
+                let Reply::Leases(mut leases) = client.call(Request::Leases).await? else {
+                    bail!("unexpected broker reply");
+                };
+                leases.retain(|l| {
+                    credential.as_ref().is_none_or(|c| *c == l.terms.credential)
+                        && agent
+                            .as_ref()
+                            .is_none_or(|a| *a == l.lender || *a == l.terms.recipient)
+                        && ticket.is_none_or(|t| t == l.terms.ticket)
+                });
+                if leases.is_empty() {
+                    println!("No leases");
+                }
+                let now = a206_vault::unix_now();
+                for lease in leases {
+                    let uses = match lease.terms.max_uses {
+                        Some(max) => format!("{}/{max} uses", lease.uses),
+                        None => format!("{} uses", lease.uses),
+                    };
+                    let expires = i64::try_from(lease.terms.expires_at)
+                        .ok()
+                        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+                        .map_or_else(|| lease.terms.expires_at.to_string(), |t| t.to_string());
+                    println!(
+                        "{}\t{}\t{} -> {}\tticket {}\t{}\texpires {expires}\t{uses}\t{}\n\t{}",
+                        lease.id,
+                        lease.terms.credential,
+                        lease.lender,
+                        lease.terms.recipient,
+                        lease.terms.ticket,
+                        lease.terms.destinations.join(" "),
+                        lease_state(&lease, now),
+                        lease.terms.business_case,
+                    );
+                }
+            }
+            VaultAction::Lease { decision, id } => {
+                lease_version(&client)?;
+                let request = match decision {
+                    LeaseDecision::Approve => {
+                        step_up(&mut client).await?;
+                        Request::DecideLease { id, approve: true }
+                    }
+                    LeaseDecision::Refuse => Request::DecideLease { id, approve: false },
+                    LeaseDecision::Revoke => Request::RevokeLease { id, lender: None },
+                };
+                client.call(request).await?;
+                println!(
+                    "{}",
+                    match decision {
+                        LeaseDecision::Approve => "Lease approved",
+                        LeaseDecision::Refuse => "Lease refused",
+                        LeaseDecision::Revoke => "Lease revoked",
+                    }
+                );
             }
             VaultAction::Reveal { name } => {
                 step_up(&mut client).await?;

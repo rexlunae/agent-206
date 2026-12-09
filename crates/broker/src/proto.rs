@@ -29,12 +29,13 @@ use zeroize::Zeroizing;
 /// UpdateCredential and RemoveTotp requests are unchanged.
 /// 24 adds encrypted-panel credential deletion; native DeleteCredential is unchanged.
 /// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`]; 26 adds
-/// [`UseFor`] to provider, git and SSH key calls.
+/// [`UseFor`] to provider, git and SSH key calls; 27 adds credential leases
+/// ([`Request::Lend`] and the requests after it).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 26;
+pub const BROKER_VERSION: u16 = 27;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -79,6 +80,8 @@ pub const AGENT_LIST_VERSION: u16 = 25;
 /// broker would ignore the field, so a gateway never sends an agent's use
 /// to one.
 pub const AGENT_USE_VERSION: u16 = 26;
+/// First version with credential leases (AUTH-085 – AUTH-089).
+pub const LEASE_VERSION: u16 = 27;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -510,6 +513,36 @@ pub enum Request {
     Reveal {
         name: String,
     },
+    /// Gateway role, version 27: `lender` lends a credential on `terms`
+    /// (AUTH-085). The gateway names the lender and the ticket it works on.
+    /// Answered with the [`Reply::Lease`] made, live or waiting for the user.
+    Lend {
+        lender: String,
+        terms: a206_vault::LeaseTerms,
+    },
+    /// Gateway role, version 27: the leases `agent` gave or received.
+    AgentLeases {
+        agent: String,
+    },
+    /// Gateway role, version 27: every open lease for `ticket` ends, because
+    /// it closed (AUTH-085). Answered `Ok`.
+    EndTicketLeases {
+        ticket: uuid::Uuid,
+    },
+    /// Version 27: revoke a lease (AUTH-088). The gateway names the lender,
+    /// which may revoke only its own; the user names none and may revoke any.
+    RevokeLease {
+        id: uuid::Uuid,
+        lender: Option<String>,
+    },
+    /// User role, version 27: every lease the vault holds (AUTH-089).
+    Leases,
+    /// User role, version 27: approve or refuse a lease waiting for the user
+    /// (AUTH-086). Approving needs step-up.
+    DecideLease {
+        id: uuid::Uuid,
+        approve: bool,
+    },
     /// Mint the gateway pairing for this unlock (user role, step-up). It
     /// replaces any earlier pairing; locking the vault voids it.
     PairGateway,
@@ -586,6 +619,12 @@ impl std::fmt::Debug for Request {
             Self::AgentList { .. } => "AgentList",
             Self::SetAgentList { .. } => "SetAgentList",
             Self::Reveal { .. } => "Reveal",
+            Self::Lend { .. } => "Lend",
+            Self::AgentLeases { .. } => "AgentLeases",
+            Self::EndTicketLeases { .. } => "EndTicketLeases",
+            Self::RevokeLease { .. } => "RevokeLease",
+            Self::Leases => "Leases",
+            Self::DecideLease { .. } => "DecideLease",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
             Self::Provider(_) => "Provider",
@@ -662,6 +701,8 @@ pub enum BrokerError {
     AgentListChanged,
     #[error("this profile already has a vault; an import never replaces or merges into it")]
     VaultExists,
+    #[error("lease refused")]
+    Lease(#[source] a206_vault::LeaseRefusal),
     #[error("invalid request")]
     Invalid(#[source] InvalidRequest),
     #[error("vault storage failed")]
@@ -806,6 +847,10 @@ pub enum Reply {
     Value(WireValue),
     /// A credential's agent access list, since version 25.
     AgentList(a206_vault::AgentList),
+    /// One lease, since version 27.
+    Lease(Box<a206_vault::Lease>),
+    /// Leases, since version 27.
+    Leases(Vec<a206_vault::Lease>),
     GatewayPairing {
         token: WireSecret,
     },

@@ -4751,3 +4751,188 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         BrokerError::Denied(Denial::AgentNotListed)
     );
 }
+
+#[tokio::test]
+async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoked() {
+    use a206_vault::{
+        AgentEntry, AgentLevel, AgentList, Denial, LeaseEnd, LeaseRefusal, LeaseState, LeaseTerms,
+    };
+    use axum::{Router, routing::get};
+    let app = Router::new().route("/ok", get(|| async { "done" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("lead".to_owned(), entry(AgentLevel::Lend)),
+            ("coder".to_owned(), entry(AgentLevel::Lease)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let ticket = uuid::Uuid::new_v4();
+    let call = |agent: &str, ticket: uuid::Uuid| {
+        Request::Provider(ProviderCall {
+            credential: name.clone(),
+            method: HttpMethod::Get,
+            url: format!("{origin}/ok"),
+            auth: AuthScheme::Bearer,
+            anthropic_version: None,
+            body: None,
+            on_behalf: Some(UseFor {
+                agent: agent.into(),
+                conversation: uuid::Uuid::new_v4(),
+                ticket: Some(ticket),
+            }),
+        })
+    };
+    let ok = |reply: Result<Reply, ClientError>| {
+        matches!(reply, Ok(Reply::Provider { status: 200, .. }))
+    };
+    let now = a206_vault::unix_now();
+    let terms = |recipient: &str| LeaseTerms {
+        credential: name.clone(),
+        recipient: recipient.to_owned(),
+        ticket,
+        destinations: vec![origin.clone()],
+        expires_at: now + 3600,
+        max_uses: None,
+        business_case: "run the ticket's integration check".to_owned(),
+    };
+    let lend = |lender: &str, terms: LeaseTerms| Request::Lend {
+        lender: lender.to_owned(),
+        terms,
+    };
+    let lease = |reply: Result<Reply, ClientError>| match reply {
+        Ok(Reply::Lease(lease)) => *lease,
+        other => panic!("expected a lease, got {other:?}"),
+    };
+
+    // Only the gateway lends, and only for an agent listed `lend`.
+    assert_eq!(
+        denied(a.call(lend("lead", terms("coder"))).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(gateway.call(lend("coder", terms("lead"))).await),
+        BrokerError::Lease(LeaseRefusal::NotLender)
+    );
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    let live = lease(gateway.call(lend("lead", terms("coder"))).await);
+    assert_eq!(live.state, LeaseState::Live);
+    assert!(ok(gateway.call(call("coder", ticket)).await));
+    // The lease is for its ticket only.
+    assert_eq!(
+        denied(gateway.call(call("coder", uuid::Uuid::new_v4())).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    // Lender and recipient both see it; the user sees every lease, the
+    // gateway cannot ask for them all.
+    match gateway
+        .call(Request::AgentLeases {
+            agent: "coder".into(),
+        })
+        .await
+    {
+        Ok(Reply::Leases(leases)) => assert_eq!(leases[0].id, live.id),
+        other => panic!("expected leases, got {other:?}"),
+    }
+    assert_eq!(
+        denied(gateway.call(Request::Leases).await),
+        BrokerError::Forbidden
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => assert_eq!(leases.len(), 1),
+        other => panic!("expected leases, got {other:?}"),
+    }
+    // Another agent cannot revoke it; the lender can, at once.
+    let revoke = |id, lender: Option<&str>| Request::RevokeLease {
+        id,
+        lender: lender.map(str::to_owned),
+    };
+    assert_eq!(
+        denied(gateway.call(revoke(live.id, Some("coder"))).await),
+        BrokerError::Lease(LeaseRefusal::NotYours)
+    );
+    assert_eq!(
+        denied(gateway.call(revoke(live.id, None)).await),
+        BrokerError::Forbidden
+    );
+    gateway.call(revoke(live.id, Some("lead"))).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+
+    // A recipient off the list waits for the user, who approves only after
+    // step-up.
+    let pending = lease(gateway.call(lend("lead", terms("reviewer"))).await);
+    assert_eq!(pending.state, LeaseState::Pending);
+    assert_eq!(
+        denied(gateway.call(call("reviewer", ticket)).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    let decide = |approve| Request::DecideLease {
+        id: pending.id,
+        approve,
+    };
+    assert_eq!(
+        denied(gateway.call(decide(true)).await),
+        BrokerError::Forbidden
+    );
+    let mut b = user(&root).await;
+    assert_eq!(
+        denied(b.call(decide(true)).await),
+        BrokerError::StepUpRequired
+    );
+    a.call(decide(true)).await.unwrap();
+    assert!(ok(gateway.call(call("reviewer", ticket)).await));
+    // Closing the ticket ends it.
+    gateway
+        .call(Request::EndTicketLeases { ticket })
+        .await
+        .unwrap();
+    assert_eq!(
+        denied(gateway.call(call("reviewer", ticket)).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => {
+            let ended = leases.iter().find(|l| l.id == pending.id).unwrap();
+            assert!(matches!(
+                ended.state,
+                LeaseState::Revoked {
+                    by: LeaseEnd::TicketClosed,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected leases, got {other:?}"),
+    }
+}

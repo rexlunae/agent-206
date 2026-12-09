@@ -1,0 +1,152 @@
+//! Credential leases kept in the encrypted vault (AUTH-085 – AUTH-089). The
+//! rules live in `a206_vault_types`; this module stores the leases under a
+//! reserved key and applies those rules to the vault's own state.
+use uuid::Uuid;
+
+use crate::{Error, Lease, LeaseEnd, LeaseTerms, Vault};
+
+/// Every lease, live and recently ended, as one JSON list: a reserved key,
+/// so no raw read or write can reach it.
+pub(crate) const LEASES_KEY: &str = "__a206_leases";
+
+impl Vault {
+    /// Every lease the vault holds, live, pending and recently ended.
+    pub fn leases(&self) -> Result<Vec<Lease>, Error> {
+        match self.raw(LEASES_KEY)? {
+            None => Ok(Vec::new()),
+            Some(json) => json
+                .expose(|j| serde_json::from_str(j))
+                .map_err(|_| Error::Corrupted),
+        }
+    }
+
+    pub(crate) fn store_leases(&mut self, leases: &[Lease]) -> Result<(), Error> {
+        let json = leases_json(leases)?;
+        self.commit(|inner| write_leases(inner, json.as_deref()))
+    }
+
+    /// `lender` lends a credential on `terms` (AUTH-085, AUTH-086). Agent
+    /// access must be on and the credential enabled, as for any agent use.
+    pub fn lend(&mut self, lender: &str, terms: LeaseTerms, now: u64) -> Result<Lease, Error> {
+        if !self.agent_access()? {
+            return Err(crate::Denial::AgentAccessDisabled.into());
+        }
+        let meta = self.credential(&terms.credential)?;
+        if meta.disabled {
+            return Err(crate::Denial::Disabled.into());
+        }
+        let list = self.agent_list(&terms.credential)?;
+        let mut leases = self.leases()?;
+        let lease = a206_vault_types::lend(
+            &mut leases,
+            &list,
+            &meta.destinations,
+            lender,
+            terms,
+            Uuid::new_v4(),
+            now,
+        )?;
+        self.store_leases(&leases)?;
+        Ok(lease)
+    }
+
+    /// The user approves or refuses a pending lease (AUTH-086).
+    pub fn decide_lease(&mut self, id: Uuid, approve: bool, now: u64) -> Result<Lease, Error> {
+        let mut leases = self.leases()?;
+        a206_vault_types::decide(&mut leases, id, approve, now)?;
+        self.store_leases(&leases)?;
+        Ok(found(&leases, id))
+    }
+
+    /// Revoke a lease: the user's (`lender` None) or the lender's own
+    /// (AUTH-088).
+    pub fn revoke_lease(
+        &mut self,
+        id: Uuid,
+        lender: Option<&str>,
+        now: u64,
+    ) -> Result<Lease, Error> {
+        let mut leases = self.leases()?;
+        a206_vault_types::revoke(&mut leases, id, lender, now)?;
+        self.store_leases(&leases)?;
+        Ok(found(&leases, id))
+    }
+
+    /// End every open lease for `ticket`, because it closed (AUTH-085).
+    /// Returns how many ended.
+    pub fn end_ticket_leases(&mut self, ticket: Uuid, now: u64) -> Result<usize, Error> {
+        self.end_leases(LeaseEnd::TicketClosed, now, |l| l.terms.ticket == ticket)
+    }
+
+    pub(crate) fn end_leases(
+        &mut self,
+        why: LeaseEnd,
+        now: u64,
+        matches: impl Fn(&Lease) -> bool,
+    ) -> Result<usize, Error> {
+        let mut leases = self.leases()?;
+        let ended = a206_vault_types::end_where(&mut leases, why, now, matches);
+        if ended > 0 {
+            self.store_leases(&leases)?;
+        }
+        Ok(ended)
+    }
+
+    /// Whether `agent` may have the broker use credential `name` at
+    /// `destination` for `ticket` (AUTH-081): agent access is on, the
+    /// credential is enabled, and the agent is listed `use` or `lend` with
+    /// its entry enabled or holds a live lease for that ticket and
+    /// destination. A leased use is counted against the lease. The use's own
+    /// destination binding and policy checks follow.
+    pub fn check_agent_use(
+        &mut self,
+        name: &str,
+        agent: &str,
+        ticket: Option<Uuid>,
+        destination: &str,
+        now: u64,
+    ) -> Result<(), Error> {
+        if !self.agent_access()? {
+            return Err(crate::Denial::AgentAccessDisabled.into());
+        }
+        if self.credential(name)?.disabled {
+            return Err(crate::Denial::Disabled.into());
+        }
+        let list = self.agent_list(name)?;
+        let mut leases = self.leases()?;
+        let leased =
+            a206_vault_types::may_use(&list, &leases, name, agent, ticket, destination, now)?;
+        if let Some(index) = leased {
+            leases[index].uses = leases[index].uses.saturating_add(1);
+            self.store_leases(&leases)?;
+        }
+        Ok(())
+    }
+}
+
+/// The stored form of `leases`; None when there are none, so the key goes.
+pub(crate) fn leases_json(leases: &[Lease]) -> Result<Option<zeroize::Zeroizing<String>>, Error> {
+    if leases.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(leases)
+        .map(|j| Some(zeroize::Zeroizing::new(j)))
+        .map_err(|_| Error::Corrupted)
+}
+
+/// Inside a commit: store what [`leases_json`] made.
+pub(crate) fn write_leases(inner: &mut securestore::SecretsManager, json: Option<&String>) {
+    match json {
+        Some(json) => inner.set(LEASES_KEY, json.as_str()),
+        None => crate::forget(inner, LEASES_KEY),
+    }
+}
+
+fn found(leases: &[Lease], id: Uuid) -> Lease {
+    // Invariant: the rule that just changed lease `id` found it in `leases`.
+    leases
+        .iter()
+        .find(|l| l.id == id)
+        .cloned()
+        .expect("the changed lease is in the list")
+}
