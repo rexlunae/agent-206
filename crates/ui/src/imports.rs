@@ -454,6 +454,7 @@ mod tests {
                 messengers: vec![],
                 inactive: vec![],
                 unsupported: vec![],
+                personality: None,
             },
         };
         let failure = reviewed(

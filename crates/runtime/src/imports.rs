@@ -393,6 +393,7 @@ mod tests {
             messengers: vec![],
             inactive: vec![],
             unsupported: vec![],
+            personality: None,
         };
         let mut output = Vec::new();
         send_result(&mut output, id, Ok(preview)).await.unwrap();

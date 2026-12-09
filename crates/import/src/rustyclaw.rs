@@ -6,8 +6,9 @@
 //! is kept.
 use crate::{
     ImportError, Inactive, InactiveCategory, MAX_CONFIG_BYTES, MessengerAction, MessengerImport,
-    PREVIEW_VERSION, Preview, ProviderAction, ProviderImport, Result, Tool, Unsupported,
-    UnsupportedMessenger, UnsupportedProvider, VaultPlan, VaultProtection, VaultSource,
+    PREVIEW_VERSION, PersonalityImport, Preview, ProviderAction, ProviderImport, Result, Tool,
+    Unsupported, UnsupportedMessenger, UnsupportedProvider, VaultPlan, VaultProtection,
+    VaultSource,
 };
 use a206_core::messengers::{
     IRCS_PORT, IrcServer, MAX_ALLOWED_CHATS, irc_lowercase, valid_field, valid_irc_channel,
@@ -464,6 +465,41 @@ fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// The personality text in `paths`: each existing file's trimmed UTF-8
+/// text, joined in order. `None` when there is none, or when a file cannot
+/// be read in full as text or the whole exceeds the personality limit, so
+/// that it is never offered cut short.
+fn personality(paths: &[PathBuf]) -> Option<PersonalityImport> {
+    use a206_core::agents::MAX_PERSONALITY;
+    let mut files = vec![];
+    let mut parts = vec![];
+    for path in paths {
+        let Ok(metadata) = std::fs::metadata(path) else {
+            if exists(path) {
+                // A dangling or unreadable link: not offered.
+                return None;
+            }
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_PERSONALITY as u64 * 4 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8(bytes).ok()?;
+        let text = text.trim();
+        if text.contains('\0') {
+            return None;
+        }
+        if !text.is_empty() {
+            files.push(path.clone());
+            parts.push(text.to_owned());
+        }
+    }
+    let text = parts.join("\n\n");
+    (!parts.is_empty() && text.len() <= MAX_PERSONALITY)
+        .then_some(PersonalityImport { files, text })
+}
+
 fn count_dir(path: &Path) -> usize {
     std::fs::read_dir(path).map_or(0, |entries| entries.flatten().count())
 }
@@ -622,7 +658,13 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
 
     let mut unsupported = vec![];
     let soul = resolve(root, config.soul_path.as_ref(), workspace.join("SOUL.md"));
-    if exists(&soul) || exists(&workspace.join("AGENTS.md")) {
+    // SOUL.md and IDENTITY.md are offered as personality (AGT-024); when
+    // they cannot be, they are listed as not importable like AGENTS.md.
+    let personal = [soul, workspace.join("IDENTITY.md")];
+    let personality = personality(&personal);
+    if (personality.is_none() && personal.iter().any(|p| exists(p)))
+        || exists(&workspace.join("AGENTS.md"))
+    {
         unsupported.push(Unsupported::WorkspaceInstructions);
     }
     if exists(&root.join("agents")) || exists(&root.join("threads.json")) {
@@ -645,6 +687,7 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
         messengers: plan_messengers(settings, config.messengers),
         inactive,
         unsupported,
+        personality,
     })
 }
 
@@ -713,6 +756,32 @@ execute_command = "Deny"
         dir
     }
 
+    #[test]
+    fn personality_files_are_offered_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (soul, identity) = (dir.path().join("SOUL.md"), dir.path().join("IDENTITY.md"));
+        let paths = [soul.clone(), identity.clone()];
+        assert_eq!(personality(&paths), None, "neither exists");
+        let (a, b) = (random(), random());
+        write(&soul, &format!("  {a}\n"));
+        write(&identity, "\n");
+        let offered = personality(&paths).unwrap();
+        assert_eq!(
+            (offered.text.as_str(), offered.files.as_slice()),
+            (a.as_str(), &paths[..1])
+        );
+        write(&identity, &b);
+        assert_eq!(personality(&paths).unwrap().text, format!("{a}\n\n{b}"));
+        // Too long together, not text, or not a file: not offered.
+        write(&identity, &"x".repeat(a206_core::agents::MAX_PERSONALITY));
+        assert_eq!(personality(&paths), None);
+        std::fs::write(&identity, [0xff, 0xfe]).unwrap();
+        assert_eq!(personality(&paths), None);
+        std::fs::remove_file(&identity).unwrap();
+        std::fs::create_dir(&identity).unwrap();
+        assert_eq!(personality(&paths), None);
+    }
+
     fn rand_port() -> u16 {
         (uuid::Uuid::new_v4().as_u128() % 20_000) as u16
     }
@@ -773,10 +842,18 @@ execute_command = "Deny"
                 "{category:?}"
             );
         }
+        // SOUL.md is offered as personality, not listed as instructions.
         assert!(
-            preview
+            !preview
                 .unsupported
                 .contains(&Unsupported::WorkspaceInstructions)
+        );
+        let soul = std::fs::read_to_string(dir.path().join("workspace").join("SOUL.md")).unwrap();
+        let personality = preview.personality.as_ref().expect("personality offered");
+        assert_eq!(personality.text, soul);
+        assert_eq!(
+            personality.files,
+            [dir.path().join("workspace").join("SOUL.md")]
         );
         assert!(preview.unsupported.contains(&Unsupported::SystemPrompt));
         // Neither the token nor the MCP command reaches the preview, in
