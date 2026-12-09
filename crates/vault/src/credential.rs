@@ -98,6 +98,12 @@ fn val_key(name: &str) -> String {
 fn agents_key(name: &str) -> String {
     format!("__a206_agents:{name}")
 }
+/// A random id written when a credential is created and removed when it is
+/// deleted, so an edit made against one credential cannot land on another
+/// that later took its name.
+fn incarnation_key(name: &str) -> String {
+    format!("__a206_since:{name}")
+}
 
 impl Vault {
     /// Whether agents may use credentials at all. Held in the encrypted vault,
@@ -127,6 +133,16 @@ impl Vault {
                 .expose(|j| serde_json::from_str(j))
                 .map_err(|_| Error::Corrupted),
         }
+    }
+
+    /// Which credential of this name this is: an id that changes when the
+    /// credential is deleted and created again. None for a credential
+    /// created before incarnations were recorded; any recreation has one.
+    pub fn credential_incarnation(&self, name: &str) -> Result<Option<String>, Error> {
+        self.credential(name)?;
+        Ok(self
+            .raw(&incarnation_key(name))?
+            .map(|id| id.expose(str::to_owned)))
     }
 
     /// Replace a credential's agent access list. Only the broker calls this,
@@ -174,6 +190,13 @@ impl Vault {
         let val = val_key(name);
         let mut entries: Vec<(String, Zeroizing<String>)> =
             vec![(meta_key(name), Zeroizing::new(meta_json))];
+        // A new credential gets a new incarnation; replacing one keeps it.
+        if !self.has_raw(&meta_key(name))? {
+            entries.push((
+                incarnation_key(name),
+                Zeroizing::new(uuid::Uuid::new_v4().to_string()),
+            ));
+        }
         let mut add = |suffix: &str, s: &Secret| {
             entries.push((
                 format!("{val}{suffix}"),
@@ -271,6 +294,7 @@ impl Vault {
         // Its access list goes with it, so a later credential of the same
         // name starts with none (AUTH-080).
         keys.push(agents_key(name));
+        keys.push(incarnation_key(name));
         self.commit(|inner| {
             for key in keys {
                 crate::forget(inner, &key);
@@ -308,10 +332,12 @@ impl Vault {
         }
         let meta_json = serde_json::to_string(meta).map_err(|_| Error::Corrupted)?;
         let (meta_k, val_k) = (meta_key(name), val_key(name));
+        let (since_k, since) = (incarnation_key(name), uuid::Uuid::new_v4().to_string());
         value.expose(|v| {
             self.commit(|inner| {
                 inner.set(&meta_k, meta_json.as_str());
                 inner.set(&val_k, v);
+                inner.set(&since_k, since.as_str());
                 crate::forget(inner, legacy);
             })
         })

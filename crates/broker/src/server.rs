@@ -784,12 +784,14 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         Request::AgentList { name } => {
             agent_list_version(session)?;
             let vault = shared.vault();
-            Ok(Outcome::Reply(Reply::AgentList(
-                vault.agent_list(&name).map_err(vault_error)?,
-            )))
+            Ok(Outcome::Reply(Reply::AgentList {
+                incarnation: vault.credential_incarnation(&name).map_err(vault_error)?,
+                agents: vault.agent_list(&name).map_err(vault_error)?,
+            }))
         }
         Request::SetAgentList {
             name,
+            incarnation,
             expected,
             agents,
         } => {
@@ -799,7 +801,11 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             let mut vault = shared.vault();
             require_step_up(session, vault.generation())?;
-            if vault.agent_list(&name).map_err(vault_error)? != expected {
+            // The same list on another credential of the same name is a
+            // different list (a delete and re-add since the user read it).
+            if vault.credential_incarnation(&name).map_err(vault_error)? != incarnation
+                || vault.agent_list(&name).map_err(vault_error)? != expected
+            {
                 return Err(BrokerError::AgentListChanged);
             }
             vault.set_agent_list(&name, &agents).map_err(vault_error)?;

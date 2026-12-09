@@ -500,10 +500,12 @@ pub enum Request {
         name: String,
     },
     /// User role, version 25, after step-up: replace a credential's agent
-    /// access list, if it is still `expected`, the list the user opened
-    /// (AUTH-083). Answered `Ok`, or `AgentListChanged` when it was not.
+    /// access list, if it is still `expected`, the list the user opened, on
+    /// the same credential (`incarnation`, from [`Reply::AgentList`])
+    /// (AUTH-083). Answered `Ok`, or `AgentListChanged` when either changed.
     SetAgentList {
         name: String,
+        incarnation: Option<String>,
         expected: a206_vault::AgentList,
         agents: a206_vault::AgentList,
     },
@@ -805,7 +807,12 @@ pub enum Reply {
     },
     Value(WireValue),
     /// A credential's agent access list, since version 25.
-    AgentList(a206_vault::AgentList),
+    AgentList {
+        /// Which credential of that name the list belongs to; it changes
+        /// when the credential is deleted and created again.
+        incarnation: Option<String>,
+        agents: a206_vault::AgentList,
+    },
     GatewayPairing {
         token: WireSecret,
     },

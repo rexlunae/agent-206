@@ -462,6 +462,8 @@ impl Gateway {
                 .lock()
                 .map_err(poisoned("run"))?
                 .insert(id, cancel.clone());
+            // No message started this; `CancelRunOf` never stops it.
+            self.origins.lock().map_err(poisoned("run"))?.remove(&id);
             (config, info, root, prior, input_tokens)
         };
         let result = self
