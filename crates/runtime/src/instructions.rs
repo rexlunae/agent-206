@@ -201,14 +201,11 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
     let mut loaded = Loaded::default();
     let mut used = 0;
     let mut included: Vec<(&'static str, [u8; 32])> = vec![];
-    // An instruction file with a personality file's content (a link to it,
-    // say) is that file under another name: not read either.
-    let personal: Vec<[u8; 32]> = PERSONALITY
+    // An instruction file that is a personality file under another name (a
+    // link to it) is not read either; nor is a complete copy of one.
+    let personal: Vec<Personal> = PERSONALITY
         .iter()
-        .filter_map(|path| match read(&directory, path) {
-            Ok(Some((bytes, _))) => Some(Sha256::digest(&bytes).into()),
-            _ => None,
-        })
+        .filter_map(|path| Personal::of(&directory, path))
         .collect();
     for path in FILES {
         let (bytes, size) = match read(&directory, path) {
@@ -221,7 +218,12 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
             }
         };
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        if personal.contains(&digest) {
+        let whole = bytes.len() <= MAX_FILE;
+        let identity = identity(&directory, path);
+        if personal
+            .iter()
+            .any(|p| p.is(identity, whole.then_some(&digest)))
+        {
             let report = crate::error::handle("instructions", &InstructionError::Personality);
             loaded.files.push(skipped(path, Some(size), report));
             continue;
@@ -318,6 +320,41 @@ pub fn heartbeat(root: PathBuf) -> Result<Option<String>, InstructionError> {
         ));
     }
     Ok(Some(checklist))
+}
+
+/// What identifies a personality file: the file itself where the platform
+/// says, and its content when it was read in full.
+struct Personal {
+    identity: Option<(u64, u64)>,
+    digest: Option<[u8; 32]>,
+}
+impl Personal {
+    fn of(directory: &cap_std::fs::Dir, path: &str) -> Option<Self> {
+        let (bytes, _) = read(directory, path).ok()??;
+        Some(Self {
+            identity: identity(directory, path),
+            digest: (bytes.len() <= MAX_FILE).then(|| Sha256::digest(&bytes).into()),
+        })
+    }
+    /// Whether a file with this identity, and this content when read in
+    /// full, is this personality file. Prefixes of oversized files never
+    /// match, so distinct long files are not taken for each other.
+    fn is(&self, identity: Option<(u64, u64)>, digest: Option<&[u8; 32]>) -> bool {
+        (identity.is_some() && identity == self.identity)
+            || digest.is_some_and(|d| self.digest.as_ref() == Some(d))
+    }
+}
+
+/// The device and inode `path` resolves to, links followed within the
+/// project; `None` where the platform does not say.
+#[cfg(unix)]
+fn identity(directory: &cap_std::fs::Dir, path: &str) -> Option<(u64, u64)> {
+    use cap_std::fs::MetadataExt;
+    directory.metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+#[cfg(not(unix))]
+fn identity(_: &cap_std::fs::Dir, _: &str) -> Option<(u64, u64)> {
+    None
 }
 
 /// The texts of the project's [`PERSONALITY`] files at `root`, joined in
