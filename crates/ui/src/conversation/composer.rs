@@ -67,8 +67,13 @@ pub(super) fn Composer(
     let mut command_error = use_signal(|| None::<ErrorReport>);
     let reading_files = use_signal(|| false);
     let Offers { running, steerable } = offers(&thread, submitting(), steering());
+    // A provider switched to, with none of its models chosen yet: a message
+    // would still go to the provider no longer shown, so none is sent.
+    let switching = use_signal(|| None::<model_selector::Switch>);
+    let switched =
+        model_selector::switched_to(switching.read().as_ref(), id, thread.model.as_ref()).is_some();
     // An ACP agent runs on its own model choice.
-    let has_model = thread.model.is_some() || thread.backend == CodingBackend::Acp;
+    let has_model = (thread.model.is_some() && !switched) || thread.backend == CodingBackend::Acp;
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {
@@ -189,7 +194,7 @@ pub(super) fn Composer(
                 }
             },
                 Textarea { class: "a206-compose-input", aria_label: "Message your agent", rows: "1", autosize: true,
-                    placeholder: if has_model { "Describe what you'd like to do… (/ for commands)" } else { "Choose a model to start… (/ for commands)" },
+                    placeholder: if has_model { "Describe what you'd like to do… (/ for commands)" } else if switched { "Choose one of this provider's models to send… (/ for commands)" } else { "Choose a model to start… (/ for commands)" },
                     value: ReadSignal::from(typed_text), readonly: running && !steerable,
                     oninput: move |value| { typed_text.set(value); if command_error.peek().is_some() { command_error.set(None); } },
                 }
@@ -201,7 +206,7 @@ pub(super) fn Composer(
             div { class: "a206-compose-toolbar",
                 div { class: "a206-compose-selectors",
                     AttachButton { draft, image_input, running, reading: reading_files, error: attachment_error }
-                    RunSettings { thread: thread.clone(), running }
+                    RunSettings { thread: thread.clone(), running, switching }
                 }
                 div { class: "a206-compose-widgets",
                     usage::UsageWidgets { thread: thread.clone() }
@@ -296,7 +301,7 @@ fn SteeredMessages(texts: Vec<String>) -> Element {
 
 /// The conversation's mode, model and reasoning effort.
 #[component]
-fn RunSettings(thread: Thread, running: bool) -> Element {
+fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switching) -> Element {
     let state = use_context::<State>();
     let id = thread.id;
     let mode_value = crate::use_thread(id, |t| t.mode.label().to_owned());
@@ -329,7 +334,7 @@ fn RunSettings(thread: Thread, running: bool) -> Element {
         }
         // An ACP agent uses its own model under the vendor's sign-in.
         if thread.backend != CodingBackend::Acp {
-            model_selector::ModelSelector { id, model: thread.model.clone(), availability: availability.clone() }
+            model_selector::ModelSelector { id, model: thread.model.clone(), availability: availability.clone(), switching }
         }
         if !effort_options.is_empty() {
             Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),

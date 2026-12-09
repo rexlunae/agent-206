@@ -106,6 +106,8 @@ pub struct Child {
     pub approvals: usize,
     /// The ID of the agent profile it was started from.
     pub profile: Option<String>,
+    /// The tools its delegator named, when a model started it.
+    pub tools: Option<BTreeSet<String>>,
 }
 impl Child {
     fn of(thread: &Thread) -> Self {
@@ -125,6 +127,7 @@ impl Child {
                 .map(|m| m.text.clone()),
             approvals: thread.approvals.len(),
             profile: thread.profile.as_ref().map(|p| p.id.clone()),
+            tools: thread.named_tools.clone(),
         }
     }
 }
@@ -313,13 +316,16 @@ impl Delegator {
     }
 
     /// Create a subagent of `caller` exactly as `CreateSubagent` does, then
-    /// give it `caller`'s own tool permissions except `withheld`. Effective
-    /// permissions are the minimum along the delegation chain, so the copy
-    /// never permits more than `caller` has.
+    /// give it only the tools `caller` named for its task (INV-011): each
+    /// named tool keeps `caller`'s own setting, every other tool it is not
+    /// set on is denied, and `withheld` is denied outright. Effective
+    /// permissions are the minimum along the delegation chain, so a named
+    /// tool never runs with more than `caller` has.
     pub async fn create(
         &self,
         caller: Id,
         spawn: Spawn,
+        named: BTreeSet<String>,
         withheld: &[&str],
     ) -> Result<Child, ErrorReport> {
         let command = match spawn.profile {
@@ -345,25 +351,32 @@ impl Delegator {
                 "unexpected reply to CreateSubagent",
             )));
         };
-        self.inherit(caller, thread.id, withheld)
+        self.inherit(caller, thread.id, named, withheld)
             .map_err(|e| crate::error::report(&DelegatorError::from(e)))
     }
-    fn inherit(&self, caller: Id, child: Id, withheld: &[&str]) -> Result<Child> {
+    fn inherit(
+        &self,
+        caller: Id,
+        child: Id,
+        mut named: BTreeSet<String>,
+        withheld: &[&str],
+    ) -> Result<Child> {
+        named.retain(|tool| !withheld.contains(&tool.as_str()));
         let mut store = self.base.lock()?;
         let mut permissions: BTreeMap<String, ToolPermission> = store
             .thread(caller)?
             .tool_permissions
             .iter()
-            .filter(|(tool, _)| !withheld.contains(&tool.as_str()))
+            .filter(|(tool, _)| named.contains(tool.as_str()))
             .map(|(tool, permission)| (tool.clone(), *permission))
             .collect();
-        // An unset tool follows its own default, so withholding one takes
-        // an explicit Deny.
+        // Withheld tools stay denied even if the user later widens the list.
         for tool in withheld {
             permissions.insert((*tool).to_owned(), ToolPermission::Deny);
         }
         let thread = store.thread_mut(child)?;
         thread.tool_permissions = permissions;
+        thread.named_tools = Some(named);
         let summary = Child::of(thread);
         store.persist(Some(EventKind::ThreadChanged { id: child }))?;
         Ok(summary)

@@ -21,7 +21,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
         if thread.messages.is_empty() {
             Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
                 EmptyState { compact: true, title: rsx! { "New conversation" },
-                    body: rsx! { if thread.model.is_some() || thread.backend == a206_core::CodingBackend::Acp { "Write a message to begin." } else { "Choose a model below. Use Manage models… in the selector to set up a provider." } },
+                    body: rsx! { if thread.model.is_some() || thread.backend == a206_core::CodingBackend::Acp { "Write a message to begin." } else { "Choose a provider and a model below. The settings button beside them opens your connections." } },
                 }
                 StartingCommands { thread: id }
             }
