@@ -64,6 +64,10 @@ pub enum ProviderError {
     RequestTooLarge { limit: usize },
     #[error("the vault broker is not available on this platform yet")]
     NoBroker,
+    #[error(
+        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+    )]
+    BrokerTooOld,
     #[error("provider catalog refresh timed out")]
     Timeout(#[source] tokio::time::error::Elapsed),
     #[error("{0}")]
@@ -100,7 +104,9 @@ impl crate::error::Classified for ProviderError {
             Self::Transport(error) if error.is_timeout() => ErrorKind::Timeout,
             Self::Transport(error) if error.is_connect() => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
-            Self::VaultUnavailable(_) | Self::NoBroker | Self::NotPaired => ErrorKind::Unavailable,
+            Self::VaultUnavailable(_) | Self::NoBroker | Self::NotPaired | Self::BrokerTooOld => {
+                ErrorKind::Unavailable
+            }
             // The broker's own reply decides (denied, locked, upstream timeout).
             Self::Broker(_) => return None,
             Self::Transport(_)
@@ -478,6 +484,7 @@ fn provider_call(
         anthropic_version: (config.api == ProviderApi::Anthropic)
             .then(|| ANTHROPIC_VERSION.to_owned()),
         body: body.map(bounded_json).transpose()?,
+        on_behalf: None,
     })
 }
 /// Open a gateway-role broker connection and prove this unlock's pairing.
@@ -498,6 +505,37 @@ async fn paired_client(
         .await
         .map_err(ProviderError::Broker)?;
     Ok(client)
+}
+/// Whether any credential's access list names `agent` (AUTH-080): checked
+/// before an agent is created with the id of a deleted one.
+#[cfg(unix)]
+pub async fn agent_named(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: &str,
+) -> Result<bool, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::AGENT_USE_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::AgentNamed {
+            agent: agent.to_owned(),
+        })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::AgentNamed(named) => Ok(named),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn agent_named(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: &str,
+) -> Result<bool, ProviderError> {
+    Err(ProviderError::NoBroker)
 }
 /// The connection that first proved a pairing. The broker voids the pairing
 /// when it closes, so the gateway holds it for as long as it keeps the pairing.

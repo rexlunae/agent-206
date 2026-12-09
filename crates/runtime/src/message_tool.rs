@@ -92,7 +92,7 @@ impl MessageHost {
         }
     }
 
-    async fn run(&self, request: &ToolRequest) -> Result<Value, ErrorReport> {
+    async fn run(&self, scope: &ToolScope, request: &ToolRequest) -> Result<Value, ErrorReport> {
         if request.name != SEND {
             return Err(fail(MessageToolError::UnknownTool(request.name.clone())));
         }
@@ -111,7 +111,7 @@ impl MessageHost {
         let message = text(args, "text")?;
         let parts = self
             .outbox
-            .send(destination, message)
+            .send_for(destination, message, scope.use_for())
             .await
             .map_err(|error| crate::error::report(&error))?;
         Ok(json!({ "sent_to": destination, "parts": parts }))
@@ -142,11 +142,11 @@ impl ToolHost for MessageHost {
     }
     fn call<'a>(
         &'a self,
-        _scope: &'a ToolScope,
+        scope: &'a ToolScope,
         request: ToolRequest,
     ) -> BoxFuture<'a, Result<ToolOutput, ErrorReport>> {
         Box::pin(async move {
-            self.run(&request).await.map(|value| ToolOutput {
+            self.run(scope, &request).await.map(|value| ToolOutput {
                 text: value.to_string(),
                 is_error: false,
             })

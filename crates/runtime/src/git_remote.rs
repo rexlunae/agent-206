@@ -371,10 +371,13 @@ impl RemoteHost {
         if branch.is_some() && tag.is_some() {
             return Err(RemoteError::BranchAndTag);
         }
+        let on_behalf = scope.use_for();
         if fetch {
-            self.fetch(root, branch, tag, remote, interrupt).await
+            self.fetch(root, branch, tag, remote, interrupt, on_behalf)
+                .await
         } else {
-            self.push(root, branch, tag, remote, interrupt).await
+            self.push(root, branch, tag, remote, interrupt, on_behalf)
+                .await
         }
     }
 
@@ -386,6 +389,7 @@ impl RemoteHost {
         url: &RemoteUrl,
         service: Service,
         version: u16,
+        on_behalf: Option<a206_broker::UseFor>,
     ) -> Result<Link, RemoteError> {
         let origin = url.origin();
         let credential = self
@@ -398,7 +402,7 @@ impl RemoteHost {
         let (broker_root, pairing) = self.pushes.broker().map_err(RemoteError::Gateway)?;
         match url {
             RemoteUrl::Https(url) => Ok(Link::Https {
-                broker: Broker::connect(&broker_root, pairing.as_ref(), version).await?,
+                broker: Broker::connect(&broker_root, pairing.as_ref(), version, on_behalf).await?,
                 call: GitCaller {
                     credential: credential.credential,
                     username: credential.username,
@@ -411,6 +415,7 @@ impl RemoteHost {
                     &broker_root,
                     pairing.as_ref(),
                     a206_broker::SSH_AGENT_VERSION,
+                    on_behalf,
                 )
                 .await?;
                 let key = broker
@@ -449,6 +454,7 @@ impl RemoteHost {
         tag: Option<String>,
         remote: Option<String>,
         interrupt: Arc<AtomicBool>,
+        on_behalf: Option<a206_broker::UseFor>,
     ) -> Result<Value, RemoteError> {
         let target = blocking({
             let (root, interrupt) = (root.clone(), Arc::clone(&interrupt));
@@ -457,7 +463,12 @@ impl RemoteHost {
         .await?;
         let service = Service::UploadPack;
         let mut link = self
-            .link(&target.url, service, a206_broker::GIT_FETCH_VERSION)
+            .link(
+                &target.url,
+                service,
+                a206_broker::GIT_FETCH_VERSION,
+                on_behalf,
+            )
             .await?;
         let advertised = link.advertisement(service, target.hash).await?;
         let tip = advertised
@@ -529,6 +540,7 @@ impl RemoteHost {
         tag: Option<String>,
         remote: Option<String>,
         interrupt: Arc<AtomicBool>,
+        on_behalf: Option<a206_broker::UseFor>,
     ) -> Result<Value, RemoteError> {
         let target = blocking({
             let (root, interrupt) = (root.clone(), Arc::clone(&interrupt));
@@ -537,7 +549,7 @@ impl RemoteHost {
         .await?;
         let service = Service::ReceivePack;
         let mut link = self
-            .link(&target.url, service, a206_broker::GIT_VERSION)
+            .link(&target.url, service, a206_broker::GIT_VERSION, on_behalf)
             .await?;
         let advertised = link.advertisement(service, target.hash).await?;
         let packed = blocking({
@@ -678,6 +690,7 @@ impl GitCaller {
             username: self.username.clone(),
             repository: self.repository.clone(),
             request,
+            on_behalf: None,
         }
     }
 }
@@ -761,6 +774,9 @@ impl crate::ssh_agent::Signer for BrokerSigner {
 pub(crate) struct Broker {
     #[cfg(unix)]
     client: a206_broker::Client,
+    /// Whose work every call on this connection is for, when an agent's.
+    #[cfg(unix)]
+    on_behalf: Option<a206_broker::UseFor>,
 }
 impl Broker {
     #[cfg(unix)]
@@ -768,13 +784,21 @@ impl Broker {
         root: &std::path::Path,
         pairing: Option<&a206_core::BrokerPairing>,
         version: u16,
+        on_behalf: Option<a206_broker::UseFor>,
     ) -> Result<Self, RemoteError> {
         use a206_broker::{Request, Role, WireSecret};
         let pairing = pairing.ok_or(RemoteError::NotPaired)?;
         let mut client = a206_broker::Client::connect(root, Role::Gateway)
             .await
             .map_err(RemoteError::Vault)?;
-        if client.version() < version {
+        // An older broker would ignore whose work a use is for, and so
+        // skip the agent's access check: never send it an agent's use.
+        let needed = if on_behalf.is_some() {
+            version.max(a206_broker::AGENT_USE_VERSION)
+        } else {
+            version
+        };
+        if client.version() < needed {
             return Err(RemoteError::BrokerTooOld);
         }
         client
@@ -783,13 +807,14 @@ impl Broker {
             })
             .await
             .map_err(RemoteError::Broker)?;
-        Ok(Self { client })
+        Ok(Self { client, on_behalf })
     }
     #[cfg(not(unix))]
     pub(crate) async fn connect(
         _root: &std::path::Path,
         _pairing: Option<&a206_core::BrokerPairing>,
         _version: u16,
+        _on_behalf: Option<a206_broker::UseFor>,
     ) -> Result<Self, RemoteError> {
         Err(RemoteError::NotPaired)
     }
@@ -799,8 +824,9 @@ impl Broker {
     async fn call(
         &mut self,
         service: Service,
-        call: a206_broker::GitCall,
+        mut call: a206_broker::GitCall,
     ) -> Result<Vec<u8>, RemoteError> {
+        call.on_behalf = self.on_behalf.clone();
         let request = match service {
             Service::ReceivePack => a206_broker::Request::GitReceivePack(call),
             Service::UploadPack => a206_broker::Request::GitUploadPack(call),
@@ -844,6 +870,7 @@ impl Broker {
                 credential: credential.to_owned(),
                 destination: destination.to_owned(),
                 sign,
+                on_behalf: self.on_behalf.clone(),
             }))
             .await
             .map_err(RemoteError::Broker)?;
@@ -863,8 +890,9 @@ impl Broker {
     #[cfg(unix)]
     pub(crate) async fn provider(
         &mut self,
-        call: a206_broker::ProviderCall,
+        mut call: a206_broker::ProviderCall,
     ) -> Result<(u16, Vec<u8>), RemoteError> {
+        call.on_behalf = self.on_behalf.clone();
         if matches!(call.method, a206_broker::HttpMethod::Put)
             && self.client.version() < a206_broker::PUT_VERSION
         {

@@ -461,6 +461,69 @@ pub(crate) fn remove_file(
     sync_directory(&directory)
 }
 
+/// The token in the marker file `<id>.<suffix>` of a protected gateway
+/// directory, or `None` when there is no marker.
+pub(crate) fn mark(dir: &Path, id: &str, suffix: &str) -> Result<Option<String>, ProfileError> {
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    match std::fs::read_to_string(dir.join(format!("{id}.{suffix}"))) {
+        Ok(token) => Ok(Some(token)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(ProfileError::Directory {
+            path: dir.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// Durably replace the marker file `<id>.<suffix>` with one holding `token`,
+/// or remove it (`None`).
+pub(crate) fn set_mark(
+    dir: &Path,
+    id: &str,
+    suffix: &str,
+    token: Option<&str>,
+) -> Result<(), ProfileError> {
+    let _writer = WRITE_LOCK
+        .lock()
+        .map_err(|_| ProfileError::WriterPoisoned)?;
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    let directory = open_write_dir(dir)?;
+    let name = format!("{id}.{suffix}");
+    match token {
+        Some(token) => {
+            let temporary = format!(".agent206-{}.tmp", uuid::Uuid::new_v4().simple());
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            let mut file = directory
+                .open_with(&temporary, &options)
+                .map_err(ProfileError::Write)?;
+            let staged = StagedFile {
+                directory: &directory,
+                name: temporary,
+                removed: false,
+            };
+            file.write_all(token.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(ProfileError::Write)?;
+            drop(file);
+            directory
+                .rename(&staged.name, &directory, &name)
+                .map_err(ProfileError::Write)?;
+            staged.remove()?;
+        }
+        None => match directory.remove_file(&name) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(ProfileError::Write(error)),
+        },
+    }
+    sync_directory(&directory)
+}
+
 struct StagedFile<'a> {
     directory: &'a cap_std::fs::Dir,
     name: String,

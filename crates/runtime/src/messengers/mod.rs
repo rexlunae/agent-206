@@ -1093,17 +1093,29 @@ fn sent_parts(text: &str, limit: usize) -> Result<Vec<String>> {
 
 /// Send `parts` in order with `send`; the number sent. `withdrawn` is asked
 /// before each part: once the user has disabled, disconnected or changed
-/// messenger `name`, nothing more is sent. A part that fails or is withheld
+/// messenger `name`, nothing more is sent. So is `agent`'s check, so a part
+/// goes out only while the agent may still use the credential. A part that fails or is withheld
 /// stops the rest, and the error says how many were already delivered.
 async fn send_in_parts<F: Future<Output = Result<()>>>(
     name: &str,
     parts: Vec<String>,
     withdrawn: impl Fn() -> bool,
+    agent: Option<&AgentSend>,
     send: impl Fn(String) -> F,
 ) -> Result<usize> {
     let total = parts.len();
     for (sent, part) in parts.into_iter().enumerate() {
         let delivered = if withdrawn() {
+            Err(MessengerError::Withdrawn {
+                name: name.to_owned(),
+            })
+        } else if let Some(agent) = agent
+            && let Err(error) = agent.check().await
+        {
+            Err(error)
+        } else if agent.is_some() && withdrawn() {
+            // The user may have withdrawn the messenger while the broker
+            // was checking.
             Err(MessengerError::Withdrawn {
                 name: name.to_owned(),
             })
@@ -1158,6 +1170,7 @@ pub(crate) async fn post(
     chat: &str,
     text: &str,
     withdrawn: impl Fn() -> bool,
+    agent: Option<&AgentSend>,
 ) -> Result<usize> {
     let limit = chat_part_limit(config.kind).ok_or(MessengerError::NoChatPosts {
         service: config.kind.label(),
@@ -1165,7 +1178,7 @@ pub(crate) async fn post(
     let parts = sent_parts(text, limit)?;
     let adapter = Adapter::open(root, pairing, config)?;
     let adapter = &adapter;
-    send_in_parts(&config.name, parts, withdrawn, |part| async move {
+    send_in_parts(&config.name, parts, withdrawn, agent, |part| async move {
         adapter.send(chat, &part).await
     })
     .await
@@ -1180,23 +1193,83 @@ pub(crate) async fn post_through(
     chat: &str,
     text: &str,
     withdrawn: impl Fn() -> bool,
+    agent: Option<&AgentSend>,
 ) -> Result<usize> {
     let name = &poster.config.name;
     match &poster.link {
         Link::Irc(link) => {
             let lines = irc::post_lines(chat, text)?;
-            send_in_parts(name, lines, withdrawn, |line| async move {
+            send_in_parts(name, lines, withdrawn, agent, |line| async move {
                 link.send(chat, &line).await
             })
             .await
         }
         Link::Signal(link) => {
             let parts = sent_parts(text, signal::MAX_MESSAGE)?;
-            send_in_parts(name, parts, withdrawn, |part| async move {
+            send_in_parts(name, parts, withdrawn, agent, |part| async move {
                 link.send(chat, &part).await
             })
             .await
         }
+    }
+}
+
+/// An agent's send through a messenger that holds a credential: the broker
+/// checks, and records, that the agent may use the credential, and that the
+/// messenger still goes where the credential is bound, before each part goes
+/// out (AUTH-081, AUTH-082). The send itself may go through a session the
+/// gateway already holds, so the check is its own request.
+pub(crate) struct AgentSend {
+    root: PathBuf,
+    pairing: BrokerPairing,
+    credential: String,
+    destination: String,
+    on_behalf: a206_broker::UseFor,
+}
+impl AgentSend {
+    /// The check for an agent's send through `config`, or `None` when the
+    /// messenger holds no credential.
+    pub(crate) fn new(
+        root: PathBuf,
+        pairing: BrokerPairing,
+        config: &MessengerConfig,
+        on_behalf: a206_broker::UseFor,
+    ) -> Result<Option<Self>> {
+        if config.credential.is_none() {
+            return Ok(None);
+        }
+        let api = Api::new(root, pairing, config)?;
+        Ok(Some(Self {
+            root: api.root,
+            pairing: api.pairing,
+            credential: api.credential,
+            destination: api.origin,
+            on_behalf,
+        }))
+    }
+
+    pub(crate) async fn check(&self) -> Result<()> {
+        let mut client = a206_broker::Client::connect(&self.root, Role::Gateway)
+            .await
+            .map_err(MessengerError::VaultUnavailable)?;
+        if client.version() < a206_broker::AGENT_USE_VERSION {
+            return Err(MessengerError::BrokerTooOld);
+        }
+        client
+            .call(Request::GatewayAuth {
+                token: a206_broker::WireSecret::new(self.pairing.expose().to_owned()),
+            })
+            .await
+            .map_err(MessengerError::Broker)?;
+        client
+            .call(Request::AgentUse {
+                credential: self.credential.clone(),
+                destination: self.destination.clone(),
+                on_behalf: self.on_behalf.clone(),
+            })
+            .await
+            .map_err(MessengerError::Broker)?;
+        Ok(())
     }
 }
 
@@ -1302,6 +1375,7 @@ impl Api {
                 auth,
                 anthropic_version: None,
                 body,
+                on_behalf: None,
             }))
             .await
             .map_err(MessengerError::Broker)?;

@@ -53,11 +53,12 @@ pub async fn send(
     config: &MessengerConfig,
     text: &str,
     withdrawn: impl Fn() -> bool,
+    agent: Option<&super::AgentSend>,
 ) -> Result<usize> {
     let parts = parts(config.format, text)?;
     let api = Api::new(root, pairing, config)?;
     let api = &api;
-    super::send_in_parts(&config.name, parts, withdrawn, |part| async move {
+    super::send_in_parts(&config.name, parts, withdrawn, agent, |part| async move {
         let body = serde_json::to_vec(&body(config.format, &part)).map_err(|source| {
             MessengerError::Malformed {
                 service: api.service,

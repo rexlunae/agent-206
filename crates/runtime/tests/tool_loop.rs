@@ -3267,8 +3267,29 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
         "{stale:?}"
     );
+    // Deleting leaves the vault alone, so it cannot strip an agent that a
+    // concurrent edit or staffing keeps.
+    let vault = a206_broker::vault_path(rig._state.path());
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    std::fs::write(&vault, b"{}").unwrap();
     assert_eq!(delete(updated.digest).await, Reply::Ok);
     assert!(list().await.agents.is_empty());
+    // Creating an agent with the deleted one's id first asks the vault
+    // whether any list still names it; while the broker cannot answer, the
+    // create waits.
+    let refused = save(draft.clone(), None).await;
+    assert!(
+        matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::Unavailable),
+        "{refused:?}"
+    );
+    assert!(list().await.agents.is_empty());
+    // Another id needs no check, and without a vault nothing can name it.
+    let mut other = draft.clone();
+    other.id = "other".into();
+    assert_eq!(save(other, None).await, Reply::Ok);
+    std::fs::remove_file(&vault).unwrap();
+    assert_eq!(save(draft, None).await, Reply::Ok);
+    assert_eq!(list().await.agents.len(), 2);
 }
 
 #[tokio::test]

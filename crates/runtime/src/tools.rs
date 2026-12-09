@@ -79,6 +79,20 @@ pub struct ToolScope {
     /// The directories the user chose whose programs sandboxed commands may
     /// run, besides `/usr/bin` and `/bin`; canonical, from the settings.
     pub programs: Vec<PathBuf>,
+    /// The agent whose work this is: the conversation's agent, or for a
+    /// helper the nearest ancestor's (AUTH-082). Credentials the broker
+    /// spends for a call are checked against its access lists.
+    pub agent: Option<String>,
+}
+impl ToolScope {
+    /// Whose work a brokered use is for, when an agent's.
+    pub fn use_for(&self) -> Option<a206_broker::UseFor> {
+        self.agent.as_ref().map(|agent| a206_broker::UseFor {
+            agent: agent.clone(),
+            conversation: self.thread,
+            ticket: None,
+        })
+    }
 }
 
 /// What a host lists for a scope.
@@ -710,6 +724,7 @@ mod tests {
             workspace: None,
             capabilities: BTreeSet::new(),
             programs: vec![],
+            agent: None,
         };
         let mut listing = Box::pin(catalog(&hosts, &scope).with_subscriber(subscriber));
         std::future::poll_fn(|cx| {
@@ -749,6 +764,7 @@ mod tests {
             workspace: None,
             capabilities: BTreeSet::new(),
             programs: vec![],
+            agent: None,
         };
         let catalog = catalog(&hosts, &scope).await;
         assert_eq!(catalog.tools.keys().collect::<Vec<_>>(), vec![&own]);

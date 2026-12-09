@@ -77,6 +77,7 @@ impl Rig {
             panic!("arguments are an object");
         };
         let scope = ToolScope {
+            agent: None,
             thread: self.thread,
             workspace: self.project.then(|| self.dir.path().into()),
             capabilities: capabilities.iter().copied().collect(),
@@ -374,6 +375,7 @@ async fn a_large_catalog_fits_one_result_and_names_what_it_left_out() {
         }
     }
     let scope = ToolScope {
+        agent: None,
         thread: rig.thread,
         workspace: Some(rig.dir.path().into()),
         capabilities: BTreeSet::new(),
