@@ -363,6 +363,27 @@ pub(crate) mod tests {
             "Keep this unsent draft",
             "draft must survive Mode prompts dialog"
         );
+
+        app.click_named("Conversation details");
+        assert!(app.html().contains("Open every section"));
+        app.click("fc-btn--ghost !fc-btn--sm");
+        app.click_id("inspector-manage-connections");
+        let from_details = app.html();
+        assert!(
+            from_details.contains("Settings</h2>") && from_details.contains("Model providers"),
+            "Manage connections must open Connections dialog: {from_details}"
+        );
+        assert!(
+            !from_details.contains("Open every section"),
+            "Manage connections must close Conversation details: {from_details}"
+        );
+        app.click_named("Close settings");
+        assert_eq!(
+            app.dom
+                .in_scope(ScopeId::ROOT, || drafts.of(id).text.peek().clone()),
+            "Keep this unsent draft",
+            "draft must survive Manage connections from details"
+        );
     }
 
     #[test]
@@ -829,10 +850,20 @@ pub(crate) mod tests {
                 .unwrap()
                 .to_owned()
         };
-        // A snapshot means the gateway answered.
+        // A snapshot means the gateway answered, and GatewayStatus sits inside
+        // NavFooter so desktop retains bottom-pinning and its divider border.
         let connected = sidebar(&app_showing("/", crate::empty_snapshot()));
         assert!(connected.contains("fc-badge--success"), "{connected}");
         assert!(connected.contains("Gateway connected"), "{connected}");
+        let footer = connected
+            .split("class=\"fc-nav__footer\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</ul></div>").next())
+            .expect("sidebar must render NavFooter");
+        assert!(
+            footer.contains("sidebar-gateway-status"),
+            "GatewayStatus must sit inside NavFooter: {footer}"
+        );
         let (dom, _) = app_at("/");
         let offline = sidebar(&dioxus_ssr::render(&dom));
         assert!(offline.contains("fc-badge--warning"), "{offline}");
@@ -918,7 +949,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
             let expected_items =
-                Route::pages().count() + usize::from(!crate::menu::has_system_menu());
+                Route::pages().count() + 1 + usize::from(!crate::menu::has_system_menu());
             assert_eq!(
                 sidebar.matches("<li").count(),
                 expected_items,

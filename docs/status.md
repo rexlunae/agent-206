@@ -81,58 +81,81 @@ types (render and argument-conversion tests); native/TUI and live trigger-form
 interaction acceptance remain pending. Saved-credential, gateway-path and vault
 destination editors still need structured picker/row workflows.
 
-The sidebar is a fixed list of areas grouped as the specification models the
+The sidebar is a fixed list of workspace areas grouped as the specification models the
 product: Home, Chat and Inbox; Work (Projects, Work board, Running, Activity);
 Agents (Agents, Schedules); Library (Extensions, Memory, Files & git,
-Downloads); and, at its foot, one Settings entry and the gateway's connection
-state in color (green while it answers), which opens Settings at its Gateway page. It lists
-no conversations, so it never grows, and it collapses to an icon rail, which is
-how it starts beside the Chat and Settings areas' own lists; each of the two
-widths is remembered. In a window narrower than about 36rem it starts as the rail
-on every page, and expanding it lays it over the page as a drawer with a dimmed
-scrim; a chosen link, Escape, Tab out of it or a click on the scrim closes it
-(fc-dioxus browser tests; tried in a web build at 390px). New chat and Search are above the conversation list, whose rows are one line each with a state badge. The desktop app's system menu bar (`ui/src/menu.rs`) follows each platform's conventions: on macOS an Agent 206 menu (About, Settings, Appearance, Services, Hide, Quit), then File (New Chat, Import Settings, Close Window), Edit (the system's editing items, Search Messages), View (Command Palette, Toggle Sidebar, Full Screen), Go (every sidebar page in its groups, Home/Chat/Inbox on ⌘1-3, and a Settings submenu with every Settings page), Window and Help (Get Started); on Windows and Linux File holds Settings and Quit, View holds Appearance and Help holds About. Its model is unit-tested (every sidebar and Settings page is reachable, shortcuts are unique and accepted by the system); they were tried in a Linux desktop build (the menus show, File > Quit and Help > Get Started run), not yet on macOS. There is no application-wide top bar or status bar: each view has
-one header, tinted with the theme's accent, with its icon, its name and its own
-actions; there are no browser-style Back/Forward buttons. Home opens with the
-theme's feature surface (a summary, New chat, Continue setup, Open a project). Settings is an area
-of its own: a pane lists its pages (General; Gateway, Connections, Messengers and
-Joshua; Commands & git and Security) beside the one that is open, and the sidebar
-marks Settings as the current section. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
-own with a tab each for profiles, teams and mode prompts. Pages list what exists;
-adding to a list (a provider, a search service, a program directory, a git
-credential) is a form in a dialog, and the provider library opens in one.
-Starting a Joshua model is a dialog that closes only once the gateway started
-it. On Security, creating the vault, adding an authenticator and pairing the
-gateway are steps of one dialog, and confirming it is you before a change, an
-authenticator code at unlock and removing two-factor open in dialogs of their
-own; unlocking stays on the card. Inside a dialog (Get started, adding a
-provider) the vault's flows stay where they are instead of opening another.
+Downloads); and, in its footer, the gateway's connection state in color (green
+while it answers), which opens Settings directly on the Gateway tab without
+navigating away. On desktop windows with a native system menu bar, Settings lives
+in the top menu bar rather than the sidebar; on web and TUI (where no system menu
+bar exists), the sidebar footer keeps a compact Settings dialog trigger button.
+The sidebar lists no conversations, so it never grows, and it collapses to an
+icon rail beside the Chat area's conversation list; each of the two widths is
+remembered. In a window narrower than about 36rem it starts as the rail on every
+page, and expanding it lays it over the page as a drawer with a dimmed scrim; a
+chosen link, Escape, Tab out of it or a click on the scrim closes it (fc-dioxus
+browser tests; tried in a web build at 390px). New chat and Search are above the
+conversation list, whose rows are one line each with a state badge. The desktop
+app's system menu bar (`ui/src/menu.rs`) follows each platform's conventions: on
+macOS an Agent 206 menu (About, Settings…, a Settings submenu with General,
+Connections, Messengers, Joshua, Commands & git, Security, Gateway, Mode Prompts…
+and Appearance…, Services, Hide, Quit), then File (New Chat, Import Settings,
+Close Window), Edit (the system's editing items, Search Messages), View (Command
+Palette, Toggle Sidebar, Full Screen), Go (every workspace sidebar page in its
+groups, Home/Chat/Inbox on ⌘1-3), Window and Help (Get Started); on Windows and
+Linux File holds New Chat, Import Settings, Settings… and Quit, Go holds workspace
+pages, a dedicated top-level Settings menu holds all seven Settings tabs plus Mode
+Prompts… and Appearance…, and Help holds Get Started and About. Its model is
+unit-tested (every workspace page and Settings section is reachable, Appearance
+appears once per menu bar, shortcuts are unique and accepted by the system).
+There is no application-wide top bar or status bar: each view has one header,
+tinted with the theme's accent, with its icon, its name and its own actions;
+there are no browser-style Back/Forward buttons. Home opens with the theme's
+feature surface (a summary, New chat, Continue setup, Open a project). Settings
+opens as a mounted-while-closed tabbed modal dialog (`SettingsDialog`,
+`DialogSize::Lg`) over the current page without navigating away or dropping chat
+composer drafts, with seven tabs (`General`, `Connections`, `Messengers`,
+`Joshua`, `Commands & git`, `Security`, `Gateway`), a `DialogBusy` guard that
+prevents closing or switching tabs while child dialogs or in-flight actions run,
+and inline gateway `ErrorNotice` reporting. Mode prompts also open in a focused
+modal dialog (`ModePromptsDialog`) from the chat composer, General settings, top
+menu bar, and command palette, sharing `ModePromptsEditor` with the Agents page
+(`/agents`, formerly Agent modes under Settings, which keeps tabs for profiles,
+teams and mode prompts). Pages and Settings tabs list what exists; adding to a
+list (a provider, a search service, a program directory, a git credential) is a
+form in a dialog, and the provider library opens in one. Starting a Joshua model
+is a dialog that closes only once the gateway started it. On Security, creating
+the vault, adding an authenticator and pairing the gateway are steps of one
+dialog, and confirming it is you before a change, an authenticator code at unlock
+and removing two-factor open in dialogs of their own; unlocking stays on the
+card. Inside a dialog (Get started, adding a provider) the vault's flows stay
+where they are instead of opening another.
 Occasional, multi-step tasks are dialogs over the page they are opened from, not
 menu entries (`tasks.rs`). Get started opens by itself once per run when a
-connected gateway has no model provider, and from Home's setup banner, General
-and the command palette; its steps are listed beside the one on screen (its
-state, what it needs and a link to finish it, with Back and Next), it opens on
-the first step not yet done, and following a link to a page closes it. Choosing a
-gateway is a dialog over the gateway page: where it runs, then for SSH the
-address, verifying an unknown host's key and connecting, each check moving on to
-the step it settles; the setup screen is covered by the readable-text test in
-every design. Import is a dialog opened from Connections, General, Get started
-and the palette: the source, then choosing what to add from the gateway's review,
-then the import's outcome; the source can be changed again without losing what
-was ticked. The old `/welcome` and `/settings/import` addresses open those
-dialogs over Home and Connections. Settings addresses and command-palette entries remain
-available. Appearance still opens a modal over the page it was opened from.
-Router/SSR tests cover the area's pane, child navigation and history, and
-preservation of palette destinations; the dialogs' forms are rendered in tests
-but not yet clicked through in a running app.
-Disposable browser checks verified keyboard navigation, Back/Forward and deep-link
-reloads, direct palette access, theme-dialog focus return and light/dark surfaces,
-and a single-column layout without horizontal overflow at 600px. Native desktop
-and TUI interaction acceptance for this navigation change remains pending.
+connected gateway has no model provider (unless another modal overlay is already
+open), and from Home's setup banner, General and the command palette; its steps
+are listed beside the one on screen (its state, what it needs and an action to
+finish it, with Back and Next), it opens on the first step not yet done, and
+following a link to a page or Settings tab closes it. Choosing a gateway replaces
+the workspace when needed (where it runs, then for SSH the address, verifying an
+unknown host's key and connecting, each check moving on to the step it settles;
+the setup screen is covered by the readable-text test in every design). Import is
+a dialog opened from Connections, General, Get started and the palette: the
+source, then choosing what to add from the gateway's review, then the import's
+outcome; the source can be changed again without losing what was ticked. Legacy
+URLs (`/settings`, `/connections`, `/messengers`, `/joshua`, `/settings/tools`,
+`/settings/security`, `/gateway`, `/settings/appearance`, `/welcome`, and
+`/settings/import`) are intercepted without history loops and open their
+respective overlay dialog over Home (or over the current page for in-app pushes).
+Router/SSR, streaming-isolation, unique-icon, and headless browser WCAG AA /
+narrow-viewport (`390px`/`320px`) checks cover all seven Settings tabs, Mode
+prompts, Appearance, and chat draft preservation. Native desktop and TUI
+interactive click-through acceptance for these dialogs remains pending.
 
-Appearance opens in a shared modal from Settings and the command palette without replacing the current conversation or split-view route.
-In-app requests for the legacy Appearance URL open the same overlay without
-adding or replacing a history entry; a direct bookmark opens it over Workspace.
+Appearance opens in a shared modal from Settings, the top menu bar, and the
+command palette without replacing the current conversation or split-view route.
+In-app requests for legacy overlay URLs open the same overlay without adding or
+replacing a history entry; a direct bookmark opens it over Workspace.
 Closing only dismisses the overlay, and content navigation dismisses it too.
 Connection editing uses the
 same modal component, retaining revision checks and keeping pending saves alive.

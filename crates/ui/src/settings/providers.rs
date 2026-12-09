@@ -27,7 +27,7 @@ pub(crate) fn ProvidersContent() -> Element {
             actions: rsx! {
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import…" }
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::Library)), "Provider library" }
-                Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
+                Button { id: "add-provider-button", variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "Add provider" }
             },
             if providers.read().is_empty() {
@@ -102,10 +102,10 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
         }
     });
     let sending = saving.sending();
-    rsx! { Dialog { open: true, onclose, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |()| if !saving.sending() && adding_key.peek().is_none() { onclose.call(()); }, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
         description: rsx! { "Choose a connector. Its models and account facts come from its API." },
         footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!(adding || sending)), onclick: move |_| if !saving.sending() && adding_key.peek().is_none() { onclose.call(()); }, "Cancel" }
             Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || sending || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
                 state.save_settings_for(saving, |settings| {
                     settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });

@@ -217,7 +217,7 @@ fn BackendControls(thread: Thread) -> Element {
                 }
             }
         }
-        Button { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, aria_haspopup: "dialog",
+        Button { id: "inspector-manage-connections", variant: ButtonVariant::Ghost, size: ButtonSize::Sm, aria_haspopup: "dialog",
             onclick: move |_| {
                 if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
                     overlays.open_settings(crate::overlays::SettingsSection::Connections);

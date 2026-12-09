@@ -97,10 +97,12 @@ pub(super) fn Sidebar() -> Element {
                 } }
             }
         }
-        if show_settings_button {
-            NavFooter { li { SettingsButton {} } }
+        NavFooter {
+            if show_settings_button {
+                li { SettingsButton {} }
+            }
+            li { GatewayStatus { connected } }
         }
-        GatewayStatus { connected }
         SignOut {}
     } }
 }

@@ -399,13 +399,21 @@ pub(crate) fn GatewayContent() -> Element {
                     ErrorNotice { report: error, title: "Connection needs attention".to_string() }
                 }
             }
-            CardFooter { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
-                if let Some(overlays) = overlays {
-                    overlays.close_all();
-                }
-                let mut setup = state.setup;
-                setup.set(true);
-            }, "Change gateway" } }
+            CardFooter { Button {
+                variant: ButtonVariant::Secondary,
+                availability: Availability::enabled_when((state.gateway_busy)().is_none()),
+                onclick: move |_| {
+                    if state.gateway_busy.peek().is_some() {
+                        return;
+                    }
+                    if let Some(overlays) = overlays {
+                        overlays.close_all();
+                    }
+                    let mut setup = state.setup;
+                    setup.set(true);
+                },
+                "Change gateway"
+            } }
         }
         HealthChecks {}
         Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Security setup" } }

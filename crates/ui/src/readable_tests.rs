@@ -435,11 +435,17 @@ fn narrow(
         const body = header && header.nextElementSibling;
         const control = body && body.querySelector('button, select, input, textarea, a[href]');
         const dialog = document.querySelector('dialog[open]');
+        const dialogBody = dialog && dialog.querySelector('.fc-dialog__body');
         parent.postMessage(JSON.stringify({
             window: { width: innerWidth, height: innerHeight },
             scroll: document.documentElement.scrollWidth,
             title: title && box(title), body: body && box(body), control: control && box(control),
-            dialog: dialog && Object.assign(box(dialog), { scrollWidth: dialog.scrollWidth, clientWidth: dialog.clientWidth }),
+            dialog: dialog && Object.assign(box(dialog), {
+                scrollWidth: dialog.scrollWidth,
+                clientWidth: dialog.clientWidth,
+                bodyScrollWidth: dialogBody ? dialogBody.scrollWidth : 0,
+                bodyClientWidth: dialogBody ? dialogBody.clientWidth : 0,
+            }),
         }), '*');
     });"#;
     let theme = root_theme_attributes(body);
@@ -771,8 +777,11 @@ fn pages_stay_usable_in_a_narrow_window() {
         ("/extensions".to_string(), Details::Closed),
         ("/settings".to_string(), Details::Closed),
         ("/connections".to_string(), Details::Closed),
+        ("/messengers".to_string(), Details::Closed),
+        ("/joshua".to_string(), Details::Closed),
         ("/settings/tools".to_string(), Details::Closed),
         ("/settings/security".to_string(), Details::Closed),
+        ("/gateway".to_string(), Details::Closed),
         ("/".to_string(), Details::ModePrompts),
         ("/agents".to_string(), Details::Closed),
         (format!("/conversations/{chat}"), Details::Closed),
@@ -834,9 +843,24 @@ fn pages_stay_usable_in_a_narrow_window() {
                         d["height"].as_f64(),
                         d["scrollWidth"].as_f64(),
                         d["clientWidth"].as_f64(),
+                        d["bodyScrollWidth"].as_f64(),
+                        d["bodyClientWidth"].as_f64(),
                     ),
-                    (Some(left), Some(right), Some(wide), Some(tall), Some(sw), Some(cw))
-                        if left >= -0.5 && right <= width + 0.5 && wide >= 200.0 && tall > 0.0 && sw <= cw + 0.5
+                    (
+                        Some(left),
+                        Some(right),
+                        Some(wide),
+                        Some(tall),
+                        Some(sw),
+                        Some(cw),
+                        Some(bsw),
+                        Some(bcw),
+                    ) if left >= -0.5
+                        && right <= width + 0.5
+                        && wide >= 200.0
+                        && tall > 0.0
+                        && sw <= cw + 0.5
+                        && bsw <= bcw + 0.5
                 );
                 check(fits, "the open dialog overflows or has no usable room");
             }

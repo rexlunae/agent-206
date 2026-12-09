@@ -99,16 +99,13 @@ pub(super) fn gateway_step(gateway: Option<&GatewayReport>) -> Step {
             GatewayPhase::Stopped => Step::new(
                 "Choose and start a gateway",
                 Progress::ToDo,
-                format!(
-                    "Stopped: {}. Start it from the Gateway page.",
-                    report.target
-                ),
+                format!("Stopped: {}. Start it from the Gateway tab.", report.target),
             ),
             GatewayPhase::Offline => Step::new(
                 "Choose and start a gateway",
                 Progress::ToDo,
                 format!(
-                    "Not reachable: {}. The Gateway page shows why.",
+                    "Not reachable: {}. The Gateway tab shows why.",
                     report.target
                 ),
             ),
@@ -355,7 +352,7 @@ pub(super) fn extras(
                     .map(|m| format!("{}: {}", m.name, state(&m.name).label()))
                     .collect();
                 format!(
-                    "Turned on but not connected ({}). The Messengers page shows why.",
+                    "Turned on but not connected ({}). The Messengers tab shows why.",
                     states.join(", ")
                 )
             },

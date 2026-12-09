@@ -36,6 +36,10 @@ pub(crate) fn SettingsDialog() -> Element {
         description: rsx! { "Configure connections, messengers, local models, tools, security and the gateway without leaving this page." },
         close_label: name!("Close settings"),
         footer: open.then(|| rsx! {
+            if busy {
+                Text { tag: HtmlTag::Span, tone: TextTone::Muted, role: "status",
+                    "Finish the active action before switching tabs or closing." }
+            }
             Button {
                 variant: ButtonVariant::Primary,
                 availability: Availability::enabled_when(!busy),
@@ -296,6 +300,59 @@ mod tests {
         assert!(
             !page.html().contains("Encrypted vault"),
             "close works after busy release"
+        );
+    }
+
+    #[test]
+    fn child_dialog_holds_and_releases_dialog_busy_automatically() {
+        let mut page = Live::page(crate::empty_snapshot(), || {
+            rsx! { Host { initial: Some(SettingsSection::Connections), busy_initial: 0 } }
+        });
+        assert!(page.html().contains("Model providers"));
+        page.click_id("add-provider-button");
+        assert!(page.html().contains("Add a provider"));
+        // Child dialog holds DialogBusy: switching tab or closing parent is blocked.
+        page.click_id("security");
+        assert!(
+            page.html().contains("Model providers"),
+            "child dialog must block parent tab switch"
+        );
+        page.click_named("Close settings");
+        assert!(
+            page.html().contains("Model providers"),
+            "child dialog must block parent close"
+        );
+        page.click_named("Close");
+        assert!(!page.html().contains("Add a provider"));
+        // Once child closes, parent tab switch & close work again.
+        page.click_id("security");
+        assert!(page.html().contains("Encrypted vault"));
+        page.click_named("Close settings");
+        assert!(!page.html().contains("Encrypted vault"));
+    }
+
+    #[test]
+    fn change_gateway_is_disabled_while_gateway_action_is_busy() {
+        #[component]
+        fn BusyGatewayHost() -> Element {
+            let mut state = use_context::<State>();
+            use_hook(move || {
+                state
+                    .gateway_busy
+                    .set(Some(a206_core::GatewayAction::Restart));
+            });
+            rsx! { Host { initial: Some(SettingsSection::Gateway), busy_initial: 0 } }
+        }
+        let page = Live::page(crate::empty_snapshot(), || rsx! { BusyGatewayHost {} });
+        let html = page.html();
+        let btn = html
+            .split("Change gateway</button>")
+            .next()
+            .and_then(|before| before.rsplit("<button").next())
+            .expect("Change gateway button");
+        assert!(
+            btn.contains("disabled"),
+            "Change gateway must be disabled while gateway action is running: {btn}"
         );
     }
 }

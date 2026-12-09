@@ -38,7 +38,11 @@ impl Command {
         match self {
             Self::Quit => true,
             _ if now.setup => false,
-            Self::Run(Action::Settings(_)) if now.settings_open => !now.settings_busy,
+            Self::Run(Action::Settings(_) | Action::ModePrompts | Action::Appearance)
+                if now.settings_open =>
+            {
+                !now.settings_busy
+            }
             _ if now.modal_open => false,
             Self::Run(Action::NewConversation) => now.ready,
             _ => true,
@@ -690,7 +694,8 @@ mod tests {
             }
             assert!(Command::Quit.allowed(held));
         }
-        // While Settings is open and idle, switching Settings tabs is allowed
+        // While Settings is open and idle, switching Settings tabs or opening
+        // Mode prompts / Appearance from the same Settings menu is allowed,
         // while Go / New Chat / Palette stay blocked.
         let settings_idle = Now {
             modal_open: true,
@@ -698,16 +703,23 @@ mod tests {
             settings_busy: false,
             ..free
         };
+        let mode_prompts = Command::Run(Action::ModePrompts);
+        let appearance = Command::Run(Action::Appearance);
         assert!(settings_tab.allowed(settings_idle));
+        assert!(mode_prompts.allowed(settings_idle));
+        assert!(appearance.allowed(settings_idle));
         assert!(!go.allowed(settings_idle));
         assert!(!new_chat.allowed(settings_idle));
         assert!(!Command::Palette.allowed(settings_idle));
-        // While Settings is busy, switching Settings tabs is also blocked.
+        // While Settings is busy, switching Settings tabs or opening sibling
+        // settings dialogs is also blocked.
         let settings_busy = Now {
             settings_busy: true,
             ..settings_idle
         };
         assert!(!settings_tab.allowed(settings_busy));
+        assert!(!mode_prompts.allowed(settings_busy));
+        assert!(!appearance.allowed(settings_busy));
         // New Chat waits for a gateway that can take it, as its buttons do.
         assert!(!new_chat.allowed(Now::default()));
         assert!(go.allowed(Now::default()));
