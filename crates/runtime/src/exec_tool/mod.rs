@@ -1107,6 +1107,7 @@ mod tests {
             (true, Default::default()),
         ] {
             let scope = ToolScope {
+                agent: None,
                 thread: a206_core::Id::new_v4(),
                 workspace: None,
                 capabilities,
@@ -1324,6 +1325,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let host = ExecHost::new(state.path());
         let scope = ToolScope {
+            agent: None,
             thread: a206_core::Id::new_v4(),
             workspace: None,
             capabilities: [Capability::Execute].into(),
@@ -1363,6 +1365,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let host = ExecHost::new(state.path());
         let scope = ToolScope {
+            agent: None,
             thread: a206_core::Id::new_v4(),
             workspace: None,
             capabilities: Default::default(),

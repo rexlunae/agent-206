@@ -87,6 +87,7 @@ mod tests {
             extension_proposals: vec![],
             goals: vec![],
             work_items: vec![],
+            staffing: vec![],
         };
         let shown = listing(snapshot);
         assert_eq!(

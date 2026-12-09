@@ -268,6 +268,7 @@ impl Rig {
             workspace: None,
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
+            agent: None,
         }
     }
     fn name(&self, tool: &str) -> String {

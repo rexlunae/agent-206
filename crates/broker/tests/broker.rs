@@ -92,6 +92,18 @@ async fn pairing(user: &mut Client) -> WireSecret {
     }
 }
 
+/// Which credential of this name the user would be editing the list of.
+async fn incarnation(user: &mut Client, name: &str) -> Option<String> {
+    match user
+        .call(Request::AgentList { name: name.into() })
+        .await
+        .unwrap()
+    {
+        Reply::AgentList { incarnation, .. } => incarnation,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 async fn status(client: &mut Client) -> BrokerStatus {
     match client.call(Request::Status).await.unwrap() {
         Reply::Status(status) => status,
@@ -132,6 +144,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     };
     assert_eq!(
         denied(a.call(Request::Provider(call())).await),
@@ -445,6 +458,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
@@ -528,6 +542,7 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body,
+            on_behalf: None,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
@@ -674,6 +689,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     let paired = |r: Result<Reply, ClientError>| {
@@ -825,6 +841,7 @@ async fn spends(gateway: &mut Client) -> bool {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     });
     match denied(gateway.call(call).await) {
         BrokerError::GatewayNotPaired => false,
@@ -1003,6 +1020,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     }
 }
 
@@ -1379,6 +1397,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             auth: AuthScheme::TelegramBot,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     assert!(matches!(
@@ -1463,6 +1482,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             auth: AuthScheme::WebhookUrl,
             anthropic_version: None,
             body: Some(body.clone()),
+            on_behalf: None,
         })
     };
     assert!(matches!(
@@ -1545,6 +1565,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: Some(body.clone()),
+            on_behalf: None,
         }))
         .await
         .unwrap();
@@ -1615,6 +1636,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             auth: AuthScheme::SubscriptionToken,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         }))
         .await
         .unwrap();
@@ -3782,6 +3804,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: username.clone(),
             repository,
             request,
+            on_behalf: None,
         })
     };
     let repository = format!("{origin}/team/repo.git/");
@@ -3878,6 +3901,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: bad,
             repository: repository.clone(),
             request: None,
+            on_behalf: None,
         });
         assert_eq!(
             denied(gateway.call(request).await),
@@ -3894,6 +3918,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: username.clone(),
             repository,
             request,
+            on_behalf: None,
         })
     };
     let advertisement = gateway.call(fetch(repository.clone(), None)).await.unwrap();
@@ -3997,6 +4022,7 @@ async fn a_bound_ssh_key_signs_authentication_for_a_paired_gateway_only() {
             credential: credential.to_owned(),
             destination: destination.to_owned(),
             sign,
+            on_behalf: None,
         })
     };
     let data = userauth(&key);
@@ -4544,4 +4570,617 @@ async fn encrypted_deletion_requires_negotiated_v24_without_changing_native_dele
     ));
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, EntryDisabler};
+    let (_dir, root, _task) = start().await;
+    let password = random();
+    let mut a = user(&root).await;
+    a.call(unlock(&password, None, true)).await.unwrap();
+    let name = random();
+    let list = |name: &str| Request::AgentList { name: name.into() };
+    // No list for a credential that does not exist.
+    assert_eq!(denied(a.call(list(&name)).await), BrokerError::NotFound);
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let read_both = |reply: Reply| match reply {
+        Reply::AgentList {
+            incarnation,
+            agents,
+        } => (incarnation, agents),
+        other => panic!("unexpected {other:?}"),
+    };
+    let read = |reply: Reply| read_both(reply).1;
+    let (first, empty) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(first.is_some() && empty.is_empty());
+    let writer = AgentList::from([(
+        "writer".to_owned(),
+        AgentEntry {
+            level: AgentLevel::Use,
+            disabled: None,
+        },
+    )]);
+    let set_on = |incarnation: &Option<String>, expected: &AgentList, agents: &AgentList| {
+        Request::SetAgentList {
+            name: name.clone(),
+            incarnation: incarnation.clone(),
+            expected: expected.clone(),
+            agents: agents.clone(),
+        }
+    };
+    let set = |expected: &AgentList, agents: &AgentList| Request::SetAgentList {
+        name: name.clone(),
+        incarnation: first.clone(),
+        expected: expected.clone(),
+        agents: agents.clone(),
+    };
+
+    // The gateway can neither read nor change a list.
+    let mut gateway = Client::connect(&root, Role::Gateway).await.unwrap();
+    for request in [list(&name), set(&AgentList::new(), &writer)] {
+        assert_eq!(denied(gateway.call(request).await), BrokerError::Forbidden);
+    }
+    // A user connection without step-up may read but not change it.
+    let mut b = user(&root).await;
+    assert!(read(b.call(list(&name)).await.unwrap()).is_empty());
+    assert_eq!(
+        denied(b.call(set(&AgentList::new(), &writer)).await),
+        BrokerError::StepUpRequired
+    );
+    // Invalid agent ids and manager entries without a reason are refused.
+    let mut invalid = writer.clone();
+    invalid.insert("Not An Id".into(), writer["writer"].clone());
+    assert_eq!(
+        denied(a.call(set(&AgentList::new(), &invalid)).await),
+        BrokerError::Invalid(InvalidRequest::AgentList)
+    );
+    a.call(set(&AgentList::new(), &writer)).await.unwrap();
+    assert_eq!(read(a.call(list(&name)).await.unwrap()), writer);
+    // A change naming the list as it was before is a conflict.
+    let mut lender = writer.clone();
+    lender.get_mut("writer").unwrap().level = AgentLevel::Lend;
+    lender.get_mut("writer").unwrap().disabled = Some(EntryDisabler::User);
+    assert_eq!(
+        denied(a.call(set(&AgentList::new(), &lender)).await),
+        BrokerError::AgentListChanged
+    );
+    a.call(set(&writer, &lender)).await.unwrap();
+    assert_eq!(read(b.call(list(&name)).await.unwrap()), lender);
+
+    // An edit read from a credential that was then deleted and added again
+    // under the same name does not land on the new one, even when both
+    // lists are empty.
+    a.call(Request::DeleteCredential { name: name.clone() })
+        .await
+        .unwrap();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let (second, again) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(again.is_empty() && second.is_some() && second != first);
+    assert_eq!(
+        denied(a.call(set_on(&first, &AgentList::new(), &writer)).await),
+        BrokerError::AgentListChanged
+    );
+    a.call(set_on(&second, &AgentList::new(), &writer))
+        .await
+        .unwrap();
+    // Replacing a credential's value keeps it the same credential.
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_both(a.call(list(&name)).await.unwrap()).0, second);
+
+    // A client that greeted with an older version cannot use the requests.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket_path(&root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    for body in [
+        Request::Hello {
+            role: Role::User,
+            version: AGENT_LIST_VERSION - 1,
+        },
+        list(&name),
+    ] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    assert!(matches!(replies[0], Reply::Ok), "{:?}", replies[0]);
+    assert!(
+        matches!(
+            replies[1],
+            Reply::Error(BrokerError::Invalid(InvalidRequest::UnsupportedVersion))
+        ),
+        "{:?}",
+        replies[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, Denial};
+    use axum::{Router, routing::get};
+    let app = Router::new().route("/ok", get(|| async { "done" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: CredentialMeta {
+            policy: AccessPolicy::Always,
+            ..meta(vec![origin.clone()])
+        },
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let call = |agent: Option<&str>| {
+        Request::Provider(ProviderCall {
+            credential: name.clone(),
+            method: HttpMethod::Get,
+            url: format!("{origin}/ok"),
+            auth: AuthScheme::Bearer,
+            anthropic_version: None,
+            body: None,
+            on_behalf: agent.map(|agent| UseFor {
+                agent: agent.into(),
+                conversation: uuid::Uuid::new_v4(),
+                ticket: Some(uuid::Uuid::new_v4()),
+            }),
+        })
+    };
+    let ok = |reply: Result<Reply, ClientError>| {
+        matches!(reply, Ok(Reply::Provider { status: 200, .. }))
+    };
+    // The gateway's own use names no agent and is not checked against lists.
+    assert!(ok(gateway.call(call(None)).await));
+    // An agent's use needs agent access on, then its own enabled entry.
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::AgentAccessDisabled)
+    );
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let list = AgentList::from([
+        ("writer".to_owned(), entry(AgentLevel::Use)),
+        ("borrower".to_owned(), entry(AgentLevel::Lease)),
+    ]);
+    let since = incarnation(&mut a, &name).await;
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        incarnation: since,
+        expected: AgentList::new(),
+        agents: list,
+    })
+    .await
+    .unwrap();
+    assert!(ok(gateway.call(call(Some("writer"))).await));
+    assert_eq!(
+        denied(gateway.call(call(Some("borrower"))).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    assert_eq!(
+        denied(gateway.call(call(Some("stranger"))).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    // A use the gateway makes through a session it already holds, such as a
+    // messenger's, is checked on its own; only the gateway may ask.
+    let agent_use = |agent: &str| Request::AgentUse {
+        credential: name.clone(),
+        destination: origin.clone(),
+        on_behalf: UseFor {
+            agent: agent.into(),
+            conversation: uuid::Uuid::new_v4(),
+            ticket: None,
+        },
+    };
+    assert!(matches!(
+        gateway.call(agent_use("writer")).await,
+        Ok(Reply::Ok)
+    ));
+    assert_eq!(
+        denied(gateway.call(agent_use("stranger")).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    assert_eq!(
+        denied(a.call(agent_use("writer")).await),
+        BrokerError::Forbidden
+    );
+    // The session must still go where the user bound the credential, so a
+    // destination the user took off ends the agent's sends through it.
+    let elsewhere = Request::AgentUse {
+        credential: name.clone(),
+        destination: format!("https://{}.test", random()),
+        on_behalf: UseFor {
+            agent: "writer".into(),
+            conversation: uuid::Uuid::new_v4(),
+            ticket: None,
+        },
+    };
+    assert_eq!(
+        denied(gateway.call(elsewhere).await),
+        BrokerError::Denied(Denial::DestinationNotBound)
+    );
+    // The credential's policy still applies to a listed agent, whose use
+    // carries no approval.
+    a.call(Request::UpdateCredential {
+        name: name.clone(),
+        policy: Some(AccessPolicy::WithApproval),
+        disabled: None,
+        destinations: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::ApprovalRequired)
+    );
+    // The gateway's own use is not an agent's and is unaffected.
+    assert!(ok(gateway.call(call(None)).await));
+
+    // A gateway too old to name agents cannot tell its agents' uses from its
+    // own, so it may not use a credential whose list names any agent.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let token = pairing(&mut a).await;
+    let mut stream = tokio::net::UnixStream::connect(socket_path(&root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    for body in [
+        Request::Hello {
+            role: Role::Gateway,
+            version: a206_broker::AGENT_USE_VERSION - 1,
+        },
+        Request::GatewayAuth { token },
+        call(None),
+    ] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    assert!(matches!(replies[1], Reply::Ok), "{:?}", replies[1]);
+    assert!(
+        matches!(
+            replies[2],
+            Reply::Error(BrokerError::Invalid(InvalidRequest::UnsupportedVersion))
+        ),
+        "{:?}",
+        replies[2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_user_takes_a_deleted_agent_off_every_list_and_the_gateway_can_ask() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList};
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let since = incarnation(&mut a, &name).await;
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        incarnation: since,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("gone".to_owned(), entry(AgentLevel::Use)),
+            ("other".to_owned(), entry(AgentLevel::Use)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let agents = |reply: Reply| match reply {
+        Reply::AgentList { agents, .. } => agents.into_keys().collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let forget = |agent: &str| Request::ForgetAgent {
+        agent: agent.to_owned(),
+    };
+    let named = |agent: &str| Request::AgentNamed {
+        agent: agent.to_owned(),
+    };
+    // The paired gateway may ask whether a list names an agent, before it
+    // creates one with a deleted agent's id; nobody else may.
+    let mut unpaired = Client::connect(&root, Role::Gateway).await.unwrap();
+    assert_eq!(
+        denied(unpaired.call(named("gone")).await),
+        BrokerError::GatewayNotPaired
+    );
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    assert!(matches!(
+        gateway.call(named("gone")).await,
+        Ok(Reply::AgentNamed(true))
+    ));
+    assert!(matches!(
+        gateway.call(named(&random())).await,
+        Ok(Reply::AgentNamed(false))
+    ));
+    assert_eq!(denied(a.call(named("gone")).await), BrokerError::Forbidden);
+    // Taking an agent off the lists changes what the user granted: the
+    // gateway may not, and the user needs step-up.
+    assert_eq!(
+        denied(gateway.call(forget("gone")).await),
+        BrokerError::Forbidden
+    );
+    let mut b = user(&root).await;
+    assert_eq!(
+        denied(b.call(forget("gone")).await),
+        BrokerError::StepUpRequired
+    );
+    let list = || Request::AgentList { name: name.clone() };
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["gone", "other"]);
+    a.call(forget("gone")).await.unwrap();
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["other"]);
+    assert!(matches!(
+        gateway.call(named("gone")).await,
+        Ok(Reply::AgentNamed(false))
+    ));
+}
+
+#[tokio::test]
+async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoked() {
+    use a206_vault::{
+        AgentEntry, AgentLevel, AgentList, Denial, LeaseEnd, LeaseRefusal, LeaseState, LeaseTerms,
+    };
+    use axum::{Router, routing::get};
+    let app = Router::new().route("/ok", get(|| async { "done" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: CredentialMeta {
+            policy: AccessPolicy::Always,
+            ..meta(vec![origin.clone()])
+        },
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let since = incarnation(&mut a, &name).await;
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        incarnation: since,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("lead".to_owned(), entry(AgentLevel::Lend)),
+            ("coder".to_owned(), entry(AgentLevel::Lease)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let ticket = uuid::Uuid::new_v4();
+    let call = |agent: &str, ticket: uuid::Uuid| {
+        Request::Provider(ProviderCall {
+            credential: name.clone(),
+            method: HttpMethod::Get,
+            url: format!("{origin}/ok"),
+            auth: AuthScheme::Bearer,
+            anthropic_version: None,
+            body: None,
+            on_behalf: Some(UseFor {
+                agent: agent.into(),
+                conversation: uuid::Uuid::new_v4(),
+                ticket: Some(ticket),
+            }),
+        })
+    };
+    let ok = |reply: Result<Reply, ClientError>| {
+        matches!(reply, Ok(Reply::Provider { status: 200, .. }))
+    };
+    let now = a206_vault::unix_now();
+    let terms = |recipient: &str| LeaseTerms {
+        credential: name.clone(),
+        recipient: recipient.to_owned(),
+        ticket,
+        destinations: vec![origin.clone()],
+        expires_at: now + 3600,
+        max_uses: None,
+        business_case: "run the ticket's integration check".to_owned(),
+    };
+    let lend = |lender: &str, terms: LeaseTerms| Request::Lend {
+        lender: lender.to_owned(),
+        terms,
+    };
+    let lease = |reply: Result<Reply, ClientError>| match reply {
+        Ok(Reply::Lease(lease)) => *lease,
+        other => panic!("expected a lease, got {other:?}"),
+    };
+
+    // Only the gateway lends, and only for an agent listed `lend`.
+    assert_eq!(
+        denied(a.call(lend("lead", terms("coder"))).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(gateway.call(lend("coder", terms("lead"))).await),
+        BrokerError::Lease(LeaseRefusal::NotLender)
+    );
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    let live = lease(gateway.call(lend("lead", terms("coder"))).await);
+    assert_eq!(live.state, LeaseState::Live);
+    assert!(ok(gateway.call(call("coder", ticket)).await));
+    // The lease is for its ticket only.
+    assert_eq!(
+        denied(gateway.call(call("coder", uuid::Uuid::new_v4())).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    // Lender and recipient both see it; the user sees every lease, the
+    // gateway cannot ask for them all.
+    match gateway
+        .call(Request::AgentLeases {
+            agent: "coder".into(),
+        })
+        .await
+    {
+        Ok(Reply::Leases(leases)) => assert_eq!(leases[0].id, live.id),
+        other => panic!("expected leases, got {other:?}"),
+    }
+    assert_eq!(
+        denied(gateway.call(Request::Leases).await),
+        BrokerError::Forbidden
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => assert_eq!(leases.len(), 1),
+        other => panic!("expected leases, got {other:?}"),
+    }
+    // Another agent cannot revoke it; the lender can, at once.
+    let revoke = |id, lender: Option<&str>| Request::RevokeLease {
+        id,
+        lender: lender.map(str::to_owned),
+    };
+    assert_eq!(
+        denied(gateway.call(revoke(live.id, Some("coder"))).await),
+        BrokerError::Lease(LeaseRefusal::NotYours)
+    );
+    assert_eq!(
+        denied(gateway.call(revoke(live.id, None)).await),
+        BrokerError::Forbidden
+    );
+    gateway.call(revoke(live.id, Some("lead"))).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+
+    // A recipient off the list waits for the user, who approves only after
+    // step-up.
+    let pending = lease(gateway.call(lend("lead", terms("reviewer"))).await);
+    assert_eq!(pending.state, LeaseState::Pending);
+    assert_eq!(
+        denied(gateway.call(call("reviewer", ticket)).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    let decide = |approve| Request::DecideLease {
+        id: pending.id,
+        approve,
+    };
+    assert_eq!(
+        denied(gateway.call(decide(true)).await),
+        BrokerError::Forbidden
+    );
+    let mut b = user(&root).await;
+    assert_eq!(
+        denied(b.call(decide(true)).await),
+        BrokerError::StepUpRequired
+    );
+    a.call(decide(true)).await.unwrap();
+    assert!(ok(gateway.call(call("reviewer", ticket)).await));
+    // Closing the ticket ends it.
+    gateway
+        .call(Request::EndTicketLeases { ticket })
+        .await
+        .unwrap();
+    assert_eq!(
+        denied(gateway.call(call("reviewer", ticket)).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => {
+            let ended = leases.iter().find(|l| l.id == pending.id).unwrap();
+            assert!(matches!(
+                ended.state,
+                LeaseState::Revoked {
+                    by: LeaseEnd::TicketClosed,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected leases, got {other:?}"),
+    }
 }
