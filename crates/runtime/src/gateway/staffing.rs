@@ -223,10 +223,15 @@ impl Gateway {
             Some(i) => store.state.staffing[i] = staffing,
             None => store.state.staffing.push(staffing),
         }
-        store.persist(Some(EventKind::ProjectChanged { id: project }))?;
-        for id in changed {
-            store.persist(Some(EventKind::ThreadChanged { id }))?;
-        }
+        // One transaction: the staffing and every conversation it governs
+        // change together or not at all.
+        let mut events = vec![EventKind::ProjectChanged { id: project }];
+        events.extend(
+            changed
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id }),
+        );
+        store.persist_all(events)?;
         drop(store);
         self.policy_changed();
         // Background work beyond the new grants stops.
@@ -291,12 +296,17 @@ impl Gateway {
             }
             stopped.extend(more);
         }
-        store.persist(Some(EventKind::ProjectChanged {
+        // One transaction, so a failure leaves the staffing in place to
+        // remove again, never withdrawn with its work still running.
+        let mut events = vec![EventKind::ProjectChanged {
             id: expected.project,
-        }))?;
-        for id in withdrawn {
-            store.persist(Some(EventKind::ThreadChanged { id }))?;
-        }
+        }];
+        events.extend(
+            withdrawn
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id }),
+        );
+        store.persist_all(events)?;
         let running = self.running.lock().map_err(poisoned("run"))?;
         for id in &stopped {
             if let Some(token) = running.get(id) {
@@ -450,9 +460,12 @@ impl Gateway {
         // Persisted before the file goes: a failure in between leaves the
         // agent in place with its conversations already stopped, never the
         // reverse.
-        for thread in changed {
-            store.persist(Some(EventKind::ThreadChanged { id: thread }))?;
-        }
+        store.persist_all(
+            changed
+                .into_iter()
+                .map(|id| EventKind::ThreadChanged { id })
+                .collect(),
+        )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
     }

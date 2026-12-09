@@ -40,8 +40,9 @@ pub enum AgentsAction {
         #[arg(long, requires = "file")]
         digest: Option<String>,
     },
-    /// Stop an agent from starting conversations or runs; its
-    /// conversations stay.
+    /// Stop an agent from starting new conversations. Its existing
+    /// conversations stay and can still run while it is staffed; remove
+    /// its staffing to stop them.
     Disable { id: String },
     /// Let a disabled agent work again.
     Enable { id: String },
