@@ -64,6 +64,10 @@ pub enum ProviderError {
     RequestTooLarge { limit: usize },
     #[error("the vault broker is not available on this platform yet")]
     NoBroker,
+    #[error(
+        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+    )]
+    BrokerTooOld,
     #[error("provider catalog refresh timed out")]
     Timeout(#[source] tokio::time::error::Elapsed),
     #[error("{0}")]
@@ -100,7 +104,9 @@ impl crate::error::Classified for ProviderError {
             Self::Transport(error) if error.is_timeout() => ErrorKind::Timeout,
             Self::Transport(error) if error.is_connect() => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
-            Self::VaultUnavailable(_) | Self::NoBroker | Self::NotPaired => ErrorKind::Unavailable,
+            Self::VaultUnavailable(_) | Self::NoBroker | Self::NotPaired | Self::BrokerTooOld => {
+                ErrorKind::Unavailable
+            }
             // The broker's own reply decides (denied, locked, upstream timeout).
             Self::Broker(_) => return None,
             Self::Transport(_)
@@ -499,6 +505,34 @@ async fn paired_client(
         .await
         .map_err(ProviderError::Broker)?;
     Ok(client)
+}
+/// Take a deleted agent off every credential's access list (AUTH-080), so an
+/// agent created later with the same id inherits nothing.
+#[cfg(unix)]
+pub async fn forget_agent(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: &str,
+) -> Result<(), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::AGENT_USE_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    client
+        .call(a206_broker::Request::ForgetAgent {
+            agent: agent.to_owned(),
+        })
+        .await
+        .map_err(ProviderError::Broker)?;
+    Ok(())
+}
+#[cfg(not(unix))]
+pub async fn forget_agent(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: &str,
+) -> Result<(), ProviderError> {
+    Err(ProviderError::NoBroker)
 }
 /// The connection that first proved a pairing. The broker voids the pairing
 /// when it closes, so the gateway holds it for as long as it keeps the pairing.

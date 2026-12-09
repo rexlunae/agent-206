@@ -96,8 +96,8 @@ impl Vault {
     /// `destination` for `ticket` (AUTH-081): agent access is on, the
     /// credential is enabled, and the agent is listed `use` or `lend` with
     /// its entry enabled or holds a live lease for that ticket and
-    /// destination. A leased use is counted against the lease. The use's own
-    /// destination binding and policy checks follow.
+    /// destination, and the credential's policy passes. A leased use is
+    /// counted against the lease. The destination binding check follows.
     pub fn check_agent_use(
         &mut self,
         name: &str,
@@ -109,13 +109,18 @@ impl Vault {
         if !self.agent_access()? {
             return Err(crate::Denial::AgentAccessDisabled.into());
         }
-        if self.credential(name)?.disabled {
+        let meta = self.credential(name)?;
+        if meta.disabled {
             return Err(crate::Denial::Disabled.into());
         }
         let list = self.agent_list(name)?;
         let mut leases = self.leases()?;
         let leased =
             a206_vault_types::may_use(&list, &leases, name, agent, ticket, destination, now)?;
+        // The credential's own policy applies to listed and leased uses
+        // alike; no approval or authentication travels with an agent's use
+        // yet, so only `Always` passes.
+        meta.authorize(true, &crate::AccessContext::default())?;
         if let Some(index) = leased {
             leases[index].uses = leases[index].uses.saturating_add(1);
             self.store_leases(&leases)?;

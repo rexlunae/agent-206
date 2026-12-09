@@ -92,6 +92,18 @@ async fn pairing(user: &mut Client) -> WireSecret {
     }
 }
 
+/// Which credential of this name the user would be editing the list of.
+async fn incarnation(user: &mut Client, name: &str) -> Option<String> {
+    match user
+        .call(Request::AgentList { name: name.into() })
+        .await
+        .unwrap()
+    {
+        Reply::AgentList { incarnation, .. } => incarnation,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
 async fn status(client: &mut Client) -> BrokerStatus {
     match client.call(Request::Status).await.unwrap() {
         Reply::Status(status) => status,
@@ -4579,11 +4591,16 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
     })
     .await
     .unwrap();
-    let read = |reply: Reply| match reply {
-        Reply::AgentList(list) => list,
+    let read_both = |reply: Reply| match reply {
+        Reply::AgentList {
+            incarnation,
+            agents,
+        } => (incarnation, agents),
         other => panic!("unexpected {other:?}"),
     };
-    assert!(read(a.call(list(&name)).await.unwrap()).is_empty());
+    let read = |reply: Reply| read_both(reply).1;
+    let (first, empty) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(first.is_some() && empty.is_empty());
     let writer = AgentList::from([(
         "writer".to_owned(),
         AgentEntry {
@@ -4591,8 +4608,17 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
             disabled: None,
         },
     )]);
+    let set_on = |incarnation: &Option<String>, expected: &AgentList, agents: &AgentList| {
+        Request::SetAgentList {
+            name: name.clone(),
+            incarnation: incarnation.clone(),
+            expected: expected.clone(),
+            agents: agents.clone(),
+        }
+    };
     let set = |expected: &AgentList, agents: &AgentList| Request::SetAgentList {
         name: name.clone(),
+        incarnation: first.clone(),
         expected: expected.clone(),
         agents: agents.clone(),
     };
@@ -4628,6 +4654,40 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
     );
     a.call(set(&writer, &lender)).await.unwrap();
     assert_eq!(read(b.call(list(&name)).await.unwrap()), lender);
+
+    // An edit read from a credential that was then deleted and added again
+    // under the same name does not land on the new one, even when both
+    // lists are empty.
+    a.call(Request::DeleteCredential { name: name.clone() })
+        .await
+        .unwrap();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let (second, again) = read_both(a.call(list(&name)).await.unwrap());
+    assert!(again.is_empty() && second.is_some() && second != first);
+    assert_eq!(
+        denied(a.call(set_on(&first, &AgentList::new(), &writer)).await),
+        BrokerError::AgentListChanged
+    );
+    a.call(set_on(&second, &AgentList::new(), &writer))
+        .await
+        .unwrap();
+    // Replacing a credential's value keeps it the same credential.
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(read_both(a.call(list(&name)).await.unwrap()).0, second);
 
     // A client that greeted with an older version cannot use the requests.
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -4687,7 +4747,10 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
     let name = random();
     a.call(Request::PutCredential {
         name: name.clone(),
-        meta: meta(vec![origin.clone()]),
+        meta: CredentialMeta {
+            policy: AccessPolicy::Always,
+            ..meta(vec![origin.clone()])
+        },
         value: WireValue::Single(WireSecret::new(random())),
         replace: false,
     })
@@ -4734,8 +4797,10 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         ("writer".to_owned(), entry(AgentLevel::Use)),
         ("borrower".to_owned(), entry(AgentLevel::Lease)),
     ]);
+    let since = incarnation(&mut a, &name).await;
     a.call(Request::SetAgentList {
         name: name.clone(),
+        incarnation: since,
         expected: AgentList::new(),
         agents: list,
     })
@@ -4750,6 +4815,121 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         denied(gateway.call(call(Some("stranger"))).await),
         BrokerError::Denied(Denial::AgentNotListed)
     );
+    // The credential's policy still applies to a listed agent, whose use
+    // carries no approval.
+    a.call(Request::UpdateCredential {
+        name: name.clone(),
+        policy: Some(AccessPolicy::WithApproval),
+        disabled: None,
+        destinations: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::ApprovalRequired)
+    );
+    // The gateway's own use is not an agent's and is unaffected.
+    assert!(ok(gateway.call(call(None)).await));
+
+    // A gateway too old to name agents cannot tell its agents' uses from its
+    // own, so it may not use a credential whose list names any agent.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let token = pairing(&mut a).await;
+    let mut stream = tokio::net::UnixStream::connect(socket_path(&root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    for body in [
+        Request::Hello {
+            role: Role::Gateway,
+            version: a206_broker::AGENT_USE_VERSION - 1,
+        },
+        Request::GatewayAuth { token },
+        call(None),
+    ] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    assert!(matches!(replies[1], Reply::Ok), "{:?}", replies[1]);
+    assert!(
+        matches!(
+            replies[2],
+            Reply::Error(BrokerError::Invalid(InvalidRequest::UnsupportedVersion))
+        ),
+        "{:?}",
+        replies[2]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_agent_comes_off_every_list_through_the_gateway_or_the_user() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList};
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let since = incarnation(&mut a, &name).await;
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        incarnation: since,
+        expected: AgentList::new(),
+        agents: AgentList::from([
+            ("gone".to_owned(), entry(AgentLevel::Use)),
+            ("other".to_owned(), entry(AgentLevel::Use)),
+        ]),
+    })
+    .await
+    .unwrap();
+    let agents = |reply: Reply| match reply {
+        Reply::AgentList { agents, .. } => agents.into_keys().collect::<Vec<_>>(),
+        other => panic!("unexpected {other:?}"),
+    };
+    // An unpaired gateway cannot; a paired one can.
+    let forget = |agent: &str| Request::ForgetAgent {
+        agent: agent.to_owned(),
+    };
+    let mut unpaired = Client::connect(&root, Role::Gateway).await.unwrap();
+    assert_eq!(
+        denied(unpaired.call(forget("gone")).await),
+        BrokerError::GatewayNotPaired
+    );
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    gateway.call(forget("gone")).await.unwrap();
+    let list = || Request::AgentList { name: name.clone() };
+    assert_eq!(agents(a.call(list()).await.unwrap()), ["other"]);
+    // A user connection without step-up may also take access away.
+    let mut b = user(&root).await;
+    b.call(forget("other")).await.unwrap();
+    assert!(agents(a.call(list()).await.unwrap()).is_empty());
 }
 
 #[tokio::test]
@@ -4769,7 +4949,10 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
     let name = random();
     a.call(Request::PutCredential {
         name: name.clone(),
-        meta: meta(vec![origin.clone()]),
+        meta: CredentialMeta {
+            policy: AccessPolicy::Always,
+            ..meta(vec![origin.clone()])
+        },
         value: WireValue::Single(WireSecret::new(random())),
         replace: false,
     })
@@ -4782,8 +4965,10 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         level,
         disabled: None,
     };
+    let since = incarnation(&mut a, &name).await;
     a.call(Request::SetAgentList {
         name: name.clone(),
+        incarnation: since,
         expected: AgentList::new(),
         agents: AgentList::from([
             ("lead".to_owned(), entry(AgentLevel::Lend)),

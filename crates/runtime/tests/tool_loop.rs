@@ -3267,6 +3267,18 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
         "{stale:?}"
     );
+    // With a vault, deleting first takes the agent off every credential's
+    // access list; while the broker cannot do that the agent stays.
+    let vault = a206_broker::vault_path(rig._state.path());
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    std::fs::write(&vault, b"{}").unwrap();
+    let kept = delete(updated.digest.clone()).await;
+    assert!(
+        matches!(kept, Reply::Error(ref r) if r.kind == ErrorKind::Unavailable),
+        "{kept:?}"
+    );
+    assert_eq!(list().await.agents.len(), 1);
+    std::fs::remove_file(&vault).unwrap();
     assert_eq!(delete(updated.digest).await, Reply::Ok);
     assert!(list().await.agents.is_empty());
 }

@@ -45,6 +45,8 @@ pub enum LeaseEnd {
     LendRemoved,
     /// Its ticket closed (AUTH-085).
     TicketClosed,
+    /// Its lender or recipient was deleted.
+    AgentDeleted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

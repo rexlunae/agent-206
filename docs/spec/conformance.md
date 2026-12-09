@@ -29,7 +29,7 @@ structure:
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 27 | 9 | 5 | 0 |
+| Integrations | 28 | 8 | 5 | 0 |
 
 ## Restructuring
 
@@ -212,9 +212,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Missing | |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
-| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081) |
-| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled (`Vault::check_agent_use`); `lease`, or an agent not on the list, needs a live lease for the use's ticket and destination (`a206_vault_types::may_use`); a disabled entry refuses even a leased use |
-| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The gateway does not name the ticket yet, so no leased use can succeed until it does; model calls and messengers are the gateway's own uses and name no agent |
+| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081). Deleting an agent first takes it off every list (`ForgetAgent`, broker v26), so an agent created later with its id starts with none; the deletion waits while the vault cannot do that |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled and the credential's policy to pass (`Vault::check_agent_use`); no approval, authentication, skill or trigger travels with an agent's use yet, so only `Always` credentials pass; `lease`, or an agent not on the list, needs a live lease for the use's ticket and destination (`a206_vault_types::may_use`); a disabled entry refuses even a leased use. A gateway too old to name agents may not use a credential whose list names any agent |
+| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The gateway does not name the ticket yet, so no leased use can succeed until it does; model calls and messengers are the gateway's own uses and name no agent, including an agent's `send_message` |
 | AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
 | AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`. Agents have no lending tool yet and the gateway does not yet end leases when a ticket closes |
@@ -255,7 +255,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-011, INT-012 | Conforms | Not tested against real vendor runtimes |
 | INT-013 | Missing | |
 | INT-014 – INT-016 | Conforms | Mock agent in the real sandbox; not tested with vendor releases or real sign-ins |
-| INT-017 | Partial | Text only, final reply; no streaming, tool activity or approvals |
+| INT-017 | Conforms | Streams replies, thoughts and tool calls; approvals become permission requests bound to the call's digest; images and text resources accepted; agents' questions are answered in the app |
 | INT-020 – INT-023 | Conforms | |
 | INT-030 | Conforms | |
 | INT-031 | Missing | |

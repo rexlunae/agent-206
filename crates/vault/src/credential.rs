@@ -98,6 +98,12 @@ fn val_key(name: &str) -> String {
 fn agents_key(name: &str) -> String {
     format!("__a206_agents:{name}")
 }
+/// A random id written when a credential is created and removed when it is
+/// deleted, so an edit made against one credential cannot land on another
+/// that later took its name.
+fn incarnation_key(name: &str) -> String {
+    format!("__a206_since:{name}")
+}
 
 impl Vault {
     /// Whether agents may use credentials at all. Held in the encrypted vault,
@@ -127,6 +133,16 @@ impl Vault {
                 .expose(|j| serde_json::from_str(j))
                 .map_err(|_| Error::Corrupted),
         }
+    }
+
+    /// Which credential of this name this is: an id that changes when the
+    /// credential is deleted and created again. None for a credential
+    /// created before incarnations were recorded; any recreation has one.
+    pub fn credential_incarnation(&self, name: &str) -> Result<Option<String>, Error> {
+        self.credential(name)?;
+        Ok(self
+            .raw(&incarnation_key(name))?
+            .map(|id| id.expose(str::to_owned)))
     }
 
     /// Replace a credential's agent access list. Only the broker calls this,
@@ -173,6 +189,49 @@ impl Vault {
         })
     }
 
+    /// Take `agent` off every credential's access list, in one write, because
+    /// the agent was deleted: an agent created later with the same id starts
+    /// with no access (AUTH-080). Only narrows access, so it needs no
+    /// step-up. Returns how many lists named it.
+    /// Leases it gave or received end in the same write.
+    pub fn forget_agent(&mut self, agent: &str, now: u64) -> Result<usize, Error> {
+        let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
+        for (name, _) in self.credentials()? {
+            let mut list = self.agent_list(&name)?;
+            if list.remove(agent).is_none() {
+                continue;
+            }
+            let json = if list.is_empty() {
+                None
+            } else {
+                Some(Zeroizing::new(
+                    serde_json::to_string(&list).map_err(|_| Error::Corrupted)?,
+                ))
+            };
+            writes.push((agents_key(&name), json));
+        }
+        let count = writes.len();
+        let mut leases = self.leases()?;
+        let ended = crate::end_where(&mut leases, crate::LeaseEnd::AgentDeleted, now, |l| {
+            l.lender == agent || l.terms.recipient == agent
+        });
+        let leases_json = crate::leases::leases_json(&leases)?;
+        if count > 0 || ended > 0 {
+            self.commit(|inner| {
+                for (key, json) in &writes {
+                    match json {
+                        Some(json) => inner.set(key, json.as_str()),
+                        None => crate::forget(inner, key),
+                    }
+                }
+                if ended > 0 {
+                    crate::leases::write_leases(inner, leases_json.as_deref());
+                }
+            })?;
+        }
+        Ok(count)
+    }
+
     /// Store or replace a typed credential. Stale values from a previous kind
     /// are removed in the same atomic write.
     pub fn put_credential(
@@ -191,6 +250,13 @@ impl Vault {
         let val = val_key(name);
         let mut entries: Vec<(String, Zeroizing<String>)> =
             vec![(meta_key(name), Zeroizing::new(meta_json))];
+        // A new credential gets a new incarnation; replacing one keeps it.
+        if !self.has_raw(&meta_key(name))? {
+            entries.push((
+                incarnation_key(name),
+                Zeroizing::new(uuid::Uuid::new_v4().to_string()),
+            ));
+        }
         let mut add = |suffix: &str, s: &Secret| {
             entries.push((
                 format!("{val}{suffix}"),
@@ -288,6 +354,7 @@ impl Vault {
         // Its access list goes with it, so a later credential of the same
         // name starts with none (AUTH-080).
         keys.push(agents_key(name));
+        keys.push(incarnation_key(name));
         // So do its leases, live or ended, in the same write.
         let mut leases = self.leases()?;
         leases.retain(|l| l.terms.credential != name);
@@ -330,10 +397,12 @@ impl Vault {
         }
         let meta_json = serde_json::to_string(meta).map_err(|_| Error::Corrupted)?;
         let (meta_k, val_k) = (meta_key(name), val_key(name));
+        let (since_k, since) = (incarnation_key(name), uuid::Uuid::new_v4().to_string());
         value.expose(|v| {
             self.commit(|inner| {
                 inner.set(&meta_k, meta_json.as_str());
                 inner.set(&val_k, v);
+                inner.set(&since_k, since.as_str());
                 crate::forget(inner, legacy);
             })
         })
@@ -619,6 +688,15 @@ mod tests {
             Some(Denial::AgentEntryDisabled)
         );
         assert_eq!(denied(&mut vault, "stranger"), Some(Denial::AgentNotListed));
+        // The credential's own policy still applies: an agent's use carries
+        // no approval, so a credential that needs one refuses it.
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::WithApproval)
+            .unwrap();
+        assert_eq!(denied(&mut vault, "writer"), Some(Denial::ApprovalRequired));
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::Always)
+            .unwrap();
         vault
             .update_credential(&name, |m| m.disabled = true)
             .unwrap();
@@ -705,6 +783,41 @@ mod tests {
         // Deleting the credential deletes its leases.
         vault.delete_credential(&name).unwrap();
         assert!(vault.leases().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_agent_is_taken_off_every_list_in_one_write() {
+        let (_dir, mut vault, password) = unlocked();
+        let entry = |level| crate::AgentEntry {
+            level,
+            disabled: None,
+        };
+        let names: Vec<String> = (0..3).map(|_| random()).collect();
+        for (i, name) in names.iter().enumerate() {
+            vault
+                .put_credential(
+                    name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+            let mut list =
+                crate::AgentList::from([("gone".to_owned(), entry(crate::AgentLevel::Lend))]);
+            // The first credential lists only the deleted agent.
+            if i > 0 {
+                list.insert("kept".to_owned(), entry(crate::AgentLevel::Use));
+            }
+            vault.set_agent_list(name, &list, 0).unwrap();
+        }
+        assert_eq!(vault.forget_agent("gone", 0).unwrap(), 3);
+        assert_eq!(vault.forget_agent("gone", 0).unwrap(), 0);
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert!(vault.agent_list(&names[0]).unwrap().is_empty());
+        for name in &names[1..] {
+            let list = vault.agent_list(name).unwrap();
+            assert_eq!(list.keys().collect::<Vec<_>>(), ["kept"]);
+        }
     }
 
     #[test]

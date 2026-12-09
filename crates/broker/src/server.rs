@@ -156,14 +156,25 @@ type Handled = Result<Outcome, BrokerError>;
 
 /// Refuse an agent's use of `credential` unless the vault lets that agent
 /// use it (AUTH-081), and record the use with whose work it was for
-/// (AUTH-082). The gateway's own uses name no agent and pass.
+/// (AUTH-082). The gateway's own uses name no agent and pass, except from a
+/// gateway too old to name agents: it cannot tell its agents' uses apart,
+/// so it may not use a credential whose access list names any agent.
 fn agent_use(
     vault: &mut a206_vault::Vault,
+    session: &Session,
     credential: &str,
     destination: &str,
     on_behalf: Option<&UseFor>,
 ) -> Result<(), BrokerError> {
     let Some(on_behalf) = on_behalf else {
+        if session.version < crate::proto::AGENT_USE_VERSION
+            && !vault
+                .agent_list(credential)
+                .map_err(vault_error)?
+                .is_empty()
+        {
+            return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+        }
         return Ok(());
     };
     let checked = vault.check_agent_use(
@@ -481,7 +492,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::AgentLeases { .. }
             | Request::EndTicketLeases { .. },
         )
-        | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
+        | (Role::Gateway | Role::User, Request::RevokeLease { .. } | Request::ForgetAgent { .. }) =>
+            {}
         (Role::Gateway, _)
         | (
             Role::User,
@@ -827,12 +839,14 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         Request::AgentList { name } => {
             agent_list_version(session)?;
             let vault = shared.vault();
-            Ok(Outcome::Reply(Reply::AgentList(
-                vault.agent_list(&name).map_err(vault_error)?,
-            )))
+            Ok(Outcome::Reply(Reply::AgentList {
+                incarnation: vault.credential_incarnation(&name).map_err(vault_error)?,
+                agents: vault.agent_list(&name).map_err(vault_error)?,
+            }))
         }
         Request::SetAgentList {
             name,
+            incarnation,
             expected,
             agents,
         } => {
@@ -842,7 +856,11 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             let mut vault = shared.vault();
             require_step_up(session, vault.generation())?;
-            if vault.agent_list(&name).map_err(vault_error)? != expected {
+            // The same list on another credential of the same name is a
+            // different list (a delete and re-add since the user read it).
+            if vault.credential_incarnation(&name).map_err(vault_error)? != incarnation
+                || vault.agent_list(&name).map_err(vault_error)? != expected
+            {
                 return Err(BrokerError::AgentListChanged);
             }
             vault
@@ -910,6 +928,26 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 .decide_lease(id, approve, unix_now())
                 .map_err(vault_error)?;
             record_lease(if approve { "approved" } else { "refused" }, &lease);
+            ok()
+        }
+        Request::ForgetAgent { agent } => {
+            if session.version < crate::proto::AGENT_USE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            // The gateway must hold the current pairing; the user needs no
+            // step-up, since this only takes access away.
+            let mut vault = match session.role {
+                Some(Role::Gateway) => paired(shared, session)?.0,
+                _ => shared.vault(),
+            };
+            let lists = vault
+                .forget_agent(&agent, unix_now())
+                .map_err(vault_error)?;
+            tracing::info!(
+                agent = agent.as_str(),
+                lists,
+                "deleted agent taken off access lists"
+            );
             ok()
         }
         Request::Reveal { name } => {
@@ -1073,6 +1111,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
     let origin = url.origin().ascii_serialization();
     agent_use(
         &mut vault,
+        session,
         &call.credential,
         &origin,
         call.on_behalf.as_ref(),
@@ -1169,6 +1208,7 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
     let origin = url.origin().ascii_serialization();
     agent_use(
         &mut vault,
+        session,
         &call.credential,
         &origin,
         call.on_behalf.as_ref(),
@@ -1230,6 +1270,7 @@ fn ssh_agent(shared: &Shared, session: &Session, call: SshAgentCall) -> Handled 
     let (mut vault, _) = paired(shared, session)?;
     agent_use(
         &mut vault,
+        session,
         &call.credential,
         &destination,
         call.on_behalf.as_ref(),

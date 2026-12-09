@@ -333,6 +333,39 @@ impl Gateway {
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between.
+    /// Whether `delete_agent` would accept this now, checked before the vault
+    /// is asked to forget the agent.
+    pub(super) fn check_agent_deletable(&self, id: &str, expected_digest: &str) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.lock()?;
+        check(
+            !store.state.staffing.iter().any(|s| s.agent == id),
+            GatewayError::Conflict(
+                "remove the agent from every project it is staffed on before deleting it",
+            ),
+        )?;
+        drop(store);
+        let current = crate::agents::find(&agents, id)?;
+        check(
+            current.digest == expected_digest,
+            GatewayError::Conflict("the agent changed since it was read; read it again"),
+        )?;
+        Ok(())
+    }
+
+    /// Take the agent off every credential's access list, so an agent
+    /// created later with its id inherits nothing. Nothing to do when this
+    /// profile has no vault.
+    pub(super) async fn forget_agent_credentials(&self, id: &str) -> Result<()> {
+        let root = self.lock()?.root.clone();
+        if !a206_broker::vault_path(&root).exists() {
+            return Ok(());
+        }
+        let pairing = self.pairing()?;
+        crate::provider::forget_agent(&root, pairing.as_ref(), id).await?;
+        Ok(())
+    }
+
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let store = self.lock()?;

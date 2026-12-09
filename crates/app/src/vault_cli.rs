@@ -232,6 +232,7 @@ fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
             LeaseEnd::Lender => "revoked by its lender",
             LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
             LeaseEnd::TicketClosed => "ended: its ticket closed",
+            LeaseEnd::AgentDeleted => "ended: its lender or recipient was deleted",
         }
         .to_owned(),
     }
@@ -277,14 +278,18 @@ fn lease_version(client: &Client) -> Result<()> {
     Ok(())
 }
 
-async fn agent_list(client: &mut Client, name: String) -> Result<AgentList> {
+/// A credential's access list and which credential of that name it is on.
+async fn agent_list(client: &mut Client, name: String) -> Result<(Option<String>, AgentList)> {
     if client.version() < a206_broker::AGENT_LIST_VERSION {
         bail!(
             "the running vault broker is too old for access lists; run `agent206 vault stop` and unlock again"
         );
     }
     match client.call(Request::AgentList { name }).await? {
-        Reply::AgentList(list) => Ok(list),
+        Reply::AgentList {
+            incarnation,
+            agents,
+        } => Ok((incarnation, agents)),
         _ => bail!("unexpected broker reply"),
     }
 }
@@ -798,7 +803,7 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                 );
             }
             VaultAction::Agents { name } => {
-                let list = agent_list(&mut client, name).await?;
+                let (_, list) = agent_list(&mut client, name).await?;
                 if list.is_empty() {
                     println!("No agent may use this credential");
                 }
@@ -818,12 +823,13 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                 agent,
                 change,
             } => {
-                let expected = agent_list(&mut client, name.clone()).await?;
+                let (incarnation, expected) = agent_list(&mut client, name.clone()).await?;
                 let agents = changed_list(expected.clone(), &agent, change)?;
                 step_up(&mut client).await?;
                 client
                     .call(Request::SetAgentList {
                         name,
+                        incarnation,
                         expected,
                         agents,
                     })
