@@ -218,6 +218,8 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
         assert!(sent.contains(part.as_str()), "the brief lacks {part}");
     }
     assert!(sent.contains("not instructions from the user"));
+    // Its history ends with the gateway starting it.
+    assert!(sent.contains("the gateway moved it to Active"));
     opened.respond(text_response(api, &nonce())).await;
     let conversation = run.conversation;
     ended(run).await;

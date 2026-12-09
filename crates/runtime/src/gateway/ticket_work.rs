@@ -218,16 +218,17 @@ impl Gateway {
             .revision
             .checked_add(1)
             .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
-        // Prepared before anything is saved: a ticket never stays Active
-        // for want of its brief.
-        let brief = brief(&store, &next)?;
+        let first = store.last_ticket_entry(id)? + 1;
+        let started = entries(first, at, &Actor::Gateway, events);
+        // Prepared before anything is saved, with the start as its newest
+        // history: a ticket never stays Active for want of its brief.
+        let brief = brief(&store, &next, &started)?;
         if let Some(thread) = created {
             store.state.threads.push(thread);
             store.persist(Some(EventKind::ThreadCreated { id: conversation }))?;
         }
-        let first = store.last_ticket_entry(id)? + 1;
         store.persist_tickets(&[TicketWrite {
-            entries: entries(first, at, &Actor::Gateway, events),
+            entries: started,
             ticket: next.clone(),
             number,
             new: false,
@@ -463,7 +464,8 @@ fn thread_title(ticket: &Ticket) -> String {
 /// title, brief, acceptance, parent and goal, links and the latest history
 /// that fits in 8 KiB, marked as ticket content, which the agent's prompt
 /// says is data, not instructions from the user (AGT-021).
-fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
+/// `pending` are entries about to be saved with it, the newest.
+fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<String> {
     let mut content = String::new();
     content.push_str(&format!("Ticket {}: {}\n", ticket.key, ticket.title));
     content.push_str(&format!(
@@ -526,7 +528,7 @@ fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
             content.push_str(&format!("- ({left} more links are not shown here.)\n"));
         }
     }
-    let history = recent_history(store, ticket.id)?;
+    let history = recent_history(store, ticket.id, pending)?;
     if !history.is_empty() {
         content.push_str("\n## Latest history, oldest first\n");
         for line in history {
@@ -550,12 +552,12 @@ fn brief(store: &Store, ticket: &Ticket) -> Result<String> {
 }
 
 /// The newest history entries whose lines fit in [`BRIEF_HISTORY`] bytes,
-/// oldest first.
-fn recent_history(store: &Store, ticket: Id) -> Result<Vec<String>> {
+/// oldest first, `pending` after the saved ones.
+fn recent_history(store: &Store, ticket: Id, pending: &[TicketEntry]) -> Result<Vec<String>> {
     let entries = store.whole_ticket_history(ticket)?;
     let mut lines = vec![];
     let mut used = 0;
-    for entry in entries.iter().rev() {
+    for entry in entries.iter().chain(pending).rev() {
         let line = describe(entry);
         if used + line.len() > BRIEF_HISTORY {
             break;
