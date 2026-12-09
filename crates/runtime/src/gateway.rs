@@ -43,6 +43,8 @@ mod profiles;
 mod skills;
 mod staffing;
 mod steering;
+mod ticket_work;
+pub use ticket_work::StartedTicket;
 mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -500,6 +502,9 @@ pub struct Gateway {
     reserved: delegation::Reserved,
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
+    /// Wakes the ticket supervisor: a ticket, a staffing record, an agent
+    /// or a ticket run changed.
+    tickets_changed: Arc<tokio::sync::Notify>,
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
@@ -737,6 +742,7 @@ impl Gateway {
             delegation: Default::default(),
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
+            tickets_changed: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
@@ -2312,14 +2318,20 @@ impl Gateway {
             Command::AgentQueue { agent } => {
                 Ok(Reply::AgentQueue(Box::new(self.agent_queue(agent)?)))
             }
-            Command::OpenTicket { draft } => Ok(Reply::Ticket(Box::new(self.open_ticket(draft)?))),
+            Command::OpenTicket { draft } => {
+                let view = self.open_ticket(draft)?;
+                self.tickets_changed();
+                Ok(Reply::Ticket(Box::new(view)))
+            }
             Command::ChangeTicket {
                 id,
                 expected_revision,
                 change,
-            } => Ok(Reply::Ticket(Box::new(
-                self.change_ticket(id, expected_revision, change).await?,
-            ))),
+            } => {
+                let view = self.change_ticket(id, expected_revision, change).await?;
+                self.tickets_changed();
+                Ok(Reply::Ticket(Box::new(view)))
+            }
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,
@@ -2330,6 +2342,7 @@ impl Gateway {
                     Some(_) => None,
                 };
                 self.save_agent(draft, expected_digest, checked)?;
+                self.tickets_changed();
                 Ok(Reply::Ok)
             }
             Command::DeleteAgent {
@@ -2337,6 +2350,7 @@ impl Gateway {
                 expected_digest,
             } => {
                 self.delete_agent(id, expected_digest)?;
+                self.tickets_changed();
                 Ok(Reply::Ok)
             }
             Command::StartAgentConversation {
@@ -2347,8 +2361,16 @@ impl Gateway {
             Command::PersonalityProposal { project } => Ok(Reply::PersonalityProposal(Box::new(
                 self.personality_proposal(project).await?,
             ))),
-            Command::SetStaffing { staffing, expected } => self.set_staffing(staffing, expected),
-            Command::RemoveStaffing { expected } => self.remove_staffing(expected),
+            Command::SetStaffing { staffing, expected } => {
+                let reply = self.set_staffing(staffing, expected)?;
+                self.tickets_changed();
+                Ok(reply)
+            }
+            Command::RemoveStaffing { expected } => {
+                let reply = self.remove_staffing(expected)?;
+                self.tickets_changed();
+                Ok(reply)
+            }
             Command::SaveAgentProfile {
                 draft,
                 expected_digest,

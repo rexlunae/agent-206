@@ -160,6 +160,11 @@ pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
         let gateway = gateway.clone();
         async move { gateway.supervise_schedule().await }
     });
+    // Ends when the gateway's stop signal fires; awaited after the drain.
+    let tickets = tokio::spawn({
+        let gateway = gateway.clone();
+        async move { gateway.supervise_tickets().await }
+    });
     if path.exists() {
         std::fs::remove_file(&path).map_err(ServiceError::Socket)?;
     }
@@ -232,6 +237,9 @@ pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
     }
     if let Err(error) = schedule.await {
         crate::error::handle("schedule_jobs", &error);
+    }
+    if let Err(error) = tickets.await {
+        crate::error::handle("ticket_work", &error);
     }
     Ok(())
 }

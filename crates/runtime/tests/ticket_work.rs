@@ -1,0 +1,291 @@
+//! The gateway starts Ready tickets for their agents (AGT-041, TKT-012,
+//! TKT-020 – TKT-022), against a scripted provider. Every identifier, text
+//! and model is generated at runtime.
+mod support;
+
+use a206_core::{
+    tickets::{
+        Actor, Party, StatusChange, TicketChange, TicketDraft, TicketEvent, TicketKind,
+        TicketPriority, TicketStatus, TicketView, WaitingOn,
+    },
+    *,
+};
+use a206_runtime::gateway::{Gateway, StartedTicket};
+use std::collections::BTreeSet;
+use support::*;
+
+struct Desk {
+    gateway: Gateway,
+    project: Id,
+    agent: String,
+}
+
+impl Desk {
+    /// A project with one agent staffed on it that takes `max_active`
+    /// tickets at once, running on `model` if given.
+    async fn open(
+        workspace: &std::path::Path,
+        gateway: Gateway,
+        model: Option<ModelKey>,
+        max_active: u8,
+    ) -> Self {
+        let Reply::Project(project) = request(
+            &gateway,
+            Command::CreateProject {
+                name: nonce(),
+                root: workspace.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        else {
+            panic!("project creation failed");
+        };
+        let agent = format!("a{}", &nonce()[..12]);
+        let draft = AgentDraft {
+            id: agent.clone(),
+            name: nonce(),
+            role: nonce(),
+            personality: None,
+            function: Function::Code,
+            instructions: String::new(),
+            model: model.map(|key| AgentModel {
+                model: key.model,
+                connection: None,
+            }),
+            helper_models: vec![],
+            capabilities: None,
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = request(
+            &gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: None,
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+        let staffed = request(
+            &gateway,
+            Command::SetStaffing {
+                staffing: Staffing {
+                    agent: agent.clone(),
+                    project: project.id,
+                    capabilities: BTreeSet::new(),
+                    tool_permissions: Default::default(),
+                    budget: ToolBudget::default(),
+                    daily_tokens: None,
+                    default: false,
+                },
+                expected: None,
+            },
+        )
+        .await;
+        assert_eq!(staffed, Reply::Ok);
+        Self {
+            gateway,
+            project: project.id,
+            agent,
+        }
+    }
+
+    fn draft(&self, kind: TicketKind, priority: TicketPriority) -> TicketDraft {
+        TicketDraft {
+            project: self.project,
+            kind,
+            title: nonce(),
+            brief: nonce(),
+            acceptance: vec![nonce()],
+            priority,
+            owner: Party::Agent(self.agent.clone()),
+            parent: None,
+            depends_on: BTreeSet::new(),
+            links: vec![],
+            backlog: false,
+        }
+    }
+
+    async fn ticket(&self, draft: TicketDraft) -> TicketView {
+        match request(&self.gateway, Command::OpenTicket { draft }).await {
+            Reply::Ticket(view) => *view,
+            other => panic!("ticket not opened: {other:?}"),
+        }
+    }
+
+    async fn get(&self, id: Id) -> TicketView {
+        match request(&self.gateway, Command::Ticket { id }).await {
+            Reply::Ticket(view) => *view,
+            other => panic!("no ticket: {other:?}"),
+        }
+    }
+
+    async fn status(&self, id: Id, change: StatusChange) {
+        let revision = self.get(id).await.ticket.revision;
+        let reply = request(
+            &self.gateway,
+            Command::ChangeTicket {
+                id,
+                expected_revision: Some(revision),
+                change: TicketChange::Status(change),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    }
+
+    async fn work(&self) -> Vec<StartedTicket> {
+        self.gateway.work_ready_tickets().await.unwrap()
+    }
+}
+
+/// The newest comment the gateway wrote on the ticket.
+fn gateway_comment(view: &TicketView) -> String {
+    view.recent
+        .iter()
+        .find_map(|entry| match (&entry.by, &entry.event) {
+            (Actor::Gateway, TicketEvent::Comment(text)) => Some(text.clone()),
+            _ => None,
+        })
+        .expect("the gateway commented")
+}
+
+async fn ended(started: StartedTicket) {
+    tokio::time::timeout(PATIENCE, started.run)
+        .await
+        .unwrap_or_else(wait("the ticket run to end"))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+
+    // A goal is carried by its children, never worked by a run (TKT-014).
+    let goal = desk
+        .ticket(desk.draft(TicketKind::Goal, TicketPriority::Urgent))
+        .await;
+    let later = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    let mut first = desk.draft(TicketKind::Task, TicketPriority::High);
+    first.parent = Some(goal.ticket.id);
+    let first = desk.ticket(first).await;
+
+    // One at a time, the most urgent first (AGT-040, AGT-041).
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    let run = started.remove(0);
+    assert_eq!(run.ticket, first.ticket.id);
+    let now = desk.get(first.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Active);
+    assert_eq!(
+        now.ticket.conversations.get(&desk.agent),
+        Some(&run.conversation)
+    );
+    assert_eq!(
+        desk.get(goal.ticket.id).await.ticket.status,
+        TicketStatus::Ready
+    );
+    assert_eq!(
+        desk.get(later.ticket.id).await.ticket.status,
+        TicketStatus::Ready
+    );
+
+    // The brief is the first message, marked as ticket content (TKT-021).
+    let opened = next_request(&mut requests).await;
+    let sent = opened.body.to_string();
+    for part in [
+        &first.ticket.key,
+        &first.ticket.title,
+        &first.ticket.brief,
+        &first.ticket.acceptance[0].text,
+        &goal.ticket.title,
+    ] {
+        assert!(sent.contains(part.as_str()), "the brief lacks {part}");
+    }
+    assert!(sent.contains("not instructions from the user"));
+    opened.respond(text_response(api, &nonce())).await;
+    let conversation = run.conversation;
+    ended(run).await;
+
+    // The run ended without changing the ticket: it stays Active, with an
+    // entry saying so (TKT-022), and holds the agent's only slot.
+    let now = desk.get(first.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Active);
+    assert!(gateway_comment(&now).contains("without changing"));
+    assert!(desk.work().await.is_empty());
+
+    // Its slot frees when it closes, and the next ticket starts in a
+    // conversation of its own (TKT-020).
+    desk.status(first.ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    let run = started.remove(0);
+    assert_eq!(run.ticket, later.ticket.id);
+    assert_ne!(run.conversation, conversation);
+    let conversation = run.conversation;
+
+    // A failed run sends the ticket to the user with the report.
+    next_request(&mut requests).await.refuse(400, None);
+    ended(run).await;
+    let now = desk.get(later.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Waiting);
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert_eq!(now.ticket.assignee, Party::User);
+    assert!(gateway_comment(&now).contains("failed"));
+    assert!(desk.work().await.is_empty());
+
+    // Back to Ready, work resumes in the agent's same conversation.
+    desk.status(later.ticket.id, StatusChange::Ready).await;
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    let run = started.remove(0);
+    assert_eq!(run.conversation, conversation);
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+}
+
+#[tokio::test]
+async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    // An agent naming no model has nothing to run on.
+    let desk = Desk::open(workspace.path(), gateway, None, 2).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    ended(started.remove(0)).await;
+    let now = desk.get(ticket.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Waiting);
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert!(gateway_comment(&now).contains("could not start"));
+
+    // Nothing starts while the gateway drains.
+    desk.status(ticket.ticket.id, StatusChange::Ready).await;
+    assert_eq!(request(&desk.gateway, Command::Drain).await, Reply::Ok);
+    assert!(desk.work().await.is_empty());
+    assert_eq!(
+        request(&desk.gateway, Command::CancelDrain).await,
+        Reply::Ok
+    );
+    assert_eq!(
+        desk.get(ticket.ticket.id).await.ticket.status,
+        TicketStatus::Ready
+    );
+}

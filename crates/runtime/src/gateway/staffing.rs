@@ -337,71 +337,9 @@ impl Gateway {
         agent: String,
         title: String,
     ) -> Result<Reply> {
-        check(
-            !title.trim().is_empty() && title.len() <= 512,
-            GatewayError::Invalid("thread title must be 1–512 bytes"),
-        )?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
-        let staffing = store
-            .state
-            .staffing
-            .iter()
-            .find(|s| s.project == project && s.agent == agent)
-            .cloned()
-            .ok_or(GatewayError::Denied(
-                "this agent is not staffed on that project",
-            ))?;
-        let definition: Agent = crate::agents::find(&agents, &agent)?;
-        check(
-            !definition.definition.disabled,
-            GatewayError::Denied("this agent is disabled"),
-        )?;
-        // Operate and Manage have no mode yet; conversations still run by
-        // mode until functions replace modes (AGT-080).
-        let mode = definition
-            .definition
-            .function
-            .mode()
-            .ok_or(GatewayError::Invalid(
-                "conversations with Operate and Manage agents are not available yet",
-            ))?;
-        // The models the definition names, each listed by exactly one fresh
-        // catalog; one that is not is refused rather than replaced.
-        let model = definition
-            .definition
-            .model
-            .as_ref()
-            .map(|m| {
-                resolve(
-                    &store.state.catalogs,
-                    &store.state.settings.providers,
-                    super::now(),
-                    m,
-                )
-            })
-            .transpose()?;
-        let helpers = definition
-            .definition
-            .helper_models
-            .iter()
-            .map(|m| {
-                resolve(
-                    &store.state.catalogs,
-                    &store.state.settings.providers,
-                    super::now(),
-                    m,
-                )
-            })
-            .collect::<Result<std::collections::BTreeSet<_>>>()?;
-        let mut thread = Thread::new(title, mode);
-        thread.project = Some(project);
-        thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
-        thread.grant.models = helpers.clone();
-        thread.grant.models.extend(model.clone());
-        thread.subagent_models = helpers;
-        thread.model = model;
-        apply(&mut thread, &staffing, &definition.ceiling());
+        let thread = agent_thread(&store.state, &agents, project, &agent, title)?;
         store.state.threads.push(thread.clone());
         store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
         Ok(Reply::Thread(Box::new(thread)))
@@ -573,6 +511,66 @@ impl Gateway {
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
     }
+}
+
+/// A new conversation of `agent` on `project`, not yet stored: staffed
+/// there, enabled, with its models and its staffing's authority.
+pub(super) fn agent_thread(
+    state: &Snapshot,
+    agents: &std::path::Path,
+    project: Id,
+    agent: &str,
+    title: String,
+) -> Result<Thread> {
+    check(
+        !title.trim().is_empty() && title.len() <= 512,
+        GatewayError::Invalid("thread title must be 1–512 bytes"),
+    )?;
+    let staffing = state
+        .staffing
+        .iter()
+        .find(|s| s.project == project && s.agent == agent)
+        .cloned()
+        .ok_or(GatewayError::Denied(
+            "this agent is not staffed on that project",
+        ))?;
+    let definition: Agent = crate::agents::find(agents, agent)?;
+    check(
+        !definition.definition.disabled,
+        GatewayError::Denied("this agent is disabled"),
+    )?;
+    // Operate and Manage have no mode yet; conversations still run by
+    // mode until functions replace modes (AGT-080).
+    let mode = definition
+        .definition
+        .function
+        .mode()
+        .ok_or(GatewayError::Invalid(
+            "conversations with Operate and Manage agents are not available yet",
+        ))?;
+    // The models the definition names, each listed by exactly one fresh
+    // catalog; one that is not is refused rather than replaced.
+    let model = definition
+        .definition
+        .model
+        .as_ref()
+        .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
+        .transpose()?;
+    let helpers = definition
+        .definition
+        .helper_models
+        .iter()
+        .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let mut thread = Thread::new(title, mode);
+    thread.project = Some(project);
+    thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+    thread.grant.models = helpers.clone();
+    thread.grant.models.extend(model.clone());
+    thread.subagent_models = helpers;
+    thread.model = model;
+    apply(&mut thread, &staffing, &definition.ceiling());
+    Ok(thread)
 }
 
 #[cfg(test)]

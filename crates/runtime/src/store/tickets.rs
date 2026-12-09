@@ -182,6 +182,22 @@ impl Store {
         Ok(None)
     }
 
+    /// The agents assigned an open ticket that is Ready (AGT-041).
+    pub fn agents_holding_ready_tickets(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
+        let mut agents = std::collections::BTreeSet::new();
+        for summary in summaries(&mut stmt, [])? {
+            if summary.status == a206_core::tickets::TicketStatus::Ready
+                && let Party::Agent(agent) = summary.assignee
+            {
+                agents.insert(agent);
+            }
+        }
+        Ok(agents.into_iter().collect())
+    }
+
     pub fn open_tickets_of(&self, party: &Party) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
