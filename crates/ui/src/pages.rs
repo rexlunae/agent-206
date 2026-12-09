@@ -382,7 +382,7 @@ pub(crate) fn GatewayContent() -> Element {
                     "The separate vault broker holds API keys and performs authenticated provider requests, so the gateway never sees them. Create, unlock and pair it, and enroll two-factor authentication, from Security or with `agent206 vault`; add credentials with `agent206 vault add`. A running gateway is not proof that the vault is set up."
                 }
             } }
-            CardFooter { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
+            CardFooter { Button { id: "gateway-open-security", variant: ButtonVariant::Secondary, onclick: move |_| {
                 if let Some(overlays) = overlays {
                     overlays.open_settings(crate::overlays::SettingsSection::Security);
                 } else {

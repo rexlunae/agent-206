@@ -1,81 +1,143 @@
-//! The Settings area: its pages listed in a pane beside the one that is
-//! open, the way the Chat area lists conversations.
-use crate::{PageFrame, State, route::Route};
+//! Tabbed Settings modal dialog: keeps application and gateway configuration
+//! over the active workspace without leaving the user's conversation or page.
+use crate::{
+    State,
+    error::ErrorNotice,
+    overlays::{Overlays, SettingsSection},
+    tasks::Task,
+};
 use fc_dioxus::prelude::*;
 
-/// A titled group of settings pages.
-pub(crate) struct SettingsSection {
-    title: &'static str,
-    pub(crate) items: Vec<Route>,
-}
-
-/// The settings pages in their groups, as the pane, the command palette and
-/// the page checks list them. The area's own page, General, comes first in
-/// the pane and is not among them.
-pub(crate) fn sections() -> [SettingsSection; 2] {
-    use Route::*;
-    [
-        SettingsSection {
-            title: "Connections & services",
-            items: vec![Gateway {}, Providers {}, Messengers {}, Joshua {}],
-        },
-        SettingsSection {
-            title: "Permissions & security",
-            items: vec![Tools {}, Security {}],
-        },
-    ]
-}
-
-/// The Settings area's layout: the pane of settings pages, then the page.
+/// Unified tabbed Settings dialog. Stays mounted while closed so `Dialog`
+/// restores focus cleanly and reads no snapshot data until opened.
 #[component]
-pub(crate) fn SettingsArea() -> Element {
-    let shown = use_route::<Route>();
-    let link = |route: Route, label: &'static str| {
-        let current = if route == shown {
-            NavCurrent::Page
-        } else {
-            NavCurrent::No
-        };
-        rsx! { NavLink { key: "{route}", label, href: route.to_string(), current,
-            icon: rsx! { Icon { name: route.icon(), size: IconSize::Sm } },
-        } }
-    };
-    rsx! { AppColumns {
-        NavSidebar { label: name!("Settings pages"), title: rsx! { "Settings" }, collapsible: false, compact: true,
-            NavList { {link(Route::Settings {}, "General")} }
-            for section in sections() {
-                Stack { key: "{section.title}", gap: StackGap::S0,
-                    NavHeading { "{section.title}" }
-                    NavList { for route in section.items { {link(route.clone(), route.label())} } }
+pub(crate) fn SettingsDialog() -> Element {
+    let state = use_context::<State>();
+    let overlays = Overlays::listener();
+    let active = overlays.and_then(|o| o.settings());
+    let open = active.is_some();
+    let busy = open && overlays.is_some_and(|o| o.settings_busy());
+    let active_id = use_memo(move || {
+        overlays
+            .and_then(|o| o.settings())
+            .map(|s| s.id().to_owned())
+    });
+    let error = open.then(|| (state.error)()).flatten();
+    rsx! { Dialog {
+        open,
+        onclose: move |()| {
+            if let Some(overlays) = overlays {
+                overlays.close_settings();
+            }
+        },
+        size: DialogSize::Lg,
+        scrollable: true,
+        title: rsx! { "Settings" },
+        description: rsx! { "Configure connections, messengers, local models, tools, security and the gateway without leaving this page." },
+        close_label: name!("Close settings"),
+        footer: open.then(|| rsx! {
+            Button {
+                variant: ButtonVariant::Primary,
+                availability: Availability::enabled_when(!busy),
+                onclick: move |_| {
+                    if let Some(overlays) = overlays {
+                        overlays.close_settings();
+                    }
+                },
+                "Done"
+            }
+        }),
+        if let Some(section) = active {
+            Stack { class: "a206-settings-body",
+                if let Some(report) = error {
+                    ErrorNotice {
+                        report,
+                        title: "Settings change failed".to_string(),
+                        dismiss: move |()| {
+                            let mut slot = state.error;
+                            slot.set(None);
+                        },
+                    }
+                }
+                Tabs {
+                    label: name!("Settings sections"),
+                    value: ReadSignal::from(active_id),
+                    onchange: move |id: String| {
+                        if let Some(next) = SettingsSection::from_id(&id)
+                            && let Some(overlays) = overlays
+                        {
+                            overlays.open_settings(next);
+                        }
+                    },
+                    tabs: rsx! {
+                        for s in SettingsSection::ALL {
+                            Tab {
+                                key: "{s.id()}",
+                                value: s.id(),
+                                availability: Availability::enabled_when(!busy || s == section),
+                                Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S1,
+                                    Icon { name: s.icon(), size: IconSize::Sm }
+                                    "{s.label()}"
+                                }
+                            }
+                        }
+                    },
+                    TabPanel { value: SettingsSection::General.id(), GeneralContent {} }
+                    TabPanel { value: SettingsSection::Connections.id(), crate::settings::ProvidersContent {} }
+                    TabPanel { value: SettingsSection::Messengers.id(), crate::messengers::MessengersContent {} }
+                    TabPanel { value: SettingsSection::Joshua.id(), crate::joshua::JoshuaContent {} }
+                    TabPanel { value: SettingsSection::Tools.id(), crate::settings::ToolsContent {} }
+                    TabPanel { value: SettingsSection::Security.id(), crate::pages::SecurityContent {} }
+                    TabPanel { value: SettingsSection::Gateway.id(), crate::pages::GatewayContent {} }
                 }
             }
         }
-        AppMain { Outlet::<Route> {} }
     } }
 }
 
-/// General settings: what applies to this app as a whole, and the way to
-/// the pages that are not settings but are looked for here.
+/// General settings: app-wide appearance, mode prompts, guided setup and import.
 #[component]
-pub(crate) fn Settings() -> Element {
-    let state = use_context::<State>();
-    let tasks = crate::tasks::Tasks::listener();
-    rsx! { PageFrame { icon: IconName::Settings, title: "General",
-        description: "How this app looks, and setting it up.",
-        GridAuto {
-            Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
-                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                    onclick: move |_| { let mut open = state.appearance; open.set(true); },
-                    "Change appearance"
-                }
+fn GeneralContent() -> Element {
+    let overlays = Overlays::listener();
+    rsx! { GridAuto {
+        Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
+            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = overlays {
+                        overlays.open_appearance();
+                    }
+                },
+                "Change appearance"
             }
-            Shortcut { icon: IconName::Check, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
-                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::GetStarted), "Open setup" }
+        }
+        Shortcut { icon: IconName::Edit, title: "Mode prompts", note: "The system prompt each conversation mode starts from.",
+            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = overlays {
+                        overlays.open_mode_prompts();
+                    }
+                },
+                "Edit mode prompts"
             }
-            Shortcut { icon: IconName::Download, title: "Import", note: "Connections and messengers from RustyClaw, Claude Code or Codex.",
-                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                    onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import settings" }
+        }
+        Shortcut { icon: IconName::Star, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
+            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = overlays {
+                        overlays.open_task(Task::GetStarted);
+                    }
+                },
+                "Open setup"
+            }
+        }
+        Shortcut { icon: IconName::Upload, title: "Import", note: "Connections and messengers from RustyClaw, Claude Code or Codex.",
+            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                onclick: move |_| {
+                    if let Some(overlays) = overlays {
+                        overlays.open_task(Task::Import);
+                    }
+                },
+                "Import settings"
             }
         }
     } }
@@ -89,4 +151,151 @@ fn Shortcut(icon: IconName, title: &'static str, note: &'static str, children: E
         CardBody { Text { tone: TextTone::Muted, "{note}" } }
         CardFooter { {children} }
     } }
+}
+
+/// Fallback route component when a legacy settings URL is reached directly
+/// without `OverlayNavigation` intercepting it first.
+#[component]
+pub(crate) fn OpenSettings(section: SettingsSection) -> Element {
+    let overlays = Overlays::listener();
+    let navigator = use_navigator();
+    use_hook(move || {
+        if let Some(overlays) = overlays {
+            overlays.open_settings(section);
+        }
+        navigator.replace(crate::route::Route::Workspace {});
+    });
+    rsx! {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlays::{DialogBusy, Open, Overlays, SettingsSection};
+    use crate::route::tests::Live;
+
+    #[component]
+    fn Host(initial: Option<SettingsSection>, busy_initial: usize) -> Element {
+        let busy = use_context_provider(|| DialogBusy(Signal::new(busy_initial)));
+        let overlays = use_context_provider(|| {
+            Overlays::new(
+                Open {
+                    appearance: Signal::new(false),
+                    settings: Signal::new(initial),
+                    pending: Signal::new(None),
+                },
+                Signal::new(false),
+                busy,
+                Signal::new(false),
+                Signal::new(None),
+                crate::conversation::Details {
+                    open: Signal::new(None),
+                    expanded: Signal::new(false),
+                },
+            )
+        });
+        let mut busy_sig = busy.0;
+        rsx! {
+            Button { id: "open-connections", onclick: move |_| overlays.open_settings(SettingsSection::Connections), "Open connections" }
+            Button { id: "open-gateway", onclick: move |_| overlays.open_settings(SettingsSection::Gateway), "Open gateway" }
+            Button { id: "release-busy", onclick: move |_| busy_sig.set(0), "Release busy" }
+            SettingsDialog {}
+        }
+    }
+
+    #[test]
+    fn settings_dialog_stays_mounted_when_closed_and_switches_tabs_when_open() {
+        let mut page = Live::page(crate::empty_snapshot(), || {
+            rsx! { Host { initial: None, busy_initial: 0 } }
+        });
+        let closed = page.html();
+        assert!(
+            closed.contains("Settings</h2>"),
+            "dialog stays mounted while closed: {closed}"
+        );
+        assert!(
+            !closed.contains("Model providers"),
+            "closed dialog must not render section body: {closed}"
+        );
+
+        page.click_id("open-connections");
+        let conn = page.html();
+        assert!(conn.contains("Model providers"), "{conn}");
+        assert!(!conn.contains("<h1"), "dialog must not render h1: {conn}");
+
+        page.click_id("security");
+        let sec = page.html();
+        assert!(sec.contains("Encrypted vault"), "{sec}");
+        assert!(
+            !sec.contains("Model providers"),
+            "inactive tab unmounts: {sec}"
+        );
+
+        page.click_id("open-gateway");
+        let gw = page.html();
+        assert!(gw.contains("Open Security"), "{gw}");
+        page.click_id("gateway-open-security");
+        let back_to_sec = page.html();
+        assert!(back_to_sec.contains("Encrypted vault"), "{back_to_sec}");
+
+        page.click_named("Close settings");
+        let after_close = page.html();
+        assert!(after_close.contains("Settings</h2>"), "{after_close}");
+        assert!(!after_close.contains("Encrypted vault"), "{after_close}");
+    }
+
+    #[test]
+    fn settings_dialog_surfaces_gateway_errors_inside_modal() {
+        #[component]
+        fn ErrorHost() -> Element {
+            let mut state = use_context::<State>();
+            use_hook(move || {
+                state.error.set(Some(a206_core::ErrorReport::new(
+                    a206_core::ErrorKind::InvalidRequest,
+                    "Could not persist settings",
+                )));
+            });
+            rsx! { Host { initial: Some(SettingsSection::General), busy_initial: 0 } }
+        }
+        let page = Live::page(crate::empty_snapshot(), || rsx! { ErrorHost {} });
+        let html = page.html();
+        let dialog = html
+            .split("<dialog")
+            .nth(1)
+            .and_then(|rest| rest.split("</dialog>").next())
+            .expect("settings dialog markup");
+        assert!(
+            dialog.contains("Could not persist settings"),
+            "gateway error must appear inside dialog: {dialog}"
+        );
+    }
+
+    #[test]
+    fn settings_dialog_blocks_close_and_tab_switch_while_busy() {
+        let mut page = Live::page(crate::empty_snapshot(), || {
+            rsx! { Host { initial: Some(SettingsSection::Connections), busy_initial: 1 } }
+        });
+        assert!(page.html().contains("Model providers"));
+        page.click_id("security");
+        assert!(
+            page.html().contains("Model providers"),
+            "busy lock must block tab switch"
+        );
+        page.click_named("Close settings");
+        assert!(
+            page.html().contains("Model providers"),
+            "busy lock must block close"
+        );
+        page.click_id("release-busy");
+        page.click_id("security");
+        assert!(
+            page.html().contains("Encrypted vault"),
+            "tab switch works after busy release"
+        );
+        page.click_named("Close settings");
+        assert!(
+            !page.html().contains("Encrypted vault"),
+            "close works after busy release"
+        );
+    }
 }

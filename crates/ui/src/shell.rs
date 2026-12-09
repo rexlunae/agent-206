@@ -149,6 +149,29 @@ pub(crate) fn Shell() -> Element {
             overlays.close_all();
         }
     });
+    // Ensure overlays opened via history interception or deep-link replay
+    // never collide with sibling overlays.
+    use_effect(move || {
+        let settings_open = (open.settings)().is_some();
+        let appearance_open = (open.appearance)();
+        if settings_open || appearance_open {
+            if *palette.peek() {
+                palette.set(false);
+            }
+            if details.open.peek().is_some() {
+                let mut details_open = details.open;
+                details_open.set(None);
+            }
+            if *mode_prompts.peek() {
+                let mut mp = mode_prompts;
+                mp.set(false);
+            }
+            if tasks.0.peek().is_some() {
+                let mut t = tasks.0;
+                t.set(None);
+            }
+        }
+    });
     // Navigation to another route closes mode prompts (settings & appearance
     // are already closed by OverlayNavigation on route changes).
     let mut last_route = use_signal(|| route.clone());
@@ -199,6 +222,8 @@ pub(crate) fn Shell() -> Element {
             if navigable { Sidebar {} }
             if navigable { palette::CommandPalette { open: palette, route } }
             if navigable { crate::tasks::TaskDialog {} }
+            if navigable { crate::settings_hub::SettingsDialog {} }
+            if navigable { settings::ModePromptsDialog {} }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             AppMain {
                 Notices {}

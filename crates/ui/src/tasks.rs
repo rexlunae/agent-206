@@ -42,6 +42,7 @@ pub(crate) fn TaskDialog() -> Element {
     let Tasks(mut open) = use_context::<Tasks>();
     let state = use_context::<State>();
     let needs_setup = crate::use_snapshot(crate::welcome::needs_setup);
+    let overlays = crate::overlays::Overlays::listener();
     // Once per run: closing it means "not now", and the workspace's own
     // banner and the palette reach it again.
     let mut offered = use_signal(|| false);
@@ -50,7 +51,8 @@ pub(crate) fn TaskDialog() -> Element {
         let ready = (state.loaded)() && (state.connected)();
         if ready && needs_setup() && !*offered.peek() {
             offered.set(true);
-            if open.peek().is_none() {
+            let another_open = overlays.is_some_and(|o| o.any_modal_open());
+            if open.peek().is_none() && !another_open {
                 open.set(Some(Task::GetStarted));
             }
         }

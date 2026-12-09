@@ -2,22 +2,20 @@
 // Routable emits an unreachable fallback in its generated route parser.
 #![allow(unreachable_code)]
 
-use crate::pages::Gateway;
 use crate::{
     PageFrame, Shell,
     activity::Activity,
     conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
     imports::Imports,
     inbox::Inbox,
-    joshua::Joshua,
     memory::Memory,
-    messengers::Messengers,
     operations::Work,
-    pages::{Documents, Downloads, Extensions, Overview as Workspace, Projects, Security},
+    overlays::SettingsSection,
+    pages::{Documents, Downloads, Extensions, Overview as Workspace, Projects},
     running::Running,
     schedules::Schedules,
-    settings::{Appearance, Prompts, Providers, Tools},
-    settings_hub::{Settings, SettingsArea},
+    settings::{Appearance, Prompts},
+    settings_hub::OpenSettings,
     welcome::Welcome,
 };
 use fc_dioxus::prelude::*;
@@ -65,11 +63,10 @@ pub(crate) enum Route {
     #[redirect("/settings/modes", || Route::Prompts {})]
     #[route("/agents")]
     Prompts {},
-    /// A dialog over the page it was opened from, not a page of its own.
+    /// Dialog-backed legacy addresses: intercepted by `OverlayNavigation` and
+    /// also handled by fallback components if reached directly.
     #[route("/settings/appearance")]
     Appearance {},
-    /// The Settings area lists its pages beside the one that is open.
-    #[layout(SettingsArea)]
     #[route("/settings")]
     Settings {},
     #[route("/gateway")]
@@ -88,7 +85,6 @@ pub(crate) enum Route {
     Imports {},
     #[route("/welcome")]
     Welcome {},
-    #[end_layout]
     #[route("/:..segments")]
     NotFound { segments: Vec<String> },
 }
@@ -169,30 +165,17 @@ impl Route {
             _ => NavCurrent::No,
         }
     }
-    /// Every page: the sidebar's, then Settings from its footer, then the
-    /// pages of the Settings area.
+    /// Every workspace page listed in navigation. Modal dialogs (Settings,
+    /// Appearance, Get started, Import) are excluded.
     pub(crate) fn pages() -> impl Iterator<Item = Self> {
         Self::navigation()
             .into_iter()
             .flat_map(|section| section.items)
-            .chain([Self::Settings {}])
-            .chain(
-                crate::settings_hub::sections()
-                    .into_iter()
-                    .flat_map(|section| section.items),
-            )
     }
-    /// Whether this page is shown beside a list of its own: the
-    /// conversations of the Chat area or the pages of the Settings area.
+    /// Whether this page is shown beside a list of its own: the conversations
+    /// of the Chat area.
     pub(crate) fn brings_a_list(&self) -> bool {
-        matches!(self, Self::Conversations {} | Self::Chat { .. }) || self.is_settings()
-    }
-    /// Whether this page is part of the Settings area.
-    pub(crate) fn is_settings(&self) -> bool {
-        *self == Self::Settings {}
-            || crate::settings_hub::sections()
-                .into_iter()
-                .any(|section| section.items.contains(self))
+        matches!(self, Self::Conversations {} | Self::Chat { .. })
     }
     pub(crate) fn label(&self) -> &'static str {
         match self {
@@ -283,6 +266,35 @@ impl std::str::FromStr for Columns {
 }
 
 #[component]
+fn Settings() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::General } }
+}
+#[component]
+fn Gateway() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Gateway } }
+}
+#[component]
+fn Providers() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Connections } }
+}
+#[component]
+fn Messengers() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Messengers } }
+}
+#[component]
+fn Joshua() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Joshua } }
+}
+#[component]
+fn Tools() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Tools } }
+}
+#[component]
+fn Security() -> Element {
+    rsx! { OpenSettings { section: SettingsSection::Security } }
+}
+
+#[component]
 fn NotFound(segments: Vec<String>) -> Element {
     rsx! {
         PageFrame { icon: IconName::Help, title: "Page not found", description: "This address does not point to an Agent 206 page.",
@@ -301,27 +313,53 @@ pub(crate) mod tests {
     const SETTINGS_PANE: &str = "aria-label=\"Settings pages\"";
 
     #[test]
-    fn settings_pages_exclude_the_appearance_dialog_and_cover_every_section() {
-        let pages: Vec<Route> = Route::pages().collect();
-        // Appearance is a dialog over the page it was opened from, so it is
-        // never a page of its own, in Settings or anywhere else.
-        assert!(
-            !pages.contains(&Route::Appearance {}),
-            "Appearance must not be a page: {pages:?}"
-        );
-        assert!(!Route::Appearance {}.is_settings());
-        for section in crate::settings_hub::sections() {
-            for route in section.items {
-                assert!(pages.contains(&route), "{route} is not a page");
-                assert!(route.is_settings(), "{route} is not settings");
-            }
+    fn legacy_settings_urls_open_settings_dialog_over_workspace() {
+        for (path, expected) in [
+            ("/connections", "Model providers"),
+            ("/settings/security", "Encrypted vault"),
+            ("/gateway", "Connection details"),
+        ] {
+            let mut app = Live::app(path, set_up());
+            app.settle();
+            let html = app.html();
+            assert!(
+                html.contains(">Home</h1>"),
+                "{path} should render over Home: {html}"
+            );
+            assert!(
+                html.contains("Settings</h2>") && html.contains(expected),
+                "{path} should open Settings dialog with {expected}: {html}"
+            );
         }
-        assert!(Route::Settings {}.is_settings());
-        // Gateway is a page of the Settings area, wherever it is opened from.
-        assert!(pages.contains(&Route::Gateway {}));
-        assert!(Route::Gateway {}.is_settings());
-        assert!(Route::Gateway {}.brings_a_list());
-        assert!(!Route::Workspace {}.is_settings());
+    }
+
+    #[test]
+    fn pages_list_only_workspace_pages_not_modal_settings() {
+        let pages: Vec<Route> = Route::pages().collect();
+        let nav: Vec<Route> = Route::navigation()
+            .into_iter()
+            .flat_map(|section| section.items)
+            .collect();
+        assert_eq!(pages, nav);
+        for modal in [
+            Route::Settings {},
+            Route::Providers {},
+            Route::Messengers {},
+            Route::Joshua {},
+            Route::Tools {},
+            Route::Security {},
+            Route::Gateway {},
+            Route::Appearance {},
+            Route::Welcome {},
+            Route::Imports {},
+        ] {
+            assert!(
+                !pages.contains(&modal),
+                "{modal} is a dialog and must not be in Route::pages(): {pages:?}"
+            );
+            assert!(!modal.brings_a_list(), "{modal} must not bring a list");
+        }
+        assert!(Route::Conversations {}.brings_a_list());
     }
 
     #[test]
@@ -661,17 +699,14 @@ pub(crate) mod tests {
         let chat = format!("/conversations/{}", thread.id);
         let mut snapshot = crate::empty_snapshot();
         snapshot.threads = vec![thread];
-        // Chat and Settings bring a list of their own, which is then the
-        // only wide column on the left.
+        // Chat brings a conversation list of its own, which is then the only
+        // wide column on the left.
         for (path, wide) in [
             ("/", true),
             ("/projects", true),
             ("/agents", true),
             ("/conversations", false),
             (chat.as_str(), false),
-            ("/settings", false),
-            ("/settings/tools", false),
-            ("/gateway", false),
         ] {
             let html = app_showing(path, snapshot.clone());
             assert_eq!(menu_is_wide(&html), wide, "{path}");
@@ -685,8 +720,12 @@ pub(crate) mod tests {
         assert!(!menu_is_wide(&app.html()));
         app.click_named("Navigation sidebar");
         assert!(menu_is_wide(&app.html()), "the menu opens beside the list");
+        // Opening Settings keeps the active Chat page and its sidebar width.
         app.go(Route::Settings {});
-        assert!(menu_is_wide(&app.html()), "Settings is beside a list too");
+        assert!(
+            menu_is_wide(&app.html()),
+            "Settings overlay keeps Chat's menu width"
+        );
         app.go(Route::Workspace {});
         assert!(!menu_is_wide(&app.html()), "Home's menu is as it was left");
         app.go(Route::Conversations {});
@@ -713,14 +752,11 @@ pub(crate) mod tests {
         assert!(offline.contains("fc-badge--warning"), "{offline}");
         assert!(offline.contains("Gateway offline"), "{offline}");
         // The rail has no room for the words: the dot keeps its color, and
-        // the link keeps its name.
-        let rail = sidebar(&app_showing("/settings", crate::empty_snapshot()));
+        // the control keeps its accessible name.
+        let rail = sidebar(&app_showing("/conversations", crate::empty_snapshot()));
         assert!(rail.contains("fc-badge--success"), "{rail}");
         assert!(rail.contains("aria-label=\"Gateway connected\""), "{rail}");
         assert!(!rail.contains(">Gateway connected<"), "{rail}");
-        // On the gateway's own page the link is the current one.
-        let own = sidebar(&app_showing("/gateway", crate::empty_snapshot()));
-        assert!(own.contains("aria-current=\"page\""), "{own}");
     }
 
     #[test]
@@ -775,8 +811,8 @@ pub(crate) mod tests {
             &chat,
             &split,
             "/projects",
-            "/settings",
-            "/gateway",
+            "/agents",
+            "/extensions",
         ] {
             let html = app_showing(path, snapshot.clone());
             assert_eq!(
@@ -831,12 +867,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn import_opens_its_steps_in_a_dialog_over_connections() {
+    fn import_opens_its_steps_in_a_dialog_over_home() {
         let mut app = Live::app("/settings/import", crate::empty_snapshot());
         app.settle();
         let html = app.html();
-        assert!(html.contains(">Connections</h1>"), "{html}");
-        assert!(html.contains("Import…"), "{html}");
+        assert!(html.contains(">Home</h1>"), "{html}");
         assert!(html.contains("aria-label=\"Import steps\""), "{html}");
         assert!(html.contains("Choose what to add"), "{html}");
         assert!(html.contains("Preview import"), "{html}");
@@ -930,7 +965,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pages_have_a_header_without_back_or_forward_buttons() {
-        for path in ["/", "/connections", "/security", "/joshua"] {
+        for path in ["/", "/projects", "/agents", "/extensions"] {
             let mut app = Live::app(path, set_up());
             app.settle();
             let html = app.html();
@@ -945,13 +980,10 @@ pub(crate) mod tests {
 
     #[test]
     fn shared_router_renders_initial_page_and_back_forward_history() {
-        let (mut dom, history) = app_at("/connections");
+        let (mut dom, history) = app_at("/agents");
         let initial = dioxus_ssr::render(&dom);
-        assert!(initial.contains(">Connections</h1>"));
-        // The pane marks the page; the sidebar marks the area it is part of.
-        assert!(initial.contains(SETTINGS_PANE));
-        assert!(initial.contains("href=\"/connections\" aria-current=\"page\""));
-        assert!(initial.contains("href=\"/settings\" aria-current=\"true\""));
+        assert!(initial.contains(">Agents</h1>"));
+        assert!(!initial.contains(SETTINGS_PANE));
         let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
         dom.in_scope(ScopeId::ROOT, || {
             router.push(Route::Projects {});
@@ -961,13 +993,23 @@ pub(crate) mod tests {
         assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_back());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
-        assert_eq!(history.current_route(), "/connections");
-        assert!(dioxus_ssr::render(&dom).contains(">Connections</h1>"));
+        assert_eq!(history.current_route(), "/agents");
+        assert!(dioxus_ssr::render(&dom).contains(">Agents</h1>"));
         dom.in_scope(ScopeId::ROOT, || router.go_forward());
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
         assert_eq!(history.current_route(), "/projects");
         assert!(dioxus_ssr::render(&dom).contains(">Projects</h1>"));
-        // The shell remains mounted: existing navigation history survives another page.
+        // Opening Settings or Appearance overlays preserves current route & history.
+        dom.in_scope(ScopeId::ROOT, || {
+            router.push(Route::Providers {});
+        });
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        let settings_html = dioxus_ssr::render(&dom);
+        assert!(
+            settings_html.contains("Settings</h2>") && settings_html.contains("Model providers")
+        );
+        assert!(settings_html.contains(">Projects</h1>"));
+        assert_eq!(history.current_route(), "/projects");
         dom.in_scope(ScopeId::ROOT, || {
             router.push(Route::Appearance {});
         });
@@ -980,88 +1022,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_settings_area_lists_its_pages_beside_the_one_open() {
-        let (mut dom, history) = app_at("/settings");
-        let html = dioxus_ssr::render(&dom);
-        assert!(html.contains(">General</h1>"));
-        let pane = html
-            .split(SETTINGS_PANE)
-            .nth(1)
-            .unwrap()
-            .split("</aside>")
-            .next()
-            .unwrap();
-        for title in ["Connections & services", "Permissions & security"] {
+    fn settings_dialog_lists_all_sections_and_never_uses_settings_pane() {
+        let mut app = Live::app("/settings", set_up());
+        app.settle();
+        let html = app.html();
+        assert!(html.contains(">Home</h1>"), "{html}");
+        assert!(!html.contains(SETTINGS_PANE), "{html}");
+        assert!(html.contains("Settings</h2>"), "{html}");
+        assert!(html.contains("aria-label=\"Settings sections\""), "{html}");
+        for section in SettingsSection::ALL {
             assert!(
-                pane.replace("&amp;", "&")
+                html.replace("&amp;", "&")
                     .replace("&#38;", "&")
-                    .contains(title),
-                "missing section {title}"
+                    .contains(section.label()),
+                "missing tab {}",
+                section.label()
             );
         }
-        // The sidebar offers Settings and the gateway's status, not the pages.
-        let sidebar = html
-            .split("aria-label=\"Workspace navigation\"")
-            .nth(1)
-            .unwrap()
-            .split("</nav>")
-            .next()
-            .unwrap();
-        assert_eq!(sidebar.matches("href=\"/settings\"").count(), 1);
-        assert_eq!(sidebar.matches("href=\"/gateway\"").count(), 1);
-        assert!(pane.contains("href=\"/settings\" aria-current=\"page\""));
-        for path in [
-            "/connections",
-            "/messengers",
-            "/joshua",
-            "/settings/tools",
-            "/settings/security",
-        ] {
-            assert!(
-                pane.contains(&format!("href=\"{path}\"")),
-                "the pane does not list {path}"
-            );
-            assert!(
-                !sidebar.contains(&format!("href=\"{path}\"")),
-                "sidebar still contains {path}"
-            );
-            assert!(path.parse::<Route>().unwrap().is_settings());
-        }
-        // Appearance opens as a dialog from General, never as a page.
+        // Appearance, Mode prompts, Get started and Import open as dialogs from General.
         assert!(!html.contains("href=\"/settings/appearance\""));
-        assert!(html.contains("aria-haspopup=\"dialog\""));
-        let router = dom.in_scope(ScopeId::ROOT, || dioxus::router::root_router().unwrap());
-        dom.in_scope(ScopeId::ROOT, || {
-            router.push(Route::Security {});
-        });
-        dom.render_immediate(&mut dioxus::core::NoOpMutations);
-        let child = dioxus_ssr::render(&dom);
-        assert!(child.contains(">Security</h1>") && child.contains(SETTINGS_PANE));
-        assert!(child.contains("href=\"/settings/security\" aria-current=\"page\""));
-        assert!(child.contains("href=\"/settings\" aria-current=\"true\""));
-        assert_eq!(
-            child.matches("<header class=\"fc-page__header").count(),
-            1,
-            "{child}"
-        );
-        dom.in_scope(ScopeId::ROOT, || router.go_back());
-        dom.render_immediate(&mut dioxus::core::NoOpMutations);
-        assert_eq!(history.current_route(), "/settings");
-        assert!(dioxus_ssr::render(&dom).contains(">General</h1>"));
-        // Gateway opens inside the area, beside its pane, like the others.
-        dom.in_scope(ScopeId::ROOT, || {
-            router.push(Route::Gateway {});
-        });
-        dom.render_immediate(&mut dioxus::core::NoOpMutations);
-        let gateway = dioxus_ssr::render(&dom);
-        assert!(gateway.contains(">Gateway</h1>") && gateway.contains(SETTINGS_PANE));
-        assert!(gateway.contains("href=\"/gateway\" aria-current=\"page\""));
-        // Leaving the area leaves its pane behind.
-        dom.in_scope(ScopeId::ROOT, || {
-            router.push(Route::Projects {});
-        });
-        dom.render_immediate(&mut dioxus::core::NoOpMutations);
-        assert!(!dioxus_ssr::render(&dom).contains(SETTINGS_PANE));
+        assert!(html.contains("Change appearance"));
+        assert!(html.contains("Edit mode prompts"));
+        app.go(Route::Security {});
+        let sec = app.html();
+        assert!(sec.contains("Encrypted vault") && !sec.contains(SETTINGS_PANE));
+        assert_eq!(sec.matches("<h1").count(), 1, "{sec}");
+        app.go(Route::Gateway {});
+        let gw = app.html();
+        assert!(gw.contains("Connection details") && !gw.contains(SETTINGS_PANE));
+        // Navigating to a workspace page closes the dialog.
+        app.go(Route::Projects {});
+        let proj = app.html();
+        assert!(proj.contains(">Projects</h1>") && !proj.contains("Connection details"));
     }
 
     #[test]

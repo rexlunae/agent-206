@@ -129,7 +129,6 @@ pub(super) fn VaultPanel(
     crate::overlays::DialogBusy::use_guard(
         in_dialog
             || flow != Flow::Idle
-            || (panel.busy)()
             || (panel.key_editor)()
             || panel.destination_editor.read().is_some()
             || panel.policy_editor.read().is_some()

@@ -100,7 +100,7 @@ pub(super) fn Sidebar() -> Element {
         NavFooter {
             NavLink { label: Route::Settings {}.label(), href: Route::Settings {}.to_string(),
                 icon: rsx! { Icon { name: Route::Settings {}.icon(), size: IconSize::Sm } },
-                current: if route == (Route::Settings {}) { NavCurrent::Page } else if route.is_settings() { NavCurrent::Section } else { NavCurrent::No }
+                current: NavCurrent::No
             }
         }
         GatewayStatus { connected, current: on_gateway }

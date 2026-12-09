@@ -3,8 +3,8 @@ html, body, #main { margin: 0; min-block-size: 100%; }
 body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--fc-color-bg-canvas); }
 .a206-page h2 { font-size: 1.2rem; font-weight: 550; letter-spacing: -.025em; color: var(--fc-color-accent-text); }
 .a206-page .fc-card h2 { color: inherit; }
-.a206-page .fc-card--feature { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); --fc-content-fg: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
-.a206-page .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
+.a206-page .fc-card--feature, .a206-settings-body .fc-card--feature { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); --fc-content-fg: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
+.a206-page .fc-card--feature h2, .a206-settings-body .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-field-controls { display: flex; gap: var(--fc-space-3); align-items: center; flex-wrap: wrap; }
 .a206-field-controls > .fc-input { flex: 1 1 14rem; inline-size: auto; min-inline-size: 0; }
 .a206-field-controls > .fc-btn { flex: none; }

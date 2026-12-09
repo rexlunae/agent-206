@@ -355,9 +355,17 @@ fn go() -> Vec<Item> {
         Command::Run(Action::Open(Route::Settings {})),
         None,
     )];
-    for section in crate::settings_hub::sections() {
+    for section in [
+        vec![
+            Route::Gateway {},
+            Route::Providers {},
+            Route::Messengers {},
+            Route::Joshua {},
+        ],
+        vec![Route::Tools {}, Route::Security {}],
+    ] {
         settings.push(Item::Separator);
-        settings.extend(section.items.into_iter().map(|route| open(route, None)));
+        settings.extend(section.into_iter().map(|route| open(route, None)));
     }
     items.push(Item::Submenu(menu("Settings", settings)));
     items
