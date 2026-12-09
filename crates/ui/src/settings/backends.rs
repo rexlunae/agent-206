@@ -73,7 +73,7 @@ fn BackendEditor(kind: CodingBackend, initial: Option<BackendConfig>) -> Element
             Button { variant: ButtonVariant::Primary, onclick: move |_| {
                 state.save_settings(|settings| {
                 settings.backends.retain(|b| b.kind != kind);
-                settings.backends.push(BackendConfig { kind, executable: executable(), runtime_root: root(), adapter_script: (kind == CodingBackend::ClaudeAgent).then(&*script), program_directories: programs() });
+                settings.backends.push(BackendConfig { kind, executable: executable(), runtime_root: root(), adapter_script: (kind == CodingBackend::ClaudeAgent).then(&*script), program_directories: programs(), agent: None });
                 });
             }, if enabled { "Save runtime" } else { "Configure runtime" } }
             if enabled { Button { variant: ButtonVariant::Ghost, onclick: move |_| { state.save_settings(|settings| { settings.backends.retain(|b| b.kind != kind); }); }, "Disconnect runtime" } }
@@ -98,6 +98,7 @@ mod tests {
             runtime_root: "/opt/codex-runtime".into(),
             adapter_script: None,
             program_directories,
+            agent: None,
         };
         let unloaded = backend_editor_key(CodingBackend::Codex, None);
         let enabled = codex(true);

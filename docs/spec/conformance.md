@@ -22,14 +22,14 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 5 | 13 | 21 | 4 |
+| Agents | 7 | 12 | 20 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
 | Authority | 14 | 8 | 17 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 24 | 8 | 5 | 0 |
+| Integrations | 27 | 9 | 5 | 0 |
 
 ## Restructuring
 
@@ -72,14 +72,14 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| AGT-001 | Partial | Profiles are protected TOML in `agent-profiles/`; the directory and type are profiles, not agents |
-| AGT-002 | Partial | Has name, description, mode, model, connection, capabilities, instructions; lacks role, personality, routes, reviewers, skills, max_active, accepts_from, avatar, helper models |
-| AGT-003 | Conforms | Unusable profile files are listed with their reasons |
-| AGT-004 | Conforms | No shipped profiles; models typed by the user |
-| AGT-005 | Partial | GUI create/edit with digest-guarded updates; no CLI editing, no disable or delete with open-ticket checks |
+| AGT-001 | Conforms | Agents are protected TOML in `agents/<id>.toml` (`crates/runtime/src/agents.rs`), written only by typed gateway commands; profiles stay in `agent-profiles/` until migration (AGT-080) |
+| AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
+| AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
+| AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
 | AGT-007 | Missing | |
-| AGT-010 | Partial | Mode prompts are editable with shipped defaults; Manage and Operate do not exist, so non-coding work has no fitting ceiling (Research cannot write or use credentials; Code adds commands and git) |
+| AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
 | AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
@@ -87,9 +87,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Missing | Grants and tool permissions are per conversation (`Thread::grant`, `Thread::tool_permissions`) |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); runs do not use them yet, since conversations are not attached to agents, and the daily budget is not enforced |
 | AGT-031 | Missing | |
-| AGT-032 | Conflicts | The project manager is a conversation in Chat mode, not an agent |
+| AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Missing | |
 | AGT-040 | Missing | |
 | AGT-041 | Partial | Work items start on an explicit user "Start", not automatically |
@@ -248,6 +248,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-010 | Partial | Backend chosen per conversation, not per agent |
 | INT-011, INT-012 | Conforms | Not tested against real vendor runtimes |
 | INT-013 | Missing | |
+| INT-014 – INT-016 | Conforms | Mock agent in the real sandbox; not tested with vendor releases or real sign-ins |
+| INT-017 | Partial | Text only, final reply; no streaming, tool activity or approvals |
 | INT-020 – INT-023 | Conforms | |
 | INT-030 | Conforms | |
 | INT-031 | Missing | |

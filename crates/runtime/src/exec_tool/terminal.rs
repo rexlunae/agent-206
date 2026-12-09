@@ -16,13 +16,13 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// A new terminal pair before the command starts.
-pub(super) struct Pair {
-    pub(super) controller: Controller,
+pub(crate) struct Pair {
+    pub(crate) controller: Controller,
     /// The command's side; the gateway's copies are dropped once it starts,
     /// so the controller sees the end when the command's last copy closes.
-    pub(super) device: OwnedFd,
+    pub(crate) device: OwnedFd,
     /// The device's path, for the macOS sandbox policy.
-    pub(super) path: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 /// Why a terminal could not be prepared.
@@ -37,7 +37,7 @@ pub enum TerminalError {
 }
 
 impl Pair {
-    pub(super) fn open(size: super::Size) -> Result<Self, TerminalError> {
+    pub(crate) fn open(size: super::Size) -> Result<Self, TerminalError> {
         use rustix::{fs::OFlags, pty::OpenptFlags};
         let open = |errno: rustix::io::Errno| TerminalError::Open(errno.into());
         // Close-on-exec from the start where the platform allows, so no
@@ -77,7 +77,7 @@ impl Pair {
 /// The gateway's side of a session's terminal: reading gives the command's
 /// output, writing gives it keystrokes. Clones share the one descriptor.
 #[derive(Clone)]
-pub(super) struct Controller(Arc<async_io::Async<std::fs::File>>);
+pub(crate) struct Controller(Arc<async_io::Async<std::fs::File>>);
 
 impl Controller {
     /// Give the terminal a new window size; its foreground process group

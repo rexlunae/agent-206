@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+pub mod agents;
 pub mod audit;
 pub mod doctor;
 pub mod error;
@@ -18,6 +19,7 @@ pub mod ssh_host;
 pub mod teams;
 pub mod tools;
 pub mod web_search;
+pub use agents::{Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, Staffing};
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
@@ -200,8 +202,10 @@ pub struct ModelKey {
     pub model: String,
 }
 
+pub mod acp_agents;
 pub mod messengers;
 pub mod providers;
+pub use acp_agents::{ACP_AGENT_PRESETS, AcpAgent, AcpAgentError, AcpAgentPreset};
 pub use messengers::{
     ChatBinding, MessengerConfig, MessengerKind, MessengerState, MessengerStatus, RefusedChat,
     WebhookFormat,
@@ -221,14 +225,18 @@ pub enum CodingBackend {
     Native,
     Codex,
     ClaudeAgent,
+    /// An ACP agent the user installed and signed in to themselves; which
+    /// one is the thread's `acp_agent`.
+    Acp,
 }
 impl CodingBackend {
-    pub const ALL: [Self; 3] = [Self::Native, Self::Codex, Self::ClaudeAgent];
+    pub const ALL: [Self; 4] = [Self::Native, Self::Codex, Self::ClaudeAgent, Self::Acp];
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Agent 206",
             Self::Codex => "Codex",
             Self::ClaudeAgent => "Claude Agent",
+            Self::Acp => "ACP agent",
         }
     }
     /// What the user can grant a conversation on this backend, in display
@@ -246,7 +254,11 @@ impl CodingBackend {
                 GitWrite,
                 Network,
             ],
-            Self::Codex | Self::ClaudeAgent => &[ReadWorkspace, WriteWorkspace, Execute],
+            // An ACP agent reaches only its vendor's hosts, through a
+            // tunnel proxy, whatever it is granted.
+            Self::Codex | Self::ClaudeAgent | Self::Acp => {
+                &[ReadWorkspace, WriteWorkspace, Execute]
+            }
         }
     }
 }
@@ -263,6 +275,19 @@ pub struct BackendConfig {
     /// executable, when its thread is granted Execute. Off unless chosen.
     #[serde(default)]
     pub program_directories: bool,
+    /// The ACP agent this configuration launches; set exactly when `kind`
+    /// is [`CodingBackend::Acp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AcpAgent>,
+}
+impl BackendConfig {
+    /// Whether this is the configuration a thread on `backend` (and, for
+    /// ACP, on agent `agent`) runs with.
+    pub fn serves(&self, backend: CodingBackend, agent: Option<&str>) -> bool {
+        self.kind == backend
+            && (backend != CodingBackend::Acp
+                || self.agent.as_ref().map(|a| a.id.as_str()) == agent)
+    }
 }
 
 /// Configured accounts are separate from bundled connector identities.
@@ -779,6 +804,9 @@ pub struct Thread {
     pub effort: Option<String>,
     #[serde(default)]
     pub backend: CodingBackend,
+    /// The configured ACP agent a thread on [`CodingBackend::Acp`] runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
     #[serde(default)]
     pub backend_activity: Option<String>,
     /// Why the most recent run failed, cleared when a new run starts.
@@ -906,6 +934,7 @@ impl Thread {
             usage_total: UsageTotal::started(),
             effort: None,
             backend: CodingBackend::Native,
+            acp_agent: None,
             backend_activity: None,
             error: None,
             tool_permissions: BTreeMap::new(),
@@ -1094,6 +1123,9 @@ pub struct Snapshot {
     /// Work assigned to profiles or teams.
     #[serde(default)]
     pub work_items: Vec<WorkItem>,
+    /// Agents staffed on projects (AGT-030).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staffing: Vec<Staffing>,
 }
 impl Snapshot {
     /// The conversation with this id.
@@ -1284,6 +1316,12 @@ pub enum Command {
     SetBackend {
         thread: Id,
         backend: CodingBackend,
+        capabilities: BTreeSet<Capability>,
+    },
+    /// Run a thread on a configured ACP agent, with these grants.
+    SetAcpAgent {
+        thread: Id,
+        agent: String,
         capabilities: BTreeSet<Capability>,
     },
     StartJoshua {
@@ -1553,6 +1591,40 @@ pub enum Command {
     AgentProfiles,
     /// The agent teams in the gateway's team directory.
     AgentTeams,
+    /// The agents in the gateway's `agents` directory, summarized, with the
+    /// files that could not be used (AGT-003).
+    Agents,
+    /// One agent's full definition and digest.
+    Agent {
+        id: String,
+    },
+    /// Create or update an agent file. `expected_digest` is absent only for a
+    /// new agent and names the version the user opened otherwise; a stale
+    /// one fails with a conflict (AGT-005). Disabling an agent is an update.
+    SaveAgent {
+        draft: AgentDraft,
+        expected_digest: Option<String>,
+    },
+    /// Delete an agent file, if it is still the version the user opened.
+    /// Refused while the agent is staffed on a project.
+    DeleteAgent {
+        id: String,
+        expected_digest: String,
+    },
+    /// Staff an agent on a project, or change its staffing there.
+    /// `expected` is the record the user opened, absent only for a new one;
+    /// a stale one fails with a conflict. Setting `default` makes this the
+    /// project's only default; the first agent staffed on a project is its
+    /// default whatever `default` says.
+    SetStaffing {
+        staffing: Staffing,
+        expected: Option<Staffing>,
+    },
+    /// Remove an agent's staffing on a project, if it is still the record the
+    /// user opened. The default can be removed only as the project's last.
+    RemoveStaffing {
+        expected: Staffing,
+    },
     /// Create or update a profile file. `expected_digest` is absent only for a
     /// new file and prevents overwriting a profile changed since the user read it.
     SaveAgentProfile {
@@ -1672,6 +1744,7 @@ impl Command {
     pub fn name(&self) -> &'static str {
         match self {
             Self::SetBackend { .. } => "set_backend",
+            Self::SetAcpAgent { .. } => "set_acp_agent",
             Self::StartJoshua { .. } => "start_joshua",
             Self::StopJoshua => "stop_joshua",
             Self::JoshuaStatus => "joshua_status",
@@ -1728,6 +1801,12 @@ impl Command {
             Self::Skills => "skills",
             Self::AgentProfiles => "agent_profiles",
             Self::AgentTeams => "agent_teams",
+            Self::Agents => "agents",
+            Self::Agent { .. } => "agent",
+            Self::SaveAgent { .. } => "save_agent",
+            Self::DeleteAgent { .. } => "delete_agent",
+            Self::SetStaffing { .. } => "set_staffing",
+            Self::RemoveStaffing { .. } => "remove_staffing",
             Self::SaveAgentProfile { .. } => "save_agent_profile",
             Self::SaveAgentTeam { .. } => "save_agent_team",
             Self::ReadSkill { .. } => "read_skill",
@@ -1767,6 +1846,8 @@ pub enum Reply {
     Skills(Vec<SkillSummary>),
     AgentProfiles(AgentProfiles),
     AgentTeams(AgentTeams),
+    Agents(Agents),
+    Agent(Box<Agent>),
     ImportPreview(Box<imports::Review>),
     ImportApplied(Box<imports::Applied>),
     Skill(SkillText),

@@ -277,6 +277,20 @@ impl ImageData {
     ) -> Result<Self, crate::images::ImageError> {
         Self::read(images, std::iter::once(message), info)
     }
+    /// The images of `message`, for an agent that reports for itself
+    /// whether it accepts them.
+    pub fn load_any(
+        images: &crate::images::Images,
+        message: &Message,
+    ) -> Result<Self, crate::images::ImageError> {
+        let mut data = BTreeMap::new();
+        for image in &message.images {
+            if !data.contains_key(&image.digest) {
+                data.insert(image.digest.clone(), images.read(image)?);
+            }
+        }
+        Ok(Self(data, Absent::Size))
+    }
     fn read<'a>(
         images: &crate::images::Images,
         messages: impl Iterator<Item = &'a Message>,
@@ -669,7 +683,9 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
             "models API returned an item without an identifier",
         ))?;
     check(
-        !model.is_empty() && model.len() <= 512 && !model.chars().any(char::is_control),
+        !model.is_empty()
+            && model.len() <= a206_core::providers::MAX_MODEL_ID
+            && !model.chars().any(char::is_control),
         ProviderError::Malformed("invalid model identifier"),
     )?;
     let (name, context, output, reasoning) = match config.api {

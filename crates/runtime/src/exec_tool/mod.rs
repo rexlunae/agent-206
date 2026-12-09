@@ -34,7 +34,7 @@ pub mod programs;
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 mod sessions;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod terminal;
+pub(crate) mod terminal;
 
 use crate::tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec};
 use a206_core::{Capability, ErrorKind, ErrorReport, ToolPermission, UnavailableTools};
@@ -877,6 +877,7 @@ impl ExecHost {
             // Only the shell itself; other programs come with `execute`.
             root: &shell,
             scratch: &root,
+            home: None,
             control: &control,
             workspace: workspace
                 .as_deref()

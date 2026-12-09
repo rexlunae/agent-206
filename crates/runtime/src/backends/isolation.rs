@@ -18,6 +18,18 @@ fn reject_program_workspace_overlap(programs: &[PathBuf], workspace: &Path) -> R
     )
 }
 
+/// How a runtime reaches its model.
+#[derive(Clone, Copy)]
+pub enum Access<'a> {
+    /// Only through the run's credential proxy on this loopback port,
+    /// presenting `token`, a revocable proxy capability.
+    Proxy { port: u16, token: &'a str },
+    /// Under the vendor sign-in the agent keeps in `profile`, a directory
+    /// only this agent's sandbox mounts, through the tunnel proxy on this
+    /// loopback port, which reaches only the agent's vendor hosts.
+    OwnSignIn { profile: &'a Path, port: u16 },
+}
+
 pub struct Process {
     pub child: Child,
     pub cwd: PathBuf,
@@ -46,20 +58,26 @@ impl Process {
         workspace: Option<&Path>,
         state_root: &Path,
         programs: &[PathBuf],
-        port: u16,
-        token: &str,
+        access: Access<'_>,
     ) -> Result<Self> {
+        // An agent under its own sign-in keeps its home in its profile,
+        // mounted beside the run's own short-lived scratch directory, which
+        // holds the control sockets and so must keep a short path.
+        let profile = match access {
+            Access::OwnSignIn { profile, .. } => {
+                std::fs::create_dir_all(profile.join("home")).map_err(BackendError::Setup)?;
+                private(profile)?;
+                Some(std::fs::canonicalize(profile).map_err(BackendError::Setup)?)
+            }
+            Access::Proxy { .. } => None,
+        };
         let scratch = tempfile::Builder::new()
             .prefix("a206-backend-")
             .tempdir()
             .map_err(BackendError::Setup)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))
-                .map_err(BackendError::Setup)?;
-        }
+        private(scratch.path())?;
         let scratch_root = std::fs::canonicalize(scratch.path()).map_err(BackendError::Setup)?;
+        let profile_home = profile.as_ref().map(|profile| profile.join("home"));
         let missing = |what| move |source| BackendError::Missing { what, source };
         let root = std::fs::canonicalize(&config.runtime_root)
             .map_err(missing("backend installation directory"))?;
@@ -70,6 +88,17 @@ impl Process {
             BackendError::Placement("executable must be a file inside its installation directory"),
         )?;
         let state_root = std::fs::canonicalize(state_root).map_err(missing("application state"))?;
+        if let Some(profile) = &profile {
+            check(
+                !profile.starts_with(&state_root)
+                    && !state_root.starts_with(profile)
+                    && !profile.starts_with(&root)
+                    && !root.starts_with(profile),
+                BackendError::Placement(
+                    "an agent's profile must be separate from its installation and application state",
+                ),
+            )?;
+        }
         check(
             !state_root.starts_with(&root) && !root.starts_with(&state_root),
             BackendError::Placement(
@@ -89,7 +118,7 @@ impl Process {
             .as_ref()
             .map(std::fs::canonicalize)
             .transpose()
-            .map_err(missing("Claude ACP adapter entry point"))?;
+            .map_err(missing("adapter entry point"))?;
         if let Some(script) = &script {
             check(
                 script.is_file() && script.starts_with(&root),
@@ -156,20 +185,40 @@ impl Process {
         // settings, hooks, plugins or MCP servers during their own initialization.
         let cwd = scratch_root.join("workspace");
         std::fs::create_dir(&cwd).map_err(BackendError::Setup)?;
-        let home = scratch_root.join("home");
-        std::fs::create_dir(&home).map_err(BackendError::Setup)?;
+        let home = match &profile_home {
+            Some(home) => home.clone(),
+            None => {
+                let home = scratch_root.join("home");
+                std::fs::create_dir(&home).map_err(BackendError::Setup)?;
+                home
+            }
+        };
         let tmp = scratch_root.join("tmp");
         std::fs::create_dir(&tmp).map_err(BackendError::Setup)?;
         #[cfg(target_os = "linux")]
-        let control = crate::sandbox::Control::bind(&scratch_root.join("control"), Some(port))?;
+        let control = crate::sandbox::Control::bind(
+            &scratch_root.join("control"),
+            Some(match access {
+                Access::Proxy { port, .. } | Access::OwnSignIn { port, .. } => port,
+            }),
+        )?;
+        if let Some(profile) = &profile
+            && let Some(workspace) = &workspace
+        {
+            check(
+                !workspace.starts_with(profile) && !profile.starts_with(workspace),
+                BackendError::Placement("an agent's profile must not overlap the project"),
+            )?;
+        }
         let mounts = Mounts {
             root: &root,
             scratch: &scratch_root,
+            home: profile_home.as_deref(),
             workspace: workspace.as_deref().unwrap_or(&cwd),
             hidden: &hidden,
             programs: &programs,
         };
-        let mut command = sandbox_command(&executable, &mounts, thread, port)?;
+        let mut command = sandbox_command(&executable, &mounts, thread, access)?;
         let bin = executable.parent().ok_or(BackendError::Placement(
             "executable must be a file inside its installation directory",
         ))?;
@@ -187,20 +236,18 @@ impl Process {
         command
             .env_clear()
             .current_dir(&cwd)
-            .env("HOME", &home)
+            .envs(super::login::home_env(&home))
             .env("TMPDIR", &tmp)
             .env("PATH", path)
             .env("LANG", "en_US.UTF-8")
             .env("NO_BROWSER", "1")
             .env("NO_COLOR", "1")
-            .env("CODEX_HOME", home.join(".codex"))
-            .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        match config.kind {
-            CodingBackend::Codex => {
+        match (config.kind, access) {
+            (CodingBackend::Codex, Access::Proxy { port, token }) => {
                 std::fs::create_dir(home.join(".codex")).map_err(BackendError::Setup)?;
                 let base_url = format!("http://127.0.0.1:{port}/v1");
                 let settings = toml::toml! {
@@ -221,7 +268,7 @@ impl Process {
                     .map_err(BackendError::Setup)?;
                 command.args(["app-server"]).env("A206_PROXY_TOKEN", token);
             }
-            CodingBackend::ClaudeAgent => {
+            (CodingBackend::ClaudeAgent, Access::Proxy { port, token }) => {
                 command
                     .arg(script.ok_or(BackendError::Adapter)?)
                     .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
@@ -229,7 +276,29 @@ impl Process {
                     .env("ANTHROPIC_API_KEY", token)
                     .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
             }
-            CodingBackend::Native => return Err(BackendError::Native),
+            (CodingBackend::Acp, Access::OwnSignIn { port, .. }) => {
+                let agent = config.agent.as_ref().ok_or(BackendError::WrongBackend)?;
+                let proxy = format!("http://127.0.0.1:{port}");
+                // Checked above to lie inside the installation.
+                command.args(script.iter()).args(&agent.args);
+                // Every common HTTP stack reads one of these; Node's own
+                // fetch reads them only when told to.
+                for name in [
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
+                ] {
+                    command.env(name, &proxy);
+                }
+                command
+                    .env("NODE_USE_ENV_PROXY", "1")
+                    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+            }
+            (CodingBackend::Native, _) => return Err(BackendError::Native),
+            _ => return Err(BackendError::WrongBackend),
         }
         #[cfg(unix)]
         command.process_group(0);
@@ -281,13 +350,29 @@ impl Process {
         }
     }
 }
+/// Make a directory private to the user who runs the gateway.
+pub(super) fn private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(BackendError::Setup)?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// The paths a runtime's sandbox is built from.
 // Unread where the platform refuses to sandbox a runtime.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 struct Mounts<'a> {
     /// The runtime's installation, read-only.
     root: &'a Path,
+    /// This run's own directory: control socket and starting directory.
     scratch: &'a Path,
+    /// An agent's persistent home, mounted writable beside `scratch`.
+    home: Option<&'a Path>,
     /// The project, when the thread may read it.
     workspace: &'a Path,
     hidden: &'a [PathBuf],
@@ -300,11 +385,12 @@ fn sandbox_command(
     executable: &Path,
     mounts: &Mounts<'_>,
     thread: &Thread,
-    port: u16,
+    access: Access<'_>,
 ) -> Result<Command> {
     let Mounts {
         root,
         scratch,
+        home,
         workspace: cwd,
         hidden,
         programs,
@@ -320,6 +406,7 @@ fn sandbox_command(
         executable,
         root,
         scratch,
+        home,
         control: &control,
         workspace: capabilities
             .contains(&Capability::ReadWorkspace)
@@ -328,7 +415,11 @@ fn sandbox_command(
         programs,
         hidden,
         cwd: &start,
-        network: a206_sandbox::NetworkAccess::Proxy(port),
+        network: match access {
+            Access::Proxy { port, .. } => a206_sandbox::NetworkAccess::Proxy(port),
+            // The agent makes its own TLS connections through the tunnel.
+            Access::OwnSignIn { port, .. } => a206_sandbox::NetworkAccess::Tunnel(port),
+        },
         stderr: false,
         terminal: None,
     };
@@ -339,7 +430,7 @@ fn sandbox_command(
     _executable: &Path,
     _mounts: &Mounts<'_>,
     _thread: &Thread,
-    _port: u16,
+    _access: Access<'_>,
 ) -> Result<Command> {
     Err(BackendError::Unsupported)
 }
