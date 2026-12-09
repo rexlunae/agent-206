@@ -201,6 +201,15 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
     let mut loaded = Loaded::default();
     let mut used = 0;
     let mut included: Vec<(&'static str, [u8; 32])> = vec![];
+    // An instruction file with a personality file's content (a link to it,
+    // say) is that file under another name: not read either.
+    let personal: Vec<[u8; 32]> = PERSONALITY
+        .iter()
+        .filter_map(|path| match read(&directory, path) {
+            Ok(Some((bytes, _))) => Some(Sha256::digest(&bytes).into()),
+            _ => None,
+        })
+        .collect();
     for path in FILES {
         let (bytes, size) = match read(&directory, path) {
             Ok(Some(read)) => read,
@@ -212,6 +221,11 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
             }
         };
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if personal.contains(&digest) {
+            let report = crate::error::handle("instructions", &InstructionError::Personality);
+            loaded.files.push(skipped(path, Some(size), report));
+            continue;
+        }
         if let Some(&(of, _)) = included.iter().find(|(_, d)| *d == digest) {
             let report = crate::error::handle("instructions", &InstructionError::Duplicate { of });
             loaded.files.push(skipped(path, Some(size), report));
@@ -321,7 +335,9 @@ pub fn personality(root: PathBuf) -> Result<(String, Vec<InstructionFile>), Inst
         let Some((bytes, size)) = read(&directory, path)? else {
             continue;
         };
-        if size > MAX_PERSONALITY as u64 {
+        // Read in full or not at all; the personality limit applies to
+        // the trimmed, joined text below.
+        if bytes.len() > MAX_FILE {
             return Err(InstructionError::PersonalityTooLong {
                 limit: MAX_PERSONALITY,
                 size: size as usize,
@@ -510,6 +526,11 @@ mod tests {
             personality(path.clone()).unwrap_err(),
             InstructionError::PersonalityTooLong { .. }
         ));
+        // The limit is on the trimmed text: a final newline does not count.
+        std::fs::remove_file(root.path().join("IDENTITY.md")).unwrap();
+        let full = "x".repeat(MAX_PERSONALITY);
+        std::fs::write(root.path().join("SOUL.md"), format!("{full}\n")).unwrap();
+        assert_eq!(personality(path.clone()).unwrap().0, full);
         std::fs::write(root.path().join("SOUL.md"), "x".repeat(MAX_PERSONALITY + 1)).unwrap();
         assert!(matches!(
             personality(path.clone()).unwrap_err(),
@@ -520,6 +541,32 @@ mod tests {
             personality(path.clone()).unwrap_err(),
             InstructionError::NotText
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_instruction_file_linking_to_a_personality_file_is_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (soul, notes) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        std::fs::write(root.path().join("SOUL.md"), soul.to_string()).unwrap();
+        std::fs::write(root.path().join("NOTES.md"), notes.to_string()).unwrap();
+        std::os::unix::fs::symlink("SOUL.md", root.path().join("AGENTS.md")).unwrap();
+        // A link to an ordinary file is still followed.
+        std::os::unix::fs::symlink("NOTES.md", root.path().join("CLAUDE.md")).unwrap();
+        let loaded = load(root.path().to_path_buf(), Mode::Chat);
+        assert!(!loaded.prompt.contains(&soul.to_string()));
+        assert!(loaded.prompt.contains(&notes.to_string()));
+        let agents = loaded.files.iter().find(|f| f.path == "AGENTS.md").unwrap();
+        assert_eq!(agents.status, InstructionStatus::Skipped);
+        assert!(
+            agents
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("personality"),
+            "{agents:?}"
+        );
     }
 
     #[cfg(unix)]

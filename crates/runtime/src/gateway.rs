@@ -871,6 +871,7 @@ impl Gateway {
                 | Command::AgentTeams
                 | Command::Agents
                 | Command::Agent { .. }
+                | Command::PersonalityProposal { .. }
                 | Command::PreviewImport { .. }
                 | Command::PreviewSourceImport { .. }
                 | Command::ReadSkill { .. }
