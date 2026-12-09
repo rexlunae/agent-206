@@ -350,6 +350,9 @@ fn with_profile(prompt: String, thread: &Thread) -> String {
     if let Some(team) = &thread.team {
         prompt = format!("{prompt}\n\n{}", team.prompt().trim_end());
     }
+    if let Some(agent) = &thread.agent {
+        prompt = format!("{prompt}\n\n{}", agent.prompt().trim_end());
+    }
     prompt
 }
 fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
@@ -908,6 +911,7 @@ impl Gateway {
     ) -> Result<Reply> {
         let mut store = self.lock()?;
         let thread = store.thread(id)?;
+        staffing::check_not_staffed(thread)?;
         check(
             thread.state != RunState::Running,
             GatewayError::Conflict("stop the run before changing backend permissions"),
@@ -1183,6 +1187,8 @@ impl Gateway {
                 current.state != RunState::Running,
                 GatewayError::Conflict("thread is already running"),
             )?;
+            // An agent converses only where it is staffed (AGT-031).
+            staffing::check_staffed(&store.state, current)?;
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {
@@ -1723,6 +1729,10 @@ impl Gateway {
                         "wait for the current response before changing its configuration",
                     ),
                 )?;
+                // An agent's conversation keeps its function's mode.
+                if thread.mode != mode {
+                    staffing::check_not_staffed(thread)?;
+                }
                 thread.mode = mode;
                 if thread.model != model {
                     thread.effort = None;
@@ -2143,6 +2153,11 @@ impl Gateway {
                 self.delete_agent(id, expected_digest)?;
                 Ok(Reply::Ok)
             }
+            Command::StartAgentConversation {
+                project,
+                agent,
+                title,
+            } => self.start_agent_conversation(project, agent, title),
             Command::SetStaffing { staffing, expected } => self.set_staffing(staffing, expected),
             Command::RemoveStaffing { expected } => self.remove_staffing(expected),
             Command::SaveAgentProfile {
