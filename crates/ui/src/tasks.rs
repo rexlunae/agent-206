@@ -20,6 +20,10 @@ impl Tasks {
     pub(crate) fn listener() -> Option<Self> {
         try_use_context::<Self>()
     }
+    /// Whether a task dialog is open now. Read without subscribing.
+    pub(crate) fn is_open(self) -> bool {
+        self.0.peek().is_some()
+    }
     pub(crate) fn open(mut self, task: Task) {
         self.0.set(Some(task));
     }

@@ -167,7 +167,7 @@ pub(crate) fn run(command: Command) {
     let now = super::Now {
         setup: *state.setup.peek(),
         task_open: try_consume_context::<crate::tasks::Tasks>()
-            .is_some_and(|tasks| tasks.0.peek().is_some()),
+            .is_some_and(crate::tasks::Tasks::is_open),
         ready: state.ready(),
     };
     if !command.allowed(now) {

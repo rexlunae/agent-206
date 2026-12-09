@@ -226,6 +226,10 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateProfileSubagent { .. }
             | Command::StartTeam { .. }
     );
+    // A task dialog opened while the command was out (Import from the menu,
+    // say) keeps its place: moving to the new conversation would close it
+    // with its work unshown. The conversation is in the list either way.
+    let tasks: Option<crate::tasks::Tasks> = try_consume_context();
     dioxus::core::spawn_forever(async move {
         let mut destination = None;
         let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
@@ -259,7 +263,8 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             }
         }
         refresh(state).await;
-        if let Some(route) = destination {
+        let task_open = tasks.is_some_and(|tasks| tasks.is_open());
+        if let Some(route) = destination.filter(|_| !task_open) {
             state.navigator.push(route);
         }
     });
