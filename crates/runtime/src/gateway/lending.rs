@@ -4,8 +4,49 @@
 //! (AUTH-085, AUTH-088, AUTH-090). The broker checks every term against the
 //! vault; the gateway names the lender and the ticket, and makes sure a
 //! lease never outlives its ticket's closure.
-use super::{Gateway, GatewayError, Result, check};
+use super::{Gateway, GatewayError, Result, check, poisoned};
 use a206_core::{Id, tickets::Party};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+/// How many lends are in flight for each ticket.
+pub(super) type InFlight = Arc<Mutex<BTreeMap<Id, usize>>>;
+
+/// One lend in flight for a ticket, from before the gateway checked the
+/// ticket until its outcome is known or the lend is dropped. A lend whose
+/// outcome is unknown may have made a lease the broker never reported, so
+/// while it lasts a closure cannot vouch that the ticket's leases ended.
+struct LendGuard {
+    lends: InFlight,
+    ticket: Id,
+}
+impl Drop for LendGuard {
+    fn drop(&mut self) {
+        // A poisoned map only keeps the ticket counted as lending, which
+        // leaves its closure unconfirmed: the safe side.
+        if let Ok(mut lends) = self.lends.lock()
+            && let Some(count) = lends.get_mut(&self.ticket)
+        {
+            *count -= 1;
+            if *count == 0 {
+                lends.remove(&self.ticket);
+            }
+        }
+    }
+}
+
+impl Gateway {
+    /// Whether a lend for `ticket` is in flight.
+    pub(super) fn lending_for(&self, ticket: Id) -> Result<bool> {
+        Ok(self
+            .lends
+            .lock()
+            .map_err(poisoned("lends"))?
+            .contains_key(&ticket))
+    }
+}
 
 /// The gateway, as the credential tools reach it.
 #[derive(Clone)]
@@ -51,20 +92,36 @@ impl Lending {
         Ok((root, self.base.pairing()?))
     }
 
-    /// Whether `ticket` is open and assigned to `agent`.
-    fn works_on(&self, agent: &str, ticket: Id) -> Result<bool> {
+    /// Count a lend for `ticket` in flight if it is open and assigned to
+    /// `agent`. Checked and counted under the state lock, so a close
+    /// written after it sees the lend, and one written before refuses it.
+    fn start_lend(&self, agent: &str, ticket: Id) -> Result<LendGuard> {
         let store = self.base.lock()?;
-        Ok(store.ticket(ticket)?.is_some_and(|stored| {
-            stored.ticket.status.is_open()
-                && stored.ticket.assignee == Party::Agent(agent.to_owned())
-        }))
+        check(
+            store.ticket(ticket)?.is_some_and(|stored| {
+                stored.ticket.status.is_open()
+                    && stored.ticket.assignee == Party::Agent(agent.to_owned())
+            }),
+            GatewayError::Denied("the ticket this conversation works on is closed or reassigned"),
+        )?;
+        *self
+            .base
+            .lends
+            .lock()
+            .map_err(poisoned("lends"))?
+            .entry(ticket)
+            .or_default() += 1;
+        Ok(LendGuard {
+            lends: self.base.lends.clone(),
+            ticket,
+        })
     }
 
     /// `lender` lends a credential for `ticket`, the open ticket it works
     /// in the calling conversation. Lending after the ticket closed is
-    /// refused; a lease the broker made while it was closing is ended at
-    /// once, and if that fails the closure stops vouching that its leases
-    /// ended, so the ticket cannot reopen with the lease live.
+    /// refused. A close written while the lend is in flight is not
+    /// confirmed, so the ticket reopens only after its leases end, and it
+    /// cannot reopen while the lend is still in flight.
     pub async fn lend(
         &self,
         lender: &str,
@@ -78,10 +135,6 @@ impl Lending {
             terms.lasts_secs > 0 && terms.lasts_secs <= a206_vault::MAX_LEASE_SECS,
             GatewayError::Invalid("a lease lasts from 1 second to 7 days"),
         )?;
-        check(
-            self.works_on(lender, ticket)?,
-            GatewayError::Denied("the ticket this conversation works on is closed or reassigned"),
-        )?;
         // Recipients are agents of this gateway (AUTH-085, AUTH-087).
         let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
         let recipient = terms.recipient.clone();
@@ -93,6 +146,9 @@ impl Lending {
             GatewayError::NotFound("recipient: no agent of this gateway has that ID"),
         )?;
         let (root, pairing) = self.broker()?;
+        // Held until the outcome is known, also when this future is dropped
+        // or the broker fails after it may have made the lease.
+        let _lending = self.start_lend(lender, ticket)?;
         let terms = a206_vault::LeaseTerms {
             credential: terms.credential,
             recipient: terms.recipient,
@@ -104,8 +160,9 @@ impl Lending {
         };
         let lease =
             crate::provider::lend(&root, pairing.as_ref(), lender.to_owned(), terms).await?;
-        // A close written before this check ended the ticket's leases
-        // before this one existed; one written after it ends this one too.
+        // A close written while this lend was in flight left its closure
+        // unconfirmed, so the ticket cannot reopen before its leases end;
+        // end this one now rather than at its time limit.
         let closed = {
             let store = self.base.lock()?;
             !store
@@ -113,15 +170,13 @@ impl Lending {
                 .is_some_and(|stored| stored.ticket.status.is_open())
         };
         if closed {
-            match crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await {
-                Ok(()) => {}
-                Err(error) => {
-                    crate::error::handle("end_ticket_leases", &error);
-                    self.base.lock()?.unconfirm_ticket_closure(ticket)?;
-                }
+            if let Err(error) =
+                crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await
+            {
+                crate::error::handle("end_ticket_leases", &error);
             }
             return Err(GatewayError::Conflict(
-                "the ticket closed while the credential was being lent, so the lease ended",
+                "the ticket closed while the credential was being lent; the lease ends before it can reopen",
             ));
         }
         Ok(lease)
@@ -137,5 +192,164 @@ impl Lending {
     pub async fn revoke(&self, lender: &str, id: Id) -> Result<()> {
         let (root, pairing) = self.broker()?;
         Ok(crate::provider::revoke_lease(&root, pairing.as_ref(), lender.to_owned(), id).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{
+        AgentDraft, Command, ErrorKind, Function, Reply, Staffing, ToolBudget,
+        tickets::{StatusChange, TicketChange, TicketDraft, TicketKind, TicketPriority},
+    };
+
+    fn word() -> String {
+        Id::new_v4().simple().to_string()
+    }
+    async fn send(gateway: &Gateway, body: Command) -> Reply {
+        gateway
+            .request(a206_protocol::Request {
+                id: Id::new_v4(),
+                body,
+            })
+            .await
+            .body
+    }
+
+    /// A lend whose outcome is unknown keeps its ticket's closure from
+    /// vouching for its leases, and keeps the ticket from reopening.
+    #[tokio::test]
+    async fn a_close_during_a_lend_is_not_confirmed() {
+        let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let gateway = Gateway::open(profile.path()).unwrap();
+        let Reply::Project(project) = send(
+            &gateway,
+            Command::CreateProject {
+                name: word(),
+                root: workspace.path().to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        else {
+            panic!("no project");
+        };
+        let agent = "lead".to_owned();
+        let draft = AgentDraft {
+            id: agent.clone(),
+            name: word(),
+            role: word(),
+            personality: None,
+            function: Function::Code,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 2,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = send(
+            &gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: None,
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+        let staffed = send(
+            &gateway,
+            Command::SetStaffing {
+                staffing: Staffing {
+                    agent: agent.clone(),
+                    project: project.id,
+                    capabilities: Default::default(),
+                    tool_permissions: Default::default(),
+                    budget: ToolBudget::default(),
+                    daily_tokens: None,
+                    default: false,
+                },
+                expected: None,
+            },
+        )
+        .await;
+        assert_eq!(staffed, Reply::Ok);
+        let opened = |title: &str| Command::OpenTicket {
+            draft: TicketDraft {
+                project: project.id,
+                kind: TicketKind::Task,
+                title: title.into(),
+                brief: word(),
+                acceptance: vec![],
+                priority: TicketPriority::Normal,
+                owner: Party::Agent(agent.clone()),
+                parent: None,
+                depends_on: Default::default(),
+                links: vec![],
+                backlog: false,
+            },
+        };
+        let Reply::Ticket(view) = send(&gateway, opened("t")).await else {
+            panic!("no ticket");
+        };
+        let ticket = view.ticket;
+        let status = async |change: StatusChange| {
+            let Reply::Ticket(now) = send(&gateway, Command::Ticket { id: ticket.id }).await else {
+                panic!("no ticket");
+            };
+            send(
+                &gateway,
+                Command::ChangeTicket {
+                    id: ticket.id,
+                    expected_revision: Some(now.ticket.revision),
+                    change: TicketChange::Status(change),
+                },
+            )
+            .await
+        };
+
+        let lending = gateway.lending();
+        let guard = lending.start_lend(&agent, ticket.id).unwrap();
+        // Only the assignee of an open ticket lends for it.
+        assert!(lending.start_lend("other", ticket.id).is_err());
+        assert!(matches!(
+            status(StatusChange::Cancel { reason: word() }).await,
+            Reply::Ticket(_)
+        ));
+        assert!(
+            !gateway
+                .lock()
+                .unwrap()
+                .ticket_closure_confirmed(ticket.id)
+                .unwrap()
+        );
+        // Closed now, so no new lend starts for it.
+        assert!(lending.start_lend(&agent, ticket.id).is_err());
+        let Reply::Error(refused) = status(StatusChange::Reopen).await else {
+            panic!("reopened while a lend was in flight");
+        };
+        assert_eq!(refused.kind, ErrorKind::Conflict);
+        drop(guard);
+        assert!(!gateway.lending_for(ticket.id).unwrap());
+        assert!(matches!(
+            status(StatusChange::Reopen).await,
+            Reply::Ticket(_)
+        ));
+        // With no lend in flight, a close is confirmed.
+        assert!(matches!(
+            status(StatusChange::Cancel { reason: word() }).await,
+            Reply::Ticket(_)
+        ));
+        assert!(
+            gateway
+                .lock()
+                .unwrap()
+                .ticket_closure_confirmed(ticket.id)
+                .unwrap()
+        );
     }
 }

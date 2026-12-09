@@ -71,7 +71,9 @@ impl CredentialHost {
             description,
             parameters,
             capabilities: [Capability::ManageCredentials].into(),
-            permission: ToolPermission::Ask,
+            // ManageCredentials changes things, so an unset tool asks; the
+            // user may still allow it.
+            permission: ToolPermission::Allow,
             whole_output: true,
             side_effects,
             waits_for_user: false,

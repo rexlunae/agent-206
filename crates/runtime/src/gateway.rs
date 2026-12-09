@@ -475,6 +475,9 @@ pub struct Gateway {
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
+    /// Lends whose outcome is not known yet, by ticket: while any is, a
+    /// closure of that ticket cannot be confirmed and it cannot reopen.
+    lends: lending::InFlight,
 }
 /// The broker pairing this gateway holds, with the connection that anchors it.
 struct Paired {
@@ -708,6 +711,7 @@ impl Gateway {
             jobs_changed: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
+            lends: Arc::default(),
         };
         // Schedule tools; each conversation still denies them until the user
         // permits them, and each new job waits for the user's approval.

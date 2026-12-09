@@ -149,17 +149,6 @@ impl Store {
         Ok(())
     }
 
-    /// The ticket's current closure no longer vouches that its leases
-    /// ended: one was lent while it closed and could not be ended, so a
-    /// reopen must end them first. Nothing changes for an open ticket.
-    pub fn unconfirm_ticket_closure(&self, ticket: Id) -> Result<()> {
-        self.db.execute(
-            "UPDATE ticket_closures SET leases_ended=0 WHERE ticket=?1",
-            [ticket.to_string()],
-        )?;
-        Ok(())
-    }
-
     /// Whether the broker ended the ticket's leases during its current
     /// closure.
     pub fn ticket_closure_confirmed(&self, ticket: Id) -> Result<bool> {
@@ -443,10 +432,6 @@ mod tests {
         assert!(!store.ticket_closure_confirmed(id).unwrap());
         store.confirm_ticket_closure(id, second).unwrap();
         assert!(store.ticket_closure_confirmed(id).unwrap());
-        // A lease lent while it closed, and not ended, withdraws it.
-        store.unconfirm_ticket_closure(id).unwrap();
-        assert!(!store.ticket_closure_confirmed(id).unwrap());
-        store.confirm_ticket_closure(id, second).unwrap();
         // A comment keeps the closure; reopening ends it with the write.
         store
             .persist_tickets(&[write(&closed, false, None)])

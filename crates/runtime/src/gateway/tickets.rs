@@ -277,6 +277,13 @@ impl Gateway {
     ) -> Result<TicketView> {
         let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
         if reopening {
+            // A lease being made for it now could outlive the cleanup below.
+            check(
+                !self.lending_for(id)?,
+                GatewayError::Conflict(
+                    "a credential is being lent for this ticket; try again in a moment",
+                ),
+            )?;
             let unconfirmed = {
                 let store = self.lock()?;
                 let ticket = stored(&store, id)?.ticket;
@@ -291,12 +298,18 @@ impl Gateway {
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
         if let Some(closure) = closed {
+            // A lend in flight when it closed may make its lease after the
+            // broker ends the ticket's leases, so that closure is left
+            // unconfirmed: a reopen ends the leases again first. Lends
+            // starting after the write see the ticket closed.
+            let lending = self.lending_for(id)?;
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
             // credential use, so its leases cannot be spent; they end at
             // their own time limit, or before the ticket reopens.
             match self.try_end_ticket_leases(id).await {
-                Ok(()) => self.lock()?.confirm_ticket_closure(id, closure)?,
+                Ok(()) if !lending => self.lock()?.confirm_ticket_closure(id, closure)?,
+                Ok(()) => {}
                 Err(error) => {
                     crate::error::handle("end_ticket_leases", &error);
                 }
