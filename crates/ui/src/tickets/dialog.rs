@@ -8,7 +8,6 @@ use super::{
     takes_tickets, waiting_text,
 };
 use crate::{
-    call,
     conversation::markdown::Markdown,
     error::ErrorNotice,
     fresh::{Fresh, unexpected, use_fresh},
@@ -111,29 +110,25 @@ fn Loaded(
     let mut picked = use_signal(|| None::<u32>);
     let mut evidence = use_signal(String::new);
     // Every change names the revision it read; a comment needs none.
+    // Sent as the app's: a change made just before the dialog closes is
+    // still seen through, and a refusal then reaches the shell.
+    let state = use_context::<crate::State>();
     let mut change =
         move |change: TicketChange, revision: Option<u64>, after: Option<Signal<String>>| {
             busy.set(true);
             failure.set(None);
-            spawn(async move {
-                match call(Command::ChangeTicket {
-                    id,
-                    expected_revision: revision,
-                    change,
-                })
-                .await
-                {
-                    Ok(_) => {
-                        if let Some(mut field) = after {
-                            field.set(String::new());
-                        }
-                        cancelling.set(false);
-                        view.reload();
-                        trail.reload();
-                    }
-                    Err(report) => failure.set(Some(report)),
+            let command = Command::ChangeTicket {
+                id,
+                expected_revision: revision,
+                change,
+            };
+            crate::send_from(state, command, busy, failure, move || {
+                if let Some(mut field) = after {
+                    field.set(String::new());
                 }
-                busy.set(false);
+                cancelling.set(false);
+                view.reload();
+                trail.reload();
             });
         };
     let names = agents.value.read().clone();
