@@ -3851,3 +3851,127 @@ async fn a_round_limit_lowered_while_a_call_waits_stops_the_next_request() {
     assert!(error.message.contains("1 model rounds"), "{error:?}");
     assert!(rig.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn an_agents_listed_skills_are_offered_in_its_prompt() {
+    let api = ProviderApi::OpenAi;
+    let mut rig = rig(api, vec![], None).await;
+    // Two approved skills; the agent lists one of them and one that does
+    // not exist.
+    let (listed, unlisted) = (nonce(), nonce());
+    let (description, other_description) = (nonce(), nonce());
+    for (name, about) in [(&listed, &description), (&unlisted, &other_description)] {
+        let dir = rig._state.path().join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {about}\n---\n{}", nonce()),
+        )
+        .unwrap();
+        let Reply::Skill(reviewed) = rig.run(Command::ReadSkill { name: name.clone() }).await
+        else {
+            panic!("skill read for review");
+        };
+        let approved = rig
+            .run(Command::SetSkillEnabled {
+                name: name.clone(),
+                enabled: true,
+                digest: Some(reviewed.digest),
+            })
+            .await;
+        assert_eq!(approved, Reply::Ok);
+    }
+    let missing = nonce();
+    let root = tempfile::tempdir().unwrap();
+    let Reply::Project(project) = rig
+        .run(Command::CreateProject {
+            name: nonce(),
+            root: root.path().to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project creation failed");
+    };
+    let draft = a206_core::AgentDraft {
+        id: "scribe".into(),
+        name: nonce(),
+        role: nonce(),
+        personality: None,
+        function: a206_core::Function::Code,
+        instructions: nonce(),
+        model: Some(a206_core::AgentModel {
+            model: rig.model.model.clone(),
+            connection: None,
+        }),
+        helper_models: vec![],
+        capabilities: None,
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![missing.clone(), listed.clone()],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    let saved = rig
+        .run(Command::SaveAgent {
+            draft,
+            expected_digest: None,
+        })
+        .await;
+    assert_eq!(saved, Reply::Ok);
+    let staffed = rig
+        .run(Command::SetStaffing {
+            staffing: a206_core::Staffing {
+                agent: "scribe".into(),
+                project: project.id,
+                capabilities: [Capability::ReadWorkspace].into(),
+                tool_permissions: Default::default(),
+                budget: ToolBudget {
+                    rounds: 2,
+                    tool_calls: 1,
+                    tokens: None,
+                },
+                daily_tokens: None,
+                default: true,
+            },
+            expected: None,
+        })
+        .await;
+    assert_eq!(staffed, Reply::Ok);
+    let Reply::Thread(thread) = rig
+        .run(Command::StartAgentConversation {
+            project: project.id,
+            agent: "scribe".into(),
+            title: nonce(),
+        })
+        .await
+    else {
+        panic!("agent conversation refused");
+    };
+
+    // A conversation without an agent is offered no skills in its prompt.
+    let task = rig.send();
+    let first = rig.next_request().await;
+    assert!(!system_of(api, &first.body).contains("## Offered skills"));
+    first.respond(text_response(api, &nonce())).await;
+    finished(task).await;
+
+    rig.thread = thread.id;
+    let task = rig.send();
+    let first = rig.next_request().await;
+    let system = system_of(api, &first.body);
+    let section = &system[system
+        .find("## Offered skills")
+        .unwrap_or_else(|| panic!("{system}"))..];
+    assert!(section.contains(&format!("name=\"{listed}\"")), "{section}");
+    assert!(section.contains(&description), "{section}");
+    // Only what it lists, and only what the user approved.
+    assert!(!section.contains(&unlisted) && !section.contains(&other_description));
+    assert!(!section.contains(&missing));
+    // After the agent's own instructions.
+    let instructions = thread.agent.as_ref().unwrap().instructions.clone();
+    assert!(system.find(&instructions).unwrap() < system.find("## Offered skills").unwrap());
+    first.respond(text_response(api, &nonce())).await;
+    finished(task).await;
+}

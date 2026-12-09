@@ -238,6 +238,10 @@ pub struct ThreadAgent {
     pub role: String,
     pub personality: Option<String>,
     pub instructions: String,
+    /// Skills offered on every run, by model-facing name (INT-042); each is
+    /// offered only while the user's approval of it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
     /// The agent was deleted: the conversation never runs again, even if
     /// an agent with the same id is created and staffed later, so it can
     /// never send its context to the models the deleted agent named.
@@ -254,6 +258,7 @@ impl From<&Agent> for ThreadAgent {
             role: d.role.clone(),
             personality: d.personality.clone(),
             instructions: d.instructions.clone(),
+            skills: d.skills.clone(),
             deleted: false,
         }
     }
@@ -338,6 +343,7 @@ mod tests {
             role: role.clone(),
             personality: Some(personality.clone()),
             instructions: instructions.clone(),
+            skills: vec![],
             deleted: false,
         };
         let prompt = agent.prompt();

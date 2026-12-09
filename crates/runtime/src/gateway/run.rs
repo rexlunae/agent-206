@@ -493,9 +493,10 @@ impl Gateway {
         let directory = run.root.join(OUTPUT_RULES);
         let rules = tokio::task::spawn_blocking(move || Rules::load(&directory)).await??;
         let prompt = format!(
-            "{}{}",
+            "{}{}{}",
             run.prompt,
-            self.load_instructions(run.thread).await?
+            self.load_instructions(run.thread).await?,
+            self.offered_skills(run.thread).await?
         );
         let mut total: Option<Usage> = None;
         let mut calls_used = 0;
@@ -867,6 +868,39 @@ impl Gateway {
             store.persist(Some(EventKind::ThreadChanged { id }))?;
         }
         Ok(loaded.prompt)
+    }
+    /// The prompt section offering the skills the conversation's agent
+    /// lists (AGT-020, INT-042), in its order: those the user approved, as
+    /// they are now, and the conversation may read. Others are left out, as
+    /// `skill_list` leaves them out; an unreadable skills folder offers
+    /// none and is logged rather than failing the run.
+    async fn offered_skills(&self, id: Id) -> Result<String> {
+        let Some(agent) = self.view(id)?.thread.agent.filter(|a| !a.skills.is_empty()) else {
+            return Ok(String::new());
+        };
+        let sources = self.skill_sources(id)?;
+        let offers =
+            match tokio::task::spawn_blocking(move || crate::skill_tool::offers(&sources)).await? {
+                Ok(offers) => offers,
+                Err(error) => {
+                    crate::error::handle("skills", &error);
+                    return Ok(String::new());
+                }
+            };
+        let offered: Vec<_> = agent
+            .skills
+            .iter()
+            .filter_map(|name| offers.iter().find(|offer| &offer.name == name))
+            .collect();
+        if offered.is_empty() {
+            return Ok(String::new());
+        }
+        let index = a206_skills::index(
+            offered
+                .iter()
+                .map(|offer| (offer.name.as_str(), offer.description.as_deref())),
+        );
+        Ok(format!("\n\n## Offered skills\n\n{}", index.trim_end()))
     }
     /// Attach the response's calls to its message. Calls whose arguments are
     /// unusable or that repeat an earlier call are settled here; the rest are

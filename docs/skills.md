@@ -154,6 +154,19 @@ kills its WASM worker, while the read retains its pool permit until it exits.
 Read/queue waits expire after ten seconds. Directory failures are surfaced even
 when there are no approval pins.
 
+### Skills an agent lists
+
+An agent's definition may list skills by their model-facing name
+(`project:NAME` for a project skill). Each run of the agent's conversation adds
+an "Offered skills" section after the project instructions with the
+`<available_skills>` entries of those skills, in the listed order, that the user
+approved, that are unchanged, and that the conversation may read. A listed skill
+that is missing, unapproved or changed is left out; an unreadable skills folder
+leaves the section out and is logged rather than failing the run. The list is
+the one the definition had when the conversation started (AGT-006). The section
+only names the skills: the model still loads one with `skill_info`, under the
+same checks.
+
 The gateway methods `skill_index`, `skill_offers`, `skill_instructions` and
 `skill_file` share the same checks. Failures are typed: `Disabled` and `Changed`
 are permission denials; malformed skills and arguments are invalid requests.
