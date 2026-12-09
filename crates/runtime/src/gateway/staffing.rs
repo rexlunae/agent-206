@@ -491,7 +491,11 @@ impl Gateway {
             GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
         )?;
         // Checked before anything changes, so a stale digest marks nothing.
-        let current = crate::agents::find(&agents, &id)?;
+        // The file's identity, not a successful parse: an unusable agent
+        // file can still be deleted.
+        let current = crate::agent_profiles::source(&agents, &id, a206_core::agents::MAX_FILE)
+            .map_err(crate::agents::AgentError::from)?
+            .ok_or_else(|| crate::agents::AgentError::Unknown(id.clone()))?;
         if current.digest != expected_digest {
             return Err(crate::agents::AgentError::from(
                 crate::agent_profiles::ProfileError::Conflict,

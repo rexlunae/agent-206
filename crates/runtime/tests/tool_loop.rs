@@ -3290,6 +3290,26 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
     std::fs::remove_file(&vault).unwrap();
     assert_eq!(save(draft, None).await, Reply::Ok);
     assert_eq!(list().await.agents.len(), 2);
+    // An agent file that does not parse can still be deleted by the digest
+    // of its bytes.
+    let broken = b"name = \"unfinished";
+    let directory = rig._state.path().join(a206_core::agents::DIRECTORY);
+    std::fs::write(directory.join("broken.toml"), broken).unwrap();
+    let digest: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(broken)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let deleted = rig
+        .run(Command::DeleteAgent {
+            id: "broken".into(),
+            expected_digest: digest,
+        })
+        .await;
+    assert_eq!(deleted, Reply::Ok);
+    assert!(!directory.join("broken.toml").exists());
 }
 
 #[tokio::test]
