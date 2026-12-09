@@ -4,6 +4,8 @@ fn main() {
     dioxus::launch(a206_ui::App);
 }
 #[cfg(not(target_arch = "wasm32"))]
+mod agents_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod doctor_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod extension_cli;
@@ -21,6 +23,8 @@ mod schedule_cli;
 mod search_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod setup_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod staffing_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod teams_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
@@ -148,6 +152,21 @@ mod native {
         },
         /// Show every conversation with a response in progress.
         Running,
+        /// List the gateway's agents and any agent file that could not be
+        /// used; or show, create, edit, disable, enable, delete or start one.
+        Agents {
+            #[command(subcommand)]
+            command: Option<crate::agents_cli::AgentsAction>,
+        },
+        /// List which agents are staffed on which projects, with their grants
+        /// and budgets there; or change one.
+        Staffing {
+            #[command(subcommand)]
+            command: Option<crate::staffing_cli::StaffingAction>,
+            /// List only this project's staffing: its ID or exact name.
+            #[arg(long)]
+            project: Option<String>,
+        },
         /// Show the agent profiles subagents can start from, and any profile
         /// file that could not be used.
         Profiles,
@@ -614,7 +633,7 @@ mod native {
     }
     /// The project `selector` names: an existing project's id, or the exact
     /// name of exactly one project.
-    async fn project_id(
+    pub(crate) async fn project_id(
         client: &a206_runtime::client::Client,
         selector: &str,
     ) -> anyhow::Result<uuid::Uuid> {
@@ -628,7 +647,7 @@ mod native {
     /// The project in `projects` that `selector` names. An existing
     /// project's id wins over a project named like an id; otherwise the name
     /// must match exactly one project.
-    fn select_project(
+    pub(crate) fn select_project(
         projects: &[a206_core::Project],
         selector: &str,
     ) -> anyhow::Result<uuid::Uuid> {
@@ -1050,6 +1069,12 @@ mod native {
                 }
                 if let Action::Running = action {
                     return crate::running_cli::run(&client).await;
+                }
+                if let Action::Agents { command } = action {
+                    return crate::agents_cli::run(&client, command).await;
+                }
+                if let Action::Staffing { command, project } = action {
+                    return crate::staffing_cli::run(&client, command, project).await;
                 }
                 if let Action::Profiles = action {
                     return crate::profiles_cli::run(&client).await;
