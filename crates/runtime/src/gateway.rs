@@ -2200,11 +2200,9 @@ impl Gateway {
                 id,
                 expected_revision,
                 change,
-            } => Ok(Reply::Ticket(Box::new(self.change_ticket(
-                id,
-                expected_revision,
-                change,
-            )?))),
+            } => Ok(Reply::Ticket(Box::new(
+                self.change_ticket(id, expected_revision, change).await?,
+            ))),
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,

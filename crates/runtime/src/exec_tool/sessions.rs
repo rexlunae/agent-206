@@ -784,6 +784,7 @@ mod tests {
             capabilities: capabilities.iter().copied().collect(),
             programs: vec![],
             agent: None,
+            ticket: None,
         }
     }
 

@@ -48,6 +48,7 @@ impl Rig {
     fn scope(&self, capabilities: &[Capability]) -> ToolScope {
         ToolScope {
             agent: None,
+            ticket: None,
             thread: Id::new_v4(),
             workspace: Some(self.dir.path().into()),
             capabilities: capabilities.iter().copied().collect(),
