@@ -221,6 +221,18 @@ fn snapshot() -> (Snapshot, Uuid) {
             source: a206_core::PluginSource::Bundled,
         },
     }];
+    // An agent staffed on the project, so its page shows a populated queue.
+    if let Some(project) = snapshot.projects.first().map(|project| project.id) {
+        snapshot.staffing.push(a206_core::Staffing {
+            agent: "rae".to_string(),
+            project,
+            capabilities: a206_core::Function::Code.ceiling(),
+            tool_permissions: Default::default(),
+            budget: a206_core::ToolBudget::default(),
+            daily_tokens: None,
+            default: true,
+        });
+    }
     (snapshot, id)
 }
 
@@ -264,12 +276,37 @@ fn render(path: &str, page: Page, details: Details) -> String {
     let mut dom = VirtualDom::new(Root);
     dom.provide_root_context(Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>);
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
+    // Pages that ask the gateway, such as an agent's, get its agents and queue.
+    let project = page.snapshot.projects.first().map(|project| project.id);
+    dom.provide_root_context(crate::state::Answers(Rc::new(
+        crate::agents::tests::answers(project.unwrap_or_default()),
+    )));
     dom.provide_root_context(page);
     dom.rebuild_in_place();
     // An old task address opens its dialog and moves to the page under it;
     // a dialog then learns it opens in place here.
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
+    }
+    if path.starts_with("/agents") {
+        // Let the page's reads come back and render what they bring.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        for _ in 0..4 {
+            runtime.block_on(async {
+                let _quiet =
+                    tokio::time::timeout(std::time::Duration::from_millis(50), dom.wait_for_work())
+                        .await;
+            });
+            dom.render_immediate(&mut dioxus::core::NoOpMutations);
+        }
+        let html = dioxus_ssr::render(&dom);
+        assert!(
+            path != "/agents/rae" || html.contains("Tag the release"),
+            "the agent page at {path} did not show its queue"
+        );
     }
     if details != Details::Closed
         && let Some(shared) = crate::state::provided::<crate::conversation::Details>(&dom)
@@ -465,6 +502,7 @@ fn page_paths() -> Vec<String> {
         "/schedules",
         "/settings/appearance",
         "/agents",
+        "/agents/rae",
         "/settings",
         "/settings/tools",
         "/settings/security",
@@ -730,6 +768,7 @@ fn pages_stay_usable_in_a_narrow_window() {
         "/settings".to_string(),
         "/settings/tools".to_string(),
         "/agents".to_string(),
+        "/agents/rae".to_string(),
         format!("/conversations/{chat}"),
     ];
     let mut failures = Vec::new();

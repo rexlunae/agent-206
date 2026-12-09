@@ -76,7 +76,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-002 | Conforms | Every field with its limit; unknown keys refused; `capabilities` above the function's ceiling refused (`agents::tests`) |
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
-| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
+| AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); the desktop and web app create (a step-by-step dialog), edit, disable and delete agents on the Agents page and each agent's page (UI tests); the terminal client does not, and delete has no open-ticket check because tickets do not exist |
 | AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
 | AGT-007 | Partial | A disabled agent cannot start new conversations; its existing conversations still run; tickets do not exist |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
@@ -87,7 +87,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), offered on each agent's page in the desktop and web app with grants chosen within the agent's ceiling (UI tests); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
 | AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project (gateway test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
@@ -142,8 +142,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-090 | Partial | Work board per project with status lanes for work items; clients do not show tickets yet |
 | TKT-093 | Partial | `TicketTrail` returns every holder with how and when each took it and for how long; clients do not show it yet |
 | TKT-094 | Missing | |
-| TKT-095 | Partial | `AgentQueue` groups an agent's tickets as the page needs; clients do not show it yet |
-| TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; no queue page |
+| TKT-095 | Partial | `AgentQueue` groups an agent's tickets; each agent's page in the desktop and web app shows them as Active, Ready in order, Waiting with its reason, In review, Reviewing and Recently closed, with `max_active`, how many it holds, each ticket's priority and time in its status (UI tests); the page opens from the Agents list only, ticket summaries carry no requester and tickets in review do not name their reviewers |
+| TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; the queue page does not offer them yet |
 | TKT-097 | Conforms | `agent queue AGENT` and `ticket trail TICKET` print TOML |
 | TKT-091 | Conforms | `agent206 ticket list\|show\|history\|trail\|new\|comment\|assign\|status\|close\|check\|criterion` |
 | TKT-092 | Conforms | Tickets and their history live in their own tables, read in pages; at most 4,096 open per project |

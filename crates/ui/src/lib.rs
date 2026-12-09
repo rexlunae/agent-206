@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 mod activity;
 mod agent_files;
+mod agents;
 mod appearance_navigation;
 mod audit;
 mod budgets;
@@ -17,6 +18,7 @@ mod error;
 mod extensions;
 mod files;
 mod forms;
+mod fresh;
 mod health;
 mod imports;
 mod inbox;
@@ -53,6 +55,7 @@ mod streaming_tests;
 mod subagents;
 mod tasks;
 mod teams;
+mod tickets;
 mod tools;
 mod totp_enrollment;
 mod vault;

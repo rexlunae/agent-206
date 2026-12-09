@@ -6,6 +6,7 @@ use crate::pages::Gateway;
 use crate::{
     PageFrame, Shell,
     activity::Activity,
+    agents::Agent,
     conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
     imports::Imports,
     inbox::Inbox,
@@ -65,6 +66,9 @@ pub(crate) enum Route {
     #[redirect("/settings/modes", || Route::Prompts {})]
     #[route("/agents")]
     Prompts {},
+    /// One agent: what it is, where it works and its queue.
+    #[route("/agents/:id")]
+    Agent { id: String },
     /// A dialog over the page it was opened from, not a page of its own.
     #[route("/settings/appearance")]
     Appearance {},
@@ -119,7 +123,7 @@ impl Route {
             Self::Memory { .. } => IconName::Bookmark,
             Self::Schedules {} => IconName::Calendar,
             Self::Settings {} | Self::Appearance {} => IconName::Settings,
-            Self::Prompts {} => IconName::User,
+            Self::Prompts {} | Self::Agent { .. } => IconName::User,
             Self::Security {} => IconName::Lock,
             Self::Imports {} => IconName::Download,
             Self::Joshua {} => IconName::Terminal,
@@ -165,6 +169,7 @@ impl Route {
     pub(crate) fn current_for(&self, shown: &Self) -> NavCurrent {
         match (self, shown) {
             (Self::Conversations {}, Self::Chat { .. }) => NavCurrent::Section,
+            (Self::Prompts {}, Self::Agent { .. }) => NavCurrent::Section,
             _ if self.is_current(shown) => NavCurrent::Page,
             _ => NavCurrent::No,
         }
@@ -214,6 +219,7 @@ impl Route {
             Self::Settings {} => "Settings",
             Self::Appearance {} => "Appearance",
             Self::Prompts {} => "Agents",
+            Self::Agent { .. } => "Agent",
             Self::Security {} => "Security",
             Self::Imports {} => "Import",
             Self::Joshua {} => "Joshua",
@@ -1333,6 +1339,43 @@ pub(crate) mod tests {
             );
             dom.provide_root_context(crate::Preloaded(snapshot));
             Self::mounted(dom)
+        }
+        /// [`Live::app`], with commands answered by `answer` in place of the
+        /// gateway.
+        pub(crate) fn app_answering(
+            path: &str,
+            snapshot: a206_core::Snapshot,
+            answer: impl Fn(&a206_core::Command) -> Option<a206_core::Reply> + 'static,
+        ) -> Self {
+            use dioxus::history::{History, MemoryHistory};
+            use std::rc::Rc;
+            configured();
+            dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
+            let dom = VirtualDom::new(crate::App);
+            dom.provide_root_context(
+                Rc::new(MemoryHistory::with_initial_path(path)) as Rc<dyn History>
+            );
+            dom.provide_root_context(crate::Preloaded(snapshot));
+            dom.provide_root_context(crate::state::Answers(Rc::new(answer)));
+            Self::mounted(dom)
+        }
+        /// Let the page's tasks run, as the gateway's answers arrive, and
+        /// render what they change.
+        pub(crate) fn work(&mut self) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a test runtime");
+            for _ in 0..4 {
+                runtime.block_on(async {
+                    let _quiet = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        self.dom.wait_for_work(),
+                    )
+                    .await;
+                });
+                self.settle();
+            }
         }
         /// Go to `route`, as a link to it would.
         pub(crate) fn go(&mut self, route: Route) {

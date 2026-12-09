@@ -70,6 +70,10 @@ pub(crate) fn setup_required() -> bool {
 /// Send a command; a gateway-reported failure arrives as `Err` with its causes.
 pub(crate) async fn call(command: Command) -> Result<Reply, ErrorReport> {
     let operation = command.name();
+    #[cfg(test)]
+    if let Some(reply) = crate::state::answer(&command) {
+        return reply.into_result();
+    }
     let result = request(command).await.and_then(Reply::into_result);
     if let Err(report) = &result {
         error::record(operation, report);
@@ -225,6 +229,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
             | Command::CreateSubagent { .. }
             | Command::CreateProfileSubagent { .. }
             | Command::StartTeam { .. }
+            | Command::StartAgentConversation { .. }
     );
     // A task dialog opened while the command was out (Import from the menu,
     // say) keeps its place: moving to the new conversation would close it

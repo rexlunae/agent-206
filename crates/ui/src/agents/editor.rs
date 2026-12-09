@@ -1,0 +1,421 @@
+//! Creating or editing an agent: a dialog of steps, Who it is, What it
+//! does, Who it works with and How it works, saved against the version the
+//! user opened (AGT-005).
+use crate::{agent_files::Toggle, call, error::ErrorNotice};
+use a206_core::{
+    Agent, AgentDraft, AgentModel, Capability, Command, ErrorReport, Function, Reply, Snapshot,
+    agents::{MAX_ACTIVE, MAX_AVATAR, MAX_INSTRUCTIONS, MAX_NAME, MAX_PERSONALITY, MAX_ROLE},
+    profiles::valid_id,
+};
+use fc_dioxus::prelude::*;
+use std::collections::BTreeSet;
+
+/// A step of the dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Who,
+    Work,
+    Team,
+    How,
+}
+impl Part {
+    const ALL: [Self; 4] = [Self::Who, Self::Work, Self::Team, Self::How];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Who => "Who it is",
+            Self::Work => "What it does",
+            Self::Team => "Who it works with",
+            Self::How => "How it works",
+        }
+    }
+    fn next(self) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .position(|part| *part == self)
+            .and_then(|at| Self::ALL.get(at + 1))
+            .copied()
+    }
+    fn previous(self) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .position(|part| *part == self)
+            .and_then(|at| at.checked_sub(1))
+            .and_then(|at| Self::ALL.get(at))
+            .copied()
+    }
+}
+
+/// What the form holds, checked against the gateway's limits.
+#[derive(Clone, PartialEq)]
+struct Fields {
+    id: String,
+    name: String,
+    avatar: String,
+    role: String,
+    personality: String,
+    instructions: String,
+}
+impl Fields {
+    /// Why the step `part` cannot be saved yet, if it cannot.
+    fn problem(&self, part: Part) -> Option<&'static str> {
+        match part {
+            Part::Who if !valid_id(self.id.trim()) => {
+                Some("The ID is 1–64 lowercase letters, digits, - or _.")
+            }
+            Part::Who if self.name.trim().is_empty() || self.name.trim().len() > MAX_NAME => {
+                Some("The name is 1–80 bytes.")
+            }
+            Part::Who if self.avatar.trim().len() > MAX_AVATAR => {
+                Some("The avatar is at most 16 bytes: an emoji or a short glyph.")
+            }
+            Part::Who if self.role.trim().is_empty() || self.role.trim().len() > MAX_ROLE => {
+                Some("The role says what the agent is responsible for, in up to 2 KiB.")
+            }
+            Part::Who if self.personality.trim().len() > MAX_PERSONALITY => {
+                Some("The personality is at most 8 KiB.")
+            }
+            Part::How if self.instructions.len() > MAX_INSTRUCTIONS => {
+                Some("The instructions are at most 16 KiB.")
+            }
+            _ => None,
+        }
+    }
+    fn complete(&self) -> bool {
+        Part::ALL.iter().all(|part| self.problem(*part).is_none())
+    }
+}
+
+/// The models the provider APIs list, as choices: the value is the
+/// choice's position, the label names the model and its connection.
+fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
+    snapshot
+        .settings
+        .providers
+        .iter()
+        .flat_map(|provider| {
+            snapshot
+                .catalogs
+                .iter()
+                .filter(move |catalog| catalog.provider == provider.id)
+                .flat_map(|catalog| &catalog.models)
+                .map(move |model| {
+                    (
+                        AgentModel {
+                            model: model.key.model.clone(),
+                            connection: Some(provider.label.clone()),
+                        },
+                        format!("{} on {}", model.name, provider.label),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// The dialog. `initial` is the agent being edited, or `None` for a new
+/// one; `onsaved` gets the saved agent's ID.
+#[component]
+pub(crate) fn AgentDialog(
+    initial: Option<Agent>,
+    onclose: EventHandler<()>,
+    onsaved: EventHandler<String>,
+) -> Element {
+    let creating = initial.is_none();
+    let start = initial
+        .as_ref()
+        .map(|agent| agent.definition.clone())
+        .unwrap_or_else(|| AgentDraft {
+            id: String::new(),
+            name: String::new(),
+            role: String::new(),
+            personality: None,
+            function: Function::Chat,
+            instructions: String::new(),
+            model: None,
+            helper_models: Vec::new(),
+            capabilities: None,
+            routes: Vec::new(),
+            reviewers: Vec::new(),
+            skills: Vec::new(),
+            max_active: 1,
+            accepts_from: Vec::new(),
+            avatar: None,
+            disabled: false,
+        });
+    let digest = initial.as_ref().map(|agent| agent.digest.clone());
+    let kept = use_hook(|| start.clone());
+    let mut id = use_signal(|| start.id.clone());
+    let mut name = use_signal(|| start.name.clone());
+    let mut avatar = use_signal(|| start.avatar.clone().unwrap_or_default());
+    let mut role = use_signal(|| start.role.clone());
+    let mut personality = use_signal(|| start.personality.clone().unwrap_or_default());
+    let mut instructions = use_signal(|| start.instructions.clone());
+    let mut function = use_signal(|| start.function);
+    let mut model = use_signal(|| start.model.clone());
+    let mut own = use_signal(|| start.capabilities.clone());
+    let mut routes = use_signal(|| start.routes.clone());
+    let mut reviewers = use_signal(|| start.reviewers.clone());
+    let mut max_active = use_signal(|| start.max_active);
+    let mut at = use_signal(|| Part::Who);
+    let mut busy = use_signal(|| false);
+    let mut failure = use_signal(|| None::<ErrorReport>);
+    let others = super::use_agents();
+    let models = crate::use_snapshot(model_choices);
+
+    let fields = Fields {
+        id: id(),
+        name: name(),
+        avatar: avatar(),
+        role: role(),
+        personality: personality(),
+        instructions: instructions(),
+    };
+    let shown = at();
+    let problem = fields.problem(shown);
+    let complete = fields.complete();
+    let draft = move || AgentDraft {
+        id: id.peek().trim().to_owned(),
+        name: name.peek().trim().to_owned(),
+        role: role.peek().trim().to_owned(),
+        personality: crate::agent_files::optional(&personality.peek()),
+        function: *function.peek(),
+        instructions: instructions.peek().clone(),
+        model: model.peek().clone(),
+        helper_models: kept.helper_models.clone(),
+        capabilities: own.peek().clone(),
+        routes: routes.peek().clone(),
+        reviewers: reviewers.peek().clone(),
+        skills: kept.skills.clone(),
+        max_active: *max_active.peek(),
+        accepts_from: kept.accepts_from.clone(),
+        avatar: crate::agent_files::optional(&avatar.peek()),
+        disabled: kept.disabled,
+    };
+    let save = move |_| {
+        let draft = draft();
+        let saved = draft.id.clone();
+        let expected_digest = digest.clone();
+        busy.set(true);
+        failure.set(None);
+        spawn(async move {
+            match call(Command::SaveAgent {
+                draft,
+                expected_digest,
+            })
+            .await
+            {
+                Ok(Reply::Ok) => onsaved.call(saved),
+                Ok(Reply::Error(report)) | Err(report) => failure.set(Some(report)),
+                Ok(_) => failure.set(Some(crate::fresh::unexpected("a saved agent"))),
+            }
+            busy.set(false);
+        });
+    };
+
+    let function_value = use_memo(move || Some(format!("{:?}", function())));
+    let model_value = use_memo(move || {
+        let chosen = model();
+        Some(
+            models
+                .read()
+                .iter()
+                .position(|(choice, _)| Some(choice) == chosen.as_ref())
+                .map_or_else(|| "none".to_owned(), |at| at.to_string()),
+        )
+    });
+    let active_value = use_memo(move || Some(max_active().to_string()));
+    let ceiling = function().ceiling();
+    let teammates: Vec<MultiOption> = others
+        .value
+        .read()
+        .iter()
+        .flat_map(|listed| listed.agents.iter())
+        .filter(|agent| agent.id != id())
+        .map(|agent| MultiOption {
+            value: agent.id.clone(),
+            title: agent.name.clone(),
+            description: Some(agent.function.label().to_owned()),
+            availability: Availability::Enabled,
+        })
+        .collect();
+
+    rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Lg, scrollable: true,
+        title: rsx! { if creating { "New agent" } else { "Edit {kept.name}" } },
+        footer: rsx! {
+            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            if let Some(previous) = shown.previous() {
+                Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(previous), "Back" }
+            }
+            if let Some(next) = shown.next() {
+                Button { variant: if creating { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                    availability: Availability::enabled_when(problem.is_none()),
+                    onclick: move |_| at.set(next), "Next" }
+            }
+            if !creating || shown.next().is_none() {
+                Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(complete && !busy()), onclick: save,
+                    if busy() { "Saving…" } else if creating { "Create agent" } else { "Save agent" } }
+            }
+        },
+        Stack {
+            Steps { label: name!("Agent steps"),
+                for part in Part::ALL {
+                    PartStep { key: "{part:?}", part, current: part == shown,
+                        state: if part == shown { StepState::Upcoming } else if fields.problem(part).is_none() { StepState::Complete } else { StepState::Failed },
+                        onchoose: move |part| at.set(part) }
+                }
+            }
+            if let Some(report) = failure() {
+                ErrorNotice { report, title: "Agent not saved".to_string(), dismiss: move |()| failure.set(None) }
+            }
+            match shown {
+                Part::Who => rsx! {
+                    if creating {
+                        Field { label: rsx! { "ID" }, hint: rsx! { "Its file name: lowercase letters, digits, - and _. It cannot be changed later." },
+                            Input { value: ReadSignal::from(id), oninput: move |value| id.set(value), placeholder: "release-manager" }
+                        }
+                    } else {
+                        Field { label: rsx! { "ID" }, code { "{kept.id}" } }
+                    }
+                    Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value| name.set(value), placeholder: "What you call it" } }
+                    Field { label: rsx! { "Avatar" }, hint: rsx! { "An emoji or a short glyph shown beside its name. Leave empty for its initials." },
+                        Input { value: ReadSignal::from(avatar), oninput: move |value| avatar.set(value) }
+                    }
+                    Field { label: rsx! { "Role" }, hint: rsx! { "What it is responsible for, and what it is not." },
+                        Textarea { value: ReadSignal::from(role), oninput: move |value| role.set(value), rows: "3" }
+                    }
+                    Field { label: rsx! { "Personality" }, hint: rsx! { "Optional: its voice, temperament and habits of mind." },
+                        Textarea { value: ReadSignal::from(personality), oninput: move |value| personality.set(value), rows: "3" }
+                    }
+                },
+                Part::Work => rsx! {
+                    Field { label: rsx! { "Function" }, hint: rsx! { {super::purpose(function())} },
+                        Select { label: name!("Agent function"), value: ReadSignal::from(function_value),
+                            options: Function::ALL.into_iter().map(|f| SelectChoice::new(format!("{f:?}"), f.label())).collect(),
+                            onchange: move |value: String| {
+                                if let Some(chosen) = Function::ALL.into_iter().find(|f| format!("{f:?}") == value) {
+                                    function.set(chosen);
+                                    // Its own capabilities stay within the new ceiling.
+                                    let ceiling = chosen.ceiling();
+                                    own.with_mut(|own| if let Some(set) = own { set.retain(|c| ceiling.contains(c)); });
+                                }
+                            } }
+                    }
+                    Field { label: rsx! { "Model" }, hint: rsx! { "Chosen from the models your providers list. Until you choose one, it cannot start work." },
+                        Select { label: name!("Agent model"), value: ReadSignal::from(model_value),
+                            options: std::iter::once(SelectChoice::new("none", "Not chosen yet"))
+                                .chain(models.read().iter().enumerate().map(|(at, (_, label))| SelectChoice::new(at.to_string(), label.clone())))
+                                .collect(),
+                            onchange: move |value: String| model.set(value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone()))) }
+                    }
+                    Field { label: rsx! { "The most it may hold" }, hint: rsx! { "Its function allows these. Narrow them here; each project's staffing grants within what is left." },
+                      Stack {
+                        Toggle { label: rsx! { "Everything its function allows" }, selected: own().is_none(),
+                            onchange: move |all: bool| own.set(if all { None } else { Some(function.peek().ceiling()) }) }
+                        if let Some(set) = own() {
+                            for capability in ceiling.iter().copied() {
+                                Toggle { key: "{capability:?}", label: rsx! { "{capability.label()}" }, selected: set.contains(&capability),
+                                    onchange: move |on: bool| own.with_mut(|own| choose(own, capability, on)) }
+                            }
+                        }
+                      }
+                    }
+                },
+                Part::Team => rsx! {
+                    Field { label: rsx! { "Hands tickets to" }, hint: rsx! { "The agents it may pass work on to. It hands tickets to no one else." },
+                        MultiSelect { label: rsx! { "Agents it hands tickets to" }, legend: rsx! { "Hands tickets to" }, name: "routes",
+                            options: teammates.clone(), values: ReadSignal::from(routes), onchange: move |chosen| routes.set(chosen) }
+                    }
+                    Field { label: rsx! { "Reviewed by" }, hint: rsx! { "Agents that review its tickets before they close." },
+                        MultiSelect { label: rsx! { "Agents that review its tickets" }, legend: rsx! { "Reviewed by" }, name: "reviewers",
+                            options: teammates, values: ReadSignal::from(reviewers), onchange: move |chosen| reviewers.set(chosen) }
+                    }
+                    Field { label: rsx! { "Tickets at once" }, hint: rsx! { "How many tickets it works at the same time." },
+                        Select { label: name!("Tickets it works at once"), value: ReadSignal::from(active_value),
+                            options: (1..=MAX_ACTIVE).map(|n| SelectChoice::new(n.to_string(), n.to_string())).collect(),
+                            onchange: move |value: String| if let Ok(n) = value.parse() { max_active.set(n) } }
+                    }
+                },
+                Part::How => rsx! {
+                    Field { label: rsx! { "Instructions" }, hint: rsx! { "Standing working instructions. They describe how to work; they cannot grant permissions." },
+                        Textarea { value: ReadSignal::from(instructions), oninput: move |value| instructions.set(value), rows: "10" }
+                    }
+                },
+            }
+            if let Some(problem) = problem { Text { tone: TextTone::Muted, "{problem}" } }
+        }
+    } }
+}
+
+/// Add `capability` to the agent's own set, or take it out.
+fn choose(own: &mut Option<BTreeSet<Capability>>, capability: Capability, on: bool) {
+    if let Some(set) = own {
+        if on {
+            set.insert(capability);
+        } else {
+            set.remove(&capability);
+        }
+    }
+}
+
+#[component]
+fn PartStep(part: Part, current: bool, state: StepState, onchoose: EventHandler<Part>) -> Element {
+    let choose = use_callback(move |()| onchoose.call(part));
+    rsx! { Step { state, current, action: StepAction::Button(choose), "{part.title()}" } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields() -> Fields {
+        Fields {
+            id: "release-manager".into(),
+            name: "Rae".into(),
+            avatar: String::new(),
+            role: "Ships releases.".into(),
+            personality: String::new(),
+            instructions: String::new(),
+        }
+    }
+
+    #[test]
+    fn each_step_says_what_it_still_needs() {
+        assert!(fields().complete());
+        let bad_id = Fields {
+            id: "Release Manager".into(),
+            ..fields()
+        };
+        assert!(bad_id.problem(Part::Who).is_some());
+        assert!(bad_id.problem(Part::How).is_none());
+        let no_role = Fields {
+            role: "  ".into(),
+            ..fields()
+        };
+        assert!(!no_role.complete());
+        let long = Fields {
+            instructions: "x".repeat(MAX_INSTRUCTIONS + 1),
+            ..fields()
+        };
+        assert!(long.problem(Part::How).is_some());
+        assert!(long.problem(Part::Who).is_none());
+    }
+
+    #[test]
+    fn steps_go_forward_and_back_in_order() {
+        assert_eq!(Part::Who.next(), Some(Part::Work));
+        assert_eq!(Part::How.next(), None);
+        assert_eq!(Part::Who.previous(), None);
+        assert_eq!(Part::How.previous(), Some(Part::Team));
+    }
+
+    #[test]
+    fn narrowing_keeps_only_what_is_chosen() {
+        let mut own = Some(Function::Code.ceiling());
+        choose(&mut own, Capability::Execute, false);
+        assert!(!own.as_ref().unwrap().contains(&Capability::Execute));
+        choose(&mut own, Capability::Execute, true);
+        assert!(own.as_ref().unwrap().contains(&Capability::Execute));
+        let mut all = None;
+        choose(&mut all, Capability::Execute, false);
+        assert_eq!(all, None);
+    }
+}
