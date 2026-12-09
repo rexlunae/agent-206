@@ -486,6 +486,18 @@ fn normalized(path: &Path) -> PathBuf {
     out
 }
 
+/// Whether `path`'s directory, links followed, is inside `root`. One that
+/// does not exist yet is taken as inside: there is nothing there to read.
+fn resolves_inside(root: &Path, path: &Path) -> bool {
+    let (Ok(root), Some(parent)) = (std::fs::canonicalize(root), path.parent()) else {
+        return false;
+    };
+    match std::fs::canonicalize(parent) {
+        Ok(parent) => parent.starts_with(root),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The personality text in `paths`: each existing file's trimmed UTF-8
 /// text, joined in order. `None` when there is none, or when a file cannot
 /// be read in full as text or the whole exceeds the personality limit, so
@@ -692,7 +704,7 @@ pub fn preview(root: &Path, settings: &Settings, vault_exists: Option<bool>) -> 
     let (personal, outside): (Vec<_>, Vec<_>) = [soul, workspace.join("IDENTITY.md")]
         .into_iter()
         .map(|path| normalized(&path))
-        .partition(|path| path.starts_with(root));
+        .partition(|path| path.starts_with(root) && resolves_inside(root, path));
     let personality = personality(root, &personal);
     if !outside.is_empty()
         || (personality.is_none() && personal.iter().any(|p| exists(p)))
@@ -874,11 +886,24 @@ execute_command = "Deny"
         let soul = dir.path().join("SOUL.md");
         // A link to another file in the source is refused like any link.
         std::os::unix::fs::symlink(dir.path().join("notes.md"), &soul).unwrap();
-        assert_eq!(personality(dir.path(), &[soul]), None);
+        assert_eq!(personality(dir.path(), std::slice::from_ref(&soul)), None);
         // So is a file under a linked directory that leads out of it.
         let linked = dir.path().join("workspace");
         std::os::unix::fs::symlink(elsewhere.path(), &linked).unwrap();
         assert_eq!(personality(dir.path(), &[linked.join("SOUL.md")]), None);
+        // In a preview, a SOUL.md in the source is still offered beside an
+        // IDENTITY.md under that linked workspace, which is reported.
+        std::fs::remove_file(&soul).unwrap();
+        write(&soul, &a);
+        write(&elsewhere.path().join("IDENTITY.md"), &b);
+        write(&dir.path().join("config.toml"), "soul_path = \"SOUL.md\"\n");
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality.expect("in-source SOUL.md").text, a);
+        assert!(
+            preview
+                .unsupported
+                .contains(&Unsupported::WorkspaceInstructions)
+        );
     }
 
     fn rand_port() -> u16 {
