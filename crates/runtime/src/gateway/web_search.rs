@@ -82,6 +82,7 @@ mod tests {
                 capabilities: Default::default(),
                 programs: vec![],
                 agent: None,
+                ticket: None,
             },
         )
         .with_subscriber(subscriber)

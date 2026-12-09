@@ -121,7 +121,7 @@ pub(crate) fn Shell() -> Element {
     let setup = (state.setup)();
     // Shared, so the conversation list can offer the palette as Search.
     let palette::Open(mut palette) = use_context_provider(|| palette::Open(Signal::new(false)));
-    use_context_provider(|| crate::tasks::Tasks(Signal::new(None)));
+    use_context_provider(crate::tasks::Tasks::new);
     // Here, not in the sidebar, so each width outlives the sidebar while
     // setup hides it, and the menu bar can fold it too.
     use_context_provider(NavWidths::new);

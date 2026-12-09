@@ -266,12 +266,68 @@ impl Gateway {
         view(&store, write.ticket)
     }
 
-    pub(super) fn change_ticket(
+    /// Change a ticket as the user. When the change closes it, the leases
+    /// lent for it end (AUTH-085).
+    pub(super) async fn change_ticket(
         &self,
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
     ) -> Result<TicketView> {
+        let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
+        if reopening {
+            let unconfirmed = {
+                let store = self.lock()?;
+                let ticket = stored(&store, id)?.ticket;
+                !ticket.status.is_open() && !store.ticket_leases_ended(id, ticket.status_since)?
+            };
+            if unconfirmed {
+                // Ending them when it closed failed: a lease lent before
+                // it closed must not come back with it, so they end first,
+                // and the ticket stays closed if they cannot.
+                self.try_end_ticket_leases(id).await?;
+            }
+        }
+        let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
+        if reopening && view.ticket.status.is_open() {
+            self.lock()?.clear_ticket_leases_ended(id)?;
+        }
+        if closed {
+            // The change is saved, so a failure is logged rather than
+            // returned: the gateway never names a closed ticket on a
+            // credential use, so its leases cannot be spent; they end at
+            // their own time limit, or before the ticket reopens.
+            match self.try_end_ticket_leases(id).await {
+                Ok(()) => self
+                    .lock()?
+                    .set_ticket_leases_ended(id, view.ticket.status_since)?,
+                Err(error) => {
+                    crate::error::handle("end_ticket_leases", &error);
+                }
+            }
+        }
+        Ok(view)
+    }
+
+    /// Ask the broker to end the leases lent for a ticket, when there is a
+    /// vault.
+    async fn try_end_ticket_leases(&self, ticket: Id) -> Result<()> {
+        let root = self.lock()?.root.clone();
+        if !a206_broker::vault_path(&root).exists() {
+            return Ok(());
+        }
+        let pairing = self.pairing()?;
+        crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await?;
+        Ok(())
+    }
+
+    /// Write a change and say whether it closed the ticket.
+    fn write_ticket_change(
+        &self,
+        id: Id,
+        expected_revision: Option<u64>,
+        change: TicketChange,
+    ) -> Result<(TicketView, bool)> {
         let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -404,8 +460,9 @@ impl Gateway {
         if ticket.status.is_open() != next.status.is_open() {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
+        let closed = ticket.status.is_open() && !next.status.is_open();
         store.persist_tickets(&writes)?;
-        view(&store, next)
+        Ok((view(&store, next)?, closed))
     }
 }
 
