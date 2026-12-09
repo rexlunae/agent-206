@@ -1,24 +1,31 @@
-//! Journal events in words, each with the page that shows what changed.
-use crate::route::Route;
+//! Journal events in words, each with the page or settings dialog section that shows what changed.
+use crate::{overlays::SettingsSection, route::Route};
 use a206_core::{ApprovalOutcome, DownloadState, EventKind, Id, PromptOutcome, RunState, Snapshot};
 use fc_dioxus::prelude::*;
 
-/// One journal event in words, with the page that shows it.
+/// Where an activity row leads when clicked.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Link {
+    Page(Route),
+    Settings(SettingsSection),
+}
+
+/// One journal event in words, with the destination that shows it.
 pub(super) struct Entry {
     pub(super) icon: IconName,
     pub(super) text: String,
-    pub(super) link: Option<Route>,
+    pub(super) link: Option<Link>,
 }
 
 pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
     let conversation = |id: &Id, text: &dyn Fn(&str) -> String| match snapshot.thread(*id) {
         Some(thread) => (
             text(&format!("“{}”", thread.title)),
-            Some(Route::Chat {
+            Some(Link::Page(Route::Chat {
                 id: *id,
                 split: None,
                 message: None,
-            }),
+            })),
         ),
         None => (text("a conversation that no longer exists"), None),
     };
@@ -101,7 +108,7 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 IconName::Refresh,
                 (
                     format!("Model list updated for {name}"),
-                    Some(Route::Providers {}),
+                    Some(Link::Settings(SettingsSection::Connections)),
                 ),
             )
         }
@@ -117,13 +124,16 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 IconName::Download,
                 (
                     format!("Download {what}: {}", download.name),
-                    Some(Route::Downloads {}),
+                    Some(Link::Page(Route::Downloads {})),
                 ),
             )
         }
         EventKind::SettingsChanged => (
             IconName::Settings,
-            ("Settings saved".to_owned(), Some(Route::Gateway {})),
+            (
+                "Settings saved".to_owned(),
+                Some(Link::Settings(SettingsSection::Gateway)),
+            ),
         ),
         EventKind::ProjectChanged { id } => {
             let name = snapshot
@@ -133,7 +143,10 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 .map_or("A removed project", |project| project.name.as_str());
             (
                 IconName::Folder,
-                (format!("Project {name} changed"), Some(Route::Projects {})),
+                (
+                    format!("Project {name} changed"),
+                    Some(Link::Page(Route::Projects {})),
+                ),
             )
         }
         EventKind::GoalChanged { project, goal } => {
@@ -146,9 +159,9 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 IconName::Check,
                 (
                     format!("Goal {title} changed"),
-                    Some(Route::Work {
+                    Some(Link::Page(Route::Work {
                         project: Some(*project),
-                    }),
+                    })),
                 ),
             )
         }
@@ -162,9 +175,9 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 IconName::Edit,
                 (
                     format!("Work item {title} changed"),
-                    Some(Route::Work {
+                    Some(Link::Page(Route::Work {
                         project: Some(*project),
-                    }),
+                    })),
                 ),
             )
         }
@@ -172,14 +185,14 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
             IconName::Send,
             (
                 format!("Messenger {name} changed"),
-                Some(Route::Messengers {}),
+                Some(Link::Settings(SettingsSection::Messengers)),
             ),
         ),
         EventKind::McpServerChanged { name } => (
             IconName::Code,
             (
                 format!("MCP server {name} changed"),
-                Some(Route::Extensions {}),
+                Some(Link::Page(Route::Extensions {})),
             ),
         ),
         EventKind::ExtensionChanged { id } => {
@@ -190,7 +203,7 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 IconName::Plus,
                 (
                     format!("Extension {name} changed"),
-                    Some(Route::Extensions {}),
+                    Some(Link::Page(Route::Extensions {})),
                 ),
             )
         }

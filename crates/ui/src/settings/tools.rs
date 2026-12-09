@@ -14,12 +14,16 @@ enum Adding {
 }
 
 #[component]
-pub(crate) fn Tools() -> Element {
+pub(crate) fn ToolsContent() -> Element {
     let mut adding = use_signal(|| None::<Adding>);
-    rsx! { PageFrame { icon: IconName::GitBranch, title: "Commands & git",
-        description: "What agents' sandboxed commands may run, and the credentials their git tools use.",
-        ProgramDirectories { onadd: move |_| adding.set(Some(Adding::Directory)) }
-        GitCredentials { onadd: move |_| adding.set(Some(Adding::Credential)) }
+    let removing = crate::Saving::use_new();
+    crate::overlays::DialogBusy::use_guard(adding().is_some() || removing.sending());
+    rsx! { Stack {
+        if let Some(report) = removing.rejected() {
+            crate::error::ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| removing.dismiss() }
+        }
+        ProgramDirectories { removing, onadd: move |_| adding.set(Some(Adding::Directory)) }
+        GitCredentials { removing, onadd: move |_| adding.set(Some(Adding::Credential)) }
         match adding() {
             Some(Adding::Directory) => rsx! { AddDirectory { onclose: move |_| adding.set(None) } },
             Some(Adding::Credential) => rsx! { AddGitCredential { onclose: move |_| adding.set(None) } },
@@ -28,12 +32,21 @@ pub(crate) fn Tools() -> Element {
     } }
 }
 
+#[component]
+pub(crate) fn Tools() -> Element {
+    rsx! { PageFrame { icon: IconName::GitBranch, title: "Commands & git",
+        description: "What agents' sandboxed commands may run, and the credentials their git tools use.",
+        ToolsContent {}
+    } }
+}
+
 /// The directories, beyond the system's, whose programs sandboxed commands
 /// may run. The gateway checks and canonicalizes each one when saved.
 #[component]
-fn ProgramDirectories(onadd: EventHandler<()>) -> Element {
+fn ProgramDirectories(removing: crate::Saving, onadd: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let directories = crate::use_snapshot(|snapshot| snapshot.settings.program_directories.clone());
+    let sending = removing.sending();
     rsx! { PageSection { title: "Command programs",
         note: "Directories whose programs sandboxed commands may run, read-only, besides /usr/bin and /bin.",
         actions: rsx! { Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog", onclick: move |_| onadd.call(()),
@@ -45,7 +58,8 @@ fn ProgramDirectories(onadd: EventHandler<()>) -> Element {
                 for directory in directories.read().iter().cloned() {
                     ListItem { key: "{directory.display()}", headline: rsx! { code { "{directory.display()}" } },
                         trailing: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                            onclick: move |_| { let directory = directory.clone(); state.save_settings(move |settings| settings.program_directories.retain(|d| *d != directory)); },
+                            availability: Availability::enabled_when(!sending),
+                            onclick: move |_| { let directory = directory.clone(); state.save_settings_for(removing, move |settings| settings.program_directories.retain(|d| *d != directory)); },
                             Icon { name: IconName::Trash, size: IconSize::Sm } "Remove" } },
                     }
                 }
@@ -70,9 +84,10 @@ fn AddDirectory(onclose: EventHandler<()>) -> Element {
 /// Which vault credential `git_push` and `git_fetch` send to each forge. The
 /// gateway checks each entry and writes its origin as the vault binds it.
 #[component]
-fn GitCredentials(onadd: EventHandler<()>) -> Element {
+fn GitCredentials(removing: crate::Saving, onadd: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let entries = crate::use_snapshot(|snapshot| snapshot.settings.git_credentials.clone());
+    let sending = removing.sending();
     rsx! { PageSection { title: "Git credentials",
         note: "The vault credential git_push and git_fetch use with each forge. Each call is still approved by you.",
         actions: rsx! { Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog", onclick: move |_| onadd.call(()),
@@ -85,7 +100,8 @@ fn GitCredentials(onadd: EventHandler<()>) -> Element {
                     ListItem { key: "{entry.origin}", headline: rsx! { code { "{entry.origin}" } },
                         supporting: rsx! { "{entry.username} with {entry.credential}" },
                         trailing: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                            onclick: move |_| { let origin = entry.origin.clone(); state.save_settings(move |settings| settings.git_credentials.retain(|e| e.origin != origin)); },
+                            availability: Availability::enabled_when(!sending),
+                            onclick: move |_| { let origin = entry.origin.clone(); state.save_settings_for(removing, move |settings| settings.git_credentials.retain(|e| e.origin != origin)); },
                             Icon { name: IconName::Trash, size: IconSize::Sm } "Remove" } },
                     }
                 }
@@ -203,5 +219,30 @@ mod tests {
             .and_then(|before| before.rsplit("<button").next())
             .unwrap_or_default();
         assert!(submit.contains("disabled"), "{submit}");
+    }
+
+    #[test]
+    fn tools_content_renders_without_h1_and_keeps_lists_and_add_triggers() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.program_directories = vec!["/opt/tools".into()];
+        snapshot.settings.git_credentials = vec![a206_core::GitCredential {
+            origin: "https://forge.invalid".into(),
+            username: "x-access-token".into(),
+            credential: "forge-token".into(),
+            forge: None,
+        }];
+        let html = render_page(snapshot, || rsx! { ToolsContent {} });
+        assert!(
+            !html.contains("<h1"),
+            "modal content must not render h1: {html}"
+        );
+        for shown in [
+            "/opt/tools",
+            "https://forge.invalid",
+            "Add directory",
+            "Add credential",
+        ] {
+            assert!(html.contains(shown), "{shown} missing: {html}");
+        }
     }
 }

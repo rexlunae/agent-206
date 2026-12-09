@@ -15,18 +15,27 @@ enum Opened {
 }
 
 #[component]
-pub(crate) fn Providers() -> Element {
+pub(crate) fn ProvidersContent() -> Element {
     // One connection editor is open at a time.
-    let editing = use_signal(|| None::<Uuid>);
+    let mut editing = use_signal(|| None::<Uuid>);
     let mut opened = use_signal(|| None::<Opened>);
     let providers = crate::use_snapshot(|snapshot| snapshot.settings.providers.clone());
+    let editing_present = editing().is_some_and(|id| providers.read().iter().any(|p| p.id == id));
+    use_effect(move || {
+        if let Some(id) = editing()
+            && !providers.read().iter().any(|p| p.id == id)
+        {
+            editing.set(None);
+        }
+    });
+    crate::overlays::DialogBusy::use_guard(opened().is_some() || editing_present);
     let tasks = crate::tasks::Tasks::listener();
-    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
+    rsx! { Stack {
         PageSection { title: "Model providers", note: "An API endpoint and its vault credential. Its models and reported limits are discovered live.",
             actions: rsx! {
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import…" }
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::Library)), "Provider library" }
-                Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
+                Button { id: "add-provider-button", variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| opened.set(Some(Opened::NewProvider)),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "Add provider" }
             },
             if providers.read().is_empty() {
@@ -55,6 +64,13 @@ pub(crate) fn Providers() -> Element {
             Some(Opened::NewSearch) => rsx! { crate::search_services::AddSearchService { onclose: move |_| opened.set(None) } },
             None => rsx! {},
         }
+    } }
+}
+
+#[component]
+pub(crate) fn Providers() -> Element {
+    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
+        ProvidersContent {}
     } }
 }
 
@@ -94,10 +110,10 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
         }
     });
     let sending = saving.sending();
-    rsx! { Dialog { open: true, onclose, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |()| if !saving.sending() && adding_key.peek().is_none() { onclose.call(()); }, title: rsx! { "Add a provider" }, size: DialogSize::Lg, scrollable: true,
         description: rsx! { "Choose a connector. Its models and account facts come from its API." },
         footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!(adding || sending)), onclick: move |_| if !saving.sending() && adding_key.peek().is_none() { onclose.call(()); }, "Cancel" }
             Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || sending || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
                 state.save_settings_for(saving, |settings| {
                     settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
@@ -158,7 +174,7 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
     let snapshot = state.data.read();
     let catalog = snapshot.catalog(provider_id).cloned();
     rsx! { Card {
-        CardHeader { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } }
+        CardHeader { CardHeading { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } } }
         CardBody {
             if editing() == Some(provider_id) {
                 div {
@@ -179,7 +195,7 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
             }
         }
         CardFooter {
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
+            Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::RefreshCatalog { provider: provider_id }), Icon { name: IconName::Refresh, size: IconSize::Sm } "Refresh models" }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| state.save_settings(|settings| settings.providers.retain(|p| p.id != provider_id)), Icon { name: IconName::Trash, size: IconSize::Sm } "Remove connection" }
         }

@@ -32,7 +32,7 @@ pub(super) fn MessengerCard(now: u64, config: MessengerConfig, status: Messenger
     let send_only = config.kind.is_send_only();
     let name = config.name.clone();
     rsx! { Card {
-        CardHeader { CardTitle { "{config.name}" } CardSubtitle { "{config.kind.label()} · {endpoint}" } }
+        CardHeader { CardHeading { CardTitle { "{config.name}" } CardSubtitle { "{config.kind.label()} · {endpoint}" } } }
         CardBody {
             Cluster {
                 Badge { tone: tone(status.state), "{status.state.label()}" }
@@ -92,7 +92,7 @@ fn ChatSettings(now: u64, config: MessengerConfig, status: MessengerStatus) -> E
             ChatModel { now, name: config.name.clone(), model: config.model.clone() }
             ChatMode { name: config.name.clone(), mode: config.mode }
         }
-        if !model_known { Alert { tone: AlertTone::Warning, title: rsx! { "Model not in a current catalog" }, "The chosen model is not listed by its provider, or that list has expired. New chats cannot start until you refresh the provider on the Connections page or choose another model." } }
+        if !model_known { Alert { tone: AlertTone::Warning, title: rsx! { "Model not in a current catalog" }, "The chosen model is not listed by its provider, or that list has expired. New chats cannot start until you refresh the provider in Connections settings or choose another model." } }
         AllowList { messenger: config.name.clone(), title: "Allowed chats", hint: format!("Chat ids whose messages reach a conversation. While the messenger is connected, Send test posts \"{}\" to that chat.", a206_core::messengers::TEST_MESSAGE), entries: config.allowed_chats.iter().cloned().collect::<Vec<_>>(), senders: false, testable: chat_tests_available(&config, &status) }
         AllowList { messenger: config.name.clone(), title: "Allowed senders", hint: "User ids accepted in allowed chats. Group chats accept only these senders; once any is listed, private chats do too.", entries: config.allowed_users.iter().cloned().collect::<Vec<_>>(), senders: true, testable: false }
         RefusedList { config, status }

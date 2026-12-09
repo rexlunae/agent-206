@@ -40,9 +40,18 @@ impl Tasks {
         let task = (*self.open.peek())?;
         Some((task, *self.openings.peek()))
     }
-    pub(crate) fn open(mut self, task: Task) {
+    /// Opens `task` directly, incrementing the opening counter. Callers inside
+    /// `Shell` should go through [`Self::open`] so sibling overlays close too.
+    pub(crate) fn open_direct(mut self, task: Task) {
         *self.openings.write() += 1;
         self.open.set(Some(task));
+    }
+    pub(crate) fn open(self, task: Task) {
+        if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+            overlays.open_task(task);
+        } else {
+            self.open_direct(task);
+        }
     }
     pub(crate) fn close(mut self) {
         self.open.set(None);
@@ -70,6 +79,7 @@ pub(crate) fn TaskDialog() -> Element {
     let mut open = tasks.open;
     let state = use_context::<State>();
     let needs_setup = crate::use_snapshot(crate::welcome::needs_setup);
+    let overlays = crate::overlays::Overlays::listener();
     // Once per run: closing it means "not now", and the workspace's own
     // banner and the palette reach it again.
     let mut offered = use_signal(|| false);
@@ -78,7 +88,8 @@ pub(crate) fn TaskDialog() -> Element {
         let ready = (state.loaded)() && (state.connected)();
         if ready && needs_setup() && !*offered.peek() {
             offered.set(true);
-            if open.peek().is_none() {
+            let another_open = overlays.is_some_and(|o| o.any_modal_open());
+            if open.peek().is_none() && !another_open {
                 tasks.open(Task::GetStarted);
             }
         }

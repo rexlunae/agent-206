@@ -86,10 +86,10 @@ impl Part {
     }
 }
 
-/// The old address of Import: the import dialog over Connections.
+/// The old address of Import: the import dialog over Home.
 #[component]
 pub(crate) fn Imports() -> Element {
-    rsx! { crate::tasks::OpenOver { task: crate::tasks::Task::Import, over: crate::route::Route::Providers {} } }
+    rsx! { crate::tasks::OpenOver { task: crate::tasks::Task::Import, over: crate::route::Route::Workspace {} } }
 }
 
 /// The import, one step at a time, in a dialog over the page it was opened
