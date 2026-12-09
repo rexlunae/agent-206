@@ -3356,6 +3356,27 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     assert_eq!(set(books.clone(), None).await, Reply::Ok);
     let books = staffed().remove(0);
     assert!(books.default);
+    // Narrowing the agent below a grant it holds is refused until the grant
+    // is narrowed; a budget-only edit of that staffing still works.
+    let Reply::Agent(definition) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
+    let mut narrower = definition.definition.clone();
+    narrower.capabilities = Some([Capability::ReadWorkspace].into());
+    let save = |draft, expected: &str| {
+        rig.run(Command::SaveAgent {
+            draft,
+            expected_digest: Some(expected.into()),
+        })
+    };
+    assert_eq!(
+        kind(save(narrower.clone(), &definition.digest).await),
+        Some(ErrorKind::Conflict)
+    );
+    let mut cheaper = books.clone();
+    cheaper.daily_tokens = Some(10);
+    assert_eq!(set(cheaper.clone(), Some(books.clone())).await, Reply::Ok);
+    assert_eq!(set(books.clone(), Some(cheaper)).await, Reply::Ok);
     // A change names the record it replaces.
     let mut wider = books.clone();
     wider.capabilities.insert(Capability::Network);

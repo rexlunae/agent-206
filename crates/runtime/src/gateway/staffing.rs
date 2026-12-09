@@ -131,6 +131,37 @@ impl Gateway {
         Ok(Reply::Ok)
     }
 
+    /// Create or update an agent. An update that would leave a project's
+    /// grant above the agent's new ceiling is refused until that staffing is
+    /// narrowed; the check and the write happen under the state lock, so no
+    /// grant can be staffed in between.
+    pub(super) fn save_agent(
+        &self,
+        draft: a206_core::AgentDraft,
+        expected_digest: Option<String>,
+    ) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.lock()?;
+        let ceiling = draft.function.ceiling();
+        let ceiling: std::collections::BTreeSet<_> = match &draft.capabilities {
+            Some(own) => ceiling.intersection(own).copied().collect(),
+            None => ceiling,
+        };
+        check(
+            store
+                .state
+                .staffing
+                .iter()
+                .filter(|s| s.agent == draft.id)
+                .all(|s| s.capabilities.is_subset(&ceiling)),
+            GatewayError::Conflict(
+                "narrow this agent's grants on its projects before narrowing the agent",
+            ),
+        )?;
+        crate::agents::save(&agents, draft, expected_digest.as_deref())?;
+        Ok(())
+    }
+
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between.

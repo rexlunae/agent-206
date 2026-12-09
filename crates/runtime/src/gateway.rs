@@ -2133,7 +2133,7 @@ impl Gateway {
                 draft,
                 expected_digest,
             } => {
-                self.save_agent(draft, expected_digest).await?;
+                self.save_agent(draft, expected_digest)?;
                 Ok(Reply::Ok)
             }
             Command::DeleteAgent {

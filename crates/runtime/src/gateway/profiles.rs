@@ -34,17 +34,6 @@ impl Gateway {
         let root = self.state_dir(a206_core::agents::DIRECTORY)?;
         Ok(tokio::task::spawn_blocking(move || crate::agents::find(&root, &id)).await??)
     }
-    pub(super) async fn save_agent(
-        &self,
-        draft: a206_core::AgentDraft,
-        expected_digest: Option<String>,
-    ) -> Result<()> {
-        let root = self.state_dir(a206_core::agents::DIRECTORY)?;
-        Ok(tokio::task::spawn_blocking(move || {
-            crate::agents::save(&root, draft, expected_digest.as_deref()).map(|_| ())
-        })
-        .await??)
-    }
     pub(super) async fn save_agent_profile(
         &self,
         draft: AgentProfileDraft,
