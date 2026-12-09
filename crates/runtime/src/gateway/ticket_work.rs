@@ -136,13 +136,15 @@ impl Gateway {
     /// than the agent takes.
     fn start_ticket(&self, id: Id, agent: &str) -> Result<Option<Start>> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        // Read under the state lock agent saves write under, so the limit
+        // and the Active count are of the same moment.
         let definition = crate::agents::find(&agents, agent)?.definition;
         // Operate and Manage agents have no conversations yet (AGT-080); a
         // goal is carried by its children, never by a run (TKT-014).
         if definition.function.mode().is_none() {
             return Ok(None);
         }
-        let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, id)?;
         let party = Party::Agent(agent.to_owned());
         let active = store
@@ -215,6 +217,9 @@ impl Gateway {
             .revision
             .checked_add(1)
             .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
+        // Prepared before anything is saved: a ticket never stays Active
+        // for want of its brief.
+        let brief = brief(&store, &next)?;
         if let Some(thread) = created {
             store.state.threads.push(thread);
             store.persist(Some(EventKind::ThreadCreated { id: conversation }))?;
@@ -227,7 +232,6 @@ impl Gateway {
             new: false,
             closure: None,
         }])?;
-        let brief = brief(&store, &next)?;
         Ok(Some(Start {
             ticket: id,
             agent: agent.to_owned(),
