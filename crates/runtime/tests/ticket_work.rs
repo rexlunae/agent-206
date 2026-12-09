@@ -258,6 +258,36 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
     assert_eq!(started.len(), 1);
     let run = started.remove(0);
     assert_eq!(run.conversation, conversation);
+    next_request(&mut requests).await.refuse(400, None);
+    ended(run).await;
+
+    // Once the agent's definition changed, its model for one, the ticket
+    // goes to the agent as it is now, in a new conversation.
+    let Reply::Agent(agent) = request(
+        &desk.gateway,
+        Command::Agent {
+            id: desk.agent.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("agent unavailable");
+    };
+    let mut changed = agent.definition.clone();
+    changed.role = nonce();
+    let saved = request(
+        &desk.gateway,
+        Command::SaveAgent {
+            draft: changed,
+            expected_digest: Some(agent.digest.clone()),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    desk.status(later.ticket.id, StatusChange::Ready).await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert_ne!(run.conversation, conversation);
     next_request(&mut requests)
         .await
         .respond(text_response(api, &nonce()))

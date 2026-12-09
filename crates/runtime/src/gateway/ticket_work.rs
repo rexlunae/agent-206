@@ -106,6 +106,10 @@ impl Gateway {
                 if free == 0 {
                     break;
                 }
+                // A drain begun during the pass stops the starts after it.
+                if !self.admitting()? {
+                    return Ok(started);
+                }
                 // One ticket that cannot be read or written leaves the rest
                 // to start.
                 let start = match self.start_ticket(ticket.id, &agent) {
@@ -131,6 +135,15 @@ impl Gateway {
         Ok(started)
     }
 
+    /// Whether new work is admitted: not draining or shutting down.
+    fn admitting(&self) -> Result<bool> {
+        let admission = self
+            .admission
+            .lock()
+            .map_err(super::poisoned("gateway admission"))?;
+        Ok(!admission.closed())
+    }
+
     /// Move `id` from Ready to Active for `agent`, in the agent's
     /// conversation for it, if it can start now. Checked again under the
     /// state lock, so two passes never start the same ticket or start more
@@ -140,7 +153,8 @@ impl Gateway {
         let mut store = self.lock()?;
         // Read under the state lock agent saves write under, so the limit
         // and the Active count are of the same moment.
-        let definition = crate::agents::find(&agents, agent)?.definition;
+        let found = crate::agents::find(&agents, agent)?;
+        let (definition, digest) = (found.definition, found.digest);
         // Operate and Manage agents have no conversations yet (AGT-080); a
         // goal is carried by its children, never by a run (TKT-014).
         if definition.function.mode().is_none() {
@@ -166,19 +180,22 @@ impl Gateway {
         }
         // Work resumes in the conversation the agent had for the ticket, if
         // it still has it (TKT-020); while a run still works there, the
-        // ticket waits for it rather than starting a second.
+        // ticket waits for it rather than starting a second. A conversation
+        // of the agent as it was before its definition changed, its model
+        // for one, is left: the ticket goes to the agent as it is now.
         let mut kept = None;
         if let Some(&conversation) = ticket.conversations.get(agent)
             && let Ok(thread) = store.thread(conversation)
-            && thread
-                .agent
-                .as_ref()
-                .is_some_and(|a| a.id == agent && !a.deleted)
+            && let Some(of) = thread.agent.as_ref()
+            && of.id == agent
+            && !of.deleted
         {
             if thread.state == RunState::Running {
                 return Ok(None);
             }
-            kept = Some(conversation);
+            if of.digest == digest {
+                kept = Some(conversation);
+            }
         }
         let created = match kept {
             Some(_) => None,
