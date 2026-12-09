@@ -156,8 +156,11 @@ pub(crate) fn shortcut(event: &KeyboardEvent) -> Option<Command> {
 }
 
 /// Whether this app runs in a desktop window, which has system menus.
+/// Outside any component (a test asking directly) there is no window.
 pub(crate) fn in_window() -> bool {
-    try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
+    dioxus::core::Runtime::try_current()
+        .is_some_and(|runtime| runtime.try_current_scope_id().is_some())
+        && try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
 }
 
 pub(crate) fn run(command: Command) {
