@@ -29,7 +29,7 @@ structure:
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 28 | 9 | 4 | 0 |
+| Integrations | 31 | 6 | 4 | 0 |
 
 ## Restructuring
 
@@ -82,7 +82,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
-| AGT-020 | Partial | An agent's conversation gets its mode's prompt, then "You are NAME" with the role, its personality and its instructions (`ThreadAgent::prompt`), then the project instruction files and the development process, each under its own heading; offered skills and the ticket brief are not in the prompt |
+| AGT-020 | Partial | An agent's conversation gets its mode's prompt, then "You are NAME" with the role, its personality and its instructions (`ThreadAgent::prompt`), then the project instruction files and the development process, then the skills the agent lists that the user approved and the conversation may read, under "Offered skills" (`run::offered_skills`, tool_loop `an_agents_listed_skills_are_offered_in_its_prompt`), each under its own heading; the ticket brief is not in the prompt |
 | AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
@@ -267,7 +267,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-030 | Conforms | |
 | INT-031 | Missing | |
 | INT-032 | Conforms | |
-| INT-040 – INT-042 | Partial | No per-agent skills (INT-042) |
+| INT-040 – INT-042 | Conforms | An agent's `skills` are offered in its prompt on every run, as the definition listed them when the conversation started, each only while its approval holds (AGT-020); other approved skills stay reachable through `skill_list` and `skill_info` |
 | INT-050 | Partial | No per-agent areas |
 | INT-060, INT-061 | Conforms | Beeper does not keep positions across restarts |
 | INT-070 | Partial | Each chat gets one conversation; no agent |

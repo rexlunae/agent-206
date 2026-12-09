@@ -154,6 +154,33 @@ kills its WASM worker, while the read retains its pool permit until it exits.
 Read/queue waits expire after ten seconds. Directory failures are surfaced even
 when there are no approval pins.
 
+### Skills an agent lists
+
+An agent's definition may list skills by their model-facing name
+(`project:NAME` for a project skill). Each run of the agent's conversation adds
+an "Offered skills" section after the project instructions with the
+`<available_skills>` entries of those skills, in the listed order, that the user
+approved, that are unchanged, and that the conversation may read. The section is
+built again for every model round, so withdrawing an approval drops the skill
+from the next round; a request already built, including its retries after a
+failure, is sent as it was. A listed skill that is missing, unapproved or changed is
+left out. The folders are read like a skill tool call, under the same time limit
+and bound on outstanding reads, and a cancelled run stops waiting for them; a
+folder that cannot be read in time leaves the section out and is logged rather
+than failing the run. The folders are read only when the Skills extension is on
+and at least one listed skill is approved; if approvals or project access change
+while they are read, the section is left out of that request. Entries are kept
+whole, in order, while the section fits the 64 KiB a `skill_list` result may
+take; an entry whose description does not fit is kept by name alone, so
+`skill_info` can still load it, and any that do not fit even so are counted as
+left out. The list is the one the definition had when the
+conversation started (AGT-006); conversations started before agents recorded it
+offer none. The section carries each skill's name and description, with
+credentials removed as from skill tool results, so approving a skill an agent
+lists lets its description reach the agent's model provider without a
+`skill_list` call; the instructions and files are only read through
+`skill_info`, under the same checks.
+
 The gateway methods `skill_index`, `skill_offers`, `skill_instructions` and
 `skill_file` share the same checks. Failures are typed: `Disabled` and `Changed`
 are permission denials; malformed skills and arguments are invalid requests.

@@ -134,6 +134,14 @@ impl Sources {
             }),
         }
     }
+    /// Whether any of the model-facing `names` is approved here, so that a
+    /// scan for them could offer anything.
+    pub(crate) fn approves_any<'a>(&self, mut names: impl Iterator<Item = &'a String>) -> bool {
+        names.any(|name| {
+            self.locate(name)
+                .is_ok_and(|(_, pins, name)| pins.contains_key(name))
+        })
+    }
     pub(crate) fn has_approved_project_skills(&self) -> bool {
         self.project
             .as_ref()

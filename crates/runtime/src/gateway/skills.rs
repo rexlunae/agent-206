@@ -221,7 +221,7 @@ impl Gateway {
 
     /// The skill folders and approvals `thread` may read: the profile's,
     /// and its project's when it may read that project.
-    fn skill_sources(&self, thread: Id) -> Result<Sources> {
+    pub(super) fn skill_sources(&self, thread: Id) -> Result<Sources> {
         let scope = self.scope(thread)?;
         let root = self.skills_root()?;
         let store = self.lock()?;

@@ -211,6 +211,9 @@ fn bounded_output(mut text: String, limit: usize) -> String {
 }
 /// Most ancestors followed when combining delegated permissions.
 const MAX_LINEAGE: usize = 32;
+/// The most an agent's offered-skills section may take in each request:
+/// the size a `skill_list` result may have.
+const OFFERED_SKILLS_LIMIT: usize = crate::tools::MAX_OUTPUT;
 /// A thread followed by each of its ancestors, nearest first.
 pub(super) fn lineage(store: &Store, id: Id) -> Result<Vec<&Thread>> {
     let mut lineage = vec![store.thread(id)?];
@@ -637,7 +640,12 @@ impl Gateway {
                 let ancestors: Vec<_> = view.ancestors.iter().collect();
                 tools::withheld(&catalog, &view.thread, &ancestors)
             };
-            let round_prompt = format!("{prompt}{plan}{flushing}{withheld}");
+            // Read every round, so a skill whose approval was withdrawn
+            // meanwhile is no longer offered.
+            let Some(skills) = self.offered_skills(run.thread, &run.cancel).await? else {
+                return Ok(Ended::Cancelled);
+            };
+            let round_prompt = format!("{prompt}{skills}{plan}{flushing}{withheld}");
             let broker = provider::Broker {
                 root: &run.root,
                 pairing: pairing.as_ref(),
@@ -867,6 +875,111 @@ impl Gateway {
             store.persist(Some(EventKind::ThreadChanged { id }))?;
         }
         Ok(loaded.prompt)
+    }
+    /// The prompt section offering the skills the conversation's agent
+    /// lists (AGT-020, INT-042), in its order: those the user approved, as
+    /// they are now, and the conversation may read. Others are left out, as
+    /// `skill_list` leaves them out. The folders are read like a skill tool
+    /// call, bounded in time and in reads outstanding; one that cannot be
+    /// read in time offers none and is logged rather than failing the run.
+    /// Credentials in the descriptions are removed, as from skill tool
+    /// results. `None` when the run is cancelled while reading.
+    fn skills_extension_enabled(&self) -> Result<bool> {
+        Ok(self
+            .lock()?
+            .state
+            .plugins
+            .iter()
+            .any(|p| p.id == crate::skill_tool::EXTENSION && p.enabled))
+    }
+    async fn offered_skills(&self, id: Id, cancel: &CancellationToken) -> Result<Option<String>> {
+        let Some(agent) = self.view(id)?.thread.agent.filter(|a| !a.skills.is_empty()) else {
+            return Ok(Some(String::new()));
+        };
+        let sources = self.skill_sources(id)?;
+        // Only when one of the agent's skills is approved and the Skills
+        // extension that loads them is on does a scan take one of the
+        // shared read slots.
+        if !sources.approves_any(agent.skills.iter()) || !self.skills_extension_enabled()? {
+            return Ok(Some(String::new()));
+        }
+        let scanned = sources.clone();
+        let read = crate::skill_tool::io(move || Ok(crate::skill_tool::offers(&scanned)?));
+        let offers = tokio::select! {
+            () = cancel.cancelled() => return Ok(None),
+            read = read => match read {
+                Ok(offers) => offers,
+                Err(error) => {
+                    crate::error::handle("skills", &error);
+                    return Ok(Some(String::new()));
+                }
+            },
+        };
+        // An approval withdrawn, project access lost or the Skills extension
+        // turned off while the scan ran leaves the section out of this
+        // round; the next round scans again.
+        if self.skill_sources(id)? != sources || !self.skills_extension_enabled()? {
+            return Ok(Some(String::new()));
+        }
+        let offered: Vec<_> = agent
+            .skills
+            .iter()
+            .filter_map(|name| offers.iter().find(|offer| &offer.name == name))
+            .collect();
+        if offered.is_empty() {
+            return Ok(Some(String::new()));
+        }
+        // Each description is cleaned on its own, so a credential pattern
+        // that runs to the end of its input cannot swallow later entries,
+        // and after its whitespace is flattened as the index flattens it, so
+        // a credential wrapped across lines is recognised. A skill whose
+        // name reads as a credential is left out rather than renamed.
+        let described: Vec<_> = offered
+            .iter()
+            .filter(|offer| a206_leak_scan::redact(&offer.name).is_none())
+            .map(|offer| {
+                let description = offer.description.as_deref().map(|text| {
+                    let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
+                    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    redact_output(crate::skill_tool::LIST, flat).0
+                });
+                (offer.name.as_str(), description)
+            })
+            .collect();
+        if described.is_empty() {
+            return Ok(Some(String::new()));
+        }
+        // Whole entries, in the agent's order, while the index stays within
+        // the limit a skill_list result has. An entry whose description does
+        // not fit is kept by name alone, so skill_info can still load it; any
+        // that do not fit even so are counted as left out.
+        let mut kept: Vec<(&str, Option<&str>)> = vec![];
+        let mut index = String::new();
+        let mut left_out = 0;
+        for (name, description) in &described {
+            let fits = [description.as_deref(), None]
+                .into_iter()
+                .find_map(|description| {
+                    let mut next = kept.clone();
+                    next.push((*name, description));
+                    let text = a206_skills::index(next.iter().copied());
+                    (text.len() <= OFFERED_SKILLS_LIMIT).then_some((next, text))
+                });
+            match fits {
+                Some((next, text)) => (kept, index) = (next, text),
+                None => left_out += 1,
+            }
+        }
+        if left_out > 0 {
+            index = format!(
+                "{}\n\n{left_out} more listed skills were left out for length.",
+                index.trim_end()
+            );
+        }
+        Ok(Some(format!(
+            "\n\n## Offered skills\n\n{}",
+            index.trim_end()
+        )))
     }
     /// Attach the response's calls to its message. Calls whose arguments are
     /// unusable or that repeat an earlier call are settled here; the rest are
