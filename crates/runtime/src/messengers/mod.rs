@@ -1113,6 +1113,12 @@ async fn send_in_parts<F: Future<Output = Result<()>>>(
             && let Err(error) = agent.check().await
         {
             Err(error)
+        } else if agent.is_some() && withdrawn() {
+            // The user may have withdrawn the messenger while the broker
+            // was checking.
+            Err(MessengerError::Withdrawn {
+                name: name.to_owned(),
+            })
         } else {
             send(part).await
         };
