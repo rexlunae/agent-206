@@ -2,9 +2,9 @@
 use a206_core::{
     AgentDraft, Command, ErrorKind, Function, Id, Reply, Staffing, ToolBudget,
     tickets::{
-        Actor, AgentBlock, Arrival, Link, Party, StatusChange, TicketChange, TicketDraft,
-        TicketEdit, TicketEvent, TicketKind, TicketPriority, TicketQuery, TicketStatus, TicketView,
-        WaitingOn,
+        Actor, AgentBlock, Arrival, Link, Party, Requester, StatusChange, TicketChange,
+        TicketDraft, TicketEdit, TicketEvent, TicketKind, TicketPriority, TicketQuery,
+        TicketStatus, TicketView, WaitingOn,
     },
 };
 use a206_protocol::Request;
@@ -590,6 +590,19 @@ async fn the_trail_and_queue_show_who_holds_each_ticket() {
     assert_eq!(
         page.tickets.iter().map(|t| t.id).collect::<Vec<_>>(),
         [mine.id, urgent.id]
+    );
+    // Each summary names who asked and the latest handoff (TKT-094/095).
+    let summary = &page.tickets[0];
+    assert_eq!(summary.requester, Requester::User);
+    let last = summary.last_held.as_ref().unwrap();
+    assert_eq!(
+        (last.from.clone(), last.to.clone(), last.how),
+        (Some(Party::User), writer.clone(), Arrival::Assigned)
+    );
+    let opened = page.tickets[1].last_held.as_ref().unwrap();
+    assert_eq!(
+        (opened.from.clone(), opened.to.clone(), opened.how),
+        (None, writer.clone(), Arrival::Opened)
     );
     let Reply::Tickets(rest) = send(
         &board.gateway,
