@@ -451,7 +451,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
-            | Request::SshAgent(_),
+            | Request::SshAgent(_)
+            | Request::AgentUse { .. },
         )
         | (Role::Gateway | Role::User, Request::ForgetAgent { .. }) => {}
         (Role::Gateway, _)
@@ -464,7 +465,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
             | Request::GitUploadPack(_)
-            | Request::SshAgent(_),
+            | Request::SshAgent(_)
+            | Request::AgentUse { .. },
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -821,6 +823,17 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 return Err(BrokerError::AgentListChanged);
             }
             vault.set_agent_list(&name, &agents).map_err(vault_error)?;
+            ok()
+        }
+        Request::AgentUse {
+            credential,
+            on_behalf,
+        } => {
+            if session.version < crate::proto::AGENT_USE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let (vault, _) = paired(shared, session)?;
+            agent_use(&vault, session, &credential, Some(&on_behalf))?;
             ok()
         }
         Request::ForgetAgent { agent } => {

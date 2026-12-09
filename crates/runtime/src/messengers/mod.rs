@@ -1200,6 +1200,38 @@ pub(crate) async fn post_through(
     }
 }
 
+/// Have the broker check, and record, that an agent may use `credential`
+/// before the gateway sends a message for it (AUTH-081, AUTH-082). The send
+/// itself may go through a session the gateway already holds, so the check
+/// is its own request.
+pub(crate) async fn check_agent_use(
+    root: &std::path::Path,
+    pairing: &BrokerPairing,
+    credential: &str,
+    on_behalf: a206_broker::UseFor,
+) -> Result<()> {
+    let mut client = a206_broker::Client::connect(root, Role::Gateway)
+        .await
+        .map_err(MessengerError::VaultUnavailable)?;
+    if client.version() < a206_broker::AGENT_USE_VERSION {
+        return Err(MessengerError::BrokerTooOld);
+    }
+    client
+        .call(Request::GatewayAuth {
+            token: a206_broker::WireSecret::new(pairing.expose().to_owned()),
+        })
+        .await
+        .map_err(MessengerError::Broker)?;
+    client
+        .call(Request::AgentUse {
+            credential: credential.to_owned(),
+            on_behalf,
+        })
+        .await
+        .map_err(MessengerError::Broker)?;
+    Ok(())
+}
+
 /// Destination-bound requests through the vault broker for one messenger.
 #[derive(Clone)]
 pub(crate) struct Api {
