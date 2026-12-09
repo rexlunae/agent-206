@@ -2,8 +2,9 @@
 use a206_core::{
     AgentDraft, Command, ErrorKind, Function, Id, Reply, Staffing, ToolBudget,
     tickets::{
-        Actor, Arrival, Link, Party, StatusChange, TicketChange, TicketDraft, TicketEdit,
-        TicketEvent, TicketKind, TicketPriority, TicketQuery, TicketStatus, TicketView, WaitingOn,
+        Actor, AgentBlock, Arrival, Link, Party, StatusChange, TicketChange, TicketDraft,
+        TicketEdit, TicketEvent, TicketKind, TicketPriority, TicketQuery, TicketStatus, TicketView,
+        WaitingOn,
     },
 };
 use a206_protocol::Request;
@@ -59,53 +60,66 @@ async fn board(profile: &std::path::Path, workspace: &std::path::Path) -> Board 
         panic!("project creation failed");
     };
     let agent = "writer".to_owned();
+    hire(&gateway, project.id, &agent).await;
+    Board {
+        gateway,
+        project: project.id,
+        agent,
+    }
+}
+
+fn agent_draft(id: &str) -> AgentDraft {
+    AgentDraft {
+        id: id.into(),
+        name: nonce(),
+        role: nonce(),
+        personality: None,
+        function: Function::Code,
+        instructions: String::new(),
+        model: None,
+        helper_models: vec![],
+        capabilities: None,
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 2,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    }
+}
+
+/// Save agent `agent` and staff it on `project`.
+async fn hire(gateway: &Gateway, project: Id, agent: &str) {
     let saved = send(
-        &gateway,
+        gateway,
         Command::SaveAgent {
-            draft: AgentDraft {
-                id: agent.clone(),
-                name: nonce(),
-                role: nonce(),
-                personality: None,
-                function: Function::Code,
-                instructions: String::new(),
-                model: None,
-                helper_models: vec![],
-                capabilities: None,
-                routes: vec![],
-                reviewers: vec![],
-                skills: vec![],
-                max_active: 2,
-                accepts_from: vec![],
-                avatar: None,
-                disabled: false,
-            },
+            draft: agent_draft(agent),
             expected_digest: None,
         },
     )
     .await;
     assert_eq!(saved, Reply::Ok);
     let staffed = send(
-        &gateway,
+        gateway,
         Command::SetStaffing {
-            staffing: Staffing {
-                agent: agent.clone(),
-                project: project.id,
-                capabilities: BTreeSet::new(),
-                tool_permissions: Default::default(),
-                budget: ToolBudget::default(),
-                daily_tokens: None,
-                default: true,
-            },
+            staffing: staffing(agent, project),
             expected: None,
         },
     )
     .await;
     assert_eq!(staffed, Reply::Ok);
-    Board {
-        gateway,
-        project: project.id,
-        agent,
+}
+
+fn staffing(agent: &str, project: Id) -> Staffing {
+    Staffing {
+        agent: agent.into(),
+        project,
+        capabilities: BTreeSet::new(),
+        tool_permissions: Default::default(),
+        budget: ToolBudget::default(),
+        daily_tokens: None,
+        default: false,
     }
 }
 
@@ -650,4 +664,151 @@ async fn goals_count_their_children_and_parents_nest_at_most_eight_deep() {
     // A goal closes without criteria.
     let closed = board.status(goal.id, StatusChange::Done).await;
     assert!(matches!(closed, Reply::Ticket(_)), "{closed:?}");
+}
+
+#[tokio::test]
+async fn a_reopened_prerequisite_makes_its_ready_dependents_wait_again() {
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let board = board(profile.path(), workspace.path()).await;
+    let draft = view(board.open(board.draft("Draft chapter")).await).ticket;
+    view(board.status(draft.id, StatusChange::Done).await);
+    let mut proofread = board.draft("Proofread chapter");
+    proofread.depends_on = [draft.id].into();
+    let proofread = view(board.open(proofread).await).ticket;
+    assert_eq!(proofread.status, TicketStatus::Ready);
+
+    view(board.status(draft.id, StatusChange::Reopen).await);
+    let waiting = board.get(proofread.id).await;
+    assert_eq!(waiting.ticket.status, TicketStatus::Waiting);
+    assert_eq!(
+        waiting.ticket.waiting,
+        Some(WaitingOn::Tickets([draft.id].into()))
+    );
+    assert_eq!(waiting.ticket.revision, proofread.revision + 1);
+    assert_eq!(waiting.recent[0].by, Actor::Gateway);
+    // Closing it again releases the dependent once more.
+    view(board.status(draft.id, StatusChange::Done).await);
+    assert_eq!(
+        board.get(proofread.id).await.ticket.status,
+        TicketStatus::Ready
+    );
+}
+
+#[tokio::test]
+async fn disabled_or_unstaffed_agents_take_no_new_tickets_and_their_queues_show_why() {
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let board = board(profile.path(), workspace.path()).await;
+    hire(&board.gateway, board.project, "editor").await;
+    let kept = view(board.open(board.draft("Kept")).await).ticket;
+    let mut theirs = board.draft("Theirs");
+    theirs.owner = Party::Agent("editor".into());
+    let theirs = view(board.open(theirs).await).ticket;
+
+    // Waiting on the user, then reassigned to another agent: the trail says
+    // it was assigned there, not resumed.
+    view(
+        board
+            .status(kept.id, StatusChange::Wait(WaitingOn::User))
+            .await,
+    );
+    let revision = board.get(kept.id).await.ticket.revision;
+    let moved = view(
+        board
+            .change(
+                kept.id,
+                Some(revision),
+                TicketChange::Assign {
+                    to: Party::Agent("editor".into()),
+                },
+            )
+            .await,
+    )
+    .ticket;
+    assert_eq!(moved.status, TicketStatus::Ready);
+    let Reply::TicketTrail(trail) =
+        send(&board.gateway, Command::TicketTrail { id: kept.id }).await
+    else {
+        panic!("no trail");
+    };
+    let last = trail.steps.last().unwrap();
+    assert_eq!(
+        (&last.holder, last.how),
+        (&Party::Agent("editor".into()), Arrival::Assigned)
+    );
+
+    // Disable writer: it takes no new tickets.
+    let Reply::Agent(writer) = send(
+        &board.gateway,
+        Command::Agent {
+            id: board.agent.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("agent unavailable");
+    };
+    let mut disabled = writer.definition.clone();
+    disabled.disabled = true;
+    let saved = send(
+        &board.gateway,
+        Command::SaveAgent {
+            draft: disabled,
+            expected_digest: Some(writer.digest.clone()),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    assert_eq!(
+        kind(board.open(board.draft("New")).await),
+        Some(ErrorKind::Conflict)
+    );
+    assert_eq!(
+        kind(
+            board
+                .change(
+                    theirs.id,
+                    Some(theirs.revision),
+                    TicketChange::Assign {
+                        to: Party::Agent(board.agent.clone()),
+                    },
+                )
+                .await
+        ),
+        Some(ErrorKind::Conflict)
+    );
+
+    // Unstaff editor: its Ready tickets show as waiting on its staffing,
+    // still assigned to it.
+    let Reply::Snapshot(snapshot) = send(&board.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let record = snapshot
+        .staffing
+        .iter()
+        .find(|s| s.agent == "editor")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        send(&board.gateway, Command::RemoveStaffing { expected: record }).await,
+        Reply::Ok
+    );
+    let Reply::AgentQueue(queue) = send(
+        &board.gateway,
+        Command::AgentQueue {
+            agent: "editor".into(),
+        },
+    )
+    .await
+    else {
+        panic!("no queue");
+    };
+    assert!(queue.ready.is_empty());
+    let blocked: Vec<(Id, Option<AgentBlock>)> = queue
+        .waiting
+        .iter()
+        .map(|w| (w.ticket.id, w.blocked))
+        .collect();
+    assert_eq!(blocked.len(), 2);
+    assert!(blocked.contains(&(theirs.id, Some(AgentBlock::NotStaffed))));
+    assert!(blocked.contains(&(kept.id, Some(AgentBlock::NotStaffed))));
 }

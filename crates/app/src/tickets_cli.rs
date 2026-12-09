@@ -20,10 +20,10 @@ pub enum TicketAction {
         project: Uuid,
         #[arg(long, value_enum)]
         status: Vec<StatusArg>,
-        /// `user` or an agent id.
+        /// `user`, or an agent id (`agent:ID` for an agent named `user`).
         #[arg(long)]
         assignee: Option<String>,
-        /// `user` or an agent id.
+        /// `user`, or an agent id (`agent:ID` for an agent named `user`).
         #[arg(long)]
         owner: Option<String>,
         #[arg(long)]
@@ -62,7 +62,8 @@ pub enum TicketAction {
         criterion: Vec<String>,
         #[arg(long, value_enum, default_value = "normal")]
         priority: PriorityArg,
-        /// `user` or an agent staffed on the project.
+        /// `user`, or an agent staffed on the project (`agent:ID` for an
+        /// agent named `user`).
         #[arg(long, default_value = "user")]
         owner: String,
         #[arg(long)]
@@ -81,7 +82,8 @@ pub enum TicketAction {
     /// Make the user or an agent the ticket's owner and assignee.
     Assign {
         ticket: Uuid,
-        /// `user` or an agent staffed on the project.
+        /// `user`, or an agent staffed on the project (`agent:ID` for an
+        /// agent named `user`).
         to: String,
     },
     /// Move a ticket to Backlog, Ready or Waiting, or reopen a closed one.
@@ -180,12 +182,34 @@ impl From<PriorityArg> for TicketPriority {
     }
 }
 
-/// `user` is the user; anything else names an agent.
+/// `user` is the user; `agent:ID` names an agent, also one whose id is
+/// `user`; any other text is an agent's id.
 fn party(text: String) -> Party {
     if text == "user" {
         Party::User
+    } else if let Some(agent) = text.strip_prefix("agent:") {
+        Party::Agent(agent.to_owned())
     } else {
         Party::Agent(text)
+    }
+}
+
+/// What a change prints: the ticket's key, id, status and revision.
+#[derive(Serialize)]
+struct Changed<'a> {
+    key: &'a str,
+    id: Uuid,
+    status: TicketStatus,
+    revision: u64,
+}
+impl<'a> Changed<'a> {
+    fn of(view: &'a TicketView) -> Self {
+        Self {
+            key: &view.ticket.key,
+            id: view.ticket.id,
+            status: view.ticket.status,
+            revision: view.ticket.revision,
+        }
     }
 }
 
@@ -239,10 +263,7 @@ async fn change(client: &Client, id: Uuid, change: TicketChange) -> Result<()> {
     )
     .await?
     {
-        Reply::Ticket(view) => {
-            println!("{} {}", view.ticket.key, view.ticket.status.label());
-            Ok(())
-        }
+        Reply::Ticket(view) => print(&Changed::of(&view)),
         _ => bail!("gateway did not change the ticket"),
     }
 }
@@ -329,10 +350,7 @@ pub async fn run(client: &Client, action: TicketAction) -> Result<()> {
                 backlog,
             };
             match call(client, Command::OpenTicket { draft }).await? {
-                Reply::Ticket(view) => {
-                    println!("{} {}", view.ticket.key, view.ticket.id);
-                    Ok(())
-                }
+                Reply::Ticket(view) => print(&Changed::of(&view)),
                 _ => bail!("gateway did not open the ticket"),
             }
         }
@@ -428,6 +446,7 @@ mod tests {
         assert!(link("issue=1").is_err());
         assert_eq!(party("user".into()), Party::User);
         assert_eq!(party("writer".into()), Party::Agent("writer".into()));
+        assert_eq!(party("agent:user".into()), Party::Agent("user".into()));
     }
 
     /// Every shape a ticket, its history and trail take prints as TOML.
@@ -486,6 +505,12 @@ mod tests {
         };
         let printed = toml::to_string_pretty(&view).unwrap();
         assert!(printed.contains("key = \"B-1\""), "{printed}");
+        // A change prints TOML a script can read back.
+        let changed = toml::to_string_pretty(&Changed::of(&view)).unwrap();
+        let read: toml::Table = toml::from_str(&changed).unwrap();
+        assert_eq!(read["key"].as_str(), Some("B-1"));
+        assert_eq!(read["id"].as_str(), Some(ticket.id.to_string().as_str()));
+        assert_eq!(read["status"].as_str(), Some("waiting"));
         let mut history = recent;
         history.reverse();
         toml::to_string_pretty(&TicketTrail::from_history(&ticket, &history)).unwrap();

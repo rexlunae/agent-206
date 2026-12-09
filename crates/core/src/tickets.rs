@@ -435,6 +435,7 @@ pub struct TicketQuery {
 pub struct TicketSummary {
     pub id: Id,
     pub key: String,
+    pub project: Id,
     pub number: u64,
     pub kind: TicketKind,
     pub title: String,
@@ -443,6 +444,8 @@ pub struct TicketSummary {
     pub owner: Party,
     pub assignee: Party,
     pub parent: Option<Id>,
+    pub depends_on: BTreeSet<Id>,
+    pub waiting: Option<WaitingOn>,
     pub status_since: u64,
     pub revision: u64,
 }
@@ -451,6 +454,7 @@ impl TicketSummary {
         Self {
             id: ticket.id,
             key: ticket.key.clone(),
+            project: ticket.project,
             number,
             kind: ticket.kind,
             title: ticket.title.clone(),
@@ -459,6 +463,8 @@ impl TicketSummary {
             owner: ticket.owner.clone(),
             assignee: ticket.assignee.clone(),
             parent: ticket.parent,
+            depends_on: ticket.depends_on.clone(),
+            waiting: ticket.waiting.clone(),
             status_since: ticket.status_since,
             revision: ticket.revision,
         }
@@ -553,6 +559,9 @@ pub struct AgentQueue {
     /// In the order the agent takes them: priority, then when each became
     /// ready (AGT-040).
     pub ready: Vec<TicketSummary>,
+    /// Waiting tickets it owns, and Ready or Active tickets it cannot work
+    /// because it is disabled or no longer staffed on their project
+    /// (AGT-007, AGT-033).
     pub waiting: Vec<WaitingTicket>,
     /// Its own tickets in review.
     pub in_review: Vec<TicketSummary>,
@@ -565,6 +574,18 @@ pub struct AgentQueue {
 pub struct WaitingTicket {
     pub ticket: TicketSummary,
     pub on: Option<WaitingOn>,
+    /// Why the agent cannot work it, whatever its status says.
+    pub blocked: Option<AgentBlock>,
+}
+
+/// Why an agent cannot work the tickets it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentBlock {
+    /// The agent is disabled (AGT-007).
+    Disabled,
+    /// The agent is not staffed on the ticket's project (AGT-033).
+    NotStaffed,
 }
 
 /// The `<PROJECT>` part of a key: the project name's ASCII letters and

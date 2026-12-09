@@ -3,13 +3,16 @@
 use super::{Result, Store};
 use a206_core::{
     EventKind, Id,
-    tickets::{Ticket, TicketEntry},
+    tickets::{Party, Ticket, TicketEntry, TicketSummary},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
 pub(super) const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, project TEXT NOT NULL, number INTEGER NOT NULL, open INTEGER NOT NULL, payload BLOB NOT NULL, UNIQUE(project, number));
+    CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY, project TEXT NOT NULL, number INTEGER NOT NULL, open INTEGER NOT NULL, parent TEXT, owner TEXT NOT NULL, assignee TEXT NOT NULL, status_since INTEGER NOT NULL, summary BLOB NOT NULL, payload BLOB NOT NULL, UNIQUE(project, number));
     CREATE INDEX IF NOT EXISTS tickets_by_project ON tickets(project, open, number);
+    CREATE INDEX IF NOT EXISTS tickets_by_parent ON tickets(parent);
+    CREATE INDEX IF NOT EXISTS tickets_by_owner ON tickets(owner, open, status_since);
+    CREATE INDEX IF NOT EXISTS tickets_by_assignee ON tickets(assignee, open);
     CREATE TABLE IF NOT EXISTS ticket_numbers(project TEXT PRIMARY KEY, next INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));";
 
@@ -28,6 +31,29 @@ pub struct TicketWrite {
     /// A new ticket: its number is taken, never to be reused.
     pub new: bool,
     pub entries: Vec<TicketEntry>,
+}
+
+/// How an owner or assignee is indexed.
+pub fn party_column(party: &Party) -> String {
+    match party {
+        Party::User => "user".to_owned(),
+        Party::Agent(id) => format!("agent:{id}"),
+    }
+}
+
+/// One page of a project's tickets, newest first.
+pub struct Page {
+    pub tickets: Vec<TicketSummary>,
+    /// Whether more tickets match below the last one.
+    pub more: bool,
+}
+
+fn summaries(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<TicketSummary>> {
+    let rows = stmt.query_map(params, |row| row.get::<_, Vec<u8>>(0))?;
+    rows.map(|row| Ok(rmp_serde::from_slice(&row?)?)).collect()
 }
 
 impl Store {
@@ -49,47 +75,79 @@ impl Store {
         .transpose()
     }
 
-    /// A project's tickets, newest first: only open ones unless `closed`.
-    pub fn project_tickets(&self, project: Id, closed: bool) -> Result<Vec<Stored>> {
-        let sql = if closed {
-            "SELECT payload, number FROM tickets WHERE project=?1 ORDER BY number DESC"
-        } else {
-            "SELECT payload, number FROM tickets WHERE project=?1 AND open=1 ORDER BY number DESC"
-        };
-        let mut stmt = self.db.prepare(sql)?;
-        let rows = stmt.query_map([project.to_string()], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?))
-        })?;
-        rows.map(|row| {
-            let (payload, number) = row?;
-            Ok(Stored {
-                ticket: rmp_serde::from_slice(&payload)?,
-                number,
-            })
+    /// Up to `limit` of a project's tickets numbered below `before`, newest
+    /// first, that `keep` accepts; only open ones unless `closed`. Rows are
+    /// read one at a time and a ticket's full record is decoded only when
+    /// `keep` asks for it, so a page stops as soon as it is full.
+    pub fn ticket_page(
+        &self,
+        project: Id,
+        closed: bool,
+        before: Option<u64>,
+        limit: usize,
+        mut keep: impl FnMut(&TicketSummary, &dyn Fn() -> Result<Ticket>) -> Result<bool>,
+    ) -> Result<Page> {
+        let mut stmt = self.db.prepare(
+            "SELECT summary, payload FROM tickets WHERE project=?1 AND (?2 OR open=1) AND number < ?3 ORDER BY number DESC",
+        )?;
+        let mut rows = stmt.query(params![
+            project.to_string(),
+            closed,
+            before.unwrap_or(i64::MAX as u64)
+        ])?;
+        let mut tickets = Vec::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            let summary: TicketSummary = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+            let full =
+                || -> Result<Ticket> { Ok(rmp_serde::from_slice(&row.get::<_, Vec<u8>>(1)?)?) };
+            if !keep(&summary, &full)? {
+                continue;
+            }
+            if tickets.len() == limit {
+                return Ok(Page {
+                    tickets,
+                    more: true,
+                });
+            }
+            tickets.push(summary);
+        }
+        Ok(Page {
+            tickets,
+            more: false,
         })
-        .collect()
     }
 
-    /// Every ticket of every project, newest first: only open ones unless
-    /// `closed`.
-    pub fn all_tickets(&self, closed: bool) -> Result<Vec<Stored>> {
-        let sql = if closed {
-            "SELECT payload, number FROM tickets ORDER BY number DESC"
-        } else {
-            "SELECT payload, number FROM tickets WHERE open=1 ORDER BY number DESC"
-        };
-        let mut stmt = self.db.prepare(sql)?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, u64>(1)?))
-        })?;
-        rows.map(|row| {
-            let (payload, number) = row?;
-            Ok(Stored {
-                ticket: rmp_serde::from_slice(&payload)?,
-                number,
-            })
-        })
-        .collect()
+    /// Every ticket of a project, open and closed, as summaries: enough to
+    /// check parents, dependencies and what waits on what.
+    pub fn project_summaries(&self, project: Id) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE project=?1")?;
+        summaries(&mut stmt, [project.to_string()])
+    }
+
+    /// A ticket's children.
+    pub fn ticket_children(&self, parent: Id) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE parent=?1")?;
+        summaries(&mut stmt, [parent.to_string()])
+    }
+
+    /// Open tickets `party` owns or holds, across projects.
+    pub fn open_tickets_of(&self, party: &Party) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE open=1 AND (owner=?1 OR assignee=?1)")?;
+        summaries(&mut stmt, [party_column(party)])
+    }
+
+    /// The `limit` closed tickets `party` owns that closed most recently.
+    pub fn closed_tickets_of(&self, party: &Party, limit: usize) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self.db.prepare(
+            "SELECT summary FROM tickets WHERE open=0 AND owner=?1 ORDER BY status_since DESC LIMIT ?2",
+        )?;
+        summaries(&mut stmt, params![party_column(party), limit])
     }
 
     pub fn open_ticket_count(&self, project: Id) -> Result<usize> {
@@ -176,12 +234,17 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Result<()> 
             )?;
         }
         tx.execute(
-            "INSERT INTO tickets(id, project, number, open, payload) VALUES(?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO UPDATE SET open=excluded.open, payload=excluded.payload",
+            "INSERT INTO tickets(id, project, number, open, parent, owner, assignee, status_since, summary, payload) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET open=excluded.open, parent=excluded.parent, owner=excluded.owner, assignee=excluded.assignee, status_since=excluded.status_since, summary=excluded.summary, payload=excluded.payload",
             params![
                 id,
                 project,
                 write.number,
                 ticket.status.is_open(),
+                ticket.parent.map(|parent| parent.to_string()),
+                party_column(&ticket.owner),
+                party_column(&ticket.assignee),
+                ticket.status_since,
+                rmp_serde::to_vec_named(&TicketSummary::of(ticket, write.number))?,
                 rmp_serde::to_vec_named(ticket)?
             ],
         )?;

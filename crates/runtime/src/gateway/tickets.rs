@@ -15,15 +15,19 @@ use crate::{
 use a206_core::{
     Id,
     tickets::{
-        Actor, AgentQueue, Arrival, Criterion, CriterionCheck, Link, MAX_AGENT_ID, MAX_BRIEF,
-        MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON, MAX_DEPTH, MAX_EVIDENCE,
-        MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON, MAX_TITLE, Party,
-        RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft, TicketEdit,
-        TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage, TicketQuery,
-        TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket, key_prefix,
+        Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, Link, MAX_AGENT_ID,
+        MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON, MAX_DEPTH,
+        MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON, MAX_TITLE,
+        Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft,
+        TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage,
+        TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
+        WaitingTicket, key_prefix,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// A project's tickets by id, as summaries.
+type Map = BTreeMap<Id, TicketSummary>;
 
 /// History entries a ticket view carries.
 const RECENT: u32 = 20;
@@ -44,35 +48,35 @@ impl Gateway {
         let closed = query.statuses.iter().any(|s| !s.is_open());
         let text = query.text.as_deref().map(str::to_lowercase);
         let limit = usize::try_from(query.limit.clamp(1, MAX_PAGE)).unwrap_or(1);
-        let mut tickets = Vec::with_capacity(limit);
-        let mut next = None;
-        for stored in store.project_tickets(query.project, closed)? {
-            let t = &stored.ticket;
+        let page = store.ticket_page(query.project, closed, query.before, limit, |t, full| {
             let wanted = if query.statuses.is_empty() {
                 t.status.is_open()
             } else {
                 query.statuses.contains(&t.status)
             };
             if !wanted
-                || query.before.is_some_and(|before| stored.number >= before)
                 || query.assignee.as_ref().is_some_and(|a| *a != t.assignee)
                 || query.owner.as_ref().is_some_and(|o| *o != t.owner)
                 || query.parent.is_some_and(|p| t.parent != Some(p))
-                || text.as_deref().is_some_and(|text| {
-                    !(t.key.to_lowercase().contains(text)
-                        || t.title.to_lowercase().contains(text)
-                        || t.brief.to_lowercase().contains(text))
-                })
             {
-                continue;
+                return Ok(false);
             }
-            if tickets.len() == limit {
-                next = tickets.last().map(|last: &TicketSummary| last.number);
-                break;
+            let Some(text) = text.as_deref() else {
+                return Ok(true);
+            };
+            if t.key.to_lowercase().contains(text) || t.title.to_lowercase().contains(text) {
+                return Ok(true);
             }
-            tickets.push(TicketSummary::of(t, stored.number));
-        }
-        Ok(TicketPage { tickets, next })
+            // Only a text search reads the brief.
+            Ok(full()?.brief.to_lowercase().contains(text))
+        })?;
+        Ok(TicketPage {
+            next: page
+                .more
+                .then(|| page.tickets.last().map(|last| last.number))
+                .flatten(),
+            tickets: page.tickets,
+        })
     }
 
     pub(super) fn ticket_view(&self, id: Id) -> Result<TicketView> {
@@ -109,35 +113,48 @@ impl Gateway {
     pub(super) fn agent_queue(&self, agent: String) -> Result<AgentQueue> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let store = self.lock()?;
-        let max_active = crate::agents::find(&agents, &agent)?.definition.max_active;
+        let definition = crate::agents::find(&agents, &agent)?.definition;
         let party = Party::Agent(agent.clone());
         let mut queue = AgentQueue {
-            agent,
-            max_active,
+            agent: agent.clone(),
+            max_active: definition.max_active,
             active_count: 0,
             active: vec![],
             ready: vec![],
             waiting: vec![],
             in_review: vec![],
             reviewing: vec![],
-            recently_closed: vec![],
+            recently_closed: store.closed_tickets_of(&party, RECENTLY_CLOSED)?,
         };
-        let mut closed = vec![];
-        for stored in store.all_tickets(true)? {
-            let t = &stored.ticket;
-            let summary = || TicketSummary::of(t, stored.number);
+        for t in store.open_tickets_of(&party)? {
             let holds = t.assignee == party;
             let owns = t.owner == party;
+            // A disabled or unstaffed agent keeps its tickets, but they wait
+            // on it (AGT-007, AGT-033).
+            let blocked = if definition.disabled {
+                Some(AgentBlock::Disabled)
+            } else if !staffed(&store, t.project, &agent) {
+                Some(AgentBlock::NotStaffed)
+            } else {
+                None
+            };
             match t.status {
-                TicketStatus::Active if holds => queue.active.push(summary()),
-                TicketStatus::Ready if holds => queue.ready.push(summary()),
+                TicketStatus::Active | TicketStatus::Ready if holds && blocked.is_some() => {
+                    queue.waiting.push(WaitingTicket {
+                        on: t.waiting.clone(),
+                        ticket: t,
+                        blocked,
+                    })
+                }
+                TicketStatus::Active if holds => queue.active.push(t),
+                TicketStatus::Ready if holds => queue.ready.push(t),
                 TicketStatus::Waiting if owns => queue.waiting.push(WaitingTicket {
-                    ticket: summary(),
                     on: t.waiting.clone(),
+                    ticket: t,
+                    blocked,
                 }),
-                TicketStatus::Review if owns => queue.in_review.push(summary()),
-                TicketStatus::Review if holds => queue.reviewing.push(summary()),
-                TicketStatus::Done | TicketStatus::Cancelled if owns => closed.push(summary()),
+                TicketStatus::Review if owns => queue.in_review.push(t),
+                TicketStatus::Review if holds => queue.reviewing.push(t),
                 _ => {}
             }
         }
@@ -149,9 +166,6 @@ impl Gateway {
                 .then(a.status_since.cmp(&b.status_since))
                 .then(a.number.cmp(&b.number))
         });
-        closed.sort_by_key(|t| std::cmp::Reverse(t.status_since));
-        closed.truncate(RECENTLY_CLOSED);
-        queue.recently_closed = closed;
         Ok(queue)
     }
 
@@ -166,6 +180,7 @@ impl Gateway {
         for criterion in &draft.acceptance {
             validate_text("acceptance", criterion, MAX_CRITERION, true)?;
         }
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let project = store
             .state
@@ -174,7 +189,7 @@ impl Gateway {
             .find(|p| p.id == draft.project)
             .ok_or(GatewayError::NotFound("project: no such project"))?;
         let prefix = key_prefix(&project.name);
-        check_party(&store, draft.project, &draft.owner)?;
+        check_party(&store, &agents, draft.project, &draft.owner)?;
         check(
             store.open_ticket_count(draft.project)? < MAX_OPEN_PER_PROJECT,
             GatewayError::Conflict("the project already has 4,096 open tickets"),
@@ -258,6 +273,7 @@ impl Gateway {
         change: TicketChange,
     ) -> Result<TicketView> {
         let by = Actor::User;
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, id)?;
         match (&change, expected_revision) {
@@ -286,7 +302,7 @@ impl Gateway {
                         "a ticket cannot be reassigned while a run works it; move it to Waiting first",
                     ),
                 )?;
-                check_party(&store, next.project, &to)?;
+                check_party(&store, &agents, next.project, &to)?;
                 check(
                     next.owner != to || next.assignee != to,
                     GatewayError::Conflict("the ticket is already assigned there"),
@@ -298,11 +314,11 @@ impl Gateway {
                     });
                     next.owner = to.clone();
                 }
+                hold(&mut next, to, Arrival::Assigned, None, &mut events);
                 // The user answered by reassigning: it no longer waits on them.
                 if next.waiting == Some(WaitingOn::User) {
                     ready(&tickets, &mut next, at, &mut events);
                 }
-                hold(&mut next, to, Arrival::Assigned, None, &mut events);
             }
             TicketChange::Status(status) => {
                 move_status(&tickets, &mut next, status, at, &mut events)?
@@ -380,8 +396,13 @@ impl Gateway {
             number,
             new: false,
         }];
-        if ticket.status.is_open() && !next.status.is_open() {
-            writes.extend(released(&store, &tickets, &next, at)?);
+        // What waits on this ticket follows it: tickets waiting for it return
+        // to Ready when it closes, and Ready tickets that depend on it wait
+        // again when it reopens.
+        let mut after = tickets;
+        after.insert(next.id, TicketSummary::of(&next, number));
+        if ticket.status.is_open() != next.status.is_open() {
+            writes.extend(dependents(&store, &after, &next, at)?);
         }
         store.persist_tickets(&writes)?;
         view(&store, next)
@@ -401,29 +422,33 @@ fn project_exists(store: &Store, project: Id) -> Result<()> {
     )
 }
 
-/// Every ticket of a project by id, open and closed.
-fn project_map(store: &Store, project: Id) -> Result<BTreeMap<Id, Ticket>> {
+/// Every ticket of a project by id, open and closed, as summaries.
+fn project_map(store: &Store, project: Id) -> Result<Map> {
     Ok(store
-        .project_tickets(project, true)?
+        .project_summaries(project)?
         .into_iter()
-        .map(|stored| (stored.ticket.id, stored.ticket))
+        .map(|t| (t.id, t))
         .collect())
 }
 
 fn view(store: &Store, ticket: Ticket) -> Result<TicketView> {
     let mut children = BTreeMap::new();
-    for child in store
-        .project_tickets(ticket.project, true)?
-        .iter()
-        .filter(|s| s.ticket.parent == Some(ticket.id))
-    {
-        *children.entry(child.ticket.status).or_insert(0) += 1;
+    for child in store.ticket_children(ticket.id)? {
+        *children.entry(child.status).or_insert(0) += 1;
     }
     Ok(TicketView {
         recent: store.ticket_history(ticket.id, None, RECENT)?,
         ticket,
         children,
     })
+}
+
+fn staffed(store: &Store, project: Id, agent: &str) -> bool {
+    store
+        .state
+        .staffing
+        .iter()
+        .any(|s| s.project == project && s.agent == agent)
 }
 
 fn entries(first: u64, at: u64, by: &Actor, events: Vec<TicketEvent>) -> Vec<TicketEntry> {
@@ -468,22 +493,23 @@ fn validate_links(links: &[Link]) -> Result<()> {
     )
 }
 
-/// An agent owner or assignee must be staffed on the ticket's project: a
-/// ticket carries no authority, so whoever works it does so under their own
-/// staffing (TKT-003).
-fn check_party(store: &Store, project: Id, party: &Party) -> Result<()> {
+/// A new owner or assignee that is an agent must be enabled and staffed on
+/// the ticket's project: a ticket carries no authority, so whoever works it
+/// does so under their own staffing (TKT-003, AGT-007).
+fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Party) -> Result<()> {
     if let Party::Agent(agent) = party {
         check(
             !agent.is_empty() && agent.len() <= MAX_AGENT_ID,
             GatewayError::Invalid("owner: an agent id is 1–64 bytes"),
         )?;
         check(
-            store
-                .state
-                .staffing
-                .iter()
-                .any(|s| s.project == project && s.agent == *agent),
+            staffed(store, project, agent),
             GatewayError::Conflict("the agent is not staffed on the ticket's project"),
+        )?;
+        // Read under the state lock, as staffing reads it.
+        check(
+            !crate::agents::find(agents, agent)?.definition.disabled,
+            GatewayError::Conflict("the agent is disabled and takes no new tickets"),
         )?;
     }
     Ok(())
@@ -500,7 +526,7 @@ fn open(ticket: &Ticket) -> Result<()> {
 /// it is at most [`MAX_DEPTH`] deep counting the ticket's own descendants,
 /// and neither the parents nor the dependencies form a cycle.
 fn check_relations(
-    tickets: &BTreeMap<Id, Ticket>,
+    tickets: &Map,
     id: Id,
     parent: Option<Id>,
     depends_on: &BTreeSet<Id>,
@@ -558,7 +584,7 @@ fn check_relations(
 }
 
 /// Levels of descendants below `id`.
-fn below(tickets: &BTreeMap<Id, Ticket>, id: Id, depth: usize) -> usize {
+fn below(tickets: &Map, id: Id, depth: usize) -> usize {
     if depth > MAX_DEPTH {
         return depth;
     }
@@ -570,7 +596,7 @@ fn below(tickets: &BTreeMap<Id, Ticket>, id: Id, depth: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn open_among(tickets: &BTreeMap<Id, Ticket>, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
+fn open_among(tickets: &Map, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
     ids.iter()
         .copied()
         .filter(|id| tickets.get(id).is_some_and(|t| t.status.is_open()))
@@ -578,7 +604,7 @@ fn open_among(tickets: &BTreeMap<Id, Ticket>, ids: &BTreeSet<Id>) -> BTreeSet<Id
 }
 
 fn edit_ticket(
-    tickets: &BTreeMap<Id, Ticket>,
+    tickets: &Map,
     next: &mut Ticket,
     edit: TicketEdit,
     at: u64,
@@ -638,7 +664,7 @@ fn edit_ticket(
 }
 
 fn move_status(
-    tickets: &BTreeMap<Id, Ticket>,
+    tickets: &Map,
     next: &mut Ticket,
     change: StatusChange,
     at: u64,
@@ -727,12 +753,7 @@ fn move_status(
 
 /// Move to Ready, or to Waiting on the dependencies still open; a ticket that
 /// waited on the user goes back to its owner.
-fn ready(
-    tickets: &BTreeMap<Id, Ticket>,
-    next: &mut Ticket,
-    at: u64,
-    events: &mut Vec<TicketEvent>,
-) {
+fn ready(tickets: &Map, next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
     resume_owner(next, events);
     let open_deps = open_among(tickets, &next.depends_on);
     if open_deps.is_empty() {
@@ -785,35 +806,38 @@ fn set_status(
     next.status_since = at;
 }
 
-/// TKT-011: tickets waiting on `closed` that have nothing left open to wait
-/// for return to Ready.
-fn released(
-    store: &Store,
-    tickets: &BTreeMap<Id, Ticket>,
-    closed: &Ticket,
-    at: u64,
-) -> Result<Vec<TicketWrite>> {
-    let mut now_closed = tickets.clone();
-    now_closed.insert(closed.id, closed.clone());
+/// Tickets whose wait `changed` decides, after it closed or reopened:
+/// tickets waiting on it with nothing left open to wait for return to Ready
+/// (TKT-011), and Ready tickets that depend on it wait for it again.
+/// `tickets` already holds `changed` as it now is.
+fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result<Vec<TicketWrite>> {
     let mut writes = vec![];
-    for ticket in tickets.values() {
-        let Some(WaitingOn::Tickets(ids)) = &ticket.waiting else {
-            continue;
-        };
-        if ticket.status != TicketStatus::Waiting
-            || !ids.contains(&closed.id)
-            || !open_among(&now_closed, ids).is_empty()
-        {
+    for t in tickets.values() {
+        let waits_on_it =
+            matches!(&t.waiting, Some(WaitingOn::Tickets(ids)) if ids.contains(&changed.id));
+        let released = !changed.status.is_open()
+            && t.status == TicketStatus::Waiting
+            && waits_on_it
+            && matches!(&t.waiting, Some(WaitingOn::Tickets(ids)) if open_among(tickets, ids).is_empty());
+        let blocked = changed.status.is_open()
+            && t.status == TicketStatus::Ready
+            && t.depends_on.contains(&changed.id);
+        if !(released || blocked) {
             continue;
         }
-        let mut next = ticket.clone();
+        let stored = store
+            .ticket(t.id)?
+            .ok_or(GatewayError::NotFound("ticket: no such ticket"))?;
+        let mut next = stored.ticket;
         let mut events = vec![];
-        ready(&now_closed, &mut next, at, &mut events);
+        ready(tickets, &mut next, at, &mut events);
+        if events.is_empty() {
+            continue;
+        }
         next.revision = next
             .revision
             .checked_add(1)
             .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
-        let number = store.ticket(next.id)?.map_or(0, |stored| stored.number);
         writes.push(TicketWrite {
             entries: entries(
                 store.last_ticket_entry(next.id)? + 1,
@@ -822,7 +846,7 @@ fn released(
                 events,
             ),
             ticket: next,
-            number,
+            number: stored.number,
             new: false,
         });
     }
