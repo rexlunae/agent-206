@@ -293,6 +293,7 @@ fn lease_state(lease: &a206_vault::Lease, now: u64) -> String {
             LeaseEnd::LendRemoved => "ended: its lender may no longer lend",
             LeaseEnd::TicketClosed => "ended: its ticket closed",
             LeaseEnd::AgentDeleted => "ended: its lender or recipient was deleted",
+            LeaseEnd::Withdrawn => "ended: the gateway withdrew the lend that made it",
         }
         .to_owned(),
     }

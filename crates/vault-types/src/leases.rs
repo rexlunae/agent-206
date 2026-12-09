@@ -47,6 +47,8 @@ pub enum LeaseEnd {
     TicketClosed,
     /// Its lender or recipient was deleted.
     AgentDeleted,
+    /// The gateway withdrew a lend it never heard the answer to.
+    Withdrawn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +152,10 @@ pub enum LeaseRefusal {
     Ended,
     #[error("only the lender or the user may revoke this lease")]
     NotYours,
+    #[error("a lease with this ID already exists")]
+    IdTaken,
+    #[error("the gateway withdrew this lend before it was made")]
+    Withdrawn,
 }
 
 /// Make a lease from `lender` on `terms` (AUTH-085, AUTH-086). `list` is the
@@ -194,6 +200,9 @@ pub fn lend(
         return Err(LeaseRefusal::BusinessCase);
     }
     forget_old(leases, now);
+    if leases.iter().any(|l| l.id == id) {
+        return Err(LeaseRefusal::IdTaken);
+    }
     if leases.len() >= MAX_LEASES {
         return Err(LeaseRefusal::TooMany);
     }
@@ -435,6 +444,21 @@ mod tests {
             lend_as("lender", terms("outsider", ticket)).unwrap().state,
             LeaseState::Pending
         );
+        // The gateway chooses the ID; one already held is refused.
+        let id = Uuid::new_v4();
+        let mut again = || {
+            lend(
+                &mut leases,
+                &list(),
+                &bound(),
+                "lender",
+                terms("leaser", ticket),
+                id,
+                NOW,
+            )
+        };
+        assert_eq!(again().unwrap().id, id);
+        assert_eq!(again(), Err(LeaseRefusal::IdTaken));
     }
 
     #[test]

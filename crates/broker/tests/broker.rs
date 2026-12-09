@@ -5073,6 +5073,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
     let lend = |lender: &str, terms: LeaseTerms| Request::Lend {
         lender: lender.to_owned(),
         terms,
+        id: None,
     };
     let lease = |reply: Result<Reply, ClientError>| match reply {
         Ok(Reply::Lease(lease)) => *lease,
@@ -5177,6 +5178,49 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
                 ended.state,
                 LeaseState::Revoked {
                     by: LeaseEnd::TicketClosed,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected leases, got {other:?}"),
+    }
+
+    // The gateway may name the lease's ID, and withdraw a lend it never
+    // heard back from: a lease made with that ID ends, and a lend naming it
+    // later is refused.
+    let named = |id| Request::Lend {
+        lender: "lead".to_owned(),
+        terms: terms("coder"),
+        id: Some(id),
+    };
+    let withdraw = |id| Request::WithdrawLease { id };
+    let made = uuid::Uuid::new_v4();
+    assert_eq!(lease(gateway.call(named(made)).await).id, made);
+    assert_eq!(
+        denied(gateway.call(named(made)).await),
+        BrokerError::Lease(LeaseRefusal::IdTaken)
+    );
+    assert!(ok(gateway.call(call("coder", ticket)).await));
+    assert_eq!(denied(a.call(withdraw(made)).await), BrokerError::Forbidden);
+    gateway.call(withdraw(made)).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    let never = uuid::Uuid::new_v4();
+    gateway.call(withdraw(never)).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(named(never)).await),
+        BrokerError::Lease(LeaseRefusal::Withdrawn)
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => {
+            assert!(leases.iter().all(|l| l.id != never));
+            let ended = leases.iter().find(|l| l.id == made).unwrap();
+            assert!(matches!(
+                ended.state,
+                LeaseState::Revoked {
+                    by: LeaseEnd::Withdrawn,
                     ..
                 }
             ));

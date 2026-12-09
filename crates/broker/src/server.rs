@@ -46,7 +46,17 @@ struct Shared {
     serials: std::sync::atomic::AtomicU64,
     /// Counts pairing replacements and voids; changed only under the pairing lock.
     revocations: std::sync::atomic::AtomicU64,
+    /// Lease IDs the gateway withdrew ([`Request::WithdrawLease`]), newest
+    /// last, so a lend naming one that runs later is refused. Read and
+    /// changed only under the vault lock, which every lend holds while it
+    /// makes its lease. Kept in memory: a lend only outlives its session
+    /// within one broker process.
+    withdrawn: Mutex<std::collections::VecDeque<uuid::Uuid>>,
 }
+
+/// How many withdrawn lease IDs the broker remembers. A withdrawal follows
+/// its lend within seconds, so the oldest are long settled.
+const MAX_WITHDRAWN: usize = 1024;
 
 /// The current gateway pairing. The first process to prove it becomes its
 /// holder; a copied token is useless to any other process afterwards. The
@@ -63,6 +73,11 @@ struct Pairing {
 impl Shared {
     fn vault(&self) -> MutexGuard<'_, Vault> {
         self.vault.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Take only while holding the vault lock.
+    fn withdrawn(&self) -> MutexGuard<'_, std::collections::VecDeque<uuid::Uuid>> {
+        self.withdrawn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn pairing(&self) -> MutexGuard<'_, Option<Pairing>> {
@@ -217,6 +232,14 @@ fn record_lease(change: &'static str, lease: &a206_vault::Lease) {
         business_case = lease.terms.business_case.as_str(),
         "credential lease"
     );
+}
+
+/// Gateway-chosen lease IDs are new in [`crate::proto::LEASE_ID_VERSION`].
+fn lease_id_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::LEASE_ID_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
 }
 
 /// Leases are new in [`crate::proto::LEASE_VERSION`].
@@ -495,6 +518,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
             | Request::EndTicketLeases { .. }
+            | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
             | Request::AgentNamed { .. },
         )
@@ -513,6 +537,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
             | Request::EndTicketLeases { .. }
+            | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
             | Request::AgentNamed { .. },
         ) => {
@@ -878,10 +903,26 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             ok()
         }
-        Request::Lend { lender, terms } => {
+        Request::Lend { lender, terms, id } => {
             lease_version(session)?;
+            if id.is_some() {
+                lease_id_version(session)?;
+            }
+            // The vault lock is held from here until the lease is stored,
+            // so a withdrawal either comes first and refuses this lend, or
+            // after and ends its lease.
             let (mut vault, _) = paired(shared, session)?;
-            let made = vault.lend(&lender, terms, unix_now());
+            let made = match id {
+                Some(id) if shared.withdrawn().contains(&id) => {
+                    Err(a206_vault::LeaseRefusal::Withdrawn.into())
+                }
+                id => vault.lend(
+                    &lender,
+                    terms,
+                    id.unwrap_or_else(uuid::Uuid::new_v4),
+                    unix_now(),
+                ),
+            };
             if let Ok(lease) = &made {
                 record_lease("lent", lease);
             }
@@ -904,6 +945,24 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 .map_err(vault_error)?;
             for lease in &ended {
                 record_lease("ended", lease);
+            }
+            ok()
+        }
+        Request::WithdrawLease { id } => {
+            lease_id_version(session)?;
+            let (mut vault, _) = paired(shared, session)?;
+            {
+                let mut withdrawn = shared.withdrawn();
+                if !withdrawn.contains(&id) {
+                    if withdrawn.len() == MAX_WITHDRAWN {
+                        withdrawn.pop_front();
+                    }
+                    withdrawn.push_back(id);
+                }
+            }
+            let ended = vault.withdraw_lease(id, unix_now()).map_err(vault_error)?;
+            for lease in &ended {
+                record_lease("withdrawn", lease);
             }
             ok()
         }
@@ -1744,6 +1803,7 @@ pub async fn serve(root: &Path) -> std::io::Result<()> {
         pairing: Mutex::new(None),
         serials: std::sync::atomic::AtomicU64::new(0),
         revocations: std::sync::atomic::AtomicU64::new(0),
+        withdrawn: Mutex::default(),
     });
     let mut connections = tokio::task::JoinSet::new();
     loop {

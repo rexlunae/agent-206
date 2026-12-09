@@ -207,7 +207,9 @@ pub fn reply(result: Result<Reply, BrokerError>) -> wire::Reply {
                 BrokerError::Lease(
                     a206_vault::LeaseRefusal::NotPending
                     | a206_vault::LeaseRefusal::Ended
-                    | a206_vault::LeaseRefusal::TooMany,
+                    | a206_vault::LeaseRefusal::TooMany
+                    | a206_vault::LeaseRefusal::IdTaken
+                    | a206_vault::LeaseRefusal::Withdrawn,
                 ) => ErrorKind::Conflict,
                 BrokerError::Lease(
                     a206_vault::LeaseRefusal::NotLender | a206_vault::LeaseRefusal::NotYours,
