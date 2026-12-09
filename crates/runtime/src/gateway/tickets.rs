@@ -291,35 +291,55 @@ impl Gateway {
                 // Ending them when it closed failed, or a lend may have
                 // made a lease the gateway never heard of: a lease lent
                 // before it closed must not come back with it, so they end
-                // first, and the ticket stays closed if they cannot.
-                self.try_end_ticket_leases(id).await?;
+                // first, and the ticket stays closed if they cannot. The
+                // guard goes with the broker call, so a dropped request
+                // keeps the ticket counted until the broker answered.
+                let this = self.clone();
+                let (guard, ended) = tokio::spawn(async move {
+                    let ended = this.try_end_ticket_leases(id).await;
+                    (guard, ended)
+                })
+                .await?;
+                ended?;
                 if lends.uncertain {
                     self.lends_settled(id)?;
                 }
+                Some(guard)
+            } else {
+                Some(guard)
             }
-            Some(guard)
         } else {
             None
         };
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
-        if let Some((closure, _cleaning)) = closed {
-            // A lend in flight when it closed may make its lease after the
-            // broker ends the ticket's leases, so that closure is left
-            // unconfirmed: a reopen ends the leases again first. Lends
-            // starting after the write see the ticket closed.
-            let lends = self.lending_for(id)?;
-            let lending = lends.running || lends.uncertain;
-            // The change is saved, so a failure is logged rather than
-            // returned: the gateway never names a closed ticket on a
-            // credential use, so its leases cannot be spent; they end at
-            // their own time limit, or before the ticket reopens.
-            match self.try_end_ticket_leases(id).await {
-                Ok(()) if !lending => self.lock()?.confirm_ticket_closure(id, closure)?,
-                Ok(()) => {}
-                Err(error) => {
-                    crate::error::handle("end_ticket_leases", &error);
+        if let Some((closure, cleaning)) = closed {
+            // The cleanup runs in its own task holding the count, so a
+            // dropped request leaves the ticket counted as cleaning until
+            // the broker answered; awaited here, detached only when this
+            // future is dropped.
+            let this = self.clone();
+            tokio::spawn(async move {
+                let _cleaning = cleaning;
+                // A lend in flight when it closed may make its lease after
+                // the broker ends the ticket's leases, so that closure is
+                // left unconfirmed: a reopen ends the leases again first.
+                // Lends starting after the write see the ticket closed.
+                let lends = this.lending_for(id)?;
+                let lending = lends.running || lends.uncertain;
+                // The change is saved, so a failure is logged rather than
+                // returned: the gateway never names a closed ticket on a
+                // credential use, so its leases cannot be spent; they end
+                // at their own time limit, or before the ticket reopens.
+                match this.try_end_ticket_leases(id).await {
+                    Ok(()) if !lending => this.lock()?.confirm_ticket_closure(id, closure)?,
+                    Ok(()) => {}
+                    Err(error) => {
+                        crate::error::handle("end_ticket_leases", &error);
+                    }
                 }
-            }
+                Ok::<_, GatewayError>(())
+            })
+            .await??;
         }
         Ok(view)
     }
