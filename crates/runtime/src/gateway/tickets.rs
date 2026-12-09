@@ -276,15 +276,10 @@ impl Gateway {
         change: TicketChange,
     ) -> Result<TicketView> {
         let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
-        if reopening {
-            // A lease being made for it now could outlive the cleanup below.
-            let lends = self.lending_for(id)?;
-            check(
-                !lends.running,
-                GatewayError::Conflict(
-                    "a credential is being lent for this ticket; try again in a moment",
-                ),
-            )?;
+        // Held until the reopen is written: no lend, close cleanup or other
+        // reopen runs for the ticket meanwhile.
+        let _reopen = if reopening {
+            let (guard, lends) = self.begin_reopen(id)?;
             let (closed, unconfirmed) = {
                 let store = self.lock()?;
                 let closed = !stored(&store, id)?.ticket.status.is_open();
@@ -302,9 +297,12 @@ impl Gateway {
                     self.lends_settled(id)?;
                 }
             }
-        }
+            Some(guard)
+        } else {
+            None
+        };
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
-        if let Some(closure) = closed {
+        if let Some((closure, _cleaning)) = closed {
             // A lend in flight when it closed may make its lease after the
             // broker ends the ticket's leases, so that closure is left
             // unconfirmed: a reopen ends the leases again first. Lends
@@ -344,7 +342,7 @@ impl Gateway {
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
-    ) -> Result<(TicketView, Option<Id>)> {
+    ) -> Result<(TicketView, Option<(Id, super::lending::CleanupGuard)>)> {
         let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -482,6 +480,11 @@ impl Gateway {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
         store.persist_tickets(&writes)?;
+        // Counted before the state lock is released, so a reopen or lend
+        // after this write waits for the cleanup that follows it.
+        let closure = closure
+            .map(|closure| Ok::<_, GatewayError>((closure, self.begin_close_cleanup(id)?)))
+            .transpose()?;
         Ok((view(&store, next)?, closure))
     }
 }

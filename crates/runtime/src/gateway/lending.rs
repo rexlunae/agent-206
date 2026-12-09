@@ -22,6 +22,39 @@ pub(super) struct Lends {
     /// broker may have made its lease anyway, so the ticket's leases must
     /// end again before it can reopen.
     uncertain: BTreeSet<Id>,
+    /// Closes and reopens ending a ticket's leases, from the write (or the
+    /// check before it) until the broker answered: none overlaps another,
+    /// and no lend starts meanwhile, so a late cleanup never ends a lease
+    /// made after it.
+    cleaning: BTreeMap<Id, usize>,
+}
+impl Lends {
+    fn count(map: &mut BTreeMap<Id, usize>, ticket: Id) {
+        *map.entry(ticket).or_default() += 1;
+    }
+    fn uncount(map: &mut BTreeMap<Id, usize>, ticket: Id) {
+        if let Some(count) = map.get_mut(&ticket) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&ticket);
+            }
+        }
+    }
+}
+
+/// A close or reopen ending a ticket's leases, until it is dropped.
+pub(super) struct CleanupGuard {
+    lends: InFlight,
+    ticket: Id,
+}
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        // A poisoned map keeps the ticket counted as cleaning, which only
+        // refuses lends and reopens for it: the safe side.
+        if let Ok(mut lends) = self.lends.lock() {
+            Lends::uncount(&mut lends.cleaning, self.ticket);
+        }
+    }
 }
 
 /// What a ticket's lends mean for closing and reopening it.
@@ -49,12 +82,7 @@ impl Drop for LendGuard {
         // A poisoned map only keeps the ticket counted as lending, which
         // leaves its closure unconfirmed: the safe side.
         if let Ok(mut lends) = self.lends.lock() {
-            if let Some(count) = lends.running.get_mut(&self.ticket) {
-                *count -= 1;
-                if *count == 0 {
-                    lends.running.remove(&self.ticket);
-                }
-            }
+            Lends::uncount(&mut lends.running, self.ticket);
             if self.uncertain {
                 lends.uncertain.insert(self.ticket);
             }
@@ -70,6 +98,42 @@ impl Gateway {
             running: lends.running.contains_key(&ticket),
             uncertain: lends.uncertain.contains(&ticket),
         })
+    }
+    /// A close of `ticket` is about to end its leases. Called under the
+    /// state lock with the write that closed it, so no reopen or lend can
+    /// come between.
+    pub(super) fn begin_close_cleanup(&self, ticket: Id) -> Result<CleanupGuard> {
+        Lends::count(
+            &mut self.lends.lock().map_err(poisoned("lends"))?.cleaning,
+            ticket,
+        );
+        Ok(CleanupGuard {
+            lends: self.lends.clone(),
+            ticket,
+        })
+    }
+    /// A reopen of `ticket` begins: refused while a lend, a close's cleanup
+    /// or another reopen is under way for it; held until it is written.
+    pub(super) fn begin_reopen(&self, ticket: Id) -> Result<(CleanupGuard, LendState)> {
+        let mut lends = self.lends.lock().map_err(poisoned("lends"))?;
+        check(
+            !lends.running.contains_key(&ticket) && !lends.cleaning.contains_key(&ticket),
+            GatewayError::Conflict(
+                "a credential is being lent for this ticket, or its leases are being ended; try again in a moment",
+            ),
+        )?;
+        let state = LendState {
+            running: false,
+            uncertain: lends.uncertain.contains(&ticket),
+        };
+        Lends::count(&mut lends.cleaning, ticket);
+        Ok((
+            CleanupGuard {
+                lends: self.lends.clone(),
+                ticket,
+            },
+            state,
+        ))
     }
     /// The broker ended `ticket`'s leases after every uncertain lend for
     /// it had ended.
@@ -139,14 +203,13 @@ impl Lending {
             }),
             GatewayError::Denied("the ticket this conversation works on is closed or reassigned"),
         )?;
-        *self
-            .base
-            .lends
-            .lock()
-            .map_err(poisoned("lends"))?
-            .running
-            .entry(ticket)
-            .or_default() += 1;
+        let mut lends = self.base.lends.lock().map_err(poisoned("lends"))?;
+        check(
+            !lends.cleaning.contains_key(&ticket),
+            GatewayError::Conflict("this ticket's leases are being ended; try again in a moment"),
+        )?;
+        Lends::count(&mut lends.running, ticket);
+        drop(lends);
         Ok(LendGuard {
             lends: self.base.lends.clone(),
             ticket,
@@ -367,6 +430,16 @@ mod tests {
         };
 
         let lending = gateway.lending();
+        // While a close or reopen ends its leases, no lend starts and no
+        // other reopen runs, so a late cleanup never ends a newer lease.
+        let cleaning = gateway.begin_close_cleanup(ticket.id).unwrap();
+        assert!(lending.start_lend(&agent, ticket.id).is_err());
+        assert!(gateway.begin_reopen(ticket.id).is_err());
+        drop(cleaning);
+        let (reopening, _) = gateway.begin_reopen(ticket.id).unwrap();
+        assert!(gateway.begin_reopen(ticket.id).is_err());
+        assert!(lending.start_lend(&agent, ticket.id).is_err());
+        drop(reopening);
         let guard = lending.start_lend(&agent, ticket.id).unwrap();
         // Only the assignee of an open ticket lends for it.
         assert!(lending.start_lend("other", ticket.id).is_err());
