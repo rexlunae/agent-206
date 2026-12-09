@@ -473,6 +473,13 @@ until the user permits them on that conversation.
 - A team coordinator's `subagent_spawn` offers only the team's member profiles
   and requires one, and the gateway refuses any other; see
   [agent-teams.md](agent-teams.md).
+- `CancelRunOf { thread, message }` cancels the same way, but only if
+  `message` started the run that is going now (steering messages do not
+  change that). A run's message is forgotten when the run ends and when
+  compaction takes the conversation, and runs reserved for a later message are
+  left alone. The check and the cancellation happen under the store lock
+  that admission holds, so a client stopping its own message's run never stops
+  a run someone started after it ended; `agent206 acp` uses it.
 - `CancelRun` cancels the thread's run and the runs of every thread delegated
   from it, whoever started them. A subagent run is reserved under its parent's
   run token before `subagent_spawn`/`subagent_send` returns, and only that
