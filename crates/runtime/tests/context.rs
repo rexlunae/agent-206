@@ -1169,11 +1169,13 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
     std::os::unix::fs::symlink(outside.path().join("target.md"), root.join("AGENTS.md")).unwrap();
     // Two files over the per-file limit, which together use the total.
     let large = |seed: String| seed.repeat(instructions::MAX_FILE / seed.len() + 2);
-    let (claude, soul) = (large(nonce()), large(nonce()));
+    let (claude, project_md) = (large(nonce()), large(nonce()));
     std::fs::write(root.join("CLAUDE.md"), &claude).unwrap();
-    std::fs::write(root.join("SOUL.md"), &soul).unwrap();
+    std::fs::write(root.join("PROJECT.md"), &project_md).unwrap();
     assert_eq!(instructions::MAX_TOTAL, 2 * instructions::MAX_FILE);
-    let identity = nonce();
+    // Files that describe an agent are listed and never read (AGT-024).
+    let (soul, identity) = (nonce(), nonce());
+    std::fs::write(root.join("SOUL.md"), &soul).unwrap();
     std::fs::write(root.join("IDENTITY.md"), &identity).unwrap();
     // A symlink within the project to a file already included.
     std::os::unix::fs::symlink("CLAUDE.md", root.join("TOOLS.md")).unwrap();
@@ -1182,8 +1184,8 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
     assert!(!prompt.contains(&secret));
     assert!(prompt.contains(&claude[..instructions::MAX_FILE]));
     assert!(!prompt.contains(&claude[..instructions::MAX_FILE + 1]));
-    assert!(prompt.contains(&soul[..instructions::MAX_FILE]));
-    assert!(!prompt.contains(&identity));
+    assert!(prompt.contains(&project_md[..instructions::MAX_FILE]));
+    assert!(!prompt.contains(&soul) && !prompt.contains(&identity));
     let thread = rig.thread();
     let agents = file(&thread, "AGENTS.md");
     assert_eq!(agents.status, InstructionStatus::Skipped);
@@ -1192,7 +1194,7 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
         ErrorKind::PermissionDenied
     );
     assert_eq!(agents.bytes, 0);
-    for (path, text) in [("CLAUDE.md", &claude), ("SOUL.md", &soul)] {
+    for (path, text) in [("CLAUDE.md", &claude), ("PROJECT.md", &project_md)] {
         let entry = file(&thread, path);
         assert_eq!(entry.status, InstructionStatus::Truncated);
         assert_eq!(entry.bytes, instructions::MAX_FILE as u64);
@@ -1202,23 +1204,39 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
             Some(sha256(&text[..instructions::MAX_FILE]).as_str())
         );
     }
-    let identity_entry = file(&thread, "IDENTITY.md");
-    assert_eq!(identity_entry.status, InstructionStatus::Skipped);
-    assert_eq!(
-        identity_entry.error.as_ref().unwrap().kind,
-        ErrorKind::InvalidRequest
-    );
+    for path in instructions::PERSONALITY {
+        let entry = file(&thread, path);
+        assert_eq!(entry.status, InstructionStatus::Skipped);
+        assert_eq!(entry.bytes, 0);
+        let error = entry.error.as_ref().unwrap();
+        assert_eq!(error.kind, ErrorKind::InvalidRequest);
+        assert!(error.message.contains("agents personality"), "{error:?}");
+    }
     let tools = file(&thread, "TOOLS.md");
     assert_eq!(tools.status, InstructionStatus::Skipped);
     assert_eq!(tools.error.as_ref().unwrap().kind, ErrorKind::Conflict);
     // Nothing anywhere in the request or the thread carries the target.
     assert!(!format!("{thread:?}").contains(&secret));
 
+    // A new file once the total is used is skipped for the budget.
+    std::fs::remove_file(root.join("TOOLS.md")).unwrap();
+    let tools_text = nonce();
+    std::fs::write(root.join("TOOLS.md"), &tools_text).unwrap();
+    assert!(!rig.prompt_of(rig.thread).await.contains(&tools_text));
+    let thread = rig.thread();
+    let tools = file(&thread, "TOOLS.md");
+    assert_eq!(tools.status, InstructionStatus::Skipped);
+    assert_eq!(
+        tools.error.as_ref().unwrap().kind,
+        ErrorKind::InvalidRequest
+    );
+
     // Directories, non-text files and dangling links are skipped; missing
     // files are not listed.
     for path in [
         "AGENTS.md",
         "CLAUDE.md",
+        "PROJECT.md",
         "SOUL.md",
         "IDENTITY.md",
         "TOOLS.md",
@@ -1227,7 +1245,7 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
     }
     std::fs::create_dir(root.join("AGENTS.md")).unwrap();
     std::fs::write(root.join("CLAUDE.md"), [b'#', 0xff, 0xfe]).unwrap();
-    std::os::unix::fs::symlink(root.join(nonce()), root.join("SOUL.md")).unwrap();
+    std::os::unix::fs::symlink(root.join(nonce()), root.join("TOOLS.md")).unwrap();
     let prompt = rig.prompt_of(rig.thread).await;
     assert!(!prompt.contains("Project instructions"));
     let thread = rig.thread();
@@ -1236,7 +1254,7 @@ async fn instruction_files_stay_in_the_project_and_within_their_limits() {
         .iter()
         .map(|f| f.path.as_str())
         .collect();
-    assert_eq!(paths, ["AGENTS.md", "CLAUDE.md", "SOUL.md"]);
+    assert_eq!(paths, ["AGENTS.md", "CLAUDE.md", "TOOLS.md"]);
     assert!(
         thread
             .instructions

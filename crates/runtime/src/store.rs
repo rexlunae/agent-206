@@ -250,6 +250,12 @@ impl Store {
     pub fn persist(&mut self, kind: Option<EventKind>) -> Result<()> {
         self.persist_settling(kind, None)
     }
+    /// [`Store::persist`] publishing each of `kinds`, all in one
+    /// transaction with a single snapshot write: a change that touches many
+    /// records is saved whole or not at all.
+    pub fn persist_all(&mut self, kinds: Vec<EventKind>) -> Result<()> {
+        self.persist_with(kinds, None, &[])
+    }
     /// [`Store::persist`], also recording in the same transaction how
     /// `settled`, an earlier run no longer its job's latest, ended.
     pub fn persist_settling(
@@ -627,6 +633,28 @@ mod tests {
         drop(reopened);
         Store::open(directory.path()).unwrap();
     }
+    #[test]
+    fn persist_all_publishes_every_event_with_one_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let before = store.state.last_event;
+        let (a, b) = (Id::new_v4(), Id::new_v4());
+        store
+            .persist_all(vec![
+                EventKind::ProjectChanged { id: a },
+                EventKind::ThreadChanged { id: b },
+            ])
+            .unwrap();
+        let events = store.events(before).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, EventKind::ProjectChanged { id: a });
+        assert_eq!(events[1].kind, EventKind::ThreadChanged { id: b });
+        drop(store);
+        // The snapshot written once already counts both.
+        let reopened = Store::open(directory.path()).unwrap();
+        assert_eq!(reopened.state.last_event, before + 2);
+    }
+
     #[test]
     fn messenger_positions_survive_reopening_and_other_versions_are_ignored() {
         let directory = tempfile::tempdir().unwrap();
