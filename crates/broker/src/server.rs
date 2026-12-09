@@ -234,6 +234,23 @@ fn record_lease(change: &'static str, lease: &a206_vault::Lease) {
     );
 }
 
+/// Leases as a session's client can read them: one older than
+/// [`crate::proto::LEASE_ID_VERSION`] knows no [`a206_vault::LeaseEnd::Withdrawn`],
+/// so a withdrawn lease reads as revoked by its lender, for whom the
+/// gateway withdrew it.
+fn leases_for(session: &Session, mut leases: Vec<a206_vault::Lease>) -> Vec<a206_vault::Lease> {
+    if session.version < crate::proto::LEASE_ID_VERSION {
+        for lease in &mut leases {
+            if let a206_vault::LeaseState::Revoked { by, .. } = &mut lease.state
+                && *by == a206_vault::LeaseEnd::Withdrawn
+            {
+                *by = a206_vault::LeaseEnd::Lender;
+            }
+        }
+    }
+    leases
+}
+
 /// Gateway-chosen lease IDs are new in [`crate::proto::LEASE_ID_VERSION`].
 fn lease_id_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::LEASE_ID_VERSION {
@@ -935,7 +952,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             let (vault, _) = paired(shared, session)?;
             let mut leases = vault.listed_leases(unix_now()).map_err(vault_error)?;
             leases.retain(|l| l.lender == agent || l.terms.recipient == agent);
-            Ok(Outcome::Reply(Reply::Leases(leases)))
+            Ok(Outcome::Reply(Reply::Leases(leases_for(session, leases))))
         }
         Request::EndTicketLeases { ticket } => {
             lease_version(session)?;
@@ -983,9 +1000,10 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         Request::Leases => {
             lease_version(session)?;
             let vault = shared.vault();
-            Ok(Outcome::Reply(Reply::Leases(
+            Ok(Outcome::Reply(Reply::Leases(leases_for(
+                session,
                 vault.listed_leases(unix_now()).map_err(vault_error)?,
-            )))
+            ))))
         }
         Request::DecideLease { id, approve } => {
             lease_version(session)?;

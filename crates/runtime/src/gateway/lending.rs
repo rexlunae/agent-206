@@ -283,7 +283,8 @@ impl Lending {
             // Move the whole guard in; a field alone would leave it behind.
             let mut lending = lending;
             let id = Id::new_v4();
-            let made = crate::provider::lend(&root, pairing.as_ref(), lender, terms, id).await;
+            // A lend never sent (no broker, or one too old) made no lease.
+            let made = crate::provider::lend(&root, pairing.as_ref(), lender, terms, id).await?;
             // Only the broker's own refusal says no lease was made. Without
             // an answer, the lend may still run in the broker: withdraw it,
             // and keep it for the ticket's cleanup if that fails too.
@@ -547,6 +548,29 @@ mod tests {
                 .ticket_closure_confirmed(ticket.id)
                 .unwrap()
         );
+        assert_eq!(
+            gateway.lending_for(ticket.id).unwrap(),
+            LendState::default()
+        );
+
+        // A lend never sent, here for want of a broker to reach, leaves
+        // nothing to withdraw.
+        assert!(matches!(
+            status(StatusChange::Reopen).await,
+            Reply::Ticket(_)
+        ));
+        let vault = a206_broker::vault_path(profile.path());
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        std::fs::write(&vault, b"").unwrap();
+        let terms = LendTerms {
+            credential: word(),
+            recipient: agent.clone(),
+            destinations: vec!["https://api.example.test".into()],
+            lasts_secs: 60,
+            max_uses: None,
+            business_case: word(),
+        };
+        assert!(lending.lend(&agent, Some(ticket.id), terms).await.is_err());
         assert_eq!(
             gateway.lending_for(ticket.id).unwrap(),
             LendState::default()
