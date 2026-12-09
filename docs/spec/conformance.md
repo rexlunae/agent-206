@@ -26,7 +26,7 @@ structure:
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
-| Authority | 15 | 9 | 15 | 0 |
+| Authority | 15 | 10 | 14 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 27 | 9 | 5 | 0 |
@@ -212,9 +212,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Missing | |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
-| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Brokered uses do not check it yet (AUTH-081, AUTH-082) |
-| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`); no agent or lease term |
-| AUTH-082 | Missing | Brokered requests do not name an agent |
+| AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081) |
+| AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled (`Vault::check_agent_use`); `lease` needs a lease, which does not exist yet |
+| AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation; broker v26) and the broker records it. The ticket is not named yet; model calls and messengers are the gateway's own uses and name no agent |
 | AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
 | AUTH-085 – AUTH-090 | Missing | No leases |

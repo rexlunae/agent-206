@@ -1302,6 +1302,7 @@ impl Api {
                 auth,
                 anthropic_version: None,
                 body,
+                on_behalf: None,
             }))
             .await
             .map_err(MessengerError::Broker)?;

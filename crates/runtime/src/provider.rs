@@ -478,6 +478,7 @@ fn provider_call(
         anthropic_version: (config.api == ProviderApi::Anthropic)
             .then(|| ANTHROPIC_VERSION.to_owned()),
         body: body.map(bounded_json).transpose()?,
+        on_behalf: None,
     })
 }
 /// Open a gateway-role broker connection and prove this unlock's pairing.

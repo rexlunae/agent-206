@@ -28,17 +28,18 @@ use zeroize::Zeroizing;
 /// channel scope, required by the encrypted removal UI. The native
 /// UpdateCredential and RemoveTotp requests are unchanged.
 /// 24 adds encrypted-panel credential deletion; native DeleteCredential is unchanged.
-/// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`].
+/// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`]; 26 adds
+/// [`UseFor`] to provider, git and SSH key calls.
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 25;
+pub const BROKER_VERSION: u16 = 26;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
 /// The oldest protocol version this broker still serves and this client still
-/// speaks. Versions 3 to 25 differ only by the requests, roles and schemes they add.
+/// speaks. Versions 3 to 26 differ only by the requests, roles and schemes they add.
 pub const MIN_BROKER_VERSION: u16 = 3;
 /// The first version that serves [`Request::ProviderStream`].
 pub const STREAM_VERSION: u16 = 4;
@@ -74,6 +75,21 @@ pub const SSH_AGENT_VERSION: u16 = 16;
 /// First version with credential agent access lists ([`Request::AgentList`],
 /// [`Request::SetAgentList`]).
 pub const AGENT_LIST_VERSION: u16 = 25;
+/// First version that checks the agent a call names ([`UseFor`]). An older
+/// broker would ignore the field, so a gateway never sends an agent's use
+/// to one.
+pub const AGENT_USE_VERSION: u16 = 26;
+
+/// Whose work a brokered use is for (AUTH-082): the agent, its conversation
+/// and the ticket, if any. The broker refuses the use unless agent access
+/// is on and the agent may use the credential (AUTH-081), and records it.
+/// Absent for the gateway's own uses, such as model calls and messengers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseFor {
+    pub agent: String,
+    pub conversation: uuid::Uuid,
+    pub ticket: Option<uuid::Uuid>,
+}
 /// Largest data the broker signs for SSH authentication: a session
 /// identifier and a user authentication request are far smaller.
 pub const MAX_SSH_SIGN_DATA: usize = 16 * 1024;
@@ -314,6 +330,9 @@ pub struct ProviderCall {
     /// JSON request body, sent with `content-type: application/json`.
     #[serde(with = "serde_bytes")]
     pub body: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 /// One round of a push or fetch over git's smart HTTP protocol, to the
@@ -338,6 +357,9 @@ pub struct GitCall {
     /// [`UpstreamFailure::NotGit`].
     #[serde(with = "serde_bytes")]
     pub request: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 /// One use of an SSH key held in the vault, for an SSH client the gateway
@@ -353,6 +375,9 @@ pub struct SshAgentCall {
     /// identifier and user authentication request), and of nothing else.
     #[serde(with = "serde_bytes")]
     pub sign: Option<Vec<u8>>,
+    /// Since [`AGENT_USE_VERSION`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_behalf: Option<UseFor>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -132,6 +132,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     };
     assert_eq!(
         denied(a.call(Request::Provider(call())).await),
@@ -445,6 +446,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
@@ -528,6 +530,7 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body,
+            on_behalf: None,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
@@ -674,6 +677,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     let paired = |r: Result<Reply, ClientError>| {
@@ -825,6 +829,7 @@ async fn spends(gateway: &mut Client) -> bool {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     });
     match denied(gateway.call(call).await) {
         BrokerError::GatewayNotPaired => false,
@@ -1003,6 +1008,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         auth: AuthScheme::Bearer,
         anthropic_version: None,
         body: None,
+        on_behalf: None,
     }
 }
 
@@ -1379,6 +1385,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             auth: AuthScheme::TelegramBot,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         })
     };
     assert!(matches!(
@@ -1463,6 +1470,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             auth: AuthScheme::WebhookUrl,
             anthropic_version: None,
             body: Some(body.clone()),
+            on_behalf: None,
         })
     };
     assert!(matches!(
@@ -1545,6 +1553,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             auth: AuthScheme::Bearer,
             anthropic_version: None,
             body: Some(body.clone()),
+            on_behalf: None,
         }))
         .await
         .unwrap();
@@ -1615,6 +1624,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             auth: AuthScheme::SubscriptionToken,
             anthropic_version: None,
             body: None,
+            on_behalf: None,
         }))
         .await
         .unwrap();
@@ -3782,6 +3792,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: username.clone(),
             repository,
             request,
+            on_behalf: None,
         })
     };
     let repository = format!("{origin}/team/repo.git/");
@@ -3878,6 +3889,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: bad,
             repository: repository.clone(),
             request: None,
+            on_behalf: None,
         });
         assert_eq!(
             denied(gateway.call(request).await),
@@ -3894,6 +3906,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
             username: username.clone(),
             repository,
             request,
+            on_behalf: None,
         })
     };
     let advertisement = gateway.call(fetch(repository.clone(), None)).await.unwrap();
@@ -3997,6 +4010,7 @@ async fn a_bound_ssh_key_signs_authentication_for_a_paired_gateway_only() {
             credential: credential.to_owned(),
             destination: destination.to_owned(),
             sign,
+            on_behalf: None,
         })
     };
     let data = userauth(&key);
@@ -4655,5 +4669,85 @@ async fn agent_access_lists_change_only_for_the_stepped_up_user_who_read_them() 
         ),
         "{:?}",
         replies[1]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, Denial};
+    use axum::{Router, routing::get};
+    let app = Router::new().route("/ok", get(|| async { "done" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let call = |agent: Option<&str>| {
+        Request::Provider(ProviderCall {
+            credential: name.clone(),
+            method: HttpMethod::Get,
+            url: format!("{origin}/ok"),
+            auth: AuthScheme::Bearer,
+            anthropic_version: None,
+            body: None,
+            on_behalf: agent.map(|agent| UseFor {
+                agent: agent.into(),
+                conversation: uuid::Uuid::new_v4(),
+                ticket: Some(uuid::Uuid::new_v4()),
+            }),
+        })
+    };
+    let ok = |reply: Result<Reply, ClientError>| {
+        matches!(reply, Ok(Reply::Provider { status: 200, .. }))
+    };
+    // The gateway's own use names no agent and is not checked against lists.
+    assert!(ok(gateway.call(call(None)).await));
+    // An agent's use needs agent access on, then its own enabled entry.
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::AgentAccessDisabled)
+    );
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    assert_eq!(
+        denied(gateway.call(call(Some("writer"))).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let list = AgentList::from([
+        ("writer".to_owned(), entry(AgentLevel::Use)),
+        ("borrower".to_owned(), entry(AgentLevel::Lease)),
+    ]);
+    a.call(Request::SetAgentList {
+        name: name.clone(),
+        expected: AgentList::new(),
+        agents: list,
+    })
+    .await
+    .unwrap();
+    assert!(ok(gateway.call(call(Some("writer"))).await));
+    assert_eq!(
+        denied(gateway.call(call(Some("borrower"))).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    assert_eq!(
+        denied(gateway.call(call(Some("stranger"))).await),
+        BrokerError::Denied(Denial::AgentNotListed)
     );
 }

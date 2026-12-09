@@ -135,6 +135,7 @@ async fn wait(host: &DelegationHost, caller: Id, child: Id, seconds: u64) -> Val
     let output = host
         .call(
             &ToolScope {
+                agent: None,
                 thread: caller,
                 workspace: None,
                 capabilities: Default::default(),

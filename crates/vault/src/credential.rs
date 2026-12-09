@@ -141,6 +141,21 @@ impl Vault {
         self.commit(|inner| inner.set(&key, json.as_str()))
     }
 
+    /// Whether `agent` may have the broker use credential `name` in its work
+    /// (AUTH-081): agent access is on, the credential is enabled, and the
+    /// agent is listed `use` or `lend` with its entry enabled. The use's own
+    /// destination check follows.
+    pub fn check_agent_use(&self, name: &str, agent: &str) -> Result<(), Error> {
+        if !self.agent_access()? {
+            return Err(crate::Denial::AgentAccessDisabled.into());
+        }
+        if self.credential(name)?.disabled {
+            return Err(crate::Denial::Disabled.into());
+        }
+        crate::agent_may_use(&self.agent_list(name)?, agent)?;
+        Ok(())
+    }
+
     /// Store or replace a typed credential. Stale values from a previous kind
     /// are removed in the same atomic write.
     pub fn put_credential(
@@ -533,6 +548,51 @@ mod tests {
             .set_agent_list(&name, &crate::AgentList::new())
             .unwrap();
         assert!(vault.agent_list(&name).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_agent_uses_a_credential_only_when_switched_on_enabled_and_listed() {
+        let (_dir, mut vault, _) = unlocked();
+        let name = random();
+        vault
+            .put_credential(
+                &name,
+                &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                CredentialValue::Single(Secret::new(random())),
+            )
+            .unwrap();
+        let denied = |vault: &Vault, agent: &str| match vault.check_agent_use(&name, agent) {
+            Err(Error::Denied(d)) => Some(d),
+            Ok(()) => None,
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(denied(&vault, "writer"), Some(Denial::AgentAccessDisabled));
+        vault.set_agent_access(true).unwrap();
+        assert_eq!(denied(&vault, "writer"), Some(Denial::AgentNotListed));
+        let entry = |level, disabled| crate::AgentEntry { level, disabled };
+        let list = crate::AgentList::from([
+            ("writer".to_owned(), entry(crate::AgentLevel::Use, None)),
+            ("lender".to_owned(), entry(crate::AgentLevel::Lend, None)),
+            ("leaser".to_owned(), entry(crate::AgentLevel::Lease, None)),
+            (
+                "paused".to_owned(),
+                entry(crate::AgentLevel::Use, Some(crate::EntryDisabler::User)),
+            ),
+        ]);
+        vault.set_agent_list(&name, &list).unwrap();
+        assert_eq!(denied(&vault, "writer"), None);
+        assert_eq!(denied(&vault, "lender"), None);
+        assert_eq!(denied(&vault, "leaser"), Some(Denial::LeaseRequired));
+        assert_eq!(denied(&vault, "paused"), Some(Denial::AgentEntryDisabled));
+        assert_eq!(denied(&vault, "stranger"), Some(Denial::AgentNotListed));
+        vault
+            .update_credential(&name, |m| m.disabled = true)
+            .unwrap();
+        assert_eq!(denied(&vault, "writer"), Some(Denial::Disabled));
+        assert!(matches!(
+            vault.check_agent_use(&random(), "writer"),
+            Err(Error::NotFound)
+        ));
     }
 
     #[test]

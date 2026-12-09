@@ -156,6 +156,29 @@ type Handled = Result<Outcome, BrokerError>;
 
 /// Agent access lists are new in [`crate::proto::AGENT_LIST_VERSION`]; an
 /// older client never sends them, and a broker refuses them below it.
+/// Refuse an agent's use of `credential` unless the vault lets that agent
+/// use it (AUTH-081), and record the use with whose work it was for
+/// (AUTH-082). The gateway's own uses name no agent and pass.
+fn agent_use(
+    vault: &a206_vault::Vault,
+    credential: &str,
+    on_behalf: Option<&UseFor>,
+) -> Result<(), BrokerError> {
+    let Some(on_behalf) = on_behalf else {
+        return Ok(());
+    };
+    let checked = vault.check_agent_use(credential, &on_behalf.agent);
+    tracing::info!(
+        credential,
+        agent = on_behalf.agent.as_str(),
+        conversation = %on_behalf.conversation,
+        ticket = on_behalf.ticket.map(tracing::field::display),
+        allowed = checked.is_ok(),
+        "agent credential use"
+    );
+    checked.map_err(vault_error)
+}
+
 fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::AGENT_LIST_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
@@ -941,6 +964,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         return Err(BrokerError::Invalid(InvalidRequest::WebhookPath));
     }
     let origin = url.origin().ascii_serialization();
+    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
     // The epoch was read with the pairing check, so a later lock,
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
@@ -1031,6 +1055,7 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         return Err(BrokerError::Invalid(InvalidRequest::ProviderBody));
     }
     let origin = url.origin().ascii_serialization();
+    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
     let cancel = shared.in_flight(epoch);
     let value = vault
         .use_for_destination(&call.credential, &origin, |s| {
@@ -1086,6 +1111,7 @@ fn ssh_agent(shared: &Shared, session: &Session, call: SshAgentCall) -> Handled 
         return Err(invalid());
     }
     let (vault, _) = paired(shared, session)?;
+    agent_use(&vault, &call.credential, call.on_behalf.as_ref())?;
     let used = vault
         .ssh_for_destination(&call.credential, &destination, call.sign.as_deref())
         .map_err(vault_error)?;
