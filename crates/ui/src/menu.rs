@@ -63,6 +63,18 @@ pub(crate) enum Key {
     Backslash,
 }
 
+impl Key {
+    /// The physical key, as a key event names it whatever the layout.
+    fn code(self) -> Option<Code> {
+        match self {
+            Self::Letter(letter) => format!("Key{letter}").parse().ok(),
+            Self::Digit(digit) => format!("Digit{digit}").parse().ok(),
+            Self::Comma => Some(Code::Comma),
+            Self::Backslash => Some(Code::Backslash),
+        }
+    }
+}
+
 const fn command_key(key: Key) -> Option<Shortcut> {
     Some(Shortcut { shift: false, key })
 }
@@ -340,6 +352,34 @@ pub(crate) fn command(id: &str) -> Option<Command> {
         .find(|command| command.id() == id)
 }
 
+/// The command whose shortcut is `code` with `modifiers` in `menus`, with
+/// Ctrl as the command key: Shift only where the item asks for it, and no
+/// Alt or Meta.
+pub(crate) fn command_for_key(menus: &[Menu], code: Code, modifiers: Modifiers) -> Option<Command> {
+    if !modifiers.ctrl() || modifiers.alt() || modifiers.meta() {
+        return None;
+    }
+    commands(menus).into_iter().find_map(|(command, shortcut)| {
+        let shortcut = shortcut?;
+        (shortcut.shift == modifiers.shift() && shortcut.key.code() == Some(code))
+            .then_some(command)
+    })
+}
+
+/// Runs the menu item whose shortcut `event` is, where the window does not
+/// deliver shortcuts to its menus itself. Returns whether it ran one.
+pub(crate) fn runs_shortcut(event: &KeyboardEvent) -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        desktop::runs_shortcut(event)
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = event;
+        false
+    }
+}
+
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 
@@ -444,6 +484,67 @@ mod tests {
         }
         assert_eq!(command("dioxus-toggle-dev-tools"), None);
         assert_eq!(command("go:/nowhere"), None);
+    }
+
+    #[test]
+    fn a_shortcut_pressed_with_the_command_key_finds_its_item() {
+        let menus = bar(Platform::Other);
+        let ctrl = Modifiers::CONTROL;
+        assert_eq!(
+            command_for_key(&menus, Code::KeyN, ctrl),
+            Some(Command::Run(Action::NewConversation))
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::KeyQ, ctrl),
+            Some(Command::Quit)
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::Digit2, ctrl),
+            Some(Command::Run(Action::Open(Route::Conversations {})))
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::Comma, ctrl),
+            Some(Command::Run(Action::Open(Route::Settings {})))
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::Backslash, ctrl),
+            Some(Command::ToggleSidebar)
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::KeyF, ctrl | Modifiers::SHIFT),
+            Some(Command::Run(Action::Open(Route::Conversations {})))
+        );
+        // Shift only where the item asks for it, never Alt or Meta, and
+        // nothing without the command key.
+        assert_eq!(command_for_key(&menus, Code::KeyF, ctrl), None);
+        assert_eq!(
+            command_for_key(&menus, Code::KeyN, ctrl | Modifiers::SHIFT),
+            None
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::KeyN, ctrl | Modifiers::ALT),
+            None
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::KeyN, ctrl | Modifiers::META),
+            None
+        );
+        assert_eq!(
+            command_for_key(&menus, Code::KeyN, Modifiers::empty()),
+            None
+        );
+        assert_eq!(command_for_key(&menus, Code::KeyZ, ctrl), None);
+    }
+
+    #[test]
+    fn every_shortcut_names_a_physical_key() {
+        for platform in [Platform::Mac, Platform::Other] {
+            for (command, shortcut) in commands(&bar(platform)) {
+                if let Some(shortcut) = shortcut {
+                    assert!(shortcut.key.code().is_some(), "{command:?}: {shortcut:?}");
+                }
+            }
+        }
     }
 
     #[test]

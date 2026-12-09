@@ -160,6 +160,10 @@ pub(crate) fn Shell() -> Element {
                 }
             },
             onkeydown: move |event: KeyboardEvent| {
+                if crate::menu::runs_shortcut(&event) {
+                    event.prevent_default();
+                    return;
+                }
                 if navigable && palette::opens(&event) {
                     event.prevent_default();
                     if can_open_palette(appearance_page, *state.appearance.peek()) {
