@@ -41,6 +41,7 @@ mod profiles;
 mod skills;
 mod staffing;
 mod steering;
+mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
 pub use messengers::Outbox;
@@ -573,6 +574,25 @@ fn journal_form(command: &Command) -> std::borrow::Cow<'_, Command> {
                 expected_digest: expected_digest.clone(),
             })
         }
+        // A brief is journaled by digest too.
+        Command::OpenTicket { draft } => {
+            let mut draft = draft.clone();
+            draft.brief = crate::instructions::hex(&Sha256::digest(draft.brief.as_bytes()));
+            std::borrow::Cow::Owned(Command::OpenTicket { draft })
+        }
+        Command::ChangeTicket {
+            id,
+            expected_revision,
+            change: a206_core::TicketChange::Edit(edit),
+        } => {
+            let mut edit = edit.clone();
+            edit.brief = crate::instructions::hex(&Sha256::digest(edit.brief.as_bytes()));
+            std::borrow::Cow::Owned(Command::ChangeTicket {
+                id: *id,
+                expected_revision: *expected_revision,
+                change: a206_core::TicketChange::Edit(edit),
+            })
+        }
         command => std::borrow::Cow::Borrowed(command),
     }
 }
@@ -882,6 +902,11 @@ impl Gateway {
                 | Command::SearchMessages { .. }
                 | Command::Activity { .. }
                 | Command::JobRuns { .. }
+                | Command::Tickets { .. }
+                | Command::Ticket { .. }
+                | Command::TicketHistory { .. }
+                | Command::TicketTrail { .. }
+                | Command::AgentQueue { .. }
                 // Never journal a pairing: request bodies are persisted.
                 | Command::PairBroker { .. }
         );
@@ -2161,12 +2186,35 @@ impl Gateway {
             Command::AgentProfiles => Ok(Reply::AgentProfiles(self.agent_profiles().await?)),
             Command::AgentTeams => Ok(Reply::AgentTeams(self.agent_teams().await?)),
             Command::Agents => Ok(Reply::Agents(self.agents().await?)),
+            Command::Tickets { query } => Ok(Reply::Tickets(self.tickets(query)?)),
+            Command::Ticket { id } => Ok(Reply::Ticket(Box::new(self.ticket_view(id)?))),
+            Command::TicketHistory { id, before, limit } => Ok(Reply::TicketHistory(
+                self.ticket_history(id, before, limit)?,
+            )),
+            Command::TicketTrail { id } => Ok(Reply::TicketTrail(self.ticket_trail(id)?)),
+            Command::AgentQueue { agent } => {
+                Ok(Reply::AgentQueue(Box::new(self.agent_queue(agent)?)))
+            }
+            Command::OpenTicket { draft } => Ok(Reply::Ticket(Box::new(self.open_ticket(draft)?))),
+            Command::ChangeTicket {
+                id,
+                expected_revision,
+                change,
+            } => Ok(Reply::Ticket(Box::new(self.change_ticket(
+                id,
+                expected_revision,
+                change,
+            )?))),
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,
                 expected_digest,
             } => {
-                self.save_agent(draft, expected_digest)?;
+                let checked = match expected_digest {
+                    None => self.check_reused_agent_id(&draft.id).await?,
+                    Some(_) => None,
+                };
+                self.save_agent(draft, expected_digest, checked)?;
                 Ok(Reply::Ok)
             }
             Command::DeleteAgent {

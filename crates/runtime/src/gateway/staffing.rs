@@ -443,13 +443,25 @@ impl Gateway {
     /// grant above the agent's new ceiling is refused until that staffing is
     /// narrowed; the check and the write happen under the state lock, so no
     /// grant can be staffed in between.
+    /// A create names the retirement [`Self::check_reused_agent_id`] checked
+    /// (`checked`); if the id was deleted again since, the create is refused,
+    /// since the vault was not asked about that deletion.
     pub(super) fn save_agent(
         &self,
         draft: a206_core::AgentDraft,
         expected_digest: Option<String>,
+        checked: Option<String>,
     ) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let store = self.lock()?;
+        if expected_digest.is_none() {
+            check(
+                crate::agents::retired(&agents, &draft.id)? == checked,
+                GatewayError::Conflict(
+                    "an agent with this ID was deleted while it was being created; try again",
+                ),
+            )?;
+        }
         let ceiling = draft.function.ceiling();
         let ceiling: std::collections::BTreeSet<_> = match &draft.capabilities {
             Some(own) => ceiling.intersection(own).copied().collect(),
@@ -466,15 +478,44 @@ impl Gateway {
                 "narrow this agent's grants on its projects before narrowing the agent",
             ),
         )?;
+        let created = expected_digest.is_none().then(|| draft.id.clone());
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
+        if let Some(id) = created {
+            crate::agents::unretire(&agents, &id)?;
+        }
         Ok(())
+    }
+
+    /// Before an agent is created with the id of a deleted one, make sure
+    /// the vault no longer names that id on any access list or lease, so
+    /// the new agent cannot inherit what the user granted the old one
+    /// (AUTH-080). Nothing to check without a vault. Returns the retirement
+    /// it checked, which [`Self::save_agent`] requires to be the current one.
+    pub(super) async fn check_reused_agent_id(&self, id: &str) -> Result<Option<String>> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let Some(retired) = crate::agents::retired(&agents, id)? else {
+            return Ok(None);
+        };
+        let root = self.lock()?.root.clone();
+        if a206_broker::vault_path(&root).exists() {
+            let pairing = self.pairing()?;
+            check(
+                !crate::provider::agent_named(&root, pairing.as_ref(), id).await?,
+                GatewayError::Conflict(
+                    "the vault still names a deleted agent with this ID; take it off with `agent206 vault forget-agent`, or choose another ID",
+                ),
+            )?;
+        }
+        Ok(Some(retired))
     }
 
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between. Its conversations are marked deleted
     /// first, so staffing a new agent with the same id never revives them
-    /// on the models the deleted one named (AGT-031).
+    /// on the models the deleted one named (AGT-031). The vault is not
+    /// touched: the id stays retired until the vault no longer names it
+    /// ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;

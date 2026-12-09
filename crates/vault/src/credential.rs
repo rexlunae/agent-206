@@ -93,6 +93,17 @@ fn meta_key(name: &str) -> String {
 fn val_key(name: &str) -> String {
     format!("val:{name}")
 }
+/// Where a credential's agent access list is kept: a reserved key, so no
+/// raw read or write can reach it.
+fn agents_key(name: &str) -> String {
+    format!("__a206_agents:{name}")
+}
+/// A random id written when a credential is created and removed when it is
+/// deleted, so an edit made against one credential cannot land on another
+/// that later took its name.
+fn incarnation_key(name: &str) -> String {
+    format!("__a206_since:{name}")
+}
 
 impl Vault {
     /// Whether agents may use credentials at all. Held in the encrypted vault,
@@ -110,6 +121,150 @@ impl Vault {
                 crate::forget(inner, AGENT_ACCESS_KEY);
             }
         })
+    }
+
+    /// A credential's agent access list (AUTH-080); empty when none was set,
+    /// which lets no agent use it.
+    pub fn agent_list(&self, name: &str) -> Result<crate::AgentList, Error> {
+        self.credential(name)?;
+        match self.raw(&agents_key(name))? {
+            None => Ok(crate::AgentList::new()),
+            Some(json) => json
+                .expose(|j| serde_json::from_str(j))
+                .map_err(|_| Error::Corrupted),
+        }
+    }
+
+    /// Which credential of this name this is: an id that changes when the
+    /// credential is deleted and created again. None for a credential
+    /// created before incarnations were recorded; any recreation has one.
+    pub fn credential_incarnation(&self, name: &str) -> Result<Option<String>, Error> {
+        self.credential(name)?;
+        Ok(self
+            .raw(&incarnation_key(name))?
+            .map(|id| id.expose(str::to_owned)))
+    }
+
+    /// Replace a credential's agent access list. Only the broker calls this,
+    /// for the user after step-up (AUTH-083).
+    /// An agent that loses its `lend` level, or whose entry is disabled,
+    /// loses the leases it gave (AUTH-088, AUTH-097), in the same call.
+    pub fn set_agent_list(
+        &mut self,
+        name: &str,
+        list: &crate::AgentList,
+        now: u64,
+    ) -> Result<Vec<crate::Lease>, Error> {
+        let before = self.agent_list(name)?;
+        let key = agents_key(name);
+        let list_json = if list.is_empty() {
+            None
+        } else {
+            Some(Zeroizing::new(
+                serde_json::to_string(list).map_err(|_| Error::Corrupted)?,
+            ))
+        };
+        // Losing the level or having the entry disabled both end what it
+        // lent (AUTH-088, AUTH-097).
+        let lends = |list: &crate::AgentList, agent: &str| {
+            list.get(agent)
+                .is_some_and(|e| e.level == crate::AgentLevel::Lend && e.disabled.is_none())
+        };
+        let lost: Vec<&String> = before
+            .keys()
+            .filter(|agent| lends(&before, agent) && !lends(list, agent))
+            .collect();
+        let mut leases = self.leases()?;
+        let ended = crate::end_where(&mut leases, crate::LeaseEnd::LendRemoved, now, |l| {
+            l.terms.credential == name && lost.contains(&&l.lender)
+        });
+        let leases_json = crate::leases::leases_json(&leases)?;
+        // One write: the list and the leases it ends change together.
+        self.commit(|inner| {
+            match &list_json {
+                Some(json) => inner.set(&key, json.as_str()),
+                None => crate::forget(inner, &key),
+            }
+            if !ended.is_empty() {
+                crate::leases::write_leases(inner, leases_json.as_deref());
+            }
+        })?;
+        Ok(ended)
+    }
+
+    /// Take `agent` off every credential's access list, in one write, because
+    /// the agent was deleted: an agent created later with the same id starts
+    /// with no access (AUTH-080). Returns how many lists named it, and the
+    /// leases it gave or received, which end in the same write.
+    pub fn forget_agent(
+        &mut self,
+        agent: &str,
+        now: u64,
+    ) -> Result<(usize, Vec<crate::Lease>), Error> {
+        let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
+        for (name, _) in self.credentials()? {
+            let mut list = self.agent_list(&name)?;
+            if list.remove(agent).is_none() {
+                continue;
+            }
+            let json = if list.is_empty() {
+                None
+            } else {
+                Some(Zeroizing::new(
+                    serde_json::to_string(&list).map_err(|_| Error::Corrupted)?,
+                ))
+            };
+            writes.push((agents_key(&name), json));
+        }
+        let count = writes.len();
+        let mut leases = self.leases()?;
+        let ended = crate::end_where(&mut leases, crate::LeaseEnd::AgentDeleted, now, |l| {
+            l.lender == agent || l.terms.recipient == agent
+        });
+        let leases_json = crate::leases::leases_json(&leases)?;
+        if count > 0 || !ended.is_empty() {
+            self.commit(|inner| {
+                for (key, json) in &writes {
+                    match json {
+                        Some(json) => inner.set(key, json.as_str()),
+                        None => crate::forget(inner, key),
+                    }
+                }
+                if !ended.is_empty() {
+                    crate::leases::write_leases(inner, leases_json.as_deref());
+                }
+            })?;
+        }
+        Ok((count, ended))
+    }
+
+    /// Whether any credential's access list names `agent`, enabled or not,
+    /// or an open lease was given by or to it.
+    pub fn agent_named(&self, agent: &str, now: u64) -> Result<bool, Error> {
+        for (name, _) in self.credentials()? {
+            if self.agent_list(&name)?.contains_key(agent) {
+                return Ok(true);
+            }
+        }
+        Ok(self
+            .leases()?
+            .iter()
+            .any(|l| l.is_open(now) && (l.lender == agent || l.terms.recipient == agent)))
+    }
+
+    /// Refuse unless credential `name` is bound to `origin`, for a use
+    /// through a session the gateway holds, whose value the broker already
+    /// gave out when the session opened.
+    pub fn check_destination(&self, name: &str, origin: &str) -> Result<(), Error> {
+        if !self
+            .credential(name)?
+            .destinations
+            .iter()
+            .any(|d| d == origin)
+        {
+            return Err(crate::Denial::DestinationNotBound.into());
+        }
+        Ok(())
     }
 
     /// Store or replace a typed credential. Stale values from a previous kind
@@ -130,6 +285,13 @@ impl Vault {
         let val = val_key(name);
         let mut entries: Vec<(String, Zeroizing<String>)> =
             vec![(meta_key(name), Zeroizing::new(meta_json))];
+        // A new credential gets a new incarnation; replacing one keeps it.
+        if !self.has_raw(&meta_key(name))? {
+            entries.push((
+                incarnation_key(name),
+                Zeroizing::new(uuid::Uuid::new_v4().to_string()),
+            ));
+        }
         let mut add = |suffix: &str, s: &Secret| {
             entries.push((
                 format!("{val}{suffix}"),
@@ -224,10 +386,19 @@ impl Vault {
         self.credential(name)?;
         let mut keys = self.value_keys(name)?;
         keys.push(meta_key(name));
+        // Its access list goes with it, so a later credential of the same
+        // name starts with none (AUTH-080).
+        keys.push(agents_key(name));
+        keys.push(incarnation_key(name));
+        // So do its leases, live or ended, in the same write.
+        let mut leases = self.leases()?;
+        leases.retain(|l| l.terms.credential != name);
+        let leases_json = crate::leases::leases_json(&leases)?;
         self.commit(|inner| {
             for key in keys {
                 crate::forget(inner, &key);
             }
+            crate::leases::write_leases(inner, leases_json.as_deref());
         })
     }
 
@@ -261,10 +432,12 @@ impl Vault {
         }
         let meta_json = serde_json::to_string(meta).map_err(|_| Error::Corrupted)?;
         let (meta_k, val_k) = (meta_key(name), val_key(name));
+        let (since_k, since) = (incarnation_key(name), uuid::Uuid::new_v4().to_string());
         value.expose(|v| {
             self.commit(|inner| {
                 inner.set(&meta_k, meta_json.as_str());
                 inner.set(&val_k, v);
+                inner.set(&since_k, since.as_str());
                 crate::forget(inner, legacy);
             })
         })
@@ -454,6 +627,273 @@ mod tests {
         assert!(vault.credential(&name).unwrap().disabled);
         assert_eq!(vault.names().unwrap(), Vec::<String>::new());
         assert_eq!(vault.credentials().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn access_lists_persist_encrypted_and_go_with_their_credential() {
+        let (_dir, mut vault, password) = unlocked();
+        let name = random();
+        let put = |vault: &mut Vault| {
+            vault
+                .put_credential(
+                    &name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+        };
+        // No list for a credential that does not exist.
+        assert!(matches!(vault.agent_list(&name), Err(Error::NotFound)));
+        assert!(matches!(
+            vault.set_agent_list(&name, &crate::AgentList::new(), 0),
+            Err(Error::NotFound)
+        ));
+        put(&mut vault);
+        assert!(vault.agent_list(&name).unwrap().is_empty());
+        let list = crate::AgentList::from([(
+            "writer".to_owned(),
+            crate::AgentEntry {
+                level: crate::AgentLevel::Lend,
+                disabled: Some(crate::EntryDisabler::User),
+            },
+        )]);
+        vault.set_agent_list(&name, &list, 0).unwrap();
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert_eq!(vault.agent_list(&name).unwrap(), list);
+        // The list is internal state: it is neither a legacy entry nor
+        // reachable as a raw name.
+        assert_eq!(vault.names().unwrap(), Vec::<String>::new());
+        // Deleting the credential deletes its list; a new credential of the
+        // same name starts with none.
+        vault.delete_credential(&name).unwrap();
+        put(&mut vault);
+        assert!(vault.agent_list(&name).unwrap().is_empty());
+        vault.set_agent_list(&name, &list, 0).unwrap();
+        vault
+            .set_agent_list(&name, &crate::AgentList::new(), 0)
+            .unwrap();
+        assert!(vault.agent_list(&name).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_agent_uses_a_credential_only_when_switched_on_enabled_and_listed() {
+        let (_dir, mut vault, _) = unlocked();
+        let name = random();
+        vault
+            .put_credential(
+                &name,
+                &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                CredentialValue::Single(Secret::new(random())),
+            )
+            .unwrap();
+        let denied = |vault: &mut Vault, agent: &str| match vault.check_agent_use(
+            &name,
+            agent,
+            None,
+            "https://example.test",
+            0,
+        ) {
+            Err(Error::Denied(d)) => Some(d),
+            Ok(_) => None,
+            Err(other) => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            denied(&mut vault, "writer"),
+            Some(Denial::AgentAccessDisabled)
+        );
+        vault.set_agent_access(true).unwrap();
+        assert_eq!(denied(&mut vault, "writer"), Some(Denial::AgentNotListed));
+        let entry = |level, disabled| crate::AgentEntry { level, disabled };
+        let list = crate::AgentList::from([
+            ("writer".to_owned(), entry(crate::AgentLevel::Use, None)),
+            ("lender".to_owned(), entry(crate::AgentLevel::Lend, None)),
+            ("leaser".to_owned(), entry(crate::AgentLevel::Lease, None)),
+            (
+                "paused".to_owned(),
+                entry(crate::AgentLevel::Use, Some(crate::EntryDisabler::User)),
+            ),
+        ]);
+        vault.set_agent_list(&name, &list, 0).unwrap();
+        assert_eq!(denied(&mut vault, "writer"), None);
+        assert_eq!(denied(&mut vault, "lender"), None);
+        assert_eq!(denied(&mut vault, "leaser"), Some(Denial::LeaseRequired));
+        assert_eq!(
+            denied(&mut vault, "paused"),
+            Some(Denial::AgentEntryDisabled)
+        );
+        assert_eq!(denied(&mut vault, "stranger"), Some(Denial::AgentNotListed));
+        // The credential's own policy still applies: an agent's use carries
+        // no approval, so a credential that needs one refuses it.
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::WithApproval)
+            .unwrap();
+        assert_eq!(denied(&mut vault, "writer"), Some(Denial::ApprovalRequired));
+        vault
+            .update_credential(&name, |m| m.policy = AccessPolicy::Always)
+            .unwrap();
+        vault
+            .update_credential(&name, |m| m.disabled = true)
+            .unwrap();
+        assert_eq!(denied(&mut vault, "writer"), Some(Denial::Disabled));
+        assert!(matches!(
+            vault.check_agent_use(&random(), "writer", None, "https://example.test", 0),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn leases_are_kept_encrypted_counted_and_end_with_their_lender_or_credential() {
+        let (_dir, mut vault, password) = unlocked();
+        let name = random();
+        let api = "https://api.example.test".to_owned();
+        vault
+            .put_credential(
+                &name,
+                &CredentialMeta {
+                    destinations: vec![api.clone()],
+                    ..meta(CredentialKind::ApiKey, AccessPolicy::Always)
+                },
+                CredentialValue::Single(Secret::new(random())),
+            )
+            .unwrap();
+        let entry = |level| crate::AgentEntry {
+            level,
+            disabled: None,
+        };
+        let list = crate::AgentList::from([
+            ("lender".to_owned(), entry(crate::AgentLevel::Lend)),
+            ("leaser".to_owned(), entry(crate::AgentLevel::Lease)),
+        ]);
+        vault.set_agent_list(&name, &list, 0).unwrap();
+        let ticket = uuid::Uuid::new_v4();
+        let now = 1_000;
+        let terms = crate::LeaseTerms {
+            credential: name.clone(),
+            recipient: "leaser".to_owned(),
+            ticket,
+            destinations: vec![api.clone()],
+            expires_at: now + 600,
+            max_uses: Some(1),
+            business_case: "deploy the ticket's fix".to_owned(),
+        };
+        // Lending is an agent use too: the switch must be on.
+        assert!(matches!(
+            vault.lend("lender", terms.clone(), now),
+            Err(Error::Denied(Denial::AgentAccessDisabled))
+        ));
+        vault.set_agent_access(true).unwrap();
+        let lease = vault.lend("lender", terms.clone(), now).unwrap();
+        assert_eq!(lease.state, crate::LeaseState::Live);
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert_eq!(vault.leases().unwrap(), vec![lease.clone()]);
+        assert_eq!(vault.names().unwrap(), Vec::<String>::new());
+        // A use at a destination the user unbound since is refused without
+        // spending the lease.
+        let bound = vault.credential(&name).unwrap().destinations;
+        vault
+            .update_credential(&name, |m| m.destinations.clear())
+            .unwrap();
+        assert!(matches!(
+            vault.check_agent_use(&name, "leaser", Some(ticket), &api, now),
+            Err(Error::Denied(Denial::DestinationNotBound))
+        ));
+        assert_eq!(vault.leases().unwrap()[0].uses, 0);
+        vault
+            .update_credential(&name, |m| m.destinations = bound.clone())
+            .unwrap();
+        // One use allowed, and the count survives a lock.
+        let used = vault
+            .check_agent_use(&name, "leaser", Some(ticket), &api, now)
+            .unwrap();
+        // The use names the lease it relied on, for the record.
+        assert_eq!(used.map(|l| (l.id, l.uses)), Some((lease.id, 1)));
+        // Spent, it ages from its last use, not from its expiry.
+        assert_eq!(vault.leases().unwrap()[0].spent_at, Some(now));
+        assert_eq!(vault.listed_leases(now).unwrap().len(), 1);
+        let aged = now + a206_vault_types::KEEP_ENDED_SECS + 1;
+        assert!(vault.listed_leases(aged).unwrap().is_empty());
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert!(matches!(
+            vault.check_agent_use(&name, "leaser", Some(ticket), &api, now),
+            Err(Error::Denied(Denial::LeaseRequired))
+        ));
+        // Disabling the lender's entry ends what it lent, though its level
+        // stays `lend`.
+        let first = vault.lend("lender", terms.clone(), now).unwrap();
+        let mut paused = list.clone();
+        paused.get_mut("lender").unwrap().disabled = Some(crate::EntryDisabler::User);
+        vault.set_agent_list(&name, &paused, now).unwrap();
+        let ended = vault.leases().unwrap();
+        let first = ended.iter().find(|l| l.id == first.id).unwrap();
+        assert_eq!(
+            first.state,
+            crate::LeaseState::Revoked {
+                by: crate::LeaseEnd::LendRemoved,
+                at: now
+            }
+        );
+        vault.set_agent_list(&name, &list, now).unwrap();
+        // Taking away the lender's `lend` ends what it lent.
+        let second = vault.lend("lender", terms.clone(), now).unwrap();
+        let demoted = crate::AgentList::from([
+            ("lender".to_owned(), entry(crate::AgentLevel::Use)),
+            ("leaser".to_owned(), entry(crate::AgentLevel::Lease)),
+        ]);
+        vault.set_agent_list(&name, &demoted, now).unwrap();
+        let ended = vault.leases().unwrap();
+        let second = ended.iter().find(|l| l.id == second.id).unwrap();
+        assert_eq!(
+            second.state,
+            crate::LeaseState::Revoked {
+                by: crate::LeaseEnd::LendRemoved,
+                at: now
+            }
+        );
+        // Deleting the credential deletes its leases.
+        vault.delete_credential(&name).unwrap();
+        assert!(vault.leases().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_deleted_agent_is_taken_off_every_list_in_one_write() {
+        let (_dir, mut vault, password) = unlocked();
+        let entry = |level| crate::AgentEntry {
+            level,
+            disabled: None,
+        };
+        let names: Vec<String> = (0..3).map(|_| random()).collect();
+        for (i, name) in names.iter().enumerate() {
+            vault
+                .put_credential(
+                    name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+            let mut list =
+                crate::AgentList::from([("gone".to_owned(), entry(crate::AgentLevel::Lend))]);
+            // The first credential lists only the deleted agent.
+            if i > 0 {
+                list.insert("kept".to_owned(), entry(crate::AgentLevel::Use));
+            }
+            vault.set_agent_list(name, &list, 0).unwrap();
+        }
+        assert!(vault.agent_named("gone", 0).unwrap());
+        assert!(!vault.agent_named(&random(), 0).unwrap());
+        assert_eq!(vault.forget_agent("gone", 0).unwrap().0, 3);
+        assert_eq!(vault.forget_agent("gone", 0).unwrap().0, 0);
+        assert!(!vault.agent_named("gone", 0).unwrap());
+        assert!(vault.agent_named("kept", 0).unwrap());
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert!(vault.agent_list(&names[0]).unwrap().is_empty());
+        for name in &names[1..] {
+            let list = vault.agent_list(name).unwrap();
+            assert_eq!(list.keys().collect::<Vec<_>>(), ["kept"]);
+        }
     }
 
     #[test]
@@ -696,12 +1136,17 @@ mod tests {
             send(&vault, &origin),
             Err(Error::Denied(Denial::DestinationNotBound))
         ));
+        assert!(matches!(
+            vault.check_destination(&name, &origin),
+            Err(Error::Denied(Denial::DestinationNotBound))
+        ));
         held.destinations = vec![origin.clone()];
         vault
             .update_credential(&name, |m| *m = held.clone())
             .unwrap();
         // Agent access stays off: this path never hands the value to an agent.
         assert_eq!(send(&vault, &origin).unwrap(), value);
+        vault.check_destination(&name, &origin).unwrap();
         for other in [
             format!("{origin}:8443"),
             origin.replace("https", "http"),

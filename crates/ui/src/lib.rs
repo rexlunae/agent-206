@@ -23,6 +23,7 @@ mod inbox;
 mod joshua;
 mod mcp;
 mod memory;
+mod menu;
 mod messengers;
 mod operations;
 mod pages;
@@ -101,6 +102,10 @@ fn terminal_mode() -> bool {
         false
     }
 }
+
+/// The desktop window's configuration, with the app's system menu bar.
+#[cfg(feature = "desktop")]
+pub use menu::desktop::config as desktop_config;
 
 #[component]
 pub fn App() -> Element {
