@@ -237,7 +237,7 @@ fn StaffingDialog(
         } else {
             Toggle { label: rsx! { "Make it the project's default agent" }, selected: default(), onchange: move |on| default.set(on) }
         }
-        Text { tone: TextTone::Muted, "The default answers conversations started without naming an agent and gets tickets no rule assigns. The first agent staffed on a project is its default." }
+        Text { tone: TextTone::Muted, "The default is the agent the app offers first for the project, such as the owner of a new ticket. Routing conversations and unassigned tickets to it is not built yet. The first agent staffed on a project is its default." }
         Field { label: rsx! { "Tokens a day" }, hint: rsx! { "Optional, and recorded only for now: the gateway does not yet stop an agent at this number." },
             Input { value: ReadSignal::from(daily), oninput: move |value| daily.set(value), invalid: daily_tokens.is_err(), placeholder: "No limit" }
         }
