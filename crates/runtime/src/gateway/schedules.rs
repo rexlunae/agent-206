@@ -189,13 +189,20 @@ impl Gateway {
         let job = job.clone();
         store.persist(Some(EventKind::JobChanged { id }))?;
         drop(store);
-        self.fire(&job);
+        let work = self.track_background_work()?;
+        self.fire(&job, work);
         Ok(Reply::Job(Box::new(job)))
     }
 
     /// Start every enabled job due at `now` and schedule its next run.
     /// Returns when the next job is due.
     pub fn run_due_jobs(&self, now: u64) -> Result<Option<u64>> {
+        // Suspend due-job admission while draining or shutting down so one-shot
+        // and recurring jobs remain pending for restart or CancelDrain instead
+        // of advancing and failing with a drain refusal.
+        let Some(guard) = self.begin_background_work()? else {
+            return Ok(None);
+        };
         let mut store = self.lock()?;
         let (mut due, mut skipped, mut deferred) = (vec![], vec![], u64::MAX);
         for job in store
@@ -256,14 +263,16 @@ impl Gateway {
             .min();
         drop(store);
         for job in &due {
-            self.fire(job);
+            let job_work = guard.fork()?;
+            self.fire(job, job_work);
         }
+        drop(guard);
         Ok(next)
     }
 
     /// Send `job`'s text in the background, if its latest run has started,
     /// and record how that run ended.
-    fn fire(&self, job: &Job) {
+    fn fire(&self, job: &Job, work: super::BackgroundWork) {
         let Some(JobRun {
             id: run,
             outcome: JobOutcome::Running,
@@ -277,9 +286,10 @@ impl Gateway {
         let (id, thread) = (job.id, job.thread);
         // Detached: the run belongs to the conversation, where the user sees
         // and can cancel it; shutdown cancels every run, which ends this task.
-        // A post still going out when the gateway stops is recorded as
-        // posting, which restart recovery reports as unrecorded.
+        // `work` stays alive through outbound reply delivery so graceful
+        // restart waits for the full job lifecycle to finish.
         drop(tokio::spawn(async move {
+            let _work = work;
             let (text, cursor) = match &job.kind {
                 JobKind::Message => (Ok(Some(job.text.clone())), None),
                 JobKind::Heartbeat => (gateway.heartbeat(thread, run).await, None),
@@ -296,7 +306,7 @@ impl Gateway {
                 // An empty checklist has nothing to check, and a trigger
                 // that did not fire has nothing to report.
                 Ok(None) => (JobOutcome::Quiet, None),
-                Ok(Some(text)) => gateway.send_job(thread, &job.kind, text).await,
+                Ok(Some(text)) => gateway.send_job(thread, &job.kind, text, &_work).await,
             };
             // A refused message is reported again by the next check.
             let cursor = cursor.filter(|_| !matches!(outcome, JobOutcome::Refused(_)));
@@ -327,6 +337,7 @@ impl Gateway {
         thread: Id,
         kind: &JobKind,
         text: String,
+        work: &super::BackgroundWork,
     ) -> (JobOutcome, Option<String>) {
         // A conversation's messages are only ever added to, so the job's
         // message is the first with its text from here on.
@@ -343,15 +354,18 @@ impl Gateway {
             }
         };
         let reply = self
-            .request(Request {
-                id: Id::new_v4(),
-                body: Command::Send {
-                    thread,
-                    text: text.clone(),
-                    attachments: vec![],
-                    images: vec![],
+            .request_admitted(
+                Request {
+                    id: Id::new_v4(),
+                    body: Command::Send {
+                        thread,
+                        text: text.clone(),
+                        attachments: vec![],
+                        images: vec![],
+                    },
                 },
-            })
+                work,
+            )
             .await;
         match reply.body {
             Reply::Thread(thread) => (ended(kind, &thread), run_reply(&thread, &text, from)),

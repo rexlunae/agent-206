@@ -366,8 +366,36 @@ fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
 }
 #[derive(Default)]
 struct Admission {
+    /// Graceful drain requested by the user (`Command::Drain`).
     draining: bool,
+    /// Hard shutdown in progress or committed (`Command::Shutdown`).
+    shutting_down: bool,
     active: usize,
+    /// In-flight background turns and outbound deliveries (scheduled jobs and
+    /// messenger replies) that graceful restart waits for.
+    background: usize,
+}
+impl Admission {
+    fn closed(&self) -> bool {
+        self.draining || self.shutting_down
+    }
+}
+/// Tracks one in-flight background job or messenger turn (including outbound
+/// reply delivery) so graceful drain-and-restart waits for it to finish.
+pub(super) struct BackgroundWork(Arc<Mutex<Admission>>);
+impl BackgroundWork {
+    pub(super) fn fork(&self) -> Result<Self> {
+        let mut admission = self.0.lock().map_err(poisoned("gateway admission"))?;
+        admission.background += 1;
+        Ok(Self(self.0.clone()))
+    }
+}
+impl Drop for BackgroundWork {
+    fn drop(&mut self) {
+        if let Ok(mut admission) = self.0.lock() {
+            admission.background = admission.background.saturating_sub(1);
+        }
+    }
 }
 struct ActiveRequest(Arc<Mutex<Admission>>);
 impl Drop for ActiveRequest {
@@ -395,10 +423,10 @@ impl DrainAttempt {
     fn begin(admission: &Arc<Mutex<Admission>>) -> Result<Self> {
         let mut state = admission.lock().map_err(poisoned("gateway admission"))?;
         check(
-            !state.draining,
+            !state.shutting_down,
             GatewayError::Conflict("gateway shutdown is already complete"),
         )?;
-        state.draining = true;
+        state.shutting_down = true;
         Ok(Self {
             admission: admission.clone(),
             committed: false,
@@ -410,7 +438,7 @@ impl Drop for DrainAttempt {
         if !self.committed
             && let Ok(mut admission) = self.admission.lock()
         {
-            admission.draining = false;
+            admission.shutting_down = false;
         }
     }
 }
@@ -760,6 +788,29 @@ impl Gateway {
             .as_ref()
             .map(|paired| paired.pairing.clone()))
     }
+    /// Admit a new background job or messenger turn if the gateway is not
+    /// draining or shutting down.
+    pub(super) fn begin_background_work(&self) -> Result<Option<BackgroundWork>> {
+        let mut admission = self
+            .admission
+            .lock()
+            .map_err(poisoned("gateway admission"))?;
+        if admission.closed() {
+            return Ok(None);
+        }
+        admission.background += 1;
+        Ok(Some(BackgroundWork(self.admission.clone())))
+    }
+    /// Track background work for a command that has already passed admission
+    /// (such as a manual `RunJob`).
+    pub(super) fn track_background_work(&self) -> Result<BackgroundWork> {
+        let mut admission = self
+            .admission
+            .lock()
+            .map_err(poisoned("gateway admission"))?;
+        admission.background += 1;
+        Ok(BackgroundWork(self.admission.clone()))
+    }
     /// `id`'s run is over: it can no longer be cancelled, by its token or by
     /// the message that started it.
     fn end_run(&self, id: Id) -> Result<()> {
@@ -843,17 +894,38 @@ impl Gateway {
     }
     /// The stop effect belongs only to fresh execution, never a durable replay.
     async fn request_with_effect(&self, request: Request<Command>) -> (Response<Reply>, bool) {
+        self.dispatch(request, false).await
+    }
+    /// Run a command on behalf of background work (a scheduled job or messenger
+    /// turn) that was already admitted before graceful draining began.
+    pub(super) async fn request_admitted(
+        &self,
+        request: Request<Command>,
+        _work: &BackgroundWork,
+    ) -> Response<Reply> {
+        self.dispatch(request, true).await.0
+    }
+    async fn dispatch(
+        &self,
+        request: Request<Command>,
+        already_admitted: bool,
+    ) -> (Response<Reply>, bool) {
         let id = request.id;
         let operation = request.body.name();
         let span = tracing::info_span!("request", %id, operation);
-        let (body, stop) = tracing::Instrument::instrument(self.execute(request), span).await;
+        let (body, stop) =
+            tracing::Instrument::instrument(self.execute(request, already_admitted), span).await;
         let body = match body {
             Ok(reply) => reply,
             Err(error) => Reply::Error(crate::error::correlated(operation, id, &error)),
         };
         (Response { id, body }, stop)
     }
-    async fn execute(&self, request: Request<Command>) -> (Result<Reply>, bool) {
+    async fn execute(
+        &self,
+        request: Request<Command>,
+        already_admitted: bool,
+    ) -> (Result<Reply>, bool) {
         let id = request.id;
         let operation = request.body.name();
         let is_shutdown = matches!(request.body, Command::Shutdown);
@@ -862,6 +934,8 @@ impl Gateway {
             Command::Snapshot
                 | Command::GatewayStatus
                 | Command::Shutdown
+                | Command::Drain
+                | Command::CancelDrain
                 | Command::Events { .. }
                 | Command::PairBroker { .. }
         ) {
@@ -873,7 +947,23 @@ impl Gateway {
                     false,
                 );
             };
-            if admission.draining {
+            // In-flight runs and downloads can still be approved, answered,
+            // steered, paused, resumed or cancelled while gracefully draining
+            // so they can finish cleanly instead of deadlocking. Background
+            // work already admitted before drain can also complete its Send.
+            let in_flight_control = already_admitted
+                || matches!(
+                    request.body,
+                    Command::ResolveApproval { .. }
+                        | Command::AnswerPrompt { .. }
+                        | Command::CancelRun { .. }
+                        | Command::CancelRunOf { .. }
+                        | Command::Steer { .. }
+                        | Command::PauseRun { .. }
+                        | Command::ResumeRun { .. }
+                        | Command::CancelDownload { .. }
+                );
+            if admission.shutting_down || (admission.draining && !in_flight_control) {
                 return (Err(GatewayError::Draining), false);
             }
             admission.active += 1;
@@ -885,6 +975,8 @@ impl Gateway {
             request.body,
             Command::Snapshot
                 | Command::GatewayStatus
+                | Command::Drain
+                | Command::CancelDrain
                 | Command::JoshuaStatus
                 | Command::Events { .. }
                 | Command::GitStatus { .. }
@@ -1562,24 +1654,33 @@ impl Gateway {
 
     async fn handle(&self, command: Command) -> Result<Reply> {
         match command {
-            Command::GatewayStatus => Ok(Reply::Gateway(GatewayInfo {
-                pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").into(),
-                protocol: a206_protocol::VERSION,
-                uptime_seconds: self.started.elapsed().as_secs(),
-                data_dir: self.lock()?.root.display().to_string(),
-                active_runs: self.running.lock().map_err(poisoned("run"))?.len(),
-                active_downloads: self.downloads.lock().map_err(poisoned("download"))?.len(),
-                accepting_work: Some(
-                    !self
-                        .admission
-                        .lock()
-                        .map_err(poisoned("gateway admission"))?
-                        .draining,
-                ),
-                vault_paired: Some(self.pairing()?.is_some()),
-                tool_defaults: true,
-            })),
+            Command::GatewayStatus => {
+                let admission = self
+                    .admission
+                    .lock()
+                    .map_err(poisoned("gateway admission"))?;
+                let accepting_work = Some(!admission.closed());
+                // Include admitted in-flight requests (e.g. a Send validating
+                // images before run registration) alongside background turns
+                // and outbound deliveries so graceful restart never treats
+                // work in preparation as idle.
+                let active_background = admission.background.saturating_add(admission.active);
+                drop(admission);
+                Ok(Reply::Gateway(GatewayInfo {
+                    pid: std::process::id(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: a206_protocol::VERSION,
+                    uptime_seconds: self.started.elapsed().as_secs(),
+                    data_dir: self.lock()?.root.display().to_string(),
+                    active_runs: self.running.lock().map_err(poisoned("run"))?.len(),
+                    active_downloads: self.downloads.lock().map_err(poisoned("download"))?.len(),
+                    accepting_work,
+                    vault_paired: Some(self.pairing()?.is_some()),
+                    tool_defaults: true,
+                    build: Some(a206_core::BUILD_ID.into()),
+                    active_background,
+                }))
+            }
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),
             Command::PairBroker { pairing } => {
                 let order = self
@@ -2293,6 +2394,33 @@ impl Gateway {
             }
             Command::DisconnectMcpServer { name } => {
                 self.disconnect_mcp(&name)?;
+                Ok(Reply::Ok)
+            }
+            Command::Drain => {
+                let mut admission = self
+                    .admission
+                    .lock()
+                    .map_err(poisoned("gateway admission"))?;
+                check(
+                    !admission.shutting_down,
+                    GatewayError::Conflict("gateway shutdown is already in progress"),
+                )?;
+                admission.draining = true;
+                Ok(Reply::Ok)
+            }
+            Command::CancelDrain => {
+                let mut admission = self
+                    .admission
+                    .lock()
+                    .map_err(poisoned("gateway admission"))?;
+                check(
+                    !admission.shutting_down,
+                    GatewayError::Conflict("gateway shutdown is already in progress"),
+                )?;
+                admission.draining = false;
+                drop(admission);
+                // Wake the scheduler so any due jobs held back during drain run now.
+                self.jobs_changed.notify_one();
                 Ok(Reply::Ok)
             }
             Command::Shutdown => {
@@ -3352,5 +3480,250 @@ mod tests {
         std::fs::create_dir(dir.path().join("project")).unwrap();
         std::fs::write(dir.path().join("outside"), "private").unwrap();
         assert!(scoped_path(&dir.path().join("project"), "../outside").is_err());
+    }
+    #[tokio::test]
+    async fn gateway_status_reports_build_id_and_drain_blocks_new_work_but_allows_inflight_controls()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let g = Gateway::open(dir.path()).unwrap();
+        async fn status(g: &Gateway) -> GatewayInfo {
+            let reply = g
+                .request(Request {
+                    id: Id::new_v4(),
+                    body: Command::GatewayStatus,
+                })
+                .await
+                .body;
+            let Reply::Gateway(info) = reply else {
+                panic!("expected GatewayStatus reply, got {reply:?}");
+            };
+            info
+        }
+        let initial = status(&g).await;
+        assert_eq!(initial.build.as_deref(), Some(a206_core::BUILD_ID));
+        assert_eq!(initial.accepting_work, Some(true));
+
+        // Drain stops new work while keeping GatewayStatus and in-flight controls reachable.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Drain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(status(&g).await.accepting_work, Some(false));
+
+        let create_reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Blocked".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body;
+        let Reply::Error(report) = create_reply else {
+            panic!("new work must be rejected while draining");
+        };
+        assert_eq!(report.kind, ErrorKind::Unavailable);
+
+        // In-flight controls (e.g. CancelRun) bypass the graceful drain gate and reach the handler.
+        let cancel_reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelRun {
+                    thread: Id::new_v4(),
+                },
+            })
+            .await
+            .body;
+        let Reply::Error(report) = cancel_reply else {
+            panic!("unknown thread cancel should return NotFound, not Draining");
+        };
+        assert_eq!(report.kind, ErrorKind::NotFound);
+
+        // CancelDrain reopens admission.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelDrain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(status(&g).await.accepting_work, Some(true));
+        let Reply::Thread(_) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Allowed".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("new work should be admitted after CancelDrain");
+        };
+
+        // Drain followed by Shutdown succeeds, and CancelDrain afterwards is refused.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Drain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Shutdown,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        let Reply::Error(report) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelDrain,
+            })
+            .await
+            .body
+        else {
+            panic!("CancelDrain must be refused after Shutdown");
+        };
+        assert_eq!(report.kind, ErrorKind::Conflict);
+    }
+
+    #[tokio::test]
+    async fn drain_defers_due_one_shot_jobs_and_tracks_messenger_turn_delivery() {
+        use crate::messengers::Host;
+        let dir = tempfile::tempdir().unwrap();
+        let g = Gateway::open(dir.path()).unwrap();
+        async fn status(g: &Gateway) -> GatewayInfo {
+            let reply = g
+                .request(Request {
+                    id: Id::new_v4(),
+                    body: Command::GatewayStatus,
+                })
+                .await
+                .body;
+            let Reply::Gateway(info) = reply else {
+                panic!("expected GatewayStatus reply, got {reply:?}");
+            };
+            info
+        }
+
+        // Create a thread and a one-shot scheduled job.
+        let Reply::Thread(thread) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Sched".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected created thread");
+        };
+        let due = crate::provider::now().saturating_add(60);
+        let Reply::Job(job) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::ScheduleJob {
+                    name: "once".into(),
+                    thread: thread.id,
+                    text: "ping".into(),
+                    kind: JobKind::Message,
+                    schedule: Schedule::At { at: due },
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected scheduled job");
+        };
+
+        // Start a messenger turn (simulating outbound reply delivery still in flight
+        // after the model run finishes) before draining.
+        let turn_guard = g
+            .begin_turn()
+            .unwrap()
+            .expect("turn should be admitted before drain");
+        let mid = status(&g).await;
+        assert_eq!(mid.active_runs, 0);
+        assert_eq!(mid.active_background, 1);
+        assert_eq!(mid.active_work(), 1);
+
+        // Drain the gateway.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::Drain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+
+        // New messenger turns are deferred while draining, and the in-flight
+        // turn's outbound delivery keeps active_work() > 0.
+        assert!(g.begin_turn().unwrap().is_none());
+        assert_eq!(status(&g).await.active_work(), 1);
+
+        // Advancing past the one-shot job's due time during drain must leave it
+        // enabled and unadvanced so it is never lost.
+        assert_eq!(g.run_due_jobs(due + 10).unwrap(), None);
+        let kept = g
+            .snapshot()
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.id == job.id)
+            .unwrap();
+        assert!(kept.enabled, "one-shot job must stay enabled during drain");
+        assert_eq!(kept.next, Some(due));
+        assert!(
+            kept.last.is_none(),
+            "one-shot job must not record a refusal"
+        );
+
+        // Releasing the messenger turn guard (delivery finished) brings active_work to 0.
+        drop(turn_guard);
+        assert_eq!(status(&g).await.active_background, 0);
+        assert_eq!(status(&g).await.active_work(), 0);
+
+        // Cancelling drain allows the pending one-shot job to advance and run once.
+        assert_eq!(
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::CancelDrain,
+            })
+            .await
+            .body,
+            Reply::Ok
+        );
+        let _ = g.run_due_jobs(due + 10).unwrap();
+        let ran = g
+            .snapshot()
+            .unwrap()
+            .jobs
+            .into_iter()
+            .find(|j| j.id == job.id)
+            .unwrap();
+        assert!(
+            !ran.enabled,
+            "one-shot job should disable once actually run"
+        );
+        assert!(ran.last.is_some(), "one-shot job should record its run");
     }
 }

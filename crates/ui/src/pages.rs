@@ -378,6 +378,8 @@ pub(crate) fn GatewayContent() -> Element {
     let navigator = use_navigator();
     let report = state.gateway.read();
     let info = report.as_ref().and_then(|report| report.info.as_ref());
+    let outdated = info.is_some_and(|info| info.is_outdated(a206_core::BUILD_ID));
+    let pending_restart = report.as_ref().is_some_and(|r| r.pending_restart);
     rsx! { Stack {
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
@@ -388,10 +390,29 @@ pub(crate) fn GatewayContent() -> Element {
                     dl { class: "a206-fact-grid",
                         dt { "Process" } dd { "{info.pid}" }
                         dt { "Version / protocol" } dd { "{info.version} / {info.protocol}" }
+                        dt { "Build" }
+                        dd {
+                            Cluster { gap: ClusterGap::S2, inline: true,
+                                span { {info.build.as_deref().unwrap_or("Not reported (older build)")} }
+                                if outdated {
+                                    Badge { tone: BadgeTone::Warning, "Out of date" }
+                                }
+                            }
+                        }
                         dt { "Uptime" } dd { "{info.uptime_seconds} seconds" }
                         dt { "Data directory" } dd { "{info.data_dir}" }
                         dt { "Active work" } dd { "{info.active_runs} agent runs · {info.active_downloads} downloads" }
-                        dt { "Accepting work" } dd { match info.accepting_work { Some(true) => "Yes", Some(false) => "No · shutdown cleanup", None => "Not reported" } }
+                        dt { "Accepting work" } dd {
+                            if pending_restart {
+                                "No · draining for restart"
+                            } else {
+                                match info.accepting_work {
+                                    Some(true) => "Yes",
+                                    Some(false) => "No · draining",
+                                    None => "Not reported",
+                                }
+                            }
+                        }
                         dt { "Vault pairing" } dd { match info.vault_paired { Some(true) => "Holds a pairing (void once the vault locks)", Some(false) => "Not paired", None => "Not reported" } }
                     }
                 }
@@ -453,27 +474,41 @@ fn GatewayControls() -> Element {
     let state = use_context::<State>();
     let busy = (state.gateway_busy)();
     crate::overlays::DialogBusy::use_guard(busy.is_some());
-    let running = state
-        .gateway
-        .read()
+    let report = state.gateway.read().clone();
+    let running = report
         .as_ref()
         .is_some_and(|report| report.phase == GatewayPhase::Running);
+    let active_work = report
+        .as_ref()
+        .and_then(|report| report.info.as_ref())
+        .map(a206_core::GatewayInfo::active_work)
+        .unwrap_or(0);
+    let pending_restart = report.as_ref().is_some_and(|report| report.pending_restart);
+    let draining = pending_restart
+        || report
+            .as_ref()
+            .and_then(|report| report.info.as_ref())
+            .is_some_and(|info| info.accepting_work == Some(false));
     let mut confirm = use_signal(|| None::<GatewayAction>);
-    let stopped = state
-        .gateway
-        .read()
+    let stopped = report
         .as_ref()
         .is_some_and(|report| report.phase == GatewayPhase::Stopped);
-    let label = match state.gateway.read().as_ref().map(|report| report.phase) {
-        Some(GatewayPhase::Running) => "Running",
-        Some(GatewayPhase::Stopped) => "Stopped",
-        Some(GatewayPhase::Offline) => "Offline",
-        None => "Checking connection",
+    let label = if pending_restart {
+        "Draining for restart"
+    } else if draining {
+        "Draining"
+    } else {
+        match report.as_ref().map(|report| report.phase) {
+            Some(GatewayPhase::Running) => "Running",
+            Some(GatewayPhase::Stopped) => "Stopped",
+            Some(GatewayPhase::Offline) => "Offline",
+            None => "Checking connection",
+        }
     };
     let availability = Availability::enabled_when(busy.is_none());
     rsx! { Card { variant: CardVariant::Feature,
         CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Terminal, size: IconSize::Sm } "Gateway controls" } }
-            Badge { tone: if running { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
+            Badge { tone: if running && !draining { BadgeTone::Success } else { BadgeTone::Warning }, dot: true,
                 if let Some(action) = busy { "{action:?} in progress" } else { "{label}" }
             }
         }
@@ -483,8 +518,18 @@ fn GatewayControls() -> Element {
                 onclick: move |_| crate::control_gateway(state, GatewayAction::Start), Icon { name: IconName::Play, size: IconSize::Sm } "Start gateway" }
             Button { variant: ButtonVariant::Secondary, availability: if !stopped { availability.clone() } else { Availability::Disabled },
                 onclick: move |_| confirm.set(Some(GatewayAction::Stop)), Icon { name: IconName::Stop, size: IconSize::Sm } "Stop gateway" }
+            if running && active_work > 0 && !pending_restart {
+                Button { variant: ButtonVariant::Secondary, availability: availability.clone(), busy: busy == Some(GatewayAction::RestartWhenIdle),
+                    onclick: move |_| crate::control_gateway(state, GatewayAction::RestartWhenIdle), Icon { name: IconName::Clock, size: IconSize::Sm } "Restart when idle" }
+            }
+            if running && draining {
+                Button { variant: ButtonVariant::Secondary, availability: availability.clone(), busy: busy == Some(GatewayAction::CancelRestart),
+                    onclick: move |_| crate::control_gateway(state, GatewayAction::CancelRestart),
+                    if pending_restart { "Cancel restart" } else { "Resume accepting work" }
+                }
+            }
             Button { variant: ButtonVariant::Secondary, availability: if !stopped { availability.clone() } else { Availability::Disabled },
-                onclick: move |_| confirm.set(Some(GatewayAction::Restart)), Icon { name: IconName::Refresh, size: IconSize::Sm } "Restart gateway" }
+                onclick: move |_| confirm.set(Some(GatewayAction::Restart)), Icon { name: IconName::Refresh, size: IconSize::Sm } if active_work > 0 { "Restart now" } else { "Restart gateway" } }
             Button { variant: ButtonVariant::Secondary, availability,
                 onclick: move |_| crate::control_gateway(state, GatewayAction::Reconnect), Icon { name: IconName::Link, size: IconSize::Sm } "Reconnect" }
         }
