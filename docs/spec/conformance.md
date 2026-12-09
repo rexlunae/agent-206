@@ -141,8 +141,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-080 – TKT-082 | Missing | |
 | TKT-090 | Partial | Work board per project with status lanes for work items; clients do not show tickets yet |
 | TKT-093 | Partial | `TicketTrail` returns every holder with how and when each took it and for how long; clients do not show it yet |
-| TKT-094 | Missing | |
-| TKT-095 | Partial | `AgentQueue` groups an agent's tickets as the page needs; clients do not show it yet |
+| TKT-094 | Partial | Ticket summaries carry the current holder and the last handoff (`last_held`: from, to, how, when); no client shows the view yet |
+| TKT-095 | Partial | `AgentQueue` groups an agent's tickets as the page needs, each summary naming its requester; clients do not show it yet |
 | TKT-096 | Partial | Priority edits, reassignment and Backlog moves exist as commands; no queue page |
 | TKT-097 | Conforms | `agent queue AGENT` and `ticket trail TICKET` print TOML |
 | TKT-091 | Conforms | `agent206 ticket list\|show\|history\|trail\|new\|comment\|assign\|status\|close\|check\|criterion` |
