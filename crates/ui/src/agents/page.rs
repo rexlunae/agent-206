@@ -36,7 +36,10 @@ fn AgentPage(id: String) -> Element {
             PageColumn {
                 if let Some(report) = (agent.failure)() {
                     ErrorNotice { report, title: format!("Agent {id} unavailable") }
-                    LinkButton { href: Route::Prompts {}.to_string(), variant: ButtonVariant::Secondary, "All agents" }
+                    Cluster {
+                        Button { variant: ButtonVariant::Secondary, onclick: move |_| agent.reload(), "Try again" }
+                        LinkButton { href: Route::Prompts {}.to_string(), variant: ButtonVariant::Secondary, "All agents" }
+                    }
                 } else {
                     Text { tone: TextTone::Muted, "Reading the agent…" }
                 }
@@ -67,6 +70,9 @@ fn AgentPage(id: String) -> Element {
             });
         }
     };
+    // Nothing new starts from what shows until a change's re-read is in,
+    // so an editor never opens on a definition already replaced.
+    let settled = !busy() && !agent.reading();
     rsx! { View { icon: IconName::User, title: definition.name.clone(),
         detail: rsx! { Cluster {
             AgentAvatar { name: definition.name.clone(), avatar: definition.avatar.clone(), size: AvatarSize::Sm }
@@ -74,10 +80,10 @@ fn AgentPage(id: String) -> Element {
             if disabled { Badge { tone: BadgeTone::Warning, "Disabled" } }
         } },
         actions: rsx! {
-            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(!busy()), onclick: move |_| editing.set(true),
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(settled), onclick: move |_| editing.set(true),
                 Icon { name: IconName::Edit, size: IconSize::Sm } "Edit" }
             MenuButton { label: name!("More for this agent"), icon_label: name!("More for this agent"),
-                variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()),
+                variant: ButtonVariant::Ghost, availability: Availability::enabled_when(settled),
                 entries: vec![
                     MenuEntry::item(TOGGLE, if disabled { "Enable" } else { "Disable" }),
                     MenuEntry::Item { id: DELETE.into(), label: "Delete…".into(), shortcut: None, danger: true, disabled: false },

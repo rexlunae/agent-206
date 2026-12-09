@@ -15,6 +15,8 @@ pub(crate) struct Fresh<T: 'static> {
     pub(crate) value: Signal<Option<T>>,
     pub(crate) failure: Signal<Option<ErrorReport>>,
     asked: Signal<u64>,
+    /// Asked for and not yet read: what shows may be about to change.
+    stale: Signal<bool>,
 }
 impl<T> Clone for Fresh<T> {
     fn clone(&self) -> Self {
@@ -24,13 +26,22 @@ impl<T> Clone for Fresh<T> {
 impl<T> Copy for Fresh<T> {}
 impl<T> PartialEq for Fresh<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.failure == other.failure && self.asked == other.asked
+        self.value == other.value
+            && self.failure == other.failure
+            && self.asked == other.asked
+            && self.stale == other.stale
     }
 }
 impl<T> Fresh<T> {
     /// Read it again now.
     pub(crate) fn reload(mut self) {
         *self.asked.write() += 1;
+        self.stale.set(true);
+    }
+
+    /// Whether a read it was asked for has not ended yet.
+    pub(crate) fn reading(self) -> bool {
+        (self.stale)()
     }
 }
 
@@ -46,6 +57,7 @@ pub(crate) fn use_fresh<T: 'static>(
     let value = use_signal(|| None::<T>);
     let failure = use_signal(|| None::<ErrorReport>);
     let asked = use_signal(|| 0u64);
+    let mut stale = use_signal(|| false);
     let mut running = use_signal(|| false);
     let mut again = use_signal(|| false);
     let command: Rc<dyn Fn() -> Command> = use_hook(|| Rc::new(command));
@@ -77,12 +89,14 @@ pub(crate) fn use_fresh<T: 'static>(
                 }
             }
             running.set(false);
+            stale.set(false);
         });
     });
     Fresh {
         value,
         failure,
         asked,
+        stale,
     }
 }
 

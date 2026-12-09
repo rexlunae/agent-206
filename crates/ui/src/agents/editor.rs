@@ -126,6 +126,27 @@ fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
         .collect()
 }
 
+/// The model choices as a select offers them, by position. Two connections
+/// with the same label offering the same model cannot be told apart when the
+/// agent starts, so such a choice is shown but cannot be picked.
+fn model_options(models: &[(AgentModel, String)]) -> Vec<SelectChoice> {
+    models
+        .iter()
+        .enumerate()
+        .map(|(at, (choice, label))| {
+            let mut option = SelectChoice::new(at.to_string(), label.clone());
+            if models.iter().filter(|(other, _)| other == choice).count() > 1 {
+                option.disabled = true;
+                option.description = Some(
+                    "Two connections share this label. Give them different labels in Providers to choose it."
+                        .to_owned(),
+                );
+            }
+            option
+        })
+        .collect()
+}
+
 /// The dialog. `initial` is the agent being edited, or `None` for a new
 /// one; `onsaved` gets the saved agent's ID.
 #[component]
@@ -336,7 +357,7 @@ pub(crate) fn AgentDialog(
                         Select { label: name!("Agent model"), value: ReadSignal::from(model_value),
                             options: std::iter::once(SelectChoice::new("none", "Not chosen yet"))
                                 .chain(unlisted.map(|label| SelectChoice::new(KEPT, label)))
-                                .chain(models.read().iter().enumerate().map(|(at, (_, label))| SelectChoice::new(at.to_string(), label.clone())))
+                                .chain(model_options(&models.read()))
                                 .collect(),
                             onchange: move |value: String| if value != KEPT {
                                 model.set(value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone())))
@@ -424,6 +445,21 @@ fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> V
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_model_two_connections_share_cannot_be_chosen() {
+        let model = |connection: &str| super::AgentModel {
+            model: "m".into(),
+            connection: Some(connection.into()),
+        };
+        let options = super::model_options(&[
+            (model("work"), "M on work".into()),
+            (model("work"), "M on work".into()),
+            (model("home"), "M on home".into()),
+        ]);
+        assert!(options[0].disabled && options[1].disabled);
+        assert!(!options[2].disabled);
+    }
+
+    #[test]
     fn a_missing_agent_stays_only_where_it_is_chosen() {
         let listed = vec![super::MultiOption {
             value: "rae".into(),
@@ -506,5 +542,89 @@ mod tests {
         let mut all = None;
         choose(&mut all, Capability::Execute, false);
         assert_eq!(all, None);
+    }
+}
+
+/// Typing into the editor's fields at desktop timing (see
+/// `conversation::typing_tests`): a field given its text back on a render
+/// would lose keys and its caret.
+#[cfg(test)]
+mod typing_tests {
+    use super::AgentDialog;
+    use a206_core::Snapshot;
+    use fc_dioxus::prelude::*;
+    use fc_dioxus::testing::LateHost;
+
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    enum EditorRoute {
+        #[route("/")]
+        EditorView {},
+    }
+
+    #[component]
+    fn EditorView() -> Element {
+        let data = use_context::<Signal<Snapshot>>();
+        let mut state = crate::route::tests::loaded_state(data.peek().clone());
+        state.data = data;
+        use_context_provider(|| state);
+        rsx! { AgentDialog {
+        initial: Some(crate::agents::tests::agent("rae", "Rae Lindqvist")),
+        onclose: move |()| {}, onsaved: move |_: String| {} } }
+    }
+
+    fn editor_app() -> Element {
+        rsx! { Router::<EditorRoute> {} }
+    }
+
+    /// The editor, focused on the field showing `text`, with the caret after
+    /// `caret` characters; and the snapshot it reads.
+    fn editor(text: &str, caret: usize) -> (LateHost, Signal<Snapshot>) {
+        let dom = VirtualDom::new(editor_app);
+        let data = dom.in_scope(ScopeId::ROOT, || Signal::new(crate::empty_snapshot()));
+        dom.provide_root_context(data);
+        dom.provide_root_context(std::rc::Rc::new(dioxus::history::MemoryHistory::default())
+            as std::rc::Rc<dyn dioxus::history::History>);
+        let mut host = LateHost::from_dom(dom);
+        host.settle();
+        let index = host
+            .fields()
+            .position(|field| field.text() == text)
+            .unwrap_or_else(|| panic!("a field shows {text:?}"));
+        assert!(host.focus(index));
+        host.set_caret(caret);
+        (host, data)
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_a_name_keeps_every_key_and_the_caret() {
+        let (mut host, mut data) = editor("Rae Lindqvist", 3);
+        for (index, key) in "-Ann".chars().enumerate() {
+            host.type_text(&key.to_string());
+            // The gateway's snapshot changes between keys, as it does while
+            // the dialog is open.
+            host.dom()
+                .in_scope(ScopeId::ROOT, || data.write().last_event = index as u64 + 1);
+        }
+        host.settle();
+        let field = host.field().expect("the name field is still focused");
+        assert_eq!(
+            (field.text(), field.caret(), field.writes()),
+            ("Rae-Ann Lindqvist", 7, 0)
+        );
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_a_role_keeps_every_key_and_the_caret() {
+        let role = crate::agents::tests::agent("rae", "Rae Lindqvist")
+            .definition
+            .role;
+        let (mut host, _data) = editor(&role, 0);
+        host.type_text("Today ");
+        host.settle();
+        let field = host.field().expect("the role field is still focused");
+        assert_eq!(
+            (field.text().to_owned(), field.caret(), field.writes()),
+            (format!("Today {role}"), 6, 0)
+        );
     }
 }
