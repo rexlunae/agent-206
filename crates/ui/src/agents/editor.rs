@@ -52,6 +52,10 @@ impl Part {
 }
 
 /// What the form holds, checked against the gateway's limits.
+/// The step the editor opens on, when a caller provides one; else Who.
+#[derive(Clone, Copy)]
+struct OpensAt(Part);
+
 #[derive(Clone, PartialEq)]
 struct Fields {
     id: String,
@@ -193,7 +197,8 @@ pub(crate) fn AgentDialog(
     let mut routes = use_signal(|| start.routes.clone());
     let mut reviewers = use_signal(|| start.reviewers.clone());
     let mut max_active = use_signal(|| start.max_active);
-    let mut at = use_signal(|| Part::Who);
+    let opens_at = try_use_context::<OpensAt>().map_or(Part::Who, |OpensAt(part)| part);
+    let mut at = use_signal(|| opens_at);
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let others = super::use_agents();
@@ -547,11 +552,11 @@ mod tests {
 
 /// Typing into the editor's fields at desktop timing (see
 /// `conversation::typing_tests`): a field given its text back on a render
-/// would lose keys and its caret.
+/// would lose keys and its caret. Each draft-holding field gets a case.
 #[cfg(test)]
 mod typing_tests {
-    use super::AgentDialog;
-    use a206_core::Snapshot;
+    use super::{AgentDialog, OpensAt, Part};
+    use a206_core::{Agent, Snapshot};
     use fc_dioxus::prelude::*;
     use fc_dioxus::testing::LateHost;
 
@@ -568,7 +573,7 @@ mod typing_tests {
         state.data = data;
         use_context_provider(|| state);
         rsx! { AgentDialog {
-        initial: Some(crate::agents::tests::agent("rae", "Rae Lindqvist")),
+        initial: Some(rae()),
         onclose: move |()| {}, onsaved: move |_: String| {} } }
     }
 
@@ -576,12 +581,21 @@ mod typing_tests {
         rsx! { Router::<EditorRoute> {} }
     }
 
-    /// The editor, focused on the field showing `text`, with the caret after
-    /// `caret` characters; and the snapshot it reads.
-    fn editor(text: &str, caret: usize) -> (LateHost, Signal<Snapshot>) {
+    /// The agent being edited, with every text field filled in.
+    fn rae() -> Agent {
+        let mut rae = crate::agents::tests::agent("rae", "Rae Lindqvist");
+        rae.definition.avatar = Some("🦊".into());
+        rae.definition.personality = Some("Calm and exact.".into());
+        rae
+    }
+
+    /// The editor open on `part`, focused on the field showing `text`, with
+    /// the caret after `caret` characters; and the snapshot it reads.
+    fn editor(part: Part, text: &str, caret: usize) -> (LateHost, Signal<Snapshot>) {
         let dom = VirtualDom::new(editor_app);
         let data = dom.in_scope(ScopeId::ROOT, || Signal::new(crate::empty_snapshot()));
         dom.provide_root_context(data);
+        dom.provide_root_context(OpensAt(part));
         dom.provide_root_context(std::rc::Rc::new(dioxus::history::MemoryHistory::default())
             as std::rc::Rc<dyn dioxus::history::History>);
         let mut host = LateHost::from_dom(dom);
@@ -595,36 +609,53 @@ mod typing_tests {
         (host, data)
     }
 
-    #[test]
-    fn fast_typing_in_the_middle_of_a_name_keeps_every_key_and_the_caret() {
-        let (mut host, mut data) = editor("Rae Lindqvist", 3);
-        for (index, key) in "-Ann".chars().enumerate() {
+    /// Types `typed` fast after `caret` characters of `text`, with the
+    /// gateway's snapshot changing between keys, and checks every key and
+    /// the caret are kept and nothing was written back into the field.
+    fn types_into(part: Part, text: &str, caret: usize, typed: &str) {
+        let (mut host, mut data) = editor(part, text, caret);
+        for (index, key) in typed.chars().enumerate() {
             host.type_text(&key.to_string());
-            // The gateway's snapshot changes between keys, as it does while
-            // the dialog is open.
             host.dom()
                 .in_scope(ScopeId::ROOT, || data.write().last_event = index as u64 + 1);
         }
         host.settle();
-        let field = host.field().expect("the name field is still focused");
+        let field = host.field().expect("the field is still focused");
+        let at = text
+            .char_indices()
+            .nth(caret)
+            .map_or(text.len(), |(at, _)| at);
+        let expected = format!("{}{typed}{}", &text[..at], &text[at..]);
         assert_eq!(
-            (field.text(), field.caret(), field.writes()),
-            ("Rae-Ann Lindqvist", 7, 0)
+            (field.text().to_owned(), field.caret(), field.writes()),
+            (expected, caret + typed.chars().count(), 0)
         );
     }
 
     #[test]
-    fn fast_typing_in_the_middle_of_a_role_keeps_every_key_and_the_caret() {
-        let role = crate::agents::tests::agent("rae", "Rae Lindqvist")
-            .definition
-            .role;
-        let (mut host, _data) = editor(&role, 0);
-        host.type_text("Today ");
-        host.settle();
-        let field = host.field().expect("the role field is still focused");
-        assert_eq!(
-            (field.text().to_owned(), field.caret(), field.writes()),
-            (format!("Today {role}"), 6, 0)
-        );
+    fn fast_typing_in_the_middle_of_the_name_keeps_every_key_and_the_caret() {
+        types_into(Part::Who, "Rae Lindqvist", 3, "-Ann");
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_the_avatar_keeps_every_key_and_the_caret() {
+        types_into(Part::Who, "🦊", 1, "ok");
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_the_role_keeps_every_key_and_the_caret() {
+        let role = rae().definition.role;
+        types_into(Part::Who, &role, 4, "also ");
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_the_personality_keeps_every_key_and_the_caret() {
+        types_into(Part::Who, "Calm and exact.", 5, "but warm ");
+    }
+
+    #[test]
+    fn fast_typing_in_the_middle_of_the_instructions_keeps_every_key_and_the_caret() {
+        let instructions = rae().definition.instructions;
+        types_into(Part::How, &instructions, 4, "all ");
     }
 }

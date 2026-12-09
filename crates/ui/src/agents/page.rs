@@ -201,11 +201,14 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
     let navigator = use_navigator();
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
-    let name = agent.definition.name.clone();
+    // The version confirmed is the one the dialog opened on: a newer one
+    // read meanwhile makes the delete a conflict, not a silent go-ahead.
+    let shown = use_hook(|| agent.clone());
+    let name = shown.definition.name.clone();
     let delete = move |_| {
         let command = Command::DeleteAgent {
-            id: agent.definition.id.clone(),
-            expected_digest: agent.digest.clone(),
+            id: shown.definition.id.clone(),
+            expected_digest: shown.digest.clone(),
         };
         busy.set(true);
         failure.set(None);
@@ -229,7 +232,8 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
             Text { "Its file is removed from the gateway. Its past conversations keep the definition they ran with." }
             Text { tone: TextTone::Muted, "An agent still staffed on a project, or holding open tickets, cannot be deleted: remove its staffing and reassign or close its tickets first." }
             if let Some(report) = failure() {
-                ErrorNotice { report, title: "Not deleted".to_string() }
+                ErrorNotice { report, title: "Deletion did not finish".to_string() }
+                Text { tone: TextTone::Muted, "If the gateway refused, nothing changed. If it failed partway, its past conversations may already be closed: reopen the agents list, and if it is still listed, delete it again." }
             }
         }
     } }
