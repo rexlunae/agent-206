@@ -126,6 +126,16 @@ pub(super) fn VaultPanel(
     let mut setting_up = use_signal(|| false);
     let flow = (panel.flow)();
     let in_dialog = flows_in_dialog && (setting_up() || flow != Flow::Idle);
+    crate::overlays::DialogBusy::use_guard(
+        in_dialog
+            || flow != Flow::Idle
+            || (panel.busy)()
+            || (panel.key_editor)()
+            || panel.destination_editor.read().is_some()
+            || panel.policy_editor.read().is_some()
+            || panel.delete_credential.read().is_some()
+            || panel.import_review.read().is_some(),
+    );
     let close = move |_| {
         // The broker answers before anything else happens on this panel.
         if (panel.busy)() {

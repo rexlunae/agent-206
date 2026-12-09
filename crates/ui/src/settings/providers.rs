@@ -15,13 +15,14 @@ enum Opened {
 }
 
 #[component]
-pub(crate) fn Providers() -> Element {
+pub(crate) fn ProvidersContent() -> Element {
     // One connection editor is open at a time.
     let editing = use_signal(|| None::<Uuid>);
     let mut opened = use_signal(|| None::<Opened>);
+    crate::overlays::DialogBusy::use_guard(opened().is_some() || editing().is_some());
     let providers = crate::use_snapshot(|snapshot| snapshot.settings.providers.clone());
     let tasks = crate::tasks::Tasks::listener();
-    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
+    rsx! { Stack {
         PageSection { title: "Model providers", note: "An API endpoint and its vault credential. Its models and reported limits are discovered live.",
             actions: rsx! {
                 Button { variant: ButtonVariant::Ghost, aria_haspopup: "dialog", onclick: move |_| crate::tasks::open(tasks, crate::tasks::Task::Import), "Import…" }
@@ -55,6 +56,13 @@ pub(crate) fn Providers() -> Element {
             Some(Opened::NewSearch) => rsx! { crate::search_services::AddSearchService { onclose: move |_| opened.set(None) } },
             None => rsx! {},
         }
+    } }
+}
+
+#[component]
+pub(crate) fn Providers() -> Element {
+    rsx! { PageFrame { icon: IconName::Link, title: "Connections", description: "The model providers, search services and coding-agent runtimes your agents reach. Keys stay in the vault.",
+        ProvidersContent {}
     } }
 }
 
@@ -158,7 +166,7 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
     let snapshot = state.data.read();
     let catalog = snapshot.catalog(provider_id).cloned();
     rsx! { Card {
-        CardHeader { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } }
+        CardHeader { CardHeading { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } } }
         CardBody {
             if editing() == Some(provider_id) {
                 div {

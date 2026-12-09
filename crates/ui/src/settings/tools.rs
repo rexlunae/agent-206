@@ -14,10 +14,10 @@ enum Adding {
 }
 
 #[component]
-pub(crate) fn Tools() -> Element {
+pub(crate) fn ToolsContent() -> Element {
     let mut adding = use_signal(|| None::<Adding>);
-    rsx! { PageFrame { icon: IconName::GitBranch, title: "Commands & git",
-        description: "What agents' sandboxed commands may run, and the credentials their git tools use.",
+    crate::overlays::DialogBusy::use_guard(adding().is_some());
+    rsx! { Stack {
         ProgramDirectories { onadd: move |_| adding.set(Some(Adding::Directory)) }
         GitCredentials { onadd: move |_| adding.set(Some(Adding::Credential)) }
         match adding() {
@@ -25,6 +25,14 @@ pub(crate) fn Tools() -> Element {
             Some(Adding::Credential) => rsx! { AddGitCredential { onclose: move |_| adding.set(None) } },
             None => rsx! {},
         }
+    } }
+}
+
+#[component]
+pub(crate) fn Tools() -> Element {
+    rsx! { PageFrame { icon: IconName::GitBranch, title: "Commands & git",
+        description: "What agents' sandboxed commands may run, and the credentials their git tools use.",
+        ToolsContent {}
     } }
 }
 
@@ -203,5 +211,30 @@ mod tests {
             .and_then(|before| before.rsplit("<button").next())
             .unwrap_or_default();
         assert!(submit.contains("disabled"), "{submit}");
+    }
+
+    #[test]
+    fn tools_content_renders_without_h1_and_keeps_lists_and_add_triggers() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.settings.program_directories = vec!["/opt/tools".into()];
+        snapshot.settings.git_credentials = vec![a206_core::GitCredential {
+            origin: "https://forge.invalid".into(),
+            username: "x-access-token".into(),
+            credential: "forge-token".into(),
+            forge: None,
+        }];
+        let html = render_page(snapshot, || rsx! { ToolsContent {} });
+        assert!(
+            !html.contains("<h1"),
+            "modal content must not render h1: {html}"
+        );
+        for shown in [
+            "/opt/tools",
+            "https://forge.invalid",
+            "Add directory",
+            "Add credential",
+        ] {
+            assert!(html.contains(shown), "{shown} missing: {html}");
+        }
     }
 }

@@ -54,9 +54,12 @@ fn start(label: &str, model: &str, port: &str, remote: &str) -> Result<Start, Pr
 }
 
 #[component]
-pub(crate) fn Joshua() -> Element {
+pub(crate) fn JoshuaContent() -> Element {
     let state = use_context::<State>();
+    let overlays = crate::overlays::Overlays::listener();
+    let navigator = use_navigator();
     let mut starting = use_signal(|| false);
+    crate::overlays::DialogBusy::use_guard(starting());
     // The form's draft outlives the dialog, so a model that starts and then
     // fails can be started again without typing everything anew.
     let draft = Draft {
@@ -66,7 +69,7 @@ pub(crate) fn Joshua() -> Element {
         remote: use_signal(String::new),
     };
     let mut service_status = use_signal(|| "Check status to see the managed process.".to_owned());
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models on this computer or over SSH.",
+    rsx! { Stack {
         Card { CardHeader { CardTitle { "Managed process" } }
             CardBody { Text { tone: TextTone::Muted, role: "status", "{service_status}" } }
             CardFooter {
@@ -76,8 +79,19 @@ pub(crate) fn Joshua() -> Element {
             }
         }
         Cluster {
-            LinkButton { variant: ButtonVariant::Secondary, href: Route::Downloads {}.to_string(), "Download a model" }
-            LinkButton { variant: ButtonVariant::Secondary, href: Route::Providers {}.to_string(), "Discover models" }
+            Button { variant: ButtonVariant::Secondary, onclick: move |_| {
+                if let Some(overlays) = overlays {
+                    overlays.close_all();
+                }
+                navigator.push(Route::Downloads {});
+            }, "Download a model" }
+            Button { id: "joshua-discover-models", variant: ButtonVariant::Secondary, onclick: move |_| {
+                if let Some(overlays) = overlays {
+                    overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                } else {
+                    navigator.push(Route::Providers {});
+                }
+            }, "Discover models" }
         }
         Disclosure { summary: rsx! { "About the managed process" }, hint: rsx! { "What start and stop affect" },
             p { "Start requires an installed joshua executable. Stop affects only the process started here. To switch models, stop it and start the selected file. Remote release installation and updating are not implemented yet." }
@@ -85,6 +99,13 @@ pub(crate) fn Joshua() -> Element {
         if starting() {
             StartDialog { draft, onclose: move |_| starting.set(false), onstarted: move |text| { service_status.set(text); starting.set(false); } }
         }
+    } }
+}
+
+#[component]
+pub(crate) fn Joshua() -> Element {
+    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models on this computer or over SSH.",
+        JoshuaContent {}
     } }
 }
 
@@ -201,6 +222,53 @@ mod tests {
         assert_eq!(
             start("", "m.gguf", "8080", "ssh://me@host").map(|s| s.remote),
             Ok(Some("ssh://me@host".into()))
+        );
+    }
+
+    #[test]
+    fn joshua_content_renders_without_h1_and_switches_to_connections_tab() {
+        use crate::overlays::{DialogBusy, Open, Overlays, SettingsSection};
+        use crate::route::tests::Live;
+
+        #[component]
+        fn Host() -> Element {
+            let overlays = use_context_provider(|| {
+                Overlays::new(
+                    Open {
+                        appearance: Signal::new(false),
+                        settings: Signal::new(Some(SettingsSection::Joshua)),
+                        pending: Signal::new(None),
+                    },
+                    Signal::new(false),
+                    DialogBusy::new(),
+                    Signal::new(false),
+                    Signal::new(None),
+                    crate::conversation::Details {
+                        open: Signal::new(None),
+                        expanded: Signal::new(false),
+                    },
+                )
+            });
+            rsx! {
+                JoshuaContent {}
+                span { "active-section:{overlays.settings():?}" }
+            }
+        }
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { Host {} });
+        let html = page.html();
+        assert!(
+            !html.contains("<h1"),
+            "modal content must not render h1: {html}"
+        );
+        assert!(
+            html.contains("Discover models"),
+            "missing Discover models trigger: {html}"
+        );
+        page.click_id("joshua-discover-models");
+        let after = page.html();
+        assert!(
+            after.contains("active-section:Some(Connections)"),
+            "expected Connections section after Discover models click: {after}"
         );
     }
 }

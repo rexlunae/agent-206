@@ -32,7 +32,7 @@ pub(super) fn MessengerCard(now: u64, config: MessengerConfig, status: Messenger
     let send_only = config.kind.is_send_only();
     let name = config.name.clone();
     rsx! { Card {
-        CardHeader { CardTitle { "{config.name}" } CardSubtitle { "{config.kind.label()} · {endpoint}" } }
+        CardHeader { CardHeading { CardTitle { "{config.name}" } CardSubtitle { "{config.kind.label()} · {endpoint}" } } }
         CardBody {
             Cluster {
                 Badge { tone: tone(status.state), "{status.state.label()}" }

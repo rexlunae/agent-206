@@ -6,7 +6,6 @@ use fc_dioxus::prelude::*;
 
 #[component]
 pub(crate) fn Prompts() -> Element {
-    let prompts = crate::use_snapshot(|snapshot| snapshot.settings.prompts.clone());
     rsx! { PageFrame { icon: IconName::User, title: "Agents", description: "Who does the work: profiles a conversation can delegate to, teams of them, and the prompt each mode starts from. Tool permissions are enforced separately at the gateway.",
         // A panel left for another tab stays as it was, so an edit in
         // progress is there on the way back.
@@ -18,13 +17,65 @@ pub(crate) fn Prompts() -> Element {
             },
             TabPanel { value: "profiles", keep_mounted: true, crate::profiles::AgentProfilesCard {} }
             TabPanel { value: "teams", keep_mounted: true, crate::teams::AgentTeamsCard {} }
-            TabPanel { value: "modes", keep_mounted: true,
-                Stack {
-                    for mode in Mode::ALL {
-                        PromptEditor { key: "{mode.label()}", mode,
-                            initial: prompts.read().iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() }
+            TabPanel { value: "modes", keep_mounted: true, ModePromptsEditor {} }
+        }
+    } }
+}
+
+/// Editable system prompts for every mode. Reused by both the Agents page and
+/// `ModePromptsDialog`.
+#[component]
+pub(crate) fn ModePromptsEditor() -> Element {
+    let prompts = crate::use_snapshot(|snapshot| snapshot.settings.prompts.clone());
+    rsx! { Stack {
+        for mode in Mode::ALL {
+            PromptEditor { key: "{mode.label()}", mode,
+                initial: prompts.read().iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() }
+        }
+    } }
+}
+
+/// Focused modal dialog for editing mode system prompts without leaving the
+/// current conversation or page. Stays mounted while closed so `Dialog`
+/// restores focus cleanly and never reads snapshot data until opened.
+#[component]
+pub(crate) fn ModePromptsDialog() -> Element {
+    let state = use_context::<State>();
+    let overlays = crate::overlays::Overlays::listener();
+    let open = overlays.is_some_and(|o| o.mode_prompts());
+    let error = open.then(|| (state.error)()).flatten();
+    rsx! { Dialog {
+        open,
+        onclose: move |()| {
+            if let Some(overlays) = overlays {
+                overlays.close_mode_prompts();
+            }
+        },
+        size: DialogSize::Lg,
+        scrollable: true,
+        title: rsx! { "Mode prompts" },
+        description: rsx! { "The system prompt each mode starts from. Tool permissions are enforced separately at the gateway." },
+        close_label: name!("Close mode prompts"),
+        footer: open.then(|| rsx! {
+            Button { variant: ButtonVariant::Primary, onclick: move |_| {
+                if let Some(overlays) = overlays {
+                    overlays.close_mode_prompts();
+                }
+            }, "Done" }
+        }),
+        if open {
+            Stack {
+                if let Some(report) = error {
+                    crate::error::ErrorNotice {
+                        report,
+                        title: "Could not save prompt".to_string(),
+                        dismiss: move |()| {
+                            let mut slot = state.error;
+                            slot.set(None);
+                        },
                     }
                 }
+                ModePromptsEditor {}
             }
         }
     } }
@@ -54,7 +105,70 @@ fn PromptEditor(mode: Mode, initial: String) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlays::{DialogBusy, Open, Overlays};
     use crate::route::tests::Live;
+
+    #[test]
+    fn mode_prompts_dialog_stays_mounted_when_closed_and_edits_when_open() {
+        #[component]
+        fn Host() -> Element {
+            let overlays = use_context_provider(|| {
+                Overlays::new(
+                    Open {
+                        appearance: Signal::new(false),
+                        settings: Signal::new(None),
+                        pending: Signal::new(None),
+                    },
+                    Signal::new(false),
+                    DialogBusy::new(),
+                    Signal::new(false),
+                    Signal::new(None),
+                    crate::conversation::Details {
+                        open: Signal::new(None),
+                        expanded: Signal::new(false),
+                    },
+                )
+            });
+            rsx! {
+                Button { id: "open-mode-prompts", onclick: move |_| overlays.open_mode_prompts(), "Open mode prompts" }
+                ModePromptsDialog {}
+            }
+        }
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { Host {} });
+        let closed = page.html();
+        assert!(
+            closed.contains("Mode prompts</h2>"),
+            "dialog stays mounted while closed: {closed}"
+        );
+        assert!(
+            !closed.contains("Save prompt"),
+            "closed dialog must not mount mode prompt editors: {closed}"
+        );
+        page.click_id("open-mode-prompts");
+        let opened = page.html();
+        for mode in Mode::ALL {
+            assert!(
+                opened.contains(mode.label()),
+                "missing mode {}: {opened}",
+                mode.label()
+            );
+        }
+        assert_eq!(
+            opened.matches("Save prompt").count(),
+            Mode::ALL.len(),
+            "{opened}"
+        );
+        page.click_named("Close mode prompts");
+        let after_close = page.html();
+        assert!(
+            after_close.contains("Mode prompts</h2>"),
+            "dialog stays mounted after close: {after_close}"
+        );
+        assert!(
+            !after_close.contains("Save prompt"),
+            "dialog body unmounts after close: {after_close}"
+        );
+    }
 
     /// A prompt being edited is still there after a look at another tab.
     #[test]
