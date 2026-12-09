@@ -445,6 +445,9 @@ impl Gateway {
                 current.state != RunState::Running,
                 GatewayError::Conflict("thread is already running"),
             )?;
+            // Summarizing sends the history to a model: only an agent
+            // still staffed (and not deleted) may do that (AGT-031).
+            super::staffing::check_staffed(&store.state, current)?;
             let (config, info) = super::native_model(&store.state, current)?;
             // Refuse before any request when there is nothing to summarize.
             plan(current, KEEP_BETWEEN_RUNS)?;

@@ -3290,6 +3290,26 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
     std::fs::remove_file(&vault).unwrap();
     assert_eq!(save(draft, None).await, Reply::Ok);
     assert_eq!(list().await.agents.len(), 2);
+    // An agent file that does not parse can still be deleted by the digest
+    // of its bytes.
+    let broken = b"name = \"unfinished";
+    let directory = rig._state.path().join(a206_core::agents::DIRECTORY);
+    std::fs::write(directory.join("broken.toml"), broken).unwrap();
+    let digest: String = {
+        use sha2::Digest;
+        sha2::Sha256::digest(broken)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let deleted = rig
+        .run(Command::DeleteAgent {
+            id: "broken".into(),
+            expected_digest: digest,
+        })
+        .await;
+    assert_eq!(deleted, Reply::Ok);
+    assert!(!directory.join("broken.toml").exists());
 }
 
 #[tokio::test]
@@ -3577,6 +3597,41 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         panic!("agent unavailable");
     };
     assert_eq!(recorded.digest, definition.digest);
+    assert_eq!(thread.model, None, "a definition naming no model sets none");
+
+    // The model a definition names is the one its provider's catalog lists;
+    // one no catalog lists, or not on the named connection, is refused.
+    let named =
+        |model: String, connection: Option<String>| a206_core::AgentModel { model, connection };
+    for (id, model) in [
+        ("modeled", named(rig.model.model.clone(), None)),
+        ("missing", named(nonce(), None)),
+        ("elsewhere", named(rig.model.model.clone(), Some(nonce()))),
+    ] {
+        let mut definition = draft(id, a206_core::Function::Code, false);
+        definition.model = Some(model);
+        let saved = rig
+            .run(Command::SaveAgent {
+                draft: definition,
+                expected_digest: None,
+            })
+            .await;
+        assert_eq!(saved, Reply::Ok);
+        let set = rig
+            .run(Command::SetStaffing {
+                staffing: staffing(id),
+                expected: None,
+            })
+            .await;
+        assert_eq!(set, Reply::Ok);
+    }
+    assert_eq!(kind(start("missing").await), Some(ErrorKind::Conflict));
+    assert_eq!(kind(start("elsewhere").await), Some(ErrorKind::Conflict));
+    let Reply::Thread(modeled) = start("modeled").await else {
+        panic!("agent conversation with a model refused");
+    };
+    assert_eq!(modeled.model.as_ref(), Some(&rig.model));
+    assert!(modeled.grant.models.contains(&rig.model));
 
     // Its authority is the staffing's: the conversation cannot widen it.
     let permit = rig
@@ -3695,6 +3750,68 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         })
         .await;
     assert_eq!(kind(sent), Some(ErrorKind::PermissionDenied));
+    let compacted = rig.run(Command::CompactThread { thread: thread.id }).await;
+    assert_eq!(kind(compacted), Some(ErrorKind::PermissionDenied));
+
+    // Deleting the agent retires its conversation: a new agent with the
+    // same id, staffed again, neither revives it nor grants it anything.
+    let Reply::Agent(coder) = rig.run(Command::Agent { id: "coder".into() }).await else {
+        panic!("agent lookup failed");
+    };
+    let stale = rig
+        .run(Command::DeleteAgent {
+            id: "coder".into(),
+            expected_digest: nonce(),
+        })
+        .await;
+    assert_eq!(kind(stale), Some(ErrorKind::Conflict));
+    assert!(
+        !thread_of(&rig, thread.id).agent.unwrap().deleted,
+        "a refused delete marks nothing"
+    );
+    let deleted = rig
+        .run(Command::DeleteAgent {
+            id: "coder".into(),
+            expected_digest: coder.digest.clone(),
+        })
+        .await;
+    assert_eq!(deleted, Reply::Ok);
+    assert!(thread_of(&rig, thread.id).agent.unwrap().deleted);
+    let saved = rig
+        .run(Command::SaveAgent {
+            draft: draft("coder", a206_core::Function::Code, false),
+            expected_digest: None,
+        })
+        .await;
+    assert_eq!(saved, Reply::Ok);
+    let set = rig
+        .run(Command::SetStaffing {
+            staffing: staffing("coder"),
+            expected: None,
+        })
+        .await;
+    assert_eq!(set, Reply::Ok);
+    assert!(thread_of(&rig, thread.id).grant.capabilities.is_empty());
+    let sent = rig
+        .run(Command::Send {
+            thread: thread.id,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        })
+        .await;
+    match sent {
+        Reply::Error(report) => {
+            assert_eq!(report.kind, ErrorKind::PermissionDenied);
+            assert!(report.message.contains("deleted"), "{report:?}");
+        }
+        other => panic!("the retired conversation ran: {other:?}"),
+    }
+    // Nor does compacting it send its history to a model.
+    let compacted = rig.run(Command::CompactThread { thread: thread.id }).await;
+    assert_eq!(kind(compacted), Some(ErrorKind::PermissionDenied));
+    // The new agent's own conversations run as usual.
+    assert!(matches!(start("coder").await, Reply::Thread(_)));
 }
 
 #[tokio::test]
