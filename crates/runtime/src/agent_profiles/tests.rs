@@ -310,15 +310,16 @@ fn profile_saves_validate_before_writing_and_respect_the_directory_limit() {
             "large",
             &vec![0; MAX_FILE as usize + 1],
             None,
+            MAX_FILE,
             MAX_PROFILES
         ),
-        Err(ProfileError::TooLarge)
+        Err(ProfileError::TooLarge { .. })
     ));
     assert!(!dir.exists());
 
-    write_file(&dir, "first", b"first", None, 1).unwrap();
+    write_file(&dir, "first", b"first", None, MAX_FILE, 1).unwrap();
     assert!(matches!(
-        write_file(&dir, "second", b"second", None, 1),
+        write_file(&dir, "second", b"second", None, MAX_FILE, 1),
         Err(ProfileError::TooMany { limit: 1 })
     ));
 }

@@ -36,8 +36,8 @@ pub enum ProfileError {
     NotRegular,
     #[error("the profile directory must be a regular directory, not a symbolic link")]
     NotDirectory,
-    #[error("profile files are limited to {MAX_FILE} bytes")]
-    TooLarge,
+    #[error("these files are limited to {limit} bytes")]
+    TooLarge { limit: u64 },
     #[error("the profile file is not UTF-8 text")]
     Utf8(#[source] std::string::FromUtf8Error),
     #[error("the profile file is not valid profile TOML")]
@@ -91,7 +91,7 @@ impl crate::error::Classified for ProfileError {
             Self::Directory { .. } | Self::Read(_) => return None,
             Self::NotRegular
             | Self::NotDirectory
-            | Self::TooLarge
+            | Self::TooLarge { .. }
             | Self::Utf8(_)
             | Self::Parse(_)
             | Self::Id
@@ -131,15 +131,19 @@ struct File {
 /// Every profile in `dir`, by ID, with the files that could not be used. A
 /// missing directory holds no profiles.
 pub fn load(dir: &Path) -> Result<AgentProfiles, ProfileError> {
-    let (profiles, problems) = load_dir(dir, MAX_PROFILES, "Additional profile files", |s| {
-        parse(&s.id, &s.text, s.digest)
-    })?;
+    let (profiles, problems) = load_dir(
+        dir,
+        MAX_FILE,
+        MAX_PROFILES,
+        "Additional profile files",
+        |s| parse(&s.id, &s.text, s.digest),
+    )?;
     Ok(AgentProfiles { profiles, problems })
 }
 
 /// The profile named `id` in `dir`.
 pub fn find(dir: &Path, id: &str) -> Result<AgentProfile, ProfileError> {
-    match source(dir, id) {
+    match source(dir, id, MAX_FILE) {
         Ok(None) => Err(ProfileError::Unknown(id.into())),
         Ok(Some(s)) => parse(&s.id, &s.text, s.digest),
         Err(error) => Err(error),
@@ -162,6 +166,7 @@ pub(crate) struct Source {
 /// are read; `excess` names the rest. A missing directory holds none.
 pub(crate) fn load_dir<T, E>(
     dir: &Path,
+    max_file: u64,
     limit: usize,
     excess: &str,
     parse: impl Fn(Source) -> Result<T, E>,
@@ -198,7 +203,7 @@ where
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match read(path).map_err(E::from).and_then(&parse) {
+        match read(path, max_file).map_err(E::from).and_then(&parse) {
             Ok(item) => found.push(item),
             Err(error) => problems.push(ProfileProblem {
                 file,
@@ -216,18 +221,18 @@ where
 }
 
 /// The file `<id>.toml` in `dir`, or `None` if there is none.
-pub(crate) fn source(dir: &Path, id: &str) -> Result<Option<Source>, ProfileError> {
+pub(crate) fn source(dir: &Path, id: &str, max_file: u64) -> Result<Option<Source>, ProfileError> {
     if !valid_id(id) {
         return Ok(None);
     }
     let path = dir.join(format!("{id}.toml"));
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => read(&path).map(Some),
+        _ => read(&path, max_file).map(Some),
     }
 }
 
-fn read(path: &Path) -> Result<Source, ProfileError> {
+fn read(path: &Path, max_file: u64) -> Result<Source, ProfileError> {
     let id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -240,11 +245,11 @@ fn read(path: &Path) -> Result<Source, ProfileError> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .map_err(ProfileError::Read)?
-        .take(MAX_FILE + 1)
+        .take(max_file + 1)
         .read_to_end(&mut bytes)
         .map_err(ProfileError::Read)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(ProfileError::TooLarge);
+    if bytes.len() as u64 > max_file {
+        return Err(ProfileError::TooLarge { limit: max_file });
     }
     let digest = crate::instructions::hex(&Sha256::digest(&bytes));
     let text = String::from_utf8(bytes).map_err(ProfileError::Utf8)?;
@@ -330,6 +335,7 @@ pub fn save(
         &draft.id,
         text.as_bytes(),
         expected_digest,
+        MAX_FILE,
         MAX_PROFILES,
     )?;
     Ok(profile)
@@ -342,6 +348,7 @@ pub(crate) fn write_file(
     id: &str,
     contents: &[u8],
     expected_digest: Option<&str>,
+    max_file: u64,
     limit: usize,
 ) -> Result<(), ProfileError> {
     let _writer = WRITE_LOCK
@@ -350,12 +357,12 @@ pub(crate) fn write_file(
     if !valid_id(id) {
         return Err(ProfileError::Id);
     }
-    if contents.len() as u64 > MAX_FILE {
-        return Err(ProfileError::TooLarge);
+    if contents.len() as u64 > max_file {
+        return Err(ProfileError::TooLarge { limit: max_file });
     }
     let directory = open_write_dir(dir)?;
     let name = format!("{id}.toml");
-    let current = read_current(&directory, &name)?;
+    let current = read_current(&directory, &name, max_file)?;
     match (expected_digest, current.as_deref()) {
         (Some(expected), Some(bytes)) if file_digest(bytes) == expected => {}
         (Some(_), _) | (None, Some(_)) => return Err(ProfileError::Conflict),
@@ -402,7 +409,7 @@ pub(crate) fn write_file(
 
     let published = match expected_digest {
         Some(expected_digest) => {
-            let latest = read_current(&directory, &name)?;
+            let latest = read_current(&directory, &name, max_file)?;
             if latest
                 .as_deref()
                 .is_none_or(|bytes| file_digest(bytes) != expected_digest)
@@ -428,6 +435,30 @@ pub(crate) fn write_file(
     staged.remove()?;
     sync_directory(&directory)?;
     Ok(())
+}
+
+/// Remove the file `<id>.toml` from a protected gateway directory, only when
+/// it is still the exact file the user reviewed (`expected_digest`).
+pub(crate) fn remove_file(
+    dir: &Path,
+    id: &str,
+    expected_digest: &str,
+    max_file: u64,
+) -> Result<(), ProfileError> {
+    let _writer = WRITE_LOCK
+        .lock()
+        .map_err(|_| ProfileError::WriterPoisoned)?;
+    if !valid_id(id) {
+        return Err(ProfileError::Id);
+    }
+    let directory = open_write_dir(dir)?;
+    let name = format!("{id}.toml");
+    match read_current(&directory, &name, max_file)? {
+        Some(bytes) if file_digest(&bytes) == expected_digest => {}
+        _ => return Err(ProfileError::Conflict),
+    }
+    directory.remove_file(&name).map_err(ProfileError::Write)?;
+    sync_directory(&directory)
 }
 
 struct StagedFile<'a> {
@@ -507,7 +538,11 @@ fn sync_directory(directory: &cap_std::fs::Dir) -> Result<(), ProfileError> {
     Ok(())
 }
 
-fn read_current(directory: &cap_std::fs::Dir, name: &str) -> Result<Option<Vec<u8>>, ProfileError> {
+fn read_current(
+    directory: &cap_std::fs::Dir,
+    name: &str,
+    max_file: u64,
+) -> Result<Option<Vec<u8>>, ProfileError> {
     match directory.symlink_metadata(name) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(ProfileError::NotRegular),
@@ -528,11 +563,11 @@ fn read_current(directory: &cap_std::fs::Dir, name: &str) -> Result<Option<Vec<u
         return Err(ProfileError::NotRegular);
     }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE + 1)
+    file.take(max_file + 1)
         .read_to_end(&mut bytes)
         .map_err(ProfileError::Read)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(ProfileError::TooLarge);
+    if bytes.len() as u64 > max_file {
+        return Err(ProfileError::TooLarge { limit: max_file });
     }
     Ok(Some(bytes))
 }

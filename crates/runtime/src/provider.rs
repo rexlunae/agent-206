@@ -683,7 +683,9 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
             "models API returned an item without an identifier",
         ))?;
     check(
-        !model.is_empty() && model.len() <= 512 && !model.chars().any(char::is_control),
+        !model.is_empty()
+            && model.len() <= a206_core::providers::MAX_MODEL_ID
+            && !model.chars().any(char::is_control),
         ProviderError::Malformed("invalid model identifier"),
     )?;
     let (name, context, output, reasoning) = match config.api {

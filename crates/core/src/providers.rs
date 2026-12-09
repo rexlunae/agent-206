@@ -2,6 +2,10 @@
 use crate::{Id, ProviderConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Longest model identifier a provider's catalog may publish, in bytes.
+pub const MAX_MODEL_ID: usize = 512;
+
 /// A provider endpoint the gateway refuses to call.
 #[derive(Debug, thiserror::Error)]
 pub enum EndpointError {

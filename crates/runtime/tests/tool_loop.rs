@@ -3191,3 +3191,246 @@ async fn pausing_a_conversation_holds_its_subagents_until_resumed() {
     assert_eq!(finished(task).await.state, RunState::Complete);
     assert!(!thread_of(&rig, id).held);
 }
+
+#[tokio::test]
+async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let draft = a206_core::AgentDraft {
+        id: "books".into(),
+        name: nonce(),
+        role: nonce(),
+        personality: Some(nonce()),
+        function: a206_core::Function::Operate,
+        instructions: nonce(),
+        model: None,
+        helper_models: vec![],
+        capabilities: Some([Capability::ReadWorkspace].into()),
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    let list = || async {
+        let Reply::Agents(agents) = rig.run(Command::Agents).await else {
+            panic!("agents unavailable");
+        };
+        agents
+    };
+    assert!(list().await.agents.is_empty());
+    let save = |draft, expected_digest| {
+        rig.run(Command::SaveAgent {
+            draft,
+            expected_digest,
+        })
+    };
+    assert_eq!(save(draft.clone(), None).await, Reply::Ok);
+    let listed = list().await.agents.remove(0);
+    let Reply::Agent(saved) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
+    assert_eq!(saved.definition, draft);
+    assert_eq!(listed.digest, saved.digest);
+    // A stale or missing digest conflicts; the current one updates.
+    let mut disabled = draft.clone();
+    disabled.disabled = true;
+    let stale = save(disabled.clone(), None).await;
+    assert!(
+        matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+        "{stale:?}"
+    );
+    assert_eq!(
+        save(disabled.clone(), Some(saved.digest.clone())).await,
+        Reply::Ok
+    );
+    let updated = list().await.agents.remove(0);
+    assert!(updated.disabled);
+    // A capability outside the function's ceiling is refused with its reason.
+    let mut wider = disabled;
+    wider.capabilities = Some([Capability::Execute].into());
+    let refused = save(wider, Some(updated.digest.clone())).await;
+    assert!(
+        matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+        "{refused:?}"
+    );
+    // Deleting needs the version the user opened.
+    let delete = |expected_digest| {
+        rig.run(Command::DeleteAgent {
+            id: "books".into(),
+            expected_digest,
+        })
+    };
+    let stale = delete(saved.digest).await;
+    assert!(
+        matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+        "{stale:?}"
+    );
+    assert_eq!(delete(updated.digest).await, Reply::Ok);
+    assert!(list().await.agents.is_empty());
+}
+
+#[tokio::test]
+async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
+    let rig = rig(ProviderApi::OpenAi, vec![], None).await;
+    let root = tempfile::tempdir().unwrap();
+    let Reply::Project(project) = rig
+        .run(Command::CreateProject {
+            name: nonce(),
+            root: root.path().to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!("project creation failed");
+    };
+    let agent = |id: &str, function| a206_core::AgentDraft {
+        id: id.into(),
+        name: nonce(),
+        role: nonce(),
+        personality: None,
+        function,
+        instructions: String::new(),
+        model: None,
+        helper_models: vec![],
+        capabilities: None,
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    for (id, function) in [
+        ("books", a206_core::Function::Operate),
+        ("lead", a206_core::Function::Manage),
+    ] {
+        let saved = rig
+            .run(Command::SaveAgent {
+                draft: agent(id, function),
+                expected_digest: None,
+            })
+            .await;
+        assert_eq!(saved, Reply::Ok);
+    }
+    let staffing = |agent: &str, capabilities: &[Capability], default| a206_core::Staffing {
+        agent: agent.into(),
+        project: project.id,
+        capabilities: capabilities.iter().copied().collect(),
+        tool_permissions: [(nonce(), ToolPermission::Ask)].into(),
+        budget: ToolBudget::default(),
+        daily_tokens: Some(1000),
+        default,
+    };
+    let set = |staffing, expected| rig.run(Command::SetStaffing { staffing, expected });
+    let kind = |reply: Reply| match reply {
+        Reply::Error(report) => Some(report.kind),
+        _ => None,
+    };
+    let staffed = || rig.gateway.snapshot().unwrap().staffing;
+
+    // A grant above the agent's ceiling, an unknown agent or project, and an
+    // empty run budget are refused.
+    assert_eq!(
+        kind(set(staffing("books", &[Capability::Execute], false), None).await),
+        Some(ErrorKind::PermissionDenied)
+    );
+    assert_eq!(
+        kind(set(staffing("nobody", &[], false), None).await),
+        Some(ErrorKind::NotFound)
+    );
+    let mut elsewhere = staffing("books", &[], false);
+    elsewhere.project = Id::new_v4();
+    assert_eq!(kind(set(elsewhere, None).await), Some(ErrorKind::NotFound));
+    let mut empty = staffing("books", &[], false);
+    empty.budget.rounds = 0;
+    assert_eq!(
+        kind(set(empty, None).await),
+        Some(ErrorKind::InvalidRequest)
+    );
+    assert!(staffed().is_empty());
+
+    // The first agent on a project becomes its default.
+    let books = staffing("books", &[Capability::UseSecret], false);
+    assert_eq!(set(books.clone(), None).await, Reply::Ok);
+    let books = staffed().remove(0);
+    assert!(books.default);
+    // Narrowing the agent below a grant it holds is refused until the grant
+    // is narrowed; a budget-only edit of that staffing still works.
+    let Reply::Agent(definition) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
+    let mut narrower = definition.definition.clone();
+    narrower.capabilities = Some([Capability::ReadWorkspace].into());
+    let save = |draft, expected: &str| {
+        rig.run(Command::SaveAgent {
+            draft,
+            expected_digest: Some(expected.into()),
+        })
+    };
+    assert_eq!(
+        kind(save(narrower.clone(), &definition.digest).await),
+        Some(ErrorKind::Conflict)
+    );
+    let mut cheaper = books.clone();
+    cheaper.daily_tokens = Some(10);
+    assert_eq!(set(cheaper.clone(), Some(books.clone())).await, Reply::Ok);
+    assert_eq!(set(books.clone(), Some(cheaper)).await, Reply::Ok);
+    // A change names the record it replaces.
+    let mut wider = books.clone();
+    wider.capabilities.insert(Capability::Network);
+    assert_eq!(
+        kind(set(wider.clone(), None).await),
+        Some(ErrorKind::Conflict)
+    );
+    assert_eq!(set(wider.clone(), Some(books.clone())).await, Reply::Ok);
+    // Making another agent default moves it: exactly one default.
+    let lead = staffing("lead", &[Capability::SpawnAgent], true);
+    assert_eq!(set(lead.clone(), None).await, Reply::Ok);
+    let now = staffed();
+    let default: Vec<_> = now
+        .iter()
+        .filter(|s| s.default)
+        .map(|s| s.agent.as_str())
+        .collect();
+    assert_eq!(default, ["lead"]);
+    // The default cannot be removed while another agent is staffed, and an
+    // agent cannot be deleted while it is staffed.
+    let lead = now.iter().find(|s| s.agent == "lead").unwrap().clone();
+    let books = now.iter().find(|s| s.agent == "books").unwrap().clone();
+    assert_eq!(
+        kind(
+            rig.run(Command::RemoveStaffing {
+                expected: lead.clone()
+            })
+            .await
+        ),
+        Some(ErrorKind::Conflict)
+    );
+    let Reply::Agent(definition) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("agent unavailable");
+    };
+    let delete = || {
+        rig.run(Command::DeleteAgent {
+            id: "books".into(),
+            expected_digest: definition.digest.clone(),
+        })
+    };
+    assert_eq!(kind(delete().await), Some(ErrorKind::Conflict));
+    // A stale record is not removed: `wider` was the default before.
+    assert_eq!(
+        kind(rig.run(Command::RemoveStaffing { expected: wider }).await),
+        Some(ErrorKind::Conflict)
+    );
+    assert_eq!(
+        rig.run(Command::RemoveStaffing { expected: books }).await,
+        Reply::Ok
+    );
+    assert_eq!(
+        rig.run(Command::RemoveStaffing { expected: lead }).await,
+        Reply::Ok
+    );
+    assert!(staffed().is_empty());
+    assert_eq!(delete().await, Reply::Ok);
+}
