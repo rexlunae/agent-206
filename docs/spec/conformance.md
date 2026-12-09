@@ -222,7 +222,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one; no ManageCredentials capability |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
-| AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents`), changed one agent at a time; no client shows lists yet |
+| AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents` prints it as TOML), changed one agent at a time; no client shows lists yet |
 | AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use; managers cannot change entries yet |
 | AUTH-098 | Missing | |
 
