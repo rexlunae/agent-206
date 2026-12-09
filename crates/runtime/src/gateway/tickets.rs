@@ -278,8 +278,9 @@ impl Gateway {
         let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
         if reopening {
             // A lease being made for it now could outlive the cleanup below.
+            let lends = self.lending_for(id)?;
             check(
-                !self.lending_for(id)?,
+                !lends.running,
                 GatewayError::Conflict(
                     "a credential is being lent for this ticket; try again in a moment",
                 ),
@@ -289,11 +290,15 @@ impl Gateway {
                 let ticket = stored(&store, id)?.ticket;
                 !ticket.status.is_open() && !store.ticket_closure_confirmed(id)?
             };
-            if unconfirmed {
-                // Ending them when it closed failed: a lease lent before
-                // it closed must not come back with it, so they end first,
-                // and the ticket stays closed if they cannot.
+            if unconfirmed || lends.uncertain {
+                // Ending them when it closed failed, or a lend may have
+                // made a lease the gateway never heard of: a lease lent
+                // before it closed must not come back with it, so they end
+                // first, and the ticket stays closed if they cannot.
                 self.try_end_ticket_leases(id).await?;
+                if lends.uncertain {
+                    self.lends_settled(id)?;
+                }
             }
         }
         let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
@@ -302,7 +307,8 @@ impl Gateway {
             // broker ends the ticket's leases, so that closure is left
             // unconfirmed: a reopen ends the leases again first. Lends
             // starting after the write see the ticket closed.
-            let lending = self.lending_for(id)?;
+            let lends = self.lending_for(id)?;
+            let lending = lends.running || lends.uncertain;
             // The change is saved, so a failure is logged rather than
             // returned: the gateway never names a closed ticket on a
             // credential use, so its leases cannot be spent; they end at
