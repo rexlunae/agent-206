@@ -67,7 +67,6 @@ pub async fn serve_on<G: Gateway>(
     let for_new = session.clone();
     let for_prompt = session.clone();
     let for_cancel = session.clone();
-    let cancel_gateway = gateway.clone();
     // Set when the editor cancels the current prompt, which may not have
     // reached the gateway yet.
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -132,10 +131,10 @@ pub async fn serve_on<G: Gateway>(
         .on_receive_notification(
             async move |request: CancelNotification, _connection| {
                 if request.session_id == for_cancel {
+                    // The prompt stops its own run once it sees it running:
+                    // the gateway cancels whatever runs in the conversation,
+                    // which may be a run the app started.
                     cancel_prompt.store(true, Ordering::SeqCst);
-                    // Before the run is admitted there is nothing to stop
-                    // yet; the prompt keeps asking until there is.
-                    cancel_gateway.call(Command::CancelRun { thread }).await;
                 }
                 Ok(())
             },
@@ -165,7 +164,7 @@ async fn prompt<G: Gateway>(
                 .iter()
                 .find(|candidate| candidate.id == thread)
                 .ok_or_else(|| Error::invalid_params().data("The conversation no longer exists"))?;
-            (snapshot.last_event, Mirror::after(thread))
+            (snapshot.last_event, Mirror::after(thread, &text))
         }
         _ => return Err(Error::internal_error().data("Gateway unavailable")),
     };
@@ -193,10 +192,13 @@ async fn prompt<G: Gateway>(
         tokio::select! {
             reply = &mut sending => break reply.ok().flatten(),
             () = tokio::time::sleep(POLL) => {
-                // A cancellation that arrived before the run was admitted
-                // found nothing to stop; stop it now.
+                // Stop the run only while it is this prompt's: running, with
+                // this prompt's message the latest from the user.
                 if cancelled.load(Ordering::SeqCst) && !stopped {
-                    stopped = matches!(gateway.call(Command::CancelRun { thread }).await, Some(Reply::Ok));
+                    let seen = refresh(gateway, thread, session, &mut mirror, connection).await?;
+                    if seen.is_some_and(|seen| seen.ours_running) {
+                        stopped = matches!(gateway.call(Command::CancelRun { thread }).await, Some(Reply::Ok));
+                    }
                 }
                 let (changed, activity) = match gateway.call(Command::Events { after: cursor }).await {
                     Some(Reply::Events(events)) => {
@@ -212,7 +214,9 @@ async fn prompt<G: Gateway>(
                     notify(connection, session, SessionUpdate::AgentThoughtChunk(ContentChunk::new(format!("{title}\n").into())))?;
                 }
                 if changed {
-                    cursor = refresh(gateway, thread, session, &mut mirror, connection).await?.unwrap_or(cursor);
+                    cursor = refresh(gateway, thread, session, &mut mirror, connection)
+                        .await?
+                        .map_or(cursor, |seen| seen.cursor);
                 }
             }
         }
@@ -236,21 +240,47 @@ async fn prompt<G: Gateway>(
     }
 }
 
-/// Read the conversation and pass on what changed; returns the journal
-/// position it was read at.
+/// What one look at the conversation found.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// The journal position it was read at.
+    cursor: u64,
+    /// A run is going whose message came after this prompt began: this
+    /// prompt's own, not one the app started.
+    ours_running: bool,
+}
+
+/// Read the conversation and pass on what changed.
 async fn refresh<G: Gateway>(
     gateway: &G,
     thread: Id,
     session: &SessionId,
     mirror: &mut Mirror,
     connection: &Connection,
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<Seen>, Error> {
     let Some(Reply::Snapshot(snapshot)) = gateway.call(Command::Snapshot).await else {
         return Ok(None);
     };
     let Some(current) = snapshot.threads.iter().find(|t| t.id == thread) else {
-        return Ok(Some(snapshot.last_event));
+        return Ok(Some(Seen {
+            cursor: snapshot.last_event,
+            ours_running: false,
+        }));
     };
+    let users = || {
+        current
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+    };
+    if mirror.ours.is_none() {
+        mirror.ours = users()
+            .find(|message| !mirror.earlier.contains(&message.id) && message.text == mirror.text)
+            .map(|message| message.id);
+    }
+    let ours_running = current.state == RunState::Running
+        && mirror.ours.is_some()
+        && users().last().map(|message| message.id) == mirror.ours;
     for update in mirror.update(current) {
         notify(connection, session, update)?;
     }
@@ -263,7 +293,10 @@ async fn refresh<G: Gateway>(
             connection.clone(),
         )?;
     }
-    Ok(Some(snapshot.last_event))
+    Ok(Some(Seen {
+        cursor: snapshot.last_event,
+        ours_running,
+    }))
 }
 
 fn notify(
@@ -354,7 +387,7 @@ async fn message<G: Gateway>(
 ) -> Result<(String, Vec<TextAttachment>, Vec<ImageAttachment>), Error> {
     use base64::Engine as _;
     let mut text = Vec::new();
-    let mut attachments = Vec::new();
+    let mut resources = Vec::new();
     let mut images = Vec::new();
     for block in blocks {
         match block {
@@ -362,10 +395,7 @@ async fn message<G: Gateway>(
             ContentBlock::ResourceLink(link) => text.push(format!("[{}]({})", link.name, link.uri)),
             ContentBlock::Resource(resource) => match resource.resource {
                 EmbeddedResourceResource::TextResourceContents(contents) => {
-                    attachments.push(TextAttachment {
-                        name: name(&contents.uri, "attachment"),
-                        text: contents.text,
-                    })
+                    resources.push((contents.uri, contents.text))
                 }
                 _ => {
                     return Err(Error::invalid_params().data("Only text resources can be attached"));
@@ -395,7 +425,7 @@ async fn message<G: Gateway>(
                 let name = image
                     .uri
                     .as_deref()
-                    .map_or_else(|| "image".to_owned(), |uri| name(uri, "image"));
+                    .map_or_else(|| "image".to_owned(), |uri| name(uri, "image", 1));
                 match gateway.call(Command::StageImage { name, data }).await {
                     Some(Reply::Image(image)) => images.push(image),
                     Some(Reply::Error(error)) => {
@@ -407,6 +437,12 @@ async fn message<G: Gateway>(
             _ => return Err(Error::invalid_params().data("Audio prompts are not supported")),
         }
     }
+    let names = names(resources.iter().map(|(uri, _)| uri.as_str()));
+    let attachments = resources
+        .into_iter()
+        .zip(names)
+        .map(|((_, text), name)| TextAttachment { name, text })
+        .collect();
     Ok((text.join("\n"), attachments, images))
 }
 
@@ -421,12 +457,16 @@ struct Mirror {
     calls: BTreeMap<String, ToolCallState>,
     /// Approvals already put to the editor.
     asked: BTreeSet<Id>,
+    /// The prompt's text, and the message it became once seen.
+    text: String,
+    ours: Option<Id>,
 }
 
 impl Mirror {
     /// Show only what comes after `thread`'s current messages and approvals.
-    fn after(thread: &Thread) -> Self {
+    fn after(thread: &Thread, text: &str) -> Self {
         Self {
+            text: text.to_owned(),
             earlier: thread.messages.iter().map(|message| message.id).collect(),
             asked: thread
                 .approvals
@@ -540,25 +580,53 @@ fn call_id(message: Id, call: &str) -> String {
     format!("{message}/{call}")
 }
 
-/// A bounded attachment name from a resource's URI: its last path segment,
-/// as the app names a chosen file.
-fn name(uri: &str, fallback: &str) -> String {
+/// A bounded attachment name from a resource's URI: its last `depth` path
+/// segments (the file's name for 1, as the app names a chosen file), keeping
+/// the end when it is too long.
+fn name(uri: &str, fallback: &str, depth: usize) -> String {
     let path = uri.split(['?', '#']).next().unwrap_or_default();
-    let last = path
+    let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+    let segments: Vec<&str> = path
         .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or_default();
-    let mut name = last.trim().to_owned();
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let name = segments[segments.len().saturating_sub(depth)..].join("/");
+    let name = name.trim();
     if name.is_empty() || name.ends_with(':') {
         return fallback.to_owned();
     }
-    let mut end = name.len().min(MAX_NAME);
-    while !name.is_char_boundary(end) {
-        end -= 1;
+    let mut start = name.len().saturating_sub(MAX_NAME);
+    while !name.is_char_boundary(start) {
+        start += 1;
     }
-    name.truncate(end);
-    name
+    name[start..].to_owned()
+}
+
+/// Names for attachments from these URIs: each file's name, with as many
+/// parent directories as it takes to tell apart files that share one.
+fn names<'a>(uris: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let uris: Vec<&str> = uris.collect();
+    let mut depths = vec![1; uris.len()];
+    loop {
+        let names: Vec<String> = uris
+            .iter()
+            .zip(&depths)
+            .map(|(uri, depth)| name(uri, "attachment", *depth))
+            .collect();
+        let mut deeper = false;
+        for (index, own) in names.iter().enumerate() {
+            let shared = names.iter().filter(|other| *other == own).count() > 1;
+            // Deeper only while it still adds a directory.
+            if shared && name(uris[index], "attachment", depths[index] + 1) != *own {
+                depths[index] += 1;
+                deeper = true;
+            }
+        }
+        if !deeper {
+            return names;
+        }
+    }
 }
 
 fn arguments(text: &str) -> serde_json::Value {
@@ -613,6 +681,12 @@ mod tests {
         /// Held closed, image staging waits for it.
         staging: Option<Arc<tokio::sync::Notify>>,
         staged: Arc<Mutex<usize>>,
+        cancels: Arc<Mutex<usize>>,
+        /// The reply runs until it is cancelled.
+        until_cancelled: bool,
+        /// The reply ends, then the app starts a run before the reply
+        /// reaches the editor.
+        app_after: bool,
         decisions: Arc<Mutex<Vec<(Id, String, ApprovalDecision)>>>,
         sent: Arc<Mutex<Vec<Command>>>,
     }
@@ -631,6 +705,9 @@ mod tests {
                 decided: Arc::default(),
                 staging: None,
                 staged: Arc::default(),
+                cancels: Arc::default(),
+                until_cancelled: false,
+                app_after: false,
                 decisions: Arc::default(),
                 sent: Arc::default(),
             }
@@ -650,7 +727,35 @@ mod tests {
             };
             state.2.push(event);
         }
-        async fn reply(&self) -> Reply {
+        async fn reply(&self, text: String) -> Reply {
+            self.change(|thread| {
+                thread
+                    .messages
+                    .push(Message::new(Role::User, text, 1, CodingBackend::Native));
+                thread.state = RunState::Running;
+            });
+            if self.app_after {
+                self.change(|thread| thread.state = RunState::Complete);
+                let ended = self.state.lock().unwrap().0.clone();
+                self.change(|thread| {
+                    thread.messages.push(Message::new(
+                        Role::User,
+                        "from the app".into(),
+                        2,
+                        CodingBackend::Native,
+                    ));
+                    thread.state = RunState::Running;
+                });
+                tokio::time::sleep(POLL * 6).await;
+                return Reply::Thread(Box::new(ended));
+            }
+            if self.until_cancelled {
+                while *self.cancels.lock().unwrap() == 0 {
+                    tokio::time::sleep(POLL / 3).await;
+                }
+                self.change(|thread| thread.state = RunState::Cancelled);
+                return Reply::Thread(Box::new(self.state.lock().unwrap().0.clone()));
+            }
             tokio::time::sleep(POLL * 2).await;
             let message = Message {
                 reasoning: "Looking around".into(),
@@ -745,9 +850,23 @@ mod tests {
                     self.decided.notify_one();
                     Some(Reply::Ok)
                 }
-                command @ Command::Send { .. } => {
-                    self.sent.lock().unwrap().push(command);
-                    Some(self.reply().await)
+                Command::CancelRun { .. } => {
+                    *self.cancels.lock().unwrap() += 1;
+                    Some(Reply::Ok)
+                }
+                Command::Send {
+                    thread,
+                    text,
+                    attachments,
+                    images,
+                } => {
+                    self.sent.lock().unwrap().push(Command::Send {
+                        thread,
+                        text: text.clone(),
+                        attachments,
+                        images,
+                    });
+                    Some(self.reply(text).await)
                 }
                 _ => None,
             }
@@ -917,6 +1036,16 @@ mod tests {
             staging: Some(gate.clone()),
             ..Scripted::new()
         };
+        // A run the app started is going meanwhile; it must not be stopped.
+        gateway.change(|thread| {
+            thread.messages.push(Message::new(
+                Role::User,
+                "from the app".into(),
+                1,
+                CodingBackend::Native,
+            ));
+            thread.state = RunState::Running;
+        });
         let (agent, editor) = agent_client_protocol::Channel::duplex();
         tokio::spawn(serve_on(gateway.clone(), gateway.id(), agent));
         let staged = gateway.staged.clone();
@@ -951,6 +1080,76 @@ mod tests {
         assert_eq!(stop, StopReason::Cancelled);
         assert_eq!(*staged.lock().unwrap(), 1);
         assert!(gateway.sent.lock().unwrap().is_empty());
+        assert_eq!(*gateway.cancels.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_the_prompts_own_run() {
+        let gateway = Scripted {
+            until_cancelled: true,
+            ..Scripted::new()
+        };
+        let (agent, editor) = agent_client_protocol::Channel::duplex();
+        tokio::spawn(serve_on(gateway.clone(), gateway.id(), agent));
+        let stop = agent_client_protocol::Client
+            .builder()
+            .connect_with(editor, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new("/"))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let reply = connection.send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![ContentBlock::from("Take your time")],
+                ));
+                tokio::time::sleep(POLL * 2).await;
+                connection.send_notification(CancelNotification::new(session))?;
+                Ok(reply.block_task().await?.stop_reason)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stop, StopReason::Cancelled);
+        assert_eq!(*gateway.cancels.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_cancel_leaves_a_run_the_app_started() {
+        let gateway = Scripted {
+            app_after: true,
+            ..Scripted::new()
+        };
+        let (agent, editor) = agent_client_protocol::Channel::duplex();
+        tokio::spawn(serve_on(gateway.clone(), gateway.id(), agent));
+        agent_client_protocol::Client
+            .builder()
+            .connect_with(editor, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let session = connection
+                    .send_request(NewSessionRequest::new("/"))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let reply = connection.send_request(PromptRequest::new(
+                    session.clone(),
+                    vec![ContentBlock::from("Quick one")],
+                ));
+                // Our run has ended and the app's is going.
+                tokio::time::sleep(POLL * 2).await;
+                connection.send_notification(CancelNotification::new(session))?;
+                reply.block_task().await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(*gateway.cancels.lock().unwrap(), 0);
     }
 
     #[tokio::test]
@@ -974,10 +1173,27 @@ mod tests {
     fn attachments_are_named_by_their_file() {
         let deep = format!("file:///{}/main%20file.rs?x=1#L3", "deep/".repeat(60));
         assert!(deep.len() > MAX_NAME);
-        assert_eq!(name(&deep, "attachment"), "main%20file.rs");
-        assert_eq!(name("file:///", "attachment"), "attachment");
-        assert_eq!(name("untitled:", "attachment"), "attachment");
-        assert!(name(&format!("file:///{}", "é".repeat(300)), "x").len() <= MAX_NAME);
+        assert_eq!(name(&deep, "attachment", 1), "main%20file.rs");
+        assert_eq!(name("file:///", "attachment", 1), "attachment");
+        assert_eq!(name("untitled:", "attachment", 1), "attachment");
+        assert!(name(&format!("file:///{}", "é".repeat(300)), "x", 1).len() <= MAX_NAME);
+        // Files that share a name keep the directories that tell them apart.
+        assert_eq!(
+            names(
+                [
+                    "file:///repo/client/Cargo.toml",
+                    "file:///repo/server/Cargo.toml",
+                    "file:///repo/README.md",
+                ]
+                .into_iter()
+            ),
+            ["client/Cargo.toml", "server/Cargo.toml", "README.md"]
+        );
+        // The same file twice stays as it is.
+        assert_eq!(
+            names(["file:///a/x.rs", "file:///a/x.rs"].into_iter()),
+            ["a/x.rs", "a/x.rs"]
+        );
     }
 
     #[test]
