@@ -1,6 +1,6 @@
 //! Skills installed in the gateway's profile or in a project's
 //! `.agent206/skills` folder, reviewed and approved here.
-use crate::{State, audit::AuditFindings, call, error::ErrorNotice};
+use crate::{audit::AuditFindings, call, error::ErrorNotice, forms::PageSection, use_snapshot};
 use a206_core::{Command, ErrorReport, Id, Reply, SkillSummary, SkillText};
 use fc_dioxus::prelude::*;
 
@@ -85,28 +85,29 @@ impl Folder {
 /// The profile's skills, then each project's that has any.
 #[component]
 pub(crate) fn Skills() -> Element {
-    let state = use_context::<State>();
-    let projects: Vec<(Id, String)> = state
-        .data
-        .read()
-        .projects
-        .iter()
-        .map(|project| (project.id, project.name.clone()))
-        .collect();
+    let projects = use_snapshot(|snapshot| {
+        snapshot
+            .projects
+            .iter()
+            .map(|project| (project.id, project.name.clone()))
+            .collect::<Vec<_>>()
+    });
     // Any Refresh re-reads every folder: a project without skills shows no
     // list of its own, so its first skill appears through this one.
     let refreshes = use_signal(|| 0u64);
     rsx! {
-        SkillList { folder: Folder { project: None }, refreshes }
-        for project in projects {
-            SkillList { key: "{project.0}", folder: Folder { project: Some(project.clone()) }, refreshes }
+        Stack { gap: StackGap::S4,
+            SkillList { folder: Folder { project: None }, refreshes }
+            for project in projects.read().iter().cloned() {
+                SkillList { key: "{project.0}", folder: Folder { project: Some(project) }, refreshes }
+            }
         }
     }
 }
 
 #[component]
 fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
-    let state = use_context::<State>();
+    let revision = use_snapshot(|snapshot| snapshot.settings.revision);
     let folder = use_signal(|| folder);
     let mut skills = use_signal(Vec::<SkillSummary>::new);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -124,13 +125,13 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
         });
     };
     // Settings events follow approvals made here or from the CLI.
-    let revision = state.data.read().settings.revision;
+    let current_revision = revision();
     let refresh = refreshes();
-    use_effect(use_reactive!(|revision, refresh| {
-        let _ = (revision, refresh);
+    use_effect(use_reactive!(|current_revision, refresh| {
+        let _ = (current_revision, refresh);
         reload();
     }));
-    // Enabling pins the digest of the text shown in the review card, so an
+    // Enabling pins the digest of the text shown in the review dialog, so an
     // edit made after the review is never approved by this click.
     let toggle = move |name: String, enabled: bool, digest: Option<String>| {
         spawn(async move {
@@ -165,58 +166,144 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
     if project.is_some() && skills.read().is_empty() && failure.read().is_none() {
         return rsx! {};
     }
+    let (title, note) = match &project {
+        Some((_, name)) => (
+            format!("Skills in project {name}"),
+            "From the project's .agent206/skills folder. Approval applies only to this project's conversations that may read the project, and anyone who can write to the project can change these files: an edit turns a skill off until you approve it again. The model sees each one as project:NAME.",
+        ),
+        None => (
+            "Profile skills".to_owned(),
+            "Instruction folders in your profile's skills directory. Review one before enabling it; any later edit turns it off until you approve it again. Skills never add permissions. Refresh also finds a project's first skill.",
+        ),
+    };
+    let selected_review = review.read().selected.clone();
+    let reviewed_text = review.read().text.clone();
     rsx! {
-        if let Some((_, name)) = &project {
-            h3 { "Skills in project {name}" }
-            Text { tone: TextTone::Muted, "From the project's .agent206/skills folder. Approval applies only to this project's conversations that may read the project, and anyone who can write to the project can change these files: an edit turns a skill off until you approve it again. The model sees each one as project:NAME." }
-        } else {
-            h2 { "Skills" }
-            Text { tone: TextTone::Muted, "Instruction folders in your profile's skills directory. Review one before enabling it; any later edit turns it off until you approve it again. Skills never add permissions. Skills in a project's .agent206/skills folder are listed below, by project; Refresh also finds a project's first skill." }
-        }
-        // Installing or editing a skill changes files, not settings, so the
-        // list is re-read on request.
-        Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| *refreshes.write() += 1, "Refresh" } }
-        if let Some(report) = failure() { ErrorNotice { report, title: "Skills unavailable".to_string(), dismiss: move |_| failure.set(None) } }
-        if project.is_none() && skills.read().is_empty() { EmptyState { compact: true, title: rsx! { "No skills installed" }, body: rsx! { "Copy a skill folder containing SKILL.md into the skills directory of the gateway's profile, or into a project's .agent206/skills folder." } } }
-        GridAuto {
-            for skill in skills() {
-                Card { key: "{skill.name}",
-                    CardHeader { CardTitle { {format!("{}{}", skill.emoji.clone().map(|e| e + " ").unwrap_or_default(), skill.name)} } CardSubtitle { {skill.description.clone().unwrap_or_default()} } }
-                    CardBody {
-                        Cluster {
-                            Badge { if skill.enabled { "Enabled" } else if skill.changed { "Changed since approval" } else { "Off" } }
-                        }
-                        for unmet in &skill.unmet { Text { tone: TextTone::Muted, "Not available here: {unmet}" } }
-                        if !skill.expects_env.is_empty() { Text { tone: TextTone::Muted, {format!("Expects environment variables tools do not receive: {}", skill.expects_env.join(", "))} } }
-                        if let Some(report) = skill.failure.clone() { ErrorNotice { report, title: "This skill cannot be read".to_string() } } else { AuditFindings { report: skill.audit.clone() } }
-                    }
-                    CardFooter {
-                        if skill.failure.is_none() {
-                            Button { variant: if skill.enabled { ButtonVariant::Secondary } else { ButtonVariant::Primary }, onclick: { let name = skill.name.clone(); move |_| open(name.clone()) }, "Review" }
-                            if skill.enabled || skill.changed { Button { variant: ButtonVariant::Ghost, onclick: { let name = skill.name.clone(); move |_| toggle(name.clone(), false, None) }, "Disable" } }
-                        } else if skill.changed {
-                            Button { variant: ButtonVariant::Ghost, onclick: { let name = skill.name.clone(); move |_| toggle(name.clone(), false, None) }, "Disable" }
+        PageSection {
+            title,
+            note: note.to_owned(),
+            actions: rsx! {
+                Button {
+                    size: ButtonSize::Sm,
+                    variant: ButtonVariant::Secondary,
+                    onclick: move |_| *refreshes.write() += 1,
+                    Icon { name: IconName::Refresh, size: IconSize::Sm } "Refresh"
+                }
+            },
+            if let Some(report) = failure() {
+                ErrorNotice { report, title: "Skills unavailable".to_string(), dismiss: move |_| failure.set(None) }
+            }
+            if project.is_none() && skills.read().is_empty() {
+                EmptyState {
+                    compact: true,
+                    title: rsx! { "No skills installed" },
+                    body: rsx! { "Copy a skill folder containing SKILL.md into the skills directory of the gateway's profile, or into a project's .agent206/skills folder." },
+                }
+            } else {
+                Stack { gap: StackGap::S3,
+                    for skill in skills() {
+                        {
+                            let (tone, status_label) = if skill.enabled {
+                                (BadgeTone::Success, "Enabled")
+                            } else if skill.changed {
+                                (BadgeTone::Warning, "Changed since approval")
+                            } else {
+                                (BadgeTone::Neutral, "Off")
+                            };
+                            let heading = format!(
+                                "{}{}",
+                                skill.emoji.clone().map(|e| e + " ").unwrap_or_default(),
+                                skill.name
+                            );
+                            rsx! { Card { key: "{skill.name}", variant: CardVariant::Subtle,
+                                CardHeader {
+                                    CardHeading {
+                                        CardTitle { "{heading}" }
+                                        if let Some(description) = skill.description.as_deref().filter(|d| !d.is_empty()) {
+                                            CardSubtitle { "{description}" }
+                                        }
+                                    }
+                                    Badge { tone, dot: skill.enabled, "{status_label}" }
+                                }
+                                CardBody {
+                                    Stack { gap: StackGap::S2,
+                                        for unmet in &skill.unmet {
+                                            Text { tone: TextTone::Muted, "Not available here: {unmet}" }
+                                        }
+                                        if !skill.expects_env.is_empty() {
+                                            Text { tone: TextTone::Muted, {format!("Expects environment variables tools do not receive: {}", skill.expects_env.join(", "))} }
+                                        }
+                                        if let Some(report) = skill.failure.clone() {
+                                            ErrorNotice { report, title: "This skill cannot be read".to_string() }
+                                        } else {
+                                            AuditFindings { report: skill.audit.clone() }
+                                        }
+                                    }
+                                }
+                                CardFooter { divided: true,
+                                    if skill.failure.is_none() {
+                                        Button {
+                                            size: ButtonSize::Sm,
+                                            variant: if skill.enabled { ButtonVariant::Secondary } else { ButtonVariant::Primary },
+                                            aria_haspopup: "dialog",
+                                            onclick: { let name = skill.name.clone(); move |_| open(name.clone()) },
+                                            "Review"
+                                        }
+                                        if skill.enabled || skill.changed {
+                                            Button {
+                                                size: ButtonSize::Sm,
+                                                variant: ButtonVariant::Ghost,
+                                                onclick: { let name = skill.name.clone(); move |_| toggle(name.clone(), false, None) },
+                                                "Disable"
+                                            }
+                                        }
+                                    } else if skill.changed {
+                                        Button {
+                                            size: ButtonSize::Sm,
+                                            variant: ButtonVariant::Ghost,
+                                            onclick: { let name = skill.name.clone(); move |_| toggle(name.clone(), false, None) },
+                                            "Disable"
+                                        }
+                                    }
+                                }
+                            } }
                         }
                     }
                 }
             }
         }
-        if review.read().selected.is_some() && review.read().text.is_none() {
-            Text { tone: TextTone::Muted, "Loading skill review…" }
-        }
-        if let Some(reviewed) = review.read().text.clone() {
-            Card { variant: CardVariant::Elevated,
-                CardHeader { CardTitle { "{reviewed.name}" } CardSubtitle { "Package snapshot for this review" } }
-                CardBody {
-                    AuditFindings { report: reviewed.audit.clone() }
-                    Disclosure { summary: rsx! { "SKILL.md" }, open: true,
-                        pre { class: "a206-message-text", "{reviewed.text}" }
-                    }
-                    SupportingFiles { files: reviewed.files.clone() }
-                }
-                CardFooter {
-                    Button { variant: ButtonVariant::Primary, onclick: { let reviewed = reviewed.clone(); move |_| toggle(reviewed.name.clone(), true, Some(reviewed.digest.clone())) }, "Approve this package and enable" }
+        if let Some(selected_name) = selected_review {
+            Dialog {
+                open: true,
+                onclose: move |_| review.write().close(),
+                title: rsx! { "{selected_name}" },
+                description: rsx! { "Package snapshot for this review" },
+                size: DialogSize::Lg,
+                scrollable: true,
+                close_label: name!("Close skill review"),
+                footer: rsx! {
                     Button { variant: ButtonVariant::Ghost, onclick: move |_| review.write().close(), "Close" }
+                    if let Some(reviewed) = reviewed_text.clone() {
+                        Button {
+                            variant: ButtonVariant::Primary,
+                            onclick: move |_| toggle(reviewed.name.clone(), true, Some(reviewed.digest.clone())),
+                            "Approve this package and enable"
+                        }
+                    }
+                },
+                Stack { gap: StackGap::S3,
+                    if let Some(reviewed) = reviewed_text {
+                        AuditFindings { report: reviewed.audit.clone() }
+                        Disclosure { boxed: true, summary: rsx! { "SKILL.md" }, open: true,
+                            pre { class: "a206-message-text", "{reviewed.text}" }
+                        }
+                        SupportingFiles { files: reviewed.files.clone() }
+                    } else {
+                        Cluster { gap: ClusterGap::S2,
+                            Spinner { size: SpinnerSize::Sm, label: SpinnerLabel::Decorative }
+                            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Loading skill review…" }
+                        }
+                    }
                 }
             }
         }
@@ -227,7 +314,7 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
 fn SupportingFiles(files: Vec<a206_core::SkillReviewFile>) -> Element {
     rsx! {
         for file in &files {
-            Disclosure { key: "{file.path}", summary: rsx! { "{file.path} · {file.bytes} bytes" },
+            Disclosure { boxed: true, key: "{file.path}", summary: rsx! { "{file.path} · {file.bytes} bytes" },
                 if let Some(text) = &file.text {
                     pre { class: "a206-message-text", "{text}" }
                 } else { p { "Binary content: the text audit cannot inspect this file. Review it separately before approval." } }
