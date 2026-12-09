@@ -1,10 +1,5 @@
 //! MCP servers: user-configured tool servers the gateway runs in isolation.
-use crate::{
-    State, dispatch,
-    error::ErrorNotice,
-    forms::{FormDialog, PageSection},
-    use_snapshot,
-};
+use crate::{Saving, State, dispatch, error::ErrorNotice, forms::PageSection, use_snapshot};
 use a206_core::{
     Capability, Command, McpServerConfig, McpServerState, McpServerStatus, ToolPolicy,
 };
@@ -74,9 +69,10 @@ pub(crate) fn McpServers() -> Element {
                 }
             }
         }
-        if adding() {
-            AddMcpServerDialog { onclose: move |_| adding.set(false) }
-        }
+        // Keep the dialog mounted while closed so the platform closes it and
+        // restores focus to the Add MCP server button; closed, its body holds
+        // nothing and reads nothing.
+        AddMcpServerDialog { open: adding(), onclose: move |_| adding.set(false) }
     }
 }
 
@@ -224,14 +220,148 @@ fn ToolRow(server: String, tool: String, description: String, policy: ToolPolicy
 }
 
 #[component]
-fn AddMcpServerDialog(onclose: EventHandler<()>) -> Element {
+fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
+    let saving = Saving::use_new();
     let mut name = use_signal(String::new);
     let mut executable = use_signal(String::new);
     let mut root = use_signal(String::new);
     let mut args = use_signal(String::new);
     let mut project = use_signal(|| None::<String>);
     let mut authority = use_signal(std::collections::BTreeSet::<Capability>::new);
+    let mut reset = move || {
+        name.set(String::new());
+        executable.set(String::new());
+        root.set(String::new());
+        args.set(String::new());
+        project.set(None);
+        authority.write().clear();
+        saving.dismiss();
+    };
+    use_effect(move || {
+        if saving.saved() {
+            reset();
+            onclose.call(());
+        }
+    });
+    let mut close = move || {
+        if !saving.sending() {
+            reset();
+            onclose.call(());
+        }
+    };
+    let sending = saving.sending();
+    let workspace = authority.read().contains(&Capability::ReadWorkspace);
+    let ready = open
+        && !name().trim().is_empty()
+        && !executable().trim().is_empty()
+        && !root().trim().is_empty()
+        && (!workspace || project().is_some());
+    rsx! {
+        Dialog {
+            open,
+            onclose: move |_| close(),
+            title: rsx! { "Add an MCP server" },
+            description: open.then(|| rsx! { "A local program that speaks MCP over stdio. It stays off until you enable it." }),
+            size: DialogSize::Lg,
+            scrollable: true,
+            close_label: name!("Close add MCP server"),
+            footer: open.then(|| rsx! {
+                Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!sending), onclick: move |_| close(), "Cancel" }
+                Button {
+                    variant: ButtonVariant::Primary,
+                    availability: Availability::enabled_when(ready && !sending),
+                    onclick: move |_| {
+                        let capabilities = authority();
+                        let entry = McpServerConfig {
+                            name: name().trim().to_owned(),
+                            enabled: false,
+                            executable: executable().trim().to_owned(),
+                            runtime_root: root().trim().to_owned(),
+                            args: args()
+                                .lines()
+                                .map(str::trim)
+                                .filter(|a| !a.is_empty())
+                                .map(str::to_owned)
+                                .collect(),
+                            env: Default::default(),
+                            project: capabilities
+                                .contains(&Capability::ReadWorkspace)
+                                .then(|| project().and_then(|id| id.parse().ok()))
+                                .flatten(),
+                            capabilities,
+                            default_policy: ToolPolicy::Ask,
+                            tools: Default::default(),
+                            timeout_seconds: None,
+                            program_directories: false,
+                        };
+                        state.save_settings_for(saving, |settings| settings.mcp_servers.push(entry));
+                    },
+                    if sending { "Saving…" } else { "Add server" }
+                }
+            }),
+            if open {
+                Stack { gap: StackGap::S3,
+                    if let Some(report) = saving.rejected() {
+                        ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| saving.dismiss() }
+                    }
+                    GridAuto {
+                        Field {
+                            label: rsx! { "Name" },
+                            hint: rsx! { "Lowercase letters, digits and hyphens." },
+                            Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "files" }
+                        }
+                        Field {
+                            label: rsx! { "Server executable" },
+                            Input { value: ReadSignal::from(executable), oninput: move |v| executable.set(v), placeholder: "Absolute executable path" }
+                        }
+                        Field {
+                            label: rsx! { "Installation directory" },
+                            hint: rsx! { "Contains the executable and everything it loads. Not your home, project or private state directory." },
+                            Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute installation directory" }
+                        }
+                        Field {
+                            label: rsx! { "Arguments" },
+                            hint: rsx! { "One per line. Never put credentials here." },
+                            Textarea { value: ReadSignal::from(args), oninput: move |v| args.set(v), rows: "2" }
+                        }
+                    }
+                    Stack { gap: StackGap::S1,
+                        Text { overline: true, tone: TextTone::Muted, "Authority" }
+                        for (capability, label) in AUTHORITY {
+                            Checkbox {
+                                key: "{label}",
+                                label: rsx! { "{label}" },
+                                onchange: move |on: bool| {
+                                    let mut set = authority.write();
+                                    if on {
+                                        set.insert(capability);
+                                        if capability == Capability::WriteWorkspace {
+                                            set.insert(Capability::ReadWorkspace);
+                                        }
+                                    } else {
+                                        set.remove(&capability);
+                                        if capability == Capability::ReadWorkspace {
+                                            set.remove(&Capability::WriteWorkspace);
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    if workspace {
+                        McpProjectSelect { project }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Project selector for an MCP server with workspace authority, mounted only
+/// while the add dialog is open so a closed dialog reads nothing.
+#[component]
+fn McpProjectSelect(mut project: Signal<Option<String>>) -> Element {
     let projects = use_snapshot(|snapshot| {
         snapshot
             .projects
@@ -239,104 +369,19 @@ fn AddMcpServerDialog(onclose: EventHandler<()>) -> Element {
             .map(|p| (p.id.to_string(), p.name.clone()))
             .collect::<Vec<_>>()
     });
-    let workspace = authority.read().contains(&Capability::ReadWorkspace);
-    let ready = !name().trim().is_empty()
-        && !executable().trim().is_empty()
-        && !root().trim().is_empty()
-        && (!workspace || project().is_some());
     rsx! {
-        FormDialog {
-            title: "Add an MCP server",
-            description: "A local program that speaks MCP over stdio. It stays off until you enable it.",
-            size: DialogSize::Lg,
-            submit: "Add server",
-            ready,
-            onclose,
-            onsubmit: move |saving| {
-                let capabilities = authority();
-                let entry = McpServerConfig {
-                    name: name().trim().to_owned(),
-                    enabled: false,
-                    executable: executable().trim().to_owned(),
-                    runtime_root: root().trim().to_owned(),
-                    args: args()
-                        .lines()
-                        .map(str::trim)
-                        .filter(|a| !a.is_empty())
-                        .map(str::to_owned)
-                        .collect(),
-                    env: Default::default(),
-                    project: capabilities
-                        .contains(&Capability::ReadWorkspace)
-                        .then(|| project().and_then(|id| id.parse().ok()))
-                        .flatten(),
-                    capabilities,
-                    default_policy: ToolPolicy::Ask,
-                    tools: Default::default(),
-                    timeout_seconds: None,
-                    program_directories: false,
-                };
-                state.save_settings_for(saving, |settings| settings.mcp_servers.push(entry));
-            },
-            GridAuto {
-                Field {
-                    label: rsx! { "Name" },
-                    hint: rsx! { "Lowercase letters, digits and hyphens." },
-                    Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "files" }
-                }
-                Field {
-                    label: rsx! { "Server executable" },
-                    Input { value: ReadSignal::from(executable), oninput: move |v| executable.set(v), placeholder: "Absolute executable path" }
-                }
-                Field {
-                    label: rsx! { "Installation directory" },
-                    hint: rsx! { "Contains the executable and everything it loads. Not your home, project or private state directory." },
-                    Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "Absolute installation directory" }
-                }
-                Field {
-                    label: rsx! { "Arguments" },
-                    hint: rsx! { "One per line. Never put credentials here." },
-                    Textarea { value: ReadSignal::from(args), oninput: move |v| args.set(v), rows: "2" }
-                }
-            }
-            Stack { gap: StackGap::S1,
-                Text { overline: true, tone: TextTone::Muted, "Authority" }
-                for (capability, label) in AUTHORITY {
-                    Checkbox {
-                        key: "{label}",
-                        label: rsx! { "{label}" },
-                        onchange: move |on: bool| {
-                            let mut set = authority.write();
-                            if on {
-                                set.insert(capability);
-                                if capability == Capability::WriteWorkspace {
-                                    set.insert(Capability::ReadWorkspace);
-                                }
-                            } else {
-                                set.remove(&capability);
-                                if capability == Capability::ReadWorkspace {
-                                    set.remove(&Capability::WriteWorkspace);
-                                }
-                            }
-                        },
-                    }
-                }
-            }
-            if workspace {
-                Field {
-                    label: rsx! { "Project" },
-                    Select {
-                        label: name!("Project this server may use"),
-                        value: ReadSignal::from(project),
-                        placeholder: "Choose a project",
-                        options: projects
-                            .read()
-                            .iter()
-                            .map(|(id, name)| SelectChoice::new(id.clone(), name.clone()))
-                            .collect(),
-                        onchange: move |id: String| project.set(Some(id)),
-                    }
-                }
+        Field {
+            label: rsx! { "Project" },
+            Select {
+                label: name!("Project this server may use"),
+                value: ReadSignal::from(project),
+                placeholder: "Choose a project",
+                options: projects
+                    .read()
+                    .iter()
+                    .map(|(id, name)| SelectChoice::new(id.clone(), name.clone()))
+                    .collect(),
+                onchange: move |id: String| project.set(Some(id)),
             }
         }
     }
@@ -348,14 +393,18 @@ mod tests {
     use crate::route::tests::Live;
 
     #[test]
-    fn mcp_servers_shows_empty_state_and_opens_add_dialog() {
+    fn mcp_servers_shows_empty_state_and_opens_and_closes_add_dialog() {
         let mut page = Live::page(crate::empty_snapshot(), || rsx! { McpServers {} });
         let html = page.html();
         assert!(html.contains("No MCP servers configured"), "{html}");
-        assert!(!html.contains("<dialog"), "{html}");
+        assert!(!html.contains("Server executable"), "{html}");
         page.click("fc-btn--secondary fc-btn--sm");
         let html = page.html();
         assert!(html.contains("Add an MCP server"), "{html}");
         assert!(html.contains("Server executable"), "{html}");
+        page.click_named("Close add MCP server");
+        let html = page.html();
+        assert!(!html.contains("Server executable"), "{html}");
+        assert!(html.contains("Add an MCP server</h2>"), "{html}");
     }
 }

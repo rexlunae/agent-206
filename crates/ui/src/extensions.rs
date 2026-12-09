@@ -72,13 +72,6 @@ pub(crate) fn Extensions() -> Element {
 
     let plugins = use_snapshot(|snapshot| snapshot.plugins.clone());
     let proposals = use_snapshot(|snapshot| snapshot.extension_proposals.clone());
-    let projects = use_snapshot(|snapshot| {
-        snapshot
-            .projects
-            .iter()
-            .map(|p| (p.id, p.name.clone()))
-            .collect::<Vec<_>>()
-    });
     let mcp_count = use_snapshot(|snapshot| snapshot.settings.mcp_servers.len());
 
     let plugin_list = plugins.read();
@@ -136,57 +129,89 @@ pub(crate) fn Extensions() -> Element {
                 Stack { gap: StackGap::S4, crate::mcp::McpServers {} }
             }
         }
-        if installing() {
-            InstallExtensionDialog { onclose: move |_| installing.set(false) }
-        }
-        if let Some(target) = open() {
-            {
-                let target_for_project = target.clone();
-                let target_for_press = target.clone();
-                rsx! { Dialog {
-                    open: true,
-                    onclose: move |_| close_panel(),
-                    title: rsx! { "{target.title}" },
-                    size: DialogSize::Lg,
-                    scrollable: true,
-                    close_label: name!("Close extension panel"),
-                    footer: rsx! {
-                        Button { variant: ButtonVariant::Secondary, onclick: move |_| close_panel(), "Close" }
-                    },
-                    Stack { gap: StackGap::S3,
-                        Field {
-                            label: rsx! { "Project" },
-                            hint: rsx! { "Choose which project this panel inspects." },
-                            NativeSelect {
-                                value: project(),
-                                onchange: move |value: String| {
-                                    project.set(value.clone());
-                                    show(target_for_project.clone(), value, None);
-                                },
-                                option { value: "", "No project" }
-                                for (id, name) in projects.read().iter() {
-                                    option { key: "{id}", value: "{id}", "{name}" }
-                                }
+        // Dialogs stay mounted while closed so the platform closes them and
+        // restores focus to the control that opened them; closed, their bodies
+        // hold nothing and read nothing.
+        InstallExtensionDialog { open: installing(), onclose: move |_| installing.set(false) }
+        {
+            let active_panel = open();
+            let panel_open = active_panel.is_some();
+            let panel_title = active_panel
+                .as_ref()
+                .map_or_else(|| "Extension panel".to_owned(), |target| target.title.clone());
+            rsx! { Dialog {
+                open: panel_open,
+                onclose: move |_| close_panel(),
+                title: rsx! { "{panel_title}" },
+                size: DialogSize::Lg,
+                scrollable: true,
+                close_label: name!("Close extension panel"),
+                footer: panel_open.then(|| rsx! {
+                    Button { variant: ButtonVariant::Secondary, onclick: move |_| close_panel(), "Close" }
+                }),
+                if let Some(target) = active_panel {
+                    ExtensionPanelBody {
+                        project: project(),
+                        failure: failure(),
+                        view: view(),
+                        onproject: {
+                            let target = target.clone();
+                            move |value: String| {
+                                project.set(value.clone());
+                                show(target.clone(), value, None);
                             }
-                        }
-                        if let Some(report) = failure() {
-                            ErrorNotice { report, title: "Extension failed".to_string() }
-                        } else if let Some(panel) = view() {
-                            Nodes {
-                                nodes: panel.nodes,
-                                onpress: move |element| show(target_for_press.clone(), project(), Some(UiEvent { element })),
-                            }
-                        } else {
-                            Cluster { gap: ClusterGap::S2,
-                                Spinner { size: SpinnerSize::Sm, label: SpinnerLabel::Decorative }
-                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Loading panel…" }
-                            }
-                        }
+                        },
+                        onpress: move |element| show(target.clone(), project(), Some(UiEvent { element })),
                     }
-                } }
-            }
+                }
+            } }
         }
     } }
+}
+
+/// Body of the extension panel dialog, mounted only while a panel is open so a
+/// closed dialog reads nothing from the snapshot.
+#[component]
+fn ExtensionPanelBody(
+    project: String,
+    failure: Option<ErrorReport>,
+    view: Option<View>,
+    onproject: EventHandler<String>,
+    onpress: EventHandler<String>,
+) -> Element {
+    let projects = use_snapshot(|snapshot| {
+        snapshot
+            .projects
+            .iter()
+            .map(|p| (p.id, p.name.clone()))
+            .collect::<Vec<_>>()
+    });
+    rsx! {
+        Stack { gap: StackGap::S3,
+            Field {
+                label: rsx! { "Project" },
+                hint: rsx! { "Choose which project this panel inspects." },
+                NativeSelect {
+                    value: project,
+                    onchange: move |value: String| onproject.call(value),
+                    option { value: "", "No project" }
+                    for (id, name) in projects.read().iter() {
+                        option { key: "{id}", value: "{id}", "{name}" }
+                    }
+                }
+            }
+            if let Some(report) = failure {
+                ErrorNotice { report, title: "Extension failed".to_string() }
+            } else if let Some(panel) = view {
+                Nodes { nodes: panel.nodes, onpress }
+            } else {
+                Cluster { gap: ClusterGap::S2,
+                    Spinner { size: SpinnerSize::Sm, label: SpinnerLabel::Decorative }
+                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Loading panel…" }
+                }
+            }
+        }
+    }
 }
 
 /// Packages agents prepared; nothing when there are none.
@@ -459,9 +484,13 @@ mod tests {
         ] {
             assert!(html.contains(expected), "{expected} missing: {html}");
         }
-        // Install form stays in a dialog until requested.
-        assert!(!html.contains("<dialog"), "{html}");
+        // Install and panel dialogs stay mounted while closed for focus
+        // restoration, but hold no body content until opened.
         assert!(!html.contains("Choose its plugin.toml"), "{html}");
+        assert!(
+            !html.contains("Choose which project this panel inspects."),
+            "{html}"
+        );
     }
 
     #[test]
@@ -472,11 +501,13 @@ mod tests {
         // Open Install extension dialog from header button.
         page.click("fc-btn--primary fc-btn--sm");
         let html = page.html();
-        assert!(html.contains("Install an extension"), "{html}");
         assert!(html.contains("Choose its plugin.toml"), "{html}");
-        // Close Install dialog.
-        page.click_named("Close");
-        assert!(!page.html().contains("Install an extension"));
+        // Close Install dialog; the dialog stays mounted so the platform
+        // closes it and restores focus to its opener.
+        page.click_named("Close install extension");
+        let html = page.html();
+        assert!(!html.contains("Choose its plugin.toml"), "{html}");
+        assert!(html.contains("Install an extension</h2>"), "{html}");
         // Open panel dialog and verify project selector is inside it.
         page.click("fc-btn--secondary fc-btn--sm");
         let html = page.html();
@@ -486,11 +517,12 @@ mod tests {
             "{html}"
         );
         page.click_named("Close extension panel");
+        let html = page.html();
         assert!(
-            !page
-                .html()
-                .contains("Choose which project this panel inspects.")
+            !html.contains("Choose which project this panel inspects."),
+            "{html}"
         );
+        assert!(html.contains("Extension panel</h2>"), "{html}");
         // Switch to MCP servers and Skills tabs cleanly.
         page.click_id("mcp");
         let html = page.html();

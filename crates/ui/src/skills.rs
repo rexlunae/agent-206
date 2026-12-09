@@ -9,18 +9,21 @@ struct Review {
     generation: u64,
     selected: Option<String>,
     text: Option<SkillText>,
+    failure: Option<ErrorReport>,
 }
 impl Review {
     fn open(&mut self, name: String) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.selected = Some(name);
         self.text = None;
+        self.failure = None;
         self.generation
     }
     fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.selected = None;
         self.text = None;
+        self.failure = None;
     }
     fn current(&self, generation: u64) -> bool {
         self.selected.is_some() && self.generation == generation
@@ -28,7 +31,28 @@ impl Review {
     fn receive(&mut self, generation: u64, text: SkillText) {
         if self.current(generation) && self.selected.as_deref() == Some(&text.name) {
             self.text = Some(text);
+            self.failure = None;
         }
+    }
+    fn fail_approval(
+        &mut self,
+        generation: u64,
+        name: &str,
+        digest: Option<&str>,
+        report: ErrorReport,
+    ) {
+        if self.current(generation)
+            && self.selected.as_deref() == Some(name)
+            && self
+                .text
+                .as_ref()
+                .is_some_and(|text| Some(text.digest.as_str()) == digest)
+        {
+            self.failure = Some(report);
+        }
+    }
+    fn dismiss_failure(&mut self) {
+        self.failure = None;
     }
     fn toggled(&mut self, name: &str, enabled: bool, digest: Option<&str>) {
         if self.selected.as_deref() == Some(name)
@@ -132,15 +156,32 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
         reload();
     }));
     // Enabling pins the digest of the text shown in the review dialog, so an
-    // edit made after the review is never approved by this click.
-    let toggle = move |name: String, enabled: bool, digest: Option<String>| {
+    // edit made after the review is never approved by this click. Approval
+    // rejections stay inside the open review dialog so they are never hidden
+    // behind the modal; disable failures stay in the section notice.
+    let mut toggle = move |name: String, enabled: bool, digest: Option<String>| {
+        let generation = if enabled {
+            let mut active = review.write();
+            active.dismiss_failure();
+            Some(active.generation)
+        } else {
+            None
+        };
         spawn(async move {
             match call(folder.peek().set(name.clone(), enabled, digest.clone())).await {
                 Ok(_) => {
                     review.write().toggled(&name, enabled, digest.as_deref());
                     reload();
                 }
-                Err(report) => failure.set(Some(report)),
+                Err(report) => {
+                    if let Some(generation) = generation {
+                        review
+                            .write()
+                            .fail_approval(generation, &name, digest.as_deref(), report);
+                    } else {
+                        failure.set(Some(report));
+                    }
+                }
             }
         });
     };
@@ -178,6 +219,7 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
     };
     let selected_review = review.read().selected.clone();
     let reviewed_text = review.read().text.clone();
+    let review_failure = review.read().failure.clone();
     rsx! {
         PageSection {
             title,
@@ -272,27 +314,70 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
                 }
             }
         }
-        if let Some(selected_name) = selected_review {
-            Dialog {
-                open: true,
-                onclose: move |_| review.write().close(),
-                title: rsx! { "{selected_name}" },
-                description: rsx! { "Package snapshot for this review" },
-                size: DialogSize::Lg,
-                scrollable: true,
-                close_label: name!("Close skill review"),
-                footer: rsx! {
-                    Button { variant: ButtonVariant::Ghost, onclick: move |_| review.write().close(), "Close" }
-                    if let Some(reviewed) = reviewed_text.clone() {
-                        Button {
-                            variant: ButtonVariant::Primary,
-                            onclick: move |_| toggle(reviewed.name.clone(), true, Some(reviewed.digest.clone())),
-                            "Approve this package and enable"
+        // Keep the dialog mounted while closed so the platform closes it and
+        // restores focus to the Review button that opened it.
+        SkillReviewDialog {
+            selected_name: selected_review.clone(),
+            reviewed: reviewed_text,
+            failure: review_failure,
+            onclose: move |_| review.write().close(),
+            onreload: move |_| {
+                if let Some(name) = selected_review.clone() {
+                    open(name);
+                }
+            },
+            onapprove: move |(name, digest)| toggle(name, true, Some(digest)),
+            ondismiss_failure: move |_| review.write().dismiss_failure(),
+        }
+    }
+}
+
+#[component]
+fn SkillReviewDialog(
+    selected_name: Option<String>,
+    reviewed: Option<SkillText>,
+    failure: Option<ErrorReport>,
+    onclose: EventHandler<()>,
+    onreload: EventHandler<()>,
+    onapprove: EventHandler<(String, String)>,
+    ondismiss_failure: EventHandler<()>,
+) -> Element {
+    let open = selected_name.is_some();
+    let title = selected_name.unwrap_or_else(|| "Skill review".to_owned());
+    let has_failure = failure.is_some();
+    rsx! {
+        Dialog {
+            open,
+            onclose,
+            title: rsx! { "{title}" },
+            description: open.then(|| rsx! { "Package snapshot for this review" }),
+            size: DialogSize::Lg,
+            scrollable: true,
+            close_label: name!("Close skill review"),
+            footer: open.then(|| rsx! {
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Close" }
+                if has_failure {
+                    Button { variant: ButtonVariant::Secondary, onclick: move |_| onreload.call(()),
+                        Icon { name: IconName::Refresh, size: IconSize::Sm } "Reload review" }
+                }
+                if let Some(reviewed) = reviewed.clone() {
+                    Button {
+                        variant: ButtonVariant::Primary,
+                        onclick: move |_| onapprove.call((reviewed.name.clone(), reviewed.digest.clone())),
+                        "Approve this package and enable"
+                    }
+                }
+            }),
+            if open {
+                Stack { gap: StackGap::S3,
+                    if let Some(report) = failure {
+                        ErrorNotice {
+                            report,
+                            title: "Could not approve skill".to_string(),
+                            dismiss: ondismiss_failure,
                         }
                     }
-                },
-                Stack { gap: StackGap::S3,
-                    if let Some(reviewed) = reviewed_text {
+                    if let Some(reviewed) = reviewed {
                         AuditFindings { report: reviewed.audit.clone() }
                         Disclosure { boxed: true, summary: rsx! { "SKILL.md" }, open: true,
                             pre { class: "a206-message-text", "{reviewed.text}" }
@@ -421,5 +506,72 @@ mod tests {
                 digest: None,
             }
         );
+    }
+
+    #[test]
+    fn approval_failure_attaches_only_to_matching_active_review() {
+        let mut review = Review::default();
+        let first = review.open("notes".into());
+        review.receive(first, text("notes", "digest-1"));
+        let report = ErrorReport::new(
+            a206_core::ErrorKind::Conflict,
+            "Skill changed since you opened this review",
+        );
+        // Wrong digest or generation is ignored.
+        review.fail_approval(first, "notes", Some("stale"), report.clone());
+        assert!(review.failure.is_none());
+        review.fail_approval(first + 1, "notes", Some("digest-1"), report.clone());
+        assert!(review.failure.is_none());
+        // Matching generation, name and digest records the structured error.
+        review.fail_approval(first, "notes", Some("digest-1"), report.clone());
+        assert_eq!(review.failure, Some(report.clone()));
+        // Dismissing clears it; opening a fresh review also clears it.
+        review.dismiss_failure();
+        assert!(review.failure.is_none());
+        review.fail_approval(first, "notes", Some("digest-1"), report.clone());
+        let second = review.open("notes".into());
+        assert!(review.failure.is_none());
+        // Late failure from the first review cannot bleed into the second.
+        review.receive(second, text("notes", "digest-2"));
+        review.fail_approval(first, "notes", Some("digest-1"), report);
+        assert!(review.failure.is_none());
+    }
+
+    #[test]
+    fn rejected_approval_renders_structured_error_inside_review_dialog() {
+        let report = ErrorReport::new(
+            a206_core::ErrorKind::Conflict,
+            "Skill files changed on disk before approval",
+        )
+        .caused_by(ErrorReport::new(
+            a206_core::ErrorKind::Conflict,
+            "Expected digest digest-1",
+        ));
+        let html = crate::route::tests::render_page(crate::empty_snapshot(), move || {
+            rsx! {
+                SkillReviewDialog {
+                    selected_name: Some("notes".to_owned()),
+                    reviewed: Some(text("notes", "digest-1")),
+                    failure: Some(report.clone()),
+                    onclose: |_| {},
+                    onreload: |_| {},
+                    onapprove: |_| {},
+                    ondismiss_failure: |_| {},
+                }
+            }
+        });
+        let dialog = html
+            .split("<dialog")
+            .nth(1)
+            .and_then(|rest| rest.split("</dialog>").next())
+            .expect("review dialog renders");
+        for expected in [
+            "Could not approve skill",
+            "Skill files changed on disk before approval",
+            "Expected digest digest-1",
+            "Reload review",
+        ] {
+            assert!(dialog.contains(expected), "{expected} missing in {dialog}");
+        }
     }
 }
