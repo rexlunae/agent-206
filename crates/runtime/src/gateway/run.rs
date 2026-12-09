@@ -915,9 +915,10 @@ impl Gateway {
                 }
             },
         };
-        // An approval withdrawn, or project access lost, while the scan ran
-        // leaves the section out of this round; the next round scans again.
-        if self.skill_sources(id)? != sources {
+        // An approval withdrawn, project access lost or the Skills extension
+        // turned off while the scan ran leaves the section out of this
+        // round; the next round scans again.
+        if self.skill_sources(id)? != sources || !self.skills_extension_enabled()? {
             return Ok(Some(String::new()));
         }
         let offered: Vec<_> = agent
