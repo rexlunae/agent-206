@@ -160,12 +160,19 @@ An agent's definition may list skills by their model-facing name
 (`project:NAME` for a project skill). Each run of the agent's conversation adds
 an "Offered skills" section after the project instructions with the
 `<available_skills>` entries of those skills, in the listed order, that the user
-approved, that are unchanged, and that the conversation may read. A listed skill
-that is missing, unapproved or changed is left out; an unreadable skills folder
-leaves the section out and is logged rather than failing the run. The list is
-the one the definition had when the conversation started (AGT-006). The section
-only names the skills: the model still loads one with `skill_info`, under the
-same checks.
+approved, that are unchanged, and that the conversation may read. The section is
+built again for every model request, so withdrawing an approval drops the skill
+from the next request. A listed skill that is missing, unapproved or changed is
+left out. The folders are read like a skill tool call, under the same time limit
+and bound on outstanding reads, and a cancelled run stops waiting for them; a
+folder that cannot be read in time leaves the section out and is logged rather
+than failing the run. The list is the one the definition had when the
+conversation started (AGT-006); conversations started before agents recorded it
+offer none. The section carries each skill's name and description, with
+credentials removed as from skill tool results, so approving a skill an agent
+lists lets its description reach the agent's model provider without a
+`skill_list` call; the instructions and files are only read through
+`skill_info`, under the same checks.
 
 The gateway methods `skill_index`, `skill_offers`, `skill_instructions` and
 `skill_file` share the same checks. Failures are typed: `Disabled` and `Changed`

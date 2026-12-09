@@ -3860,7 +3860,14 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     // not exist.
     let (listed, unlisted) = (nonce(), nonce());
     let (description, other_description) = (nonce(), nonce());
-    for (name, about) in [(&listed, &description), (&unlisted, &other_description)] {
+    // A credential in a description is removed, as from skill tool results.
+    let key = format!(
+        "sk-ant-{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let described = format!("{description} {key}");
+    for (name, about) in [(&listed, &described), (&unlisted, &other_description)] {
         let dir = rig._state.path().join("skills").join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -3966,6 +3973,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
         .unwrap_or_else(|| panic!("{system}"))..];
     assert!(section.contains(&format!("name=\"{listed}\"")), "{section}");
     assert!(section.contains(&description), "{section}");
+    assert!(!section.contains(&key), "{section}");
     // Only what it lists, and only what the user approved.
     assert!(!section.contains(&unlisted) && !section.contains(&other_description));
     assert!(!section.contains(&missing));
