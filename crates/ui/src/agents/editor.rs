@@ -584,7 +584,7 @@ mod typing_tests {
     /// The agent being edited, with every text field filled in.
     fn rae() -> Agent {
         let mut rae = crate::agents::tests::agent("rae", "Rae Lindqvist");
-        rae.definition.avatar = Some("🦊".into());
+        rae.definition.avatar = Some("🦊RL".into());
         rae.definition.personality = Some("Calm and exact.".into());
         rae
     }
@@ -639,7 +639,7 @@ mod typing_tests {
 
     #[test]
     fn fast_typing_in_the_middle_of_the_avatar_keeps_every_key_and_the_caret() {
-        types_into(Part::Who, "🦊", 1, "ok");
+        types_into(Part::Who, "🦊RL", 2, "ab");
     }
 
     #[test]
