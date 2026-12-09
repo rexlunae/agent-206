@@ -24,7 +24,8 @@ fn main() {
     let version = env!("CARGO_PKG_VERSION");
     let build = match git(&manifest_dir, &["rev-parse", "--short=12", "HEAD"]) {
         Some(commit) => {
-            let status = git(&manifest_dir, &["status", "--porcelain"]).unwrap_or_default();
+            let status =
+                git(&manifest_dir, &["status", "--porcelain", "-uall"]).unwrap_or_default();
             if status.is_empty() {
                 format!("{version}+{commit}")
             } else {

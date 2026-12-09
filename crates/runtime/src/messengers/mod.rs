@@ -883,6 +883,11 @@ async fn session<H: Host>(
             if current != account {
                 if current.id != account.id {
                     tracing::info!("the messenger credential now names another account");
+                    // Drop any buffered events and cursor from the previous account
+                    // so its offset is never saved onto the replacement account.
+                    pending.clear();
+                    pending_complete = false;
+                    pending_next = None;
                 }
                 host.update(&config.name, |s| s.account = current.name.clone());
                 account = current;
