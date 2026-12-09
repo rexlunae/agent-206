@@ -282,31 +282,70 @@ impl Gateway {
         change: TicketChange,
     ) -> Result<TicketView> {
         let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
-        if reopening {
-            let unconfirmed = {
+        // Held until the reopen is written: no lend, close cleanup or other
+        // reopen runs for the ticket meanwhile.
+        let _reopen = if reopening {
+            let (guard, lends) = self.begin_reopen(id)?;
+            let (closed, unconfirmed) = {
                 let store = self.lock()?;
-                let ticket = stored(&store, id)?.ticket;
-                !ticket.status.is_open() && !store.ticket_closure_confirmed(id)?
+                let closed = !stored(&store, id)?.ticket.status.is_open();
+                (closed, closed && !store.ticket_closure_confirmed(id)?)
             };
-            if unconfirmed {
-                // Ending them when it closed failed: a lease lent before
-                // it closed must not come back with it, so they end first,
-                // and the ticket stays closed if they cannot.
-                self.try_end_ticket_leases(id).await?;
-            }
-        }
-        let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
-        if let Some(closure) = closed {
-            // The change is saved, so a failure is logged rather than
-            // returned: the gateway never names a closed ticket on a
-            // credential use, so its leases cannot be spent; they end at
-            // their own time limit, or before the ticket reopens.
-            match self.try_end_ticket_leases(id).await {
-                Ok(()) => self.lock()?.confirm_ticket_closure(id, closure)?,
-                Err(error) => {
-                    crate::error::handle("end_ticket_leases", &error);
+            // Only a closed ticket reopens; an open one keeps its leases
+            // and is refused when the change is written.
+            if unconfirmed || (closed && lends.uncertain) {
+                // Ending them when it closed failed, or a lend may have
+                // made a lease the gateway never heard of: a lease lent
+                // before it closed must not come back with it, so they end
+                // first, and the ticket stays closed if they cannot. The
+                // guard goes with the broker call, so a dropped request
+                // keeps the ticket counted until the broker answered.
+                let this = self.clone();
+                let (guard, ended) = tokio::spawn(async move {
+                    let ended = this.try_end_ticket_leases(id).await;
+                    (guard, ended)
+                })
+                .await?;
+                ended?;
+                if lends.uncertain {
+                    self.lends_settled(id)?;
                 }
+                Some(guard)
+            } else {
+                Some(guard)
             }
+        } else {
+            None
+        };
+        let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
+        if let Some((closure, cleaning)) = closed {
+            // The cleanup runs in its own task holding the count, so a
+            // dropped request leaves the ticket counted as cleaning until
+            // the broker answered; awaited here, detached only when this
+            // future is dropped.
+            let this = self.clone();
+            tokio::spawn(async move {
+                let _cleaning = cleaning;
+                // A lend in flight when it closed may make its lease after
+                // the broker ends the ticket's leases, so that closure is
+                // left unconfirmed: a reopen ends the leases again first.
+                // Lends starting after the write see the ticket closed.
+                let lends = this.lending_for(id)?;
+                let lending = lends.running || lends.uncertain;
+                // The change is saved, so a failure is logged rather than
+                // returned: the gateway never names a closed ticket on a
+                // credential use, so its leases cannot be spent; they end
+                // at their own time limit, or before the ticket reopens.
+                match this.try_end_ticket_leases(id).await {
+                    Ok(()) if !lending => this.lock()?.confirm_ticket_closure(id, closure)?,
+                    Ok(()) => {}
+                    Err(error) => {
+                        crate::error::handle("end_ticket_leases", &error);
+                    }
+                }
+                Ok::<_, GatewayError>(())
+            })
+            .await??;
         }
         Ok(view)
     }
@@ -329,7 +368,7 @@ impl Gateway {
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
-    ) -> Result<(TicketView, Option<Id>)> {
+    ) -> Result<(TicketView, Option<(Id, super::lending::CleanupGuard)>)> {
         let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -467,6 +506,11 @@ impl Gateway {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
         store.persist_tickets(&writes)?;
+        // Counted before the state lock is released, so a reopen or lend
+        // after this write waits for the cleanup that follows it.
+        let closure = closure
+            .map(|closure| Ok::<_, GatewayError>((closure, self.begin_close_cleanup(id)?)))
+            .transpose()?;
         Ok((view(&store, next)?, closure))
     }
 }

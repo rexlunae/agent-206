@@ -57,6 +57,9 @@ pub enum Capability {
     Download,
     Browser,
     UseSecret,
+    /// Lend, revoke and (later) create and change vault credentials
+    /// (AUTH-090). Held by managers, never by specialists such as coders.
+    ManageCredentials,
     SpawnAgent,
     ReadHarness,
 }
@@ -73,6 +76,7 @@ impl Capability {
             | Self::Download
             | Self::Browser
             | Self::UseSecret
+            | Self::ManageCredentials
             | Self::SpawnAgent => true,
             Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
         }
@@ -91,6 +95,7 @@ impl Capability {
             Self::Download => "Download files",
             Self::Browser => "Use the browser",
             Self::UseSecret => "Use vault credentials",
+            Self::ManageCredentials => "Lend and manage vault credentials",
             Self::SpawnAgent => "Start subagents",
             Self::ReadHarness => "Read harness state",
         }

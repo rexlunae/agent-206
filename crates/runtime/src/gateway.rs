@@ -28,10 +28,12 @@ pub(crate) use mcp_servers::McpClient;
 pub use mcp_servers::{McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
+mod lending;
 mod plans;
 mod pushes;
 mod schedules;
 mod statuses;
+pub use lending::{LendTerms, Lending};
 pub use plans::Plans;
 pub use pushes::Pushes;
 mod imports;
@@ -473,6 +475,9 @@ pub struct Gateway {
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
+    /// Lends whose outcome is not known yet, by ticket: while any is, a
+    /// closure of that ticket cannot be confirmed and it cannot reopen.
+    lends: lending::InFlight,
 }
 /// The broker pairing this gateway holds, with the connection that anchors it.
 struct Paired {
@@ -706,6 +711,7 @@ impl Gateway {
             jobs_changed: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
+            lends: Arc::default(),
         };
         // Schedule tools; each conversation still denies them until the user
         // permits them, and each new job waits for the user's approval.
@@ -735,6 +741,12 @@ impl Gateway {
         // the user permits it.
         let status_tools = Arc::new(crate::status_tool::StatusHost::new(gateway.statuses()));
         Arc::make_mut(&mut gateway.tool_hosts).push(status_tools);
+        // Credential lending, offered only to managers' conversations while
+        // the user has a vault; each call asks until the user permits it.
+        let credential_tools = Arc::new(crate::credential_tool::CredentialHost::new(
+            gateway.lending(),
+        ));
+        Arc::make_mut(&mut gateway.tool_hosts).push(credential_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();
