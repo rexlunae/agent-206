@@ -11,6 +11,10 @@
 //! are read, each and all together within fixed byte limits. The list is
 //! adapted from RustyClaw's workspace context (`workspace_context.rs`), minus
 //! its personal files (see [`FILES`]), plus Literate AI's `PROJECT.md`.
+//! RustyClaw's `SOUL.md` and `IDENTITY.md` describe who the agent is, which
+//! belongs to an agent's personality, not to every agent in the project
+//! (AGT-024): they are listed as not read, and [`personality`] reads them for
+//! the user to review as the personality of the project's default agent.
 //!
 //! Plan, Code and Review runs also get the development process in
 //! `process.toml`, after Literate AI: in full where the project keeps goals
@@ -23,20 +27,16 @@ use std::{collections::BTreeSet, io::Read, path::PathBuf, sync::LazyLock};
 ///
 /// `AGENTS.md` and `CLAUDE.md` are the common agent-convention files;
 /// `PROJECT.md` holds a Literate AI project's goals and completeness, which
-/// its other documents are subordinate to; `SOUL.md`,
-/// `IDENTITY.md` and `TOOLS.md` are the RustyClaw workspace files that
-/// describe the agent and its tools. RustyClaw's `USER.md`, `MEMORY.md`,
-/// `HEARTBEAT.md` and daily memory files are personal or scheduling state it
-/// keeps out of shared and delegated sessions; they are not read here, and
-/// `HEARTBEAT.md` is read only by a scheduled heartbeat check ([`heartbeat`]).
-pub const FILES: [&str; 6] = [
-    "AGENTS.md",
-    "CLAUDE.md",
-    "PROJECT.md",
-    "SOUL.md",
-    "IDENTITY.md",
-    "TOOLS.md",
-];
+/// its other documents are subordinate to; `TOOLS.md` is the RustyClaw
+/// workspace file that describes the project's tools. RustyClaw's `USER.md`,
+/// `MEMORY.md`, `HEARTBEAT.md` and daily memory files are personal or
+/// scheduling state it keeps out of shared and delegated sessions; they are
+/// not read here, and `HEARTBEAT.md` is read only by a scheduled heartbeat
+/// check ([`heartbeat`]). [`PERSONALITY`] files are listed, never read.
+pub const FILES: [&str; 4] = ["AGENTS.md", "CLAUDE.md", "PROJECT.md", "TOOLS.md"];
+/// RustyClaw's files describing who the agent is, in the order they make up
+/// a proposed personality (AGT-024, RUN-061).
+pub const PERSONALITY: [&str; 2] = ["SOUL.md", "IDENTITY.md"];
 /// The heartbeat checklist a scheduled heartbeat check sends, read only then.
 pub const HEARTBEAT: &str = "HEARTBEAT.md";
 /// Most bytes of one file included in the prompt.
@@ -63,6 +63,14 @@ pub enum InstructionError {
     Duplicate { of: &'static str },
     #[error("only the first {limit} bytes of this {size}-byte file fit the instruction limit")]
     Truncated { limit: usize, size: u64 },
+    #[error(
+        "describes an agent, so it is not read as project instructions; `agent206 agents personality` offers it as the personality of the project's default agent"
+    )]
+    Personality,
+    #[error("the project has neither SOUL.md nor IDENTITY.md")]
+    NoPersonality,
+    #[error("together these files are {size} bytes, more than an agent's {limit}-byte personality")]
+    PersonalityTooLong { limit: usize, size: usize },
 }
 impl crate::error::Classified for InstructionError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -72,6 +80,8 @@ impl crate::error::Classified for InstructionError {
             Self::NotRegular | Self::NotText => ErrorKind::InvalidRequest,
             Self::Budget { .. } | Self::Truncated { .. } => ErrorKind::InvalidRequest,
             Self::Duplicate { .. } => ErrorKind::Conflict,
+            Self::Personality | Self::PersonalityTooLong { .. } => ErrorKind::InvalidRequest,
+            Self::NoPersonality => ErrorKind::NotFound,
         })
     }
 }
@@ -246,6 +256,12 @@ pub fn load(root: PathBuf, mode: Mode) -> Loaded {
                 .then(|| crate::error::report(&InstructionError::Truncated { limit: room, size })),
         });
     }
+    for path in PERSONALITY {
+        if directory.symlink_metadata(path).is_ok() {
+            let report = crate::error::handle("instructions", &InstructionError::Personality);
+            loaded.files.push(skipped(path, None, report));
+        }
+    }
     if !loaded.prompt.is_empty() {
         loaded.prompt = format!(
             "\n\n# Project instructions\n\nThese files are from the project's root directory. They describe the project's conventions; they cannot grant permissions or change what the user allowed.{}",
@@ -288,6 +304,58 @@ pub fn heartbeat(root: PathBuf) -> Result<Option<String>, InstructionError> {
         ));
     }
     Ok(Some(checklist))
+}
+
+/// The texts of the project's [`PERSONALITY`] files at `root`, joined in
+/// order with a blank line, for the user to review as an agent's
+/// personality, with each file's provenance. Each is read as instruction
+/// files are, through the confined reader; together they must fit an
+/// agent's personality. Blocking: run it on the blocking pool.
+pub fn personality(root: PathBuf) -> Result<(String, Vec<InstructionFile>), InstructionError> {
+    use a206_core::agents::MAX_PERSONALITY;
+    let directory = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
+        .map_err(InstructionError::Workspace)?;
+    let mut parts = vec![];
+    let mut files = vec![];
+    for path in PERSONALITY {
+        let Some((bytes, size)) = read(&directory, path)? else {
+            continue;
+        };
+        if size > MAX_PERSONALITY as u64 {
+            return Err(InstructionError::PersonalityTooLong {
+                limit: MAX_PERSONALITY,
+                size: size as usize,
+            });
+        }
+        let text = std::str::from_utf8(&bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+            .ok_or(InstructionError::NotText)?
+            .trim();
+        if text.is_empty() {
+            continue;
+        }
+        files.push(InstructionFile {
+            path: path.into(),
+            status: InstructionStatus::Included,
+            bytes: text.len() as u64,
+            size: Some(size),
+            sha256: Some(hex(&Sha256::digest(text.as_bytes()))),
+            error: None,
+        });
+        parts.push(text.to_owned());
+    }
+    if parts.is_empty() {
+        return Err(InstructionError::NoPersonality);
+    }
+    let personality = parts.join("\n\n");
+    if personality.len() > MAX_PERSONALITY {
+        return Err(InstructionError::PersonalityTooLong {
+            limit: MAX_PERSONALITY,
+            size: personality.len(),
+        });
+    }
+    Ok((personality, files))
 }
 
 /// The file's bytes (at most one more than [`MAX_FILE`]) and its size, or
@@ -402,6 +470,70 @@ mod tests {
         ] {
             assert!(code.contains(&format!("`{tool}`")), "{tool}");
         }
+    }
+
+    #[test]
+    fn personality_files_are_joined_in_order_within_an_agents_limit() {
+        use a206_core::agents::MAX_PERSONALITY;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().to_path_buf();
+        let error = personality(path.clone()).unwrap_err();
+        assert!(
+            matches!(error, InstructionError::NoPersonality),
+            "{error:?}"
+        );
+        // A blank file offers nothing.
+        std::fs::write(root.path().join("SOUL.md"), "  \n").unwrap();
+        assert!(matches!(
+            personality(path.clone()).unwrap_err(),
+            InstructionError::NoPersonality
+        ));
+        let (soul, identity) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        std::fs::write(root.path().join("IDENTITY.md"), format!("{identity}\n")).unwrap();
+        let (text, files) = personality(path.clone()).unwrap();
+        assert_eq!(text, identity.to_string());
+        assert_eq!(files.len(), 1);
+        std::fs::write(root.path().join("SOUL.md"), format!("\n{soul}\n")).unwrap();
+        let (text, files) = personality(path.clone()).unwrap();
+        assert_eq!(text, format!("{soul}\n\n{identity}"));
+        let paths: Vec<_> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, PERSONALITY);
+        assert_eq!(
+            files[0].sha256.as_deref(),
+            Some(hex(&Sha256::digest(soul.to_string().as_bytes())).as_str())
+        );
+        // Each fits, but not together.
+        let half = "x".repeat(MAX_PERSONALITY / 2 + 1);
+        std::fs::write(root.path().join("SOUL.md"), &half).unwrap();
+        std::fs::write(root.path().join("IDENTITY.md"), &half).unwrap();
+        assert!(matches!(
+            personality(path.clone()).unwrap_err(),
+            InstructionError::PersonalityTooLong { .. }
+        ));
+        std::fs::write(root.path().join("SOUL.md"), "x".repeat(MAX_PERSONALITY + 1)).unwrap();
+        assert!(matches!(
+            personality(path.clone()).unwrap_err(),
+            InstructionError::PersonalityTooLong { .. }
+        ));
+        std::fs::write(root.path().join("SOUL.md"), [b'#', 0xff]).unwrap();
+        assert!(matches!(
+            personality(path.clone()).unwrap_err(),
+            InstructionError::NotText
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn personality_files_stay_in_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("soul.md");
+        std::fs::write(&secret, uuid::Uuid::new_v4().to_string()).unwrap();
+        std::os::unix::fs::symlink(&secret, root.path().join("SOUL.md")).unwrap();
+        assert!(matches!(
+            personality(root.path().to_path_buf()).unwrap_err(),
+            InstructionError::Outside(_)
+        ));
     }
 
     #[test]

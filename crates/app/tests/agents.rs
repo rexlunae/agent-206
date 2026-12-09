@@ -193,3 +193,47 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     );
     app.shutdown().await
 }
+
+#[tokio::test]
+async fn a_projects_soul_becomes_its_default_agents_personality_only_when_accepted() -> Result<()> {
+    let mut app = App::start(tempfile::tempdir()?, BTreeMap::new()).await?;
+    let root = tempfile::tempdir()?;
+    let project = format!("soul-{}", uuid::Uuid::new_v4().simple());
+    app.cli(&["project", &project, &root.path().display().to_string()])
+        .await?;
+    let personality = ["agents", "personality", "--project", project.as_str()];
+    // No default agent yet.
+    let output = capture(app.command(&personality)).await?;
+    ensure!(!output.status.success());
+    ensure!(String::from_utf8(output.stderr)?.contains("default agent"));
+
+    let file = "name = \"Helper\"\nrole = \"Helps.\"\nfunction = \"chat\"\n";
+    support::checked(
+        with_input(&app, &["agents", "create", "helper", "--file", "-"], file).await?,
+    )?;
+    app.cli(&["staffing", "set", "helper", "--project", &project])
+        .await?;
+    // No SOUL.md or IDENTITY.md to offer.
+    ensure!(!capture(app.command(&personality)).await?.status.success());
+    let (soul, identity) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    std::fs::write(root.path().join("SOUL.md"), soul.to_string())?;
+    std::fs::write(root.path().join("IDENTITY.md"), identity.to_string())?;
+
+    // Declined, and with stdin closed: nothing changes.
+    for answer in [Some("n\n"), None] {
+        let output = capture_input(app.command(&personality), answer.map(str::as_bytes)).await?;
+        let shown = support::checked(output)?;
+        ensure!(shown.contains(&soul.to_string()) && shown.contains(&identity.to_string()));
+        ensure!(shown.contains("SOUL.md and IDENTITY.md"), "{shown}");
+        let current = app.cli(&["agents", "show", "helper"]).await?;
+        ensure!(!current.contains("personality"), "{current}");
+    }
+    support::checked(with_input(&app, &personality, "y\n").await?)?;
+    let current = app.cli(&["agents", "show", "helper"]).await?;
+    let saved: toml::Table = toml::from_str(&current)?;
+    ensure!(
+        saved["personality"].as_str() == Some(format!("{soul}\n\n{identity}").as_str()),
+        "{current}"
+    );
+    app.shutdown().await
+}

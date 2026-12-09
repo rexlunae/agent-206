@@ -219,6 +219,8 @@ pub enum GatewayError {
     Schedule(#[from] crate::schedule::ScheduleError),
     #[error("HEARTBEAT.md could not be read")]
     Heartbeat(#[source] crate::instructions::InstructionError),
+    #[error("the project's SOUL.md and IDENTITY.md could not be offered as a personality")]
+    Personality(#[source] crate::instructions::InstructionError),
     #[error(transparent)]
     Search(#[from] a206_core::SearchError),
     #[error(transparent)]
@@ -319,6 +321,7 @@ impl crate::error::Classified for GatewayError {
             Self::Programs(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
             Self::Heartbeat(error) => return classify(error),
+            Self::Personality(error) => return classify(error),
             Self::Frame(error) => return classify(error),
             Self::Run(error) => return classify(error),
             Self::Compaction(error) => return classify(error),
@@ -2177,6 +2180,9 @@ impl Gateway {
                 agent,
                 title,
             } => self.start_agent_conversation(project, agent, title),
+            Command::PersonalityProposal { project } => Ok(Reply::PersonalityProposal(Box::new(
+                self.personality_proposal(project).await?,
+            ))),
             Command::SetStaffing { staffing, expected } => self.set_staffing(staffing, expected),
             Command::RemoveStaffing { expected } => self.remove_staffing(expected),
             Command::SaveAgentProfile {

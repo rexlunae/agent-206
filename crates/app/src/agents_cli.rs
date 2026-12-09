@@ -6,7 +6,7 @@
 //! file and, on stderr, its digest; `edit` sends the change guarded by the
 //! digest of the version the user opened, so an agent changed elsewhere in
 //! between is refused with a conflict rather than overwritten.
-use a206_core::{Agent, AgentDraft, Agents, Command, Reply};
+use a206_core::{Agent, AgentDraft, Agents, Command, PersonalityProposal, Reply};
 use a206_runtime::{agents, client::Client};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -52,6 +52,13 @@ pub enum AgentsAction {
         /// not deleted.
         #[arg(long)]
         digest: String,
+    },
+    /// Offer a project's SOUL.md and IDENTITY.md as its default agent's
+    /// personality: print both, and save only if you answer yes.
+    Personality {
+        /// The project's ID or exact name.
+        #[arg(long)]
+        project: String,
     },
     /// Start a conversation with an agent on a project it is staffed on,
     /// and print the conversation's ID.
@@ -133,6 +140,25 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
                 expected_digest: digest,
             })
             .await?),
+        AgentsAction::Personality { project } => {
+            let project = crate::native::project_id(client, &project).await?;
+            let proposal = match client
+                .call(Command::PersonalityProposal { project })
+                .await?
+            {
+                Reply::PersonalityProposal(proposal) => *proposal,
+                Reply::Error(report) => return Err(report.into()),
+                _ => bail!("gateway did not send a personality proposal"),
+            };
+            print!("{}", review(&proposal));
+            if !confirmed()? {
+                eprintln!("nothing was saved");
+                return Ok(());
+            }
+            let mut draft = proposal.agent.definition;
+            draft.personality = Some(proposal.personality);
+            save(client, draft, Some(proposal.agent.digest)).await
+        }
         AgentsAction::Start { id, project, title } => {
             let project = crate::native::project_id(client, &project).await?;
             match client
@@ -259,6 +285,31 @@ fn edited(id: &str, text: &str) -> Result<Option<AgentDraft>> {
             )))
         }
     }
+}
+
+/// What the user reviews before a proposed personality replaces the
+/// agent's current one.
+fn review(proposal: &PersonalityProposal) -> String {
+    let agent = &proposal.agent.definition;
+    let files: Vec<&str> = proposal.files.iter().map(|f| f.path.as_str()).collect();
+    let current = agent.personality.as_deref().unwrap_or("(none)");
+    crate::native::terminal_safe(&format!(
+        "Default agent: {} ({})\n\nCurrent personality:\n{current}\n\nProposed personality, from {}:\n{}\n\n",
+        agent.name,
+        agent.id,
+        files.join(" and "),
+        proposal.personality
+    ))
+}
+
+/// Whether the user answers yes on standard input; a closed input is no.
+fn confirmed() -> Result<bool> {
+    use std::io::Write as _;
+    eprint!("Replace the personality? [y/N] ");
+    std::io::stderr().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 /// `$VISUAL`, then `$EDITOR`, then `vi`.

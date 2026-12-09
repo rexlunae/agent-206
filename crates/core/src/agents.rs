@@ -214,6 +214,19 @@ impl Agents {
     }
 }
 
+/// A project's `SOUL.md` and `IDENTITY.md`, offered as the personality of
+/// its default agent for the user to review (AGT-024). Saving it is an
+/// ordinary agent update guarded by `agent.digest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersonalityProposal {
+    /// The project's default agent, as it is now.
+    pub agent: Agent,
+    /// The files' texts, joined in order.
+    pub personality: String,
+    /// Where the text came from.
+    pub files: Vec<crate::InstructionFile>,
+}
+
 /// The agent a conversation belongs to, as its definition was when the
 /// conversation started (AGT-006): what its prompt says the agent is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

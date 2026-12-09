@@ -299,6 +299,48 @@ impl Gateway {
         Ok(Reply::Thread(Box::new(thread)))
     }
 
+    /// The project's `SOUL.md` and `IDENTITY.md`, read through the confined
+    /// instruction reader, offered as its default agent's personality
+    /// (AGT-024). Nothing is changed: the user saves the proposal, if they
+    /// accept it, as an agent update guarded by the digest returned here.
+    pub(super) async fn personality_proposal(
+        &self,
+        project: Id,
+    ) -> Result<a206_core::PersonalityProposal> {
+        let (root, agent) = {
+            let store = self.lock()?;
+            let root = store
+                .state
+                .projects
+                .iter()
+                .find(|p| p.id == project)
+                .map(|p| std::path::PathBuf::from(&p.root))
+                .ok_or(GatewayError::NotFound("project not found"))?;
+            let agent = store
+                .state
+                .staffing
+                .iter()
+                .find(|s| s.project == project && s.default)
+                .map(|s| s.agent.clone())
+                .ok_or(GatewayError::NotFound(
+                    "this project has no default agent; staff an agent on it first",
+                ))?;
+            (root, agent)
+        };
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let agent =
+            tokio::task::spawn_blocking(move || crate::agents::find(&agents, &agent)).await??;
+        let (personality, files) =
+            tokio::task::spawn_blocking(move || crate::instructions::personality(root))
+                .await?
+                .map_err(GatewayError::Personality)?;
+        Ok(a206_core::PersonalityProposal {
+            agent,
+            personality,
+            files,
+        })
+    }
+
     /// Create or update an agent. An update that would leave a project's
     /// grant above the agent's new ceiling is refused until that staffing is
     /// narrowed; the check and the write happen under the state lock, so no
