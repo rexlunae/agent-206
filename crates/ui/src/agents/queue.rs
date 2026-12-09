@@ -65,8 +65,10 @@ pub(super) fn Queue(agent: String) -> Element {
         },
         if let Some(report) = (queue.failure)() {
             ErrorNotice { report, title: "Queue unavailable".to_string() }
+            Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| queue.reload(), "Try again" } }
         }
         match shown {
+            None if (queue.failure)().is_some() => rsx! {},
             None => rsx! { Text { tone: TextTone::Muted, "Reading the queue…" } },
             Some(q) if is_empty(&q) => rsx! {
                 EmptyState { compact: true, icon: rsx! { Icon { name: IconName::Check } },
