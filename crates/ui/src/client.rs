@@ -124,7 +124,10 @@ pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
     state.gateway_busy.set(Some(action));
     let generation = state.gateway_generation.peek().wrapping_add(1);
     state.gateway_generation.set(generation);
-    spawn(async move {
+    // Detached at root scope so dismissing the Gateway dialog (e.g., via
+    // browser Back/Forward) cannot cancel the lifecycle request before
+    // `gateway_busy` clears and the outcome reaches shell state.
+    dioxus::core::spawn_forever(async move {
         match control(action).await {
             Ok(report) => {
                 state.connected.set(report.phase == GatewayPhase::Running);

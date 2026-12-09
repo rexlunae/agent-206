@@ -262,3 +262,123 @@ async fn a_projects_soul_becomes_its_default_agents_personality_only_when_accept
     );
     app.shutdown().await
 }
+
+#[tokio::test]
+async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> Result<()> {
+    let mut app = App::start(tempfile::tempdir()?, BTreeMap::new()).await?;
+    let root = tempfile::tempdir()?;
+    let project = format!("claw-{}", uuid::Uuid::new_v4().simple());
+    app.cli(&["project", &project, &root.path().display().to_string()])
+        .await?;
+    let file = "name = \"Helper\"\nrole = \"Helps.\"\nfunction = \"chat\"\n";
+    support::checked(
+        with_input(&app, &["agents", "create", "helper", "--file", "-"], file).await?,
+    )?;
+    app.cli(&["staffing", "set", "helper", "--project", &project])
+        .await?;
+    let source = tempfile::tempdir()?;
+    let workspace = source.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    // A custom provider the import would add, so that importing before
+    // the refusal below would show.
+    let provider = format!("claw-{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(
+        source.path().join("config.toml"),
+        format!(
+            "[[custom_providers]]\nid = \"{provider}\"\nbase_url = \"https://models.example.test/v1\"\n"
+        ),
+    )?;
+    let (soul, identity) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    std::fs::write(workspace.join("SOUL.md"), format!("\n{soul}\n"))?;
+    std::fs::write(workspace.join("IDENTITY.md"), identity.to_string())?;
+    let source = source.path().display().to_string();
+
+    // The preview names the files and says they are not instructions.
+    let preview = app.cli(&["import", "rustyclaw", &source]).await?;
+    ensure!(preview.contains("personality from"), "{preview}");
+    ensure!(!preview.contains("workspace instructions"), "{preview}");
+    // Offering it needs --apply.
+    let unapplied = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--personality-project",
+        &project,
+    ];
+    ensure!(!capture(app.command(&unapplied)).await?.status.success());
+    // Nor is it offered with --toml, whose output may be kept in a file.
+    let as_toml = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--apply",
+        "--skip-vault",
+        "--toml",
+        "--personality-project",
+        &project,
+    ];
+    let output = capture(app.command(&as_toml)).await?;
+    ensure!(!output.status.success());
+    ensure!(!String::from_utf8(output.stdout)?.contains(&soul.to_string()));
+    ensure!(!app.root.join("imports").exists());
+
+    // A project with no default agent is refused before anything is imported.
+    let elsewhere = format!("none-{}", uuid::Uuid::new_v4().simple());
+    let other = tempfile::tempdir()?;
+    app.cli(&["project", &elsewhere, &other.path().display().to_string()])
+        .await?;
+    let refused = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--apply",
+        "--skip-vault",
+        "--personality-project",
+        &elsewhere,
+    ];
+    let output = capture(app.command(&refused)).await?;
+    ensure!(!output.status.success());
+    ensure!(String::from_utf8(output.stderr)?.contains("default agent"));
+    ensure!(!app.root.join("imports").exists());
+    let snapshot = app.snapshot().await?;
+    ensure!(
+        !snapshot
+            .settings
+            .providers
+            .iter()
+            .any(|p| p.base_url.contains("models.example.test"))
+    );
+
+    let apply = [
+        "import",
+        "rustyclaw",
+        &source,
+        "--apply",
+        "--skip-vault",
+        "--personality-project",
+        &project,
+    ];
+    for answer in [Some("n\n"), None] {
+        let output = capture_input(app.command(&apply), answer.map(str::as_bytes)).await?;
+        let shown = support::checked(output)?;
+        ensure!(shown.contains(&soul.to_string()) && shown.contains(&identity.to_string()));
+        let current = app.cli(&["agents", "show", "helper"]).await?;
+        ensure!(!current.contains("personality"), "{current}");
+    }
+    support::checked(with_input(&app, &apply, "y\n").await?)?;
+    let snapshot = app.snapshot().await?;
+    ensure!(
+        snapshot
+            .settings
+            .providers
+            .iter()
+            .any(|p| p.base_url.contains("models.example.test"))
+    );
+    let current = app.cli(&["agents", "show", "helper"]).await?;
+    let saved: toml::Table = toml::from_str(&current)?;
+    ensure!(
+        saved["personality"].as_str() == Some(format!("{soul}\n\n{identity}").as_str()),
+        "{current}"
+    );
+    app.shutdown().await
+}

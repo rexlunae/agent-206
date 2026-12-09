@@ -24,6 +24,9 @@ pub(super) struct Panel {
     pub(super) poll_failure: Signal<Option<Failure>>,
     pub(super) notice: Signal<Option<&'static str>>,
     pub(super) busy: Signal<bool>,
+    /// True while a user-initiated broker mutation/unlock/import request is in
+    /// flight (distinct from background status checks and polling).
+    pub(super) interactive_busy: Signal<bool>,
     pub(super) flow: Signal<Flow>,
     pub(super) held: Signal<Option<WireSecret>>,
     pub(super) enrollment: Signal<Option<Enrollment>>,
@@ -87,8 +90,17 @@ impl Panel {
     pub(super) fn session(&self) -> Session {
         self.session.peek().clone()
     }
-    /// Start an action unless one is running; clears the previous outcome.
+    /// Start an interactive user action unless another request is running;
+    /// clears previous outcomes and holds `interactive_busy` until `finish()`.
     pub(super) fn begin(mut self) -> bool {
+        if !self.begin_background() {
+            return false;
+        }
+        self.interactive_busy.set(true);
+        true
+    }
+    /// Start a background read-only status check without locking parent dialogs.
+    fn begin_background(mut self) -> bool {
         if *self.busy.peek() {
             return false;
         }
@@ -104,6 +116,7 @@ impl Panel {
     }
     pub(super) async fn finish(mut self) {
         self.refresh().await;
+        self.interactive_busy.set(false);
         self.busy.set(false);
     }
     pub(super) fn report(self, seen: VaultSeen) {
@@ -114,6 +127,12 @@ impl Panel {
     pub(super) fn show(mut self, status: BrokerStatus) {
         if !status.unlocked {
             self.forget_credentials();
+        }
+        // Once a vault exists, vault-import migration is no longer shown or
+        // valid, so discard any stale preview rather than holding a hidden lock.
+        if status.exists && self.import_review.peek().is_some() {
+            self.import_review.set(None);
+            self.import_totp.set(false);
         }
         self.report(VaultSeen::Facts(VaultFacts {
             exists: status.exists,
@@ -177,7 +196,7 @@ impl Panel {
         }
     }
     pub(super) fn check(self) {
-        if self.begin() {
+        if self.begin_background() {
             spawn(self.finish());
         }
     }

@@ -886,6 +886,11 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let broker = tokio::spawn(async move { a206_broker::serve(&serving).await });
     let mut user = None;
     for _ in 0..500 {
+        // A broker that could not start says why.
+        if broker.is_finished() {
+            broker.await.unwrap().unwrap();
+            panic!("the broker stopped before serving");
+        }
         if let Ok(client) = Client::connect(&root, Role::User).await {
             user = Some(client);
             break;
@@ -1002,7 +1007,12 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
     let cancelled = board.status(unpaired.id, cancel.clone()).await;
     assert_eq!(view(cancelled).ticket.status, TicketStatus::Cancelled);
     assert_eq!(state(&mut user, survives).await, LeaseState::Live);
-    assert!(kind(board.status(unpaired.id, StatusChange::Reopen).await).is_some());
+    // Refused as unavailable, the gateway having no pairing to reach the
+    // vault with.
+    assert_eq!(
+        kind(board.status(unpaired.id, StatusChange::Reopen).await),
+        Some(ErrorKind::Unavailable)
+    );
     assert_eq!(
         board.get(unpaired.id).await.ticket.status,
         TicketStatus::Cancelled

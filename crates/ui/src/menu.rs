@@ -11,7 +11,7 @@
 //! `desktop` feature builds it into the system's menus and runs its items.
 // Only the desktop build shows the menus; elsewhere the model is tested alone.
 #![cfg_attr(not(feature = "desktop"), allow(dead_code))]
-use crate::{palette::Action, route::Route, tasks::Task};
+use crate::{overlays::SettingsSection, palette::Action, route::Route, tasks::Task};
 use dioxus::prelude::*;
 
 /// What choosing a menu item does.
@@ -37,7 +37,13 @@ impl Command {
     pub(crate) fn allowed(&self, now: Now) -> bool {
         match self {
             Self::Quit => true,
-            _ if now.setup || now.task_open => false,
+            _ if now.setup => false,
+            Self::Run(Action::Settings(_) | Action::ModePrompts | Action::Appearance)
+                if now.settings_open =>
+            {
+                !now.settings_busy
+            }
+            _ if now.modal_open => false,
             Self::Run(Action::NewConversation) => now.ready,
             _ => true,
         }
@@ -55,6 +61,8 @@ impl Command {
     pub(crate) fn id(&self) -> String {
         match self {
             Self::Run(Action::Open(route)) => format!("go:{route}"),
+            Self::Run(Action::Settings(section)) => format!("settings:{}", section.id()),
+            Self::Run(Action::ModePrompts) => "mode-prompts".into(),
             Self::Run(Action::Appearance) => "appearance".into(),
             Self::Run(Action::Task(Task::GetStarted)) => "task:get-started".into(),
             Self::Run(Action::Task(Task::Import)) => "task:import".into(),
@@ -73,8 +81,12 @@ impl Command {
 pub(crate) struct Now {
     /// Gateway setup replaces the workspace.
     pub(crate) setup: bool,
-    /// A task dialog is open over the page.
-    pub(crate) task_open: bool,
+    /// Any shell modal dialog is open over the page.
+    pub(crate) modal_open: bool,
+    /// The Settings dialog is open.
+    pub(crate) settings_open: bool,
+    /// A child dialog or in-flight operation inside Settings blocks switching/closing.
+    pub(crate) settings_busy: bool,
     /// The gateway answers and is not busy.
     pub(crate) ready: bool,
 }
@@ -199,6 +211,27 @@ fn menu(title: &str, items: Vec<Item>) -> Menu {
 
 const APP: &str = "Agent 206";
 
+/// The Settings menu items shared between the top-level Settings menu
+/// (Linux/Windows) and the Settings submenu inside the macOS App menu.
+fn settings_items() -> Vec<Item> {
+    use Item::Separator;
+    let section = |s: SettingsSection| item(s.label(), Command::Run(Action::Settings(s)), None);
+    vec![
+        section(SettingsSection::General),
+        Separator,
+        section(SettingsSection::Connections),
+        section(SettingsSection::Messengers),
+        section(SettingsSection::Joshua),
+        Separator,
+        section(SettingsSection::Tools),
+        section(SettingsSection::Security),
+        section(SettingsSection::Gateway),
+        Separator,
+        item("Mode Prompts…", Command::Run(Action::ModePrompts), None),
+        item("Appearance…", Command::Run(Action::Appearance), None),
+    ]
+}
+
 /// The menu bar for `platform`, left to right.
 pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
     use Item::{Separator, System as S};
@@ -206,11 +239,10 @@ pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
     let settings = || {
         item(
             "Settings…",
-            Command::Run(Action::Open(Route::Settings {})),
+            Command::Run(Action::Settings(SettingsSection::General)),
             command_key(Key::Comma),
         )
     };
-    let appearance = || item("Appearance…", Command::Run(Action::Appearance), None);
     let about = || S(System::About);
 
     let mut menus = vec![];
@@ -221,7 +253,7 @@ pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
                 about(),
                 Separator,
                 settings(),
-                appearance(),
+                Item::Submenu(menu("Settings", settings_items())),
                 Separator,
                 S(System::Services),
                 Separator,
@@ -295,8 +327,6 @@ pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
     ];
     if mac {
         view.extend([Separator, S(System::Fullscreen)]);
-    } else {
-        view.extend([Separator, appearance()]);
     }
     if cfg!(debug_assertions) {
         view.extend([Separator, S(System::DeveloperTools)]);
@@ -304,6 +334,10 @@ pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
     menus.push(menu("View", view));
 
     menus.push(menu("Go", go()));
+
+    if !mac {
+        menus.push(menu("Settings", settings_items()));
+    }
 
     if mac {
         menus.push(menu(
@@ -329,8 +363,8 @@ pub(crate) fn bar(platform: Platform) -> Vec<Menu> {
     menus
 }
 
-/// Every place the sidebar leads to, in its groups, then the Settings
-/// area's pages. The first group answers to the command key and 1, 2, 3.
+/// Every workspace page the sidebar leads to, in its groups. The first group
+/// answers to the command key and 1, 2, 3.
 fn go() -> Vec<Item> {
     let mut items = vec![];
     let mut digit = 0;
@@ -349,17 +383,6 @@ fn go() -> Vec<Item> {
             items.push(open(route, shortcut));
         }
     }
-    items.push(Item::Separator);
-    let mut settings = vec![item(
-        "General",
-        Command::Run(Action::Open(Route::Settings {})),
-        None,
-    )];
-    for section in crate::settings_hub::sections() {
-        settings.push(Item::Separator);
-        settings.extend(section.items.into_iter().map(|route| open(route, None)));
-    }
-    items.push(Item::Submenu(menu("Settings", settings)));
     items
 }
 
@@ -431,6 +454,19 @@ pub(crate) fn run(command: Command) {
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 
+/// Whether this runtime shows a native system menu bar (desktop windows only;
+/// false on web, TUI and unit tests without a desktop window).
+pub(crate) fn has_system_menu() -> bool {
+    #[cfg(feature = "desktop")]
+    {
+        desktop::in_window()
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        false
+    }
+}
+
 /// Runs the menu bar's items where the app has system menus: in a desktop
 /// window, not in a browser, a terminal or a test.
 #[component]
@@ -458,7 +494,9 @@ mod tests {
 
     #[test]
     fn every_place_the_sidebar_leads_is_in_the_menus() {
+        let home = Route::Workspace {};
         for platform in [Platform::Mac, Platform::Other] {
+            let menus = bar(platform);
             let offered = offered(platform);
             for page in Route::pages() {
                 assert!(
@@ -466,10 +504,25 @@ mod tests {
                     "{platform:?} misses {page:?}"
                 );
             }
+            let go_menu = menus.iter().find(|m| m.title == "Go").expect("Go menu");
             assert!(
-                offered.contains(&Command::Run(Action::Open(Route::Gateway {}))),
-                "{platform:?} misses the gateway"
+                !go_menu
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, Item::Submenu(sub) if sub.title == "Settings")),
+                "{platform:?} Go menu must not hold Settings submenu"
             );
+            for section in crate::overlays::SettingsSection::ALL {
+                let cmd = Command::Run(Action::Settings(section));
+                assert!(offered.contains(&cmd), "{platform:?} misses {section:?}");
+                assert!(!cmd.changes_page(&home), "{section:?} must not change page");
+            }
+            let mode_prompts = Command::Run(Action::ModePrompts);
+            assert!(
+                offered.contains(&mode_prompts),
+                "{platform:?} misses ModePrompts"
+            );
+            assert!(!mode_prompts.changes_page(&home));
         }
     }
 
@@ -502,10 +555,30 @@ mod tests {
         assert_eq!(mac[0].title, APP);
         assert!(mac[0].items.contains(&Item::System(System::About)));
         assert!(mac[0].items.contains(&Item::System(System::Quit)));
+        assert!(
+            mac[0]
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Submenu(sub) if sub.title == "Settings")),
+            "macOS App menu must contain Settings submenu"
+        );
+        let mac_appearance = commands(&mac)
+            .into_iter()
+            .filter(|(c, _)| *c == Command::Run(Action::Appearance))
+            .count();
+        assert_eq!(mac_appearance, 1, "Appearance must appear once on macOS");
         let other = bar(Platform::Other);
         assert_eq!(other[0].title, "File");
         let titles: Vec<_> = other.iter().map(|menu| menu.title.as_str()).collect();
-        assert_eq!(titles, ["File", "Edit", "View", "Go", "Help"]);
+        assert_eq!(titles, ["File", "Edit", "View", "Go", "Settings", "Help"]);
+        let other_appearance = commands(&other)
+            .into_iter()
+            .filter(|(c, _)| *c == Command::Run(Action::Appearance))
+            .count();
+        assert_eq!(
+            other_appearance, 1,
+            "Appearance must appear once on non-macOS"
+        );
         for menu in &other {
             assert!(!menu.items.contains(&Item::System(System::Quit)));
         }
@@ -552,7 +625,9 @@ mod tests {
         );
         assert_eq!(
             command_for_key(&menus, Code::Comma, ctrl),
-            Some(Command::Run(Action::Open(Route::Settings {})))
+            Some(Command::Run(Action::Settings(
+                crate::overlays::SettingsSection::General
+            )))
         );
         assert_eq!(
             command_for_key(&menus, Code::Backslash, ctrl),
@@ -592,12 +667,15 @@ mod tests {
         };
         let go = Command::Run(Action::Open(Route::Projects {}));
         let new_chat = Command::Run(Action::NewConversation);
+        let settings_tab =
+            Command::Run(Action::Settings(crate::overlays::SettingsSection::Security));
         assert!(go.allowed(free));
         assert!(new_chat.allowed(free));
-        // An import that is applying keeps its dialog until it answers.
+        assert!(settings_tab.allowed(free));
+        // Setup or a non-settings modal holds the window.
         for held in [
             Now {
-                task_open: true,
+                modal_open: true,
                 ..free
             },
             Now {
@@ -610,11 +688,38 @@ mod tests {
                 &new_chat,
                 &Command::Palette,
                 &Command::Run(Action::Task(Task::GetStarted)),
+                &settings_tab,
             ] {
                 assert!(!command.allowed(held), "{command:?} {held:?}");
             }
             assert!(Command::Quit.allowed(held));
         }
+        // While Settings is open and idle, switching Settings tabs or opening
+        // Mode prompts / Appearance from the same Settings menu is allowed,
+        // while Go / New Chat / Palette stay blocked.
+        let settings_idle = Now {
+            modal_open: true,
+            settings_open: true,
+            settings_busy: false,
+            ..free
+        };
+        let mode_prompts = Command::Run(Action::ModePrompts);
+        let appearance = Command::Run(Action::Appearance);
+        assert!(settings_tab.allowed(settings_idle));
+        assert!(mode_prompts.allowed(settings_idle));
+        assert!(appearance.allowed(settings_idle));
+        assert!(!go.allowed(settings_idle));
+        assert!(!new_chat.allowed(settings_idle));
+        assert!(!Command::Palette.allowed(settings_idle));
+        // While Settings is busy, switching Settings tabs or opening sibling
+        // settings dialogs is also blocked.
+        let settings_busy = Now {
+            settings_busy: true,
+            ..settings_idle
+        };
+        assert!(!settings_tab.allowed(settings_busy));
+        assert!(!mode_prompts.allowed(settings_busy));
+        assert!(!appearance.allowed(settings_busy));
         // New Chat waits for a gateway that can take it, as its buttons do.
         assert!(!new_chat.allowed(Now::default()));
         assert!(go.allowed(Now::default()));

@@ -20,22 +20,34 @@ use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
 #[component]
-pub(crate) fn Messengers() -> Element {
+pub(crate) fn MessengersContent() -> Element {
     let state = use_context::<State>();
     let now = use_catalog_clock(state)();
     let snapshot = state.data.read();
     let mut adding = use_signal(|| false);
-    rsx! { PageFrame { icon: IconName::Send, title: "Messengers", description: "Each allowed chat gets its own conversation, which runs with that conversation's permissions and model. Bot tokens stay in the vault.",
-        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
-            Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } },
-        if snapshot.settings.messengers.is_empty() {
-            EmptyState { title: rsx! { "No messengers yet" }, icon: rsx! { Icon { name: IconName::Send } },
-                body: rsx! { "Add Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper or a webhook. A new messenger stays off until you turn it on." } }
-        }
-        for messenger in &snapshot.settings.messengers {
-            MessengerCard { key: "{messenger.name}", now, config: messenger.clone(), status: snapshot.messengers.iter().find(|s| s.name == messenger.name).cloned().unwrap_or_default() }
+    crate::overlays::DialogBusy::use_guard(adding());
+    rsx! { Stack {
+        crate::forms::PageSection {
+            title: "Messengers",
+            note: "Each allowed chat gets its own conversation, which runs with that conversation's permissions and model. Bot tokens stay in the vault.",
+            actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } },
+            if snapshot.settings.messengers.is_empty() {
+                EmptyState { title: rsx! { "No messengers yet" }, icon: rsx! { Icon { name: IconName::Send } },
+                    body: rsx! { "Add Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper or a webhook. A new messenger stays off until you turn it on." } }
+            }
+            for messenger in &snapshot.settings.messengers {
+                MessengerCard { key: "{messenger.name}", now, config: messenger.clone(), status: snapshot.messengers.iter().find(|s| s.name == messenger.name).cloned().unwrap_or_default() }
+            }
         }
         if adding() { AddMessenger { onclose: move |_| adding.set(false) } }
+    } }
+}
+
+#[component]
+pub(crate) fn Messengers() -> Element {
+    rsx! { PageFrame { icon: IconName::Send, title: "Messengers", description: "Each allowed chat gets its own conversation, which runs with that conversation's permissions and model. Bot tokens stay in the vault.",
+        MessengersContent {}
     } }
 }
 
@@ -339,5 +351,24 @@ mod tests {
         };
         assert_eq!(parse_model(&model_value(&key)), Some(key));
         assert_eq!(parse_model(&Uuid::new_v4().to_string()), None);
+    }
+
+    #[test]
+    fn messengers_content_renders_without_h1_and_keeps_list_and_add_button() {
+        let mut snapshot = crate::empty_snapshot();
+        snapshot
+            .settings
+            .messengers
+            .push(MessengerConfig::new("irc-test".into(), MessengerKind::Irc));
+        let html = crate::route::tests::render_page(snapshot, || rsx! { MessengersContent {} });
+        assert!(
+            !html.contains("<h1"),
+            "modal content must not render h1: {html}"
+        );
+        assert!(html.contains("irc-test"), "missing messenger card: {html}");
+        assert!(
+            html.contains("Add messenger"),
+            "missing Add messenger button: {html}"
+        );
     }
 }

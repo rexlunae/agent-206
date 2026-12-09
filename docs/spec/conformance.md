@@ -29,7 +29,7 @@ structure:
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 28 | 8 | 5 | 0 |
+| Integrations | 28 | 9 | 4 | 0 |
 
 ## Restructuring
 
@@ -86,7 +86,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
-| AGT-024 | Partial | `SOUL.md` and `IDENTITY.md` are never read as instructions; a run lists them as not read, naming the offer (`instructions::PERSONALITY`, runtime context test); `PersonalityProposal` reads them through the confined reader and `agent206 agents personality` shows them beside the default agent's personality and saves them only on the user's yes, guarded by its digest (`crates/app/tests/agents.rs`); import and the app do not offer them yet |
+| AGT-024 | Partial | `SOUL.md` and `IDENTITY.md` are never read as instructions; a run lists them as not read, naming the offer (`instructions::PERSONALITY`, runtime context test); `PersonalityProposal` reads them through the confined reader and `agent206 agents personality` shows them beside the default agent's personality and saves them only on the user's yes, guarded by its digest (`crates/app/tests/agents.rs`); RustyClaw import lists them as personality and `import rustyclaw --apply --personality-project P` offers them the same way (`a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import`); the app's import review and agent pages do not offer them yet |
 | AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) but no app page yet; an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
 | AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
@@ -224,7 +224,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation, and the open ticket that agent holds and works in the conversation carrying it; broker v26) and the broker records it. No conversation is started for a ticket yet (TKT-020), so no use names a ticket in practice and no leased use succeeds until one is; an agent's `send_message` has the broker check and record its use of the messenger credential, and that the messenger still goes to a destination bound to it, before each part (`AgentUse`, v26). Model calls, scheduled replies and messenger connections are the gateway's own uses and name no agent |
 | AUTH-083 | Conforms | Only a stepped-up user connection changes a list (`SetAgentList`, broker v25), naming the list it read; the gateway role can neither read nor change one |
 | AUTH-084 | Missing | |
-| AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`, which the gateway sends when a change closes the ticket (Done or Cancelled). If the broker cannot be reached then, the failure is logged and the leases stay until their time limit, but the gateway never names a closed ticket on a use, so they cannot be spent, and reopening the ticket first ends them, staying closed if it cannot. Agents have no lending tool yet |
+| AUTH-085 | Partial | The broker makes leases with every term checked (`Request::Lend`, broker v27; `a206_vault_types::lend`), stored encrypted in the vault, and ends a ticket's leases on `EndTicketLeases`. The gateway sends it when a change closes the ticket (Done or Cancelled) and records, for that closure, whether the broker confirmed it. Unconfirmed (the vault was locked, the gateway unpaired or the broker unreachable), the failure is logged and the close stands: the gateway never names a closed ticket on a use, so its leases cannot be spent, and they end at their own time limit. Reopening then sends `EndTicketLeases` again first and is refused while it cannot be confirmed; after a confirmed closure, reopening does not contact the broker. Agents have no lending tool yet |
 | AUTH-086 | Partial | A lease to a listed recipient is live at once; any other waits, and `vault leases` shows lender, recipient, ticket, destinations, expiry and business case; `vault lease approve` (step-up) or `refuse` decides it. No desktop view or notification yet |
 | AUTH-087 | Conforms | A lease makes no one able to lend: lending needs the lender's own `lend` entry. Leases live in one gateway's vault |
 | AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend`, or disabling its entry, ends its leases in the same vault write. Lenders have no revoke tool yet |
@@ -276,7 +276,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-082 | Missing | |
 | INT-090 – INT-092 | Conforms | |
 | INT-100, INT-101, INT-103 | Conforms | |
-| INT-102 | Missing | RustyClaw agents and swarms are not imported |
+| INT-102 | Partial | RustyClaw's `SOUL.md`/`IDENTITY.md` are offered as the personality of a project's default agent on import (AGT-024); RustyClaw agents and swarms are not imported |
 | INT-110 | Conforms | |
 | INT-120 | Partial | MCP servers and extensions exist; credentials are not per agent |
 | INT-121 | Missing | No email messenger |

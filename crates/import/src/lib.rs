@@ -134,14 +134,31 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     if metadata.len() > limit {
         return Err(too_large());
     }
+    let file = std::fs::File::open(path).map_err(read)?;
+    // The file opened must be the one checked above, so that a link put in
+    // its place meanwhile is refused rather than followed.
+    if !same_file(&metadata, &file.metadata().map_err(read)?) {
+        return Err(ImportError::NotRegular {
+            path: path.to_owned(),
+        });
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(read)?;
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(read)?;
     if bytes.len() as u64 > limit {
         return Err(too_large());
     }
     Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn same_file(checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    opened.is_file() && checked.dev() == opened.dev() && checked.ino() == opened.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &std::fs::Metadata, opened: &std::fs::Metadata) -> bool {
+    opened.is_file()
 }
 
 /// Size of a regular file, `None` if absent; symlinks are refused.

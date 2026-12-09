@@ -104,6 +104,21 @@ pub struct Preview {
     /// Present in the source but not importable yet.
     #[serde(default)]
     pub unsupported: Vec<Unsupported>,
+    /// The source's `SOUL.md` and `IDENTITY.md`, offered as an agent's
+    /// personality rather than imported as instructions (AGT-024, INT-102).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personality: Option<PersonalityImport>,
+}
+
+/// Personality text found in an import source: the files' trimmed texts,
+/// joined in order, within [`crate::agents::MAX_PERSONALITY`]. Nothing
+/// applies it; the user may save it as an agent's personality after
+/// reviewing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalityImport {
+    /// Where the text came from, in order.
+    pub files: Vec<PathBuf>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

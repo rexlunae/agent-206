@@ -124,14 +124,14 @@ mod appearance_tests {
     fn FixtureShell() -> Element {
         let captured = use_context::<Rc<RefCell<Option<State>>>>();
         let mut state = crate::route::tests::loaded_state(crate::empty_snapshot());
-        state.appearance = use_context::<crate::appearance_navigation::Open>().0;
+        state.appearance = use_context::<crate::overlays::Open>().appearance;
         *captured.borrow_mut() = Some(state);
         use_context_provider(|| state);
         let _route = use_route::<FixtureRoute>();
         let navigable = try_consume_context::<Signal<bool>>()
             .map(|navigable| navigable())
             .unwrap_or(true);
-        crate::appearance_navigation::use_open_pending(navigable);
+        crate::overlays::use_open_pending(navigable);
 
         rsx! {
             Outlet::<FixtureRoute> {}
@@ -160,7 +160,7 @@ mod appearance_tests {
         initial_navigable: bool,
     ) -> (VirtualDom, Rc<FixtureHistory>, State, Signal<bool>) {
         fn app() -> Element {
-            crate::appearance_navigation::use_navigation();
+            crate::overlays::use_navigation();
             rsx! { Router::<FixtureRoute> {} }
         }
         let captured = Rc::new(RefCell::new(None::<State>));
@@ -381,7 +381,7 @@ mod appearance_tests {
     #[test]
     fn appearance_action_preserves_route_and_keeps_errors_inside_the_dialog() {
         fn app() -> Element {
-            crate::appearance_navigation::use_navigation();
+            crate::overlays::use_navigation();
             rsx! { Router::<FixtureRoute> {} }
         }
         let captured = Rc::new(RefCell::new(None::<State>));

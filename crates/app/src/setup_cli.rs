@@ -51,6 +51,12 @@ pub enum ImportSource {
         /// Print the preview as TOML.
         #[arg(long)]
         toml: bool,
+        /// With --apply, offer the source's SOUL.md and IDENTITY.md as the
+        /// personality of this project's default agent, saved only if you
+        /// answer yes (ID or exact name). Not with --toml, whose output is
+        /// for files and logs, while the offer shows the text.
+        #[arg(long, requires = "apply", conflicts_with = "toml")]
+        personality_project: Option<String>,
     },
 }
 
@@ -508,6 +514,17 @@ fn print_preview(preview: &Preview) {
     for item in &preview.unsupported {
         println!("  not imported yet: {}", unsupported(*item));
     }
+    if let Some(personality) = &preview.personality {
+        let files: Vec<String> = personality
+            .files
+            .iter()
+            .map(|f| f.display().to_string())
+            .collect();
+        println!(
+            "  personality from {}: not read as instructions; with --apply --personality-project P it is offered to that project's default agent",
+            crate::native::terminal_safe(&files.join(" and "))
+        );
+    }
 }
 
 /// Copy the vault in through the broker, asking for its password and, when
@@ -518,66 +535,69 @@ async fn import_vault(root: &Path, source: &Path) -> Result<()> {
 }
 
 pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -> Result<()> {
-    let (path, apply, skip_vault, skip_providers, skip_messengers, toml) = match source {
-        ImportSource::ReviewClaudeCode { path } => {
-            return review_command(
-                root,
-                remote,
-                Command::PreviewSourceImport {
-                    tool: a206_import::Tool::ClaudeCode,
-                    source: path,
-                },
-            )
-            .await;
-        }
-        ImportSource::ReviewCodex { path } => {
-            return review_command(
-                root,
-                remote,
-                Command::PreviewSourceImport {
-                    tool: a206_import::Tool::Codex,
-                    source: path,
-                },
-            )
-            .await;
-        }
-        ImportSource::ReviewRustyclaw { path } => {
-            return review_command(root, remote, Command::PreviewImport { source: path }).await;
-        }
-        ImportSource::ApplyReview {
-            review,
-            provider,
-            messenger,
-        } => {
-            return review_command(
-                root,
-                remote,
-                Command::ApplyImport {
-                    review,
-                    selection: a206_core::imports::Selection {
-                        providers: provider.into_iter().collect(),
-                        messengers: messenger.into_iter().collect(),
+    let (path, apply, skip_vault, skip_providers, skip_messengers, toml, personality_project) =
+        match source {
+            ImportSource::ReviewClaudeCode { path } => {
+                return review_command(
+                    root,
+                    remote,
+                    Command::PreviewSourceImport {
+                        tool: a206_import::Tool::ClaudeCode,
+                        source: path,
                     },
-                },
-            )
-            .await;
-        }
-        ImportSource::RustyClaw {
-            path,
-            apply,
-            skip_vault,
-            skip_providers,
-            skip_messengers,
-            toml,
-        } => (
-            path,
-            apply,
-            skip_vault,
-            skip_providers,
-            skip_messengers,
-            toml,
-        ),
-    };
+                )
+                .await;
+            }
+            ImportSource::ReviewCodex { path } => {
+                return review_command(
+                    root,
+                    remote,
+                    Command::PreviewSourceImport {
+                        tool: a206_import::Tool::Codex,
+                        source: path,
+                    },
+                )
+                .await;
+            }
+            ImportSource::ReviewRustyclaw { path } => {
+                return review_command(root, remote, Command::PreviewImport { source: path }).await;
+            }
+            ImportSource::ApplyReview {
+                review,
+                provider,
+                messenger,
+            } => {
+                return review_command(
+                    root,
+                    remote,
+                    Command::ApplyImport {
+                        review,
+                        selection: a206_core::imports::Selection {
+                            providers: provider.into_iter().collect(),
+                            messengers: messenger.into_iter().collect(),
+                        },
+                    },
+                )
+                .await;
+            }
+            ImportSource::RustyClaw {
+                path,
+                apply,
+                skip_vault,
+                skip_providers,
+                skip_messengers,
+                toml,
+                personality_project,
+            } => (
+                path,
+                apply,
+                skip_vault,
+                skip_providers,
+                skip_messengers,
+                toml,
+                personality_project,
+            ),
+        };
     let path = match path {
         Some(path) => path,
         None => a206_import::rustyclaw::default_root(Path::new(
@@ -605,6 +625,11 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?.into_result()? else {
         bail!("gateway did not return its settings");
     };
+    // The agent a personality is offered to, checked before anything is
+    // imported, so a mistyped project changes nothing.
+    let personality_agent = personality_project
+        .map(|project| default_agent(&snapshot, &project).map(|agent| (project, agent)))
+        .transpose()?;
     // The vault belongs to the gateway host; only a local profile can check it.
     let vault_exists = match target {
         GatewayTarget::Local => {
@@ -614,7 +639,14 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
     };
     let preview = a206_runtime::imports::preview(&path, &snapshot.settings, vault_exists).await?;
     if toml {
-        print!("{}", toml::to_string_pretty(&preview)?);
+        // Machine-readable output may be redirected into logs or files, so
+        // it names the personality files without their text, which only the
+        // terminal offer below shows.
+        let mut listed = preview.clone();
+        if let Some(personality) = &mut listed.personality {
+            personality.text.clear();
+        }
+        print!("{}", toml::to_string_pretty(&listed)?);
     } else {
         print_preview(&preview);
     }
@@ -723,6 +755,73 @@ pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -
             );
         }
     }
+    // Last, once every account's setup guidance is printed.
+    if let Some((project, agent)) = personality_agent {
+        offer_personality(&client, &preview, &project, agent).await?;
+    }
+    Ok(())
+}
+
+/// The default agent of the project `selector` names.
+fn default_agent(snapshot: &a206_core::Snapshot, selector: &str) -> Result<String> {
+    let project = crate::native::select_project(&snapshot.projects, selector)?;
+    snapshot
+        .staffing
+        .iter()
+        .find(|s| s.project == project && s.default)
+        .map(|s| s.agent.clone())
+        .context("that project has no default agent; staff an agent on it first")
+}
+
+/// Offer the source's personality files to `agent`, a project's default agent
+/// (AGT-024, INT-102): shown beside its current personality and saved, as an
+/// update guarded by the digest read here, only on the user's yes.
+async fn offer_personality(
+    client: &a206_runtime::control::GatewayController,
+    preview: &a206_import::Preview,
+    project: &str,
+    agent: String,
+) -> Result<()> {
+    let Some(personality) = &preview.personality else {
+        println!("No SOUL.md or IDENTITY.md was found that could be offered as a personality.");
+        return Ok(());
+    };
+    let Reply::Agent(agent) = client
+        .call(Command::Agent { id: agent })
+        .await?
+        .into_result()?
+    else {
+        bail!("gateway did not return the default agent");
+    };
+    let sources: Vec<String> = personality
+        .files
+        .iter()
+        .map(|f| f.display().to_string())
+        .collect();
+    let Some(draft) =
+        crate::agents_cli::accepted(&agent, &personality.text, &sources.join(" and "))?
+    else {
+        return Ok(());
+    };
+    // The yes was for this project's default agent: if staffing changed
+    // while it was asked, nothing is saved.
+    let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?.into_result()? else {
+        bail!("gateway did not return its settings");
+    };
+    if default_agent(&snapshot, project).ok().as_deref() != Some(agent.definition.id.as_str()) {
+        bail!(
+            "{} is no longer that project's default agent; nothing was saved",
+            agent.definition.id
+        );
+    }
+    client
+        .call(Command::SaveAgent {
+            draft,
+            expected_digest: Some(agent.digest),
+        })
+        .await?
+        .into_result()?;
+    println!("Saved as {}'s personality.", agent.definition.id);
     Ok(())
 }
 

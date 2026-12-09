@@ -195,9 +195,18 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
     let no_conversations = snapshot.threads.is_empty();
     let all_done = steps.iter().all(|step| step.progress == Progress::Done);
     let navigator = use_navigator();
-    let follow = use_callback(move |page: Route| {
-        onclose.call(());
-        navigator.push(page);
+    let follow = use_callback(move |target: steps::Target| match target {
+        steps::Target::Page(page) => {
+            onclose.call(());
+            navigator.push(page);
+        }
+        steps::Target::Settings(section) => {
+            if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
+                overlays.open_settings(section);
+            } else {
+                onclose.call(());
+            }
+        }
     });
     rsx! { Dialog { open: true, onclose, title: rsx! { "Get started" }, size: DialogSize::Lg, scrollable: true,
         description: rsx! { "Set up Agent 206 one step at a time. Each step shows what your gateway and vault report now, so you can also do them in any order." },
@@ -255,8 +264,8 @@ fn SetupFlow(
     onchoose: EventHandler<usize>,
     no_conversations: bool,
     onrecheck: EventHandler<()>,
-    /// Go to a page: setup closes first, since the page may be the one under it.
-    onfollow: EventHandler<Route>,
+    /// Go to a page or settings section: setup closes first.
+    onfollow: EventHandler<steps::Target>,
 ) -> Element {
     let state = use_context::<State>();
     let done = steps
@@ -338,7 +347,7 @@ fn step_state(progress: Progress) -> StepState {
 }
 
 #[component]
-fn StepItem(step: Step, onfollow: EventHandler<Route>) -> Element {
+fn StepItem(step: Step, onfollow: EventHandler<steps::Target>) -> Element {
     let (label, tone, icon) = step.progress.badge();
     let page = step.page.clone();
     let follow = use_callback(move |()| {
@@ -634,7 +643,7 @@ mod tests {
         let empty = Ok(AgentProfiles::default());
         let step = agent_step(Some(&empty));
         assert_eq!(step.progress, Progress::Optional);
-        assert_eq!(step.page, Some(Route::Prompts {}));
+        assert_eq!(step.page, Some(steps::Target::Page(Route::Prompts {})));
         assert!(step.detail.contains("without one"));
     }
 
@@ -659,7 +668,7 @@ mod tests {
         };
         let step = agent_step(Some(&Ok(listing.clone())));
         assert_eq!(step.progress, Progress::ToDo);
-        assert_eq!(step.page, Some(Route::Prompts {}));
+        assert_eq!(step.page, Some(steps::Target::Page(Route::Prompts {})));
         assert!(step.detail.contains("profiles: 1"), "{}", step.detail);
         assert!(step.detail.contains("errors: 1"), "{}", step.detail);
         let mut dom = VirtualDom::new_with_props(
