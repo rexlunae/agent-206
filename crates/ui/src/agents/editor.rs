@@ -251,7 +251,7 @@ pub(crate) fn AgentDialog(
         .filter(|chosen| models.read().iter().all(|(choice, _)| choice != chosen))
         .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
     let ceiling = function().ceiling();
-    let teammates: Vec<MultiOption> = others
+    let mut teammates: Vec<MultiOption> = others
         .value
         .read()
         .iter()
@@ -264,6 +264,18 @@ pub(crate) fn AgentDialog(
             availability: Availability::Enabled,
         })
         .collect();
+    // An agent it names that the gateway no longer lists stays a choice, so
+    // the name can still be taken off.
+    for missing in routes().into_iter().chain(reviewers()) {
+        if others.value.read().is_some() && teammates.iter().all(|option| option.value != missing) {
+            teammates.push(MultiOption {
+                title: missing.clone(),
+                description: Some("Not listed now".to_owned()),
+                value: missing,
+                availability: Availability::Enabled,
+            });
+        }
+    }
 
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Lg, scrollable: true,
         title: rsx! { if creating { "New agent" } else { "Edit {kept.name}" } },
@@ -350,6 +362,10 @@ pub(crate) fn AgentDialog(
                     }
                 },
                 Part::Team => rsx! {
+                    if let Some(report) = (others.failure)() {
+                        ErrorNotice { report, title: "Other agents unavailable".to_string() }
+                        Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| others.reload(), "Try again" } }
+                    }
                     Field { label: rsx! { "Hands tickets to" }, hint: rsx! { "The agents it may pass work on to. It hands tickets to no one else." },
                         MultiSelect { label: rsx! { "Agents it hands tickets to" }, legend: rsx! { "Hands tickets to" }, name: "routes",
                             options: teammates.clone(), values: ReadSignal::from(routes), onchange: move |chosen| routes.set(chosen) }

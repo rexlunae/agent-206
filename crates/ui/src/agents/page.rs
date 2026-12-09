@@ -95,6 +95,10 @@ fn AgentPage(id: String) -> Element {
             if let Some(report) = failure() {
                 ErrorNotice { report, title: "Not changed".to_string(), dismiss: move |()| failure.set(None) }
             }
+            if let Some(report) = (agent.failure)() {
+                ErrorNotice { report, title: "Could not read it again; what shows may be out of date".to_string() }
+                Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| agent.reload(), "Try again" } }
+            }
             if disabled {
                 Alert { tone: AlertTone::Warning, title: rsx! { "Disabled" },
                     "It takes no new tickets and no new conversation starts with it; conversations already open with it can still run. Its open tickets stay assigned to it and show as held up." }
@@ -149,7 +153,7 @@ fn About(agent: Definition) -> Element {
                 .join(", ")
         }
     };
-    rsx! { PageSection { title: "About", note: "Its definition. Edit changes later runs; a run in progress keeps the definition it started with.",
+    rsx! { PageSection { title: "About", note: "Its definition. Edits apply to conversations started after them; a conversation already open keeps the definition it started with.",
         DescriptionList {
             DescriptionItem { term: rsx! { "ID" }, code { "{d.id}" } }
             DescriptionItem { term: rsx! { "Function" }, "{d.function.label()}: {purpose(d.function)}" }
@@ -211,7 +215,7 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
     };
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, title: rsx! { "Delete {name}?" },
         footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| onclose.call(()), "Cancel" }
+            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| onclose.call(()), "Cancel" }
             Button { variant: ButtonVariant::Danger, availability: Availability::enabled_when(!busy()), onclick: delete,
                 if busy() { "Deleting…" } else { "Delete agent" } }
         },
