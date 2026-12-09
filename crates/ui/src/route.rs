@@ -402,6 +402,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sidebar_navigation_uses_unique_icons() {
+        let mut seen = std::collections::HashSet::new();
+        for section in Route::navigation() {
+            for route in section.items {
+                assert!(
+                    seen.insert(route.icon()),
+                    "duplicate sidebar icon {:?} for {route:?}",
+                    route.icon()
+                );
+            }
+        }
+        assert!(
+            !seen.contains(&IconName::Settings),
+            "sidebar workspace links must not reuse Settings icon"
+        );
+    }
+
+    #[test]
     fn pages_list_only_workspace_pages_not_modal_settings() {
         let pages: Vec<Route> = Route::pages().collect();
         let nav: Vec<Route> = Route::navigation()

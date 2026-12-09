@@ -141,7 +141,9 @@ impl DialogBusy {
             {
                 held.set(false);
                 let next = busy.0.peek().saturating_sub(1);
-                let _ = busy.0.try_write().map(|mut slot| *slot = next);
+                if let Ok(mut slot) = busy.0.try_write() {
+                    *slot = next;
+                }
             }
         });
     }

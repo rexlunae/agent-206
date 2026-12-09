@@ -533,6 +533,24 @@ mod tests {
         assert!(titles(&here).contains(&threads[1].title.as_str()));
     }
 
+    #[test]
+    fn static_palette_entries_have_no_duplicate_icons_within_actions_and_settings() {
+        let entries = entries(&crate::empty_snapshot(), &Route::Workspace {}, true);
+        let mut seen = std::collections::HashSet::new();
+        for entry in entries
+            .iter()
+            .filter(|e| e.group == "Settings" || e.group == "Actions")
+        {
+            assert!(
+                seen.insert(entry.icon),
+                "duplicate palette icon {:?} on {:?} ({})",
+                entry.icon,
+                entry.title,
+                entry.group
+            );
+        }
+    }
+
     fn entries_for(snap: &Snapshot, route: Route) -> Vec<Entry> {
         entries(snap, &route, true)
     }

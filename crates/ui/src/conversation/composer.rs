@@ -411,4 +411,79 @@ mod tests {
         assert_eq!(primary(false, true), Primary::Run);
         assert_eq!(primary(false, false), Primary::Send);
     }
+
+    #[test]
+    fn composer_toolbar_controls_use_unique_icons() {
+        let mut snapshot = crate::empty_snapshot();
+        let provider_id = Uuid::new_v4();
+        let model_id = format!("m-{}", Uuid::new_v4().simple());
+        snapshot.settings.providers.push(a206_core::ProviderConfig {
+            id: provider_id,
+            label: "Test provider".into(),
+            base_url: "https://example.invalid/v1".into(),
+            credential: None,
+            api: Default::default(),
+        });
+        snapshot.catalogs.push(a206_core::Catalog {
+            provider: provider_id,
+            source: "api".into(),
+            fetched_at: 1,
+            expires_at: u64::MAX,
+            models: vec![a206_core::ModelInfo {
+                key: a206_core::ModelKey {
+                    provider: provider_id,
+                    model: model_id.clone(),
+                },
+                name: model_id.clone(),
+                context_limit: Some(128_000),
+                output_limit: None,
+                input_cost_per_token: None,
+                output_cost_per_token: None,
+                reasoning: None,
+                reasoning_efforts: vec![],
+                image_input: Some(true),
+            }],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        });
+        let mut thread = Thread::new("Toolbar icons".into(), Mode::Chat);
+        thread.model = Some(a206_core::ModelKey {
+            provider: provider_id,
+            model: model_id,
+        });
+        let id = thread.id;
+        snapshot.threads.push(thread);
+        let app = crate::route::tests::Live::app(&format!("/conversations/{id}"), snapshot);
+        let html = app.html();
+        let toolbar = html
+            .split("class=\"a206-compose-toolbar\"")
+            .nth(1)
+            .expect("composer toolbar");
+        // Extract inner SVG path markup for every icon button in the toolbar
+        // (ignoring select chevrons inside fc-select triggers).
+        let mut seen_icons = std::collections::HashSet::new();
+        let mut count = 0usize;
+        for chunk in toolbar.split("<button").skip(1) {
+            let button = chunk.split("</button>").next().unwrap_or("");
+            if button.contains("fc-select") || !button.contains("<svg") {
+                continue;
+            }
+            let inner = button
+                .split("<svg")
+                .nth(1)
+                .and_then(|s| s.split_once('>'))
+                .and_then(|(_, rest)| rest.split("</svg>").next())
+                .expect("svg inner markup");
+            assert!(
+                seen_icons.insert(inner.to_owned()),
+                "duplicate icon SVG in composer toolbar button: {button}"
+            );
+            count += 1;
+        }
+        assert!(
+            count >= 4,
+            "expected at least 4 icon buttons in composer toolbar, found {count}: {toolbar}"
+        );
+    }
 }

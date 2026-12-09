@@ -59,7 +59,7 @@ pub(crate) fn PageSection(
 ) -> Element {
     let id = use_id();
     rsx! { Card { as_: CardTag::Section, aria_labelledby: "{id}",
-        CardHeader {
+        CardHeader { class: "a206-section-header",
             CardHeading {
                 CardTitle { level: HeadingLevel::H2, id: "{id}", "{title}" }
                 if let Some(note) = note { CardSubtitle { "{note}" } }

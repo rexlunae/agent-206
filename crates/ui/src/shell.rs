@@ -220,17 +220,17 @@ pub(crate) fn Shell() -> Element {
             },
             crate::menu::MenuBar {}
             if navigable { Sidebar {} }
-            if navigable { palette::CommandPalette { open: palette, route } }
-            if navigable { crate::tasks::TaskDialog {} }
-            if navigable { crate::settings_hub::SettingsDialog {} }
-            if navigable { settings::ModePromptsDialog {} }
-            if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             AppMain {
                 Notices {}
                 AppView { id: "workspace-main",
                     if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
                 }
             }
+            if navigable { palette::CommandPalette { open: palette, route } }
+            if navigable { crate::tasks::TaskDialog {} }
+            if navigable { crate::settings_hub::SettingsDialog {} }
+            if navigable { settings::ModePromptsDialog {} }
+            if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
         }
     }
 }
