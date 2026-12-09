@@ -486,13 +486,17 @@ impl Adapter {
 /// same operation as a turn typed into the app.
 /// Opaque RAII guard held for the entire duration of a messenger turn
 /// (model run plus outbound reply delivery) so graceful drain waits for it.
-pub struct TurnGuard(#[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>);
+#[derive(Clone)]
+pub struct TurnGuard(Option<Arc<dyn std::any::Any + Send + Sync>>);
 impl TurnGuard {
-    pub fn new<T: Send + 'static>(inner: T) -> Self {
-        Self(Some(Box::new(inner)))
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self(Some(Arc::new(inner)))
     }
     pub fn noop() -> Self {
         Self(None)
+    }
+    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.0.as_deref().and_then(|v| v.downcast_ref::<T>())
     }
 }
 
@@ -513,11 +517,12 @@ pub trait Host: Clone + Send + Sync + 'static {
     /// messenger's mode and model.
     fn thread_for(&self, config: &MessengerConfig, chat: &ChatBinding, title: &str) -> Result<Id>;
     /// Run one user turn in `thread`; the reply text to deliver, if the turn
-    /// produced one.
+    /// produced one. `turn` carries the admission guard acquired before drain.
     fn converse(
         &self,
         thread: Id,
         text: String,
+        turn: &TurnGuard,
     ) -> impl Future<Output = Result<Option<String>>> + Send;
     /// Change the messenger's published status.
     fn update(&self, name: &str, change: impl FnOnce(&mut MessengerStatus) + Send);
@@ -868,6 +873,10 @@ async fn session<H: Host>(
         *cursor = restore(host, config);
     }
     let mut checked = true;
+    let mut pending: std::collections::VecDeque<(String, Event)> =
+        std::collections::VecDeque::new();
+    let mut pending_complete = false;
+    let mut pending_next: Option<String> = None;
     loop {
         if !checked {
             let current = adapter.connect().await?;
@@ -882,43 +891,52 @@ async fn session<H: Host>(
         checked = false;
         let current = Cursor::for_account(cursor.take(), &account.id);
         let position = cursor.insert(current);
-        let batch = match adapter.receive(position.next.as_deref()).await {
-            // Too much arrived while the messenger was stopped, or the
-            // service forgot the position: start from now, as a messenger
-            // without a saved position does, and say what was skipped.
-            Err(error) if position.restored && error.stale_cursor() => {
-                report(host, config, &MessengerError::Resume(Box::new(error)));
-                *position = Cursor::fresh(&account.id);
-                save(host, config, position);
-                continue;
-            }
-            batch => batch?,
-        };
-        // The service accepted the cursor once it delivered a whole batch
-        // after it; Matrix first hands over pending invitations alone.
-        position.restored &= !batch.complete;
+        if pending.is_empty() {
+            let batch = match adapter.receive(position.next.as_deref()).await {
+                // Too much arrived while the messenger was stopped, or the
+                // service forgot the position: start from now, as a messenger
+                // without a saved position does, and say what was skipped.
+                Err(error) if position.restored && error.stale_cursor() => {
+                    report(host, config, &MessengerError::Resume(Box::new(error)));
+                    *position = Cursor::fresh(&account.id);
+                    save(host, config, position);
+                    continue;
+                }
+                batch => batch?,
+            };
+            // The service accepted the cursor once it delivered a whole batch
+            // after it; Matrix first hands over pending invitations alone.
+            position.restored &= !batch.complete;
+            pending_complete = batch.complete;
+            pending_next = batch.next;
+            pending.extend(batch.events);
+        }
         let mut drained = false;
-        for (key, event) in batch.events {
-            let Some(_turn) = host.begin_turn()? else {
-                // Gateway is draining: leave unhandled events and the cursor
-                // untouched so they can be processed after restart or CancelDrain.
+        while pending.front().is_some() {
+            let Some(turn) = host.begin_turn()? else {
+                // Gateway is draining: retain the declined event and every
+                // remaining event in `pending` so consuming socket adapters
+                // (Slack, Discord, IRC, Signal) never drop them.
                 drained = true;
+                break;
+            };
+            let Some((key, event)) = pending.pop_front() else {
                 break;
             };
             if position.handled.insert(key) {
                 // Saved before handling starts, so a restart during the turn
-                // never answers this event again. `_turn` stays alive through
+                // never answers this event again. `turn` stays alive through
                 // outbound reply delivery in `deliver`.
                 save(host, config, position);
-                deliver(host, config, adapter, event).await?;
+                deliver(host, config, adapter, event, &turn).await?;
             }
         }
         if drained {
             tokio::time::sleep(Duration::from_millis(250)).await;
             continue;
         }
-        if batch.complete && (position.next != batch.next || !position.handled.is_empty()) {
-            position.next = batch.next;
+        if pending_complete && (position.next != pending_next || !position.handled.is_empty()) {
+            position.next = pending_next.take();
             position.handled.clear();
             save(host, config, position);
         }
@@ -958,6 +976,7 @@ async fn deliver<H: Host>(
     config: &MessengerConfig,
     adapter: &Adapter,
     event: Event,
+    turn_guard: &TurnGuard,
 ) -> Result<()> {
     let inbound = match event {
         Event::Discovered { chat, title } => {
@@ -1012,7 +1031,7 @@ async fn deliver<H: Host>(
             return Err(MessengerError::NoModel);
         }
         let thread = host.thread_for(config, &binding, &title)?;
-        host.converse(thread, inbound.text).await
+        host.converse(thread, inbound.text, turn_guard).await
     };
     let sent = match turn.await {
         Ok(Some(reply)) => adapter.answer(&chat, reply_thread.as_deref(), &reply).await,

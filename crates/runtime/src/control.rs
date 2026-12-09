@@ -68,6 +68,7 @@ const CONTROL_LOCK: &str = "gateway connection";
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(25);
 const DRAIN_POLL: Duration = Duration::from_millis(500);
+const DRAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 type ControlCall = (
     uuid::Uuid,
     GatewayAction,
@@ -75,7 +76,8 @@ type ControlCall = (
 );
 enum DrainNotice {
     Ready(u64),
-    Aborted(u64),
+    CancelledExternally(u64),
+    Failed(u64, ErrorReport),
 }
 
 #[derive(Clone)]
@@ -114,6 +116,7 @@ impl GatewayController {
                 let (drain_tx, mut drain_rx) = mpsc::channel::<DrainNotice>(8);
                 let mut drain_gen: u64 = 0;
                 let mut pending_restart: Option<(u64, CancellationToken)> = None;
+                let mut restart_failure: Option<ErrorReport> = None;
                 let cancel_pending = |pending: &mut Option<(u64, CancellationToken)>| {
                     if let Some((_, token)) = pending.take() {
                         token.cancel();
@@ -133,22 +136,37 @@ impl GatewayController {
                                     )
                                     .await;
                                     match outcome {
-                                        Ok(Ok(_)) => {}
+                                        Ok(Ok(_)) => {
+                                            restart_failure = None;
+                                        }
                                         Ok(Err(error)) => {
-                                            crate::error::handle("gateway_restart_when_idle", &error);
+                                            let report = crate::error::correlated(
+                                                "gateway_restart_when_idle",
+                                                uuid::Uuid::new_v4(),
+                                                &error,
+                                            );
+                                            restart_failure = Some(report);
                                         }
                                         Err(elapsed) => {
-                                            crate::error::handle(
+                                            let report = crate::error::correlated(
                                                 "gateway_restart_when_idle",
+                                                uuid::Uuid::new_v4(),
                                                 &ControlError::Timeout(elapsed),
                                             );
+                                            restart_failure = Some(report);
                                         }
                                     }
                                 }
-                                DrainNotice::Aborted(generation)
+                                DrainNotice::CancelledExternally(generation)
                                     if pending_restart.as_ref().is_some_and(|(g, _)| *g == generation) =>
                                 {
                                     pending_restart = None;
+                                }
+                                DrainNotice::Failed(generation, report)
+                                    if pending_restart.as_ref().is_some_and(|(g, _)| *g == generation) =>
+                                {
+                                    pending_restart = None;
+                                    restart_failure = Some(report);
                                 }
                                 _ => {}
                             }
@@ -183,6 +201,9 @@ impl GatewayController {
                                     response.send(Err(ControlError::ReceiptLimit)).ignore();
                                     continue;
                                 }
+                            }
+                            if mutation {
+                                restart_failure = None;
                             }
                             if matches!(
                                 action,
@@ -255,7 +276,11 @@ impl GatewayController {
                                         GatewayPhase::Stopped
                                     },
                                     info,
-                                    None,
+                                    if action == GatewayAction::Status {
+                                        restart_failure.clone()
+                                    } else {
+                                        None
+                                    },
                                 )
                                 .with_pending_restart(is_pending),
                                 Err(error) => {
@@ -434,8 +459,8 @@ fn drain_poll_decision(info: &GatewayInfo) -> DrainPoll {
 }
 
 /// Polls a draining gateway until active work reaches zero, then asks the
-/// controller actor to execute the restart. Exits on cancellation, if another
-/// client cancels the drain, or if the gateway stops externally.
+/// controller actor to execute the restart. Exits promptly on cancellation,
+/// if another client cancels the drain, or if a bounded probe fails.
 fn spawn_drain_watcher(
     root: PathBuf,
     remote: Option<String>,
@@ -444,7 +469,8 @@ fn spawn_drain_watcher(
     notify: mpsc::Sender<DrainNotice>,
 ) {
     // Deliberately detached on the controller's own Tokio runtime: bounded by
-    // `cancel` (cancelled on CancelRestart, Stop, Restart, or controller exit).
+    // `cancel` (cancelled on CancelRestart, Stop, Restart, or controller exit)
+    // and by `DRAIN_PROBE_TIMEOUT` on every probe.
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -452,10 +478,17 @@ fn spawn_drain_watcher(
                 _ = tokio::time::sleep(DRAIN_POLL) => {}
             }
             let client = Client::attach(root.clone(), remote.clone());
-            match probe(client).await {
-                Ok(info) => match drain_poll_decision(&info) {
+            let probed = tokio::select! {
+                _ = cancel.cancelled() => return,
+                result = tokio::time::timeout(DRAIN_PROBE_TIMEOUT, probe(client)) => result,
+            };
+            match probed {
+                Ok(Ok(info)) => match drain_poll_decision(&info) {
                     DrainPoll::Aborted => {
-                        notify.send(DrainNotice::Aborted(generation)).await.ignore();
+                        notify
+                            .send(DrainNotice::CancelledExternally(generation))
+                            .await
+                            .ignore();
                         return;
                     }
                     DrainPoll::Ready => {
@@ -464,8 +497,28 @@ fn spawn_drain_watcher(
                     }
                     DrainPoll::Continue => {}
                 },
-                Err(_) => {
-                    notify.send(DrainNotice::Aborted(generation)).await.ignore();
+                Ok(Err(error)) => {
+                    let report = crate::error::correlated(
+                        "gateway_restart_when_idle",
+                        uuid::Uuid::new_v4(),
+                        &error,
+                    );
+                    notify
+                        .send(DrainNotice::Failed(generation, report))
+                        .await
+                        .ignore();
+                    return;
+                }
+                Err(elapsed) => {
+                    let report = crate::error::correlated(
+                        "gateway_restart_when_idle",
+                        uuid::Uuid::new_v4(),
+                        &ControlError::Timeout(elapsed),
+                    );
+                    notify
+                        .send(DrainNotice::Failed(generation, report))
+                        .await
+                        .ignore();
                     return;
                 }
             }
@@ -482,21 +535,26 @@ async fn begin_restart_when_idle(
     if current(shared)?.is_closed() {
         replace(shared, Client::attach(root.into(), remote.clone()))?;
     }
-    // If no gateway is running (e.g. stopped or offline) or nothing is active,
-    // proceed directly to an explicit Restart.
+    // If no gateway is running (stopped or offline), proceed directly to Restart.
     let info = match probe(current(shared)?).await {
-        Ok(info) if info.active_work() > 0 => info,
-        Ok(_) | Err(_) => {
+        Ok(info) => info,
+        Err(_) => {
             let restarted = manage(shared, root, remote, GatewayAction::Restart, stopped).await?;
             return Ok(IdleRestart::Completed(restarted));
         }
     };
     // Older gateways without a build identifier do not understand Command::Drain.
     if info.build.is_none() {
+        if info.active_work() == 0 {
+            let restarted = manage(shared, root, remote, GatewayAction::Restart, stopped).await?;
+            return Ok(IdleRestart::Completed(restarted));
+        }
         return Err(ControlError::DrainUnsupported {
             active: info.active_work(),
         });
     }
+    // Close admission FIRST on drain-capable gateways before deciding whether
+    // the gateway is idle, so new work cannot slip in between probe and Shutdown.
     match current(shared)?.call(Command::Drain).await {
         Ok(Reply::Ok) => {}
         Ok(Reply::Error(report)) => return Err(ControlError::Rejected(report)),
@@ -505,6 +563,11 @@ async fn begin_restart_when_idle(
             // Re-attach so an older gateway closing the socket on an unknown
             // command does not leave subsequent status/restart calls broken.
             replace(shared, Client::attach(root.into(), remote.clone()))?;
+            if info.active_work() == 0 {
+                let restarted =
+                    manage(shared, root, remote, GatewayAction::Restart, stopped).await?;
+                return Ok(IdleRestart::Completed(restarted));
+            }
             return Err(ControlError::DrainUnsupported {
                 active: info.active_work(),
             });

@@ -273,18 +273,27 @@ fn Notices() -> Element {
 }
 
 pub(crate) fn active_work_label(runs: usize, downloads: usize, background: usize) -> String {
-    match (runs, downloads) {
-        (0, 0) if background == 1 => "1 background delivery".into(),
-        (0, 0) if background > 1 => format!("{background} background deliveries"),
-        (0, 0) => String::new(),
-        (1, 0) => "1 agent run".into(),
-        (r, 0) => format!("{r} agent runs"),
-        (0, 1) => "1 download".into(),
-        (0, d) => format!("{d} downloads"),
-        (1, 1) => "1 agent run and 1 download".into(),
-        (1, d) => format!("1 agent run and {d} downloads"),
-        (r, 1) => format!("{r} agent runs and 1 download"),
-        (r, d) => format!("{r} agent runs and {d} downloads"),
+    let mut parts = Vec::new();
+    match runs {
+        0 => {}
+        1 => parts.push("1 agent run".to_owned()),
+        r => parts.push(format!("{r} agent runs")),
+    }
+    match downloads {
+        0 => {}
+        1 => parts.push("1 download".to_owned()),
+        d => parts.push(format!("{d} downloads")),
+    }
+    match background {
+        0 => {}
+        1 => parts.push("1 background delivery".to_owned()),
+        b => parts.push(format!("{b} background deliveries")),
+    }
+    match parts.len() {
+        0 => String::new(),
+        1 => parts.remove(0),
+        2 => format!("{} and {}", parts[0], parts[1]),
+        _ => format!("{}, {} and {}", parts[0], parts[1], parts[2]),
     }
 }
 
@@ -316,7 +325,7 @@ fn GatewayNoticeView(
     onaction: EventHandler<a206_core::GatewayAction>,
 ) -> Element {
     use a206_core::{BUILD_ID, GatewayAction, GatewayPhase};
-    let mut dismissed = use_signal(|| None::<(u32, Option<String>)>);
+    let mut dismissed = use_signal(|| None::<(String, u32, Option<String>)>);
     let mut confirm_now = use_signal(|| false);
 
     let Some(report) = report else {
@@ -400,7 +409,7 @@ fn GatewayNoticeView(
     if !info.is_outdated(BUILD_ID) {
         return rsx! {};
     }
-    let key = (info.pid, info.build.clone());
+    let key = (report.target.clone(), info.pid, info.build.clone());
     if dismissed.read().as_ref() == Some(&key) {
         return rsx! {};
     }
@@ -436,7 +445,7 @@ fn GatewayNoticeView(
                 Cluster { gap: ClusterGap::S2,
                     if active == 0 {
                         Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| onaction.call(GatewayAction::Restart),
+                            onclick: move |_| onaction.call(GatewayAction::RestartWhenIdle),
                             "Restart gateway"
                         }
                     } else {
@@ -586,5 +595,14 @@ mod palette_shortcut_tests {
         assert!(html.contains("Gateway is draining"), "{html}");
         assert!(html.contains("Restart when idle"), "{html}");
         assert!(html.contains("Resume accepting work"), "{html}");
+
+        assert_eq!(
+            active_work_label(0, 1, 1),
+            "1 download and 1 background delivery"
+        );
+        assert_eq!(
+            active_work_label(2, 1, 3),
+            "2 agent runs, 1 download and 3 background deliveries"
+        );
     }
 }

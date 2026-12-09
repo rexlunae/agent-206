@@ -1062,7 +1062,7 @@ mod native {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                                 report = controller.control(Control::Status).await?;
-                                if !report.pending_restart {
+                                if !report.pending_restart || report.failure_report().is_some() {
                                     break;
                                 }
                             }

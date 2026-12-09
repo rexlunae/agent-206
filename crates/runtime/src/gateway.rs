@@ -882,17 +882,38 @@ impl Gateway {
     }
     /// The stop effect belongs only to fresh execution, never a durable replay.
     async fn request_with_effect(&self, request: Request<Command>) -> (Response<Reply>, bool) {
+        self.dispatch(request, false).await
+    }
+    /// Run a command on behalf of background work (a scheduled job or messenger
+    /// turn) that was already admitted before graceful draining began.
+    pub(super) async fn request_admitted(
+        &self,
+        request: Request<Command>,
+        _work: &BackgroundWork,
+    ) -> Response<Reply> {
+        self.dispatch(request, true).await.0
+    }
+    async fn dispatch(
+        &self,
+        request: Request<Command>,
+        already_admitted: bool,
+    ) -> (Response<Reply>, bool) {
         let id = request.id;
         let operation = request.body.name();
         let span = tracing::info_span!("request", %id, operation);
-        let (body, stop) = tracing::Instrument::instrument(self.execute(request), span).await;
+        let (body, stop) =
+            tracing::Instrument::instrument(self.execute(request, already_admitted), span).await;
         let body = match body {
             Ok(reply) => reply,
             Err(error) => Reply::Error(crate::error::correlated(operation, id, &error)),
         };
         (Response { id, body }, stop)
     }
-    async fn execute(&self, request: Request<Command>) -> (Result<Reply>, bool) {
+    async fn execute(
+        &self,
+        request: Request<Command>,
+        already_admitted: bool,
+    ) -> (Result<Reply>, bool) {
         let id = request.id;
         let operation = request.body.name();
         let is_shutdown = matches!(request.body, Command::Shutdown);
@@ -916,18 +937,20 @@ impl Gateway {
             };
             // In-flight runs and downloads can still be approved, answered,
             // steered, paused, resumed or cancelled while gracefully draining
-            // so they can finish cleanly instead of deadlocking.
-            let in_flight_control = matches!(
-                request.body,
-                Command::ResolveApproval { .. }
-                    | Command::AnswerPrompt { .. }
-                    | Command::CancelRun { .. }
-                    | Command::CancelRunOf { .. }
-                    | Command::Steer { .. }
-                    | Command::PauseRun { .. }
-                    | Command::ResumeRun { .. }
-                    | Command::CancelDownload { .. }
-            );
+            // so they can finish cleanly instead of deadlocking. Background
+            // work already admitted before drain can also complete its Send.
+            let in_flight_control = already_admitted
+                || matches!(
+                    request.body,
+                    Command::ResolveApproval { .. }
+                        | Command::AnswerPrompt { .. }
+                        | Command::CancelRun { .. }
+                        | Command::CancelRunOf { .. }
+                        | Command::Steer { .. }
+                        | Command::PauseRun { .. }
+                        | Command::ResumeRun { .. }
+                        | Command::CancelDownload { .. }
+                );
             if admission.shutting_down || (admission.draining && !in_flight_control) {
                 return (Err(GatewayError::Draining), false);
             }
@@ -1625,7 +1648,11 @@ impl Gateway {
                     .lock()
                     .map_err(poisoned("gateway admission"))?;
                 let accepting_work = Some(!admission.closed());
-                let active_background = admission.background;
+                // Include admitted in-flight requests (e.g. a Send validating
+                // images before run registration) alongside background turns
+                // and outbound deliveries so graceful restart never treats
+                // work in preparation as idle.
+                let active_background = admission.background.saturating_add(admission.active);
                 drop(admission);
                 Ok(Reply::Gateway(GatewayInfo {
                     pid: std::process::id(),

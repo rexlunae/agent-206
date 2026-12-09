@@ -306,7 +306,7 @@ impl Gateway {
                 // An empty checklist has nothing to check, and a trigger
                 // that did not fire has nothing to report.
                 Ok(None) => (JobOutcome::Quiet, None),
-                Ok(Some(text)) => gateway.send_job(thread, &job.kind, text).await,
+                Ok(Some(text)) => gateway.send_job(thread, &job.kind, text, &_work).await,
             };
             // A refused message is reported again by the next check.
             let cursor = cursor.filter(|_| !matches!(outcome, JobOutcome::Refused(_)));
@@ -337,6 +337,7 @@ impl Gateway {
         thread: Id,
         kind: &JobKind,
         text: String,
+        work: &super::BackgroundWork,
     ) -> (JobOutcome, Option<String>) {
         // A conversation's messages are only ever added to, so the job's
         // message is the first with its text from here on.
@@ -353,15 +354,18 @@ impl Gateway {
             }
         };
         let reply = self
-            .request(Request {
-                id: Id::new_v4(),
-                body: Command::Send {
-                    thread,
-                    text: text.clone(),
-                    attachments: vec![],
-                    images: vec![],
+            .request_admitted(
+                Request {
+                    id: Id::new_v4(),
+                    body: Command::Send {
+                        thread,
+                        text: text.clone(),
+                        attachments: vec![],
+                        images: vec![],
+                    },
                 },
-            })
+                work,
+            )
             .await;
         match reply.body {
             Reply::Thread(thread) => (ended(kind, &thread), run_reply(&thread, &text, from)),
