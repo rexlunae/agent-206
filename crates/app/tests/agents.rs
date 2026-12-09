@@ -83,14 +83,33 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     let third = format!("Coder-{}", uuid::Uuid::new_v4().simple());
     let scratch = tempfile::tempdir()?;
     let prepared = scratch.path().join("prepared.toml");
+    // An editor whose path has a space, quoted as a user would.
+    let spaced = scratch.path().join("my editor");
+    std::fs::create_dir(&spaced)?;
+    let cp = spaced.join("cp");
+    std::fs::copy("/bin/cp", &cp)?;
     let edit_with = |text: String| {
         std::fs::write(&prepared, text)?;
         let mut command = app.command(&["agents", "edit", "coder"]);
         command
             .env_remove("VISUAL")
-            .env("EDITOR", format!("cp {}", prepared.display()))
+            .env(
+                "EDITOR",
+                format!("'{}' '{}'", cp.display(), prepared.display()),
+            )
             .env("TMPDIR", scratch.path());
         Ok::<_, anyhow::Error>(capture(command))
+    };
+    let kept = || -> Result<usize> {
+        Ok(std::fs::read_dir(scratch.path())?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("agent206-agent-")
+            })
+            .count())
     };
     support::checked(edit_with(text.replace(&name, &third))?.await?)?;
     let shown = capture(app.command(&["agents", "show", "coder"])).await?;
@@ -106,15 +125,7 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     ensure!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     ensure!(stderr.contains("your edit is in"), "{stderr}");
-    let kept = std::fs::read_dir(scratch.path())?
-        .filter_map(|entry| entry.ok())
-        .any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("agent206-coder-")
-        });
-    ensure!(kept, "the broken edit is kept");
+    ensure!(kept()? == 1, "the broken edit is kept");
     let shown = capture(app.command(&["agents", "show", "coder"])).await?;
     ensure!(String::from_utf8(shown.stdout)?.contains(&third));
 
@@ -138,6 +149,17 @@ async fn agents_are_created_edited_staffed_started_and_deleted() -> Result<()> {
     );
     ensure!(record["tool_permissions"]["edit_file"].as_str() == Some("ask"));
     support::checked(staff(&["--rounds", "3"]).await?)?;
+    // An edit the gateway refuses, narrowing below a grant, is kept too.
+    let current = String::from_utf8(
+        capture(app.command(&["agents", "show", "coder"]))
+            .await?
+            .stdout,
+    )?;
+    let output = edit_with(format!("{current}capabilities = []\n"))?.await?;
+    ensure!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    ensure!(stderr.contains("your edit is in"), "{stderr}");
+    ensure!(kept()? == 2, "the refused edit is kept");
     let listed: toml::Table = toml::from_str(&app.cli(&["staffing"]).await?)?;
     let record = &listed["staffing"][0];
     ensure!(record["budget"]["rounds"].as_integer() == Some(3));

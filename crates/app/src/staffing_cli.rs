@@ -53,11 +53,12 @@ pub struct SetStaffing {
     /// Model tokens per run, or `none` for no limit.
     #[arg(long, value_parser = limit)]
     tokens: Option<Limit>,
-    /// Model tokens per day on this project, or `none` for no limit.
+    /// Model tokens per day on this project, or `none` for no limit. Recorded
+    /// only: the gateway does not enforce a daily budget yet.
     #[arg(long, value_parser = limit)]
     daily_tokens: Option<Limit>,
-    /// Make this the project's default agent, which answers conversations
-    /// started without naming an agent.
+    /// Make this the project's default agent (AGT-032). Conversations started
+    /// without naming an agent do not use it yet.
     #[arg(long)]
     default: bool,
 }
