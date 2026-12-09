@@ -6,8 +6,71 @@
 //! staffing; each change names the record it replaces, so two clients cannot
 //! overwrite each other's edits. Each staffed project has exactly one
 //! default agent (AGT-032).
-use super::{Gateway, GatewayError, Result, check};
-use a206_core::{EventKind, Reply, Staffing, ToolBudget, agents::MAX_STAFFED_TOOLS};
+use super::{Gateway, GatewayError, Result, check, poisoned};
+use a206_core::{
+    Agent, EventKind, Id, Reply, Snapshot, Staffing, Thread, ToolBudget,
+    agents::{MAX_STAFFED_TOOLS, ThreadAgent},
+};
+
+/// Refuse a run of an agent's conversation, or of a helper under one,
+/// unless the agent is staffed on the conversation's project (AGT-031).
+/// Other conversations pass.
+pub(super) fn check_staffed(state: &Snapshot, thread: &Thread) -> Result<()> {
+    // The conversation and each ancestor, so a helper stops with its agent.
+    let mut current = Some(thread);
+    let mut depth = 0;
+    while let Some(t) = current {
+        if let Some(agent) = &t.agent {
+            check(
+                t.project.is_some_and(|project| {
+                    state
+                        .staffing
+                        .iter()
+                        .any(|s| s.project == project && s.agent == agent.id)
+                }),
+                GatewayError::Denied(
+                    "this agent is no longer staffed on the conversation's project",
+                ),
+            )?;
+        }
+        depth += 1;
+        check(
+            depth <= 64,
+            GatewayError::Invalid("conversation delegation is too deep"),
+        )?;
+        current = t.parent.and_then(|p| state.thread(p));
+    }
+    Ok(())
+}
+
+/// Refuse changing a grant, tool setting, budget or mode on an agent's
+/// conversation: its staffing sets those (AGT-030).
+pub(super) fn check_not_staffed(thread: &Thread) -> Result<()> {
+    check(
+        thread.agent.is_none(),
+        GatewayError::Denied(
+            "an agent's conversation takes its permissions and budget from the agent's staffing on the project",
+        ),
+    )
+}
+
+/// Give `thread` the authority `staffing` grants `agent` there: the grant
+/// within the agent's ceiling, the tool settings and the run budget.
+fn apply(
+    thread: &mut Thread,
+    staffing: &Staffing,
+    ceiling: &std::collections::BTreeSet<a206_core::Capability>,
+) {
+    thread.grant.capabilities = staffing
+        .capabilities
+        .intersection(ceiling)
+        .copied()
+        .collect();
+    thread.tool_permissions = staffing.tool_permissions.clone();
+    thread.tool_budget = staffing.budget;
+    // Staffed again after a removal: the staffing's tools apply once more.
+    thread.named_tools = None;
+}
 
 /// Most agents staffed on one project.
 pub(crate) const MAX_PER_PROJECT: usize = 64;
@@ -90,13 +153,28 @@ impl Gateway {
             }
         }
         let project = staffing.project;
+        // The agent's conversations on the project take the new authority
+        // at once; running calls re-check it (AUTH-032).
+        let ceiling = agent.ceiling();
+        let mut changed = vec![];
+        for thread in store.state.threads.iter_mut().filter(|t| {
+            t.project == Some(project) && t.agent.as_ref().is_some_and(|a| a.id == staffing.agent)
+        }) {
+            apply(thread, &staffing, &ceiling);
+            changed.push(thread.id);
+        }
         match current {
             Some(i) => store.state.staffing[i] = staffing,
             None => store.state.staffing.push(staffing),
         }
         store.persist(Some(EventKind::ProjectChanged { id: project }))?;
+        for id in changed {
+            store.persist(Some(EventKind::ThreadChanged { id }))?;
+        }
         drop(store);
         self.policy_changed();
+        // Background work beyond the new grants stops.
+        self.grants_changed()?;
         Ok(Reply::Ok)
     }
 
@@ -123,12 +201,102 @@ impl Gateway {
             ),
         )?;
         store.state.staffing.remove(index);
+        // The agent's conversations there lose every grant and tool setting,
+        // so their helpers, which are bounded by them, lose them too; their
+        // runs and their helpers' runs stop (AGT-033).
+        let mut withdrawn = vec![];
+        for thread in store.state.threads.iter_mut().filter(|t| {
+            t.project == Some(expected.project)
+                && t.agent.as_ref().is_some_and(|a| a.id == expected.agent)
+        }) {
+            // Every tool is denied: settings it had become Deny, and an empty
+            // task scope denies the rest, here and in every helper below.
+            thread.grant.capabilities.clear();
+            for permission in thread.tool_permissions.values_mut() {
+                *permission = a206_core::ToolPermission::Deny;
+            }
+            thread.named_tools = Some(Default::default());
+            withdrawn.push(thread.id);
+        }
+        let mut stopped: std::collections::BTreeSet<Id> = withdrawn.iter().copied().collect();
+        // Every descendant of a withdrawn conversation, however deep.
+        loop {
+            let more: Vec<Id> = store
+                .state
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.parent.is_some_and(|p| stopped.contains(&p)) && !stopped.contains(&t.id)
+                })
+                .map(|t| t.id)
+                .collect();
+            if more.is_empty() {
+                break;
+            }
+            stopped.extend(more);
+        }
         store.persist(Some(EventKind::ProjectChanged {
             id: expected.project,
         }))?;
+        for id in withdrawn {
+            store.persist(Some(EventKind::ThreadChanged { id }))?;
+        }
+        let running = self.running.lock().map_err(poisoned("run"))?;
+        for id in &stopped {
+            if let Some(token) = running.get(id) {
+                token.cancel();
+            }
+        }
+        drop(running);
         drop(store);
         self.policy_changed();
+        // Background work beyond the withdrawn grants stops.
+        self.grants_changed()?;
         Ok(Reply::Ok)
+    }
+
+    pub(super) fn start_agent_conversation(
+        &self,
+        project: Id,
+        agent: String,
+        title: String,
+    ) -> Result<Reply> {
+        check(
+            !title.trim().is_empty() && title.len() <= 512,
+            GatewayError::Invalid("thread title must be 1–512 bytes"),
+        )?;
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        let staffing = store
+            .state
+            .staffing
+            .iter()
+            .find(|s| s.project == project && s.agent == agent)
+            .cloned()
+            .ok_or(GatewayError::Denied(
+                "this agent is not staffed on that project",
+            ))?;
+        let definition: Agent = crate::agents::find(&agents, &agent)?;
+        check(
+            !definition.definition.disabled,
+            GatewayError::Denied("this agent is disabled"),
+        )?;
+        // Operate and Manage have no mode yet; conversations still run by
+        // mode until functions replace modes (AGT-080).
+        let mode = definition
+            .definition
+            .function
+            .mode()
+            .ok_or(GatewayError::Invalid(
+                "conversations with Operate and Manage agents are not available yet",
+            ))?;
+        let mut thread = Thread::new(title, mode);
+        thread.project = Some(project);
+        thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+        apply(&mut thread, &staffing, &definition.ceiling());
+        store.state.threads.push(thread.clone());
+        store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
+        Ok(Reply::Thread(Box::new(thread)))
     }
 
     /// Create or update an agent. An update that would leave a project's

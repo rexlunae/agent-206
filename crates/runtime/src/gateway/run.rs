@@ -316,6 +316,7 @@ impl Gateway {
             GatewayError::Invalid("tool names are 1–64 ASCII letters, digits, `_` or `-`"),
         )?;
         let mut store = self.lock()?;
+        super::staffing::check_not_staffed(store.thread(id)?)?;
         let view = view(&store, id)?;
         // An ancestor that has not set the tool leaves it at the host's
         // policy, which caps every conversation's setting anyway, unless it
@@ -412,6 +413,7 @@ impl Gateway {
             ),
         )?;
         let mut store = self.lock()?;
+        super::staffing::check_not_staffed(store.thread(id)?)?;
         let previous = store.thread(id)?.tool_budget;
         check(
             expected.is_none_or(|expected| expected == previous),
@@ -512,11 +514,21 @@ impl Gateway {
             if self.lock()?.remaining()? < NEXT_ROUND {
                 return Ok(Ended::Failed(GatewayError::HistoryFull));
             }
-            // The token budget may have been lowered while a tool ran or an
-            // approval waited; no request starts over it, compaction included.
+            // The token or round budget may have been lowered while a tool ran
+            // or an approval waited; no request starts over it, compaction
+            // included.
             let budget = effective_budget(&*self.lock()?, run.thread)?;
             if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
                 return Ok(Ended::Failed(error.into()));
+            }
+            // So may the round limit: a round over it never starts.
+            if round > budget.rounds {
+                return Ok(Ended::Failed(
+                    RunError::Rounds {
+                        rounds: budget.rounds,
+                    }
+                    .into(),
+                ));
             }
             // Messages steered to the run join it here, between rounds and
             // before the compaction check counts them.

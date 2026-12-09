@@ -869,6 +869,11 @@ pub struct Thread {
     /// delegates to, instead of taking its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_tools: Option<BTreeSet<String>>,
+    /// The agent this conversation belongs to, as its definition was when
+    /// the conversation started (AGT-006). Its authority comes from the
+    /// agent's staffing on the conversation's project, never from this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Box<agents::ThreadAgent>>,
 }
 /// One step of a conversation's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -952,6 +957,7 @@ impl Thread {
             profile: None,
             team: None,
             named_tools: None,
+            agent: None,
         }
     }
 }
@@ -1619,6 +1625,14 @@ pub enum Command {
         id: String,
         expected_digest: String,
     },
+    /// Start a conversation with an agent on a project it is staffed on and
+    /// is not disabled (AGT-031, AGT-007). Its grant, tool settings and run
+    /// budget are the staffing's, within the agent's ceiling.
+    StartAgentConversation {
+        project: Id,
+        agent: String,
+        title: String,
+    },
     /// Staff an agent on a project, or change its staffing there.
     /// `expected` is the record the user opened, absent only for a new one;
     /// a stale one fails with a conflict. Setting `default` makes this the
@@ -1814,6 +1828,7 @@ impl Command {
             Self::Agent { .. } => "agent",
             Self::SaveAgent { .. } => "save_agent",
             Self::DeleteAgent { .. } => "delete_agent",
+            Self::StartAgentConversation { .. } => "start_agent_conversation",
             Self::SetStaffing { .. } => "set_staffing",
             Self::RemoveStaffing { .. } => "remove_staffing",
             Self::SaveAgentProfile { .. } => "save_agent_profile",

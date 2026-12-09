@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 7 | 12 | 20 | 4 |
+| Agents | 7 | 15 | 17 | 4 |
 | Tickets | 2 | 12 | 29 | 2 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 24 | 9 | 1 | 2 |
@@ -77,20 +77,20 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
 | AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); no client or CLI uses them yet, and delete has no open-ticket check because tickets do not exist |
-| AGT-006 | Partial | Subagents record profile ID, name, SHA-256 and instructions; ordinary conversations have no agent |
-| AGT-007 | Missing | |
+| AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
+| AGT-007 | Partial | A disabled agent cannot start new conversations; its existing conversations still run; tickets do not exist |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`); Manage lacks ManageCredentials, which does not exist; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
 | AGT-012 | Missing | No ticket tools |
 | AGT-020 | Conflicts | Prompt is mode prompt, then profile instructions, then project files including `SOUL.md`; no role, personality or ticket brief sections |
-| AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; no statement covering role, personality or other agents' text |
+| AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Conflicts | `SOUL.md` and `IDENTITY.md` are read as instruction files |
-| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); runs do not use them yet, since conversations are not attached to agents, and the daily budget is not enforced |
-| AGT-031 | Missing | |
+| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
+| AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project (gateway test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
-| AGT-033 | Missing | |
+| AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Missing | |
 | AGT-041 | Partial | Work items start on an explicit user "Start", not automatically |
 | AGT-042 | Missing | |
