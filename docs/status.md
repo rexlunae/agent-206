@@ -85,17 +85,16 @@ The sidebar is a fixed list of areas grouped as the specification models the
 product: Home, Chat and Inbox; Work (Projects, Work board, Running, Activity);
 Agents (Agents, Schedules); Library (Extensions, Memory, Files & git,
 Downloads); and, at its foot, one Settings entry and the gateway's connection
-state in color (green while it answers), which opens the Gateway page. It lists
+state in color (green while it answers), which opens Settings at its Gateway page. It lists
 no conversations, so it never grows, and it collapses to an icon rail, which is
 how it starts beside the Chat and Settings areas' own lists; each of the two
 widths is remembered. New chat and Search are above the conversation list, whose rows are one line each with a state badge. There is no application-wide top bar or status bar: each view has
 one header, tinted with the theme's accent, with its icon, its name and its own
 actions; there are no browser-style Back/Forward buttons. Home opens with the
 theme's feature surface (a summary, New chat, Continue setup, Open a project). Settings is an area
-of its own: a pane lists its pages (General; Connections, Messengers and Joshua;
-Commands & git and Security) beside the one that is open, and the sidebar marks
-Settings as the current section. Gateway opens from the sidebar's footer and from
-General. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
+of its own: a pane lists its pages (General; Gateway, Connections, Messengers and
+Joshua; Commands & git and Security) beside the one that is open, and the sidebar
+marks Settings as the current section. Agents (`/agents`, formerly Agent modes under Settings) is a page of its
 own with a tab each for profiles, teams and mode prompts. Pages list what exists;
 adding to a list (a provider, a search service, a program directory, a git
 credential) is a form in a dialog, and the provider library opens in one.

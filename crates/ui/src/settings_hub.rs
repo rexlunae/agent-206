@@ -17,7 +17,7 @@ pub(crate) fn sections() -> [SettingsSection; 2] {
     [
         SettingsSection {
             title: "Connections & services",
-            items: vec![Providers {}, Messengers {}, Joshua {}],
+            items: vec![Gateway {}, Providers {}, Messengers {}, Joshua {}],
         },
         SettingsSection {
             title: "Permissions & security",
@@ -61,16 +61,13 @@ pub(crate) fn Settings() -> Element {
     let state = use_context::<State>();
     let tasks = crate::tasks::Tasks::listener();
     rsx! { PageFrame { icon: IconName::Settings, title: "General",
-        description: "How this app looks, the gateway it is connected to, and setting it up.",
+        description: "How this app looks, and setting it up.",
         GridAuto {
             Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
                 Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
                     onclick: move |_| { let mut open = state.appearance; open.set(true); },
                     "Change appearance"
                 }
-            }
-            Shortcut { icon: Route::Gateway {}.icon(), title: "Gateway", note: "The gateway's connection, process and service health.",
-                LinkButton { variant: ButtonVariant::Secondary, href: Route::Gateway {}.to_string(), "Open Gateway" }
             }
             Shortcut { icon: IconName::Check, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
                 Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
