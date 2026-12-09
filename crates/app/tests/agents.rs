@@ -279,7 +279,15 @@ async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> 
     let source = tempfile::tempdir()?;
     let workspace = source.path().join("workspace");
     std::fs::create_dir_all(&workspace)?;
-    std::fs::write(source.path().join("config.toml"), "")?;
+    // A custom provider the import would add, so that importing before
+    // the refusal below would show.
+    let provider = format!("claw-{}", uuid::Uuid::new_v4().simple());
+    std::fs::write(
+        source.path().join("config.toml"),
+        format!(
+            "[[custom_providers]]\nid = \"{provider}\"\nbase_url = \"https://models.example.test/v1\"\n"
+        ),
+    )?;
     let (soul, identity) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     std::fs::write(workspace.join("SOUL.md"), format!("\n{soul}\n"))?;
     std::fs::write(workspace.join("IDENTITY.md"), identity.to_string())?;
@@ -332,6 +340,14 @@ async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> 
     ensure!(!output.status.success());
     ensure!(String::from_utf8(output.stderr)?.contains("default agent"));
     ensure!(!app.root.join("imports").exists());
+    let snapshot = app.snapshot().await?;
+    ensure!(
+        !snapshot
+            .settings
+            .providers
+            .iter()
+            .any(|p| p.base_url.contains("models.example.test"))
+    );
 
     let apply = [
         "import",
@@ -350,6 +366,14 @@ async fn a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import() -> 
         ensure!(!current.contains("personality"), "{current}");
     }
     support::checked(with_input(&app, &apply, "y\n").await?)?;
+    let snapshot = app.snapshot().await?;
+    ensure!(
+        snapshot
+            .settings
+            .providers
+            .iter()
+            .any(|p| p.base_url.contains("models.example.test"))
+    );
     let current = app.cli(&["agents", "show", "helper"]).await?;
     let saved: toml::Table = toml::from_str(&current)?;
     ensure!(
