@@ -5073,6 +5073,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
     let lend = |lender: &str, terms: LeaseTerms| Request::Lend {
         lender: lender.to_owned(),
         terms,
+        id: None,
     };
     let lease = |reply: Result<Reply, ClientError>| match reply {
         Ok(Reply::Lease(lease)) => *lease,
@@ -5183,4 +5184,89 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         }
         other => panic!("expected leases, got {other:?}"),
     }
+
+    // The gateway may name the lease's ID, and withdraw a lend it never
+    // heard back from: a lease made with that ID ends, and a lend naming it
+    // later is refused.
+    let named = |id| Request::Lend {
+        lender: "lead".to_owned(),
+        terms: terms("coder"),
+        id: Some(id),
+    };
+    let withdraw = |id| Request::WithdrawLease { id };
+    let made = uuid::Uuid::new_v4();
+    assert_eq!(lease(gateway.call(named(made)).await).id, made);
+    assert_eq!(
+        denied(gateway.call(named(made)).await),
+        BrokerError::Lease(LeaseRefusal::IdTaken)
+    );
+    assert!(ok(gateway.call(call("coder", ticket)).await));
+    assert_eq!(denied(a.call(withdraw(made)).await), BrokerError::Forbidden);
+    gateway.call(withdraw(made)).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(call("coder", ticket)).await),
+        BrokerError::Denied(Denial::LeaseRequired)
+    );
+    let never = uuid::Uuid::new_v4();
+    gateway.call(withdraw(never)).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(named(never)).await),
+        BrokerError::Lease(LeaseRefusal::Withdrawn)
+    );
+    match a.call(Request::Leases).await {
+        Ok(Reply::Leases(leases)) => {
+            assert!(leases.iter().all(|l| l.id != never));
+            let ended = leases.iter().find(|l| l.id == made).unwrap();
+            assert!(matches!(
+                ended.state,
+                LeaseState::Revoked {
+                    by: LeaseEnd::Withdrawn,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected leases, got {other:?}"),
+    }
+    // A client older than gateway-chosen IDs reads a withdrawn lease as
+    // revoked by its lender, a reason it knows.
+    let replies = greeted_calls(&root, Role::User, LEASE_ID_VERSION - 1, Request::Leases).await;
+    match &replies[..] {
+        [Reply::Ok, Reply::Leases(leases)] => {
+            let ended = leases.iter().find(|l| l.id == made).unwrap();
+            assert!(matches!(
+                ended.state,
+                LeaseState::Revoked {
+                    by: LeaseEnd::Lender,
+                    ..
+                }
+            ));
+        }
+        other => panic!("expected leases, got {other:?}"),
+    }
+}
+
+/// Greet at `version` on a raw connection, then send `request`; both replies.
+async fn greeted_calls(root: &Path, role: Role, version: u16, request: Request) -> Vec<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket_path(root))
+        .await
+        .unwrap();
+    for body in [Request::Hello { role, version }, request] {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+    }
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 64 * 1024];
+    let mut replies = Vec::new();
+    while replies.len() < 2 {
+        let count = stream.read(&mut bytes).await.unwrap();
+        assert_ne!(count, 0, "the broker closed the connection");
+        let got: Vec<a206_protocol::Response<Reply>> = decoder.feed(&bytes[..count]).unwrap();
+        replies.extend(got.into_iter().map(|r| r.body));
+    }
+    replies
 }

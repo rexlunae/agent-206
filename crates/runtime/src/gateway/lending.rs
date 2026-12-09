@@ -18,10 +18,11 @@ pub(super) type InFlight = Arc<Mutex<Lends>>;
 pub(super) struct Lends {
     /// Lends sent, or about to be sent, to the broker and not yet answered.
     running: BTreeMap<Id, usize>,
-    /// Tickets with a lend whose broker call failed without an answer: the
-    /// broker may have made its lease anyway, so the ticket's leases must
-    /// end again before it can reopen.
-    uncertain: BTreeSet<Id>,
+    /// Lends whose broker call failed without an answer, and whose
+    /// withdrawal failed too, by ticket and lease ID: the broker may have
+    /// made the lease anyway, or may still make it, so each is withdrawn
+    /// when the ticket's leases end, before it can reopen.
+    uncertain: BTreeMap<Id, BTreeSet<Id>>,
     /// Closes and reopens ending a ticket's leases, from the write (or the
     /// check before it) until the broker answered: none overlaps another,
     /// and no lend starts meanwhile, so a late cleanup never ends a lease
@@ -62,8 +63,8 @@ impl Drop for CleanupGuard {
 pub(super) struct LendState {
     /// A lend is running: a close is not confirmed and a reopen waits.
     pub running: bool,
-    /// A lend failed without an answer: a close is not confirmed and a
-    /// reopen ends the ticket's leases first.
+    /// A lend failed without an answer and is not yet withdrawn: a reopen
+    /// ends the ticket's leases first, and withdraws it.
     pub uncertain: bool,
 }
 
@@ -74,8 +75,9 @@ pub(super) struct LendState {
 struct LendGuard {
     lends: InFlight,
     ticket: Id,
-    /// The broker call ended without an answer.
-    uncertain: bool,
+    /// The lease ID of a broker call that ended without an answer and
+    /// could not be withdrawn.
+    uncertain: Option<Id>,
 }
 impl Drop for LendGuard {
     fn drop(&mut self) {
@@ -83,8 +85,8 @@ impl Drop for LendGuard {
         // leaves its closure unconfirmed: the safe side.
         if let Ok(mut lends) = self.lends.lock() {
             Lends::uncount(&mut lends.running, self.ticket);
-            if self.uncertain {
-                lends.uncertain.insert(self.ticket);
+            if let Some(id) = self.uncertain {
+                lends.uncertain.entry(self.ticket).or_default().insert(id);
             }
         }
     }
@@ -96,7 +98,7 @@ impl Gateway {
         let lends = self.lends.lock().map_err(poisoned("lends"))?;
         Ok(LendState {
             running: lends.running.contains_key(&ticket),
-            uncertain: lends.uncertain.contains(&ticket),
+            uncertain: lends.uncertain.contains_key(&ticket),
         })
     }
     /// A close of `ticket` is about to end its leases. Called under the
@@ -124,7 +126,7 @@ impl Gateway {
         )?;
         let state = LendState {
             running: false,
-            uncertain: lends.uncertain.contains(&ticket),
+            uncertain: lends.uncertain.contains_key(&ticket),
         };
         Lends::count(&mut lends.cleaning, ticket);
         Ok((
@@ -135,14 +137,26 @@ impl Gateway {
             state,
         ))
     }
-    /// The broker ended `ticket`'s leases after every uncertain lend for
-    /// it had ended.
-    pub(super) fn lends_settled(&self, ticket: Id) -> Result<()> {
-        self.lends
-            .lock()
-            .map_err(poisoned("lends"))?
+    /// The lease IDs of `ticket`'s lends not yet withdrawn.
+    pub(super) fn uncertain_lends(&self, ticket: Id) -> Result<Vec<Id>> {
+        let lends = self.lends.lock().map_err(poisoned("lends"))?;
+        Ok(lends
             .uncertain
-            .remove(&ticket);
+            .get(&ticket)
+            .map(|ids| ids.iter().copied().collect())
+            .unwrap_or_default())
+    }
+    /// The broker withdrew `withdrawn`, lends for `ticket`.
+    pub(super) fn lends_withdrawn(&self, ticket: Id, withdrawn: &[Id]) -> Result<()> {
+        let mut lends = self.lends.lock().map_err(poisoned("lends"))?;
+        if let Some(ids) = lends.uncertain.get_mut(&ticket) {
+            for id in withdrawn {
+                ids.remove(id);
+            }
+            if ids.is_empty() {
+                lends.uncertain.remove(&ticket);
+            }
+        }
         Ok(())
     }
 }
@@ -213,15 +227,18 @@ impl Lending {
         Ok(LendGuard {
             lends: self.base.lends.clone(),
             ticket,
-            uncertain: false,
+            uncertain: None,
         })
     }
 
     /// `lender` lends a credential for `ticket`, the open ticket it works
     /// in the calling conversation. Lending after the ticket closed is
     /// refused. A close written while the lend runs is not confirmed, and
-    /// the ticket cannot reopen until the broker has answered; if the call
-    /// failed without an answer, a reopen ends the ticket's leases first.
+    /// the ticket cannot reopen until the broker has answered. The gateway
+    /// names the lease's ID, so if the call fails without an answer it
+    /// withdraws the lend: the broker ends a lease made with that ID and
+    /// refuses the lend if it runs later. Until a withdrawal succeeds, the
+    /// ticket's closure is not confirmed and a reopen withdraws it first.
     pub async fn lend(
         &self,
         lender: &str,
@@ -265,15 +282,26 @@ impl Lending {
         tokio::spawn(async move {
             // Move the whole guard in; a field alone would leave it behind.
             let mut lending = lending;
-            let made = crate::provider::lend(&root, pairing.as_ref(), lender, terms).await;
-            // Only the broker's own refusal says no lease was made.
-            lending.uncertain = !matches!(
+            let id = Id::new_v4();
+            // A lend never sent (no broker, or one too old) made no lease.
+            let made = crate::provider::lend(&root, pairing.as_ref(), lender, terms, id).await?;
+            // Only the broker's own refusal says no lease was made. Without
+            // an answer, the lend may still run in the broker: withdraw it,
+            // and keep it for the ticket's cleanup if that fails too.
+            let answered = matches!(
                 made,
                 Ok(_)
                     | Err(crate::provider::ProviderError::Broker(
                         a206_broker::ClientError::Broker(_)
                     ))
             );
+            if !answered
+                && let Err(error) =
+                    crate::provider::withdraw_lease(&root, pairing.as_ref(), id).await
+            {
+                crate::error::handle("withdraw_lease", &error);
+                lending.uncertain = Some(id);
+            }
             let lease = made?;
             // A close written while this lend ran left its closure
             // unconfirmed, and the ticket cannot reopen before this task
@@ -333,8 +361,9 @@ mod tests {
             .body
     }
 
-    /// A lend whose outcome is unknown keeps its ticket's closure from
-    /// vouching for its leases, and keeps the ticket from reopening.
+    /// A lend in flight keeps its ticket's closure from vouching for its
+    /// leases and the ticket from reopening; one that failed unanswered is
+    /// withdrawn when the ticket's leases end.
     #[tokio::test]
     async fn a_close_during_a_lend_is_not_confirmed() {
         let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -482,39 +511,66 @@ mod tests {
                 .unwrap()
         );
 
-        // A lend that failed without the broker's answer may have made a
-        // lease: no close vouches for it until a reopen ended the leases.
+        // A lend that failed without the broker's answer, and could not be
+        // withdrawn then, is withdrawn when the ticket's leases end: until
+        // then the ticket reopens only after withdrawing it.
         assert!(matches!(
             status(StatusChange::Reopen).await,
             Reply::Ticket(_)
         ));
         let mut failed = lending.start_lend(&agent, ticket.id).unwrap();
-        failed.uncertain = true;
+        let unanswered = Id::new_v4();
+        failed.uncertain = Some(unanswered);
         drop(failed);
         let state = gateway.lending_for(ticket.id).unwrap();
         assert!(state.uncertain && !state.running);
+        assert_eq!(
+            gateway.uncertain_lends(ticket.id).unwrap(),
+            vec![unanswered]
+        );
         // Reopening an open ticket is refused without touching its leases,
-        // so the mark stays for the reopen after it closes.
+        // so the lend stays to withdraw when it closes.
         assert!(matches!(
             status(StatusChange::Reopen).await,
             Reply::Error(_)
         ));
         assert!(gateway.lending_for(ticket.id).unwrap().uncertain);
+        // Without a vault no lease was made, so the close withdraws it at
+        // once and is confirmed.
         assert!(matches!(
             status(StatusChange::Cancel { reason: word() }).await,
             Reply::Ticket(_)
         ));
         assert!(
-            !gateway
+            gateway
                 .lock()
                 .unwrap()
                 .ticket_closure_confirmed(ticket.id)
                 .unwrap()
         );
+        assert_eq!(
+            gateway.lending_for(ticket.id).unwrap(),
+            LendState::default()
+        );
+
+        // A lend never sent, here for want of a broker to reach, leaves
+        // nothing to withdraw.
         assert!(matches!(
             status(StatusChange::Reopen).await,
             Reply::Ticket(_)
         ));
+        let vault = a206_broker::vault_path(profile.path());
+        std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        std::fs::write(&vault, b"").unwrap();
+        let terms = LendTerms {
+            credential: word(),
+            recipient: agent.clone(),
+            destinations: vec!["https://api.example.test".into()],
+            lasts_secs: 60,
+            max_uses: None,
+            business_case: word(),
+        };
+        assert!(lending.lend(&agent, Some(ticket.id), terms).await.is_err());
         assert_eq!(
             gateway.lending_for(ticket.id).unwrap(),
             LendState::default()

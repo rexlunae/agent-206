@@ -579,24 +579,36 @@ async fn lease_client(
     }
     Ok(client)
 }
-/// `lender` lends a credential on `terms` (AUTH-085); the lease made, live
-/// or waiting for the user's approval.
+/// `lender` lends a credential on `terms` as lease `id` (AUTH-085); the
+/// lease made, live or waiting for the user's approval. The gateway names
+/// the ID so it can withdraw a lend whose answer it never got
+/// ([`withdraw_lease`]), which needs a broker that takes it. The outer
+/// error means the lend was never sent (no broker, or one too old); the
+/// inner result is the sent call's.
 #[cfg(unix)]
 pub async fn lend(
     root: &std::path::Path,
     pairing: Option<&a206_core::BrokerPairing>,
     lender: String,
     terms: a206_vault::LeaseTerms,
-) -> Result<a206_vault::Lease, ProviderError> {
-    let mut client = lease_client(root, pairing).await?;
-    match client
-        .call(a206_broker::Request::Lend { lender, terms })
-        .await
-        .map_err(ProviderError::Broker)?
-    {
-        a206_broker::Reply::Lease(lease) => Ok(*lease),
-        _ => Err(ProviderError::UnexpectedReply),
+    id: uuid::Uuid,
+) -> Result<Result<a206_vault::Lease, ProviderError>, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::LEASE_ID_VERSION {
+        return Err(ProviderError::BrokerTooOld);
     }
+    let reply = client
+        .call(a206_broker::Request::Lend {
+            lender,
+            terms,
+            id: Some(id),
+        })
+        .await;
+    Ok(match reply.map_err(ProviderError::Broker) {
+        Ok(a206_broker::Reply::Lease(lease)) => Ok(*lease),
+        Ok(_) => Err(ProviderError::UnexpectedReply),
+        Err(error) => Err(error),
+    })
 }
 #[cfg(not(unix))]
 pub async fn lend(
@@ -604,7 +616,38 @@ pub async fn lend(
     _: Option<&a206_core::BrokerPairing>,
     _: String,
     _: a206_vault::LeaseTerms,
-) -> Result<a206_vault::Lease, ProviderError> {
+    _: uuid::Uuid,
+) -> Result<Result<a206_vault::Lease, ProviderError>, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
+/// Withdraw the lend that named lease `id`, whose answer the gateway never
+/// got: a lease made with it ends, and the lend is refused if the broker
+/// has not run it yet.
+#[cfg(unix)]
+pub async fn withdraw_lease(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    id: uuid::Uuid,
+) -> Result<(), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::LEASE_ID_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::WithdrawLease { id })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Ok => Ok(()),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn withdraw_lease(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: uuid::Uuid,
+) -> Result<(), ProviderError> {
     Err(ProviderError::NoBroker)
 }
 /// The leases `agent` gave or received, as the vault lists them.

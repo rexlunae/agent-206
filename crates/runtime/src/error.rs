@@ -291,7 +291,9 @@ impl Classified for a206_broker::BrokerError {
                 match refusal {
                     L::NotLender | L::NotYours => ErrorKind::PermissionDenied,
                     L::NotFound => ErrorKind::NotFound,
-                    L::NotPending | L::Ended | L::TooMany => ErrorKind::Conflict,
+                    L::NotPending | L::Ended | L::TooMany | L::IdTaken | L::Withdrawn => {
+                        ErrorKind::Conflict
+                    }
                     L::ToItself
                     | L::Recipient
                     | L::Destinations

@@ -294,8 +294,8 @@ impl Gateway {
             // Only a closed ticket reopens; an open one keeps its leases
             // and is refused when the change is written.
             if unconfirmed || (closed && lends.uncertain) {
-                // Ending them when it closed failed, or a lend may have
-                // made a lease the gateway never heard of: a lease lent
+                // Ending them when it closed failed, or a lend the gateway
+                // never heard back from is not yet withdrawn: a lease lent
                 // before it closed must not come back with it, so they end
                 // first, and the ticket stays closed if they cannot. The
                 // guard goes with the broker call, so a dropped request
@@ -307,9 +307,6 @@ impl Gateway {
                 })
                 .await?;
                 ended?;
-                if lends.uncertain {
-                    self.lends_settled(id)?;
-                }
                 Some(guard)
             } else {
                 Some(guard)
@@ -329,9 +326,9 @@ impl Gateway {
                 // A lend in flight when it closed may make its lease after
                 // the broker ends the ticket's leases, so that closure is
                 // left unconfirmed: a reopen ends the leases again first.
-                // Lends starting after the write see the ticket closed.
-                let lends = this.lending_for(id)?;
-                let lending = lends.running || lends.uncertain;
+                // Lends starting after the write see the ticket closed; one
+                // that failed unanswered is withdrawn with the leases.
+                let lending = this.lending_for(id)?.running;
                 // The change is saved, so a failure is logged rather than
                 // returned: the gateway never names a closed ticket on a
                 // credential use, so its leases cannot be spent; they end
@@ -350,16 +347,21 @@ impl Gateway {
         Ok(view)
     }
 
-    /// Ask the broker to end the leases lent for a ticket, when there is a
+    /// Ask the broker to end the leases lent for a ticket, and to withdraw
+    /// every lend for it the gateway never heard back from, when there is a
     /// vault.
     async fn try_end_ticket_leases(&self, ticket: Id) -> Result<()> {
         let root = self.lock()?.root.clone();
-        if !a206_broker::vault_path(&root).exists() {
-            return Ok(());
+        let unanswered = self.uncertain_lends(ticket)?;
+        if a206_broker::vault_path(&root).exists() {
+            let pairing = self.pairing()?;
+            crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await?;
+            for &lease in &unanswered {
+                crate::provider::withdraw_lease(&root, pairing.as_ref(), lease).await?;
+            }
         }
-        let pairing = self.pairing()?;
-        crate::provider::end_ticket_leases(&root, pairing.as_ref(), ticket).await?;
-        Ok(())
+        // Without a vault no lease can be made.
+        self.lends_withdrawn(ticket, &unanswered)
     }
 
     /// Write a change; when it closed the ticket, the closure it began.

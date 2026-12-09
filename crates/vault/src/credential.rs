@@ -779,11 +779,13 @@ mod tests {
         };
         // Lending is an agent use too: the switch must be on.
         assert!(matches!(
-            vault.lend("lender", terms.clone(), now),
+            vault.lend("lender", terms.clone(), uuid::Uuid::new_v4(), now),
             Err(Error::Denied(Denial::AgentAccessDisabled))
         ));
         vault.set_agent_access(true).unwrap();
-        let lease = vault.lend("lender", terms.clone(), now).unwrap();
+        let lease = vault
+            .lend("lender", terms.clone(), uuid::Uuid::new_v4(), now)
+            .unwrap();
         assert_eq!(lease.state, crate::LeaseState::Live);
         vault.lock();
         vault.unlock(&password).unwrap();
@@ -822,7 +824,9 @@ mod tests {
         ));
         // Disabling the lender's entry ends what it lent, though its level
         // stays `lend`.
-        let first = vault.lend("lender", terms.clone(), now).unwrap();
+        let first = vault
+            .lend("lender", terms.clone(), uuid::Uuid::new_v4(), now)
+            .unwrap();
         let mut paused = list.clone();
         paused.get_mut("lender").unwrap().disabled = Some(crate::EntryDisabler::User);
         vault.set_agent_list(&name, &paused, now).unwrap();
@@ -837,7 +841,9 @@ mod tests {
         );
         vault.set_agent_list(&name, &list, now).unwrap();
         // Taking away the lender's `lend` ends what it lent.
-        let second = vault.lend("lender", terms.clone(), now).unwrap();
+        let second = vault
+            .lend("lender", terms.clone(), uuid::Uuid::new_v4(), now)
+            .unwrap();
         let demoted = crate::AgentList::from([
             ("lender".to_owned(), entry(crate::AgentLevel::Use)),
             ("leaser".to_owned(), entry(crate::AgentLevel::Lease)),
@@ -852,6 +858,26 @@ mod tests {
                 at: now
             }
         );
+        // A withdrawn lend's lease ends, once.
+        vault.set_agent_list(&name, &list, now).unwrap();
+        let third = vault
+            .lend("lender", terms.clone(), uuid::Uuid::new_v4(), now)
+            .unwrap();
+        let withdrawn = vault.withdraw_lease(third.id, now).unwrap();
+        assert_eq!(
+            withdrawn
+                .iter()
+                .map(|l| (l.id, l.state))
+                .collect::<Vec<_>>(),
+            vec![(
+                third.id,
+                crate::LeaseState::Revoked {
+                    by: crate::LeaseEnd::Withdrawn,
+                    at: now
+                }
+            )]
+        );
+        assert!(vault.withdraw_lease(third.id, now).unwrap().is_empty());
         // Deleting the credential deletes its leases.
         vault.delete_credential(&name).unwrap();
         assert!(vault.leases().unwrap().is_empty());

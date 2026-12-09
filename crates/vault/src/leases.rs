@@ -34,9 +34,16 @@ impl Vault {
         self.commit(|inner| write_leases(inner, json.as_deref()))
     }
 
-    /// `lender` lends a credential on `terms` (AUTH-085, AUTH-086). Agent
-    /// access must be on and the credential enabled, as for any agent use.
-    pub fn lend(&mut self, lender: &str, terms: LeaseTerms, now: u64) -> Result<Lease, Error> {
+    /// `lender` lends a credential on `terms` as lease `id` (AUTH-085,
+    /// AUTH-086). Agent access must be on and the credential enabled, as for
+    /// any agent use.
+    pub fn lend(
+        &mut self,
+        lender: &str,
+        terms: LeaseTerms,
+        id: Uuid,
+        now: u64,
+    ) -> Result<Lease, Error> {
         if !self.agent_access()? {
             return Err(crate::Denial::AgentAccessDisabled.into());
         }
@@ -52,7 +59,7 @@ impl Vault {
             &meta.destinations,
             lender,
             terms,
-            Uuid::new_v4(),
+            id,
             now,
         )?;
         self.store_leases(&leases)?;
@@ -85,6 +92,13 @@ impl Vault {
     /// Returns the leases it ended.
     pub fn end_ticket_leases(&mut self, ticket: Uuid, now: u64) -> Result<Vec<Lease>, Error> {
         self.end_leases(LeaseEnd::TicketClosed, now, |l| l.terms.ticket == ticket)
+    }
+
+    /// End lease `id` if it was made and is still open, because the
+    /// gateway withdrew the lend that asked for it. Returns the lease it
+    /// ended, if any.
+    pub fn withdraw_lease(&mut self, id: Uuid, now: u64) -> Result<Vec<Lease>, Error> {
+        self.end_leases(LeaseEnd::Withdrawn, now, |l| l.id == id)
     }
 
     pub(crate) fn end_leases(

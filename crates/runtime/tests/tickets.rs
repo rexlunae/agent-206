@@ -979,6 +979,7 @@ async fn closing_a_ticket_ends_the_leases_lent_for_it() {
                 max_uses: None,
                 business_case: "run the ticket's checks".into(),
             },
+            id: None,
         })
         .await
         .unwrap()

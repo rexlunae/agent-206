@@ -30,17 +30,19 @@ use zeroize::Zeroizing;
 /// 24 adds encrypted-panel credential deletion; native DeleteCredential is unchanged.
 /// 25 adds [`Request::AgentList`] and [`Request::SetAgentList`]; 26 adds
 /// [`UseFor`] to provider, git and SSH key calls; 27 adds credential leases
-/// ([`Request::Lend`] and the requests after it).
+/// ([`Request::Lend`] and the requests after it); 28 lets the gateway choose
+/// a lease's ID ([`Request::Lend`]'s `id`) and withdraw a lend it never
+/// heard the answer to ([`Request::WithdrawLease`]).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 27;
+pub const BROKER_VERSION: u16 = 28;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
 /// The oldest protocol version this broker still serves and this client still
-/// speaks. Versions 3 to 26 differ only by the requests, roles and schemes they add.
+/// speaks. Versions 3 to 28 differ only by the requests, roles and schemes they add.
 pub const MIN_BROKER_VERSION: u16 = 3;
 /// The first version that serves [`Request::ProviderStream`].
 pub const STREAM_VERSION: u16 = 4;
@@ -82,6 +84,9 @@ pub const AGENT_LIST_VERSION: u16 = 25;
 pub const AGENT_USE_VERSION: u16 = 26;
 /// First version with credential leases (AUTH-085 – AUTH-089).
 pub const LEASE_VERSION: u16 = 27;
+/// First version where the gateway names a lease's ID and can withdraw a
+/// lend ([`Request::WithdrawLease`]).
+pub const LEASE_ID_VERSION: u16 = 28;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -518,9 +523,22 @@ pub enum Request {
     /// Gateway role, version 27: `lender` lends a credential on `terms`
     /// (AUTH-085). The gateway names the lender and the ticket it works on.
     /// Answered with the [`Reply::Lease`] made, live or waiting for the user.
+    /// From version 28 the gateway names the lease's `id`, so it can
+    /// withdraw a lend whose answer it never got; without one the broker
+    /// chooses.
     Lend {
         lender: String,
         terms: a206_vault::LeaseTerms,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<uuid::Uuid>,
+    },
+    /// Gateway role, version 28: the gateway gave up on the [`Request::Lend`]
+    /// that named lease `id` without hearing its answer. A lease made with
+    /// that ID ends, and a lend naming it that arrives later is refused, so
+    /// a lend still running in an abandoned session cannot leave a lease
+    /// behind (AUTH-085). Answered `Ok`, whether or not the lease was made.
+    WithdrawLease {
+        id: uuid::Uuid,
     },
     /// Gateway role, version 27: the leases `agent` gave or received.
     AgentLeases {
@@ -647,6 +665,7 @@ impl std::fmt::Debug for Request {
             Self::Lend { .. } => "Lend",
             Self::AgentLeases { .. } => "AgentLeases",
             Self::EndTicketLeases { .. } => "EndTicketLeases",
+            Self::WithdrawLease { .. } => "WithdrawLease",
             Self::RevokeLease { .. } => "RevokeLease",
             Self::Leases => "Leases",
             Self::DecideLease { .. } => "DecideLease",
