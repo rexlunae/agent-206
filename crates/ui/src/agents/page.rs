@@ -2,13 +2,47 @@
 //! queue of tickets (TKT-095), with Edit, Disable and Delete.
 use super::{AgentAvatar, AgentDialog, decode_agent, purpose};
 use crate::{
-    PageColumn, View, call, error::ErrorNotice, forms::PageSection, fresh::use_fresh, route::Route,
+    PageColumn, State, View, call, error::ErrorNotice, forms::PageSection, fresh::use_fresh,
+    route::Route,
 };
 use a206_core::{Agent as Definition, AgentModel, Command, ErrorReport, Reply};
 use fc_dioxus::prelude::*;
 
 const TOGGLE: &str = "toggle";
 const DELETE: &str = "delete";
+
+/// Sends a change to an agent as the app's own, so it is seen through even
+/// if the page is left before the answer. While the page is still shown, it
+/// learns how it went (`busy` and `failure`) and `done` runs on success;
+/// once it is gone, a refusal goes to the shell's error notice instead.
+fn send(
+    mut state: State,
+    command: Command,
+    mut busy: Signal<bool>,
+    mut failure: Signal<Option<ErrorReport>>,
+    done: impl FnOnce() + 'static,
+) {
+    dioxus::core::spawn_forever(async move {
+        let outcome = match call(command).await {
+            Ok(Reply::Error(report)) | Err(report) => Err(report),
+            Ok(_) => Ok(()),
+        };
+        let shown = busy.try_write().map(|mut busy| *busy = false).is_ok();
+        match outcome {
+            Ok(()) if shown => done(),
+            Ok(()) => {}
+            Err(report) => {
+                let told = failure
+                    .try_write()
+                    .map(|mut failure| *failure = Some(report.clone()))
+                    .is_ok();
+                if !told {
+                    state.error.set(Some(report));
+                }
+            }
+        }
+    });
+}
 
 /// The page at `/agents/:id`.
 #[component]
@@ -18,6 +52,7 @@ pub(crate) fn Agent(id: String) -> Element {
 
 #[component]
 fn AgentPage(id: String) -> Element {
+    let state = use_context::<State>();
     let agent = {
         let id = id.clone();
         use_fresh(
@@ -56,23 +91,21 @@ fn AgentPage(id: String) -> Element {
             let expected_digest = Some(shown.digest.clone());
             busy.set(true);
             failure.set(None);
-            spawn(async move {
-                match call(Command::SaveAgent {
+            send(
+                state,
+                Command::SaveAgent {
                     draft,
                     expected_digest,
-                })
-                .await
-                {
-                    Ok(Reply::Error(report)) | Err(report) => failure.set(Some(report)),
-                    Ok(_) => agent.reload(),
-                }
-                busy.set(false);
-            });
+                },
+                busy,
+                failure,
+                move || agent.reload(),
+            );
         }
     };
     // Nothing new starts from what shows until a change's re-read is in,
     // so an editor never opens on a definition already replaced.
-    let settled = !busy() && !agent.reading();
+    let settled = !busy() && !agent.reading() && (agent.failure)().is_none();
     rsx! { View { icon: IconName::User, title: definition.name.clone(),
         detail: rsx! { Cluster {
             AgentAvatar { name: definition.name.clone(), avatar: definition.avatar.clone(), size: AvatarSize::Sm }
@@ -198,6 +231,7 @@ fn About(agent: Definition) -> Element {
 /// staffed somewhere or holds open tickets (AGT-007).
 #[component]
 fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
+    let state = use_context::<State>();
     let navigator = use_navigator();
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -212,14 +246,8 @@ fn DeleteDialog(agent: Definition, onclose: EventHandler<()>) -> Element {
         };
         busy.set(true);
         failure.set(None);
-        spawn(async move {
-            match call(command).await {
-                Ok(Reply::Error(report)) | Err(report) => failure.set(Some(report)),
-                Ok(_) => {
-                    navigator.push(Route::Prompts {});
-                }
-            }
-            busy.set(false);
+        send(state, command, busy, failure, move || {
+            navigator.push(Route::Prompts {});
         });
     };
     rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, title: rsx! { "Delete {name}?" },
