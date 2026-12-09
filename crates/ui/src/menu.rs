@@ -29,6 +29,14 @@ pub(crate) enum Command {
 }
 
 impl Command {
+    /// Whether choosing it shows another page, which takes away whatever
+    /// the page it leaves had focused.
+    pub(crate) fn changes_page(&self) -> bool {
+        matches!(
+            self,
+            Self::Run(Action::Open(_)) | Self::Run(Action::NewConversation)
+        )
+    }
     /// The menu item's id, which the system hands back when it is chosen.
     pub(crate) fn id(&self) -> String {
         match self {
@@ -366,18 +374,27 @@ pub(crate) fn command_for_key(menus: &[Menu], code: Code, modifiers: Modifiers) 
     })
 }
 
-/// Runs the menu item whose shortcut `event` is, where the window does not
-/// deliver shortcuts to its menus itself. Returns whether it ran one.
-pub(crate) fn runs_shortcut(event: &KeyboardEvent) -> bool {
+/// The menu item whose shortcut `event` is, where the window does not
+/// deliver shortcuts to its menus itself; elsewhere none.
+pub(crate) fn shortcut(event: &KeyboardEvent) -> Option<Command> {
     #[cfg(feature = "desktop")]
     {
-        desktop::runs_shortcut(event)
+        desktop::shortcut(event)
     }
     #[cfg(not(feature = "desktop"))]
     {
         let _ = event;
-        false
+        None
     }
+}
+
+/// Runs a menu item that [`shortcut`] found. Only a desktop window has
+/// menus, so elsewhere there is never one to run.
+pub(crate) fn run(command: Command) {
+    #[cfg(feature = "desktop")]
+    desktop::run(command);
+    #[cfg(not(feature = "desktop"))]
+    let _ = command;
 }
 
 #[cfg(feature = "desktop")]
@@ -534,6 +551,20 @@ mod tests {
             None
         );
         assert_eq!(command_for_key(&menus, Code::KeyZ, ctrl), None);
+    }
+
+    #[test]
+    fn only_items_that_show_another_page_take_focus_back() {
+        assert!(Command::Run(Action::Open(Route::Workspace {})).changes_page());
+        assert!(Command::Run(Action::NewConversation).changes_page());
+        for command in [
+            Command::Palette,
+            Command::ToggleSidebar,
+            Command::Run(Action::Appearance),
+            Command::Run(Action::Task(Task::Import)),
+        ] {
+            assert!(!command.changes_page(), "{command:?}");
+        }
     }
 
     #[test]

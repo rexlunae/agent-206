@@ -144,21 +144,15 @@ pub(crate) fn MenuCommands() -> Element {
     rsx! {}
 }
 
-/// Runs the menu item whose shortcut `event` is, on Windows only: there
-/// the menus show their shortcuts but the window never routes keys to them
-/// (the renderer does not translate menu accelerators), so the shell's key
+/// The menu item whose shortcut `event` is, on Windows only: there the
+/// menus show their shortcuts but the window never routes keys to them (the
+/// renderer does not translate menu accelerators), so the shell's key
 /// handler runs them. macOS and GTK deliver shortcuts to the menus.
-pub(crate) fn runs_shortcut(event: &KeyboardEvent) -> bool {
+pub(crate) fn shortcut(event: &KeyboardEvent) -> Option<Command> {
     if !cfg!(target_os = "windows") || !in_window() {
-        return false;
+        return None;
     }
-    match super::command_for_key(&bar(Platform::current()), event.code(), event.modifiers()) {
-        Some(command) => {
-            run(command);
-            true
-        }
-        None => false,
-    }
+    super::command_for_key(&bar(Platform::current()), event.code(), event.modifiers())
 }
 
 /// Whether this app runs in a desktop window, which has system menus.
@@ -166,7 +160,7 @@ pub(crate) fn in_window() -> bool {
     try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
 }
 
-fn run(command: Command) {
+pub(crate) fn run(command: Command) {
     let state = consume_context::<State>();
     let palette::Open(mut palette) = consume_context::<palette::Open>();
     let route = dioxus::router::router().current::<Route>();

@@ -145,23 +145,34 @@ pub(crate) fn Shell() -> Element {
             appearance.set(false);
         }
     });
+    let mut frame = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    // A menu shortcut that changes the page can take the focused control
+    // away with the page it leaves, which leaves later keys with the
+    // document instead of this frame; it takes focus back once drawn.
+    let mut refocus = use_signal(|| false);
+    use_effect(move || {
+        if refocus() {
+            refocus.set(false);
+            if let Some(frame) = frame.peek().clone() {
+                spawn(focus_frame(frame));
+            }
+        }
+    });
     rsx! {
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
         AppFrame { class: "a206-shell", tabindex: "-1",
-            onmounted: move |mounted: MountedEvent| async move {
-                match mounted.data().set_focus(true).await {
-                    Ok(()) => {}
-                    // The terminal renderer has no element focus; there the
-                    // shortcut reaches the shell once the user focuses anything.
-                    Err(MountedError::NotSupported) => {}
-                    Err(error) => {
-                        tracing::warn!(error = &error as &dyn std::error::Error, "could not focus the workspace for keyboard shortcuts");
-                    }
-                }
+            onmounted: move |mounted: MountedEvent| {
+                frame.set(Some(mounted.data()));
+                focus_frame(mounted.data())
             },
             onkeydown: move |event: KeyboardEvent| {
-                if crate::menu::runs_shortcut(&event) {
+                if let Some(command) = crate::menu::shortcut(&event) {
                     event.prevent_default();
+                    // A held key runs its item once, as a menu does.
+                    if !event.is_auto_repeating() {
+                        refocus.set(command.changes_page());
+                        crate::menu::run(command);
+                    }
                     return;
                 }
                 if navigable && palette::opens(&event) {
@@ -182,6 +193,22 @@ pub(crate) fn Shell() -> Element {
                     if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
                 }
             }
+        }
+    }
+}
+
+/// Focuses the workspace frame, so keyboard shortcuts reach its handler.
+async fn focus_frame(frame: std::rc::Rc<MountedData>) {
+    match frame.set_focus(true).await {
+        Ok(()) => {}
+        // The terminal renderer has no element focus; there the
+        // shortcut reaches the shell once the user focuses anything.
+        Err(MountedError::NotSupported) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "could not focus the workspace for keyboard shortcuts"
+            );
         }
     }
 }
