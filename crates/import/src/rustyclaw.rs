@@ -497,9 +497,10 @@ fn located(root: &Path, path: &Path) -> Option<PathBuf> {
             let inner = real.strip_prefix(std::fs::canonicalize(root).ok()?).ok()?;
             Some(root.join(inner).join(name))
         }
+        // Kept as spelled, never normalized: `missing/../SOUL.md` must not
+        // become a `SOUL.md` that does exist.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let path = normalized(path);
-            path.starts_with(root).then_some(path)
+            normalized(path).starts_with(root).then(|| path.to_owned())
         }
         Err(_) => None,
     }
@@ -929,6 +930,18 @@ execute_command = "Deny"
         );
         let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
         assert_eq!(preview.personality.expect("other/SOUL.md").text, c);
+    }
+
+    #[test]
+    fn a_personality_path_through_a_missing_directory_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("SOUL.md"), &random());
+        write(
+            &dir.path().join("config.toml"),
+            "soul_path = \"missing/../SOUL.md\"\n",
+        );
+        let preview = super::preview(dir.path(), &Settings::default(), None).unwrap();
+        assert_eq!(preview.personality, None);
     }
 
     #[test]
