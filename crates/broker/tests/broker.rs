@@ -4815,6 +4815,28 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
         denied(gateway.call(call(Some("stranger"))).await),
         BrokerError::Denied(Denial::AgentNotListed)
     );
+    // A use the gateway makes through a session it already holds, such as a
+    // messenger's, is checked on its own; only the gateway may ask.
+    let agent_use = |agent: &str| Request::AgentUse {
+        credential: name.clone(),
+        on_behalf: UseFor {
+            agent: agent.into(),
+            conversation: uuid::Uuid::new_v4(),
+            ticket: None,
+        },
+    };
+    assert!(matches!(
+        gateway.call(agent_use("writer")).await,
+        Ok(Reply::Ok)
+    ));
+    assert_eq!(
+        denied(gateway.call(agent_use("stranger")).await),
+        BrokerError::Denied(Denial::AgentNotListed)
+    );
+    assert_eq!(
+        denied(a.call(agent_use("writer")).await),
+        BrokerError::Forbidden
+    );
     // The credential's policy still applies to a listed agent, whose use
     // carries no approval.
     a.call(Request::UpdateCredential {

@@ -551,6 +551,14 @@ pub enum Request {
     ForgetAgent {
         agent: String,
     },
+    /// Gateway role, version 26: check and record an agent's use of a
+    /// credential that the gateway then spends through a session it already
+    /// holds, such as a messenger's (AUTH-081, AUTH-082). Answered `Ok`, or
+    /// `Denied` with the reason.
+    AgentUse {
+        credential: String,
+        on_behalf: UseFor,
+    },
     /// Mint the gateway pairing for this unlock (user role, step-up). It
     /// replaces any earlier pairing; locking the vault voids it.
     PairGateway,
@@ -634,6 +642,7 @@ impl std::fmt::Debug for Request {
             Self::Leases => "Leases",
             Self::DecideLease { .. } => "DecideLease",
             Self::ForgetAgent { .. } => "ForgetAgent",
+            Self::AgentUse { .. } => "AgentUse",
             Self::PairGateway => "PairGateway",
             Self::GatewayAuth { .. } => "GatewayAuth",
             Self::Provider(_) => "Provider",

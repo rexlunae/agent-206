@@ -470,6 +470,17 @@ impl Outbox {
     /// succeeds; a chat messenger's status is its connection, so a failed
     /// post is reported only to the caller.
     pub async fn send(&self, destination: &str, text: &str) -> Result<usize, MessengerError> {
+        self.send_for(destination, text, None).await
+    }
+
+    /// [`Self::send`] for an agent's work: the broker first checks that the
+    /// agent may use the messenger's credential, and records the use.
+    pub async fn send_for(
+        &self,
+        destination: &str,
+        text: &str,
+        on_behalf: Option<a206_broker::UseFor>,
+    ) -> Result<usize, MessengerError> {
         let (name, chat) = match destination.split_once('/') {
             Some((name, chat)) => (name, Some(chat)),
             None => (destination, None),
@@ -503,6 +514,15 @@ impl Outbox {
             None => None,
         };
         let pairing = Host::pairing(&self.base).ok_or(MessengerError::NoPairing)?;
+        if let (Some(on_behalf), Some(credential)) = (on_behalf, &config.credential) {
+            crate::messengers::check_agent_use(
+                &Host::root(&self.base),
+                &pairing,
+                credential,
+                on_behalf,
+            )
+            .await?;
+        }
         // The user may withdraw the messenger, or the chat, while a long
         // message is going out; the parts still to send then stay unsent.
         let current = self.base.messengers.subscribe();

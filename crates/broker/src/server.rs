@@ -490,7 +490,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SshAgent(_)
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
-            | Request::EndTicketLeases { .. },
+            | Request::EndTicketLeases { .. }
+            | Request::AgentUse { .. },
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. } | Request::ForgetAgent { .. }) =>
             {}
@@ -507,7 +508,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SshAgent(_)
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
-            | Request::EndTicketLeases { .. },
+            | Request::EndTicketLeases { .. }
+            | Request::AgentUse { .. },
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -928,6 +930,19 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 .decide_lease(id, approve, unix_now())
                 .map_err(vault_error)?;
             record_lease(if approve { "approved" } else { "refused" }, &lease);
+            ok()
+        }
+        Request::AgentUse {
+            credential,
+            on_behalf,
+        } => {
+            if session.version < crate::proto::AGENT_USE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            // A session the gateway holds has no per-use destination, so a
+            // leased use, which needs one, cannot pass here.
+            agent_use(&mut vault, session, &credential, "", Some(&on_behalf))?;
             ok()
         }
         Request::ForgetAgent { agent } => {
