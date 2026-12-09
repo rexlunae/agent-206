@@ -537,6 +537,36 @@ pub async fn agent_named(
 ) -> Result<bool, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// End every lease lent for `ticket` (AUTH-085): called once the ticket
+/// closes, so what was lent for it goes back to its lender.
+#[cfg(unix)]
+pub async fn end_ticket_leases(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    ticket: uuid::Uuid,
+) -> Result<(), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::LEASE_VERSION {
+        // A broker this old makes no leases, so none can be open.
+        return Ok(());
+    }
+    match client
+        .call(a206_broker::Request::EndTicketLeases { ticket })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Ok => Ok(()),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn end_ticket_leases(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: uuid::Uuid,
+) -> Result<(), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// The connection that first proved a pairing. The broker voids the pairing
 /// when it closes, so the gateway holds it for as long as it keeps the pairing.
 pub struct PairingAnchor {

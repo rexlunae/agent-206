@@ -135,6 +135,25 @@ impl Store {
     }
 
     /// Open tickets `party` owns or holds, across projects.
+    /// The open ticket agent `agent` holds and works in `conversation`, the
+    /// conversation the ticket records for it (TKT-020); credentials it
+    /// borrowed for that ticket are spent there (AUTH-085).
+    pub fn open_ticket_worked_in(&self, agent: &str, conversation: Id) -> Result<Option<Id>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT payload FROM tickets WHERE open=1 AND assignee=?1")?;
+        let rows = stmt.query_map([party_column(&Party::Agent(agent.to_owned()))], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })?;
+        for row in rows {
+            let ticket: Ticket = rmp_serde::from_slice(&row?)?;
+            if ticket.conversations.get(agent) == Some(&conversation) {
+                return Ok(Some(ticket.id));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn open_tickets_of(&self, party: &Party) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
@@ -258,4 +277,87 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::tickets::{Requester, TicketKind, TicketPriority, TicketStatus};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn ticket(assignee: &str, conversations: BTreeMap<String, Id>) -> Ticket {
+        Ticket {
+            id: Id::new_v4(),
+            key: "B-1".into(),
+            project: Id::new_v4(),
+            kind: TicketKind::Task,
+            title: "t".into(),
+            brief: String::new(),
+            acceptance: vec![],
+            status: TicketStatus::Active,
+            waiting: None,
+            priority: TicketPriority::Normal,
+            owner: Party::User,
+            assignee: Party::Agent(assignee.into()),
+            requester: Requester::User,
+            parent: None,
+            depends_on: BTreeSet::new(),
+            links: vec![],
+            conversations,
+            opened_at: 1,
+            status_since: 1,
+            revision: 1,
+            next_criterion: 1,
+        }
+    }
+
+    #[test]
+    fn a_conversation_names_the_open_ticket_its_agent_holds_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let (worked, earlier, other) = (Id::new_v4(), Id::new_v4(), Id::new_v4());
+        let held = ticket("coder", [("coder".to_owned(), worked)].into());
+        // A ticket "coder" held before and handed on records its old
+        // conversation, but is no longer its ticket.
+        let handed_on = ticket(
+            "reviewer",
+            [
+                ("coder".to_owned(), earlier),
+                ("reviewer".to_owned(), other),
+            ]
+            .into(),
+        );
+        let write = |ticket: &Ticket, number| TicketWrite {
+            ticket: ticket.clone(),
+            number,
+            new: true,
+            entries: vec![],
+        };
+        store
+            .persist_tickets(&[write(&held, 1), write(&handed_on, 2)])
+            .unwrap();
+        assert_eq!(
+            store.open_ticket_worked_in("coder", worked).unwrap(),
+            Some(held.id)
+        );
+        assert_eq!(store.open_ticket_worked_in("coder", earlier).unwrap(), None);
+        assert_eq!(
+            store.open_ticket_worked_in("reviewer", worked).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.open_ticket_worked_in("reviewer", other).unwrap(),
+            Some(handed_on.id)
+        );
+        // Once it closes, no conversation names it.
+        let mut done = held.clone();
+        done.status = TicketStatus::Done;
+        store
+            .persist_tickets(&[TicketWrite {
+                new: false,
+                ..write(&done, 1)
+            }])
+            .unwrap();
+        assert_eq!(store.open_ticket_worked_in("coder", worked).unwrap(), None);
+    }
 }
