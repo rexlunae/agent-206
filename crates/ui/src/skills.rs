@@ -34,13 +34,16 @@ impl Review {
             self.failure = None;
         }
     }
+    /// Store `report` on the active review if `generation`, `name` and
+    /// `digest` still match; otherwise return `report` so the caller can show
+    /// it in the section notice instead of dropping the failure.
     fn fail_approval(
         &mut self,
         generation: u64,
         name: &str,
         digest: Option<&str>,
         report: ErrorReport,
-    ) {
+    ) -> Option<ErrorReport> {
         if self.current(generation)
             && self.selected.as_deref() == Some(name)
             && self
@@ -49,6 +52,9 @@ impl Review {
                 .is_some_and(|text| Some(text.digest.as_str()) == digest)
         {
             self.failure = Some(report);
+            None
+        } else {
+            Some(report)
         }
     }
     fn dismiss_failure(&mut self) {
@@ -174,11 +180,16 @@ fn SkillList(folder: Folder, mut refreshes: Signal<u64>) -> Element {
                     reload();
                 }
                 Err(report) => {
-                    if let Some(generation) = generation {
-                        review
-                            .write()
-                            .fail_approval(generation, &name, digest.as_deref(), report);
-                    } else {
+                    let unshown = match generation {
+                        Some(generation) => review.write().fail_approval(
+                            generation,
+                            &name,
+                            digest.as_deref(),
+                            report,
+                        ),
+                        None => Some(report),
+                    };
+                    if let Some(report) = unshown {
                         failure.set(Some(report));
                     }
                 }
@@ -517,23 +528,40 @@ mod tests {
             a206_core::ErrorKind::Conflict,
             "Skill changed since you opened this review",
         );
-        // Wrong digest or generation is ignored.
-        review.fail_approval(first, "notes", Some("stale"), report.clone());
+        // Wrong digest or generation returns the error to the caller so it is
+        // never dropped if the review closed or changed before the reply came.
+        assert_eq!(
+            review.fail_approval(first, "notes", Some("stale"), report.clone()),
+            Some(report.clone())
+        );
         assert!(review.failure.is_none());
-        review.fail_approval(first + 1, "notes", Some("digest-1"), report.clone());
+        assert_eq!(
+            review.fail_approval(first + 1, "notes", Some("digest-1"), report.clone()),
+            Some(report.clone())
+        );
         assert!(review.failure.is_none());
-        // Matching generation, name and digest records the structured error.
-        review.fail_approval(first, "notes", Some("digest-1"), report.clone());
+        // Matching generation, name and digest consumes and stores the error.
+        assert_eq!(
+            review.fail_approval(first, "notes", Some("digest-1"), report.clone()),
+            None
+        );
         assert_eq!(review.failure, Some(report.clone()));
         // Dismissing clears it; opening a fresh review also clears it.
         review.dismiss_failure();
         assert!(review.failure.is_none());
-        review.fail_approval(first, "notes", Some("digest-1"), report.clone());
+        assert_eq!(
+            review.fail_approval(first, "notes", Some("digest-1"), report.clone()),
+            None
+        );
         let second = review.open("notes".into());
         assert!(review.failure.is_none());
-        // Late failure from the first review cannot bleed into the second.
+        // Late failure from the first review returns to the caller instead of
+        // bleeding into the second or being dropped.
         review.receive(second, text("notes", "digest-2"));
-        review.fail_approval(first, "notes", Some("digest-1"), report);
+        assert_eq!(
+            review.fail_approval(first, "notes", Some("digest-1"), report.clone()),
+            Some(report)
+        );
         assert!(review.failure.is_none());
     }
 
