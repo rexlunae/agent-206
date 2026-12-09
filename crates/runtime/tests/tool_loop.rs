@@ -3868,7 +3868,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     );
     // A PEM header without its end marker stays within its own entry.
     let described = format!("{description} {key} -----BEGIN PRIVATE KEY-----");
-    // One listed skill too long to fit the section is left out whole.
+    // One listed skill too long to fit the section is offered by name.
     let (big, long) = (nonce(), "word ".repeat(14_000));
     for (name, about) in [
         (&listed, &described),
@@ -3985,11 +3985,9 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     // Only what it lists, and only what the user approved.
     assert!(!section.contains(&unlisted) && !section.contains(&other_description));
     assert!(!section.contains(&missing));
-    assert!(!section.contains(&big), "{section}");
-    assert!(
-        section.contains("1 more listed skills were left out"),
-        "{section}"
-    );
+    // Named, so skill_info can load it, without its description.
+    assert!(section.contains(&format!("name=\"{big}\"")), "{section}");
+    assert!(!section.contains("word word"), "{section}");
     // After the agent's own instructions.
     let instructions = thread.agent.as_ref().unwrap().instructions.clone();
     assert!(system.find(&instructions).unwrap() < system.find("## Offered skills").unwrap());

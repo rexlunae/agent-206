@@ -949,26 +949,30 @@ impl Gateway {
             return Ok(Some(String::new()));
         }
         // Whole entries, in the agent's order, while the index stays within
-        // the limit a skill_list result has; the rest are named as left out
-        // so the model can still find them with skill_list.
+        // the limit a skill_list result has. An entry whose description does
+        // not fit is kept by name alone, so skill_info can still load it; any
+        // that do not fit even so are counted as left out.
+        let mut kept: Vec<(&str, Option<&str>)> = vec![];
         let mut index = String::new();
-        let mut kept = 0;
-        for count in 1..=described.len() {
-            let next = a206_skills::index(
-                described[..count]
-                    .iter()
-                    .map(|(name, description)| (*name, description.as_deref())),
-            );
-            if next.len() > OFFERED_SKILLS_LIMIT {
-                break;
+        let mut left_out = 0;
+        for (name, description) in &described {
+            let fits = [description.as_deref(), None]
+                .into_iter()
+                .find_map(|description| {
+                    let mut next = kept.clone();
+                    next.push((*name, description));
+                    let text = a206_skills::index(next.iter().copied());
+                    (text.len() <= OFFERED_SKILLS_LIMIT).then_some((next, text))
+                });
+            match fits {
+                Some((next, text)) => (kept, index) = (next, text),
+                None => left_out += 1,
             }
-            (index, kept) = (next, count);
         }
-        if kept < described.len() {
+        if left_out > 0 {
             index = format!(
-                "{}\n\n{} more listed skills were left out for length; skill_list names them.",
-                index.trim_end(),
-                described.len() - kept
+                "{}\n\n{left_out} more listed skills were left out for length.",
+                index.trim_end()
             );
         }
         Ok(Some(format!(
