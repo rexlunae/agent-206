@@ -5,6 +5,9 @@ use a206_core::{schedule::MAX_JOB_RUNS, *};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
+mod tickets;
+pub use tickets::{Stored as StoredTicket, TicketWrite};
+
 /// Why durable gateway state could not be opened, read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -125,6 +128,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS messenger_cursors(messenger TEXT PRIMARY KEY, payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS job_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, run TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
+        db.execute_batch(tickets::SCHEMA)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -253,7 +257,17 @@ impl Store {
         kind: Option<EventKind>,
         settled: Option<&JobRun>,
     ) -> Result<()> {
-        let result = self.persist_inner(kind, settled);
+        self.persist_with(kind.into_iter().collect(), settled, &[])
+    }
+    /// Persist the snapshot with `kinds` published in order, `settled`
+    /// recorded and `tickets` written, all in one transaction.
+    fn persist_with(
+        &mut self,
+        kinds: Vec<EventKind>,
+        settled: Option<&JobRun>,
+        tickets: &[TicketWrite],
+    ) -> Result<()> {
+        let result = self.persist_inner(kinds, settled, tickets);
         if result.is_err() {
             // Restore the committed snapshot after a rejected or failed mutation.
             let data: Option<Vec<u8>> = self
@@ -273,7 +287,12 @@ impl Store {
     pub fn remaining(&self) -> Result<usize> {
         Ok(LIMIT.saturating_sub(rmp_serde::to_vec_named(&self.state)?.len() + 1))
     }
-    fn persist_inner(&mut self, kind: Option<EventKind>, settled: Option<&JobRun>) -> Result<()> {
+    fn persist_inner(
+        &mut self,
+        kinds: Vec<EventKind>,
+        settled: Option<&JobRun>,
+        tickets: &[TicketWrite],
+    ) -> Result<()> {
         if rmp_serde::to_vec_named(&self.state)?.len() >= LIMIT {
             return Err(StoreError::Full);
         }
@@ -285,7 +304,8 @@ impl Store {
                 params![rmp_serde::to_vec_named(run)?, run.id.to_string()],
             )?;
         }
-        if let Some(kind) = kind {
+        tickets::write(&tx, tickets)?;
+        for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),
                 _ => None,

@@ -23,6 +23,8 @@ mod search_cli;
 mod setup_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod teams_cli;
+#[cfg(not(target_arch = "wasm32"))]
+mod tickets_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,6 +158,17 @@ mod native {
         Teams {
             #[command(subcommand)]
             command: Option<crate::teams_cli::TeamAction>,
+        },
+        /// Open, list, change and close tickets: work orders assigning agents
+        /// or the user to a project's work.
+        Ticket {
+            #[command(subcommand)]
+            command: crate::tickets_cli::TicketAction,
+        },
+        /// Agents' ticket queues.
+        Agent {
+            #[command(subcommand)]
+            command: crate::tickets_cli::AgentAction,
         },
         /// Manage project goals and assigned work items.
         Work {
@@ -1056,6 +1069,12 @@ mod native {
                 }
                 if let Action::Teams { command } = action {
                     return crate::teams_cli::run(&client, command).await;
+                }
+                if let Action::Ticket { command } = action {
+                    return crate::tickets_cli::run(&client, command).await;
+                }
+                if let Action::Agent { command } = action {
+                    return crate::tickets_cli::agent(&client, command).await;
                 }
                 if let Action::Work { command } = action {
                     return crate::operations_cli::run(&client, command).await;
