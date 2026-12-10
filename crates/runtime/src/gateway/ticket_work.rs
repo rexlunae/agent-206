@@ -67,6 +67,10 @@ struct Start {
     agent: String,
     conversation: Id,
     brief: String,
+    /// Counts the ticket's run task as under way, from the Active write
+    /// until this start is dropped, however its task ends, even if it was
+    /// never polled.
+    _live: TicketRun,
 }
 
 impl Gateway {
@@ -281,16 +285,22 @@ impl Gateway {
             new: false,
             closure: None,
         }])?;
-        // Counted before the state lock is released, until its task ends.
+        // Counted before the state lock is released, until the start is
+        // dropped.
         self.ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
             .insert(id);
+        let live = TicketRun {
+            ticket: id,
+            runs: self.ticket_runs.clone(),
+        };
         Ok(Some(Start {
             ticket: id,
             agent: agent.to_owned(),
             conversation,
             brief,
+            _live: live,
         }))
     }
 
@@ -301,10 +311,6 @@ impl Gateway {
         let gateway = self.clone();
         tokio::spawn(async move {
             let _work = work;
-            let live = TicketRun {
-                ticket: start.ticket,
-                runs: gateway.ticket_runs.clone(),
-            };
             // Admitted only while the ticket is still Active in this
             // conversation, checked as the run is admitted.
             let sent = gateway
@@ -322,7 +328,8 @@ impl Gateway {
             {
                 crate::error::handle("ticket_run", &error);
             }
-            drop(live);
+            // Ends the count of its run task.
+            drop(start);
             // Its slot may be free now, or the ticket back with the user.
             gateway.tickets_changed();
         })
@@ -712,7 +719,7 @@ mod tests {
     use a206_core::{
         AgentDraft, Command, Function, Mode, Reply, Staffing, ToolBudget,
         agents::ThreadAgent,
-        tickets::{TicketDraft, TicketPriority},
+        tickets::{StatusChange, TicketChange, TicketDraft, TicketPriority},
     };
     use std::collections::BTreeSet;
 
@@ -794,21 +801,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ticket_waits_while_an_earlier_run_task_of_it_is_under_way() {
+    async fn an_earlier_start_never_reports_against_a_later_one() {
         let (_state, _workspace, gateway, agent, id) = desk().await;
-        // A run task of an earlier start has not yet ended: no new start.
-        gateway.ticket_runs.lock().unwrap().insert(id);
+        let ticket = |gateway: &Gateway| stored(&gateway.lock().unwrap(), id).unwrap().ticket;
+        let change = async |gateway: &Gateway, status: StatusChange| {
+            let revision = ticket(gateway).revision;
+            let changed = gateway
+                .handle(Command::ChangeTicket {
+                    id,
+                    expected_revision: Some(revision),
+                    change: TicketChange::Status(status),
+                })
+                .await;
+            assert!(matches!(changed, Ok(Reply::Ticket(_))), "{changed:?}");
+        };
+        // Started, its brief not yet sent.
+        let first = gateway.start_ticket(id, &agent).unwrap().unwrap();
+        assert_eq!(ticket(&gateway).status, TicketStatus::Active);
+        // Moved away and back before the brief is admitted: the earlier
+        // start is still under way, so no second one begins.
+        change(&gateway, StatusChange::Wait(WaitingOn::Outside(nonce()))).await;
+        change(&gateway, StatusChange::Ready).await;
         assert!(gateway.start_ticket(id, &agent).unwrap().is_none());
-        let status =
-            |gateway: &Gateway| stored(&gateway.lock().unwrap(), id).unwrap().ticket.status;
-        assert_eq!(status(&gateway), TicketStatus::Ready);
-        // Once it has, the start goes ahead.
-        drop(TicketRun {
-            ticket: id,
-            runs: gateway.ticket_runs.clone(),
-        });
-        assert!(gateway.start_ticket(id, &agent).unwrap().is_some());
-        assert_eq!(status(&gateway), TicketStatus::Active);
+        assert_eq!(ticket(&gateway).status, TicketStatus::Ready);
+        // Its brief is refused at admission, as the ticket moved, and its
+        // refusal changes nothing.
+        let sent = gateway
+            .send(
+                first.conversation,
+                first.brief.clone(),
+                vec![],
+                vec![],
+                None,
+                Some((first.ticket, &first.agent)),
+            )
+            .await;
+        let error = sent.expect_err("a moved ticket's brief is refused");
+        assert!(matches!(error, GatewayError::Conflict(_)), "{error:?}");
+        gateway.run_not_started(&first, &error).unwrap();
+        assert_eq!(ticket(&gateway).status, TicketStatus::Ready);
+        // Once it is dropped, however its task ended, the ticket starts.
+        drop(first);
+        let second = gateway.start_ticket(id, &agent).unwrap();
+        assert!(second.is_some());
+        assert_eq!(ticket(&gateway).status, TicketStatus::Active);
         assert!(gateway.ticket_run_live(id).unwrap());
     }
 
