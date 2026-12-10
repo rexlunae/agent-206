@@ -1436,6 +1436,18 @@ impl Desk {
         model: Option<ModelKey>,
         tool_calls: u32,
     ) -> String {
+        self.add_reviewed_agent(routes, vec![], model, tool_calls)
+            .await
+    }
+
+    /// [`Desk::add_agent`], with `reviewers`.
+    async fn add_reviewed_agent(
+        &self,
+        routes: Vec<String>,
+        reviewers: Vec<String>,
+        model: Option<ModelKey>,
+        tool_calls: u32,
+    ) -> String {
         let agent = format!("a{}", &nonce()[..12]);
         let draft = AgentDraft {
             id: agent.clone(),
@@ -1451,7 +1463,7 @@ impl Desk {
             helper_models: vec![],
             capabilities: None,
             routes,
-            reviewers: vec![],
+            reviewers,
             skills: vec![],
             max_active: 1,
             accepts_from: vec![],
@@ -1805,4 +1817,226 @@ async fn an_agent_opens_a_bounded_number_of_tickets() {
     assert!(refused.contains("at most 32"), "{refused}");
     third.respond(text_response(api, &nonce())).await;
     ended(run).await;
+}
+
+/// Sent for review, a ticket goes to its owner's reviewer, who is started
+/// on it in its own conversation and approves it or returns it with
+/// changes; returned, the owner works it again (TKT-051, TKT-052). A
+/// review that ends without a verdict goes to the user.
+#[tokio::test]
+async fn a_reviewer_returns_or_approves_the_work() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let reviewer = desk.add_agent(vec![], Some(model.clone()), 8).await;
+    let owner = desk
+        .add_reviewed_agent(vec![], vec![reviewer.clone()], Some(model), 8)
+        .await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(owner.clone());
+    let ticket = desk.ticket(draft).await.ticket;
+    let submit = |revision: u64| {
+        Call::new(
+            "ticket_submit",
+            serde_json::json!({"ticket": ticket.key, "revision": revision}),
+        )
+    };
+
+    // The owner checks its criterion and sends the ticket for review.
+    let run = desk.work().await.remove(0);
+    let opened = next_request(&mut requests).await;
+    let check = Call::new(
+        "ticket_check",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "criterion": ticket.acceptance[0].id,
+            "evidence": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&check), ""))
+        .await;
+    let checked = next_request(&mut requests).await;
+    let sent = submit(desk.get(ticket.id).await.ticket.revision);
+    checked
+        .respond(calls_response(api, std::slice::from_ref(&sent), ""))
+        .await;
+    let next = next_request(&mut requests).await;
+    let answer = result_for(api, &next.body, &sent.id).unwrap();
+    assert!(answer.contains("\"status\":\"review\""), "{answer}");
+    assert!(answer.contains(&reviewer), "{answer}");
+    next.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
+    // The reviewer is started on it and asks for changes.
+    let run = desk.work().await.remove(0);
+    let review = next_request(&mut requests).await;
+    let brief = review.body.to_string();
+    assert!(brief.contains("review ticket"), "{brief}");
+    assert!(brief.contains(&ticket.key), "{brief}");
+    // Started once for each sending.
+    assert!(desk.work().await.is_empty());
+    let wanted = nonce();
+    let changes = Call::new(
+        "ticket_review",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "verdict": "request_changes",
+            "comment": wanted,
+        }),
+    );
+    review
+        .respond(calls_response(api, std::slice::from_ref(&changes), ""))
+        .await;
+    let next = next_request(&mut requests).await;
+    let answer = result_for(api, &next.body, &changes.id).unwrap();
+    assert!(answer.contains("\"status\":\"ready\""), "{answer}");
+    next.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    let returned = desk.get(ticket.id).await.ticket;
+    assert_eq!(returned.assignee, Party::Agent(owner.clone()));
+
+    // The owner works it again, told what to change, and sends it again.
+    let run = desk.work().await.remove(0);
+    let again = next_request(&mut requests).await;
+    assert!(
+        again.body.to_string().contains(&wanted),
+        "the brief lacks the review"
+    );
+    let resent = submit(desk.get(ticket.id).await.ticket.revision);
+    again
+        .respond(calls_response(api, std::slice::from_ref(&resent), ""))
+        .await;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+
+    // The reviewer approves it: it is Done.
+    let run = desk.work().await.remove(0);
+    let review = next_request(&mut requests).await;
+    let approve = Call::new(
+        "ticket_review",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "verdict": "approve",
+        }),
+    );
+    review
+        .respond(calls_response(api, std::slice::from_ref(&approve), ""))
+        .await;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    assert_eq!(desk.get(ticket.id).await.ticket.status, TicketStatus::Done);
+
+    // The user sends another for review; the reviewer's run ends with no
+    // verdict, so the ticket comes to the user.
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(owner.clone());
+    draft.backlog = true;
+    let other = desk.ticket(draft).await.ticket;
+    desk.status(other.id, StatusChange::Ready).await;
+    let revision = desk.get(other.id).await.ticket.revision;
+    let reply = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: other.id,
+            expected_revision: Some(revision),
+            change: TicketChange::Submit,
+        },
+    )
+    .await;
+    assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    let run = desk.work().await.remove(0);
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    let left = desk.get(other.id).await;
+    assert_eq!(left.ticket.status, TicketStatus::Waiting);
+    assert_eq!(left.ticket.assignee, Party::User);
+    assert!(gateway_comment(&left).contains("without a verdict"));
+}
+
+/// An owner with no reviewer staffed sends the work to its requester, or
+/// to the user (TKT-051).
+#[tokio::test]
+async fn without_a_reviewer_the_requester_reviews() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // Its reviewer is not staffed on the project.
+    let owner = desk
+        .add_reviewed_agent(vec![], vec![format!("a{}", &nonce()[..12])], None, 8)
+        .await;
+    let lead = desk.add_agent(vec![owner.clone()], None, 8).await;
+    let at_lead = desk.conversation(&lead).await;
+    let at_owner = desk.conversation(&owner).await;
+    let tickets_desk = desk.gateway.ticket_desk();
+    let open = |requested: bool| {
+        let tickets_desk = tickets_desk.clone();
+        let (owner, lead) = (owner.clone(), lead.clone());
+        let desk = &desk;
+        async move {
+            let draft = a206_runtime::gateway::DeskTicket {
+                title: nonce(),
+                brief: nonce(),
+                acceptance: vec![],
+                priority: TicketPriority::Normal,
+                owner: Party::Agent(owner.clone()),
+                child: false,
+                links: vec![],
+            };
+            if requested {
+                tickets_desk
+                    .create(at_lead, &lead, None, draft)
+                    .unwrap()
+                    .ticket
+            } else {
+                let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+                draft.owner = Party::Agent(owner);
+                desk.ticket(draft).await.ticket
+            }
+        }
+    };
+    for (requested, reviewer) in [(true, Party::Agent(lead.clone())), (false, Party::User)] {
+        let ticket = open(requested).await;
+        let view = tickets_desk
+            .change(
+                at_owner,
+                &owner,
+                &ticket.key,
+                Some(ticket.revision),
+                vec![TicketChange::Submit],
+                None,
+            )
+            .await;
+        // Only the owner working it sends it, so the user's move stands in.
+        assert!(view.is_err());
+        let reply = request(
+            &desk.gateway,
+            Command::ChangeTicket {
+                id: ticket.id,
+                expected_revision: Some(ticket.revision),
+                change: TicketChange::Submit,
+            },
+        )
+        .await;
+        let Reply::Ticket(view) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(view.ticket.status, TicketStatus::Review);
+        assert_eq!(view.ticket.assignee, reviewer);
+        assert_eq!(view.ticket.owner, Party::Agent(owner.clone()));
+    }
 }

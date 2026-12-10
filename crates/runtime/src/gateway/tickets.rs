@@ -12,6 +12,7 @@ use crate::{
     provider::now,
     store::{Store, StoredTicket, TicketWrite},
 };
+use a206_core::tickets::Verdict;
 use a206_core::{
     Id,
     tickets::{
@@ -630,6 +631,68 @@ impl Gateway {
                         }
                     }
                 }
+                TicketChange::Submit => {
+                    open(&next)?;
+                    check(
+                        matches!(next.status, TicketStatus::Ready | TicketStatus::Active)
+                            && next.assignee == next.owner,
+                        GatewayError::Conflict(
+                            "only a Ready or Active ticket its owner holds is sent for review",
+                        ),
+                    )?;
+                    let reviewer = reviewer_for(&store, &agents, &next)?;
+                    set_status(&mut next, TicketStatus::Review, None, None, at, &mut events);
+                    hold(
+                        &mut next,
+                        reviewer,
+                        Arrival::SentForReview,
+                        None,
+                        at,
+                        &mut events,
+                    );
+                }
+                TicketChange::Review(verdict) => {
+                    check(
+                        next.status == TicketStatus::Review,
+                        GatewayError::Conflict("only a ticket in review is reviewed"),
+                    )?;
+                    match verdict {
+                        Verdict::Approve => {
+                            move_status(&tickets, &mut next, StatusChange::Done, at, &mut events)?
+                        }
+                        Verdict::RequestChanges(comment) => {
+                            validate_text("comment", &comment, MAX_COMMENT, true)?;
+                            events.push(TicketEvent::Comment(comment));
+                            let earlier = recent_handoffs(&store, id, &by, &events)?;
+                            if earlier.len() >= MAX_HANDOFFS {
+                                let owner = next.owner.clone();
+                                let note = loop_note(&next.assignee, &owner, &earlier);
+                                set_status(
+                                    &mut next,
+                                    TicketStatus::Waiting,
+                                    Some(WaitingOn::User),
+                                    None,
+                                    at,
+                                    &mut events,
+                                );
+                                hold(
+                                    &mut next,
+                                    Party::User,
+                                    Arrival::AskedUser,
+                                    Some(note),
+                                    at,
+                                    &mut events,
+                                );
+                            } else {
+                                // Back to its owner, who works it again
+                                // from Ready in its own conversation.
+                                let owner = next.owner.clone();
+                                hold(&mut next, owner, Arrival::Returned, None, at, &mut events);
+                                ready(&tickets, &mut next, at, &mut events);
+                            }
+                        }
+                    }
+                }
                 TicketChange::Comment(text) => {
                     validate_text("comment", &text, MAX_COMMENT, true)?;
                     events.push(TicketEvent::Comment(text));
@@ -925,6 +988,35 @@ fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Par
         )?;
     }
     Ok(())
+}
+
+/// Who reviews `ticket` (TKT-051): the first of its owner's reviewers who
+/// is staffed on the project and enabled, else its requester if that is
+/// another such agent, else the user.
+fn reviewer_for(store: &Store, agents: &std::path::Path, ticket: &Ticket) -> Result<Party> {
+    let available = |agent: &str| -> Result<bool> {
+        if Party::Agent(agent.to_owned()) == ticket.owner || !staffed(store, ticket.project, agent)
+        {
+            return Ok(false);
+        }
+        match crate::agents::find(agents, agent) {
+            Ok(found) => Ok(!found.definition.disabled),
+            // Listed but deleted since: it reviews nothing.
+            Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    };
+    if let Party::Agent(owner) = &ticket.owner {
+        for reviewer in &crate::agents::find(agents, owner)?.definition.reviewers {
+            if available(reviewer)? {
+                return Ok(Party::Agent(reviewer.clone()));
+            }
+        }
+    }
+    match &ticket.requester {
+        Requester::Agent(requester) if available(requester)? => Ok(Party::Agent(requester.clone())),
+        _ => Ok(Party::User),
+    }
 }
 
 /// Whether `agent` may make `to` a ticket's owner: an agent in its

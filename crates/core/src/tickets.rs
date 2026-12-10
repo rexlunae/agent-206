@@ -368,6 +368,21 @@ pub enum TicketChange {
         to: Party,
         note: String,
     },
+    /// Send the ticket for review: to the owner's first reviewer staffed
+    /// on the project, else its requester, else the user (TKT-051).
+    Submit,
+    /// The reviewer's verdict on a ticket in Review (TKT-052).
+    Review(Verdict),
+}
+
+/// What a reviewer decides (TKT-052).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Done, when every criterion has its evidence (TKT-041).
+    Approve,
+    /// Back to the owner with this comment.
+    RequestChanges(String),
 }
 
 /// Handoffs and returns a ticket takes without the user's involvement

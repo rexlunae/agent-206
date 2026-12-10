@@ -760,6 +760,14 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
             owner || requester,
             "only the ticket's owner or requester cancels it",
         ),
+        TicketChange::Submit => (
+            owner && assignee && ticket.status == TicketStatus::Active,
+            "only the ticket's owner, while it works the ticket, sends it for review",
+        ),
+        TicketChange::Review(_) => (
+            assignee && ticket.status == TicketStatus::Review,
+            "only the ticket's reviewer, while it is in review, reviews it",
+        ),
         TicketChange::HandOff { .. } => (
             owner
                 && assignee
@@ -862,6 +870,14 @@ mod tests {
         assert!(agent_may(&active, "lead", &handoff).is_err());
         assert!(agent_may(&review, "coder", &handoff).is_err());
         assert!(agent_may(&review, "reviewer", &handoff).is_err());
+        // The owner working it sends it for review; its reviewer decides.
+        let verdict = TicketChange::Review(a206_core::tickets::Verdict::Approve);
+        assert!(agent_may(&active, "coder", &TicketChange::Submit).is_ok());
+        assert!(agent_may(&active, "lead", &TicketChange::Submit).is_err());
+        assert!(agent_may(&review, "coder", &TicketChange::Submit).is_err());
+        assert!(agent_may(&review, "reviewer", &verdict).is_ok());
+        assert!(agent_may(&review, "coder", &verdict).is_err());
+        assert!(agent_may(&active, "coder", &verdict).is_err());
         // The user's own moves are never an agent's.
         for change in [
             TicketChange::Status(StatusChange::Reopen),

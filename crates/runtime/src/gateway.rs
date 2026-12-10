@@ -2243,14 +2243,17 @@ impl Gateway {
                 GatewayError::HistoryFull,
             )?;
             // A ticket's brief is admitted only while the ticket is still
-            // Active for its agent in this conversation, checked under the
-            // lock a move away from Active is written under.
+            // Active, or in review, for its agent in this conversation,
+            // checked under the lock a move away is written under.
             if let Some(turn) = &ticket {
                 let agent = turn.agent;
                 let current = tickets::stored(&store, turn.ticket)?.ticket;
                 check(
-                    current.status == a206_core::tickets::TicketStatus::Active
-                        && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                    matches!(
+                        current.status,
+                        a206_core::tickets::TicketStatus::Active
+                            | a206_core::tickets::TicketStatus::Review
+                    ) && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
                         && current.conversations.get(agent) == Some(&id),
                     GatewayError::TicketMoved("the ticket moved before its run began"),
                 )?;

@@ -23,7 +23,7 @@ structure:
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 12 | 14 | 15 | 2 |
-| Tickets | 17 | 14 | 14 | 0 |
+| Tickets | 19 | 14 | 12 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
@@ -135,10 +135,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-041 | Conforms | Cancelling needs a reason |
 | TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; an agent that owns or requested the ticket adds them with `ticket_update`; a requesting agent cannot remove one |
 | TKT-050 | Conforms | `ticket_handoff` makes another agent the owner and assignee with a note, recorded as a handoff in the history; a ticket being worked returns to Ready, so the gateway starts it in the new owner's own conversation, whose brief carries the note (ticket_work test `an_agent_passes_work_only_along_its_routes`); the old owner's run goes on until it returns |
-| TKT-051 – TKT-052 | Missing | |
+| TKT-051 | Conforms | `ticket_submit` (or the user's `Submit`) moves a Ready or Active ticket its owner holds to Review, held by the owner's first reviewer that is staffed and enabled, else by its requester if that is another such agent, else by the user (`tickets::reviewer_for`); the gateway starts an agent reviewer once for each sending, in its own conversation for the ticket, with a brief asking for its verdict, outside its `max_active`; a review run that ends, fails or stops without a verdict sends the ticket to the user (ticket_work tests `a_reviewer_returns_or_approves_the_work`, `without_a_reviewer_the_requester_reviews`) |
+| TKT-052 | Conforms | `ticket_review` (or the user's `Review`) approves, moving the ticket to Done only when TKT-041 holds, or requests changes with a comment, which returns it to its owner through Ready so the gateway starts the owner in its conversation with the comment in the brief; returns count toward TKT-053 (same test) |
 | TKT-053 | Conforms | Handoffs and returns are counted back to the user's latest entry on the ticket; the 17th moves the ticket to Waiting on the user, held by them, with the latest handoffs in the note, and the tool says so (ticket_work test `work_passed_in_a_loop_goes_to_the_user`) |
 | TKT-054 | Missing | |
-| TKT-060 | Partial | `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff` and `ticket_close` check, under the state lock that writes the change, that the caller is still its conversation's agent, enabled and staffed on the conversation's project, that the ticket is of that project, and its place on the ticket (`gateway/ticket_desk.rs`, `agent_may`); one call's changes are written whole or not at all; reads stay within 48 KiB, cutting long criteria and links and paging history; a call from the ticket's own run, or a helper under it, does not stop that run, while one from another conversation does. `ticket_create` checks the caller and its routes under the same lock. `ticket_submit` and `ticket_review` are not built yet |
+| TKT-060 | Partial | `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff`, `ticket_submit`, `ticket_review` and `ticket_close` check, under the state lock that writes the change, that the caller is still its conversation's agent, enabled and staffed on the conversation's project, that the ticket is of that project, and its place on the ticket (`gateway/ticket_desk.rs`, `agent_may`); one call's changes are written whole or not at all; reads stay within 48 KiB, cutting long criteria and links and paging history; a call from the ticket's own run, or a helper under it, does not stop that run, while one from another conversation does. `ticket_create` checks the caller and its routes under the same lock |
 | TKT-061 | Conforms | `ticket_create` is refused, with what to do instead, once the agent has 64 open tickets it opened in any project (counted from `ticket_requesters`) or its run, known by its first message, opened 32 (ticket_work test `an_agent_opens_a_bounded_number_of_tickets`) |
 | TKT-062 | Conforms | Ticket tool results go through the run's result cleaning like every tool result: hidden text removed, credentials redacted, text addressing the model marked (ticket_work test reads a ticket holding a pasted credential) |
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
