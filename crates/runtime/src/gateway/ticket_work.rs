@@ -256,6 +256,9 @@ impl Gateway {
                     title,
                 ) {
                     Ok(thread) => Some(thread),
+                    // Its model's listing expired: the ticket stays Ready
+                    // and starts once a refresh lists it again.
+                    Err(GatewayError::CatalogExpired) => return Ok(None),
                     // The agent cannot work it as it stands, for example
                     // naming a model no catalog lists: the user decides.
                     Err(error) => {
@@ -436,11 +439,13 @@ impl Gateway {
                     }),
                 )
                 .await;
-            // News refused for a conflict, such as a run that began
-            // meanwhile or news already steered, stays queued or was sent.
-            let waits = !start.news.is_empty() && matches!(sent, Err(GatewayError::Conflict(_)));
+            // A conflict at admission is no failure for the user to see:
+            // the ticket moved, a run the user started in the conversation
+            // got there first and its outcome is recorded as the ticket's,
+            // or news was steered meanwhile; news refused so stays queued
+            // or was sent.
             if let Err(error) = sent
-                && !waits
+                && !matches!(error, GatewayError::Conflict(_))
                 && let Err(error) = gateway.run_not_started(&start, &error)
             {
                 crate::error::handle("ticket_run", &error);
@@ -461,8 +466,9 @@ impl Gateway {
             .contains(&ticket))
     }
 
-    /// The brief, or news, was refused before a run began: the user
-    /// decides, unless the ticket moved meanwhile or another run works it.
+    /// The brief, or news, was refused before a run began, for a reason
+    /// other than a conflict: the user decides, unless the ticket moved
+    /// meanwhile or another run works it.
     fn run_not_started(&self, start: &Start, error: &GatewayError) -> Result<()> {
         let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
@@ -832,16 +838,32 @@ pub(super) fn wake_with(ticket: &Ticket, by: &Actor, lines: Vec<String>) -> Opti
 /// The newest history entries whose lines fit in [`BRIEF_HISTORY`] bytes,
 /// oldest first, `pending` after the saved ones.
 fn recent_history(store: &Store, ticket: Id, pending: &[TicketEntry]) -> Result<Vec<String>> {
-    let entries = store.whole_ticket_history(ticket)?;
+    // Newest first, read in pages, so a long history is read only as far
+    // as the brief has room for.
+    const PAGE: u32 = 64;
     let mut lines = vec![];
     let mut used = 0;
-    for entry in entries.iter().chain(pending).rev() {
+    let mut fits = |entry: &TicketEntry| {
         let line = describe(entry);
         if used + line.len() > BRIEF_HISTORY {
-            break;
+            return false;
         }
         used += line.len();
         lines.push(line);
+        true
+    };
+    let mut full = !pending.iter().rev().all(&mut fits);
+    let mut before = None;
+    while !full {
+        let page = store.ticket_history(ticket, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            break;
+        };
+        before = Some(oldest.seq);
+        full = !page.iter().all(&mut fits);
+        if page.len() < PAGE as usize {
+            break;
+        }
     }
     lines.reverse();
     Ok(lines)
@@ -1162,6 +1184,50 @@ mod tests {
         let text = last_comment(&gateway);
         assert!(!text.contains("restarted while this run"), "{text}");
         assert!(text.contains("before how its run ended was recorded"));
+    }
+
+    #[tokio::test]
+    async fn a_brief_reads_history_only_as_far_as_it_has_room() {
+        let (_state, _workspace, gateway, _agent, id) = desk().await;
+        // More entries than one page, with more text than the brief takes.
+        for _ in 0..150 {
+            let comment = TicketChange::Comment(format!("{} {}", nonce(), "c".repeat(80)));
+            gateway.change_ticket(id, None, comment).await.unwrap();
+        }
+        let store = gateway.lock().unwrap();
+        let pending = [TicketEntry {
+            seq: store.last_ticket_entry(id).unwrap() + 1,
+            at: 0,
+            by: Actor::Gateway,
+            event: TicketEvent::Comment(nonce()),
+        }];
+        let lines = recent_history(&store, id, &pending).unwrap();
+        // The same lines as reading the whole history: the newest that fit,
+        // oldest first, the pending entry last.
+        let whole = store.whole_ticket_history(id).unwrap();
+        let mut expected = vec![];
+        let mut used = 0;
+        for entry in whole.iter().chain(&pending).rev() {
+            let line = describe(entry);
+            if used + line.len() > BRIEF_HISTORY {
+                break;
+            }
+            used += line.len();
+            expected.push(line);
+        }
+        expected.reverse();
+        assert_eq!(lines, expected);
+        assert!(lines.len() < whole.len());
+        assert_eq!(lines.last(), Some(&describe(&pending[0])));
+    }
+
+    #[tokio::test]
+    async fn a_short_history_goes_whole_into_the_brief() {
+        let (_state, _workspace, gateway, _agent, id) = desk().await;
+        let store = gateway.lock().unwrap();
+        let whole = store.whole_ticket_history(id).unwrap();
+        let lines = recent_history(&store, id, &[]).unwrap();
+        assert_eq!(lines, whole.iter().map(describe).collect::<Vec<_>>());
     }
 
     #[test]

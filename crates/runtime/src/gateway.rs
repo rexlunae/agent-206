@@ -165,6 +165,11 @@ pub enum GatewayError {
     /// The command conflicts with current state; refresh and retry.
     #[error("{0}")]
     Conflict(&'static str),
+    /// The catalog listing a model the command needs has expired; a refresh
+    /// lists it again. Kept apart from other conflicts so work held back
+    /// by it waits for the refresh rather than for the user.
+    #[error("the catalog listing a model this agent names has expired; refresh the provider")]
+    CatalogExpired,
     /// Policy or the thread's grants forbid the command.
     #[error("{0}")]
     Denied(&'static str),
@@ -288,7 +293,7 @@ impl crate::error::Classified for GatewayError {
             | Self::SignalDaemon(_)
             | Self::SearchServices(_) => ErrorKind::InvalidRequest,
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::Conflict(_) => ErrorKind::Conflict,
+            Self::Conflict(_) | Self::CatalogExpired => ErrorKind::Conflict,
             Self::Denied(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
