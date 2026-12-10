@@ -485,6 +485,27 @@ impl Desk {
         assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
     }
 
+    async fn rebrief(&self, id: Id, brief: &str) {
+        let ticket = self.get(id).await.ticket;
+        let reply = request(
+            &self.gateway,
+            Command::ChangeTicket {
+                id,
+                expected_revision: Some(ticket.revision),
+                change: TicketChange::Edit(tickets::TicketEdit {
+                    title: ticket.title,
+                    brief: brief.to_owned(),
+                    priority: ticket.priority,
+                    parent: ticket.parent,
+                    depends_on: ticket.depends_on,
+                    links: ticket.links,
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    }
+
     fn deliver(&self) -> Vec<StartedTicket> {
         self.gateway.deliver_wakes().unwrap()
     }
@@ -548,6 +569,19 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
         TicketStatus::Active
     );
 
+    // An edit is told with what the ticket now says, as the agent's
+    // conversation holds the brief it started with.
+    let rebriefed = nonce();
+    desk.rebrief(worked.id, &rebriefed).await;
+    let run = desk.deliver().remove(0);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    let sent = &body[body.rfind("News on ticket").expect("news")..];
+    assert!(sent.contains("The brief is now:"));
+    assert!(sent.contains(&rebriefed));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
     // A ticket it depends on, and a child of it, closing are news too,
     // told together in one message.
     let mut outside = desk.draft(TicketKind::Task, TicketPriority::Normal);
@@ -580,6 +614,7 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
     )));
     assert!(sent.contains(&format!("child ticket {}", child.key)));
     assert!(sent.contains(&reason));
+    assert!(sent.contains(&format!("It now depends on {} ", outside.key)));
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
 

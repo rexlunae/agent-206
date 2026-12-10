@@ -510,7 +510,12 @@ impl Gateway {
         // The agent working this ticket hears of the change, and when it
         // closed, so do the agents working tickets that depend on it or
         // its parent (AGT-042).
-        let mut wakes: Vec<_> = super::ticket_work::wake_for(&next, &by, &writes[0].entries)
+        let mut wakes: Vec<_> =
+            super::ticket_work::wake_for(&next, &by, &writes[0].entries, &|id| {
+                after
+                    .get(&id)
+                    .map_or_else(|| id.to_string(), |t| format!("{} {}", t.key, t.title))
+            })
             .into_iter()
             .collect();
         if ticket.status.is_open() && !next.status.is_open() {

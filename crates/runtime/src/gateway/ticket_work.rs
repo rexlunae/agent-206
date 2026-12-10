@@ -24,7 +24,7 @@ use a206_core::{
     EventKind, Id, RunState, Thread,
     tickets::{
         Actor, Arrival, Link, MAX_COMMENT, MAX_DEPTH, Party, Requester, Ticket, TicketEntry,
-        TicketEvent, TicketKind, TicketStatus, WaitingOn,
+        TicketEvent, TicketField, TicketKind, TicketStatus, WaitingOn,
     },
 };
 use std::time::Duration;
@@ -986,7 +986,12 @@ fn news(ticket: &Ticket, lines: &[&str]) -> String {
 /// (AGT-042): changes to what it works on. None while no agent works the
 /// ticket in a conversation, or when the agent made the change itself
 /// (AGT-043).
-pub(super) fn wake_for(ticket: &Ticket, by: &Actor, entries: &[TicketEntry]) -> Option<Wake> {
+pub(super) fn wake_for(
+    ticket: &Ticket,
+    by: &Actor,
+    entries: &[TicketEntry],
+    key: &dyn Fn(Id) -> String,
+) -> Option<Wake> {
     let lines = entries
         .iter()
         .filter(|entry| {
@@ -999,9 +1004,63 @@ pub(super) fn wake_for(ticket: &Ticket, by: &Actor, entries: &[TicketEntry]) -> 
                     | TicketEvent::Checked { .. }
             )
         })
-        .map(describe)
+        .map(|entry| match &entry.event {
+            TicketEvent::Edited { fields } => edited(entry, ticket, fields, key),
+            _ => describe(entry),
+        })
         .collect::<Vec<_>>();
     wake_with(ticket, by, lines)
+}
+
+/// An edit as news: what changed and what it now says, as the agent's
+/// conversation still holds the ticket as its brief gave it.
+fn edited(
+    entry: &TicketEntry,
+    ticket: &Ticket,
+    fields: &[TicketField],
+    key: &dyn Fn(Id) -> String,
+) -> String {
+    let mut text = describe(entry);
+    for field in fields {
+        let now = match field {
+            TicketField::Title => format!("The title is now: {}", ticket.title),
+            TicketField::Brief => {
+                format!("The brief is now:\n{}", ticket.brief.trim())
+            }
+            TicketField::Priority => {
+                format!("The priority is now {}.", ticket.priority.label())
+            }
+            TicketField::Parent => match ticket.parent {
+                Some(parent) => format!("Its parent is now {}.", key(parent)),
+                None => "It no longer has a parent.".to_owned(),
+            },
+            TicketField::DependsOn if ticket.depends_on.is_empty() => {
+                "It no longer depends on any ticket.".to_owned()
+            }
+            TicketField::DependsOn => format!(
+                "It now depends on {}.",
+                ticket
+                    .depends_on
+                    .iter()
+                    .map(|&id| key(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            TicketField::Links if ticket.links.is_empty() => "It no longer has links.".to_owned(),
+            TicketField::Links => format!(
+                "Its links are now: {}",
+                ticket
+                    .links
+                    .iter()
+                    .map(|link| link.target())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        text.push('\n');
+        text.push_str(&now);
+    }
+    text
 }
 
 /// News of `lines` for the agent working `ticket`, unless `by` is that
@@ -1669,11 +1728,18 @@ mod tests {
         };
         // AGT-043: its own comment is not news to it.
         let own = Actor::Agent(agent.clone());
-        assert_eq!(wake_for(&ticket, &own, &[comment(own.clone())]), None);
+        assert_eq!(
+            wake_for(&ticket, &own, &[comment(own.clone())], &|id: Id| id
+                .to_string()),
+            None
+        );
         assert_eq!(wake_with(&ticket, &own, vec![nonce()]), None);
         // Anyone else's is (AGT-042), sent to the conversation it works in.
         for by in [Actor::User, Actor::Agent(nonce())] {
-            let wake = wake_for(&ticket, &by, &[comment(by.clone())]).expect("news");
+            let wake = wake_for(&ticket, &by, &[comment(by.clone())], &|id: Id| {
+                id.to_string()
+            })
+            .expect("news");
             assert_eq!(
                 (wake.agent.as_str(), wake.conversation),
                 (agent.as_str(), conversation)
@@ -1691,7 +1757,10 @@ mod tests {
                 reason: None,
             },
         };
-        assert_eq!(wake_for(&ticket, &Actor::User, &[status]), None);
+        assert_eq!(
+            wake_for(&ticket, &Actor::User, &[status], &|id: Id| id.to_string()),
+            None
+        );
         // Nor is news for a ticket no run works.
         for status in [
             TicketStatus::Ready,
