@@ -1448,13 +1448,26 @@ impl Desk {
         model: Option<ModelKey>,
         tool_calls: u32,
     ) -> String {
+        self.add_agent_as(routes, reviewers, model, tool_calls, Function::Code)
+            .await
+    }
+
+    /// [`Desk::add_reviewed_agent`], with `function`.
+    async fn add_agent_as(
+        &self,
+        routes: Vec<String>,
+        reviewers: Vec<String>,
+        model: Option<ModelKey>,
+        tool_calls: u32,
+        function: Function,
+    ) -> String {
         let agent = format!("a{}", &nonce()[..12]);
         let draft = AgentDraft {
             id: agent.clone(),
             name: nonce(),
             role: nonce(),
             personality: None,
-            function: Function::Code,
+            function,
             instructions: String::new(),
             model: model.map(|key| AgentModel {
                 model: key.model,
@@ -1948,12 +1961,26 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let (model, mut requests) = connect(&gateway, api).await;
     let desk = Desk::open(workspace.path(), gateway, None, 1).await;
     let reviewer = desk.add_agent(vec![], Some(model.clone()), 8).await;
+    // Listed first, but its function starts no conversation: it is passed
+    // over, as it could never do the review.
+    let manager = desk
+        .add_agent_as(vec![], vec![], None, 8, Function::Manage)
+        .await;
     let owner = desk
-        .add_reviewed_agent(vec![], vec![reviewer.clone()], Some(model), 8)
+        .add_reviewed_agent(
+            vec![],
+            vec![manager.clone(), reviewer.clone()],
+            Some(model),
+            8,
+        )
         .await;
     let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
     draft.owner = Party::Agent(owner.clone());
     let ticket = desk.ticket(draft).await.ticket;
+    // A credential pasted into the ticket reaches neither brief.
+    let secret = format!("sk-ant-api03-{}{}", nonce(), nonce());
+    desk.comment(ticket.id, &format!("the key is {secret}"))
+        .await;
     let submit = |revision: u64| {
         Call::new(
             "ticket_submit",
@@ -1964,6 +1991,7 @@ async fn a_reviewer_returns_or_approves_the_work() {
     // The owner checks its criterion and sends the ticket for review.
     let run = desk.work().await.remove(0);
     let opened = next_request(&mut requests).await;
+    assert!(!opened.body.to_string().contains(&secret));
     let check = Call::new(
         "ticket_check",
         serde_json::json!({
@@ -2012,6 +2040,10 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let review = next_request(&mut requests).await;
     let brief = review.body.to_string();
     assert!(brief.contains("review ticket"), "{brief}");
+    assert!(
+        !brief.contains(&secret),
+        "the credential reached the reviewer"
+    );
     assert!(brief.contains(&ticket.key), "{brief}");
     // Started once for each sending.
     assert!(desk.work().await.is_empty());
@@ -2175,4 +2207,70 @@ async fn without_a_reviewer_the_requester_reviews() {
         assert_eq!(view.ticket.assignee, reviewer);
         assert_eq!(view.ticket.owner, Party::Agent(owner.clone()));
     }
+}
+
+#[tokio::test]
+async fn work_in_review_is_set_aside_or_reassigned() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let reviewer = desk.add_agent(vec![], None, 8).await;
+    let owner = desk
+        .add_reviewed_agent(vec![], vec![reviewer.clone()], None, 8)
+        .await;
+    let other = desk.add_agent(vec![], None, 8).await;
+    let in_review = || async {
+        let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+        draft.owner = Party::Agent(owner.clone());
+        draft.acceptance = vec![];
+        let ticket = desk.ticket(draft).await.ticket;
+        let reply = request(
+            &desk.gateway,
+            Command::ChangeTicket {
+                id: ticket.id,
+                expected_revision: Some(ticket.revision),
+                change: TicketChange::Submit,
+            },
+        )
+        .await;
+        let Reply::Ticket(view) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(view.ticket.status, TicketStatus::Review);
+        assert_eq!(view.ticket.assignee, Party::Agent(reviewer.clone()));
+        view.ticket
+    };
+
+    // Set aside to wait, or to the backlog: the work is its owner's again.
+    let waits = in_review().await;
+    desk.status(waits.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    let waited = desk.get(waits.id).await.ticket;
+    assert_eq!(waited.status, TicketStatus::Waiting);
+    assert_eq!(waited.assignee, Party::Agent(owner.clone()));
+    let shelved = in_review().await;
+    desk.status(shelved.id, StatusChange::Backlog).await;
+    let shelved = desk.get(shelved.id).await.ticket;
+    assert_eq!(shelved.status, TicketStatus::Backlog);
+    assert_eq!(shelved.assignee, Party::Agent(owner.clone()));
+
+    // Given to another owner: it goes back to work, for them.
+    let moved = in_review().await;
+    let reply = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: moved.id,
+            expected_revision: Some(moved.revision),
+            change: TicketChange::Assign {
+                to: Party::Agent(other.clone()),
+            },
+        },
+    )
+    .await;
+    let Reply::Ticket(view) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(view.ticket.status, TicketStatus::Ready);
+    assert_eq!(view.ticket.owner, Party::Agent(other.clone()));
+    assert_eq!(view.ticket.assignee, Party::Agent(other));
 }
