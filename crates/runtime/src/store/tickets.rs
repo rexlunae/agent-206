@@ -54,7 +54,7 @@ pub struct Wake {
 
 /// What a persist writes besides the snapshot: tickets with their history,
 /// news queued for agents, and news sent (by the numbers
-/// [`Store::pending_wakes`] gave), all in its one transaction.
+/// [`Store::wakes_of`] gave), all in its one transaction.
 #[derive(Default)]
 pub struct Batch<'a> {
     pub writes: &'a [TicketWrite],
@@ -362,12 +362,27 @@ impl Store {
         )
     }
 
-    /// The news queued for agents, oldest first, each with its number.
-    pub fn pending_wakes(&self) -> Result<Vec<(i64, Wake)>> {
+    /// The tickets with news queued, read from the oldest news of each.
+    pub fn tickets_with_wakes(&self) -> Result<Vec<Id>> {
+        let mut stmt = self.db.prepare(
+            "SELECT payload FROM ticket_wakes \
+             WHERE n IN (SELECT MIN(n) FROM ticket_wakes GROUP BY ticket) ORDER BY n",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        let mut tickets = vec![];
+        for row in rows {
+            let wake: Wake = rmp_serde::from_slice(&row?)?;
+            tickets.push(wake.ticket);
+        }
+        Ok(tickets)
+    }
+
+    /// Up to `limit` of a ticket's queued news, oldest first.
+    pub fn wakes_of(&self, ticket: Id, limit: u32) -> Result<Vec<(i64, Wake)>> {
         let mut stmt = self
             .db
-            .prepare("SELECT n, payload FROM ticket_wakes ORDER BY n")?;
-        let rows = stmt.query_map([], |row| {
+            .prepare("SELECT n, payload FROM ticket_wakes WHERE ticket=?1 ORDER BY n LIMIT ?2")?;
+        let rows = stmt.query_map(params![ticket.to_string(), limit], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
         let mut wakes = vec![];

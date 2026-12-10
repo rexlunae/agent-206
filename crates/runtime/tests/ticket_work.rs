@@ -640,15 +640,36 @@ async fn news_waits_while_its_agent_is_unstaffed() {
     assert_eq!(now.status, TicketStatus::Active);
     assert_eq!(now.assignee, Party::Agent(desk.agent.clone()));
 
-    // Staffed again, it hears the news.
+    // More news than one message holds piles up meanwhile.
+    let long: Vec<String> = (0..20)
+        .map(|_| format!("{} {}", nonce(), "x".repeat(7000)))
+        .collect();
+    for text in &long {
+        desk.comment(worked.id, text).await;
+    }
+
+    // Staffed again, it hears the news: as much as fits whole in one
+    // message, then the rest in the next run, none of it cut or lost.
     desk.staff(true).await;
-    let mut woken = desk.deliver();
-    assert_eq!(woken.len(), 1);
-    let run = woken.remove(0);
-    let opened = next_request(&mut requests).await;
-    let body = opened.body.to_string();
-    assert!(body[body.rfind("News on ticket").expect("news")..].contains(&comment));
-    opened.respond(text_response(api, &nonce())).await;
-    ended(run).await;
+    let mut told = vec![];
+    for _ in 0..2 {
+        let mut woken = desk.deliver();
+        assert_eq!(woken.len(), 1);
+        let run = woken.remove(0);
+        let opened = next_request(&mut requests).await;
+        let body = opened.body.to_string();
+        let sent = body[body.rfind("News on ticket").expect("news")..].to_owned();
+        assert!(!sent.contains("cut here"));
+        told.push(sent);
+        opened.respond(text_response(api, &nonce())).await;
+        ended(run).await;
+    }
     assert!(desk.deliver().is_empty());
+    assert!(told[0].contains(&comment));
+    for text in &long {
+        let key = text.split(' ').next().unwrap();
+        let times = told.iter().filter(|sent| sent.contains(key)).count();
+        assert_eq!(times, 1, "each piece of news is told once");
+    }
+    assert!(!told[0].contains(long[19].split(' ').next().unwrap()));
 }

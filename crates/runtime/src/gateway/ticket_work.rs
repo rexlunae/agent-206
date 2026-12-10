@@ -35,6 +35,8 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// How often a brief refused by a conversation being compacted is tried
 /// again.
 const COMPACTION_POLL: Duration = Duration::from_secs(1);
+/// The most queued news of one ticket read in one delivery pass.
+const WAKES_PER_PASS: u32 = 64;
 
 /// A test's hold on a brief refused for compaction: the run task reports
 /// the refusal and waits for the test to let it retry.
@@ -381,34 +383,34 @@ impl Gateway {
         };
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
-        let mut by_ticket: std::collections::BTreeMap<Id, Vec<(i64, Wake)>> =
-            std::collections::BTreeMap::new();
-        for (n, wake) in store.pending_wakes()? {
-            by_ticket.entry(wake.ticket).or_default().push((n, wake));
-        }
         let mut stale = vec![];
         let mut started = vec![];
-        for (id, wakes) in by_ticket {
+        for id in store.tickets_with_wakes()? {
+            // Whom the news is for, and whether they can take it now,
+            // before any of it is read: news waiting for a run to end, or
+            // for its agent to be staffed again, costs nothing per pass.
             let ticket = store.ticket(id)?.map(|stored| stored.ticket);
-            let (due, gone): (Vec<_>, Vec<_>) = wakes.into_iter().partition(|(_, wake)| {
-                ticket.as_ref().is_some_and(|t| {
-                    t.status == TicketStatus::Active
-                        && t.assignee == Party::Agent(wake.agent.clone())
-                        && t.conversations.get(&wake.agent) == Some(&wake.conversation)
-                })
+            let holder = ticket.as_ref().and_then(|t| match &t.assignee {
+                Party::Agent(agent) if t.status == TicketStatus::Active => t
+                    .conversations
+                    .get(agent)
+                    .map(|&conversation| (agent.clone(), conversation)),
+                _ => None,
             });
-            stale.extend(gone.into_iter().map(|(n, _)| n));
-            let (Some(ticket), Some((_, first))) = (ticket, due.first()) else {
+            let thread = holder
+                .as_ref()
+                .and_then(|(_, conversation)| store.thread(*conversation).ok());
+            let (Some(ticket), Some((agent, conversation)), Some(thread)) =
+                (ticket, holder, thread)
+            else {
+                stale.extend(
+                    store
+                        .wakes_of(id, WAKES_PER_PASS)?
+                        .into_iter()
+                        .map(|(n, _)| n),
+                );
                 continue;
             };
-            let (agent, conversation) = (first.agent.clone(), first.conversation);
-            let Ok(thread) = store.thread(conversation) else {
-                stale.extend(due.iter().map(|(n, _)| *n));
-                continue;
-            };
-            let lines: Vec<&str> = due.iter().map(|(_, wake)| wake.text.as_str()).collect();
-            let text = news(&ticket, &lines);
-            let ns: Vec<i64> = due.iter().map(|(n, _)| *n).collect();
             // A run under way, or an agent unstaffed or disabled for now:
             // the news waits, and the ticket stays its (AGT-033).
             if thread.state == RunState::Running
@@ -416,6 +418,28 @@ impl Gateway {
             {
                 continue;
             }
+            let (due, gone): (Vec<_>, Vec<_>) = store
+                .wakes_of(id, WAKES_PER_PASS)?
+                .into_iter()
+                .partition(|(_, wake)| wake.agent == agent && wake.conversation == conversation);
+            stale.extend(gone.into_iter().map(|(n, _)| n));
+            // Only the news that fits whole in one message is sent and
+            // counted as told; the rest waits for the next run.
+            let mut lines: Vec<&str> = vec![];
+            let mut ns: Vec<i64> = vec![];
+            let mut size = 0;
+            for (n, wake) in &due {
+                if !lines.is_empty() && size + wake.text.len() + 3 > BRIEF_CONTENT {
+                    break;
+                }
+                size += wake.text.len() + 3;
+                lines.push(wake.text.as_str());
+                ns.push(*n);
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            let text = news(&ticket, &lines);
             if self.ticket_run_live(id)? || !self.admitting()? {
                 continue;
             }
