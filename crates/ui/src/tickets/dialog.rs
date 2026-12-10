@@ -75,7 +75,7 @@ fn Ticket(id: Uuid, onclose: EventHandler<()>) -> Element {
     match shown {
         Some(shown) => rsx! { Loaded { shown, view, trail, onclose } },
         None => {
-            rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), title: rsx! { "Ticket" }, size: DialogSize::Lg,
+            rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), title: rsx! { "Ticket" }, size: DialogSize::Xl,
                 if let Some(report) = (view.failure)() {
                     ErrorNotice { report, title: "Ticket unavailable".to_string() }
                 } else {
@@ -233,7 +233,7 @@ fn Loaded(
         .iter()
         .filter(|c| c.check.is_some())
         .count();
-    rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |_| onclose.call(()), size: DialogSize::Xl, scrollable: true,
         title: rsx! { "{ticket.key} · {ticket.title}" },
         description: rsx! { Cluster { tag: HtmlTag::Span, inline: true,
             Badge { tone: status_tone(ticket.status), "{ticket.status.label()}" }

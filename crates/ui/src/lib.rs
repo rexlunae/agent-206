@@ -13,6 +13,7 @@ mod catalogs;
 mod client;
 mod connections;
 mod conversation;
+mod desktop_windows;
 mod error;
 mod extensions;
 mod files;

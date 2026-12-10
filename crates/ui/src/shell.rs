@@ -132,6 +132,36 @@ pub(crate) fn Shell() -> Element {
         overlays::Overlays::new(open, mode_prompts, busy, palette, tasks, details)
             .with_ticket(opened.0)
     });
+    // Keep native desktop secondary windows synchronized with the latest
+    // snapshot and clear overlay state when the user closes a native window.
+    let native_windows = use_hook(crate::desktop_windows::active);
+    use_effect(move || {
+        if native_windows {
+            crate::desktop_windows::sync_snapshot(&state.data.read());
+        }
+    });
+    #[cfg(feature = "desktop")]
+    use_future(move || async move {
+        if !native_windows {
+            return;
+        }
+        let Some(mut rx) = crate::desktop_windows::take_closed_rx() else {
+            return;
+        };
+        while let Some(kind) = rx.recv().await {
+            match kind {
+                crate::desktop_windows::WindowKind::Settings => overlays.close_settings(),
+                crate::desktop_windows::WindowKind::Appearance => {
+                    let mut slot = open.appearance;
+                    slot.set(false);
+                }
+                crate::desktop_windows::WindowKind::ModePrompts => {
+                    let mut slot = mode_prompts;
+                    slot.set(false);
+                }
+            }
+        }
+    });
     // Here, not in the sidebar, so each width outlives the sidebar while
     // setup hides it, and the menu bar can fold it too.
     use_context_provider(NavWidths::new);
