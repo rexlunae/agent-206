@@ -45,6 +45,8 @@ mod staffing;
 mod steering;
 mod ticket_work;
 pub use ticket_work::StartedTicket;
+mod ticket_desk;
+pub use ticket_desk::{DeskEdit, DeskQuery, TicketDesk};
 mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -828,6 +830,11 @@ impl Gateway {
             gateway.lending(),
         ));
         Arc::make_mut(&mut gateway.tool_hosts).push(credential_tools);
+        // Ticket tools, offered to every agent's conversation and allowed
+        // unless the user sets them otherwise; each call is checked against
+        // the agent's place on the ticket (TKT-060).
+        let ticket_tools = Arc::new(crate::ticket_tool::TicketHost::new(gateway.ticket_desk()));
+        Arc::make_mut(&mut gateway.tool_hosts).push(ticket_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();

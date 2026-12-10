@@ -91,6 +91,19 @@ impl TicketStatus {
         }
     }
 
+    /// The name it has on the wire and in tool arguments.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Backlog => "backlog",
+            Self::Ready => "ready",
+            Self::Active => "active",
+            Self::Waiting => "waiting",
+            Self::Review => "review",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
     /// Done and Cancelled close a ticket; every other status leaves it open.
     pub fn is_open(self) -> bool {
         !matches!(self, Self::Done | Self::Cancelled)
@@ -107,6 +120,16 @@ pub enum TicketPriority {
 }
 impl TicketPriority {
     pub const ALL: [Self; 4] = [Self::Low, Self::Normal, Self::High, Self::Urgent];
+
+    /// The name it has on the wire and in tool arguments.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Urgent => "urgent",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {

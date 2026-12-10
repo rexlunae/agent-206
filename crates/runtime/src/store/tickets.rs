@@ -104,6 +104,25 @@ impl Store {
         .transpose()
     }
 
+    /// The ticket of `project` numbered `number`, the `<n>` of its key.
+    pub fn ticket_numbered(&self, project: Id, number: u64) -> Result<Option<Stored>> {
+        let row: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT payload FROM tickets WHERE project=?1 AND number=?2",
+                params![project.to_string(), number],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(|payload| {
+            Ok(Stored {
+                ticket: rmp_serde::from_slice(&payload)?,
+                number,
+            })
+        })
+        .transpose()
+    }
+
     /// Up to `limit` of a project's tickets numbered below `before`, newest
     /// first, that `keep` accepts; only open ones unless `closed`. Rows are
     /// read one at a time and a ticket's full record is decoded only when

@@ -22,8 +22,8 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 8 | 16 | 17 | 2 |
-| Tickets | 13 | 13 | 19 | 0 |
+| Agents | 9 | 16 | 16 | 2 |
+| Tickets | 14 | 14 | 17 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
@@ -81,7 +81,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-007 | Conforms | A disabled agent starts no conversations and no runs: sending to or compacting its conversations, or a helper under one, is refused (`staffing::check_staffed` reads the definition at admission); it takes no new tickets and its open tickets stay assigned, shown as waiting on a disabled agent; deleting it is refused while it has open tickets |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`), Manage's with ManageCredentials; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
-| AGT-012 | Missing | No ticket tools |
+| AGT-012 | Conforms | The ticket tools (`ticket_tool.rs`) declare no capability and are allowed unless the user sets them otherwise; they are offered in every agent's conversation and its helpers, whatever the agent's function (ticket_work test `an_agent_works_its_ticket_through_the_ticket_tools`) |
 | AGT-020 | Partial | An agent's conversation gets its mode's prompt, then "You are NAME" with the role, its personality and its instructions (`ThreadAgent::prompt`), then the project instruction files and the development process, then the skills the agent lists that the user approved and the conversation may read, under "Offered skills" (`run::offered_skills`, tool_loop `an_agents_listed_skills_are_offered_in_its_prompt`), each under its own heading; the ticket brief is not in the prompt |
 | AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
@@ -133,9 +133,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-024 | Missing | |
 | TKT-040 | Conforms | |
 | TKT-041 | Conforms | Cancelling needs a reason |
-| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; agents cannot until the ticket tools (step 6) |
+| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; an agent that owns or requested the ticket adds them with `ticket_update`; a requesting agent cannot remove one |
 | TKT-050 – TKT-054 | Missing | |
-| TKT-060 – TKT-062 | Missing | Agents cannot read or change board records |
+| TKT-060 | Partial | `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`, `ticket_check`, `ticket_wait` and `ticket_close` check, under the state lock that writes the change, that the caller is still its conversation's agent, enabled and staffed on the conversation's project, that the ticket is of that project, and its place on the ticket (`gateway/ticket_desk.rs`, `agent_may`); an agent closing or parking its own ticket does not stop the run making the call. `ticket_create`, `ticket_handoff`, `ticket_submit` and `ticket_review` are not built yet |
+| TKT-061 | Missing | Agents cannot create tickets yet |
+| TKT-062 | Conforms | Ticket tool results go through the run's result cleaning like every tool result: hidden text removed, credentials redacted, text addressing the model marked (ticket_work test reads a ticket holding a pasted credential) |
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |

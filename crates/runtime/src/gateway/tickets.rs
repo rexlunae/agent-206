@@ -26,6 +26,17 @@ use a206_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Who changes a ticket.
+pub(super) enum Changer {
+    User,
+    /// An agent's tool call in `conversation`, its own or a helper's under
+    /// it.
+    Agent {
+        agent: String,
+        conversation: Id,
+    },
+}
+
 /// A project's tickets by id, as summaries.
 pub(super) type Map = BTreeMap<Id, TicketSummary>;
 
@@ -281,6 +292,20 @@ impl Gateway {
         expected_revision: Option<u64>,
         change: TicketChange,
     ) -> Result<TicketView> {
+        self.change_ticket_as(&Changer::User, id, expected_revision, change)
+            .await
+    }
+
+    /// Change a ticket as `by`. An agent's change is checked against what
+    /// it may do to the ticket as it stands when the change is written
+    /// (TKT-060).
+    pub(super) async fn change_ticket_as(
+        &self,
+        by: &Changer,
+        id: Id,
+        expected_revision: Option<u64>,
+        change: TicketChange,
+    ) -> Result<TicketView> {
         let reopening = matches!(change, TicketChange::Status(StatusChange::Reopen));
         // Held until the reopen is written: no lend, close cleanup or other
         // reopen runs for the ticket meanwhile.
@@ -314,7 +339,7 @@ impl Gateway {
         } else {
             None
         };
-        let (view, closed) = self.write_ticket_change(id, expected_revision, change)?;
+        let (view, closed) = self.write_ticket_change(by, id, expected_revision, change)?;
         if let Some((closure, cleaning)) = closed {
             // The cleanup runs in its own task holding the count, so a
             // dropped request leaves the ticket counted as cleaning until
@@ -367,14 +392,30 @@ impl Gateway {
     /// Write a change; when it closed the ticket, the closure it began.
     fn write_ticket_change(
         &self,
+        changer: &Changer,
         id: Id,
         expected_revision: Option<u64>,
         change: TicketChange,
     ) -> Result<(TicketView, Option<(Id, super::lending::CleanupGuard)>)> {
-        let by = Actor::User;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, id)?;
+        let by = match changer {
+            Changer::User => Actor::User,
+            Changer::Agent {
+                agent,
+                conversation,
+            } => {
+                let project =
+                    super::ticket_desk::caller_project(&store, &agents, agent, *conversation)?;
+                check(
+                    ticket.project == project,
+                    GatewayError::NotFound("ticket: no such ticket in this project"),
+                )?;
+                super::ticket_desk::agent_may(&ticket, agent, &change)?;
+                Actor::Agent(agent.clone())
+            }
+        };
         match (&change, expected_revision) {
             (TicketChange::Comment(_), None) => {}
             (_, Some(expected)) => check(
@@ -549,11 +590,14 @@ impl Gateway {
         }
         store.persist_tickets_waking(&writes, &wakes)?;
         // A run works a ticket only while it is Active: moved elsewhere by
-        // the user, the agent's run in its conversation stops, under the
-        // same lock, so its outcome is never recorded against the move.
+        // the user or another agent, the agent's run in its conversation
+        // stops, under the same lock, so its outcome is never recorded
+        // against the move. The agent moving its own ticket is that run,
+        // which ends when its call returns.
         if ticket.status == TicketStatus::Active
             && next.status != TicketStatus::Active
             && let Party::Agent(agent) = &ticket.assignee
+            && by != Actor::Agent(agent.clone())
             && let Some(&conversation) = ticket.conversations.get(agent)
         {
             match super::delegation::cancel_locked(self, &store, conversation) {
@@ -595,7 +639,7 @@ pub(super) fn project_map(store: &Store, project: Id) -> Result<Map> {
         .collect())
 }
 
-fn view(store: &Store, ticket: Ticket) -> Result<TicketView> {
+pub(super) fn view(store: &Store, ticket: Ticket) -> Result<TicketView> {
     let mut children = BTreeMap::new();
     for child in store.ticket_children(ticket.id)? {
         *children.entry(child.status).or_insert(0) += 1;

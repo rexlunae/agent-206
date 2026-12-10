@@ -708,3 +708,144 @@ async fn news_waits_while_its_agent_is_unstaffed() {
     }
     assert!(!told[0].contains(long[19].split(' ').next().unwrap()));
 }
+
+/// The agent's ticket tools: offered in its conversation, checked against
+/// its place on each ticket when called (TKT-060), and their results
+/// cleaned like every tool result (TKT-062).
+#[tokio::test]
+async fn an_agent_works_its_ticket_through_the_ticket_tools() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let mine = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    // The user's own ticket, with a credential pasted into a comment.
+    let mut theirs = desk.draft(TicketKind::Task, TicketPriority::Low);
+    theirs.owner = Party::User;
+    let theirs = desk.ticket(theirs).await.ticket;
+    let secret = format!("sk-ant-api03-{}{}", nonce(), nonce());
+    let pasted = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: theirs.id,
+            expected_revision: None,
+            change: TicketChange::Comment(format!("the key is {secret}")),
+        },
+    )
+    .await;
+    assert!(matches!(pasted, Reply::Ticket(_)), "{pasted:?}");
+
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert_eq!(run.ticket, mine.id);
+    let opened = next_request(&mut requests).await;
+    let tools = offered(api, &opened.body);
+    for tool in [
+        "ticket_list",
+        "ticket_get",
+        "ticket_comment",
+        "ticket_update",
+        "ticket_check",
+        "ticket_wait",
+        "ticket_close",
+    ] {
+        assert!(tools.iter().any(|t| t == tool), "{tool} is not offered");
+    }
+    // Any ticket of the project is read, by its key in any case; only a
+    // ticket the agent has a place on is commented on.
+    let get = Call::new(
+        "ticket_get",
+        serde_json::json!({"ticket": theirs.key.to_lowercase()}),
+    );
+    let comment = Call::new(
+        "ticket_comment",
+        serde_json::json!({"ticket": theirs.key, "text": nonce()}),
+    );
+    opened
+        .respond(calls_response(api, &[get.clone(), comment.clone()], ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let got = result_for(api, &opened.body, &get.id).unwrap();
+    assert!(got.contains(&theirs.title), "{got}");
+    assert!(!got.contains(&secret), "the credential reached the model");
+    let refused = result_for(api, &opened.body, &comment.id).unwrap();
+    assert!(
+        refused.contains("owner, assignee or requester"),
+        "{refused}"
+    );
+    let unchanged = desk.get(theirs.id).await;
+    assert!(
+        !unchanged
+            .recent
+            .iter()
+            .any(|e| e.by == Actor::Agent(desk.agent.clone())),
+        "a refused comment was written"
+    );
+
+    // Done waits for every criterion's evidence (TKT-041).
+    let revision = desk.get(mine.id).await.ticket.revision;
+    let done = |revision: u64| {
+        Call::new(
+            "ticket_close",
+            serde_json::json!({"ticket": mine.key, "revision": revision, "as": "done"}),
+        )
+    };
+    let early = done(revision);
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&early), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let refused = result_for(api, &opened.body, &early.id).unwrap();
+    assert!(refused.contains("evidence"), "{refused}");
+    let evidence = nonce();
+    let check = Call::new(
+        "ticket_check",
+        serde_json::json!({
+            "ticket": mine.key,
+            "revision": revision,
+            "criterion": mine.acceptance[0].id,
+            "evidence": evidence,
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&check), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let checked = result_for(api, &opened.body, &check.id).unwrap();
+    assert!(checked.contains("\"revision\""), "{checked}");
+    // Closing its own ticket does not stop the run making the call.
+    let close = done(desk.get(mine.id).await.ticket.revision);
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&close), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let closed = result_for(api, &opened.body, &close.id).unwrap();
+    assert!(closed.contains("\"status\":\"done\""), "{closed}");
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
+    let now = desk.get(mine.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Done);
+    let by_agent = Actor::Agent(desk.agent.clone());
+    assert!(now.recent.iter().any(|e| e.by == by_agent
+        && matches!(&e.event, TicketEvent::Checked { evidence: text, .. } if *text == evidence)));
+    assert!(now.recent.iter().any(|e| e.by == by_agent
+        && matches!(
+            e.event,
+            TicketEvent::Status {
+                to: TicketStatus::Done,
+                ..
+            }
+        )));
+    // It changed the ticket itself, so no outcome is recorded for it.
+    assert!(
+        !now.recent
+            .iter()
+            .any(|e| e.by == Actor::Gateway && matches!(e.event, TicketEvent::Comment(_))),
+        "the gateway recorded an outcome"
+    );
+}
