@@ -288,6 +288,7 @@ mod imp {
         // Keep snapshot, gateway lifecycle report, and theme synced from the main window.
         use_future(move || async move {
             let mut rx = bridge().sync_tx.subscribe();
+            let mut mirrored_busy = initial.gateway_busy;
             while rx.changed().await.is_ok() {
                 let latest = rx.borrow_and_update().clone();
                 let next_theme = theme_from(&latest.snapshot.settings);
@@ -306,10 +307,19 @@ mod imp {
                 if *outage.peek() != latest.outage {
                     outage.set(latest.outage);
                 }
-                if *gateway_busy.peek() != latest.gateway_busy {
+                // Never let a mirrored `None` clear a gateway action started in
+                // this secondary window; only clear when the current busy state
+                // came from the main window mirror.
+                let current_busy = *gateway_busy.peek();
+                let can_update_busy =
+                    latest.gateway_busy.is_some() || current_busy == mirrored_busy;
+                if can_update_busy && current_busy != latest.gateway_busy {
                     gateway_busy.set(latest.gateway_busy);
                 }
-                if *gateway_generation.peek() != latest.gateway_generation {
+                mirrored_busy = latest.gateway_busy;
+                // Keep the local generation guard monotonic so mirrored updates
+                // cannot roll back an in-flight secondary-window action.
+                if latest.gateway_generation > *gateway_generation.peek() {
                     gateway_generation.set(latest.gateway_generation);
                 }
             }
@@ -381,11 +391,10 @@ mod imp {
 
         let picked = theme();
         let active_section = overlays.settings().unwrap_or(SettingsSection::General);
-        let active_error = error();
-        let error_title = match kind {
-            WindowKind::Settings => "Action failed",
-            WindowKind::Appearance => "Could not save appearance",
-            WindowKind::ModePrompts => "Could not save prompt",
+        let active_error = if kind == WindowKind::ModePrompts {
+            error()
+        } else {
+            None
         };
 
         rsx! {
@@ -409,7 +418,7 @@ mod imp {
                         if let Some(report) = active_error {
                             crate::error::ErrorNotice {
                                 report,
-                                title: error_title.to_string(),
+                                title: "Could not save prompt".to_string(),
                                 dismiss: move |()| {
                                     let mut slot = state.error;
                                     slot.set(None);
