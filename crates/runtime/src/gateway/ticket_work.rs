@@ -379,6 +379,7 @@ impl Gateway {
         let Some(work) = self.begin_background_work()? else {
             return Ok(vec![]);
         };
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let mut by_ticket: std::collections::BTreeMap<Id, Vec<(i64, Wake)>> =
             std::collections::BTreeMap::new();
@@ -408,7 +409,11 @@ impl Gateway {
             let lines: Vec<&str> = due.iter().map(|(_, wake)| wake.text.as_str()).collect();
             let text = news(&ticket, &lines);
             let ns: Vec<i64> = due.iter().map(|(n, _)| *n).collect();
-            if thread.state == RunState::Running {
+            // A run under way, or an agent unstaffed or disabled for now:
+            // the news waits, and the ticket stays its (AGT-033).
+            if thread.state == RunState::Running
+                || super::staffing::check_staffed(&store.state, thread, &agents).is_err()
+            {
                 continue;
             }
             if self.ticket_run_live(id)? || !self.admitting()? {
@@ -529,11 +534,21 @@ impl Gateway {
     /// the ticket moving or the conversation being busy: the user decides,
     /// unless the ticket moved meanwhile or another run works it.
     fn run_not_started(&self, start: &Start, error: &GatewayError) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, start.ticket)?;
         let thread = store.thread(start.conversation).ok();
         let running = thread.is_some_and(|t| t.state == RunState::Running);
+        // News refused because its agent lost its staffing or was disabled
+        // since it was sent stays queued for when the agent can take it:
+        // the ticket stays the agent's (AGT-033).
+        if !start.news.is_empty()
+            && let Some(thread) = thread
+            && super::staffing::check_staffed(&store.state, thread, &agents).is_err()
+        {
+            return Ok(());
+        }
         if ticket.status != TicketStatus::Active
             || ticket.assignee != Party::Agent(start.agent.clone())
             || ticket.conversations.get(&start.agent) != Some(&start.conversation)

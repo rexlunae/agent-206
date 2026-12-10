@@ -74,15 +74,7 @@ impl Desk {
         let staffed = request(
             &gateway,
             Command::SetStaffing {
-                staffing: Staffing {
-                    agent: agent.clone(),
-                    project: project.id,
-                    capabilities: BTreeSet::new(),
-                    tool_permissions: Default::default(),
-                    budget: ToolBudget::default(),
-                    daily_tokens: None,
-                    default: false,
-                },
+                staffing: staffing(&agent, project.id),
                 expected: None,
             },
         )
@@ -424,7 +416,39 @@ async fn the_largest_ticket_still_fits_in_its_brief() {
     assert!(gateway_comment(&now).contains("without changing"));
 }
 
+/// The staffing every desk gives its agent.
+fn staffing(agent: &str, project: Id) -> Staffing {
+    Staffing {
+        agent: agent.to_owned(),
+        project,
+        capabilities: BTreeSet::new(),
+        tool_permissions: Default::default(),
+        budget: ToolBudget::default(),
+        daily_tokens: None,
+        default: false,
+    }
+}
+
 impl Desk {
+    async fn staff(&self, on: bool) {
+        let record = staffing(&self.agent, self.project);
+        let command = if on {
+            Command::SetStaffing {
+                staffing: record,
+                expected: None,
+            }
+        } else {
+            // The project's only staffing is its default.
+            Command::RemoveStaffing {
+                expected: Staffing {
+                    default: true,
+                    ..record
+                },
+            }
+        };
+        assert_eq!(request(&self.gateway, command).await, Reply::Ok);
+    }
+
     async fn comment(&self, id: Id, text: &str) {
         let reply = request(
             &self.gateway,
@@ -584,6 +608,46 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
     assert!(sent.contains(&format!("depends on {} ", outside.key)));
     assert!(sent.contains(&format!("child {} ", child.key)));
     assert!(sent.contains(&format!(": Cancelled ({reason})")));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    assert!(desk.deliver().is_empty());
+}
+
+#[tokio::test]
+async fn news_waits_while_its_agent_is_unstaffed() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let worked = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let run = desk.work().await.remove(0);
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+
+    // Unstaffed, the agent keeps its ticket and its news waits (AGT-033).
+    desk.staff(false).await;
+    let comment = nonce();
+    desk.comment(worked.id, &comment).await;
+    assert!(desk.deliver().is_empty());
+    let now = desk.get(worked.id).await.ticket;
+    assert_eq!(now.status, TicketStatus::Active);
+    assert_eq!(now.assignee, Party::Agent(desk.agent.clone()));
+
+    // Staffed again, it hears the news.
+    desk.staff(true).await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    assert!(body[body.rfind("News on ticket").expect("news")..].contains(&comment));
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     assert!(desk.deliver().is_empty());
