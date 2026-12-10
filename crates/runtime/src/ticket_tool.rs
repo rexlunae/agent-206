@@ -2,9 +2,10 @@
 //! `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`,
 //! `ticket_check`, `ticket_wait` and `ticket_close`.
 //!
-//! They are offered to every agent's conversation (to a helper only when
-//! its delegator names them, INV-011), need no
-//! capability (AGT-012) and are allowed unless the user sets them otherwise:
+//! They are offered to every agent's conversation (to a helper, by
+//! default only when its delegator names them, INV-011, though the user
+//! may set one on a helper within its ancestors' permissions, RUN-056),
+//! need no capability (AGT-012) and are allowed unless the user sets them otherwise:
 //! they change nothing beyond the project's tickets, and the gateway checks
 //! each call against the agent's place on the ticket when it is made
 //! (TKT-060). Their results pass through the same credential removal and
