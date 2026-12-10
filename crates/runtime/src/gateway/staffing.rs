@@ -123,9 +123,7 @@ fn resolve(
     let mut found = matches.into_iter();
     match (found.next(), found.next()) {
         (Some((key, true)), None) => Ok(key.clone()),
-        (Some((_, false)), None) => Err(GatewayError::Conflict(
-            "the catalog listing a model this agent names has expired; refresh the provider",
-        )),
+        (Some((_, false)), None) => Err(GatewayError::CatalogExpired),
         (None, _) => Err(GatewayError::Conflict(
             "a model this agent names is not listed by any provider catalog; refresh the provider or edit the agent",
         )),
@@ -669,23 +667,28 @@ mod tests {
             model: model.clone(),
             connection: connection.map(str::to_owned),
         };
-        // Work's listing expired, Personal's is fresh: still two matches.
+        // Work's listing expired, Personal's is fresh: still two matches,
+        // which is the user's to settle, not a refresh's.
         let catalogs = [
             catalog(work.id, &model, now - 1),
             catalog(personal.id, &model, now + 1),
         ];
         let providers = [work.clone(), personal.clone()];
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &named(None))),
-            Some(ErrorKind::Conflict)
+        let ambiguous = resolve(&catalogs, &providers, now, &named(None));
+        assert!(
+            matches!(ambiguous, Err(GatewayError::Conflict(_))),
+            "{ambiguous:?}"
         );
         // Naming the connection picks it, if its listing is fresh.
         let picked = resolve(&catalogs, &providers, now, &named(Some("personal"))).unwrap();
         assert_eq!(picked.provider, personal.id);
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &named(Some("work")))),
-            Some(ErrorKind::Conflict)
+        // Only an expired listing: a refresh lists it again.
+        let expired = resolve(&catalogs, &providers, now, &named(Some("work")));
+        assert!(
+            matches!(expired, Err(GatewayError::CatalogExpired)),
+            "{expired:?}"
         );
+        assert_eq!(kind(expired), Some(ErrorKind::Conflict));
         // A catalog of a connection no longer configured does not count.
         let picked = resolve(&catalogs, &providers[1..], now, &named(None)).unwrap();
         assert_eq!(picked.provider, personal.id);
@@ -694,9 +697,10 @@ mod tests {
             model: Id::new_v4().to_string(),
             connection: None,
         };
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &other)),
-            Some(ErrorKind::Conflict)
+        let unlisted = resolve(&catalogs, &providers, now, &other);
+        assert!(
+            matches!(unlisted, Err(GatewayError::Conflict(_))),
+            "{unlisted:?}"
         );
     }
 }
