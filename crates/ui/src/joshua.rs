@@ -384,6 +384,8 @@ fn InstanceWorkspace(
     let config = instance.config.clone();
     let (tone, status_label) = run_state_badge(&instance.run_state);
     let managed_running = instance.run_state.is_managed_running();
+    let starting = matches!(instance.run_state, JoshuaRunState::Starting);
+    let controllable_owned = managed_running || starting;
     let external = instance.run_state.is_external();
     let running = instance.run_state.is_running();
 
@@ -428,7 +430,7 @@ fn InstanceWorkspace(
                 }
                 CardFooter {
                     Cluster {
-                        if !running {
+                        if !running && !starting {
                             Button {
                                 variant: ButtonVariant::Primary,
                                 busy: busy(),
@@ -443,6 +445,8 @@ fn InstanceWorkspace(
                                 onclick: move |_| run_cmd(Command::RestartJoshuaInstance { id }),
                                 "Restart"
                             }
+                        }
+                        if controllable_owned {
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 availability: Availability::enabled_when(!busy()),
@@ -482,7 +486,7 @@ fn InstanceWorkspace(
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
-                            availability: Availability::enabled_when(!busy() && !managed_running),
+                            availability: Availability::enabled_when(!busy() && !controllable_owned),
                             onclick: move |_| run_cmd(Command::DeleteJoshuaInstance { id }),
                             "Remove"
                         }
@@ -828,6 +832,8 @@ fn HubBrowserTab(
                                                     }
                                                     if file.sha256.is_some() {
                                                         Badge { tone: BadgeTone::Success, "SHA-256 verified" }
+                                                    } else {
+                                                        Badge { tone: BadgeTone::Warning, "No SHA-256" }
                                                     }
                                                 }
                                                 Text { tag: HtmlTag::Span, tone: TextTone::Muted,
@@ -837,7 +843,7 @@ fn HubBrowserTab(
                                             Button {
                                                 variant: ButtonVariant::Primary,
                                                 busy: is_queueing,
-                                                availability: Availability::enabled_when(queueing().is_none()),
+                                                availability: Availability::enabled_when(queueing().is_none() && file.sha256.is_some()),
                                                 onclick: move |_| {
                                                     let path = file_path.clone();
                                                     let repo = repo.clone();

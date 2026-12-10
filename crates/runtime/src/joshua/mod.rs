@@ -68,6 +68,10 @@ pub enum JoshuaError {
     Wait(#[source] std::io::Error),
     #[error("could not stop the managed process")]
     Stop(#[source] std::io::Error),
+    #[error("Joshua exited before becoming ready: {detail}")]
+    StartupExited { detail: String },
+    #[error("Joshua did not answer /v1/models before the startup deadline")]
+    StartupTimeout,
     #[error("Joshua API error")]
     Api(#[from] client::JoshuaApiError),
     #[error("install or update command failed with exit status {status}")]
@@ -93,12 +97,14 @@ impl crate::error::Classified for JoshuaError {
             | Self::ModelEscapes => ErrorKind::InvalidRequest,
             Self::MissingModel(_) => return None,
             Self::Api(err) => return crate::error::classify(err),
+            Self::StartupTimeout => ErrorKind::Timeout,
             Self::NoHome
             | Self::ModelsDirectory(_)
             | Self::Log(_)
             | Self::Spawn(_)
             | Self::Wait(_)
             | Self::Stop(_)
+            | Self::StartupExited { .. }
             | Self::DeployFailed { .. }
             | Self::CommandIo(_) => ErrorKind::Unavailable,
         })
@@ -116,6 +122,9 @@ pub struct BinaryDetection {
 
 struct ManagedProcess {
     child: Child,
+    /// Kept open for SSH instances so closing stdin signals the remote supervisor
+    /// to terminate its exact owned `joshua` PID without touching other servers.
+    stdin: Option<tokio::process::ChildStdin>,
     label: String,
     #[allow(dead_code)]
     port: u16,
@@ -299,6 +308,46 @@ fn build_serve_args(
     args
 }
 
+/// Resolve the local `joshua` executable, checking both `PATH` and `$HOME/.cargo/bin/joshua`.
+fn resolve_local_joshua_binary() -> PathBuf {
+    if let Some(found) = find_in_path("joshua") {
+        return PathBuf::from(found);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let cargo_bin = PathBuf::from(home)
+            .join(".cargo")
+            .join("bin")
+            .join("joshua");
+        if cargo_bin.is_file() {
+            return cargo_bin;
+        }
+    }
+    PathBuf::from("joshua")
+}
+
+/// Build the remote POSIX shell supervisor for SSH `joshua serve`.
+///
+/// Prepends `$HOME/.cargo/bin` to `PATH` (matching `detect_binary` and `install_or_update`),
+/// runs `joshua` in the background, and waits for stdin EOF so closing the SSH control
+/// channel (or a dropped connection) sends `SIGTERM` to this exact owned PID.
+fn build_remote_serve_command(remote_dir: &str, args: &[String]) -> String {
+    let joined = args
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "PATH=\"$HOME/.cargo/bin:$PATH\" sh -c '\
+         mkdir -p \"{remote_dir}\" && \
+         joshua {joined} </dev/null & \
+         pid=$!; \
+         trap \"kill $pid 2>/dev/null; wait $pid 2>/dev/null\" INT TERM HUP EXIT; \
+         cat >/dev/null; \
+         kill $pid 2>/dev/null; \
+         wait $pid 2>/dev/null'"
+    )
+}
+
 /// Build an SSH `Command` with optional `-L` forwarding preceding the destination.
 fn build_ssh_command(
     endpoint: &str,
@@ -366,13 +415,14 @@ impl Manager {
                 source,
             })?;
 
+        let is_ssh = matches!(config.host, JoshuaHost::Ssh { .. });
         let mut command = match &config.host {
             JoshuaHost::Local => {
                 let dir = resolve_local_models_dir(&config.models_dir)?;
                 std::fs::create_dir_all(&dir).map_err(JoshuaError::ModelsDirectory)?;
                 let dir_str = dir.to_string_lossy().into_owned();
                 let args = build_serve_args(&dir_str, config.local_port, &config.options);
-                let mut cmd = Command::new("joshua");
+                let mut cmd = Command::new(resolve_local_joshua_binary());
                 cmd.args(args);
                 cmd
             }
@@ -382,13 +432,7 @@ impl Manager {
             } => {
                 let remote_dir = remote_models_dir_expr(&config.models_dir);
                 let args = build_serve_args(&remote_dir, *remote_port, &config.options);
-                // Every arg is already validated to contain only [A-Za-z0-9/_.:~$-].
-                let joined = args
-                    .iter()
-                    .map(|a| format!("\"{a}\""))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let remote_cmd = format!("mkdir -p \"{remote_dir}\" && exec joshua {joined}");
+                let remote_cmd = build_remote_serve_command(&remote_dir, &args);
                 build_ssh_command(
                     endpoint,
                     Some((config.local_port, *remote_port)),
@@ -405,18 +449,24 @@ impl Manager {
             .map_err(JoshuaError::Log)?;
         drop(probe);
 
-        let child = command
-            .stdin(Stdio::null())
+        let mut child = command
+            .stdin(if is_ssh {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(log.try_clone().map_err(JoshuaError::Log)?)
             .stderr(log)
             .kill_on_drop(true)
             .spawn()
             .map_err(JoshuaError::Spawn)?;
+        let stdin = child.stdin.take();
         let pid = child.id().unwrap_or_default();
         self.processes.insert(
             config.id,
             ManagedProcess {
                 child,
+                stdin,
                 label: config.name.clone(),
                 port: config.local_port,
             },
@@ -431,6 +481,17 @@ impl Manager {
         };
         if self.legacy_id == Some(id) {
             self.legacy_id = None;
+        }
+        // For SSH instances, closing stdin triggers EOF in the remote supervisor
+        // so it cleanly terminates its exact owned `joshua` PID before we tear down SSH.
+        if let Some(stdin) = proc.stdin.take() {
+            drop(stdin);
+            if tokio::time::timeout(std::time::Duration::from_secs(3), proc.child.wait())
+                .await
+                .is_ok()
+            {
+                return Ok(true);
+            }
         }
         proc.child.kill().await.map_err(JoshuaError::Stop)?;
         proc.child.wait().await.map_err(JoshuaError::Wait)?;
@@ -530,6 +591,7 @@ impl Manager {
             id,
             ManagedProcess {
                 child,
+                stdin: None,
                 label: label.clone(),
                 port,
             },
@@ -694,7 +756,8 @@ pub async fn probe_instance(
 pub async fn detect_binary(host: &JoshuaHost) -> Result<BinaryDetection> {
     match host {
         JoshuaHost::Local => {
-            let version_out = Command::new("joshua").arg("--version").output().await;
+            let bin = resolve_local_joshua_binary();
+            let version_out = Command::new(&bin).arg("--version").output().await;
             let Ok(out) = version_out else {
                 return Ok(BinaryDetection::default());
             };
@@ -707,7 +770,11 @@ pub async fn detect_binary(host: &JoshuaHost) -> Result<BinaryDetection> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
-            let binary_path = find_in_path("joshua");
+            let binary_path = if bin.is_file() {
+                Some(bin.to_string_lossy().into_owned())
+            } else {
+                find_in_path("joshua")
+            };
             Ok(BinaryDetection {
                 installed_version: version,
                 binary_path,
@@ -745,7 +812,29 @@ fn find_in_path(binary: &str) -> Option<String> {
     None
 }
 
+/// Build a remote SSH deletion command that verifies physical parent containment
+/// (`cd -P` / `pwd -P`) and unlinks only the named entry without following a final symlink.
+fn build_remote_delete_command(remote_dir: &str, relative_path: &str) -> String {
+    let (parent_rel, file_name) = match relative_path.rsplit_once('/') {
+        Some((p, f)) => (Some(p), f),
+        None => (None, relative_path),
+    };
+    let parent_expr = match parent_rel {
+        Some(p) => format!("{remote_dir}/{p}"),
+        None => remote_dir.to_owned(),
+    };
+    format!(
+        "root=$(cd -P -- \"{remote_dir}\" && pwd -P) && \
+         parent=$(cd -P -- \"{parent_expr}\" && pwd -P) && \
+         case \"$parent\" in \"$root\"|\"$root\"/*) ;; *) exit 1 ;; esac && \
+         rm -f -- \"$parent/{file_name}\""
+    )
+}
+
 /// Delete a GGUF file strictly inside `models_dir` (local or SSH).
+///
+/// Never follows a final symlink (removing an alias leaves its target intact) and
+/// rejects parent directory symlinks that escape `models_dir`.
 pub async fn delete_model_file(
     host: &JoshuaHost,
     models_dir: &str,
@@ -759,22 +848,29 @@ pub async fn delete_model_file(
     }
     match host {
         JoshuaHost::Local => {
-            let root = resolve_local_models_dir(models_dir)?
-                .canonicalize()
+            let root = resolve_local_models_dir(models_dir)?;
+            // `cap_std::fs::Dir` enforces directory-scoped path resolution (blocking
+            // parent symlink escapes) and `remove_file` unlinks the entry itself
+            // without following a final symlink.
+            let dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority())
                 .map_err(JoshuaError::ModelsDirectory)?;
-            let target = root
-                .join(relative_path)
-                .canonicalize()
-                .map_err(JoshuaError::MissingModel)?;
-            if !target.starts_with(&root) || !target.is_file() {
+            let meta = dir.symlink_metadata(relative_path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    JoshuaError::MissingModel(err)
+                } else {
+                    JoshuaError::ModelEscapes
+                }
+            })?;
+            if meta.is_dir() {
                 return Err(JoshuaError::ModelEscapes);
             }
-            std::fs::remove_file(target).map_err(JoshuaError::MissingModel)?;
+            dir.remove_file(relative_path)
+                .map_err(JoshuaError::MissingModel)?;
             Ok(())
         }
         JoshuaHost::Ssh { endpoint, .. } => {
             let remote_dir = remote_models_dir_expr(models_dir);
-            let remote_cmd = format!("rm -f -- \"{remote_dir}/{relative_path}\"");
+            let remote_cmd = build_remote_delete_command(&remote_dir, relative_path);
             let out = build_ssh_command(endpoint, None, &remote_cmd)?
                 .output()
                 .await
@@ -865,7 +961,25 @@ where
     detect_binary(host).await
 }
 
-/// Upload a verified local file to a remote SSH instance's `models_dir` atomically.
+/// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
+/// and non-clobbering atomic rename.
+fn build_remote_upload_command(remote_dir: &str, file_name: &str) -> String {
+    format!(
+        "mkdir -p \"{remote_dir}\" && \
+         [ ! -L \"{remote_dir}\" ] && \
+         dest=\"{remote_dir}/{file_name}\" && \
+         [ ! -e \"$dest\" ] && [ ! -L \"$dest\" ] && \
+         tmp=$(mktemp \"{remote_dir}/.a206-upload.XXXXXX\") && \
+         trap 'rm -f -- \"$tmp\"' EXIT && \
+         cat > \"$tmp\" && \
+         mv -n -- \"$tmp\" \"$dest\" && \
+         [ -f \"$dest\" ] && [ ! -L \"$dest\" ] && \
+         trap - EXIT"
+    )
+}
+
+/// Upload a verified local file to a remote SSH instance's `models_dir` atomically
+/// without following symlinks at the staging or destination paths.
 pub async fn upload_verified_file_to_ssh(
     endpoint: &str,
     models_dir: &str,
@@ -877,9 +991,7 @@ pub async fn upload_verified_file_to_ssh(
         return Err(JoshuaError::ModelEscapes);
     }
     let remote_dir = remote_models_dir_expr(models_dir);
-    let remote_cmd = format!(
-        "mkdir -p \"{remote_dir}\" && cat > \"{remote_dir}/{file_name}.part\" && mv \"{remote_dir}/{file_name}.part\" \"{remote_dir}/{file_name}\""
-    );
+    let remote_cmd = build_remote_upload_command(&remote_dir, file_name);
     let file = std::fs::File::open(local_file).map_err(JoshuaError::MissingModel)?;
     let out = build_ssh_command(endpoint, None, &remote_cmd)?
         .stdin(Stdio::from(file))
@@ -1003,5 +1115,63 @@ mod tests {
         assert_eq!(models[0].size_bytes, Some(4));
         assert_eq!(models[1].quantization.as_deref(), Some("Q8_0"));
         assert_eq!(models[1].size_bytes, Some(8));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_model_file_unlinks_symlink_alias_without_removing_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.gguf");
+        let alias = dir.path().join("alias.gguf");
+        std::fs::write(&original, b"weights").unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+
+        delete_model_file(
+            &JoshuaHost::Local,
+            &dir.path().to_string_lossy(),
+            "alias.gguf",
+        )
+        .await
+        .unwrap();
+
+        assert!(!alias.exists() && alias.symlink_metadata().is_err());
+        assert!(original.is_file(), "original GGUF must remain intact");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delete_model_file_blocks_parent_symlink_escape() {
+        let models = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("secret.gguf");
+        std::fs::write(&victim, b"do-not-delete").unwrap();
+        std::os::unix::fs::symlink(outside.path(), models.path().join("escape")).unwrap();
+
+        let err = delete_model_file(
+            &JoshuaHost::Local,
+            &models.path().to_string_lossy(),
+            "escape/secret.gguf",
+        )
+        .await;
+        assert!(err.is_err());
+        assert!(victim.is_file(), "outside file must not be deleted");
+    }
+
+    #[test]
+    fn remote_commands_include_cargo_path_supervision_and_symlink_guards() {
+        let serve = build_remote_serve_command("$HOME/models", &["serve".into()]);
+        assert!(serve.contains("PATH=\"$HOME/.cargo/bin:$PATH\""));
+        assert!(serve.contains("cat >/dev/null"));
+        assert!(serve.contains("kill $pid"));
+
+        let del = build_remote_delete_command("$HOME/models", "sub/a.gguf");
+        assert!(del.contains("cd -P"));
+        assert!(del.contains("pwd -P"));
+        assert!(del.contains("case \"$parent\""));
+
+        let up = build_remote_upload_command("$HOME/models", "a.gguf");
+        assert!(up.contains("mktemp"));
+        assert!(up.contains("[ ! -L \"$dest\" ]"));
+        assert!(up.contains("mv -n"));
     }
 }

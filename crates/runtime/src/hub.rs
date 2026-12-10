@@ -23,6 +23,8 @@ pub enum HubError {
     InvalidRepoId { repo: String },
     #[error("'{path}' is not a valid repository file path")]
     InvalidFilePath { path: String },
+    #[error("'{path}' has no SHA-256 digest on Hugging Face Hub and cannot be verified")]
+    MissingDigest { path: String },
     #[error("invalid Hugging Face Hub origin")]
     InvalidOrigin(#[source] url::ParseError),
     #[error("could not build HTTP client for Hugging Face Hub")]
@@ -42,7 +44,10 @@ impl crate::error::Classified for HubError {
                 ErrorKind::InvalidRequest
             }
             Self::InvalidOrigin(_) | Self::Client(_) => ErrorKind::Internal,
-            Self::Request(_) | Self::HttpStatus { .. } | Self::Decode(_) => ErrorKind::Provider,
+            Self::Request(_)
+            | Self::HttpStatus { .. }
+            | Self::Decode(_)
+            | Self::MissingDigest { .. } => ErrorKind::Provider,
         })
     }
 }
