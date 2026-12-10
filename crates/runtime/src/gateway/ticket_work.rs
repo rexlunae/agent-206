@@ -366,10 +366,14 @@ impl Gateway {
                         Some((start.ticket, &start.agent)),
                     )
                     .await;
+                // A test acts here, after the refusal and before the
+                // decision to retry it.
+                #[cfg(test)]
+                if matches!(sent, Err(GatewayError::Compacting)) {
+                    gateway.compaction_pause.refused().await;
+                }
                 if matches!(sent, Err(GatewayError::Compacting)) && gateway.admitting_or_draining()
                 {
-                    #[cfg(test)]
-                    gateway.compaction_pause.refused().await;
                     tokio::select! {
                         () = gateway.stop.cancelled() => break sent,
                         () = tokio::time::sleep(COMPACTION_POLL) => continue,
