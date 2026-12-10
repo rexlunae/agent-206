@@ -1806,3 +1806,64 @@ async fn an_agent_opens_a_bounded_number_of_tickets() {
     third.respond(text_response(api, &nonce())).await;
     ended(run).await;
 }
+
+/// A run the user started in a ticket's conversation that moved the ticket
+/// goes on, but stops when the ticket is then moved from elsewhere, as a
+/// run the gateway started does.
+#[tokio::test]
+async fn a_user_started_run_that_moved_its_ticket_stops_when_it_moves_again() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let run = desk.work().await.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    assert_eq!(
+        desk.get(ticket.id).await.ticket.status,
+        TicketStatus::Active
+    );
+
+    // The user asks in the conversation; that run moves the ticket and
+    // goes on.
+    let asked = send(&desk.gateway, conversation);
+    let opened = next_request(&mut requests).await;
+    let wait = Call::new(
+        "ticket_wait",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "on": "outside",
+            "reason": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&wait), ""))
+        .await;
+    let held = next_request(&mut requests).await;
+    let waited = result_for(api, &held.body, &wait.id).unwrap();
+    assert!(waited.contains("\"status\":\"waiting\""), "{waited}");
+
+    desk.status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    finished(asked).await;
+    drop(held);
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let worked = snapshot
+        .threads
+        .iter()
+        .find(|t| t.id == conversation)
+        .unwrap();
+    assert_eq!(worked.state, RunState::Cancelled);
+}

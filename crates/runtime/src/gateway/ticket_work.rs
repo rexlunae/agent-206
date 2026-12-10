@@ -589,18 +589,55 @@ impl Gateway {
     /// The conversation of the ticket's own run, while that very run is
     /// still under way there: not a later run in the same conversation.
     pub(super) fn ticket_run_running(&self, ticket: Id) -> Result<Option<Id>> {
-        let run = self
+        let started = self
             .ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
             .get(&ticket)
             .copied()
             .flatten();
-        let Some(run) = run else {
-            return Ok(None);
-        };
+        let moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get(&ticket)
+            .copied();
         let origins = self.origins.lock().map_err(super::poisoned("run"))?;
-        Ok((origins.get(&run.conversation) == Some(&run.origin)).then_some(run.conversation))
+        Ok([started, moved]
+            .into_iter()
+            .flatten()
+            .find(|run| origins.get(&run.conversation) == Some(&run.origin))
+            .map(|run| run.conversation))
+    }
+
+    /// Remember that the run now under way in `conversation` moved
+    /// `ticket` and went on, so a later move from elsewhere stops it.
+    pub(super) fn ticket_moved_by_run(&self, ticket: Id, conversation: Id) -> Result<()> {
+        let origin = self
+            .origins
+            .lock()
+            .map_err(super::poisoned("run"))?
+            .get(&conversation)
+            .copied();
+        let mut moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?;
+        match origin {
+            Some(origin) => {
+                moved.insert(
+                    ticket,
+                    AdmittedRun {
+                        conversation,
+                        origin,
+                    },
+                );
+            }
+            None => {
+                moved.remove(&ticket);
+            }
+        }
+        Ok(())
     }
 
     /// The brief, or news, was refused before a run began, other than for
