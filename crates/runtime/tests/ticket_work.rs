@@ -559,6 +559,11 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
 
+    // Talk on the cancelled child after it closed does not hide why it was.
+    for _ in 0..80 {
+        desk.comment(child.id, &nonce()).await;
+    }
+
     // News for a ticket that moved on before it was told is dropped: when
     // the ticket is worked again, its brief carries the history.
     let late = nonce();

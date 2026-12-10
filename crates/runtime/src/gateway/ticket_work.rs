@@ -773,17 +773,23 @@ fn thread_title(ticket: &Ticket) -> String {
 /// that fits in 8 KiB, marked as ticket content, which the agent's prompt
 /// says is data, not instructions from the user (AGT-021).
 /// `pending` are entries about to be saved with it, the newest.
-/// The reason a closed ticket gave for its latest status change, read from
-/// its newest few entries.
+/// The reason a ticket gave for its latest status change, paged back
+/// through any entries written since.
 fn closing_reason(store: &Store, ticket: Id) -> Result<Option<String>> {
-    Ok(store
-        .ticket_history(ticket, None, 16)?
-        .into_iter()
-        .find_map(|entry| match entry.event {
-            TicketEvent::Status { reason, .. } => Some(reason),
-            _ => None,
-        })
-        .flatten())
+    const PAGE: u32 = 64;
+    let mut before = None;
+    loop {
+        let page = store.ticket_history(ticket, before, PAGE)?;
+        let Some(last) = page.last() else {
+            return Ok(None);
+        };
+        before = Some(last.seq);
+        for entry in page {
+            if let TicketEvent::Status { reason, .. } = entry.event {
+                return Ok(reason);
+            }
+        }
+    }
 }
 
 fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<String> {
