@@ -643,14 +643,117 @@ mod native {
     }
     #[derive(Subcommand)]
     enum JoshuaAction {
-        Start {
-            label: String,
-            model_file: String,
-            #[arg(long)]
+        /// List configured Joshua engine instances and their status.
+        List,
+        /// Add a local or SSH Joshua engine instance.
+        Add {
+            name: String,
+            #[arg(long, default_value_t = a206_core::DEFAULT_JOSHUA_PORT)]
             port: u16,
+            #[arg(long, default_value = a206_core::DEFAULT_JOSHUA_MODELS_DIR)]
+            models_dir: String,
+            /// Remote SSH destination (e.g. ssh://user@host).
+            #[arg(long)]
+            remote: Option<String>,
+            /// Port on the remote host when --remote is set.
+            #[arg(long, default_value_t = a206_core::DEFAULT_JOSHUA_PORT)]
+            remote_port: u16,
+            #[arg(long)]
+            device: Option<String>,
+            #[arg(long)]
+            n_ctx: Option<u32>,
+            #[arg(long)]
+            tool_call_parser: Option<String>,
+            #[arg(long = "worker")]
+            workers: Vec<String>,
+            /// Optional vault credential name presented as Bearer token to Joshua (--api-key).
+            #[arg(long)]
+            credential: Option<String>,
+            /// Do not automatically register a chat provider when running.
+            #[arg(long)]
+            no_provider: bool,
         },
-        Stop,
-        Status,
+        /// Remove a stopped Joshua engine instance by id or name.
+        Remove { instance: String },
+        /// Start a configured instance (by id/name) or legacy single-model server.
+        Start {
+            target: String,
+            model_file: Option<String>,
+            #[arg(long)]
+            port: Option<u16>,
+        },
+        /// Stop a managed Joshua instance (by id/name) or legacy process.
+        Stop { instance: Option<String> },
+        /// Restart a managed Joshua instance.
+        Restart { instance: String },
+        /// Refresh and show status for one instance or the legacy process.
+        Status { instance: Option<String> },
+        /// Install or update the joshua binary on an instance's host.
+        Install {
+            instance: String,
+            #[arg(long)]
+            update: bool,
+        },
+        /// List models available and loaded on a Joshua instance.
+        Models { instance: String },
+        /// Load a model on a running Joshua instance.
+        Load {
+            instance: String,
+            model: String,
+            #[arg(long)]
+            n_ctx: Option<u32>,
+        },
+        /// Unload a model on a running Joshua instance.
+        Unload { instance: String, model_id: String },
+        /// Delete an unloaded GGUF file from an instance's model directory.
+        DeleteModel { instance: String, path: String },
+        /// Browse and download GGUF models from Hugging Face Hub.
+        Hub {
+            #[command(subcommand)]
+            command: JoshuaHubAction,
+        },
+    }
+    #[derive(Subcommand)]
+    enum JoshuaHubAction {
+        /// Search Hugging Face Hub for GGUF repositories.
+        Search {
+            query: String,
+            #[arg(long, default_value_t = 20)]
+            limit: u16,
+        },
+        /// List GGUF files (quantizations, sizes, SHA-256) in a repository.
+        Files { repo_id: String },
+        /// Download a verified GGUF file into a Joshua instance's model directory.
+        Download {
+            instance: String,
+            repo_id: String,
+            file_path: String,
+        },
+    }
+    async fn joshua_instance_id(
+        client: &a206_runtime::client::Client,
+        selector: &str,
+    ) -> anyhow::Result<uuid::Uuid> {
+        let instances = match client.call(Command::Snapshot).await? {
+            Reply::Snapshot(snapshot) => snapshot.joshua_instances,
+            Reply::Error(report) => return Err(report.into()),
+            _ => anyhow::bail!("gateway did not list Joshua instances"),
+        };
+        if let Ok(id) = selector.parse::<uuid::Uuid>() {
+            if instances.iter().any(|i| i.config.id == id) {
+                return Ok(id);
+            }
+            anyhow::bail!("no Joshua instance has the id \"{id}\"");
+        }
+        let matches: Vec<_> = instances
+            .iter()
+            .filter(|i| i.config.name.eq_ignore_ascii_case(selector))
+            .collect();
+        match matches.as_slice() {
+            [one] => Ok(one.config.id),
+            [] => anyhow::bail!("no Joshua instance has the id or name \"{selector}\""),
+            _ => anyhow::bail!("multiple Joshua instances match \"{selector}\"; pass the id"),
+        }
     }
     /// The project `selector` names: an existing project's id, or the exact
     /// name of exactly one project.
@@ -1490,18 +1593,168 @@ mod native {
                         }
                     },
                     Action::Joshua { command } => match command {
+                        JoshuaAction::List => {
+                            let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?
+                            else {
+                                anyhow::bail!("failed to read Joshua instances");
+                            };
+                            #[derive(serde::Serialize)]
+                            struct List {
+                                instances: Vec<a206_core::JoshuaInstanceState>,
+                            }
+                            print!(
+                                "{}",
+                                toml::to_string_pretty(&List {
+                                    instances: snapshot.joshua_instances,
+                                })?
+                            );
+                            return Ok(());
+                        }
+                        JoshuaAction::Add {
+                            name,
+                            port,
+                            models_dir,
+                            remote,
+                            remote_port,
+                            device,
+                            n_ctx,
+                            tool_call_parser,
+                            workers,
+                            credential,
+                            no_provider,
+                        } => {
+                            let host = match remote {
+                                Some(endpoint) => a206_core::JoshuaHost::Ssh {
+                                    endpoint,
+                                    remote_port,
+                                },
+                                None => a206_core::JoshuaHost::Local,
+                            };
+                            Command::SaveJoshuaInstance {
+                                config: a206_core::JoshuaInstanceConfig {
+                                    id: uuid::Uuid::new_v4(),
+                                    name,
+                                    host,
+                                    local_port: port,
+                                    models_dir,
+                                    options: a206_core::JoshuaServeOptions {
+                                        device,
+                                        n_ctx,
+                                        tool_call_parser,
+                                        workers,
+                                    },
+                                    credential,
+                                    auto_register_provider: !no_provider,
+                                },
+                            }
+                        }
+                        JoshuaAction::Remove { instance } => {
+                            let id = joshua_instance_id(&client, &instance).await?;
+                            Command::DeleteJoshuaInstance { id }
+                        }
                         JoshuaAction::Start {
-                            label,
+                            target,
                             model_file,
                             port,
-                        } => Command::StartJoshua {
-                            label,
-                            model_file,
-                            port,
-                            remote: None,
+                        } => {
+                            if let (Some(model_file), Some(port)) = (model_file, port) {
+                                Command::StartJoshua {
+                                    label: target,
+                                    model_file,
+                                    port,
+                                    remote: None,
+                                }
+                            } else {
+                                let id = joshua_instance_id(&client, &target).await?;
+                                Command::StartJoshuaInstance { id }
+                            }
+                        }
+                        JoshuaAction::Stop { instance } => match instance {
+                            Some(selector) => {
+                                let id = joshua_instance_id(&client, &selector).await?;
+                                Command::StopJoshuaInstance { id }
+                            }
+                            None => Command::StopJoshua,
                         },
-                        JoshuaAction::Stop => Command::StopJoshua,
-                        JoshuaAction::Status => Command::JoshuaStatus,
+                        JoshuaAction::Restart { instance } => {
+                            let id = joshua_instance_id(&client, &instance).await?;
+                            Command::RestartJoshuaInstance { id }
+                        }
+                        JoshuaAction::Status { instance } => match instance {
+                            Some(selector) => {
+                                let id = joshua_instance_id(&client, &selector).await?;
+                                Command::RefreshJoshuaInstance { id }
+                            }
+                            None => Command::JoshuaStatus,
+                        },
+                        JoshuaAction::Install { instance, update } => {
+                            let id = joshua_instance_id(&client, &instance).await?;
+                            Command::InstallJoshua { id, update }
+                        }
+                        JoshuaAction::Models { instance } => {
+                            let id = joshua_instance_id(&client, &instance).await?;
+                            let Reply::JoshuaInstance(inst) = client
+                                .call(Command::RefreshJoshuaInstance { id })
+                                .await?
+                                .into_result()?
+                            else {
+                                anyhow::bail!("failed to read Joshua instance models");
+                            };
+                            #[derive(serde::Serialize)]
+                            struct Models {
+                                models: Vec<a206_core::JoshuaModelInfo>,
+                            }
+                            print!(
+                                "{}",
+                                toml::to_string_pretty(&Models {
+                                    models: inst.models
+                                })?
+                            );
+                            return Ok(());
+                        }
+                        JoshuaAction::Load {
+                            instance,
+                            model,
+                            n_ctx,
+                        } => {
+                            let instance_id = joshua_instance_id(&client, &instance).await?;
+                            Command::LoadJoshuaModel {
+                                instance_id,
+                                model,
+                                n_ctx,
+                            }
+                        }
+                        JoshuaAction::Unload { instance, model_id } => {
+                            let instance_id = joshua_instance_id(&client, &instance).await?;
+                            Command::UnloadJoshuaModel {
+                                instance_id,
+                                model_id,
+                            }
+                        }
+                        JoshuaAction::DeleteModel { instance, path } => {
+                            let instance_id = joshua_instance_id(&client, &instance).await?;
+                            Command::DeleteJoshuaModel { instance_id, path }
+                        }
+                        JoshuaAction::Hub { command } => match command {
+                            JoshuaHubAction::Search { query, limit } => {
+                                Command::SearchModelHub { query, limit }
+                            }
+                            JoshuaHubAction::Files { repo_id } => {
+                                Command::ListHubModelFiles { repo_id }
+                            }
+                            JoshuaHubAction::Download {
+                                instance,
+                                repo_id,
+                                file_path,
+                            } => {
+                                let instance_id = joshua_instance_id(&client, &instance).await?;
+                                Command::DownloadHubModel {
+                                    instance_id,
+                                    repo_id,
+                                    file_path,
+                                }
+                            }
+                        },
                     },
                     Action::Snapshot => Command::Snapshot,
                     Action::New { title, mode } => Command::CreateThread {
@@ -1793,6 +2046,21 @@ mod native {
                         print!("{}", toml::to_string_pretty(&Hits { hits })?);
                     }
                     Reply::Activity(page) => print!("{}", toml::to_string_pretty(&page)?),
+                    Reply::JoshuaInstance(inst) => print!("{}", toml::to_string_pretty(&inst)?),
+                    Reply::HubModels(models) => {
+                        #[derive(serde::Serialize)]
+                        struct HubResults {
+                            models: Vec<a206_core::HubModelSummary>,
+                        }
+                        print!("{}", toml::to_string_pretty(&HubResults { models })?);
+                    }
+                    Reply::HubFiles(files) => {
+                        #[derive(serde::Serialize)]
+                        struct HubFileList {
+                            files: Vec<a206_core::HubGgufFile>,
+                        }
+                        print!("{}", toml::to_string_pretty(&HubFileList { files })?);
+                    }
                     reply => println!("{}", toml::to_string_pretty(&reply)?),
                 }
                 Ok(())
@@ -1853,6 +2121,42 @@ mod native {
                 terminal_safe("hello\n\u{001b}[31m\u{202e}world"),
                 "hello\n\\u{001B}[31m\\u{202E}world"
             );
+        }
+        #[test]
+        fn joshua_cli_parses_multi_instance_and_hub_subcommands() {
+            use super::{Action, Args, JoshuaAction, JoshuaHubAction};
+            use clap::Parser;
+            let add = Args::try_parse_from([
+                "agent206",
+                "joshua",
+                "add",
+                "GPU Box",
+                "--remote",
+                "ssh://me@gpu.example",
+                "--port",
+                "8332",
+                "--device",
+                "cuda",
+            ])
+            .unwrap();
+            assert!(matches!(
+                add.command,
+                Some(Action::Joshua {
+                    command: JoshuaAction::Add { port: 8332, .. }
+                })
+            ));
+            let search = Args::try_parse_from([
+                "agent206", "joshua", "hub", "search", "gguf", "--limit", "5",
+            ])
+            .unwrap();
+            assert!(matches!(
+                search.command,
+                Some(Action::Joshua {
+                    command: JoshuaAction::Hub {
+                        command: JoshuaHubAction::Search { limit: 5, .. }
+                    }
+                })
+            ));
         }
         #[test]
         fn gateway_restart_flags_parse_graceful_and_immediate_modes() {

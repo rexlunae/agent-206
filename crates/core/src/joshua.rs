@@ -1,0 +1,249 @@
+//! Multi-instance Joshua engine configuration, runtime state, and Hugging Face Hub types.
+//!
+//! No model names, catalogs, limits, capabilities, or prices are hardcoded here:
+//! every model fact comes from Joshua's HTTP API (`/v1/models`, `/status`) or the
+//! Hugging Face Hub API at runtime.
+
+use crate::Id;
+use serde::{Deserialize, Serialize};
+
+/// Default loopback port for a local Joshua instance.
+pub const DEFAULT_JOSHUA_PORT: u16 = 8331;
+/// Default model directory on the target host.
+pub const DEFAULT_JOSHUA_MODELS_DIR: &str = "~/models";
+/// Lowest unprivileged port allowed for Joshua instances.
+pub const MIN_JOSHUA_PORT: u16 = 1025;
+/// Maximum lines retained in an instance's deploy/install output tail.
+pub const MAX_DEPLOY_LOG_LINES: usize = 200;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Where a Joshua instance runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoshuaHost {
+    /// Runs directly on the gateway host.
+    #[default]
+    Local,
+    /// Runs on a remote host reached over verified SSH with local port forwarding (`-L`).
+    Ssh {
+        /// Validated `ssh://user@host[:port]` (or `user@host`) destination.
+        endpoint: String,
+        /// Loopback port on the remote host where `joshua serve` binds.
+        remote_port: u16,
+    },
+}
+
+impl JoshuaHost {
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::Ssh { .. })
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Local => "Local".to_owned(),
+            Self::Ssh {
+                endpoint,
+                remote_port,
+            } => format!("{endpoint} (:{remote_port})"),
+        }
+    }
+}
+
+/// Optional launch flags passed to `joshua serve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaServeOptions {
+    /// Compute device backend (`auto`, `cpu`, `metal`, `cuda`, `opencl`, `vulkan`, `sycl`).
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Context window override (`--n-ctx`).
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
+    /// Tool-call parser override (`--tool-call-parser`).
+    #[serde(default)]
+    pub tool_call_parser: Option<String>,
+    /// Worker addresses (`--worker host:port`) for distributed placement.
+    #[serde(default)]
+    pub workers: Vec<String>,
+}
+
+/// Persisted configuration for one Joshua engine instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaInstanceConfig {
+    pub id: Id,
+    /// Display name (also used as the auto-registered ProviderConfig label).
+    pub name: String,
+    pub host: JoshuaHost,
+    /// Local loopback port (`1025..=65535`). For SSH, this is the `-L` forwarded port.
+    pub local_port: u16,
+    /// Directory containing GGUF models on the target host (default `~/models`).
+    pub models_dir: String,
+    /// Optional `joshua serve` launch flags.
+    #[serde(default)]
+    pub options: JoshuaServeOptions,
+    /// Optional vault credential name presented as `Authorization: Bearer <token>`
+    /// through the vault broker (never a raw secret).
+    #[serde(default)]
+    pub credential: Option<String>,
+    /// Automatically register and refresh an OpenAI-compatible provider while running.
+    #[serde(default = "default_true")]
+    pub auto_register_provider: bool,
+}
+
+impl JoshuaInstanceConfig {
+    /// Local loopback base URL (`http://127.0.0.1:<local_port>`).
+    pub fn base_endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.local_port)
+    }
+
+    /// OpenAI-compatible API base URL (`http://127.0.0.1:<local_port>/v1`).
+    pub fn api_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.local_port)
+    }
+}
+
+/// Live process ownership and reachability state for a Joshua instance.
+///
+/// Never persisted as running across gateway restarts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JoshuaRunState {
+    #[default]
+    Stopped,
+    Starting,
+    Running {
+        /// `true` when spawned and owned by this gateway; `false` when an external
+        /// (user-managed) server answered on the configured port.
+        managed: bool,
+        pid: Option<u32>,
+        version: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl JoshuaRunState {
+    pub fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    pub fn is_managed_running(&self) -> bool {
+        matches!(self, Self::Running { managed: true, .. })
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::Running { managed: false, .. })
+    }
+}
+
+/// A model discovered on a Joshua instance (from `/v1/models`, `/status`, or `models_dir`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaModelInfo {
+    /// Model identifier as reported by `/v1/models` (or file stem when stopped).
+    pub id: String,
+    /// Relative path inside `models_dir`, when known.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// File size on disk in bytes, when known.
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    /// Parsed quantization tag (e.g. `Q4_K_M`), if present in the filename.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// Whether the model is currently loaded in memory on the server.
+    #[serde(default)]
+    pub loaded: bool,
+    /// Active or advertised context window length, when known.
+    #[serde(default)]
+    pub n_ctx: Option<u32>,
+    /// Compute backend label reported by `/status` (e.g. `cuda`, `metal`, `cpu`).
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Active in-flight requests reported by `/status`.
+    #[serde(default)]
+    pub in_flight: Option<u32>,
+    /// Max concurrency reported by `/status`.
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
+}
+
+/// Full runtime view of a configured Joshua instance included in `Snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaInstanceState {
+    pub config: JoshuaInstanceConfig,
+    #[serde(default)]
+    pub run_state: JoshuaRunState,
+    /// Detected `joshua --version` output on this host, if checked.
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    /// Detected path to the `joshua` binary on this host, if checked.
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// Linked `ProviderConfig.id` when registered as a provider.
+    #[serde(default)]
+    pub provider_id: Option<Id>,
+    /// Latest known model inventory for this instance.
+    #[serde(default)]
+    pub models: Vec<JoshuaModelInfo>,
+    /// Whether an install or update job is currently running on this host.
+    #[serde(default)]
+    pub deploy_running: bool,
+    /// Bounded tail of deploy/install output lines.
+    #[serde(default)]
+    pub deploy_log: Vec<String>,
+}
+
+impl JoshuaInstanceState {
+    pub fn new(config: JoshuaInstanceConfig) -> Self {
+        Self {
+            config,
+            run_state: JoshuaRunState::Stopped,
+            installed_version: None,
+            binary_path: None,
+            provider_id: None,
+            models: Vec::new(),
+            deploy_running: false,
+            deploy_log: Vec::new(),
+        }
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.models.iter().filter(|m| m.loaded).count()
+    }
+
+    pub fn push_deploy_line(&mut self, line: String) {
+        self.deploy_log.push(line);
+        let overflow = self.deploy_log.len().saturating_sub(MAX_DEPLOY_LOG_LINES);
+        if overflow > 0 {
+            self.deploy_log.drain(..overflow);
+        }
+    }
+}
+
+/// A Hugging Face Hub repository returned by GGUF model search.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubModelSummary {
+    pub repo_id: String,
+    pub downloads: u64,
+    pub likes: u64,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// A downloadable `.gguf` file inside a Hugging Face Hub repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubGgufFile {
+    /// File path within the repository (e.g. `model-Q4_K_M.gguf`).
+    pub path: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Parsed quantization tag (e.g. `Q4_K_M`), if detected from the filename.
+    #[serde(default)]
+    pub quantization: Option<String>,
+    /// SHA-256 digest from HF LFS metadata (`lfs.oid`), used for integrity verification.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// Direct download URL on Hugging Face.
+    pub download_url: String,
+}
