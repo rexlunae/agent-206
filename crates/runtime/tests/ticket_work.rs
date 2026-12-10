@@ -1979,7 +1979,10 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let ticket = desk.ticket(draft).await.ticket;
     // A credential pasted into the ticket reaches neither brief.
     let secret = format!("sk-ant-api03-{}{}", nonce(), nonce());
-    desk.comment(ticket.id, &format!("the key is {secret}"))
+    // Split by a hidden tag character, which is removed before the brief
+    // is scanned, so the key is still seen.
+    let (head, tail) = secret.split_at(20);
+    desk.comment(ticket.id, &format!("the key is {head}\u{E0041}{tail}"))
         .await;
     let submit = |revision: u64| {
         Call::new(
