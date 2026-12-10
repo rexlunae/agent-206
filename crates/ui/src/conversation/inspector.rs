@@ -205,6 +205,17 @@ fn BackendControls(thread: Thread) -> Element {
     let availability =
         Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
     let grants = thread.grant.capabilities.clone();
+    let mode_defaults = use_snapshot(move |s| s.settings.default_capabilities_for(thread.mode))();
+    let grantable_defaults: BTreeSet<Capability> = mode_defaults
+        .into_iter()
+        .filter(|c| thread.backend.grantable().contains(c))
+        .collect();
+    let eligible_defaults: BTreeSet<Capability> = grantable_defaults
+        .iter()
+        .copied()
+        .filter(|c| thread.project.is_some() || *c == Capability::Network)
+        .collect();
+    let defaults_need_project = !grantable_defaults.is_empty() && eligible_defaults.is_empty();
     rsx! { Stack {
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
@@ -238,7 +249,11 @@ fn BackendControls(thread: Thread) -> Element {
                 id: "inspector-apply-mode-defaults",
                 variant: ButtonVariant::Secondary,
                 size: ButtonSize::Sm,
-                availability: Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some())),
+                availability: Availability::enabled_when(
+                    !(thread.state == RunState::Running
+                        || thread.parent.is_some()
+                        || defaults_need_project),
+                ),
                 onclick: move |_| {
                     let info = {
                         let snap = state.data.read();
@@ -247,6 +262,7 @@ fn BackendControls(thread: Thread) -> Element {
                             let allowed: BTreeSet<Capability> = defaults
                                 .into_iter()
                                 .filter(|c| t.backend.grantable().contains(c))
+                                .filter(|c| t.project.is_some() || *c == Capability::Network)
                                 .collect();
                             (t.backend, t.acp_agent.clone(), allowed)
                         })
@@ -275,30 +291,7 @@ fn regranted(
     capability: Capability,
     allowed: bool,
 ) -> BTreeSet<Capability> {
-    if allowed {
-        capabilities.insert(capability);
-        match capability {
-            Capability::WriteWorkspace => {
-                capabilities.insert(Capability::ReadWorkspace);
-            }
-            Capability::GitWrite => {
-                capabilities.insert(Capability::GitRead);
-            }
-            _ => {}
-        }
-    } else {
-        capabilities.remove(&capability);
-        match capability {
-            Capability::ReadWorkspace => {
-                capabilities.remove(&Capability::WriteWorkspace);
-                capabilities.remove(&Capability::Execute);
-            }
-            Capability::GitRead => {
-                capabilities.remove(&Capability::GitWrite);
-            }
-            _ => {}
-        }
-    }
+    capability.toggle_in(&mut capabilities, allowed);
     capabilities
 }
 
@@ -317,7 +310,16 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     .unwrap_or(false);
     let label = capability.label();
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled), onchange: move |allowed| {
-        let current = state.data.read().thread(thread).map(|t| (t.backend, t.acp_agent.clone(), t.grant.capabilities.clone()));
+        let current = state.data.read().thread(thread).map(|t| {
+            let editable: BTreeSet<Capability> = t
+                .grant
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|c| t.backend.grantable().contains(c))
+                .collect();
+            (t.backend, t.acp_agent.clone(), editable)
+        });
         if let Some((backend, agent, capabilities)) = current {
             let capabilities = regranted(capabilities, capability, allowed);
             match (backend, agent) {

@@ -128,6 +128,8 @@ fn PromptEditor(
     let mut base = use_signal(|| initial.clone());
     let mut prompt = use_signal(|| initial.clone());
     let mut conflict = use_signal(|| None::<String>);
+    let mut caps_base = use_signal(|| default_caps.clone());
+    let mut caps_draft = use_signal(|| default_caps.clone());
     if initial != *base.peek() {
         let current = prompt.peek().clone();
         if current == *base.peek() {
@@ -140,32 +142,57 @@ fn PromptEditor(
         }
         base.set(initial);
     }
+    if default_caps != *caps_base.peek() {
+        if *caps_draft.peek() == *caps_base.peek() {
+            caps_draft.set(default_caps.clone());
+        }
+        caps_base.set(default_caps);
+    }
     let ceiling: Vec<Capability> = mode.ceiling().into_iter().collect();
     let surface = ceiling
         .iter()
         .map(|capability| capability.label())
         .collect::<Vec<_>>()
         .join(", ");
-    let current_caps = default_caps.clone();
+    let current_caps = caps_draft();
+    let caps_dirty = current_caps != caps_base();
     rsx! { Disclosure { boxed: true,
-        summary: rsx! { Cluster { strong { "{mode.label()}" } if prompt.read().trim().is_empty() { Badge { "No prompt" } } else { Badge { tone: BadgeTone::Success, "Prompt set" } } Badge { tone: BadgeTone::Neutral, "{default_caps.len()} default grants" } } },
+        summary: rsx! { Cluster { strong { "{mode.label()}" } if prompt.read().trim().is_empty() { Badge { "No prompt" } } else { Badge { tone: BadgeTone::Success, "Prompt set" } } Badge { tone: BadgeTone::Neutral, "{current_caps.len()} default grants" } if caps_dirty { Badge { tone: BadgeTone::Warning, "Unsaved defaults" } } } },
         Stack {
             Text { tone: TextTone::Muted, "May be granted at most: {surface}." }
             Stack { gap: StackGap::S1,
                 Cluster { justify: ClusterJustify::Between,
                     Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Default capabilities for new {mode.label()} conversations" }
-                    if customized {
-                        Button {
-                            size: ButtonSize::Sm,
-                            variant: ButtonVariant::Ghost,
-                            onclick: move |_| {
-                                state.save_settings(|settings| {
-                                    if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
-                                        entry.default_capabilities = None;
-                                    }
-                                });
-                            },
-                            "Reset defaults"
+                    Cluster {
+                        if caps_dirty {
+                            Button {
+                                size: ButtonSize::Sm,
+                                variant: ButtonVariant::Secondary,
+                                onclick: move |_| {
+                                    let next = caps_draft();
+                                    state.save_settings(|settings| {
+                                        if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
+                                            entry.default_capabilities = Some(next.clone());
+                                        }
+                                    });
+                                },
+                                "Save defaults"
+                            }
+                        }
+                        if customized {
+                            Button {
+                                size: ButtonSize::Sm,
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| {
+                                    caps_draft.set(mode.default_capabilities());
+                                    state.save_settings(|settings| {
+                                        if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
+                                            entry.default_capabilities = None;
+                                        }
+                                    });
+                                },
+                                "Reset defaults"
+                            }
                         }
                     }
                 }
@@ -174,24 +201,15 @@ fn PromptEditor(
                         {
                             let is_on = current_caps.contains(&cap);
                             let checked = ReadSignal::new(Signal::new(CheckState::from(is_on)));
-                            let caps_snapshot = current_caps.clone();
                             rsx! {
                                 Checkbox {
                                     key: "{cap:?}",
                                     label: rsx! { "{cap.label()}" },
                                     checked,
                                     onchange: move |allowed: bool| {
-                                        let mut next = caps_snapshot.clone();
-                                        if allowed {
-                                            next.insert(cap);
-                                        } else {
-                                            next.remove(&cap);
-                                        }
-                                        state.save_settings(|settings| {
-                                            if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
-                                                entry.default_capabilities = Some(next.clone());
-                                            }
-                                        });
+                                        let mut next = caps_draft.peek().clone();
+                                        cap.toggle_in(&mut next, allowed);
+                                        caps_draft.set(next);
                                     },
                                 }
                             }
@@ -219,9 +237,13 @@ fn PromptEditor(
             }, rows: "6" } }
             Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
                 conflict.set(None);
+                let next_caps = if caps_dirty { Some(caps_draft()) } else { None };
                 state.save_settings(|settings| {
                     if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
                         entry.prompt = prompt();
+                        if let Some(ref caps) = next_caps {
+                            entry.default_capabilities = Some(caps.clone());
+                        }
                     }
                 });
             }, if conflict().is_some() { "Overwrite saved prompt" } else { "Save prompt" } } }

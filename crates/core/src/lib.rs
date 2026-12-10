@@ -91,6 +91,35 @@ impl Capability {
             Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
         }
     }
+    /// Grant or withdraw `self` in `capabilities`, preserving read/write
+    /// dependency invariants: enabling write adds its required read, and
+    /// disabling read removes what depends on it.
+    pub fn toggle_in(self, capabilities: &mut BTreeSet<Self>, allowed: bool) {
+        if allowed {
+            capabilities.insert(self);
+            match self {
+                Self::WriteWorkspace => {
+                    capabilities.insert(Self::ReadWorkspace);
+                }
+                Self::GitWrite => {
+                    capabilities.insert(Self::GitRead);
+                }
+                _ => {}
+            }
+        } else {
+            capabilities.remove(&self);
+            match self {
+                Self::ReadWorkspace => {
+                    capabilities.remove(&Self::WriteWorkspace);
+                    capabilities.remove(&Self::Execute);
+                }
+                Self::GitRead => {
+                    capabilities.remove(&Self::GitWrite);
+                }
+                _ => {}
+            }
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadWorkspace => "Read project files",
