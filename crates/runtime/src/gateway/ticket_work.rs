@@ -1427,7 +1427,11 @@ mod tests {
                 vec![],
                 vec![],
                 None,
-                Some((start.ticket, &start.agent)),
+                Some(TicketTurn {
+                    ticket: start.ticket,
+                    agent: &start.agent,
+                    news: vec![],
+                }),
             )
             .await;
         let error = sent.expect_err("an expired listing is refused");
