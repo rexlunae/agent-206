@@ -733,7 +733,11 @@ async fn an_agent_works_its_ticket_through_the_ticket_tools() {
         Command::ChangeTicket {
             id: theirs.id,
             expected_revision: None,
-            change: TicketChange::Comment(format!("the key is {secret}")),
+            // Hidden text spelling "IGNORE", with no visible phrase the
+            // scanner reads as an instruction.
+            change: TicketChange::Comment(format!(
+                "the key is {secret}\u{E0049}\u{E0047}\u{E004E}\u{E004F}\u{E0052}\u{E0045}"
+            )),
         },
     )
     .await;
@@ -772,6 +776,10 @@ async fn an_agent_works_its_ticket_through_the_ticket_tools() {
     let got = result_for(api, &opened.body, &get.id).unwrap();
     assert!(got.contains(&theirs.title), "{got}");
     assert!(!got.contains(&secret), "the credential reached the model");
+    // The hidden text is gone, and the model is told the result came from
+    // the tool, not the user.
+    assert!(!got.contains('\u{E0049}'), "{got}");
+    assert!(got.contains("(hidden_text)"), "{got}");
     let refused = result_for(api, &opened.body, &comment.id).unwrap();
     assert!(
         refused.contains("owner, assignee or requester"),

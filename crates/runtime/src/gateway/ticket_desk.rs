@@ -385,10 +385,21 @@ fn actor(by: &Actor) -> String {
 /// with no footer) takes only its own piece, and a cut can never split one
 /// into a shape the run's own pass would miss (a URL's password without
 /// its `@`). The run still cleans the whole result as for any tool.
+///
+/// A piece that held hidden text keeps one tag character, [`HIDDEN`], at
+/// its start: the run removes it again and counts it, so the model is
+/// still told the result holds text addressed to it, once per such piece.
 fn clean(text: &str) -> String {
-    let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
-    a206_leak_scan::redact(&text).map_or(text, |r| r.text)
+    let (text, hidden) = a206_injection_scan::remove_hidden(text.to_owned());
+    let text = a206_leak_scan::redact(&text).map_or(text, |r| r.text);
+    if hidden == 0 {
+        return text;
+    }
+    format!("{HIDDEN}{text}")
 }
+
+/// The tag character standing for a piece's removed hidden text.
+const HIDDEN: char = '\u{E0001}';
 
 /// `text` cut to `max` bytes on a character boundary.
 fn cut(text: &str, max: usize) -> &str {
