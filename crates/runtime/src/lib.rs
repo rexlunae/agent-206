@@ -19,6 +19,7 @@ pub mod forge;
 pub mod gateway;
 pub mod git_remote;
 pub mod git_ssh;
+pub mod hub;
 pub mod images;
 pub mod imports;
 pub mod instructions;

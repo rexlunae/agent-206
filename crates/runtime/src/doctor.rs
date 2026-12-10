@@ -816,6 +816,7 @@ mod tests {
             staffing: vec![],
             last_event: 0,
             managed_joshua_provider: None,
+            joshua_instances: vec![],
         }
     }
 

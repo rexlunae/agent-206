@@ -1,0 +1,1007 @@
+//! Explicit process ownership for multi-instance local and SSH Joshua servers.
+//!
+//! No `pkill`, no `sh -c` with untrusted arguments, and no hardcoded model catalog.
+//! Each configured [`JoshuaInstanceConfig`] launches `joshua serve --model-dir <dir>`
+//! and exposes live inventory and load/unload through Joshua's HTTP API.
+
+pub mod client;
+
+use a206_core::{
+    ErrorKind, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState,
+    JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
+};
+use client::JoshuaClient;
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::{Child, Command},
+};
+
+const VALID_DEVICES: &[&str] = &["auto", "cpu", "metal", "cuda", "opencl", "vulkan", "sycl"];
+const JOSHUA_REPO_URL: &str = "https://github.com/rexlunae/joshua";
+
+#[derive(Debug, thiserror::Error)]
+pub enum JoshuaError {
+    #[error("HOME is unavailable")]
+    NoHome,
+    #[error("stop the current managed process before changing or removing it")]
+    AlreadyRunning,
+    #[error("cannot stop or update an externally-started Joshua server")]
+    ExternalProcess,
+    #[error("Joshua instance was not found")]
+    NotFound,
+    #[error("provide a valid name, models directory, and unprivileged port (1025..=65535)")]
+    InvalidRequest,
+    #[error("unsupported Joshua device '{device}'")]
+    InvalidDevice { device: String },
+    #[error("invalid worker address '{worker}' (expected host:port)")]
+    InvalidWorker { worker: String },
+    #[error("invalid models directory '{dir}'")]
+    InvalidModelsDir { dir: String },
+    #[error("API port {port} is already in use")]
+    PortInUse {
+        port: u16,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("API port {port} is already assigned to another Joshua instance")]
+    PortConflict { port: u16 },
+    #[error("invalid SSH destination")]
+    Endpoint(#[from] crate::transport::SshEndpointError),
+    #[error("model file is missing or unreadable")]
+    MissingModel(#[source] std::io::Error),
+    #[error("model file escapes the configured models directory")]
+    ModelEscapes,
+    #[error("cannot delete a model while it is loaded; unload it first")]
+    ModelLoaded,
+    #[error("could not open or create models directory")]
+    ModelsDirectory(#[source] std::io::Error),
+    #[error("could not open joshua log file")]
+    Log(#[source] std::io::Error),
+    #[error("could not start Joshua")]
+    Spawn(#[source] std::io::Error),
+    #[error("could not check the managed process")]
+    Wait(#[source] std::io::Error),
+    #[error("could not stop the managed process")]
+    Stop(#[source] std::io::Error),
+    #[error("Joshua API error")]
+    Api(#[from] client::JoshuaApiError),
+    #[error("install or update command failed with exit status {status}")]
+    DeployFailed { status: i32 },
+    #[error("could not run remote or local command")]
+    CommandIo(#[source] std::io::Error),
+}
+
+impl crate::error::Classified for JoshuaError {
+    fn kind(&self) -> Option<ErrorKind> {
+        Some(match self {
+            Self::AlreadyRunning
+            | Self::ExternalProcess
+            | Self::PortInUse { .. }
+            | Self::PortConflict { .. }
+            | Self::ModelLoaded => ErrorKind::Conflict,
+            Self::NotFound => ErrorKind::NotFound,
+            Self::InvalidRequest
+            | Self::InvalidDevice { .. }
+            | Self::InvalidWorker { .. }
+            | Self::InvalidModelsDir { .. }
+            | Self::Endpoint(_)
+            | Self::ModelEscapes => ErrorKind::InvalidRequest,
+            Self::MissingModel(_) => return None,
+            Self::Api(err) => return crate::error::classify(err),
+            Self::NoHome
+            | Self::ModelsDirectory(_)
+            | Self::Log(_)
+            | Self::Spawn(_)
+            | Self::Wait(_)
+            | Self::Stop(_)
+            | Self::DeployFailed { .. }
+            | Self::CommandIo(_) => ErrorKind::Unavailable,
+        })
+    }
+}
+
+pub type Result<T, E = JoshuaError> = std::result::Result<T, E>;
+
+/// Detected `joshua` binary metadata on a host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BinaryDetection {
+    pub installed_version: Option<String>,
+    pub binary_path: Option<String>,
+}
+
+struct ManagedProcess {
+    child: Child,
+    label: String,
+    #[allow(dead_code)]
+    port: u16,
+}
+
+/// Owns all gateway-spawned Joshua processes (both multi-instance and legacy single-model).
+#[derive(Default)]
+pub struct Manager {
+    processes: HashMap<Id, ManagedProcess>,
+    legacy_id: Option<Id>,
+}
+
+/// Default local `~/models` directory.
+pub fn models_directory() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?).join("models"))
+}
+
+/// Resolve a configured `models_dir` string on the local host (expanding leading `~`).
+pub fn resolve_local_models_dir(raw: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    validate_models_dir(trimmed)?;
+    if trimmed == "~" {
+        return Ok(PathBuf::from(
+            std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?,
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return Ok(PathBuf::from(std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?).join(rest));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Validate a `models_dir` string so it is safe for both local paths and SSH invocation.
+pub fn validate_models_dir(dir: &str) -> Result<()> {
+    let dir = dir.trim();
+    if dir.is_empty() || dir.starts_with('-') {
+        return Err(JoshuaError::InvalidModelsDir {
+            dir: dir.to_owned(),
+        });
+    }
+    let allowed = dir
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '.' | '_' | '-'));
+    let has_traversal = dir.split('/').any(|seg| seg == "..");
+    let bad_tilde = dir.contains('~') && dir != "~" && !dir.starts_with("~/");
+    if !allowed || has_traversal || bad_tilde {
+        return Err(JoshuaError::InvalidModelsDir {
+            dir: dir.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Convert a validated `models_dir` to a remote shell-safe path expression (`$HOME/...` or literal).
+fn remote_models_dir_expr(dir: &str) -> String {
+    let trimmed = dir.trim();
+    if trimmed == "~" {
+        "$HOME".to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("$HOME/{rest}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Validate a single filename (legacy single-model launch).
+fn valid_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Validate serve options before saving or spawning.
+pub fn validate_serve_options(opts: &JoshuaServeOptions) -> Result<()> {
+    if let Some(device) = opts
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !VALID_DEVICES.contains(&device)
+    {
+        return Err(JoshuaError::InvalidDevice {
+            device: device.to_owned(),
+        });
+    }
+    if let Some(parser) = opts
+        .tool_call_parser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && (parser.starts_with('-')
+            || !parser
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+    {
+        return Err(JoshuaError::InvalidRequest);
+    }
+    for worker in &opts.workers {
+        let w = worker.trim();
+        if w.is_empty()
+            || w.starts_with('-')
+            || !w.contains(':')
+            || !w
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '[' | ']'))
+        {
+            return Err(JoshuaError::InvalidWorker {
+                worker: worker.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate a [`JoshuaInstanceConfig`] before saving or starting.
+pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
+    if config.name.trim().is_empty() || config.local_port < MIN_JOSHUA_PORT {
+        return Err(JoshuaError::InvalidRequest);
+    }
+    validate_models_dir(&config.models_dir)?;
+    validate_serve_options(&config.options)?;
+    if let JoshuaHost::Ssh {
+        endpoint,
+        remote_port,
+    } = &config.host
+    {
+        if *remote_port < MIN_JOSHUA_PORT {
+            return Err(JoshuaError::InvalidRequest);
+        }
+        // Validate SSH destination syntax using Agent 206's transport validator.
+        let _ = crate::transport::ssh_command(endpoint)?;
+    }
+    Ok(())
+}
+
+/// Build the argv list for `joshua serve --model-dir ...` (used for both local and SSH).
+fn build_serve_args(
+    models_dir_arg: &str,
+    bind_port: u16,
+    options: &JoshuaServeOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        "serve".to_owned(),
+        "--model-dir".to_owned(),
+        models_dir_arg.to_owned(),
+        "--addr".to_owned(),
+        format!("127.0.0.1:{bind_port}"),
+    ];
+    if let Some(device) = options
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--device".to_owned());
+        args.push(device.to_owned());
+    }
+    if let Some(n_ctx) = options.n_ctx.filter(|v| *v > 0) {
+        args.push("--n-ctx".to_owned());
+        args.push(n_ctx.to_string());
+    }
+    if let Some(parser) = options
+        .tool_call_parser
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--tool-call-parser".to_owned());
+        args.push(parser.to_owned());
+    }
+    for worker in &options.workers {
+        let trimmed = worker.trim();
+        if !trimmed.is_empty() {
+            args.push("--worker".to_owned());
+            args.push(trimmed.to_owned());
+        }
+    }
+    args
+}
+
+/// Build an SSH `Command` with optional `-L` forwarding preceding the destination.
+fn build_ssh_command(
+    endpoint: &str,
+    forward: Option<(u16, u16)>,
+    remote_cmd: &str,
+) -> Result<Command> {
+    let base = crate::transport::ssh_command(endpoint)?;
+    let original: Vec<std::ffi::OsString> =
+        base.as_std().get_args().map(ToOwned::to_owned).collect();
+    let mut command = Command::new("ssh");
+    if let Some((local_port, remote_port)) = forward {
+        command.args([
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            &format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}"),
+        ]);
+    }
+    command.args(original);
+    command.arg(remote_cmd);
+    Ok(command)
+}
+
+impl Manager {
+    /// Whether any legacy single-model process is running.
+    pub fn is_running(&self) -> bool {
+        self.legacy_id
+            .is_some_and(|id| self.processes.contains_key(&id))
+    }
+
+    /// Whether a specific instance has a gateway-owned running process.
+    pub fn is_instance_running(&self, id: Id) -> bool {
+        self.processes.contains_key(&id)
+    }
+
+    /// Poll `try_wait` on one managed instance; returns `Some(pid)` if still alive.
+    pub fn check_instance(&mut self, id: Id) -> Result<Option<u32>> {
+        let Some(proc) = self.processes.get_mut(&id) else {
+            return Ok(None);
+        };
+        if let Some(_status) = proc.child.try_wait().map_err(JoshuaError::Wait)? {
+            self.processes.remove(&id);
+            if self.legacy_id == Some(id) {
+                self.legacy_id = None;
+            }
+            return Ok(None);
+        }
+        Ok(proc.child.id())
+    }
+
+    /// Start a configured multi-model Joshua instance (`joshua serve --model-dir ...`).
+    pub async fn start_instance(
+        &mut self,
+        config: &JoshuaInstanceConfig,
+        root: &Path,
+    ) -> Result<u32> {
+        validate_instance_config(config)?;
+        if self.check_instance(config.id)?.is_some() {
+            return Err(JoshuaError::AlreadyRunning);
+        }
+        // Reserve-check the local port so we never claim an unrelated running service.
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.local_port))
+            .map_err(|source| JoshuaError::PortInUse {
+                port: config.local_port,
+                source,
+            })?;
+
+        let mut command = match &config.host {
+            JoshuaHost::Local => {
+                let dir = resolve_local_models_dir(&config.models_dir)?;
+                std::fs::create_dir_all(&dir).map_err(JoshuaError::ModelsDirectory)?;
+                let dir_str = dir.to_string_lossy().into_owned();
+                let args = build_serve_args(&dir_str, config.local_port, &config.options);
+                let mut cmd = Command::new("joshua");
+                cmd.args(args);
+                cmd
+            }
+            JoshuaHost::Ssh {
+                endpoint,
+                remote_port,
+            } => {
+                let remote_dir = remote_models_dir_expr(&config.models_dir);
+                let args = build_serve_args(&remote_dir, *remote_port, &config.options);
+                // Every arg is already validated to contain only [A-Za-z0-9/_.:~$-].
+                let joined = args
+                    .iter()
+                    .map(|a| format!("\"{a}\""))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let remote_cmd = format!("mkdir -p \"{remote_dir}\" && exec joshua {joined}");
+                build_ssh_command(
+                    endpoint,
+                    Some((config.local_port, *remote_port)),
+                    &remote_cmd,
+                )?
+            }
+        };
+
+        let log_path = root.join(format!("joshua-{}.log", config.id.simple()));
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(JoshuaError::Log)?;
+        drop(probe);
+
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(JoshuaError::Log)?)
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(JoshuaError::Spawn)?;
+        let pid = child.id().unwrap_or_default();
+        self.processes.insert(
+            config.id,
+            ManagedProcess {
+                child,
+                label: config.name.clone(),
+                port: config.local_port,
+            },
+        );
+        Ok(pid)
+    }
+
+    /// Stop a gateway-owned Joshua instance. Returns `Ok(true)` if a managed process was stopped.
+    pub async fn stop_instance(&mut self, id: Id) -> Result<bool> {
+        let Some(mut proc) = self.processes.remove(&id) else {
+            return Ok(false);
+        };
+        if self.legacy_id == Some(id) {
+            self.legacy_id = None;
+        }
+        proc.child.kill().await.map_err(JoshuaError::Stop)?;
+        proc.child.wait().await.map_err(JoshuaError::Wait)?;
+        Ok(true)
+    }
+
+    /// Stop all gateway-owned Joshua processes (called during gateway shutdown).
+    pub async fn stop_all(&mut self) {
+        let ids: Vec<Id> = self.processes.keys().copied().collect();
+        for id in ids {
+            if let Err(err) = self.stop_instance(id).await {
+                crate::error::handle("stop_joshua_on_shutdown", &err);
+            }
+        }
+    }
+
+    // ── Legacy single-model compatibility (used by existing StartJoshua/StopJoshua/JoshuaStatus) ─
+
+    pub fn status(&mut self) -> Result<String> {
+        let Some(id) = self.legacy_id else {
+            return Ok("No managed Joshua process is running.".into());
+        };
+        let Some(proc) = self.processes.get_mut(&id) else {
+            self.legacy_id = None;
+            return Ok("No managed Joshua process is running.".into());
+        };
+        if let Some(status) = proc.child.try_wait().map_err(JoshuaError::Wait)? {
+            self.processes.remove(&id);
+            self.legacy_id = None;
+            return Ok(format!("Managed process exited: {status}"));
+        }
+        Ok(format!(
+            "{} is running (owned process {})",
+            proc.label,
+            proc.child.id().unwrap_or_default()
+        ))
+    }
+
+    pub async fn start(
+        &mut self,
+        label: String,
+        model_file: String,
+        port: u16,
+        remote: Option<String>,
+        root: &Path,
+    ) -> Result<ProviderConfig> {
+        self.status()?;
+        if self.legacy_id.is_some() {
+            return Err(JoshuaError::AlreadyRunning);
+        }
+        if label.trim().is_empty() || !valid_filename(&model_file) || port < MIN_JOSHUA_PORT {
+            return Err(JoshuaError::InvalidRequest);
+        }
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+            .map_err(|source| JoshuaError::PortInUse { port, source })?;
+        let mut command = if let Some(remote) = remote {
+            let remote_cmd = format!(
+                "exec joshua serve --model \"$HOME/models/{model_file}\" --addr 127.0.0.1:{port}"
+            );
+            build_ssh_command(&remote, Some((port, port)), &remote_cmd)?
+        } else {
+            let models = models_directory()?;
+            let model = models
+                .join(&model_file)
+                .canonicalize()
+                .map_err(JoshuaError::MissingModel)?;
+            let models = models
+                .canonicalize()
+                .map_err(JoshuaError::ModelsDirectory)?;
+            if !model.starts_with(models) || !model.is_file() {
+                return Err(JoshuaError::ModelEscapes);
+            }
+            let mut command = Command::new("joshua");
+            command
+                .arg("serve")
+                .arg("--model")
+                .arg(model)
+                .arg("--addr")
+                .arg(format!("127.0.0.1:{port}"));
+            command
+        };
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("joshua.log"))
+            .map_err(JoshuaError::Log)?;
+        drop(probe);
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().map_err(JoshuaError::Log)?)
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(JoshuaError::Spawn)?;
+        let id = Id::new_v4();
+        self.processes.insert(
+            id,
+            ManagedProcess {
+                child,
+                label: label.clone(),
+                port,
+            },
+        );
+        self.legacy_id = Some(id);
+        Ok(ProviderConfig {
+            id: Id::new_v4(),
+            label,
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            credential: None,
+            api: Default::default(),
+        })
+    }
+
+    pub async fn stop(&mut self) -> Result<()> {
+        if let Some(id) = self.legacy_id.take() {
+            let _ = self.stop_instance(id).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Scan a local directory (up to 2 levels deep, matching Joshua's `--model-dir` discovery) for `.gguf` files.
+pub fn scan_local_ggufs(root: &Path) -> Vec<JoshuaModelInfo> {
+    let mut found = Vec::new();
+    collect_ggufs(root, root, 0, &mut found);
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    found
+}
+
+fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<JoshuaModelInfo>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_ggufs(root, &path, depth + 1, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let id = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| rel.clone());
+            let size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
+            let quantization = crate::hub::parse_quantization(&path);
+            out.push(JoshuaModelInfo {
+                id,
+                path: Some(rel),
+                size_bytes,
+                quantization,
+                loaded: false,
+                n_ctx: None,
+                backend: None,
+                in_flight: None,
+                max_concurrency: None,
+            });
+        }
+    }
+}
+
+/// Probe a Joshua instance: merges local directory scan with live `/v1/models` and `/status`.
+pub async fn probe_instance(
+    config: &JoshuaInstanceConfig,
+    managed_pid: Option<u32>,
+) -> (JoshuaRunState, Vec<JoshuaModelInfo>) {
+    let mut by_id: BTreeMap<String, JoshuaModelInfo> = BTreeMap::new();
+
+    if matches!(config.host, JoshuaHost::Local)
+        && let Ok(dir) = resolve_local_models_dir(&config.models_dir)
+    {
+        for model in scan_local_ggufs(&dir) {
+            by_id.insert(model.id.clone(), model);
+        }
+    }
+
+    let Ok(client) = JoshuaClient::new(config.base_endpoint()) else {
+        return (JoshuaRunState::Stopped, by_id.into_values().collect());
+    };
+
+    let api_models = client.list_models().await;
+    let status = client.status().await;
+
+    match (api_models, status) {
+        (Ok(models), status_res) => {
+            for entry in models {
+                let item = by_id
+                    .entry(entry.id.clone())
+                    .or_insert_with(|| JoshuaModelInfo {
+                        id: entry.id.clone(),
+                        path: None,
+                        size_bytes: None,
+                        quantization: crate::hub::parse_quantization(Path::new(&entry.id)),
+                        loaded: false,
+                        n_ctx: entry.context_length,
+                        backend: None,
+                        in_flight: None,
+                        max_concurrency: None,
+                    });
+                if item.n_ctx.is_none() {
+                    item.n_ctx = entry.context_length;
+                }
+            }
+            let version = if let Ok(st) = status_res {
+                for loaded in st.models {
+                    let item = by_id
+                        .entry(loaded.id.clone())
+                        .or_insert_with(|| JoshuaModelInfo {
+                            id: loaded.id.clone(),
+                            path: None,
+                            size_bytes: None,
+                            quantization: crate::hub::parse_quantization(Path::new(&loaded.id)),
+                            loaded: true,
+                            n_ctx: loaded.n_ctx,
+                            backend: loaded.backend.clone(),
+                            in_flight: loaded.in_flight,
+                            max_concurrency: loaded.max_concurrency,
+                        });
+                    item.loaded = true;
+                    if loaded.n_ctx.is_some() {
+                        item.n_ctx = loaded.n_ctx;
+                    }
+                    item.backend = loaded.backend;
+                    item.in_flight = loaded.in_flight;
+                    item.max_concurrency = loaded.max_concurrency;
+                }
+                st.version
+            } else {
+                None
+            };
+            (
+                JoshuaRunState::Running {
+                    managed: managed_pid.is_some(),
+                    pid: managed_pid,
+                    version,
+                },
+                by_id.into_values().collect(),
+            )
+        }
+        (Err(_), _) => {
+            let state = if managed_pid.is_some() {
+                JoshuaRunState::Starting
+            } else {
+                JoshuaRunState::Stopped
+            };
+            (state, by_id.into_values().collect())
+        }
+    }
+}
+
+/// Detect whether `joshua` is installed on `host` and read its version and path.
+pub async fn detect_binary(host: &JoshuaHost) -> Result<BinaryDetection> {
+    match host {
+        JoshuaHost::Local => {
+            let version_out = Command::new("joshua").arg("--version").output().await;
+            let Ok(out) = version_out else {
+                return Ok(BinaryDetection::default());
+            };
+            if !out.status.success() {
+                return Ok(BinaryDetection::default());
+            }
+            let version = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let binary_path = find_in_path("joshua");
+            Ok(BinaryDetection {
+                installed_version: version,
+                binary_path,
+            })
+        }
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let remote_cmd = "PATH=\"$HOME/.cargo/bin:$PATH\" command -v joshua && PATH=\"$HOME/.cargo/bin:$PATH\" joshua --version";
+            let out = build_ssh_command(endpoint, None, remote_cmd)?
+                .output()
+                .await
+                .map_err(JoshuaError::CommandIo)?;
+            if !out.status.success() {
+                return Ok(BinaryDetection::default());
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+            let binary_path = lines.next().map(ToOwned::to_owned);
+            let installed_version = lines.next().map(ToOwned::to_owned);
+            Ok(BinaryDetection {
+                installed_version,
+                binary_path,
+            })
+        }
+    }
+}
+
+fn find_in_path(binary: &str) -> Option<String> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Delete a GGUF file strictly inside `models_dir` (local or SSH).
+pub async fn delete_model_file(
+    host: &JoshuaHost,
+    models_dir: &str,
+    relative_path: &str,
+) -> Result<()> {
+    validate_models_dir(models_dir)?;
+    if !crate::hub::valid_file_path(relative_path)
+        || !relative_path.to_ascii_lowercase().ends_with(".gguf")
+    {
+        return Err(JoshuaError::ModelEscapes);
+    }
+    match host {
+        JoshuaHost::Local => {
+            let root = resolve_local_models_dir(models_dir)?
+                .canonicalize()
+                .map_err(JoshuaError::ModelsDirectory)?;
+            let target = root
+                .join(relative_path)
+                .canonicalize()
+                .map_err(JoshuaError::MissingModel)?;
+            if !target.starts_with(&root) || !target.is_file() {
+                return Err(JoshuaError::ModelEscapes);
+            }
+            std::fs::remove_file(target).map_err(JoshuaError::MissingModel)?;
+            Ok(())
+        }
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let remote_dir = remote_models_dir_expr(models_dir);
+            let remote_cmd = format!("rm -f -- \"{remote_dir}/{relative_path}\"");
+            let out = build_ssh_command(endpoint, None, &remote_cmd)?
+                .output()
+                .await
+                .map_err(JoshuaError::CommandIo)?;
+            if !out.status.success() {
+                return Err(JoshuaError::DeployFailed {
+                    status: out.status.code().unwrap_or(-1),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Install or update `joshua` on `host` via `cargo install`, streaming output lines.
+pub async fn install_or_update<F>(
+    host: &JoshuaHost,
+    update: bool,
+    mut on_line: F,
+) -> Result<BinaryDetection>
+where
+    F: FnMut(String),
+{
+    let mut cmd = match host {
+        JoshuaHost::Local => {
+            let mut c = Command::new("cargo");
+            c.args(["install", "--git", JOSHUA_REPO_URL, "joshua"]);
+            if update {
+                c.arg("--force");
+            }
+            c
+        }
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let force = if update { " --force" } else { "" };
+            let remote_cmd = format!(
+                "PATH=\"$HOME/.cargo/bin:$PATH\" cargo install --git {JOSHUA_REPO_URL} joshua{force} 2>&1"
+            );
+            build_ssh_command(endpoint, None, &remote_cmd)?
+        }
+    };
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(JoshuaError::Spawn)?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+
+    if let Some(out) = stdout {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(err) = stderr {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    while let Some(line) = rx.recv().await {
+        on_line(line);
+    }
+
+    let status = child.wait().await.map_err(JoshuaError::Wait)?;
+    if !status.success() {
+        return Err(JoshuaError::DeployFailed {
+            status: status.code().unwrap_or(-1),
+        });
+    }
+    detect_binary(host).await
+}
+
+/// Upload a verified local file to a remote SSH instance's `models_dir` atomically.
+pub async fn upload_verified_file_to_ssh(
+    endpoint: &str,
+    models_dir: &str,
+    file_name: &str,
+    local_file: &Path,
+) -> Result<()> {
+    validate_models_dir(models_dir)?;
+    if !valid_filename(file_name) || !file_name.to_ascii_lowercase().ends_with(".gguf") {
+        return Err(JoshuaError::ModelEscapes);
+    }
+    let remote_dir = remote_models_dir_expr(models_dir);
+    let remote_cmd = format!(
+        "mkdir -p \"{remote_dir}\" && cat > \"{remote_dir}/{file_name}.part\" && mv \"{remote_dir}/{file_name}.part\" \"{remote_dir}/{file_name}\""
+    );
+    let file = std::fs::File::open(local_file).map_err(JoshuaError::MissingModel)?;
+    let out = build_ssh_command(endpoint, None, &remote_cmd)?
+        .stdin(Stdio::from(file))
+        .output()
+        .await
+        .map_err(JoshuaError::CommandIo)?;
+    if !out.status.success() {
+        return Err(JoshuaError::DeployFailed {
+            status: out.status.code().unwrap_or(-1),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn model_argument_cannot_escape_or_inject() {
+        for name in ["../x", "-x", "x;echo", "x$(id)", "x\ny", "x/y"] {
+            assert!(!valid_filename(name));
+        }
+    }
+
+    #[test]
+    fn models_dir_validation_rejects_traversal_and_shell_metacharacters() {
+        assert!(validate_models_dir("~/models").is_ok());
+        assert!(validate_models_dir("/var/lib/joshua/models").is_ok());
+        for bad in [
+            "",
+            "-bad",
+            "~/models/../etc",
+            "~/models;rm -rf /",
+            "~/models$(id)",
+            "~/models with spaces",
+            "/tmp/~bad",
+        ] {
+            assert!(
+                validate_models_dir(bad).is_err(),
+                "expected invalid models_dir: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn instance_config_validation_checks_ports_device_and_workers() {
+        let mut cfg = JoshuaInstanceConfig {
+            id: Id::new_v4(),
+            name: format!("inst-{}", Uuid::new_v4().simple()),
+            host: JoshuaHost::Local,
+            local_port: 8331,
+            models_dir: "~/models".into(),
+            options: JoshuaServeOptions {
+                device: Some("cuda".into()),
+                n_ctx: Some(8192),
+                tool_call_parser: Some("hermes".into()),
+                workers: vec!["10.0.0.2:9000".into()],
+            },
+            auto_register_provider: true,
+        };
+        assert!(validate_instance_config(&cfg).is_ok());
+
+        cfg.local_port = 1024;
+        assert!(validate_instance_config(&cfg).is_err());
+        cfg.local_port = 8331;
+
+        cfg.options.device = Some("badgpu".into());
+        assert!(validate_instance_config(&cfg).is_err());
+        cfg.options.device = Some("auto".into());
+
+        cfg.options.workers = vec!["bad;worker".into()];
+        assert!(validate_instance_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn build_serve_args_uses_model_dir_and_options() {
+        let args = build_serve_args(
+            "/srv/models",
+            8331,
+            &JoshuaServeOptions {
+                device: Some("metal".into()),
+                n_ctx: Some(16384),
+                tool_call_parser: None,
+                workers: vec!["10.0.0.5:9001".into()],
+            },
+        );
+        assert_eq!(
+            args,
+            vec![
+                "serve",
+                "--model-dir",
+                "/srv/models",
+                "--addr",
+                "127.0.0.1:8331",
+                "--device",
+                "metal",
+                "--n-ctx",
+                "16384",
+                "--worker",
+                "10.0.0.5:9001",
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_local_ggufs_finds_nested_files_and_extracts_quantization() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        let name_a = format!("a-{}-Q4_K_M.gguf", Uuid::new_v4().simple());
+        let name_b = format!("b-{}-Q8_0.gguf", Uuid::new_v4().simple());
+        std::fs::write(dir.path().join(&name_a), b"1234").unwrap();
+        std::fs::write(nested.join(&name_b), b"12345678").unwrap();
+        std::fs::write(dir.path().join("README.md"), b"ignored").unwrap();
+
+        let models = scan_local_ggufs(dir.path());
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].quantization.as_deref(), Some("Q4_K_M"));
+        assert_eq!(models[0].size_bytes, Some(4));
+        assert_eq!(models[1].quantization.as_deref(), Some("Q8_0"));
+        assert_eq!(models[1].size_bytes, Some(8));
+    }
+}

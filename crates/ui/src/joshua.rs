@@ -1,195 +1,1258 @@
-//! Joshua: the managed local model. The page shows the process and its
-//! controls; starting a model is a dialog, since it is done once per model.
-use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route};
-use a206_core::{Command, ErrorReport, Reply};
+//! Joshua engine manager: multi-instance, multi-host `--model-dir` serving,
+//! Hugging Face Hub GGUF browsing & verified downloading, and host deployment.
+
+use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
+use a206_core::{
+    Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorReport,
+    HubGgufFile, HubModelSummary, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState,
+    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+};
 use fc_dioxus::prelude::*;
 
-/// What the start form asks for, checked before anything is sent.
-#[derive(Clone, Debug, PartialEq)]
-struct Start {
-    label: String,
-    model_file: String,
-    port: u16,
-    remote: Option<String>,
+const DEVICE_CHOICES: &[(&str, &str)] = &[
+    ("", "Engine default"),
+    ("auto", "Auto"),
+    ("cpu", "CPU"),
+    ("metal", "Metal"),
+    ("cuda", "CUDA"),
+    ("vulkan", "Vulkan"),
+    ("opencl", "OpenCL"),
+    ("sycl", "SYCL"),
+];
+
+/// Validation problem for the instance add/edit form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormProblem {
+    Name,
+    LocalPort,
+    SshEndpoint,
+    RemotePort,
+    ModelsDir,
+    ContextLength,
 }
 
-/// Why the form cannot be sent yet.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Problem {
-    Model,
-    Port,
+/// Draft state for adding or editing a Joshua instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstanceDraft {
+    id: Option<Id>,
+    name: String,
+    is_ssh: bool,
+    ssh_endpoint: String,
+    remote_port: String,
+    local_port: String,
+    models_dir: String,
+    device: String,
+    n_ctx: String,
+    tool_call_parser: String,
+    workers: String,
+    auto_register_provider: bool,
 }
 
-/// The lowest port the gateway serves Joshua on: lower ones need privileges.
-const FIRST_PORT: u16 = 1025;
-/// The connection's name when the form leaves it empty.
-const DEFAULT_LABEL: &str = "Joshua";
-
-/// The command `label`, `model`, `port` and `remote` describe, or the first
-/// field that needs fixing.
-fn start(label: &str, model: &str, port: &str, remote: &str) -> Result<Start, Problem> {
-    let model_file = model.trim();
-    if model_file.is_empty() {
-        return Err(Problem::Model);
-    }
-    let port = port
-        .trim()
-        .parse::<u16>()
-        .ok()
-        .filter(|port| *port >= FIRST_PORT)
-        .ok_or(Problem::Port)?;
-    let remote = remote.trim();
-    let label = label.trim();
-    Ok(Start {
-        label: if label.is_empty() {
-            DEFAULT_LABEL
-        } else {
-            label
+impl InstanceDraft {
+    fn local_preset(next_port: u16) -> Self {
+        Self {
+            id: None,
+            name: "Local Joshua".to_owned(),
+            is_ssh: false,
+            ssh_endpoint: String::new(),
+            remote_port: DEFAULT_JOSHUA_PORT.to_string(),
+            local_port: next_port.to_string(),
+            models_dir: DEFAULT_JOSHUA_MODELS_DIR.to_owned(),
+            device: String::new(),
+            n_ctx: String::new(),
+            tool_call_parser: String::new(),
+            workers: String::new(),
+            auto_register_provider: true,
         }
-        .to_owned(),
-        model_file: model_file.to_owned(),
-        port,
-        remote: (!remote.is_empty()).then(|| remote.to_owned()),
-    })
+    }
+
+    fn ssh_preset(next_port: u16) -> Self {
+        Self {
+            name: "Remote Joshua".to_owned(),
+            is_ssh: true,
+            ..Self::local_preset(next_port)
+        }
+    }
+
+    fn from_config(config: &JoshuaInstanceConfig) -> Self {
+        let (is_ssh, ssh_endpoint, remote_port) = match &config.host {
+            JoshuaHost::Local => (false, String::new(), DEFAULT_JOSHUA_PORT.to_string()),
+            JoshuaHost::Ssh {
+                endpoint,
+                remote_port,
+            } => (true, endpoint.clone(), remote_port.to_string()),
+        };
+        Self {
+            id: Some(config.id),
+            name: config.name.clone(),
+            is_ssh,
+            ssh_endpoint,
+            remote_port,
+            local_port: config.local_port.to_string(),
+            models_dir: config.models_dir.clone(),
+            device: config.options.device.clone().unwrap_or_default(),
+            n_ctx: config
+                .options
+                .n_ctx
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
+            workers: config.options.workers.join(", "),
+            auto_register_provider: config.auto_register_provider,
+        }
+    }
+
+    fn validate(&self) -> Result<JoshuaInstanceConfig, FormProblem> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(FormProblem::Name);
+        }
+        let local_port = self
+            .local_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p >= MIN_JOSHUA_PORT)
+            .ok_or(FormProblem::LocalPort)?;
+        let models_dir = self.models_dir.trim();
+        if models_dir.is_empty() || models_dir.contains("..") {
+            return Err(FormProblem::ModelsDir);
+        }
+        let host = if self.is_ssh {
+            let endpoint = self.ssh_endpoint.trim();
+            if endpoint.is_empty() {
+                return Err(FormProblem::SshEndpoint);
+            }
+            let remote_port = self
+                .remote_port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p >= MIN_JOSHUA_PORT)
+                .ok_or(FormProblem::RemotePort)?;
+            JoshuaHost::Ssh {
+                endpoint: endpoint.to_owned(),
+                remote_port,
+            }
+        } else {
+            JoshuaHost::Local
+        };
+        let n_ctx = {
+            let trimmed = self.n_ctx.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .ok_or(FormProblem::ContextLength)?,
+                )
+            }
+        };
+        let device = (!self.device.trim().is_empty()).then(|| self.device.trim().to_owned());
+        let tool_call_parser = (!self.tool_call_parser.trim().is_empty())
+            .then(|| self.tool_call_parser.trim().to_owned());
+        let workers = self
+            .workers
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        Ok(JoshuaInstanceConfig {
+            id: self.id.unwrap_or_else(Id::new_v4),
+            name: name.to_owned(),
+            host,
+            local_port,
+            models_dir: models_dir.to_owned(),
+            options: JoshuaServeOptions {
+                device,
+                n_ctx,
+                tool_call_parser,
+                workers,
+            },
+            auto_register_provider: self.auto_register_provider,
+        })
+    }
 }
 
+fn next_free_port(instances: &[JoshuaInstanceState]) -> u16 {
+    let mut port = DEFAULT_JOSHUA_PORT;
+    while instances.iter().any(|i| i.config.local_port == port) && port < u16::MAX {
+        port += 1;
+    }
+    port
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_count(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.1}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+fn run_state_badge(state: &JoshuaRunState) -> (BadgeTone, &'static str) {
+    match state {
+        JoshuaRunState::Stopped => (BadgeTone::Neutral, "Stopped"),
+        JoshuaRunState::Starting => (BadgeTone::Warning, "Starting"),
+        JoshuaRunState::Running { managed: true, .. } => (BadgeTone::Success, "Running"),
+        JoshuaRunState::Running { managed: false, .. } => (BadgeTone::Info, "External"),
+        JoshuaRunState::Error { .. } => (BadgeTone::Danger, "Error"),
+    }
+}
+
+/// Joshua engine manager content, rendered inside Settings → Joshua and `/joshua`.
 #[component]
 pub(crate) fn JoshuaContent() -> Element {
-    let state = use_context::<State>();
-    let overlays = crate::overlays::Overlays::listener();
-    let navigator = use_navigator();
-    let mut starting = use_signal(|| false);
-    crate::overlays::DialogBusy::use_guard(starting());
-    // The form's draft outlives the dialog, so a model that starts and then
-    // fails can be started again without typing everything anew.
-    let draft = Draft {
-        label: use_signal(String::new),
-        model: use_signal(String::new),
-        port: use_signal(String::new),
-        remote: use_signal(String::new),
-    };
-    let mut service_status = use_signal(|| "Check status to see the managed process.".to_owned());
-    rsx! { Stack {
-        Card { CardHeader { CardTitle { "Managed process" } }
-            CardBody { Text { tone: TextTone::Muted, role: "status", "{service_status}" } }
-            CardFooter {
-                Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| starting.set(true), "Start a model…" }
-                Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::StopJoshua), "Stop managed process" }
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| { spawn(async move { if let Ok(Reply::Text(text)) = call(Command::JoshuaStatus).await { service_status.set(text); } }); }, "Check status" }
+    let instances_memo = use_snapshot(|s| s.joshua_instances.clone());
+    let downloads_memo = use_snapshot(|s| s.downloads.clone());
+    let instances = instances_memo.read();
+    let downloads = downloads_memo.read();
+
+    let mut selected_id = use_signal(|| None::<Id>);
+    let mut form_draft = use_signal(|| None::<InstanceDraft>);
+    let active_tab = use_signal(|| "models".to_owned());
+    let mut action_error = use_signal(|| None::<ErrorReport>);
+    let busy = use_signal(|| false);
+    crate::overlays::DialogBusy::use_guard(form_draft().is_some() || busy());
+
+    let selected = selected_id()
+        .and_then(|id| instances.iter().find(|i| i.config.id == id))
+        .or_else(|| instances.first())
+        .cloned();
+
+    let next_port = next_free_port(&instances);
+
+    rsx! {
+        Stack {
+            if let Some(report) = action_error() {
+                ErrorNotice {
+                    report,
+                    title: "Joshua operation failed".to_owned(),
+                    dismiss: move |()| action_error.set(None),
+                }
+            }
+            if instances.is_empty() {
+                EmptyState {
+                    title: rsx! { "No Joshua engines configured" },
+                    body: rsx! { "Add a local or SSH Joshua instance to serve a directory of GGUF models, browse and download models from Hugging Face, and use them as chat providers." },
+                    actions: rsx! {
+                        Cluster {
+                            Button {
+                                id: "joshua-add-local",
+                                variant: ButtonVariant::Primary,
+                                aria_haspopup: "dialog",
+                                onclick: move |_| form_draft.set(Some(InstanceDraft::local_preset(next_port))),
+                                "Add local Joshua"
+                            }
+                            Button {
+                                id: "joshua-add-ssh",
+                                variant: ButtonVariant::Secondary,
+                                aria_haspopup: "dialog",
+                                onclick: move |_| form_draft.set(Some(InstanceDraft::ssh_preset(next_port))),
+                                "Add SSH host"
+                            }
+                        }
+                    }
+                }
+            } else {
+                div { class: "a206-joshua-layout",
+                    // Left rail: instance list
+                    Stack { gap: StackGap::S2,
+                        Cluster { justify: ClusterJustify::Between,
+                            Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                "Instances ({instances.len()})"
+                            }
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                aria_haspopup: "dialog",
+                                onclick: move |_| form_draft.set(Some(InstanceDraft::local_preset(next_port))),
+                                "Add instance"
+                            }
+                        }
+                        for inst in instances.iter() {
+                            {
+                                let id = inst.config.id;
+                                let is_active = selected.as_ref().is_some_and(|s| s.config.id == id);
+                                let (tone, status_label) = run_state_badge(&inst.run_state);
+                                let host_label = inst.config.host.summary();
+                                let loaded = inst.loaded_count();
+                                let total = inst.models.len();
+                                let cls = if is_active {
+                                    "a206-joshua-item a206-joshua-item--active"
+                                } else {
+                                    "a206-joshua-item"
+                                };
+                                rsx! {
+                                    button {
+                                        key: "{id}",
+                                        r#type: "button",
+                                        class: cls,
+                                        aria_current: is_active.then_some("true"),
+                                        onclick: move |_| {
+                                            selected_id.set(Some(id));
+                                            action_error.set(None);
+                                        },
+                                        Cluster { justify: ClusterJustify::Between,
+                                            strong { "{inst.config.name}" }
+                                            Badge { tone, dot: true, "{status_label}" }
+                                        }
+                                        Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                            "{host_label} · :{inst.config.local_port}"
+                                        }
+                                        Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                            "{loaded} loaded · {total} available"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Right workspace: selected instance header + tabs
+                    if let Some(instance) = selected {
+                        {
+                            let inst_id = instance.config.id;
+                            let inst_downloads: Vec<Download> = downloads
+                                .iter()
+                                .filter(|d| d.joshua_instance == Some(inst_id))
+                                .cloned()
+                                .collect();
+                            rsx! {
+                                InstanceWorkspace {
+                                    instance,
+                                    downloads: inst_downloads,
+                                    active_tab,
+                                    busy,
+                                    action_error,
+                                    onedit: move |cfg: JoshuaInstanceConfig| {
+                                        form_draft.set(Some(InstanceDraft::from_config(&cfg)));
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(draft) = form_draft() {
+                InstanceFormDialog {
+                    initial: draft,
+                    onclose: move |()| form_draft.set(None),
+                    onsaved: move |saved_id: Id| {
+                        selected_id.set(Some(saved_id));
+                        form_draft.set(None);
+                    },
+                }
             }
         }
-        Cluster {
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| {
-                if let Some(overlays) = overlays {
-                    overlays.close_all();
-                }
-                navigator.push(Route::Downloads {});
-            }, "Download a model" }
-            Button { id: "joshua-discover-models", variant: ButtonVariant::Secondary, onclick: move |_| {
-                if let Some(overlays) = overlays {
-                    overlays.open_settings(crate::overlays::SettingsSection::Connections);
-                } else {
-                    navigator.push(Route::Providers {});
-                }
-            }, "Discover models" }
-        }
-        Disclosure { summary: rsx! { "About the managed process" }, hint: rsx! { "What start and stop affect" },
-            p { "Start requires an installed joshua executable. Stop affects only the process started here. To switch models, stop it and start the selected file. Remote release installation and updating are not implemented yet." }
-        }
-        if starting() {
-            StartDialog { draft, onclose: move |_| starting.set(false), onstarted: move |text| { service_status.set(text); starting.set(false); } }
-        }
-    } }
+    }
 }
 
 #[component]
-pub(crate) fn Joshua() -> Element {
-    rsx! { PageFrame { icon: IconName::Terminal, title: "Joshua", description: "Run a model from ~/models on this computer or over SSH.",
-        JoshuaContent {}
-    } }
-}
-
-/// What the start form holds, kept by the page.
-#[derive(Clone, Copy, PartialEq)]
-struct Draft {
-    label: Signal<String>,
-    model: Signal<String>,
-    port: Signal<String>,
-    remote: Signal<String>,
-}
-
-/// The start form. It closes only once the gateway has started the model;
-/// a refusal stays inside it.
-#[component]
-fn StartDialog(
-    draft: Draft,
-    onclose: EventHandler<()>,
-    onstarted: EventHandler<String>,
+fn InstanceWorkspace(
+    instance: JoshuaInstanceState,
+    downloads: Vec<Download>,
+    mut active_tab: Signal<String>,
+    mut busy: Signal<bool>,
+    mut action_error: Signal<Option<ErrorReport>>,
+    onedit: EventHandler<JoshuaInstanceConfig>,
 ) -> Element {
-    let Draft {
-        mut label,
-        mut model,
-        mut port,
-        mut remote,
-    } = draft;
-    let mut problem = use_signal(|| None::<Problem>);
-    let mut failure = use_signal(|| None::<ErrorReport>);
-    let mut busy = use_signal(|| false);
-    let submit = move |_| {
+    let overlays = crate::overlays::Overlays::listener();
+    let navigator = use_navigator();
+    let id = instance.config.id;
+    let config = instance.config.clone();
+    let (tone, status_label) = run_state_badge(&instance.run_state);
+    let managed_running = instance.run_state.is_managed_running();
+    let external = instance.run_state.is_external();
+    let running = instance.run_state.is_running();
+
+    let mut run_cmd = move |cmd: Command| {
         if busy() {
             return;
         }
-        match start(&label(), &model(), &port(), &remote()) {
+        action_error.set(None);
+        busy.set(true);
+        spawn(async move {
+            if let Err(report) = call(cmd).await {
+                action_error.set(Some(report));
+            }
+            busy.set(false);
+        });
+    };
+
+    let tab_value = use_memo(move || Some(active_tab()));
+
+    rsx! {
+        Stack {
+            Card {
+                CardHeader {
+                    Cluster { justify: ClusterJustify::Between,
+                        Stack { gap: StackGap::S1,
+                            Cluster {
+                                CardTitle { "{instance.config.name}" }
+                                Badge { tone, dot: true, "{status_label}" }
+                                Badge { tone: BadgeTone::Neutral, "{instance.config.host.summary()}" }
+                                if let Some(ref ver) = instance.installed_version {
+                                    Badge { tone: BadgeTone::Accent, "{ver}" }
+                                }
+                                if instance.provider_id.is_some() {
+                                    Badge { tone: BadgeTone::Success, "Provider active" }
+                                }
+                            }
+                            Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                "{instance.config.api_base_url()} · dir: {instance.config.models_dir}"
+                            }
+                        }
+                    }
+                }
+                CardFooter {
+                    Cluster {
+                        if !running {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                busy: busy(),
+                                onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                "Start"
+                            }
+                        }
+                        if managed_running {
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                busy: busy(),
+                                onclick: move |_| run_cmd(Command::RestartJoshuaInstance { id }),
+                                "Restart"
+                            }
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                availability: Availability::enabled_when(!busy()),
+                                onclick: move |_| run_cmd(Command::StopJoshuaInstance { id }),
+                                "Stop"
+                            }
+                        }
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: Availability::enabled_when(!busy()),
+                            onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
+                            "Refresh"
+                        }
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: Availability::enabled_when(!busy()),
+                            aria_haspopup: "dialog",
+                            onclick: {
+                                let cfg = config.clone();
+                                move |_| onedit.call(cfg.clone())
+                            },
+                            "Edit"
+                        }
+                        if instance.provider_id.is_some() {
+                            Button {
+                                id: "joshua-discover-models",
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| {
+                                    if let Some(overlays) = overlays {
+                                        overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                                    } else {
+                                        navigator.push(Route::Providers {});
+                                    }
+                                },
+                                "View connection"
+                            }
+                        }
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: Availability::enabled_when(!busy() && !managed_running),
+                            onclick: move |_| run_cmd(Command::DeleteJoshuaInstance { id }),
+                            "Remove"
+                        }
+                    }
+                }
+            }
+
+            if external {
+                Text { tag: HtmlTag::P, tone: TextTone::Muted, role: "status",
+                    "An externally-started Joshua server is answering on this port. Agent 206 will not stop or update it."
+                }
+            }
+
+            Tabs {
+                label: name!("Joshua instance views"),
+                value: ReadSignal::from(tab_value),
+                onchange: move |next: String| active_tab.set(next),
+                tabs: rsx! {
+                    Tab { value: "models", "Models ({instance.models.len()})" }
+                    Tab { value: "hub", "Browse Hub" }
+                    Tab { value: "deploy", "Deploy & Config" }
+                },
+                TabPanel { value: "models",
+                    ModelsTab {
+                        instance: instance.clone(),
+                        downloads,
+                        busy,
+                        action_error,
+                        onbrowse: move |()| active_tab.set("hub".to_owned()),
+                    }
+                }
+                TabPanel { value: "hub",
+                    HubBrowserTab {
+                        instance_id: id,
+                        instance_name: instance.config.name.clone(),
+                        action_error,
+                        onstarted_download: move |()| active_tab.set("models".to_owned()),
+                    }
+                }
+                TabPanel { value: "deploy",
+                    DeployTab {
+                        instance: instance.clone(),
+                        busy,
+                        action_error,
+                        onedit,
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ModelsTab(
+    instance: JoshuaInstanceState,
+    downloads: Vec<Download>,
+    mut busy: Signal<bool>,
+    mut action_error: Signal<Option<ErrorReport>>,
+    onbrowse: EventHandler<()>,
+) -> Element {
+    let state = use_context::<State>();
+    let instance_id = instance.config.id;
+    let running = instance.run_state.is_running();
+
+    let mut run_cmd = move |cmd: Command| {
+        if busy() {
+            return;
+        }
+        action_error.set(None);
+        busy.set(true);
+        spawn(async move {
+            if let Err(report) = call(cmd).await {
+                action_error.set(Some(report));
+            }
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        Stack {
+            // Active or recent transfers targeting this instance
+            for download in downloads.iter() {
+                {
+                    let dl_id = download.id;
+                    let active = matches!(download.state, DownloadState::Queued | DownloadState::Running);
+                    let (tone, label) = match download.state {
+                        DownloadState::Queued => (BadgeTone::Neutral, "Queued"),
+                        DownloadState::Running => (BadgeTone::Accent, "Downloading"),
+                        DownloadState::Complete => (BadgeTone::Success, "Done"),
+                        DownloadState::Failed => (BadgeTone::Danger, "Failed"),
+                        DownloadState::Cancelled => (BadgeTone::Warning, "Cancelled"),
+                    };
+                    let meta_text = match download.total {
+                        Some(total) if total > 0 => format!("{} / {}", format_bytes(download.received), format_bytes(total)),
+                        _ => format!("{} received", format_bytes(download.received)),
+                    };
+                    rsx! {
+                        Transfer {
+                            key: "{dl_id}",
+                            label: name!("Model download progress"),
+                            title: rsx! { "{download.name}" },
+                            meta: rsx! { "{meta_text}" },
+                            progress: download.total.filter(|t| *t > 0).map(|total| ProgressValue::Of {
+                                value: download.received as f64,
+                                max: total as f64,
+                            }),
+                            status: rsx! { Badge { tone, dot: true, "{label}" } },
+                            actions: rsx! {
+                                if active {
+                                    Button {
+                                        variant: ButtonVariant::Ghost,
+                                        onclick: move |_| dispatch(state, Command::CancelDownload { id: dl_id }),
+                                        "Cancel"
+                                    }
+                                }
+                            },
+                            if let Some(error) = download.failure_report() {
+                                ErrorNotice { report: error, title: "Model download failed".to_owned() }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if running {
+                Text { tag: HtmlTag::P, tone: TextTone::Muted,
+                    "Models in {instance.config.models_dir} load automatically on first request, or pre-load them below."
+                }
+            }
+
+            if instance.models.is_empty() {
+                EmptyState {
+                    compact: true,
+                    title: rsx! { "No GGUF models found" },
+                    body: rsx! { "Download a GGUF model from Hugging Face Hub into {instance.config.models_dir}." },
+                    actions: rsx! {
+                        Button {
+                            variant: ButtonVariant::Primary,
+                            onclick: move |_| onbrowse.call(()),
+                            "Browse Hugging Face Hub"
+                        }
+                    }
+                }
+            } else {
+                Card {
+                    CardBody {
+                        for model in instance.models.iter() {
+                            {
+                                let model_id = model.id.clone();
+                                let model_path = model.path.clone();
+                                let is_loaded = model.loaded;
+                                rsx! {
+                                    div { key: "{model_id}", class: "a206-joshua-row",
+                                        Stack { gap: StackGap::S1,
+                                            Cluster {
+                                                strong { "{model.id}" }
+                                                if let Some(ref q) = model.quantization {
+                                                    Badge { tone: BadgeTone::Info, "{q}" }
+                                                }
+                                                if is_loaded {
+                                                    Badge { tone: BadgeTone::Success, dot: true, "Loaded" }
+                                                } else {
+                                                    Badge { tone: BadgeTone::Neutral, "On disk" }
+                                                }
+                                                if let Some(ref backend) = model.backend {
+                                                    Badge { tone: BadgeTone::Accent, "{backend}" }
+                                                }
+                                            }
+                                            Cluster {
+                                                if let Some(bytes) = model.size_bytes {
+                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{format_bytes(bytes)}" }
+                                                }
+                                                if let Some(ctx) = model.n_ctx {
+                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "ctx {ctx}" }
+                                                }
+                                                if let (Some(in_f), Some(max_c)) = (model.in_flight, model.max_concurrency) {
+                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "active {in_f}/{max_c}" }
+                                                }
+                                            }
+                                        }
+                                        Cluster {
+                                            if running && is_loaded {
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    availability: Availability::enabled_when(!busy()),
+                                                    onclick: {
+                                                        let id = model_id.clone();
+                                                        move |_| run_cmd(Command::UnloadJoshuaModel {
+                                                            instance_id,
+                                                            model_id: id.clone(),
+                                                        })
+                                                    },
+                                                    "Unload"
+                                                }
+                                            } else if running {
+                                                Button {
+                                                    variant: ButtonVariant::Secondary,
+                                                    availability: Availability::enabled_when(!busy()),
+                                                    onclick: {
+                                                        let id = model_id.clone();
+                                                        move |_| run_cmd(Command::LoadJoshuaModel {
+                                                            instance_id,
+                                                            model: id.clone(),
+                                                            n_ctx: None,
+                                                        })
+                                                    },
+                                                    "Load"
+                                                }
+                                            }
+                                            if !is_loaded && let Some(path) = model_path {
+                                                Button {
+                                                    variant: ButtonVariant::Ghost,
+                                                    availability: Availability::enabled_when(!busy()),
+                                                    onclick: move |_| run_cmd(Command::DeleteJoshuaModel {
+                                                        instance_id,
+                                                        path: path.clone(),
+                                                    }),
+                                                    "Delete file"
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn HubBrowserTab(
+    instance_id: Id,
+    instance_name: String,
+    mut action_error: Signal<Option<ErrorReport>>,
+    onstarted_download: EventHandler<()>,
+) -> Element {
+    let mut query = use_signal(String::new);
+    let mut searching = use_signal(|| false);
+    let mut results = use_signal(Vec::<HubModelSummary>::new);
+    let mut selected_repo = use_signal(|| None::<String>);
+    let mut loading_files = use_signal(|| false);
+    let mut repo_files = use_signal(Vec::<HubGgufFile>::new);
+    let mut queueing = use_signal(|| None::<String>);
+
+    let mut do_search = move || {
+        let q = query().trim().to_owned();
+        if q.is_empty() || searching() {
+            return;
+        }
+        action_error.set(None);
+        searching.set(true);
+        selected_repo.set(None);
+        repo_files.set(Vec::new());
+        spawn(async move {
+            match call(Command::SearchModelHub {
+                query: q,
+                limit: 20,
+            })
+            .await
+            {
+                Ok(Reply::HubModels(list)) => results.set(list),
+                Ok(_) => {}
+                Err(report) => action_error.set(Some(report)),
+            }
+            searching.set(false);
+        });
+    };
+
+    let mut select_repo = move |repo_id: String| {
+        action_error.set(None);
+        selected_repo.set(Some(repo_id.clone()));
+        loading_files.set(true);
+        repo_files.set(Vec::new());
+        spawn(async move {
+            match call(Command::ListHubModelFiles { repo_id }).await {
+                Ok(Reply::HubFiles(files)) => repo_files.set(files),
+                Ok(_) => {}
+                Err(report) => action_error.set(Some(report)),
+            }
+            loading_files.set(false);
+        });
+    };
+
+    rsx! {
+        Stack {
+            Cluster {
+                Field { label: rsx! { "Search Hugging Face GGUF repositories" },
+                    Input {
+                        value: ReadSignal::from(query),
+                        placeholder: "Search models (e.g. architecture, size, or org/repo)",
+                        oninput: move |v| query.set(v),
+                    }
+                }
+                Button {
+                    variant: ButtonVariant::Primary,
+                    busy: searching(),
+                    availability: Availability::enabled_when(!query().trim().is_empty()),
+                    onclick: move |_| do_search(),
+                    "Search Hub"
+                }
+            }
+
+            if let Some(repo_id) = selected_repo() {
+                Card {
+                    CardHeader {
+                        Cluster { justify: ClusterJustify::Between,
+                            CardTitle { "{repo_id}" }
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| {
+                                    selected_repo.set(None);
+                                    repo_files.set(Vec::new());
+                                },
+                                "Back to results"
+                            }
+                        }
+                    }
+                    CardBody {
+                        if loading_files() {
+                            Text { tag: HtmlTag::P, tone: TextTone::Muted, role: "status",
+                                "Loading GGUF quantizations…"
+                            }
+                        } else if repo_files.read().is_empty() {
+                            Text { tag: HtmlTag::P, tone: TextTone::Muted,
+                                "No .gguf files found in this repository."
+                            }
+                        } else {
+                            for file in repo_files.read().iter() {
+                                {
+                                    let file_path = file.path.clone();
+                                    let repo = repo_id.clone();
+                                    let is_queueing = queueing().as_deref() == Some(file_path.as_str());
+                                    rsx! {
+                                        div { key: "{file_path}", class: "a206-joshua-row",
+                                            Stack { gap: StackGap::S1,
+                                                Cluster {
+                                                    strong { "{file.path}" }
+                                                    if let Some(ref q) = file.quantization {
+                                                        Badge { tone: BadgeTone::Info, "{q}" }
+                                                    }
+                                                    if file.sha256.is_some() {
+                                                        Badge { tone: BadgeTone::Success, "SHA-256 verified" }
+                                                    }
+                                                }
+                                                Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                                    "{format_bytes(file.size_bytes)}"
+                                                }
+                                            }
+                                            Button {
+                                                variant: ButtonVariant::Primary,
+                                                busy: is_queueing,
+                                                availability: Availability::enabled_when(queueing().is_none()),
+                                                onclick: move |_| {
+                                                    let path = file_path.clone();
+                                                    let repo = repo.clone();
+                                                    queueing.set(Some(path.clone()));
+                                                    action_error.set(None);
+                                                    spawn(async move {
+                                                        match call(Command::DownloadHubModel {
+                                                            instance_id,
+                                                            repo_id: repo,
+                                                            file_path: path,
+                                                        })
+                                                        .await
+                                                        {
+                                                            Ok(Reply::Download(_)) => onstarted_download.call(()),
+                                                            Ok(_) => {}
+                                                            Err(report) => action_error.set(Some(report)),
+                                                        }
+                                                        queueing.set(None);
+                                                    });
+                                                },
+                                                "Download to {instance_name}"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !results.read().is_empty() {
+                Card {
+                    CardBody {
+                        for repo in results.read().iter() {
+                            {
+                                let repo_id = repo.repo_id.clone();
+                                rsx! {
+                                    div { key: "{repo_id}", class: "a206-joshua-row",
+                                        Stack { gap: StackGap::S1,
+                                            strong { "{repo.repo_id}" }
+                                            Cluster {
+                                                Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                                    "{format_count(repo.downloads)} downloads"
+                                                }
+                                                Text { tag: HtmlTag::Span, tone: TextTone::Muted,
+                                                    "{format_count(repo.likes)} likes"
+                                                }
+                                            }
+                                        }
+                                        Button {
+                                            variant: ButtonVariant::Secondary,
+                                            onclick: move |_| select_repo(repo_id.clone()),
+                                            "Inspect quantizations"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if !searching() {
+                EmptyState {
+                    compact: true,
+                    title: rsx! { "Browse GGUF models on Hugging Face" },
+                    body: rsx! { "Search for any GGUF model repository, inspect its quantizations and file sizes, and download verified files straight into this instance's model directory." }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeployTab(
+    instance: JoshuaInstanceState,
+    mut busy: Signal<bool>,
+    mut action_error: Signal<Option<ErrorReport>>,
+    onedit: EventHandler<JoshuaInstanceConfig>,
+) -> Element {
+    let id = instance.config.id;
+    let external = instance.run_state.is_external();
+    let installed = instance.installed_version.is_some();
+
+    let mut run_cmd = move |cmd: Command| {
+        if busy() {
+            return;
+        }
+        action_error.set(None);
+        busy.set(true);
+        spawn(async move {
+            if let Err(report) = call(cmd).await {
+                action_error.set(Some(report));
+            }
+            busy.set(false);
+        });
+    };
+
+    rsx! {
+        Stack {
+            Card {
+                CardHeader { CardTitle { "Engine binary" } }
+                CardBody {
+                    Stack { gap: StackGap::S2,
+                        Cluster {
+                            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Installed version:" }
+                            strong {
+                                "{instance.installed_version.as_deref().unwrap_or(\"Not detected\")}"
+                            }
+                        }
+                        if let Some(ref path) = instance.binary_path {
+                            Cluster {
+                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Binary path:" }
+                                code { "{path}" }
+                            }
+                        }
+                        if !instance.deploy_log.is_empty() {
+                            pre { class: "a206-joshua-log",
+                                "{instance.deploy_log.join(\"\\n\")}"
+                            }
+                        }
+                    }
+                }
+                CardFooter {
+                    Cluster {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
+                            onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
+                            "Detect binary"
+                        }
+                        Button {
+                            variant: ButtonVariant::Primary,
+                            busy: instance.deploy_running,
+                            availability: Availability::enabled_when(!busy() && !instance.deploy_running && !external),
+                            onclick: move |_| run_cmd(Command::InstallJoshua { id, update: installed }),
+                            if installed { "Update Joshua" } else { "Install Joshua" }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                CardHeader {
+                    Cluster { justify: ClusterJustify::Between,
+                        CardTitle { "Configuration" }
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            aria_haspopup: "dialog",
+                            onclick: {
+                                let cfg = instance.config.clone();
+                                move |_| onedit.call(cfg.clone())
+                            },
+                            "Edit configuration"
+                        }
+                    }
+                }
+                CardBody {
+                    Stack { gap: StackGap::S1,
+                        Text { tag: HtmlTag::P, "Host: {instance.config.host.summary()}" }
+                        Text { tag: HtmlTag::P, "Local API port: {instance.config.local_port}" }
+                        Text { tag: HtmlTag::P, "Models directory: {instance.config.models_dir}" }
+                        {
+                            let provider_mode = if instance.config.auto_register_provider {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            };
+                            rsx! { Text { tag: HtmlTag::P, "Auto-register chat provider: {provider_mode}" } }
+                        }
+                        if let Some(ref device) = instance.config.options.device {
+                            Text { tag: HtmlTag::P, "Device: {device}" }
+                        }
+                        if let Some(n_ctx) = instance.config.options.n_ctx {
+                            Text { tag: HtmlTag::P, "Context window (--n-ctx): {n_ctx}" }
+                        }
+                        if let Some(ref parser) = instance.config.options.tool_call_parser {
+                            Text { tag: HtmlTag::P, "Tool-call parser: {parser}" }
+                        }
+                        if !instance.config.options.workers.is_empty() {
+                            {
+                                let workers_joined = instance.config.options.workers.join(", ");
+                                rsx! { Text { tag: HtmlTag::P, "Workers: {workers_joined}" } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn InstanceFormDialog(
+    initial: InstanceDraft,
+    onclose: EventHandler<()>,
+    onsaved: EventHandler<Id>,
+) -> Element {
+    let is_edit = initial.id.is_some();
+    let existing_id = initial.id;
+    let mut name_sig = use_signal(|| initial.name);
+    let mut host_mode = use_signal(|| {
+        if initial.is_ssh {
+            "ssh".to_owned()
+        } else {
+            "local".to_owned()
+        }
+    });
+    let mut ssh_endpoint = use_signal(|| initial.ssh_endpoint);
+    let mut remote_port = use_signal(|| initial.remote_port);
+    let mut local_port = use_signal(|| initial.local_port);
+    let mut models_dir = use_signal(|| initial.models_dir);
+    let mut device = use_signal(|| initial.device);
+    let mut n_ctx = use_signal(|| initial.n_ctx);
+    let mut tool_call_parser = use_signal(|| initial.tool_call_parser);
+    let mut workers = use_signal(|| initial.workers);
+    let mut auto_register = use_signal(|| initial.auto_register_provider);
+    let mut problem = use_signal(|| None::<FormProblem>);
+    let mut failure = use_signal(|| None::<ErrorReport>);
+    let mut saving = use_signal(|| false);
+
+    let submit = move |_| {
+        if saving() {
+            return;
+        }
+        let draft = InstanceDraft {
+            id: existing_id,
+            name: name_sig(),
+            is_ssh: host_mode() == "ssh",
+            ssh_endpoint: ssh_endpoint(),
+            remote_port: remote_port(),
+            local_port: local_port(),
+            models_dir: models_dir(),
+            device: device(),
+            n_ctx: n_ctx(),
+            tool_call_parser: tool_call_parser(),
+            workers: workers(),
+            auto_register_provider: auto_register(),
+        };
+        match draft.validate() {
             Err(found) => problem.set(Some(found)),
-            Ok(Start {
-                label,
-                model_file,
-                port,
-                remote,
-            }) => {
+            Ok(config) => {
+                let id = config.id;
                 problem.set(None);
                 failure.set(None);
-                busy.set(true);
+                saving.set(true);
                 spawn(async move {
-                    match call(Command::StartJoshua {
-                        label,
-                        model_file,
-                        port,
-                        remote,
-                    })
-                    .await
-                    {
-                        Ok(Reply::Text(text)) => onstarted.call(text),
-                        Ok(_) => onstarted.call("Joshua started.".to_owned()),
+                    match call(Command::SaveJoshuaInstance { config }).await {
+                        Ok(_) => onsaved.call(id),
                         Err(report) => failure.set(Some(report)),
                     }
-                    busy.set(false);
+                    saving.set(false);
                 });
             }
         }
     };
-    rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, title: rsx! { "Start a model" }, size: DialogSize::Md,
-        description: rsx! { "Joshua serves the model over an API port and adds it as a connection." },
-        footer: rsx! {
-            Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| onclose.call(()), "Cancel" }
-            Button { variant: ButtonVariant::Primary, busy: busy(), onclick: submit, "Start Joshua" }
-        },
-        Stack {
-            Field { label: rsx! { "Model filename in ~/models" }, error: (problem() == Some(Problem::Model)).then(|| rsx! { "Enter the model's filename." }),
-                Input { value: ReadSignal::from(model), invalid: problem() == Some(Problem::Model), oninput: move |v| { model.set(v); problem.set(None); } }
+
+    let host_options = vec![
+        SelectChoice::new("local", "Local host"),
+        SelectChoice::new("ssh", "Remote host over SSH"),
+    ];
+    let device_options: Vec<SelectChoice> = DEVICE_CHOICES
+        .iter()
+        .map(|(val, label)| SelectChoice::new(*val, *label))
+        .collect();
+    let host_mode_opt = use_memo(move || Some(host_mode()));
+    let device_opt = use_memo(move || Some(device()));
+    let auto_register_state = use_memo(move || CheckState::from(auto_register()));
+
+    rsx! {
+        Dialog {
+            open: true,
+            onclose: move |_| if !saving() { onclose.call(()) },
+            size: DialogSize::Md,
+            scrollable: true,
+            title: rsx! { if is_edit { "Edit Joshua instance" } else { "Add Joshua instance" } },
+            description: rsx! { "Joshua serves every GGUF model in the configured directory over an OpenAI-compatible API." },
+            footer: rsx! {
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    availability: Availability::enabled_when(!saving()),
+                    onclick: move |_| onclose.call(()),
+                    "Cancel"
+                }
+                Button {
+                    variant: ButtonVariant::Primary,
+                    busy: saving(),
+                    onclick: submit,
+                    if is_edit { "Save changes" } else { "Add instance" }
+                }
+            },
+            Stack {
+                Field {
+                    label: rsx! { "Instance name" },
+                    error: (problem() == Some(FormProblem::Name)).then(|| rsx! { "Enter a name for this instance." }),
+                    Input {
+                        value: ReadSignal::from(name_sig),
+                        invalid: problem() == Some(FormProblem::Name),
+                        oninput: move |v| { name_sig.set(v); problem.set(None); },
+                    }
+                }
+                Field { label: rsx! { "Host" },
+                    Select {
+                        label: name!("Joshua host type"),
+                        value: ReadSignal::from(host_mode_opt),
+                        options: host_options,
+                        onchange: move |v| { host_mode.set(v); problem.set(None); },
+                    }
+                }
+                if host_mode() == "ssh" {
+                    Field {
+                        label: rsx! { "SSH endpoint" },
+                        hint: rsx! { "Host-verified SSH destination, e.g. ssh://user@gpu-box" },
+                        error: (problem() == Some(FormProblem::SshEndpoint)).then(|| rsx! { "Enter an SSH destination." }),
+                        Input {
+                            value: ReadSignal::from(ssh_endpoint),
+                            invalid: problem() == Some(FormProblem::SshEndpoint),
+                            placeholder: "ssh://user@host",
+                            oninput: move |v| { ssh_endpoint.set(v); problem.set(None); },
+                        }
+                    }
+                    Field {
+                        label: rsx! { "Remote API port" },
+                        error: (problem() == Some(FormProblem::RemotePort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
+                        Input {
+                            value: ReadSignal::from(remote_port),
+                            invalid: problem() == Some(FormProblem::RemotePort),
+                            r#type: InputType::Number,
+                            oninput: move |v| { remote_port.set(v); problem.set(None); },
+                        }
+                    }
+                }
+                Field {
+                    label: rsx! { "Local API port" },
+                    hint: rsx! { "Loopback port on the gateway host (forwarded via SSH when remote)." },
+                    error: (problem() == Some(FormProblem::LocalPort)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
+                    Input {
+                        value: ReadSignal::from(local_port),
+                        invalid: problem() == Some(FormProblem::LocalPort),
+                        r#type: InputType::Number,
+                        oninput: move |v| { local_port.set(v); problem.set(None); },
+                    }
+                }
+                Field {
+                    label: rsx! { "Models directory" },
+                    hint: rsx! { "Directory of GGUF files served by --model-dir (default ~/models)." },
+                    error: (problem() == Some(FormProblem::ModelsDir)).then(|| rsx! { "Enter a valid directory path without '..'." }),
+                    Input {
+                        value: ReadSignal::from(models_dir),
+                        invalid: problem() == Some(FormProblem::ModelsDir),
+                        oninput: move |v| { models_dir.set(v); problem.set(None); },
+                    }
+                }
+                Checkbox {
+                    label: rsx! { "Register automatically as a chat provider when running" },
+                    checked: ReadSignal::from(auto_register_state),
+                    onchange: move |v: bool| auto_register.set(v),
+                }
+                Disclosure {
+                    summary: rsx! { "Engine launch options" },
+                    hint: rsx! { "Device, context window, tool parser, and distributed workers" },
+                    Stack {
+                        Field { label: rsx! { "Compute device" },
+                            Select {
+                                label: name!("Joshua compute device"),
+                                value: ReadSignal::from(device_opt),
+                                options: device_options,
+                                onchange: move |v| device.set(v),
+                            }
+                        }
+                        Field {
+                            label: rsx! { "Context window (--n-ctx)" },
+                            hint: rsx! { "Optional override; leave empty for engine default." },
+                            error: (problem() == Some(FormProblem::ContextLength)).then(|| rsx! { "Enter a positive integer." }),
+                            Input {
+                                value: ReadSignal::from(n_ctx),
+                                invalid: problem() == Some(FormProblem::ContextLength),
+                                r#type: InputType::Number,
+                                oninput: move |v| { n_ctx.set(v); problem.set(None); },
+                            }
+                        }
+                        Field {
+                            label: rsx! { "Tool-call parser (--tool-call-parser)" },
+                            hint: rsx! { "Optional parser override." },
+                            Input {
+                                value: ReadSignal::from(tool_call_parser),
+                                oninput: move |v| tool_call_parser.set(v),
+                            }
+                        }
+                        Field {
+                            label: rsx! { "Distributed workers (--worker)" },
+                            hint: rsx! { "Optional comma-separated host:port addresses." },
+                            Input {
+                                value: ReadSignal::from(workers),
+                                placeholder: "10.0.0.2:9000, 10.0.0.3:9000",
+                                oninput: move |v| workers.set(v),
+                            }
+                        }
+                    }
+                }
+                if let Some(report) = failure() {
+                    ErrorNotice { report, title: "Could not save Joshua instance".to_owned() }
+                }
             }
-            Field { label: rsx! { "API port" }, error: (problem() == Some(Problem::Port)).then(|| rsx! { "Enter a port from 1025 to 65535." }),
-                Input { value: ReadSignal::from(port), invalid: problem() == Some(Problem::Port), r#type: InputType::Number, oninput: move |v| { port.set(v); problem.set(None); } }
-            }
-            Field { label: rsx! { "Connection name" }, hint: rsx! { "Optional. Shown in Connections; Joshua when empty." },
-                Input { value: ReadSignal::from(label), oninput: move |v| label.set(v) }
-            }
-            Field { label: rsx! { "SSH endpoint" }, hint: rsx! { "Optional. Leave empty to run on the gateway host." },
-                Input { value: ReadSignal::from(remote), oninput: move |v| remote.set(v), placeholder: "ssh://user@host" }
-            }
-            if let Some(report) = failure() { ErrorNotice { report, title: "Joshua did not start".to_string() } }
         }
-    } }
+    }
+}
+
+#[component]
+pub(crate) fn Joshua() -> Element {
+    rsx! {
+        PageFrame {
+            icon: IconName::Terminal,
+            title: "Joshua",
+            description: "Manage local and SSH Joshua engines, browse and download GGUF models, and serve model directories as providers.",
+            JoshuaContent {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -197,43 +1260,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_start_form_names_what_is_missing_before_sending() {
-        assert_eq!(start("", " ", "8080", ""), Err(Problem::Model));
-        assert_eq!(start("", "m.gguf", "", ""), Err(Problem::Port));
-        assert_eq!(start("", "m.gguf", "0", ""), Err(Problem::Port));
-        assert_eq!(start("", "m.gguf", "70000", ""), Err(Problem::Port));
-        // The gateway refuses privileged ports, so the form does too.
-        assert_eq!(start("", "m.gguf", "1024", ""), Err(Problem::Port));
-        assert_eq!(start("", "m.gguf", "1025", "").map(|s| s.port), Ok(1025));
-        // An empty name gets one, since the gateway needs a name.
-        assert_eq!(
-            start("  ", "m.gguf", "8080", "").map(|s| s.label),
-            Ok(DEFAULT_LABEL.to_owned())
-        );
-        assert_eq!(
-            start(" Local ", " m.gguf ", " 8080 ", "  "),
-            Ok(Start {
-                label: "Local".into(),
-                model_file: "m.gguf".into(),
-                port: 8080,
-                remote: None,
-            })
-        );
-        assert_eq!(
-            start("", "m.gguf", "8080", "ssh://me@host").map(|s| s.remote),
-            Ok(Some("ssh://me@host".into()))
-        );
+    fn instance_draft_validation_checks_required_fields_and_ports() {
+        let mut draft = InstanceDraft::local_preset(8331);
+        assert!(draft.validate().is_ok());
+
+        draft.name = "  ".into();
+        assert_eq!(draft.validate(), Err(FormProblem::Name));
+        draft.name = "Workstation".into();
+
+        draft.local_port = "1024".into();
+        assert_eq!(draft.validate(), Err(FormProblem::LocalPort));
+        draft.local_port = "8331".into();
+
+        draft.models_dir = "~/models/../etc".into();
+        assert_eq!(draft.validate(), Err(FormProblem::ModelsDir));
+        draft.models_dir = "~/models".into();
+
+        draft.is_ssh = true;
+        assert_eq!(draft.validate(), Err(FormProblem::SshEndpoint));
+        draft.ssh_endpoint = "ssh://me@gpu-box".into();
+        draft.remote_port = "80".into();
+        assert_eq!(draft.validate(), Err(FormProblem::RemotePort));
+        draft.remote_port = "8331".into();
+
+        let cfg = draft.validate().unwrap();
+        assert!(matches!(
+            cfg.host,
+            JoshuaHost::Ssh {
+                remote_port: 8331,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn joshua_content_renders_without_h1_and_switches_to_connections_tab() {
+    fn joshua_content_renders_without_h1_and_shows_empty_state_actions() {
         use crate::overlays::{DialogBusy, Open, Overlays, SettingsSection};
         use crate::route::tests::Live;
 
         #[component]
         fn Host() -> Element {
             let busy = DialogBusy::new();
-            let overlays = use_context_provider(|| {
+            let _overlays = use_context_provider(|| {
                 Overlays::new(
                     Open {
                         appearance: Signal::new(false),
@@ -253,24 +1321,13 @@ mod tests {
             });
             rsx! {
                 JoshuaContent {}
-                span { "active-section:{overlays.settings():?}" }
             }
         }
-        let mut page = Live::page(crate::empty_snapshot(), || rsx! { Host {} });
-        let html = page.html();
-        assert!(
-            !html.contains("<h1"),
-            "modal content must not render h1: {html}"
-        );
-        assert!(
-            html.contains("Discover models"),
-            "missing Discover models trigger: {html}"
-        );
-        page.click_id("joshua-discover-models");
-        let after = page.html();
-        assert!(
-            after.contains("active-section:Some(Connections)"),
-            "expected Connections section after Discover models click: {after}"
-        );
+
+        let live = Live::page(crate::state::empty_snapshot(), || rsx! { Host {} });
+        let html = live.html();
+        assert!(!html.contains("<h1"), "JoshuaContent must not render h1");
+        assert!(html.contains("joshua-add-local"));
+        assert!(html.contains("joshua-add-ssh"));
     }
 }
