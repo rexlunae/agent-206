@@ -44,6 +44,23 @@ pub struct StartedTicket {
     pub run: tokio::task::JoinHandle<()>,
 }
 
+/// Counts a ticket's run task as under way until it is dropped, when the
+/// task ended, however it ended.
+struct TicketRun {
+    ticket: Id,
+    runs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+}
+impl Drop for TicketRun {
+    fn drop(&mut self) {
+        // A poisoned set is recovered: forgetting the ticket is the point.
+        let mut runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        runs.remove(&self.ticket);
+    }
+}
+
 /// A ticket moved to Active, waiting for its run to be sent.
 struct Start {
     ticket: Id,
@@ -151,6 +168,12 @@ impl Gateway {
     fn start_ticket(&self, id: Id, agent: &str) -> Result<Option<Start>> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
+        // A run task from an earlier start may still be on its way to the
+        // run, or reporting that it never began: this start waits for it,
+        // so nothing it reports can land on this one.
+        if self.ticket_run_live(id)? {
+            return Ok(None);
+        }
         // Read under the state lock agent saves write under, so the limit
         // and the Active count are of the same moment.
         let found = crate::agents::find(&agents, agent)?;
@@ -258,6 +281,11 @@ impl Gateway {
             new: false,
             closure: None,
         }])?;
+        // Counted before the state lock is released, until its task ends.
+        self.ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .insert(id);
         Ok(Some(Start {
             ticket: id,
             agent: agent.to_owned(),
@@ -273,6 +301,10 @@ impl Gateway {
         let gateway = self.clone();
         tokio::spawn(async move {
             let _work = work;
+            let live = TicketRun {
+                ticket: start.ticket,
+                runs: gateway.ticket_runs.clone(),
+            };
             // Moved by the user since it started: nothing to send.
             match gateway.still_started(&start) {
                 Ok(true) => {
@@ -296,9 +328,19 @@ impl Gateway {
                     crate::error::handle("ticket_run", &error);
                 }
             }
+            drop(live);
             // Its slot may be free now, or the ticket back with the user.
             gateway.tickets_changed();
         })
+    }
+
+    /// Whether a run task of `ticket` is under way.
+    fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
+        Ok(self
+            .ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .contains(&ticket))
     }
 
     /// The started ticket is still Active, its agent's, in this
@@ -662,8 +704,9 @@ mod tests {
         Id::new_v4().simple().to_string()
     }
 
-    #[tokio::test]
-    async fn a_ticket_whose_run_a_restart_interrupted_goes_to_the_user() {
+    /// A gateway with one staffed agent naming no model, and a Ready
+    /// ticket assigned to it.
+    async fn desk() -> (tempfile::TempDir, tempfile::TempDir, Gateway, String, Id) {
         let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let gateway = Gateway::open(state.path()).unwrap();
         let Reply::Project(project) = gateway
@@ -731,7 +774,31 @@ mod tests {
         else {
             panic!("no ticket");
         };
-        let id = view.ticket.id;
+        (state, workspace, gateway, agent, view.ticket.id)
+    }
+
+    #[tokio::test]
+    async fn a_ticket_waits_while_an_earlier_run_task_of_it_is_under_way() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        // A run task of an earlier start has not yet ended: no new start.
+        gateway.ticket_runs.lock().unwrap().insert(id);
+        assert!(gateway.start_ticket(id, &agent).unwrap().is_none());
+        let status =
+            |gateway: &Gateway| stored(&gateway.lock().unwrap(), id).unwrap().ticket.status;
+        assert_eq!(status(&gateway), TicketStatus::Ready);
+        // Once it has, the start goes ahead.
+        drop(TicketRun {
+            ticket: id,
+            runs: gateway.ticket_runs.clone(),
+        });
+        assert!(gateway.start_ticket(id, &agent).unwrap().is_some());
+        assert_eq!(status(&gateway), TicketStatus::Active);
+        assert!(gateway.ticket_run_live(id).unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_run_a_restart_interrupted_goes_to_the_user() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
 
         // Active in its agent's conversation, as a start leaves it, with
         // the run there marked failed by a restart.

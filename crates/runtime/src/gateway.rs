@@ -516,6 +516,9 @@ pub struct Gateway {
     /// Wakes the ticket supervisor: a ticket, a staffing record, an agent
     /// or a ticket run changed.
     tickets_changed: Arc<tokio::sync::Notify>,
+    /// Tickets whose run task is under way, from the start until its send
+    /// returned and anything it reported is recorded.
+    ticket_runs: Arc<Mutex<std::collections::BTreeSet<Id>>>,
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
@@ -754,6 +757,7 @@ impl Gateway {
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
             tickets_changed: Arc::default(),
+            ticket_runs: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
