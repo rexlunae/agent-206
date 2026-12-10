@@ -344,8 +344,11 @@ fn actor(by: &Actor) -> String {
     }
 }
 
-/// `text` cut to `max` bytes on a character boundary.
-fn clip(text: &str, max: usize) -> &str {
+/// `text` cut to `max` bytes on a character boundary, its credentials
+/// removed first: a cut can split one so the run's own removal no longer
+/// recognises what is left (a URL's password without its `@`).
+fn clip(text: &str, max: usize) -> String {
+    let text = a206_leak_scan::redact(text).map_or_else(|| text.to_owned(), |r| r.text);
     if text.len() <= max {
         return text;
     }
@@ -353,7 +356,7 @@ fn clip(text: &str, max: usize) -> &str {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    &text[..end]
+    text[..end].to_owned()
 }
 
 /// A line cut to `max` bytes, marked as cut and still ending the line.
@@ -576,6 +579,19 @@ mod tests {
         ] {
             assert!(agent_may(&active, "coder", &change).is_err(), "{change:?}");
         }
+    }
+
+    #[test]
+    fn a_cut_never_leaves_part_of_a_credential() {
+        let password = Id::new_v4().simple().to_string();
+        let line = format!("- see https://deploy:{password}@example.invalid/x\n");
+        // Cut just after the password, before the `@` that marks it.
+        let at = line.find('@').unwrap();
+        let cut = clip_line(line.clone(), at + 7);
+        assert!(!cut.contains(&password), "{cut}");
+        assert!(cut.ends_with("[cut]\n"));
+        // A line that fits is left alone; the run removes what it holds.
+        assert_eq!(clip_line(line.clone(), line.len()), line);
     }
 
     #[test]

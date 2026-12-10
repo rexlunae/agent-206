@@ -394,6 +394,15 @@ impl TicketHost {
     }
 }
 
+/// A read's text as the model reads it, not escaped into a JSON string,
+/// so the gateway's bound on it holds; a change's answer as JSON.
+fn output_text(value: Value) -> String {
+    match value {
+        Value::String(text) => text,
+        other => other.to_string(),
+    }
+}
+
 /// What a change answers: enough to make the next one.
 fn changed(view: &TicketView) -> Value {
     let t = &view.ticket;
@@ -580,7 +589,7 @@ impl ToolHost for TicketHost {
     ) -> BoxFuture<'a, Result<ToolOutput, ErrorReport>> {
         Box::pin(async move {
             self.run(scope, &request).await.map(|value| ToolOutput {
-                text: value.to_string(),
+                text: output_text(value),
                 is_error: false,
             })
         })
@@ -606,6 +615,13 @@ mod tests {
                 json!(priority.name())
             );
         }
+    }
+
+    #[test]
+    fn a_read_reaches_the_model_unescaped() {
+        let read = "API-1 \"quoted\"\n- #3 commented: [\"a\",\"b\"]\nOlder entries: call ticket_get with history_before 3.\n";
+        assert_eq!(output_text(Value::String(read.to_owned())), read);
+        assert_eq!(output_text(json!({"revision": 2})), r#"{"revision":2}"#);
     }
 
     #[test]
