@@ -26,10 +26,12 @@ mod agent_access;
 mod credential_policy;
 mod credentials;
 mod migration;
+mod pairing_dialog;
 mod panel;
 mod view;
 #[cfg(test)]
 use agent_access::AgentAccessControl;
+pub(crate) use pairing_dialog::VaultPairingDialog;
 #[cfg(test)]
 use panel::keep_both;
 use panel::{Panel, broker_refused, failure};

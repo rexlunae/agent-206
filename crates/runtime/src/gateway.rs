@@ -564,6 +564,10 @@ struct Paired {
 }
 /// Minimum seconds between automatic refreshes of one stale catalog.
 const REFRESH_RETRY: u64 = 300;
+/// Seconds before a catalog's `expires_at` when background refresh renews it
+/// proactively, exceeding the 60-second poll interval so catalogs do not
+/// expire between ticks.
+const REFRESH_LEAD: u64 = 120;
 /// What the request journal keeps of a command: an installed module is
 /// recorded by its SHA-256 rather than copied, which still tells a retry
 /// apart from a different request reusing its id.
@@ -887,7 +891,7 @@ impl Gateway {
             let fresh = snapshot
                 .catalogs
                 .iter()
-                .any(|c| c.provider == config.id && !c.stale(now));
+                .any(|c| c.provider == config.id && !c.stale(now.saturating_add(REFRESH_LEAD)));
             let due = {
                 let mut refreshed = self.refreshed.lock().map_err(poisoned("catalog refresh"))?;
                 let due = !fresh
@@ -4974,5 +4978,52 @@ mod tests {
             "expected Conflict for live-loaded model, got {reply:?}"
         );
         assert!(file_path.is_file(), "loaded GGUF must not be deleted");
+    }
+
+    #[tokio::test]
+    async fn refresh_stale_catalogs_renews_catalogs_within_lead_window_before_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let provider_id = Id::new_v4();
+        let now_ts = provider::now();
+        {
+            let mut store = g.lock().unwrap();
+            store.state.settings.providers.push(ProviderConfig {
+                id: provider_id,
+                label: "Local".into(),
+                base_url: "http://127.0.0.1:1/v1".into(),
+                credential: None,
+                api: Default::default(),
+            });
+            store.state.catalogs.push(Catalog {
+                provider: provider_id,
+                source: "http://127.0.0.1:1/v1/models".into(),
+                fetched_at: now_ts,
+                expires_at: now_ts + REFRESH_LEAD + 60,
+                models: vec![],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+        }
+
+        // Outside the lead window: no refresh attempted.
+        g.refresh_stale_catalogs().await.unwrap();
+        assert!(
+            !g.refreshed.lock().unwrap().contains_key(&provider_id),
+            "fresh catalog outside REFRESH_LEAD should not be refreshed"
+        );
+
+        // Inside the lead window (not yet expired, but within REFRESH_LEAD):
+        // background refresh attempts renewal proactively before expiry.
+        {
+            let mut store = g.lock().unwrap();
+            store.state.catalogs[0].expires_at = now_ts + REFRESH_LEAD.saturating_sub(10);
+        }
+        g.refresh_stale_catalogs().await.unwrap();
+        assert!(
+            g.refreshed.lock().unwrap().contains_key(&provider_id),
+            "catalog within REFRESH_LEAD must be refreshed proactively before expiry"
+        );
     }
 }

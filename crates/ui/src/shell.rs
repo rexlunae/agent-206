@@ -267,6 +267,7 @@ pub(crate) fn Shell() -> Element {
             if navigable { crate::settings_hub::SettingsDialog {} }
             if navigable { settings::ModePromptsDialog {} }
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
+            if navigable { crate::vault::VaultPairingDialog {} }
         }
     }
 }
