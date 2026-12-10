@@ -573,9 +573,10 @@ pub struct Gateway {
     /// returned and anything it reported is recorded, with the run it was
     /// admitted as, once it was.
     ticket_runs: Arc<Mutex<BTreeMap<Id, Option<ticket_work::AdmittedRun>>>>,
-    /// Tickets an agent's run opened, by the agent's conversation: the run,
-    /// by its first message, and how many (TKT-061). Changed under the
-    /// state lock.
+    /// Tickets an agent's latest run opened, by the agent's conversation:
+    /// the run, by its first message, and how many (TKT-061). Kept after
+    /// the run ends, so helpers it left running count against it. Changed
+    /// under the state lock.
     opened_in_run: Arc<Mutex<BTreeMap<Id, (Id, u32)>>>,
     /// The run that last moved each ticket from its own conversation and
     /// went on, a run the gateway started or one the user did: a later
@@ -913,10 +914,6 @@ impl Gateway {
     fn end_run(&self, id: Id) -> Result<()> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
         self.origins.lock().map_err(poisoned("run"))?.remove(&id);
-        self.opened_in_run
-            .lock()
-            .map_err(poisoned("run"))?
-            .remove(&id);
         Ok(())
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {

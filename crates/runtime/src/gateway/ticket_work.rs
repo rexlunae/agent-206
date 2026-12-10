@@ -1019,6 +1019,10 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
             content.push_str(&format!("- ({left} more links are not shown here.)\n"));
         }
     }
+    // The note it was handed over with, whatever history came after it.
+    if let Some(note) = handoff_note(store, ticket, pending)? {
+        content.push_str(&format!("\n## Handed to you\n\n{note}\n"));
+    }
     let history = recent_history(store, ticket.id, pending)?;
     if !history.is_empty() {
         content.push_str("\n## Latest history, oldest first\n");
@@ -1165,6 +1169,34 @@ pub(super) fn wake_with(ticket: &Ticket, by: &Actor, lines: Vec<String>) -> Opti
         conversation,
         text: lines.join("\n- "),
     })
+}
+
+/// The note `ticket` was last handed over with, when it was handed off to
+/// whoever holds it now: the latest change of holder, `pending` first,
+/// then the saved history read newest first in pages.
+fn handoff_note(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Option<String>> {
+    const PAGE: u32 = 64;
+    let held = |entry: &TicketEntry| match &entry.event {
+        TicketEvent::Held { to, how, note } => Some(
+            (*to == ticket.assignee && *how == Arrival::HandedOff && note.is_some())
+                .then(|| describe(entry)),
+        ),
+        _ => None,
+    };
+    if let Some(found) = pending.iter().rev().find_map(held) {
+        return Ok(found);
+    }
+    let mut before = None;
+    loop {
+        let page = store.ticket_history(ticket.id, before, PAGE)?;
+        if let Some(found) = page.iter().find_map(held) {
+            return Ok(found);
+        }
+        match page.last() {
+            Some(oldest) if page.len() == PAGE as usize => before = Some(oldest.seq),
+            _ => return Ok(None),
+        }
+    }
 }
 
 /// The newest history entries whose lines fit in [`BRIEF_HISTORY`] bytes,

@@ -232,19 +232,24 @@ impl Gateway {
                         "you already have 64 open tickets you opened; wait for some to close, or cancel ones no longer needed, before opening more",
                     ),
                 )?;
-                let origin = self
+                let running = self
                     .origins
                     .lock()
                     .map_err(super::poisoned("run"))?
                     .get(&root)
                     .copied();
-                let opened = self
+                let last = self
                     .opened_in_run
                     .lock()
                     .map_err(super::poisoned("run"))?
                     .get(&root)
+                    .copied();
+                // A helper still at work after its agent's run ended counts
+                // against that run; a new run starts its own count.
+                let origin = running.or(last.map(|(of, _)| of));
+                let opened = last
                     .filter(|(of, _)| Some(*of) == origin)
-                    .map_or(0, |(_, n)| *n);
+                    .map_or(0, |(_, n)| n);
                 check(
                     opened < MAX_OPENED_PER_RUN,
                     GatewayError::Conflict(
@@ -1034,12 +1039,16 @@ fn loop_note(from: &Party, to: &Party, earlier: &[String]) -> String {
     let mut note = format!(
         "This ticket was handed off or returned {MAX_HANDOFFS} times without you, so the next handoff, from {from} to {to}, comes to you instead: say who should take it. The latest handoffs, newest first:"
     );
+    // Every handoff is listed, each cut to an equal share of the room
+    // left, so one long note never hides the others.
+    let each = MAX_REASON.saturating_sub(note.len()) / earlier.len().max(1);
     for line in earlier {
         let line = format!("\n- {line}");
-        if note.len() + line.len() > MAX_REASON {
-            break;
+        let mut end = line.len().min(each);
+        while !line.is_char_boundary(end) {
+            end -= 1;
         }
-        note.push_str(&line);
+        note.push_str(&line[..end]);
     }
     note
 }

@@ -108,7 +108,7 @@ impl TicketHost {
         };
         let ticket = json!({"type": "string", "description": "The ticket's key, such as API-12, or its ID."});
         let revision = json!({"type": "integer", "minimum": 1, "description": "The ticket's revision as you last read it (from `ticket_get` or a previous change). A ticket changed since is refused: read it again."});
-        let party = json!({"type": "string", "description": "`me`, `user`, or an agent's ID."});
+        let party = json!({"type": "string", "description": "`me`, `user`, or an agent's ID (`agent:ID` for an agent whose ID is `me` or `user`)."});
         let statuses: Vec<&str> = TicketStatus::ALL.iter().map(|s| s.name()).collect();
         let priorities: Vec<&str> = TicketPriority::ALL.iter().map(|p| p.name()).collect();
         let links_schema = json!({"type": "array", "maxItems": a206_core::tickets::MAX_LINKS, "items": {
@@ -227,7 +227,7 @@ impl TicketHost {
                         "brief": {"type": "string", "maxLength": a206_core::tickets::MAX_BRIEF, "description": "What the work is and why, for whoever takes it."},
                         "acceptance": {"type": "array", "maxItems": a206_core::tickets::MAX_CRITERIA, "items": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_CRITERION}, "description": "Criteria its owner checks with evidence before it is Done."},
                         "priority": {"enum": priorities},
-                        "owner": {"type": "string", "description": "`me` (the default), `user`, or an agent's ID."},
+                        "owner": {"type": "string", "description": "`me` (the default), `user`, or an agent's ID (`agent:ID` for an agent whose ID is `me` or `user`)."},
                         "child": {"type": "boolean", "description": "Make it a child of the ticket this conversation works."},
                         "links": links_schema
                     },
@@ -387,6 +387,7 @@ impl TicketHost {
             }
             HANDOFF => {
                 let to = text(args, "to")?.trim();
+                let to = to.strip_prefix("agent:").unwrap_or(to);
                 let change = TicketChange::HandOff {
                     to: Party::Agent(to.to_owned()),
                     note: text(args, "note")?.to_owned(),
@@ -532,10 +533,12 @@ fn party(
         .as_str()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| fail(TicketToolError::Type(name)))?;
+    // `agent:ID` names an agent whatever its ID, even one called `me` or
+    // `user`.
     Ok(Some(match value {
         "me" => Party::Agent(me.to_owned()),
         "user" => Party::User,
-        agent => Party::Agent(agent.to_owned()),
+        agent => Party::Agent(agent.strip_prefix("agent:").unwrap_or(agent).to_owned()),
     }))
 }
 
@@ -888,6 +891,10 @@ mod tests {
         assert!(theirs.child);
         assert_eq!(theirs.acceptance, vec!["a".to_owned()]);
         assert!(desk_ticket(&args(json!({"title": "t", "child": "yes"})), "coder").is_err());
+        // An agent whose ID is an alias is named with `agent:`.
+        let named =
+            desk_ticket(&args(json!({"title": "t", "owner": "agent:user"})), "coder").unwrap();
+        assert_eq!(named.owner, Party::Agent("user".into()));
         assert!(desk_ticket(&args(json!({"brief": "b"})), "coder").is_err());
     }
 
