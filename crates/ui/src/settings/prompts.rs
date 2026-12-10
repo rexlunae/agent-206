@@ -45,6 +45,20 @@ pub(crate) fn ModePromptsDialog() -> Element {
     let state = use_context::<State>();
     let overlays = crate::overlays::Overlays::listener();
     let open = overlays.is_some_and(|o| o.mode_prompts());
+    let native = use_hook(crate::desktop_windows::active);
+    use_effect(move || {
+        if !native {
+            return;
+        }
+        if overlays.is_some_and(|o| o.mode_prompts()) {
+            crate::desktop_windows::open_mode_prompts();
+        } else {
+            crate::desktop_windows::close(crate::desktop_windows::WindowKind::ModePrompts);
+        }
+    });
+    if native {
+        return rsx! {};
+    }
     let error = open.then(|| (state.error)()).flatten();
     rsx! { Dialog {
         open,

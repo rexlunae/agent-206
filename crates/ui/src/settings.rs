@@ -6,7 +6,8 @@ mod presets;
 mod prompts;
 mod providers;
 mod tools;
-pub(crate) use appearance::{Appearance, AppearanceDialog};
+#[allow(unused_imports)]
+pub(crate) use appearance::{Appearance, AppearanceBody, AppearanceDialog};
 #[allow(unused_imports)]
 pub(crate) use prompts::{ModePromptsDialog, ModePromptsEditor, Prompts};
 #[allow(unused_imports)]

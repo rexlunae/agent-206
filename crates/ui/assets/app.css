@@ -96,4 +96,9 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-joshua-row:last-child { border-block-end: none; }
 .a206-joshua-log { margin: 0; padding: var(--fc-space-3); max-block-size: 14rem; overflow: auto; border-radius: var(--fc-radius-md); border: 1px solid var(--fc-color-border-subtle); background: var(--fc-color-bg-muted); font-size: .78rem; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 
+.a206-native-window { display: flex; flex-direction: column; block-size: 100dvh; background: var(--fc-color-bg-default); color: var(--fc-color-text-default); }
+.a206-native-window:focus { outline: none; }
+.a206-native-window__body { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; padding: var(--fc-space-5) var(--fc-space-6); }
+.a206-native-window__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--fc-space-2); padding: var(--fc-space-3) var(--fc-space-6); background: var(--fc-color-bg-subtle); border-block-start: var(--fc-border-width-thin) solid var(--fc-color-border-subtle); }
+
 @media (forced-colors: active) { .a206-compose-surface { border-color: ButtonText; } .a206-joshua-item--active { border-color: Highlight; } }

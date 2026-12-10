@@ -304,7 +304,7 @@ pub(crate) fn AgentDialog(
     let route_options = with_missing(&teammates, &routes(), listed);
     let reviewer_options = with_missing(&teammates, &reviewers(), listed);
 
-    rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |_| if !busy() { onclose.call(()) }, size: DialogSize::Xl, scrollable: true,
         title: rsx! { if creating { "New agent" } else { "Edit {kept.name}" } },
         footer: rsx! {
             Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| onclose.call(()), "Cancel" }
