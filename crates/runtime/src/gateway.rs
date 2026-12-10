@@ -1282,6 +1282,7 @@ impl Gateway {
         attachments: Vec<a206_core::TextAttachment>,
         images: Vec<a206_core::ImageAttachment>,
         work_item: Option<Id>,
+        ticket: Option<(Id, &str)>,
     ) -> Result<Reply> {
         check(
             images.len() <= MAX_IMAGES,
@@ -1339,6 +1340,18 @@ impl Gateway {
                         + run::NEXT_ROUND,
                 GatewayError::HistoryFull,
             )?;
+            // A ticket's brief is admitted only while the ticket is still
+            // Active for its agent in this conversation, checked under the
+            // lock a move away from Active is written under.
+            if let Some((ticket, agent)) = ticket {
+                let ticket = tickets::stored(&store, ticket)?.ticket;
+                check(
+                    ticket.status == a206_core::tickets::TicketStatus::Active
+                        && ticket.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                        && ticket.conversations.get(agent) == Some(&id),
+                    GatewayError::Conflict("the ticket moved before its run began"),
+                )?;
+            }
             // Images never sent are removed under this lock, so one
             // still present now stays once the message refers to it.
             if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
@@ -1971,7 +1984,10 @@ impl Gateway {
                 text,
                 attachments,
                 images,
-            } => self.send(thread, text, attachments, images, None).await,
+            } => {
+                self.send(thread, text, attachments, images, None, None)
+                    .await
+            }
             Command::SearchMessages { query, limit } => {
                 let store = self.store.lock().map_err(poisoned("store"))?;
                 Ok(Reply::Messages(a206_core::search::search(

@@ -337,7 +337,9 @@ impl Gateway {
                 .and_then(|id| store.state.goals.iter().find(|goal| goal.id == id));
             item.prompt(goal)
         };
-        let reply = self.send(thread.id, text, vec![], vec![], Some(id)).await?;
+        let reply = self
+            .send(thread.id, text, vec![], vec![], Some(id), None)
+            .await?;
         if let Reply::Thread(result) = &reply {
             let mut store = self.lock()?;
             let item = store

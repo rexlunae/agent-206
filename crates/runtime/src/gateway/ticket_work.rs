@@ -305,28 +305,22 @@ impl Gateway {
                 ticket: start.ticket,
                 runs: gateway.ticket_runs.clone(),
             };
-            // Moved by the user since it started: nothing to send.
-            match gateway.still_started(&start) {
-                Ok(true) => {
-                    let sent = gateway
-                        .send(
-                            start.conversation,
-                            start.brief.clone(),
-                            vec![],
-                            vec![],
-                            None,
-                        )
-                        .await;
-                    if let Err(error) = sent
-                        && let Err(error) = gateway.run_not_started(&start, &error)
-                    {
-                        crate::error::handle("ticket_run", &error);
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    crate::error::handle("ticket_run", &error);
-                }
+            // Admitted only while the ticket is still Active in this
+            // conversation, checked as the run is admitted.
+            let sent = gateway
+                .send(
+                    start.conversation,
+                    start.brief.clone(),
+                    vec![],
+                    vec![],
+                    None,
+                    Some((start.ticket, &start.agent)),
+                )
+                .await;
+            if let Err(error) = sent
+                && let Err(error) = gateway.run_not_started(&start, &error)
+            {
+                crate::error::handle("ticket_run", &error);
             }
             drop(live);
             // Its slot may be free now, or the ticket back with the user.
@@ -341,16 +335,6 @@ impl Gateway {
             .lock()
             .map_err(super::poisoned("ticket runs"))?
             .contains(&ticket))
-    }
-
-    /// The started ticket is still Active, its agent's, in this
-    /// conversation.
-    fn still_started(&self, start: &Start) -> Result<bool> {
-        let store = self.lock()?;
-        let ticket = stored(&store, start.ticket)?.ticket;
-        Ok(ticket.status == TicketStatus::Active
-            && ticket.assignee == Party::Agent(start.agent.clone())
-            && ticket.conversations.get(&start.agent) == Some(&start.conversation))
     }
 
     /// The brief was refused before a run began: the user decides, unless
@@ -391,12 +375,14 @@ impl Gateway {
         }
     }
 
-    /// Send to the user every Active ticket whose agent's conversation for
-    /// it holds a failed run. A recorded failure moves the ticket to the
-    /// user, so such a failure went unrecorded: the restart that marked an
-    /// interrupted run failed, or a failed settlement. Read from what is
-    /// saved, so a restart part way through finds the rest again. Run only
-    /// before the supervisor starts anything, so no start is under way.
+    /// Settle Active agent tickets that no run works and whose last
+    /// activation's outcome was never recorded, as when the gateway stopped
+    /// part way. One whose brief was never sent, its conversation holding
+    /// no message since the ticket last became Active, goes back to Ready
+    /// and starts again. One whose run since then failed goes to the user
+    /// with the report: a recorded failure would already have moved it.
+    /// Read from what is saved, so a restart part way through finds the
+    /// rest again. Run only before the supervisor starts anything.
     fn settle_unrecorded_failures(&self) -> Result<()> {
         let mut store = self.lock()?;
         let mut changed = false;
@@ -405,22 +391,52 @@ impl Gateway {
             let Party::Agent(agent) = &ticket.assignee else {
                 continue;
             };
-            let failed = ticket
+            let Some(thread) = ticket
                 .conversations
                 .get(agent)
                 .and_then(|c| store.thread(*c).ok())
-                .filter(|t| t.state == RunState::Failed)
-                .map(|t| {
-                    t.error
-                        .as_ref()
-                        .map_or_else(|| "no report".to_owned(), |e| e.message.clone())
-                });
-            let Some(report) = failed else {
+            else {
                 continue;
             };
-            let text = format!("The last run on this ticket failed: {report}");
-            ask_user(&mut store, ticket, number, text)?;
-            changed = true;
+            if thread.state == RunState::Running {
+                continue;
+            }
+            let activated = store
+                .whole_ticket_history(id)?
+                .iter()
+                .rev()
+                .find(|e| {
+                    matches!(
+                        e.event,
+                        TicketEvent::Status {
+                            to: TicketStatus::Active,
+                            ..
+                        }
+                    )
+                })
+                .map_or(0, |e| e.at);
+            let sent = thread
+                .messages
+                .iter()
+                .any(|m| m.role == a206_core::Role::User && m.at >= activated);
+            if !sent {
+                let at = now();
+                let mut next = ticket;
+                let mut events = vec![TicketEvent::Comment(
+                    "The gateway stopped before the run began; it starts again.".to_owned(),
+                )];
+                set_status(&mut next, TicketStatus::Ready, None, None, at, &mut events);
+                write(&mut store, next, number, events)?;
+                changed = true;
+            } else if thread.state == RunState::Failed {
+                let report = thread
+                    .error
+                    .as_ref()
+                    .map_or_else(|| "no report".to_owned(), |e| e.message.clone());
+                let text = format!("The last run on this ticket failed: {report}");
+                ask_user(&mut store, ticket, number, text)?;
+                changed = true;
+            }
         }
         if changed {
             self.tickets_changed();
@@ -830,6 +846,38 @@ mod tests {
             next.conversations.insert(agent.clone(), conversation);
             write(&mut store, next, number, events).unwrap();
         }
+        let status = |gateway: &Gateway| stored(&gateway.lock().unwrap(), id).unwrap().ticket;
+        // Stopped before its brief was sent: it starts again.
+        gateway.settle_unrecorded_failures().unwrap();
+        let ticket = status(&gateway);
+        assert_eq!(ticket.status, TicketStatus::Ready);
+        // Started again, and its brief sent.
+        {
+            let mut store = gateway.lock().unwrap();
+            let StoredTicket { ticket, number } = stored(&store, id).unwrap();
+            let mut next = ticket;
+            let mut events = vec![];
+            set_status(
+                &mut next,
+                TicketStatus::Active,
+                None,
+                None,
+                now(),
+                &mut events,
+            );
+            write(&mut store, next, number, events).unwrap();
+            store
+                .thread_mut(conversation)
+                .unwrap()
+                .messages
+                .push(a206_core::Message::new(
+                    a206_core::Role::User,
+                    nonce(),
+                    now(),
+                    Default::default(),
+                ));
+            store.persist(None).unwrap();
+        }
         // A ticket Active after a run that ended without changing it keeps
         // its slot: only a failed run is settled.
         let complete = |state: RunState| {
@@ -839,15 +887,11 @@ mod tests {
         };
         complete(RunState::Complete);
         gateway.settle_unrecorded_failures().unwrap();
-        assert_eq!(
-            stored(&gateway.lock().unwrap(), id).unwrap().ticket.status,
-            TicketStatus::Active
-        );
+        assert_eq!(status(&gateway).status, TicketStatus::Active);
         complete(RunState::Failed);
 
         gateway.settle_unrecorded_failures().unwrap();
-        let store = gateway.lock().unwrap();
-        let ticket = stored(&store, id).unwrap().ticket;
+        let ticket = status(&gateway);
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
         assert_eq!(ticket.assignee, Party::User);
