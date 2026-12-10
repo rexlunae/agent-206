@@ -152,13 +152,22 @@ mod imp {
         });
     }
 
-    #[derive(Clone, Debug, PartialEq, Routable)]
-    enum SecondaryRoute {
-        #[route("/")]
-        Root {},
-        #[route("/:..segments")]
-        Fallback { segments: Vec<String> },
+    // Rust 1.100 reports code the `Routable` derive generates for this
+    // enum as unreachable. The derive is upstream, so the lint is allowed
+    // in this one module, which holds only the derived enum.
+    mod secondary_route {
+        #![allow(unreachable_code)]
+        use super::*;
+
+        #[derive(Clone, Debug, PartialEq, Routable)]
+        pub(super) enum SecondaryRoute {
+            #[route("/")]
+            Root {},
+            #[route("/:..segments")]
+            Fallback { segments: Vec<String> },
+        }
     }
+    use secondary_route::SecondaryRoute;
 
     #[component]
     fn Root() -> Element {
