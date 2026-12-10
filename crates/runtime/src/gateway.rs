@@ -183,6 +183,10 @@ pub enum GatewayError {
     /// Policy or the thread's grants forbid the command.
     #[error("{0}")]
     Denied(&'static str),
+    /// The conversation's agent cannot converse now: deleted, disabled or
+    /// no longer staffed on its project.
+    #[error("{0}")]
+    AgentUnavailable(&'static str),
     #[error("gateway is stopping; start it again before submitting work")]
     Draining,
     #[error(
@@ -310,7 +314,7 @@ impl crate::error::Classified for GatewayError {
             | Self::Busy
             | Self::Compacting
             | Self::TicketMoved(_) => ErrorKind::Conflict,
-            Self::Denied(_) => ErrorKind::PermissionDenied,
+            Self::Denied(_) | Self::AgentUnavailable(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
             | Self::WriteSettings(_)
@@ -2138,7 +2142,7 @@ impl Gateway {
         attachments: Vec<a206_core::TextAttachment>,
         images: Vec<a206_core::ImageAttachment>,
         work_item: Option<Id>,
-        ticket: Option<(Id, &str)>,
+        ticket: Option<ticket_work::TicketTurn<'_>>,
     ) -> Result<Reply> {
         check(
             images.len() <= MAX_IMAGES,
@@ -2199,12 +2203,13 @@ impl Gateway {
             // A ticket's brief is admitted only while the ticket is still
             // Active for its agent in this conversation, checked under the
             // lock a move away from Active is written under.
-            if let Some((ticket, agent)) = ticket {
-                let ticket = tickets::stored(&store, ticket)?.ticket;
+            if let Some(turn) = &ticket {
+                let agent = turn.agent;
+                let current = tickets::stored(&store, turn.ticket)?.ticket;
                 check(
-                    ticket.status == a206_core::tickets::TicketStatus::Active
-                        && ticket.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
-                        && ticket.conversations.get(agent) == Some(&id),
+                    current.status == a206_core::tickets::TicketStatus::Active
+                        && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                        && current.conversations.get(agent) == Some(&id),
                     GatewayError::TicketMoved("the ticket moved before its run began"),
                 )?;
                 // Refused early too once a shutdown began; checked again
@@ -2217,7 +2222,14 @@ impl Gateway {
                         .shutting_down,
                     GatewayError::Draining,
                 )?;
+                // News is sent once: if it was steered into a run that
+                // began meanwhile, this message is not sent again.
+                check(
+                    store.wakes_pending(&turn.news)?,
+                    GatewayError::TicketMoved("the ticket's news was already sent"),
+                )?;
             }
+            let sent = ticket.as_ref().map_or(&[][..], |turn| &turn.news[..]);
             // Images never sent are removed under this lock, so one
             // still present now stays once the message refers to it.
             if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
@@ -2374,7 +2386,7 @@ impl Gateway {
                         .ok_or(GatewayError::NotFound("work item not found"))?
                         .brief_admitted = true;
                 }
-                store.persist(Some(EventKind::ThreadChanged { id }))?;
+                store.persist_sending(Some(EventKind::ThreadChanged { id }), sent)?;
                 Ok(())
             })();
             if let Err(error) = admitted {

@@ -28,7 +28,7 @@ pub(super) fn check_staffed(
         if let Some(agent) = &t.agent {
             check(
                 !agent.deleted,
-                GatewayError::Denied("this conversation's agent was deleted"),
+                GatewayError::AgentUnavailable("this conversation's agent was deleted"),
             )?;
             check(
                 t.project.is_some_and(|project| {
@@ -37,14 +37,14 @@ pub(super) fn check_staffed(
                         .iter()
                         .any(|s| s.project == project && s.agent == agent.id)
                 }),
-                GatewayError::Denied(
+                GatewayError::AgentUnavailable(
                     "this agent is no longer staffed on the conversation's project",
                 ),
             )?;
             let definition: Agent = crate::agents::find(agents, &agent.id)?;
             check(
                 !definition.definition.disabled,
-                GatewayError::Denied("this conversation's agent is disabled"),
+                GatewayError::AgentUnavailable("this conversation's agent is disabled"),
             )?;
         }
         depth += 1;
