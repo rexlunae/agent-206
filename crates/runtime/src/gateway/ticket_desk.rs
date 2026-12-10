@@ -151,6 +151,7 @@ impl TicketDesk {
                 links: ticket.links,
                 backlog: false,
             },
+            current,
         )?;
         // Its owner may start it now.
         self.base.tickets_changed();

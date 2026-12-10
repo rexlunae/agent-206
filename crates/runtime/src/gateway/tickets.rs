@@ -182,14 +182,21 @@ impl Gateway {
     }
 
     pub(super) fn open_ticket(&self, draft: TicketDraft) -> Result<TicketView> {
-        self.open_ticket_as(&Changer::User, draft)
+        self.open_ticket_as(&Changer::User, draft, None)
     }
 
     /// Open a ticket as `by`. An agent opens one only in the project of
     /// the conversation it works in, for an owner its routes allow
     /// (AGT-050), within the open tickets it may have opened and those
     /// its run may open (TKT-061); it is the ticket's requester.
-    pub(super) fn open_ticket_as(&self, by: &Changer, draft: TicketDraft) -> Result<TicketView> {
+    /// `asking` is the ticket the agent opening it works, told when this
+    /// one closes (TKT-054).
+    pub(super) fn open_ticket_as(
+        &self,
+        by: &Changer,
+        draft: TicketDraft,
+        asking: Option<Id>,
+    ) -> Result<TicketView> {
         validate_text("title", &draft.title, MAX_TITLE, true)?;
         validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
         validate_links(&draft.links)?;
@@ -342,6 +349,7 @@ impl Gateway {
             number,
             new: true,
             closure: None,
+            asked_from: asking,
         };
         store.persist_tickets(std::slice::from_ref(&write))?;
         // Counted under the state lock it was checked under.
@@ -816,6 +824,7 @@ impl Gateway {
             number,
             new: false,
             closure,
+            asked_from: None,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
         // to Ready when it closes, and Ready tickets that depend on it wait
@@ -863,6 +872,18 @@ impl Gateway {
                 }
                 let held = stored(&store, t.id)?.ticket;
                 wakes.extend(super::ticket_work::wake_with(&held, &by, vec![line]));
+            }
+            // The agent that asked for it is told on the ticket it asked
+            // from, unless it already heard as its parent or dependent
+            // (TKT-054).
+            if let Requester::Agent(requester) = &next.requester
+                && let Some(asking) = store.ticket_asking(next.id)?
+                && asking.assignee == Party::Agent(requester.clone())
+                && next.parent != Some(asking.id)
+                && !asking.depends_on.contains(&next.id)
+            {
+                let line = format!("ticket {}, which you asked for, {closed}", next.key);
+                wakes.extend(super::ticket_work::wake_with(&asking, &by, vec![line]));
             }
         }
         store.persist_tickets_waking(&writes, &wakes)?;
@@ -1527,6 +1548,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             number: stored.number,
             new: false,
             closure: None,
+            asked_from: None,
         });
     }
     Ok(writes)

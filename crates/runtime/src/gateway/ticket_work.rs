@@ -309,6 +309,7 @@ impl Gateway {
                 number,
                 new: false,
                 closure: None,
+                asked_from: None,
             }],
             &[],
         )?;
@@ -405,6 +406,7 @@ impl Gateway {
                 number,
                 new: false,
                 closure: None,
+                asked_from: None,
             },
             sent,
         )?;
@@ -1050,6 +1052,7 @@ fn write(store: &mut Store, mut next: Ticket, number: u64, events: Vec<TicketEve
         number,
         new: false,
         closure: None,
+        asked_from: None,
     }])?;
     Ok(())
 }
