@@ -46,7 +46,7 @@ mod steering;
 mod ticket_work;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
-pub use ticket_desk::{DeskEdit, DeskQuery, TicketDesk};
+pub use ticket_desk::{DeskEdit, DeskQuery, READ_BUDGET, TicketDesk};
 mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};

@@ -87,7 +87,10 @@ impl TicketHost {
             parameters,
             capabilities: BTreeSet::new(),
             permission: ToolPermission::Allow,
-            whole_output: true,
+            // Reads are bounded by the gateway and read best cut short in
+            // a nearly full conversation; a change's short answer is
+            // useful only whole.
+            whole_output: name != LIST && name != GET,
             // Allowed by default (docs/spec/tickets.md): a call changes only
             // the project's tickets, as far as the agent's place on each
             // allows, and the user may still set it to Ask or Deny.
@@ -119,10 +122,13 @@ impl TicketHost {
             ),
             spec(
                 GET,
-                "Read one ticket of this conversation's project: brief, acceptance criteria with evidence, links, its children by status, its revision and recent history.",
+                "Read one ticket of this conversation's project: its revision, status and holders, brief, acceptance criteria with evidence, links, its children by status and its history, newest first. Very long criteria and links are cut; older history is read in pages.",
                 json!({
                     "type": "object",
-                    "properties": {"ticket": ticket},
+                    "properties": {
+                        "ticket": ticket,
+                        "history_before": {"type": "integer", "minimum": 1, "description": "Show only history entries numbered below this, as a long ticket's read says."}
+                    },
                     "required": ["ticket"],
                     "additionalProperties": false
                 }),
@@ -142,7 +148,7 @@ impl TicketHost {
             ),
             spec(
                 UPDATE,
-                "Change a ticket's title, brief, priority or links, or add acceptance criteria. Only its owner or requester may. Fields left out stay as they are; `links` replaces the whole list.",
+                "Change a ticket's title, brief, priority or links, and add acceptance criteria, as one change: all of it is made or none. Only its owner or requester may. Fields left out stay as they are; `links` replaces the whole list.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -183,7 +189,7 @@ impl TicketHost {
             ),
             spec(
                 WAIT,
-                "Move the ticket you are working on to Waiting: on the user (who then holds it, with your question as `reason`), on other tickets of the project (it returns to Ready when they close), or on something outside (described in `reason`).",
+                "Move the ticket you are working on to Waiting: on the user (who then holds it; `reason` is your question for them), on other tickets of the project (it returns to Ready when they close), or on something outside (described in `reason`).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -199,7 +205,7 @@ impl TicketHost {
             ),
             spec(
                 CLOSE,
-                "Close a ticket: `done` once every acceptance criterion is checked (only its owner, while working it), or `cancelled` with a reason (its owner or requester).",
+                "Close a ticket: `done` once every acceptance criterion is checked (only its owner: a task while working it, a goal whenever it is open), or `cancelled` with a reason (its owner or requester).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -220,7 +226,7 @@ impl TicketHost {
             LIST => &[
                 "statuses", "assignee", "owner", "parent", "text", "before", "limit",
             ],
-            GET => &["ticket"],
+            GET => &["ticket", "history_before"],
             COMMENT => &["ticket", "text"],
             UPDATE => &[
                 "ticket",
@@ -250,24 +256,26 @@ impl TicketHost {
         match request.name.as_str() {
             LIST => {
                 let query = list_query(args, agent)?;
-                let page = desk.list(at, agent, query).map_err(report)?;
-                Ok(json!(page))
+                Ok(Value::String(desk.list(at, agent, query).map_err(report)?))
             }
             GET => {
-                let view = desk.get(at, agent, text(args, "ticket")?).map_err(report)?;
-                Ok(json!(view))
+                let before = whole(args, "history_before")?;
+                let read = desk
+                    .read(at, agent, text(args, "ticket")?, before)
+                    .map_err(report)?;
+                Ok(Value::String(read))
             }
             COMMENT => {
                 let change = TicketChange::Comment(text(args, "text")?.to_owned());
                 let view = desk
-                    .change(at, agent, text(args, "ticket")?, None, change)
+                    .change(at, agent, text(args, "ticket")?, None, vec![change], None)
                     .await
                     .map_err(report)?;
                 Ok(changed(&view))
             }
             UPDATE => {
                 let ticket = text(args, "ticket")?;
-                let mut revision = revision(args)?;
+                let revision = revision(args)?;
                 let edit = desk_edit(args)?;
                 let criteria = match args.get("add_criteria").filter(|v| !v.is_null()) {
                     None => vec![],
@@ -278,32 +286,11 @@ impl TicketHost {
                 if edit == DeskEdit::default() && criteria.is_empty() {
                     return Err(fail(TicketToolError::Empty));
                 }
-                let mut view = None;
-                if edit != DeskEdit::default() {
-                    let edited = desk
-                        .edit(at, agent, ticket, revision, edit)
-                        .await
-                        .map_err(report)?;
-                    revision = edited.ticket.revision;
-                    view = Some(edited);
-                }
-                // Each criterion is its own change, applied in order on the
-                // revision the last one made.
-                for criterion in criteria {
-                    let added = desk
-                        .change(
-                            at,
-                            agent,
-                            ticket,
-                            Some(revision),
-                            TicketChange::AddCriterion(criterion),
-                        )
-                        .await
-                        .map_err(report)?;
-                    revision = added.ticket.revision;
-                    view = Some(added);
-                }
-                Ok(view.as_ref().map_or(Value::Null, changed))
+                let view = desk
+                    .edit(at, agent, ticket, revision, edit, criteria)
+                    .await
+                    .map_err(report)?;
+                Ok(changed(&view))
             }
             CHECK => {
                 let criterion = whole(args, "criterion")?
@@ -319,7 +306,8 @@ impl TicketHost {
                         agent,
                         text(args, "ticket")?,
                         Some(revision(args)?),
-                        change,
+                        vec![change],
+                        None,
                     )
                     .await
                     .map_err(report)?;
@@ -348,35 +336,27 @@ impl TicketHost {
                     }
                     _ => return Err(fail(TicketToolError::Type("on"))),
                 };
-                let revision = revision(args)?;
-                // A question for the user is told in the history, where the
-                // user reads it, before the ticket goes to them.
-                let question = match (&on, args.get("reason").and_then(Value::as_str)) {
-                    (WaitingOn::User, Some(reason)) => Some(reason.to_owned()),
+                // The question goes with the handoff, so the user sees what
+                // is asked of them where the ticket came to them.
+                let note = match on {
+                    WaitingOn::User => Some(
+                        args.get("reason")
+                            .filter(|v| !v.is_null())
+                            .ok_or_else(|| fail(TicketToolError::Needs("on: user", "reason")))?
+                            .as_str()
+                            .ok_or_else(|| fail(TicketToolError::Type("reason")))?
+                            .to_owned(),
+                    ),
                     _ => None,
                 };
-                let mut revision = revision;
-                if let Some(question) = question {
-                    revision = desk
-                        .change(
-                            at,
-                            agent,
-                            ticket,
-                            Some(revision),
-                            TicketChange::Comment(question),
-                        )
-                        .await
-                        .map_err(report)?
-                        .ticket
-                        .revision;
-                }
                 let view = desk
                     .change(
                         at,
                         agent,
                         ticket,
-                        Some(revision),
-                        TicketChange::Status(StatusChange::Wait(on)),
+                        Some(revision(args)?),
+                        vec![TicketChange::Status(StatusChange::Wait(on))],
+                        note,
                     )
                     .await
                     .map_err(report)?;
@@ -402,7 +382,8 @@ impl TicketHost {
                         agent,
                         text(args, "ticket")?,
                         Some(revision(args)?),
-                        TicketChange::Status(status),
+                        vec![TicketChange::Status(status)],
+                        None,
                     )
                     .await
                     .map_err(report)?;
@@ -694,6 +675,7 @@ mod tests {
         assert_eq!(specs.len(), 7);
         for spec in specs {
             assert!(spec.capabilities.is_empty(), "{}", spec.name);
+            assert_eq!(spec.whole_output, spec.name != LIST && spec.name != GET);
             assert!(!spec.side_effects, "{}", spec.name);
             assert!(serde_json::to_vec(&spec.parameters).unwrap().len() < 4096);
         }

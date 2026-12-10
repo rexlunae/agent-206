@@ -786,8 +786,38 @@ async fn an_agent_works_its_ticket_through_the_ticket_tools() {
         "a refused comment was written"
     );
 
-    // Done waits for every criterion's evidence (TKT-041).
+    // An update is made whole or not at all: a criterion it cannot add
+    // leaves its other changes unmade too.
     let revision = desk.get(mine.id).await.ticket.revision;
+    let update = Call::new(
+        "ticket_update",
+        serde_json::json!({
+            "ticket": mine.key,
+            "revision": revision,
+            "priority": "urgent",
+            "add_criteria": [nonce(), " "],
+        }),
+    );
+    // Waiting on the user needs the question for them.
+    let mute = Call::new(
+        "ticket_wait",
+        serde_json::json!({"ticket": mine.key, "revision": revision, "on": "user"}),
+    );
+    opened
+        .respond(calls_response(api, &[update.clone(), mute.clone()], ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let refused = result_for(api, &opened.body, &update.id).unwrap();
+    assert!(refused.contains("criterion"), "{refused}");
+    let refused = result_for(api, &opened.body, &mute.id).unwrap();
+    assert!(refused.contains("reason"), "{refused}");
+    let now = desk.get(mine.id).await.ticket;
+    assert_eq!(now.revision, revision);
+    assert_eq!(now.priority, TicketPriority::Normal);
+    assert_eq!(now.acceptance.len(), 1);
+    assert_eq!(now.status, TicketStatus::Active);
+
+    // Done waits for every criterion's evidence (TKT-041).
     let done = |revision: u64| {
         Call::new(
             "ticket_close",
@@ -848,4 +878,163 @@ async fn an_agent_works_its_ticket_through_the_ticket_tools() {
             .any(|e| e.by == Actor::Gateway && matches!(e.event, TicketEvent::Comment(_))),
         "the gateway recorded an outcome"
     );
+}
+
+/// An agent moving its Active ticket from another conversation of its own
+/// stops the run working it there, and a question for the user goes with
+/// the handoff to them.
+#[tokio::test]
+async fn a_ticket_moved_from_another_conversation_stops_its_run() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    // The ticket's run is under way, waiting on its model.
+    let held = next_request(&mut requests).await;
+
+    let Reply::Thread(other) = request(
+        &desk.gateway,
+        Command::StartAgentConversation {
+            project: desk.project,
+            agent: desk.agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let elsewhere = send(&desk.gateway, other.id);
+    let opened = next_request(&mut requests).await;
+    let question = nonce();
+    let wait = Call::new(
+        "ticket_wait",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "on": "user",
+            "reason": question,
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&wait), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let waited = result_for(api, &opened.body, &wait.id).unwrap();
+    assert!(waited.contains("\"status\":\"waiting\""), "{waited}");
+    opened.respond(text_response(api, &nonce())).await;
+    finished(elsewhere).await;
+
+    // The ticket's own run was stopped.
+    ended(run).await;
+    drop(held);
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let conversation = desk.get(ticket.id).await.ticket.conversations[&desk.agent];
+    let worked = snapshot
+        .threads
+        .iter()
+        .find(|t| t.id == conversation)
+        .unwrap();
+    assert_eq!(worked.state, RunState::Cancelled);
+
+    let now = desk.get(ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Waiting);
+    assert_eq!(now.ticket.assignee, Party::User);
+    assert!(now.recent.iter().any(|e| matches!(
+        &e.event,
+        TicketEvent::Held { to: Party::User, note: Some(note), .. } if *note == question
+    )));
+}
+
+/// A ticket at its largest is still read, in parts: criteria and evidence
+/// cut to fit, history paged (TKT-060 tools stay usable at the limits).
+#[tokio::test]
+async fn the_largest_ticket_is_read_in_parts() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.brief = "b".repeat(tickets::MAX_BRIEF);
+    draft.acceptance = (0..tickets::MAX_CRITERIA)
+        .map(|_| format!("{} {}", nonce(), "c".repeat(tickets::MAX_CRITERION - 40)))
+        .collect();
+    draft.backlog = true;
+    let opened = desk.ticket(draft).await.ticket;
+    for criterion in &opened.acceptance {
+        let revision = desk.get(opened.id).await.ticket.revision;
+        let reply = request(
+            &desk.gateway,
+            Command::ChangeTicket {
+                id: opened.id,
+                expected_revision: Some(revision),
+                change: TicketChange::Check {
+                    criterion: criterion.id,
+                    evidence: "e".repeat(tickets::MAX_EVIDENCE),
+                },
+            },
+        )
+        .await;
+        assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    }
+    let Reply::Thread(conversation) = request(
+        &desk.gateway,
+        Command::StartAgentConversation {
+            project: desk.project,
+            agent: desk.agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let read = desk
+        .gateway
+        .ticket_desk()
+        .read(conversation.id, &desk.agent, &opened.key, None)
+        .unwrap();
+    assert!(
+        read.len() <= a206_runtime::gateway::READ_BUDGET,
+        "{}",
+        read.len()
+    );
+    assert!(read.contains(&format!("revision: {}", opened.revision + 64)));
+    assert!(read.contains(&opened.brief), "the brief is read whole");
+    for criterion in &opened.acceptance {
+        // Each criterion is named, with the start of its text.
+        assert!(
+            read.contains(&criterion.text[..32]),
+            "{} is missing",
+            criterion.id
+        );
+    }
+    // Older history is paged.
+    let Some((_, more)) = read.split_once("history_before ") else {
+        panic!("no pointer to older history");
+    };
+    let before: u64 = more
+        .trim_end_matches(|c: char| !c.is_ascii_digit())
+        .parse()
+        .unwrap();
+    let older = desk
+        .gateway
+        .ticket_desk()
+        .read(conversation.id, &desk.agent, &opened.key, Some(before))
+        .unwrap();
+    assert!(older.contains(&format!("- #{} ", before - 1)), "{older}");
+    // Another agent's conversation reads nothing through this one.
+    let refused = desk
+        .gateway
+        .ticket_desk()
+        .read(conversation.id, &nonce(), &opened.key, None);
+    assert!(refused.is_err());
 }

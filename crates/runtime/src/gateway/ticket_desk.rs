@@ -10,11 +10,26 @@ use crate::store::Store;
 use a206_core::{
     Id,
     tickets::{
-        Party, Requester, StatusChange, Ticket, TicketChange, TicketEdit, TicketPage, TicketQuery,
-        TicketStatus, TicketView,
+        Actor, Link, Party, Requester, StatusChange, Ticket, TicketChange, TicketEdit, TicketKind,
+        TicketPage, TicketQuery, TicketStatus, TicketView, WaitingOn,
     },
 };
 use std::collections::BTreeSet;
+
+/// Most a ticket read gives the model, well under a tool result's limit,
+/// so a long ticket is read in parts rather than refused whole.
+pub const READ_BUDGET: usize = 48 * 1024;
+/// What a ticket's criteria, and its links, share of a read; each line
+/// gets an equal part, and never less than [`LINE`].
+const CRITERIA_BUDGET: usize = 16 * 1024;
+const LINKS_BUDGET: usize = 4 * 1024;
+const LINE: usize = 256;
+/// Longest history entry a read shows.
+const ENTRY: usize = 2 * 1024;
+/// Room kept for the line pointing to older history.
+const MORE: usize = 128;
+/// History entries a read shows at most.
+const HISTORY_PAGE: u32 = 64;
 
 /// How far up a helper's ancestors the agent's conversation is looked for;
 /// helpers nest far less deep than this.
@@ -59,8 +74,34 @@ pub struct DeskEdit {
 }
 
 impl TicketDesk {
-    /// A page of the tickets of the caller's project.
-    pub fn list(&self, conversation: Id, agent: &str, query: DeskQuery) -> Result<TicketPage> {
+    /// A page of the tickets of the caller's project, one line each, as the
+    /// model reads it.
+    pub fn list(&self, conversation: Id, agent: &str, query: DeskQuery) -> Result<String> {
+        let page = self.page(conversation, agent, query)?;
+        let mut out = String::new();
+        if let Some(next) = page.next {
+            out.push_str(&format!(
+                "More tickets: call ticket_list with before {next}.\n"
+            ));
+        }
+        if page.tickets.is_empty() {
+            out.push_str("No tickets match.\n");
+        }
+        for t in &page.tickets {
+            out.push_str(&format!(
+                "{} [{}, {}] {} (owner {}, assignee {})\n",
+                t.key,
+                t.status.name(),
+                t.priority.name(),
+                t.title,
+                t.owner,
+                t.assignee
+            ));
+        }
+        Ok(out)
+    }
+
+    fn page(&self, conversation: Id, agent: &str, query: DeskQuery) -> Result<TicketPage> {
         let project = {
             let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
             let store = self.base.lock()?;
@@ -83,35 +124,160 @@ impl TicketDesk {
         })
     }
 
-    /// One ticket of the caller's project, by its key or ID.
-    pub fn get(&self, conversation: Id, agent: &str, ticket: &str) -> Result<TicketView> {
+    /// One ticket of the caller's project, by its key or ID, as the model
+    /// reads it: within [`READ_BUDGET`], with long criteria and links
+    /// clipped and its history, newest first, in pages from
+    /// `history_before`.
+    pub fn read(
+        &self,
+        conversation: Id,
+        agent: &str,
+        ticket: &str,
+        history_before: Option<u64>,
+    ) -> Result<String> {
         let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
         let store = self.base.lock()?;
         let project = caller_project(&store, &agents, agent, conversation)?;
         let id = find_in(&store, project, ticket)?;
-        super::tickets::view(&store, super::tickets::stored(&store, id)?.ticket)
+        let ticket = super::tickets::stored(&store, id)?.ticket;
+        let tickets = super::tickets::project_map(&store, project)?;
+        let key = |id: &Id| {
+            tickets
+                .get(id)
+                .map_or_else(|| id.to_string(), |t| t.key.clone())
+        };
+        let mut out = format!(
+            "{} {}\nrevision: {}\nkind: {}\nstatus: {}\npriority: {}\nowner: {}\nassignee: {}\nrequester: {}\n",
+            ticket.key,
+            ticket.title,
+            ticket.revision,
+            match ticket.kind {
+                TicketKind::Task => "task",
+                TicketKind::Goal => "goal",
+            },
+            ticket.status.name(),
+            ticket.priority.name(),
+            ticket.owner,
+            ticket.assignee,
+            match &ticket.requester {
+                Requester::User => "the user".to_owned(),
+                Requester::Agent(agent) => agent.clone(),
+                Requester::Trigger(trigger) => format!("trigger {trigger}"),
+            },
+        );
+        if let Some(waiting) = &ticket.waiting {
+            out.push_str(&match waiting {
+                WaitingOn::User => "waiting on: the user\n".to_owned(),
+                WaitingOn::Outside(what) => format!("waiting on: {}\n", clip(what, LINE)),
+                WaitingOn::Tickets(ids) => format!(
+                    "waiting on: {}\n",
+                    ids.iter().map(key).collect::<Vec<_>>().join(", ")
+                ),
+            });
+        }
+        if let Some(parent) = &ticket.parent {
+            out.push_str(&format!("parent: {}\n", key(parent)));
+        }
+        if !ticket.depends_on.is_empty() {
+            let keys: Vec<_> = ticket.depends_on.iter().map(key).collect();
+            out.push_str(&format!("depends on: {}\n", keys.join(", ")));
+        }
+        let mut children: Vec<(TicketStatus, u32)> = vec![];
+        for child in store.ticket_children(id)? {
+            match children.iter_mut().find(|(s, _)| *s == child.status) {
+                Some((_, n)) => *n += 1,
+                None => children.push((child.status, 1)),
+            }
+        }
+        if !children.is_empty() {
+            let counts: Vec<_> = children
+                .iter()
+                .map(|(status, n)| format!("{} {n}", status.name()))
+                .collect();
+            out.push_str(&format!("children: {}\n", counts.join(", ")));
+        }
+        out.push_str(&format!("\n## Brief\n{}\n", ticket.brief));
+        if !ticket.acceptance.is_empty() {
+            out.push_str("\n## Acceptance\n");
+            let each = (CRITERIA_BUDGET / ticket.acceptance.len()).max(LINE);
+            for c in &ticket.acceptance {
+                let line = match &c.check {
+                    Some(check) => format!(
+                        "- [x] {}: {}\n  evidence ({}): {}\n",
+                        c.id,
+                        c.text,
+                        actor(&check.by),
+                        check.evidence
+                    ),
+                    None => format!("- [ ] {}: {}\n", c.id, c.text),
+                };
+                out.push_str(&clip_line(line, each));
+            }
+        }
+        if !ticket.links.is_empty() {
+            out.push_str("\n## Links\n");
+            let each = (LINKS_BUDGET / ticket.links.len()).max(LINE);
+            for link in &ticket.links {
+                let kind = match link {
+                    Link::WorkItem(_) => "work item",
+                    Link::PullRequest(_) => "pull request",
+                    Link::Commit(_) => "commit",
+                    Link::Url(_) => "url",
+                };
+                out.push_str(&clip_line(format!("- {kind}: {}\n", link.target()), each));
+            }
+        }
+        out.push_str("\n## History, newest first\n");
+        let page = store.ticket_history(id, history_before, HISTORY_PAGE + 1)?;
+        let mut shown = 0;
+        let mut last = None;
+        for entry in page.iter().take(HISTORY_PAGE as usize) {
+            let line = clip_line(
+                format!("- #{} {}\n", entry.seq, super::ticket_work::describe(entry)),
+                ENTRY,
+            );
+            if out.len() + line.len() + MORE > READ_BUDGET {
+                break;
+            }
+            out.push_str(&line);
+            shown += 1;
+            last = Some(entry.seq);
+        }
+        if shown < page.len()
+            && let Some(last) = last.or(history_before)
+        {
+            out.push_str(&format!(
+                "Older entries: call ticket_get with history_before {last}.\n"
+            ));
+        }
+        Ok(out)
     }
 
-    /// Make `change` to a ticket of the caller's project as the agent.
+    /// Make `changes` to a ticket of the caller's project as the agent,
+    /// all or none of them; `note` goes with a handoff to the user.
     pub async fn change(
         &self,
         conversation: Id,
         agent: &str,
         ticket: &str,
         revision: Option<u64>,
-        change: TicketChange,
+        changes: Vec<TicketChange>,
+        note: Option<String>,
     ) -> Result<TicketView> {
         let id = self.find_for(conversation, agent, ticket)?;
         let by = Changer::Agent {
             agent: agent.to_owned(),
             conversation,
         };
-        self.base.change_ticket_as(&by, id, revision, change).await
+        self.base
+            .change_ticket_as(&by, id, revision, changes, note)
+            .await
     }
 
     /// Change the title, brief, priority or links of a ticket as the agent,
-    /// keeping its other content as of `revision`. A ticket changed since
-    /// that revision is refused when the edit is written.
+    /// keeping its other content as of `revision`, and add `criteria`, all
+    /// in one change. A ticket changed since that revision is refused when
+    /// the change is written, so nothing read here is written over.
     pub async fn edit(
         &self,
         conversation: Id,
@@ -119,23 +285,28 @@ impl TicketDesk {
         ticket: &str,
         revision: u64,
         edit: DeskEdit,
+        criteria: Vec<String>,
     ) -> Result<TicketView> {
         let id = self.find_for(conversation, agent, ticket)?;
-        let current = super::tickets::stored(&*self.base.lock()?, id)?.ticket;
-        let whole = TicketEdit {
-            title: edit.title.unwrap_or(current.title),
-            brief: edit.brief.unwrap_or(current.brief),
-            priority: edit.priority.unwrap_or(current.priority),
-            parent: current.parent,
-            depends_on: current.depends_on,
-            links: edit.links.unwrap_or(current.links),
-        };
+        let mut changes = vec![];
+        if edit != DeskEdit::default() {
+            let current = super::tickets::stored(&*self.base.lock()?, id)?.ticket;
+            changes.push(TicketChange::Edit(TicketEdit {
+                title: edit.title.unwrap_or(current.title),
+                brief: edit.brief.unwrap_or(current.brief),
+                priority: edit.priority.unwrap_or(current.priority),
+                parent: current.parent,
+                depends_on: current.depends_on,
+                links: edit.links.unwrap_or(current.links),
+            }));
+        }
+        changes.extend(criteria.into_iter().map(TicketChange::AddCriterion));
         let by = Changer::Agent {
             agent: agent.to_owned(),
             conversation,
         };
         self.base
-            .change_ticket_as(&by, id, Some(revision), TicketChange::Edit(whole))
+            .change_ticket_as(&by, id, Some(revision), changes, None)
             .await
     }
 
@@ -157,6 +328,34 @@ impl TicketDesk {
     }
 }
 
+fn actor(by: &Actor) -> String {
+    match by {
+        Actor::User => "the user".to_owned(),
+        Actor::Agent(agent) => agent.clone(),
+        Actor::Gateway => "the gateway".to_owned(),
+    }
+}
+
+/// `text` cut to `max` bytes on a character boundary.
+fn clip(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A line cut to `max` bytes, marked as cut and still ending the line.
+fn clip_line(line: String, max: usize) -> String {
+    if line.len() <= max {
+        return line;
+    }
+    format!("{} [cut]\n", clip(&line, max.saturating_sub(7)))
+}
+
 /// A ticket of `project` by its key (`API-12`, any case) or ID.
 fn find_in(store: &Store, project: Id, ticket: &str) -> Result<Id> {
     const MISSING: GatewayError = GatewayError::NotFound("ticket: no such ticket in this project");
@@ -176,6 +375,19 @@ fn find_in(store: &Store, project: Id, ticket: &str) -> Result<Id> {
         .filter(|t| t.ticket.project == project)
         .map(|t| t.ticket.id)
         .ok_or(MISSING)
+}
+
+/// Whether `conversation` is `root` or a helper under it.
+pub(super) fn within(store: &Store, conversation: Id, root: Id) -> bool {
+    let mut current = Some(conversation);
+    for _ in 0..MAX_ANCESTORS {
+        match current {
+            Some(id) if id == root => return true,
+            Some(id) => current = store.thread(id).ok().and_then(|t| t.parent),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// The project whose tickets `agent` reaches from `conversation`: the
@@ -245,6 +457,11 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
             owner && assignee && ticket.status == TicketStatus::Active,
             "only the ticket's owner, while it works the ticket, moves it to Waiting",
         ),
+        // A goal is never worked by a run (TKT-014): its owner closes it
+        // whenever it is open.
+        TicketChange::Status(StatusChange::Done) if ticket.kind == TicketKind::Goal => {
+            (owner, "only the goal's owner closes it as Done")
+        }
         TicketChange::Status(StatusChange::Done) => (
             owner && assignee && ticket.status == TicketStatus::Active,
             "only the ticket's owner, while it works the ticket, closes it as Done",
@@ -265,7 +482,7 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::tickets::{TicketKind, TicketPriority, WaitingOn};
+    use a206_core::tickets::TicketPriority;
     use std::collections::BTreeMap;
 
     fn ticket(owner: &str, assignee: &str, requester: Requester, status: TicketStatus) -> Ticket {
@@ -333,6 +550,11 @@ mod tests {
         let review = ticket("coder", "reviewer", Requester::User, TicketStatus::Review);
         assert!(agent_may(&review, "coder", &done).is_err());
         assert!(agent_may(&review, "coder", &wait).is_err());
+        // A goal's owner closes it as Done though no run ever works it.
+        let mut goal = ticket("coder", "coder", Requester::User, TicketStatus::Ready);
+        goal.kind = TicketKind::Goal;
+        assert!(agent_may(&goal, "coder", &done).is_ok());
+        assert!(agent_may(&goal, "lead", &done).is_err());
         // The assignee comments.
         assert!(agent_may(&review, "reviewer", &comment).is_ok());
         // The user's own moves are never an agent's.
