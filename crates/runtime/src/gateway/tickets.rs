@@ -233,19 +233,24 @@ impl Gateway {
                         "you already have 64 open tickets you opened; wait for some to close, or cancel ones no longer needed, before opening more",
                     ),
                 )?;
-                let origin = self
+                let running = self
                     .origins
                     .lock()
                     .map_err(super::poisoned("run"))?
                     .get(&root)
                     .copied();
-                let opened = self
+                let last = self
                     .opened_in_run
                     .lock()
                     .map_err(super::poisoned("run"))?
                     .get(&root)
+                    .copied();
+                // A helper still at work after its agent's run ended counts
+                // against that run; a new run starts its own count.
+                let origin = running.or(last.map(|(of, _)| of));
+                let opened = last
                     .filter(|(of, _)| Some(*of) == origin)
-                    .map_or(0, |(_, n)| *n);
+                    .map_or(0, |(_, n)| n);
                 check(
                     opened < MAX_OPENED_PER_RUN,
                     GatewayError::Conflict(
@@ -511,6 +516,15 @@ impl Gateway {
                 return Err(GatewayError::Invalid(
                     "expected_revision: changes other than comments name the revision they read",
                 ));
+            }
+        }
+        // Refused before the project's tickets are read: no change an
+        // agent makes gives it a place on the ticket it lacked, so each is
+        // checked here against the ticket as stored, and again below
+        // against the ticket as the changes before it left it.
+        if let Some(agent) = agent {
+            for change in &changes {
+                super::ticket_desk::agent_may(&ticket, agent, change)?;
             }
         }
         let at = now();
@@ -858,14 +872,20 @@ impl Gateway {
         if next.status != TicketStatus::Active
             && moved
             && let Some(conversation) = working
-            && !matches!(changer, Changer::Agent { conversation: from, .. }
-                if super::ticket_desk::within(&store, *from, conversation))
         {
-            match super::delegation::cancel_locked(self, &store, conversation) {
-                Ok(_) | Err(GatewayError::NotFound(_)) => {}
-                // The change is saved; the run ends on its own.
-                Err(error) => {
-                    crate::error::handle("ticket_run_cancel", &error);
+            if matches!(changer, Changer::Agent { conversation: from, .. }
+                if super::ticket_desk::within(&store, *from, conversation))
+            {
+                // Whether the gateway started it or the user did, the run
+                // that moved it goes on until a move from elsewhere.
+                self.ticket_moved_by_run(id, conversation)?;
+            } else {
+                match super::delegation::cancel_locked(self, &store, conversation) {
+                    Ok(_) | Err(GatewayError::NotFound(_)) => {}
+                    // The change is saved; the run ends on its own.
+                    Err(error) => {
+                        crate::error::handle("ticket_run_cancel", &error);
+                    }
                 }
             }
         }
@@ -1111,12 +1131,16 @@ fn loop_note(from: &Party, to: &Party, earlier: &[String]) -> String {
     let mut note = format!(
         "This ticket was handed off or returned {MAX_HANDOFFS} times without you, so the next handoff, from {from} to {to}, comes to you instead: say who should take it. The latest handoffs, newest first:"
     );
+    // Every handoff is listed, each cut to an equal share of the room
+    // left, so one long note never hides the others.
+    let each = MAX_REASON.saturating_sub(note.len()) / earlier.len().max(1);
     for line in earlier {
         let line = format!("\n- {line}");
-        if note.len() + line.len() > MAX_REASON {
-            break;
+        let mut end = line.len().min(each);
+        while !line.is_char_boundary(end) {
+            end -= 1;
         }
-        note.push_str(&line);
+        note.push_str(&line[..end]);
     }
     note
 }

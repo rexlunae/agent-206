@@ -1637,7 +1637,10 @@ async fn an_agent_passes_work_only_along_its_routes() {
     assert_eq!(created.requester, tickets::Requester::Agent(lead.clone()));
     assert_eq!(created.owner, Party::Agent(desk.agent.clone()));
 
-    // The new owner starts the ticket handed to it with the note.
+    // The new owner starts the ticket handed to it with the note, though
+    // later history fills the brief's room for it.
+    desk.comment(ticket.id, &"c".repeat(tickets::MAX_COMMENT))
+        .await;
     let started = desk.work().await;
     assert_eq!(started.len(), 2);
     let mut briefs = vec![];
@@ -1685,7 +1688,12 @@ async fn work_passed_in_a_loop_goes_to_the_user() {
         .ticket;
     let mut notes = vec![];
     for n in 0..tickets::MAX_HANDOFFS {
-        let note = nonce();
+        // The latest is as long as a note may be.
+        let note = if n + 1 == tickets::MAX_HANDOFFS {
+            format!("{}{}", nonce(), "n".repeat(tickets::MAX_REASON - 32))
+        } else {
+            nonce()
+        };
         let view = if n % 2 == 0 {
             desk.hand_off(at_lead, &lead, opened.id, &desk.agent, &note)
                 .await
@@ -1722,7 +1730,15 @@ async fn work_passed_in_a_loop_goes_to_the_user() {
         })
         .unwrap();
     assert!(asked.contains("16 times"), "{asked}");
-    assert!(asked.contains(notes.last().unwrap()), "{asked}");
+    // Every handoff is listed, the long one cut short.
+    assert_eq!(
+        asked.matches("\n- ").count(),
+        tickets::MAX_HANDOFFS,
+        "{asked}"
+    );
+    assert!(asked.len() <= tickets::MAX_REASON, "{}", asked.len());
+    assert!(asked.contains(&notes[0]), "{asked}");
+    assert!(asked.contains(&notes.last().unwrap()[..32]), "{asked}");
 
     // The user answers by giving it back to its owner; it may be handed
     // on again.
@@ -1816,7 +1832,108 @@ async fn an_agent_opens_a_bounded_number_of_tickets() {
     let refused = result_for(api, &third.body, &over.id).unwrap();
     assert!(refused.contains("at most 32"), "{refused}");
     third.respond(text_response(api, &nonce())).await;
+    let conversation = run.conversation;
     ended(run).await;
+    // Work its run left going, such as a helper, still counts against it.
+    let late = tickets_desk
+        .create(conversation, &runner, None, draft())
+        .unwrap_err()
+        .to_string();
+    assert!(late.contains("at most 32"), "{late}");
+
+    // An agent with open tickets it opened is not deleted, so a later
+    // agent with its ID never becomes their requester.
+    desk.status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    let unstaffed = request(
+        &desk.gateway,
+        Command::RemoveStaffing {
+            expected: {
+                let mut record = staffing(&runner, desk.project);
+                record.budget.tool_calls = 64;
+                record
+            },
+        },
+    )
+    .await;
+    assert_eq!(unstaffed, Reply::Ok);
+    let Reply::Agent(found) = request(&desk.gateway, Command::Agent { id: runner.clone() }).await
+    else {
+        panic!("no agent");
+    };
+    let deleted = request(
+        &desk.gateway,
+        Command::DeleteAgent {
+            id: runner.clone(),
+            expected_digest: found.digest.clone(),
+        },
+    )
+    .await;
+    assert!(
+        format!("{deleted:?}").contains("open tickets the agent opened"),
+        "{deleted:?}"
+    );
+}
+
+/// A run the user started in a ticket's conversation that moved the ticket
+/// goes on, but stops when the ticket is then moved from elsewhere, as a
+/// run the gateway started does.
+#[tokio::test]
+async fn a_user_started_run_that_moved_its_ticket_stops_when_it_moves_again() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let run = desk.work().await.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    assert_eq!(
+        desk.get(ticket.id).await.ticket.status,
+        TicketStatus::Active
+    );
+
+    // The user asks in the conversation; that run moves the ticket and
+    // goes on.
+    let asked = send(&desk.gateway, conversation);
+    let opened = next_request(&mut requests).await;
+    let wait = Call::new(
+        "ticket_wait",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "on": "outside",
+            "reason": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&wait), ""))
+        .await;
+    let held = next_request(&mut requests).await;
+    let waited = result_for(api, &held.body, &wait.id).unwrap();
+    assert!(waited.contains("\"status\":\"waiting\""), "{waited}");
+
+    desk.status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    finished(asked).await;
+    drop(held);
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let worked = snapshot
+        .threads
+        .iter()
+        .find(|t| t.id == conversation)
+        .unwrap();
+    assert_eq!(worked.state, RunState::Cancelled);
 }
 
 /// Sent for review, a ticket goes to its owner's reviewer, who is started

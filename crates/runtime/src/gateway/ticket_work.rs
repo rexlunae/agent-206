@@ -635,18 +635,55 @@ impl Gateway {
     /// The conversation of the ticket's own run, while that very run is
     /// still under way there: not a later run in the same conversation.
     pub(super) fn ticket_run_running(&self, ticket: Id) -> Result<Option<Id>> {
-        let run = self
+        let started = self
             .ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
             .get(&ticket)
             .copied()
             .flatten();
-        let Some(run) = run else {
-            return Ok(None);
-        };
+        let moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get(&ticket)
+            .copied();
         let origins = self.origins.lock().map_err(super::poisoned("run"))?;
-        Ok((origins.get(&run.conversation) == Some(&run.origin)).then_some(run.conversation))
+        Ok([started, moved]
+            .into_iter()
+            .flatten()
+            .find(|run| origins.get(&run.conversation) == Some(&run.origin))
+            .map(|run| run.conversation))
+    }
+
+    /// Remember that the run now under way in `conversation` moved
+    /// `ticket` and went on, so a later move from elsewhere stops it.
+    pub(super) fn ticket_moved_by_run(&self, ticket: Id, conversation: Id) -> Result<()> {
+        let origin = self
+            .origins
+            .lock()
+            .map_err(super::poisoned("run"))?
+            .get(&conversation)
+            .copied();
+        let mut moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?;
+        match origin {
+            Some(origin) => {
+                moved.insert(
+                    ticket,
+                    AdmittedRun {
+                        conversation,
+                        origin,
+                    },
+                );
+            }
+            None => {
+                moved.remove(&ticket);
+            }
+        }
+        Ok(())
     }
 
     /// The brief, or news, was refused before a run began, other than for
@@ -1175,6 +1212,10 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
             content.push_str(&format!("- ({left} more links are not shown here.)\n"));
         }
     }
+    // The note it was handed over with, whatever history came after it.
+    if let Some(note) = handoff_note(store, ticket, pending)? {
+        content.push_str(&format!("\n## Handed to you\n\n{note}\n"));
+    }
     let history = recent_history(store, ticket.id, pending)?;
     if !history.is_empty() {
         content.push_str("\n## Latest history, oldest first\n");
@@ -1332,6 +1373,34 @@ pub(super) fn wake_with(ticket: &Ticket, by: &Actor, lines: Vec<String>) -> Opti
         conversation,
         text: lines.join("\n- "),
     })
+}
+
+/// The note `ticket` was last handed over with, when it was handed off to
+/// whoever holds it now: the latest change of holder, `pending` first,
+/// then the saved history read newest first in pages.
+fn handoff_note(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Option<String>> {
+    const PAGE: u32 = 64;
+    let held = |entry: &TicketEntry| match &entry.event {
+        TicketEvent::Held { to, how, note } => Some(
+            (*to == ticket.assignee && *how == Arrival::HandedOff && note.is_some())
+                .then(|| describe(entry)),
+        ),
+        _ => None,
+    };
+    if let Some(found) = pending.iter().rev().find_map(held) {
+        return Ok(found);
+    }
+    let mut before = None;
+    loop {
+        let page = store.ticket_history(ticket.id, before, PAGE)?;
+        if let Some(found) = page.iter().find_map(held) {
+            return Ok(found);
+        }
+        match page.last() {
+            Some(oldest) if page.len() == PAGE as usize => before = Some(oldest.seq),
+            _ => return Ok(None),
+        }
+    }
 }
 
 /// The newest history entries whose lines fit in [`BRIEF_HISTORY`] bytes,
