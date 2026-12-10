@@ -35,6 +35,23 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// How often a brief refused by a conversation being compacted is tried
 /// again.
 const COMPACTION_POLL: Duration = Duration::from_secs(1);
+
+/// A test's hold on a brief refused for compaction: the run task reports
+/// the refusal and waits for the test to let it retry.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct CompactionPause {
+    refused: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl CompactionPause {
+    async fn refused(&self) {
+        self.refused.notify_one();
+        self.resume.notified().await;
+    }
+}
 /// The most of a ticket's latest history its brief carries (TKT-021).
 const BRIEF_HISTORY: usize = 8 * 1024;
 /// The longest conversation title.
@@ -465,6 +482,8 @@ impl Gateway {
                     .await;
                 if matches!(sent, Err(GatewayError::Compacting)) && gateway.admitting_or_draining()
                 {
+                    #[cfg(test)]
+                    gateway.compaction_pause.refused().await;
                     tokio::select! {
                         () = gateway.stop.cancelled() => break sent,
                         () = tokio::time::sleep(COMPACTION_POLL) => continue,
@@ -532,10 +551,10 @@ impl Gateway {
             return Ok(());
         }
         // Its model's listing expired since the start was prepared: the
-        // ticket goes back to Ready, to start once a refresh lists it.
-        let expired = thread
-            .and_then(|t| t.model.as_ref())
-            .is_some_and(|model| super::listing_expired(&store.state, model));
+        // ticket goes back to Ready, to start once a refresh lists it. The
+        // refusal's own reason decides, not the catalogs now, which a
+        // refresh may have changed since.
+        let expired = matches!(error, GatewayError::CatalogExpired);
         if expired {
             let mut next = ticket;
             let text = "The catalog listing its agent's model expired before the run began; \
@@ -1386,13 +1405,58 @@ mod tests {
             gateway.ticket_view(id).unwrap().ticket.status,
             TicketStatus::Active
         );
-        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![info])];
+        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![info.clone()])];
         let work = gateway.begin_background_work().unwrap().expect("admitting");
         gateway.run_ticket(start, work).await.unwrap();
         assert_eq!(
             gateway.ticket_view(id).unwrap().ticket.status,
             TicketStatus::Ready
         );
+        // The refusal's reason decides, not the catalogs once it is
+        // handled: a refusal for expiry goes back to Ready though a refresh
+        // listed the model meanwhile...
+        let mut fresh = catalog(vec![info.clone()]);
+        fresh.expires_at = u64::MAX;
+        gateway.lock().unwrap().state.catalogs = vec![fresh];
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![info.clone()])];
+        let sent = gateway
+            .send(
+                start.conversation,
+                start.brief.clone(),
+                vec![],
+                vec![],
+                None,
+                Some((start.ticket, &start.agent)),
+            )
+            .await;
+        let error = sent.expect_err("an expired listing is refused");
+        assert!(matches!(error, GatewayError::CatalogExpired), "{error:?}");
+        let mut fresh = catalog(vec![info.clone()]);
+        fresh.expires_at = u64::MAX;
+        gateway.lock().unwrap().state.catalogs = vec![fresh];
+        gateway.run_not_started(&start, &error).unwrap();
+        drop(start);
+        assert_eq!(
+            gateway.ticket_view(id).unwrap().ticket.status,
+            TicketStatus::Ready
+        );
+        // ...and any other refusal goes to the user though the listing has
+        // expired by the time it is handled.
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![info.clone()])];
+        gateway
+            .run_not_started(&start, &GatewayError::HistoryFull)
+            .unwrap();
+        drop(start);
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Waiting);
+        assert_eq!(ticket.waiting, Some(WaitingOn::User));
+        let change = TicketChange::Status(StatusChange::Ready);
+        gateway
+            .change_ticket(id, Some(ticket.revision), change)
+            .await
+            .unwrap();
         // A model no catalog lists is the user's to settle: the brief is
         // refused and the ticket goes to them, not left Active.
         gateway.lock().unwrap().state.catalogs = vec![catalog(vec![])];
@@ -1439,12 +1503,14 @@ mod tests {
             matches!(refused, Err(GatewayError::Compacting)),
             "{refused:?}"
         );
-        // Refused while compacting, the brief is sent again even if the
-        // compaction has ended by the time the refusal is handled.
+        // Refused while compacting, the brief is sent again even when the
+        // compaction ended after the refusal but before it was handled: the
+        // pause holds the task between the two while the test ends it.
         let work = gateway.begin_background_work().unwrap().expect("admitting");
         let task = gateway.run_ticket(start, work);
-        tokio::time::sleep(COMPACTION_POLL / 2).await;
+        gateway.compaction_pause.refused.notified().await;
         compact(false);
+        gateway.compaction_pause.resume.notify_one();
         task.await.unwrap();
         // Sent once compaction ended; this agent names no model, so the
         // refusal goes to the user rather than leaving the ticket Active.

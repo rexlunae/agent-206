@@ -168,7 +168,7 @@ pub enum GatewayError {
     /// The catalog listing a model the command needs has expired; a refresh
     /// lists it again. Kept apart from other conflicts so work held back
     /// by it waits for the refresh rather than for the user.
-    #[error("the catalog listing a model this agent names has expired; refresh the provider")]
+    #[error("the catalog listing this model has expired; refresh the provider")]
     CatalogExpired,
     /// The conversation already has a run.
     #[error("thread is already running")]
@@ -538,6 +538,10 @@ pub struct Gateway {
     /// Tickets whose run task is under way, from the start until its send
     /// returned and anything it reported is recorded.
     ticket_runs: Arc<Mutex<std::collections::BTreeSet<Id>>>,
+    /// Lets a test act between a brief's refusal for compaction and its
+    /// retry.
+    #[cfg(test)]
+    compaction_pause: Arc<ticket_work::CompactionPause>,
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
@@ -777,6 +781,8 @@ impl Gateway {
             jobs_changed: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
+            #[cfg(test)]
+            compaction_pause: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
@@ -2874,7 +2880,14 @@ fn listing_expired(snapshot: &Snapshot, key: &ModelKey) -> bool {
     let mut catalogs = snapshot.catalogs.iter().filter(listed).peekable();
     catalogs.peek().is_some() && catalogs.all(|c| c.stale(now()))
 }
+/// Refuses a model no live catalog lists: with
+/// [`GatewayError::CatalogExpired`] when only expired catalogs list it, so a
+/// caller can tell a listing a refresh restores from a model that is gone.
 fn validate_model(snapshot: &Snapshot, key: &ModelKey) -> Result<()> {
+    check(
+        !listing_expired(snapshot, key),
+        GatewayError::CatalogExpired,
+    )?;
     check(
         snapshot
             .catalogs
