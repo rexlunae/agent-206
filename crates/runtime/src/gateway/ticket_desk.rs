@@ -179,7 +179,7 @@ impl TicketDesk {
         if let Some(waiting) = &ticket.waiting {
             out.push_str(&match waiting {
                 WaitingOn::User => "waiting on: the user\n".to_owned(),
-                WaitingOn::Outside(what) => format!("waiting on: {}\n", clip(what, LINE)),
+                WaitingOn::Outside(what) => format!("waiting on: {what}\n"),
                 WaitingOn::Tickets(ids) => format!(
                     "waiting on: {}\n",
                     ids.iter().map(key).collect::<Vec<_>>().join(", ")
