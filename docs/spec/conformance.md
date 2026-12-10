@@ -93,8 +93,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Partial | `AgentQueue` (and `agent206 agent queue`) lists an agent's Ready tickets by priority, then by when they became ready, and the gateway starts them in that order (`gateway/ticket_work.rs`); clients do not show an agent inbox yet |
 | AGT-041 | Partial | The gateway starts a Ready ticket assigned to an enabled agent staffed on its project, with its dependencies closed, while the agent has fewer than `max_active` Active tickets (`Gateway::work_ready_tickets`, run by `supervise_tickets` when a ticket, staffing record, agent or ticket run changes, and every minute). Nothing starts while the gateway drains. Operate and Manage agents are skipped until they have conversations (AGT-080). Work items still start on an explicit user "Start" |
-| AGT-042 | Missing | |
-| AGT-043 | Missing | |
+| AGT-042 | Partial | When the user comments on, edits or changes the acceptance of an Active ticket an agent works, or a ticket it depends on or a child of it closes, the news is queued with the change (`ticket_wakes`) and sent into the ticket's conversation: steered into the run working it when that run takes messages, otherwise as one message that starts a run (`Gateway::deliver_wakes`, `gateway/ticket_work.rs`). News for a ticket that left Active is dropped, as its next brief carries its history; an answer from the user returns the ticket to Ready, and its next brief carries the answer. Hand-backs wait on the agent ticket tools (TKT-052), and a Waiting ticket is not woken by a comment |
+| AGT-043 | Conforms | Nothing a ticket's own agent does is news to it, and nothing the gateway records about a run is news (`ticket_work::wake_with`) |
 | AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
 | AGT-050 | Partial | A team coordinator may only spawn member profiles; nothing else routes |
 | AGT-051 | Partial | Teams are shown with members in the Agents page |

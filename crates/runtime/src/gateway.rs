@@ -1282,7 +1282,7 @@ impl Gateway {
         attachments: Vec<a206_core::TextAttachment>,
         images: Vec<a206_core::ImageAttachment>,
         work_item: Option<Id>,
-        ticket: Option<(Id, &str)>,
+        ticket: Option<ticket_work::TicketTurn<'_>>,
     ) -> Result<Reply> {
         check(
             images.len() <= MAX_IMAGES,
@@ -1343,15 +1343,23 @@ impl Gateway {
             // A ticket's brief is admitted only while the ticket is still
             // Active for its agent in this conversation, checked under the
             // lock a move away from Active is written under.
-            if let Some((ticket, agent)) = ticket {
-                let ticket = tickets::stored(&store, ticket)?.ticket;
+            if let Some(turn) = &ticket {
+                let agent = turn.agent;
+                let current = tickets::stored(&store, turn.ticket)?.ticket;
                 check(
-                    ticket.status == a206_core::tickets::TicketStatus::Active
-                        && ticket.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
-                        && ticket.conversations.get(agent) == Some(&id),
+                    current.status == a206_core::tickets::TicketStatus::Active
+                        && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                        && current.conversations.get(agent) == Some(&id),
                     GatewayError::Conflict("the ticket moved before its run began"),
                 )?;
+                // News is sent once: if it was steered into a run that
+                // began meanwhile, this message is not sent again.
+                check(
+                    store.wakes_pending(&turn.news)?,
+                    GatewayError::Conflict("the ticket's news was already sent"),
+                )?;
             }
+            let sent = ticket.as_ref().map_or(&[][..], |turn| &turn.news[..]);
             // Images never sent are removed under this lock, so one
             // still present now stays once the message refers to it.
             if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
@@ -1493,7 +1501,7 @@ impl Gateway {
                         .ok_or(GatewayError::NotFound("work item not found"))?
                         .brief_admitted = true;
                 }
-                store.persist(Some(EventKind::ThreadChanged { id }))?;
+                store.persist_sending(Some(EventKind::ThreadChanged { id }), sent)?;
                 Ok(())
             })();
             if let Err(error) = admitted {

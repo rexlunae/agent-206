@@ -3,7 +3,7 @@
 use super::{Result, Store};
 use a206_core::{
     EventKind, Id,
-    tickets::{Party, Ticket, TicketEntry, TicketSummary},
+    tickets::{Party, Ticket, TicketEntry, TicketEvent, TicketSummary},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -15,7 +15,9 @@ pub(super) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS tickets_by_assignee ON tickets(assignee, open);
     CREATE TABLE IF NOT EXISTS ticket_numbers(project TEXT PRIMARY KEY, next INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));
-    CREATE TABLE IF NOT EXISTS ticket_closures(ticket TEXT PRIMARY KEY, closure TEXT NOT NULL, leases_ended INTEGER NOT NULL);";
+    CREATE TABLE IF NOT EXISTS ticket_closures(ticket TEXT PRIMARY KEY, closure TEXT NOT NULL, leases_ended INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_wakes(n INTEGER PRIMARY KEY, ticket TEXT NOT NULL, payload BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -36,6 +38,28 @@ pub struct TicketWrite {
     /// It is recorded in the same transaction, unconfirmed; writing the
     /// ticket open ends any closure it had.
     pub closure: Option<Id>,
+}
+
+/// News for the agent working a ticket, about something someone else did,
+/// waiting to be sent into its conversation (AGT-042).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Wake {
+    pub ticket: Id,
+    /// The agent that held the ticket, Active, in `conversation` when the
+    /// news was queued; sent only while that still holds.
+    pub agent: String,
+    pub conversation: Id,
+    pub text: String,
+}
+
+/// What a persist writes besides the snapshot: tickets with their history,
+/// news queued for agents, and news sent (by the numbers
+/// [`Store::pending_wakes`] gave), all in its one transaction.
+#[derive(Default)]
+pub struct Batch<'a> {
+    pub writes: &'a [TicketWrite],
+    pub queue: &'a [Wake],
+    pub sent: &'a [i64],
 }
 
 /// How an owner or assignee is indexed.
@@ -285,6 +309,12 @@ impl Store {
     /// [`EventKind::ProjectChanged`] for each, in one transaction with the
     /// snapshot that records the events (TKT-013, INV-008).
     pub fn persist_tickets(&mut self, writes: &[TicketWrite]) -> Result<()> {
+        self.persist_tickets_waking(writes, &[])
+    }
+
+    /// [`Store::persist_tickets`], also queuing news for the agents working
+    /// other tickets, or these, after the writes.
+    pub fn persist_tickets_waking(&mut self, writes: &[TicketWrite], queue: &[Wake]) -> Result<()> {
         let kinds = writes
             .iter()
             // Tickets have no event of their own until clients show them;
@@ -293,12 +323,75 @@ impl Store {
                 id: write.ticket.project,
             })
             .collect();
-        self.persist_with(kinds, None, writes)
+        self.persist_with(
+            kinds,
+            None,
+            &Batch {
+                writes,
+                queue,
+                sent: &[],
+            },
+        )
+    }
+
+    /// [`Store::persist`], also removing the news `sent` from the queue in
+    /// the same transaction, so it is sent once.
+    pub fn persist_sending(&mut self, kind: Option<EventKind>, sent: &[i64]) -> Result<()> {
+        self.persist_with(
+            kind.into_iter().collect(),
+            None,
+            &Batch {
+                sent,
+                ..Batch::default()
+            },
+        )
+    }
+
+    /// The news queued for agents, oldest first, each with its number.
+    pub fn pending_wakes(&self) -> Result<Vec<(i64, Wake)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT n, payload FROM ticket_wakes ORDER BY n")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut wakes = vec![];
+        for row in rows {
+            let (n, payload) = row?;
+            wakes.push((n, rmp_serde::from_slice(&payload)?));
+        }
+        Ok(wakes)
+    }
+
+    /// Whether every one of `ns` is still queued.
+    pub fn wakes_pending(&self, ns: &[i64]) -> Result<bool> {
+        for n in ns {
+            let found: Option<i64> = self
+                .db
+                .query_row("SELECT n FROM ticket_wakes WHERE n=?1", [n], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            if found.is_none() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Remove news no longer due: its ticket moved on.
+    pub fn drop_wakes(&mut self, ns: &[i64]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for n in ns {
+            tx.execute("DELETE FROM ticket_wakes WHERE n=?1", [n])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
-pub(super) fn write(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Result<()> {
-    for write in writes {
+pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
+    for write in batch.writes {
         let ticket = &write.ticket;
         let id = ticket.id.to_string();
         let project = ticket.project.to_string();
@@ -343,6 +436,24 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Result<()> 
                 params![id, entry.seq, rmp_serde::to_vec_named(entry)?],
             )?;
         }
+        // A new status ends the news queued for the ticket: if it is worked
+        // again, its brief carries its history.
+        if write
+            .entries
+            .iter()
+            .any(|e| matches!(e.event, TicketEvent::Status { .. }))
+        {
+            tx.execute("DELETE FROM ticket_wakes WHERE ticket=?1", [&id])?;
+        }
+    }
+    for wake in batch.queue {
+        tx.execute(
+            "INSERT INTO ticket_wakes(ticket, payload) VALUES(?1, ?2)",
+            params![wake.ticket.to_string(), rmp_serde::to_vec_named(wake)?],
+        )?;
+    }
+    for n in batch.sent {
+        tx.execute("DELETE FROM ticket_wakes WHERE n=?1", [n])?;
     }
     Ok(())
 }

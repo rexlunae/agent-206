@@ -507,7 +507,42 @@ impl Gateway {
         if ticket.status.is_open() != next.status.is_open() {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
-        store.persist_tickets(&writes)?;
+        // The agent working this ticket hears of the change, and when it
+        // closed, so do the agents working tickets that depend on it or
+        // its parent (AGT-042).
+        let mut wakes: Vec<_> = super::ticket_work::wake_for(&next, &by, &writes[0].entries)
+            .into_iter()
+            .collect();
+        if ticket.status.is_open() && !next.status.is_open() {
+            let how = writes[0]
+                .entries
+                .iter()
+                .find_map(|e| match &e.event {
+                    TicketEvent::Status { reason, .. } => Some(reason.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .map_or_else(String::new, |reason| format!(" ({reason})"));
+            let closed = format!("\"{}\" closed as {}{how}", next.title, next.status.label());
+            for t in after.values() {
+                let line = if t.depends_on.contains(&next.id) {
+                    format!(
+                        "ticket {}, which this ticket depends on, {closed}",
+                        next.key
+                    )
+                } else if next.parent == Some(t.id) {
+                    format!("child ticket {} {closed}", next.key)
+                } else {
+                    continue;
+                };
+                if t.id == next.id || t.status != TicketStatus::Active {
+                    continue;
+                }
+                let held = stored(&store, t.id)?.ticket;
+                wakes.extend(super::ticket_work::wake_with(&held, &by, vec![line]));
+            }
+        }
+        store.persist_tickets_waking(&writes, &wakes)?;
         // A run works a ticket only while it is Active: moved elsewhere by
         // the user, the agent's run in its conversation stops, under the
         // same lock, so its outcome is never recorded against the move.

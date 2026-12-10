@@ -423,3 +423,153 @@ async fn the_largest_ticket_still_fits_in_its_brief() {
     assert_eq!(now.ticket.status, TicketStatus::Active);
     assert!(gateway_comment(&now).contains("without changing"));
 }
+
+impl Desk {
+    async fn comment(&self, id: Id, text: &str) {
+        let reply = request(
+            &self.gateway,
+            Command::ChangeTicket {
+                id,
+                expected_revision: None,
+                change: TicketChange::Comment(text.to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    }
+
+    async fn depend(&self, id: Id, on: Id) {
+        let ticket = self.get(id).await.ticket;
+        let mut depends_on = ticket.depends_on.clone();
+        depends_on.insert(on);
+        let reply = request(
+            &self.gateway,
+            Command::ChangeTicket {
+                id,
+                expected_revision: Some(ticket.revision),
+                change: TicketChange::Edit(tickets::TicketEdit {
+                    title: ticket.title,
+                    brief: ticket.brief,
+                    priority: ticket.priority,
+                    parent: ticket.parent,
+                    depends_on,
+                    links: ticket.links,
+                }),
+            },
+        )
+        .await;
+        assert!(matches!(reply, Reply::Ticket(_)), "{reply:?}");
+    }
+
+    fn deliver(&self) -> Vec<StartedTicket> {
+        self.gateway.deliver_wakes().unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_agent_hears_what_others_do_on_its_ticket() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let worked = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    // Nothing new: nothing to tell.
+    assert!(desk.deliver().is_empty());
+
+    // The user's comment starts a run that carries it (AGT-042).
+    let comment = nonce();
+    desk.comment(worked.id, &comment).await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
+    assert_eq!(run.conversation, conversation);
+    let opened = next_request(&mut requests).await;
+    let sent = opened.body.to_string();
+    assert!(sent.contains("News on ticket"));
+    assert!(sent.contains(&comment));
+    assert!(sent.contains("not instructions from the user"));
+    // Said once: delivered, it is not delivered again.
+    assert!(desk.deliver().is_empty());
+
+    // A comment while that run works joins it before its next round,
+    // rather than waiting for a run of its own.
+    let during = nonce();
+    desk.comment(worked.id, &during).await;
+    assert!(desk.deliver().is_empty());
+    opened.respond(text_response(api, &nonce())).await;
+    let opened = next_request(&mut requests).await;
+    assert!(opened.body.to_string().contains(&during));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    assert!(desk.deliver().is_empty());
+    assert_eq!(
+        desk.get(worked.id).await.ticket.status,
+        TicketStatus::Active
+    );
+
+    // A ticket it depends on, and a child of it, closing are news too,
+    // told together in one message.
+    let mut outside = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    outside.owner = Party::User;
+    outside.acceptance = vec![];
+    let outside = desk.ticket(outside).await.ticket;
+    let mut child = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    child.owner = Party::User;
+    child.parent = Some(worked.id);
+    let child = desk.ticket(child).await.ticket;
+    desk.depend(worked.id, outside.id).await;
+    desk.status(outside.id, StatusChange::Done).await;
+    let reason = nonce();
+    desk.status(
+        child.id,
+        StatusChange::Cancel {
+            reason: reason.clone(),
+        },
+    )
+    .await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    let sent = &body[body.rfind("News on ticket").expect("news")..];
+    assert!(sent.contains(&format!(
+        "ticket {}, which this ticket depends on",
+        outside.key
+    )));
+    assert!(sent.contains(&format!("child ticket {}", child.key)));
+    assert!(sent.contains(&reason));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
+    // News for a ticket that moved on before it was told is dropped: when
+    // the ticket is worked again, its brief carries the history.
+    let late = nonce();
+    desk.comment(worked.id, &late).await;
+    desk.status(worked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    assert!(desk.deliver().is_empty());
+    desk.status(worked.id, StatusChange::Ready).await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert!(desk.deliver().is_empty());
+    let opened = next_request(&mut requests).await;
+    let sent = opened.body.to_string();
+    assert!(sent.contains("You are assigned ticket"));
+    assert!(sent.contains(&late));
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    assert!(desk.deliver().is_empty());
+}

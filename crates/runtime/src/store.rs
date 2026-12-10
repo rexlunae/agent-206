@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 mod tickets;
-pub use tickets::{Stored as StoredTicket, TicketWrite};
+pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};
 
 /// Why durable gateway state could not be opened, read or written.
 #[derive(Debug, thiserror::Error)]
@@ -254,7 +254,7 @@ impl Store {
     /// transaction with a single snapshot write: a change that touches many
     /// records is saved whole or not at all.
     pub fn persist_all(&mut self, kinds: Vec<EventKind>) -> Result<()> {
-        self.persist_with(kinds, None, &[])
+        self.persist_with(kinds, None, &tickets::Batch::default())
     }
     /// [`Store::persist`], also recording in the same transaction how
     /// `settled`, an earlier run no longer its job's latest, ended.
@@ -263,7 +263,11 @@ impl Store {
         kind: Option<EventKind>,
         settled: Option<&JobRun>,
     ) -> Result<()> {
-        self.persist_with(kind.into_iter().collect(), settled, &[])
+        self.persist_with(
+            kind.into_iter().collect(),
+            settled,
+            &tickets::Batch::default(),
+        )
     }
     /// Persist the snapshot with `kinds` published in order, `settled`
     /// recorded and `tickets` written, all in one transaction.
@@ -271,7 +275,7 @@ impl Store {
         &mut self,
         kinds: Vec<EventKind>,
         settled: Option<&JobRun>,
-        tickets: &[TicketWrite],
+        tickets: &tickets::Batch<'_>,
     ) -> Result<()> {
         let result = self.persist_inner(kinds, settled, tickets);
         if result.is_err() {
@@ -297,7 +301,7 @@ impl Store {
         &mut self,
         kinds: Vec<EventKind>,
         settled: Option<&JobRun>,
-        tickets: &[TicketWrite],
+        tickets: &tickets::Batch<'_>,
     ) -> Result<()> {
         if rmp_serde::to_vec_named(&self.state)?.len() >= LIMIT {
             return Err(StoreError::Full);
