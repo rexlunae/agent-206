@@ -558,19 +558,16 @@ impl Gateway {
     /// the ticket moving or the conversation being busy: the user decides,
     /// unless the ticket moved meanwhile or another run works it.
     fn run_not_started(&self, start: &Start, error: &GatewayError) -> Result<()> {
-        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, start.ticket)?;
         let thread = store.thread(start.conversation).ok();
         let running = thread.is_some_and(|t| t.state == RunState::Running);
         // News refused because its agent lost its staffing or was disabled
-        // since it was sent stays queued for when the agent can take it:
-        // the ticket stays the agent's (AGT-033).
-        if !start.news.is_empty()
-            && let Some(thread) = thread
-            && super::staffing::check_staffed(&store.state, thread, &agents).is_err()
-        {
+        // since it was sent stays queued for when the agent can take it,
+        // whatever its staffing is by now: the ticket stays the agent's
+        // (AGT-033).
+        if !start.news.is_empty() && matches!(error, GatewayError::AgentUnavailable(_)) {
             return Ok(());
         }
         if ticket.status != TicketStatus::Active
@@ -1613,6 +1610,27 @@ mod tests {
         let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
         let work = gateway.begin_background_work().unwrap().expect("admitting");
         gateway.run_ticket(start, work).await.unwrap();
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Waiting);
+        assert_eq!(ticket.waiting, Some(WaitingOn::User));
+    }
+
+    #[tokio::test]
+    async fn news_refused_for_an_unstaffed_agent_stays_with_it() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let mut start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        // News refused at admission as the agent was unstaffed, handled
+        // after its staffing came back: the ticket stays the agent's, as
+        // the refusal's reason decides, not the staffing now.
+        start.news = vec![1];
+        let refused = GatewayError::AgentUnavailable("unstaffed");
+        gateway.run_not_started(&start, &refused).unwrap();
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Active);
+        assert_eq!(ticket.assignee, Party::Agent(agent.clone()));
+        // A brief so refused is the user's to settle.
+        start.news = vec![];
+        gateway.run_not_started(&start, &refused).unwrap();
         let ticket = gateway.ticket_view(id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));

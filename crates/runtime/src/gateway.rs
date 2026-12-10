@@ -183,6 +183,10 @@ pub enum GatewayError {
     /// Policy or the thread's grants forbid the command.
     #[error("{0}")]
     Denied(&'static str),
+    /// The conversation's agent cannot converse now: deleted, disabled or
+    /// no longer staffed on its project.
+    #[error("{0}")]
+    AgentUnavailable(&'static str),
     #[error("gateway is stopping; start it again before submitting work")]
     Draining,
     #[error(
@@ -310,7 +314,7 @@ impl crate::error::Classified for GatewayError {
             | Self::Busy
             | Self::Compacting
             | Self::TicketMoved(_) => ErrorKind::Conflict,
-            Self::Denied(_) => ErrorKind::PermissionDenied,
+            Self::Denied(_) | Self::AgentUnavailable(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
             | Self::WriteSettings(_)
