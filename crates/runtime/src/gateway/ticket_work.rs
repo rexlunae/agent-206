@@ -463,7 +463,7 @@ impl Gateway {
                         }),
                     )
                     .await;
-                if matches!(sent, Err(GatewayError::Busy)) && gateway.compacting(start.conversation)
+                if matches!(sent, Err(GatewayError::Compacting)) && gateway.admitting_or_draining()
                 {
                     tokio::select! {
                         () = gateway.stop.cancelled() => break sent,
@@ -473,13 +473,20 @@ impl Gateway {
                 break sent;
             };
             // Refused at admission because the ticket moved, news it
-            // carries was steered meanwhile, or a run the user started in
-            // the conversation got there first, whose outcome is recorded
-            // as the ticket's: no failure for the user to see, and news
-            // refused so stays queued or was sent. Anything else, such as
-            // a model no catalog lists, is.
+            // carries was steered meanwhile, a run the user started in the
+            // conversation got there first, whose outcome is recorded as
+            // the ticket's, or the gateway is shutting down, after which
+            // recovery settles the ticket: no failure for the user to see,
+            // and news refused so stays queued or was sent. Anything else,
+            // such as a model no catalog lists, is.
             if let Err(error) = sent
-                && !matches!(error, GatewayError::Busy | GatewayError::TicketMoved(_))
+                && !matches!(
+                    error,
+                    GatewayError::Busy
+                        | GatewayError::Compacting
+                        | GatewayError::TicketMoved(_)
+                        | GatewayError::Draining
+                )
                 && let Err(error) = gateway.run_not_started(&start, &error)
             {
                 crate::error::handle("ticket_run", &error);
@@ -491,18 +498,12 @@ impl Gateway {
         })
     }
 
-    /// Whether `conversation` is being compacted, which holds it Running
-    /// with no run that settles its ticket.
-    fn compacting(&self, conversation: Id) -> bool {
-        self.lock()
-            .ok()
-            .and_then(|store| {
-                store
-                    .thread(conversation)
-                    .ok()
-                    .map(|t| t.compacting.is_some())
-            })
-            .unwrap_or(false)
+    /// Whether no hard shutdown has begun: a graceful drain still lets work
+    /// already under way finish.
+    fn admitting_or_draining(&self) -> bool {
+        self.admission
+            .lock()
+            .is_ok_and(|admission| !admission.shutting_down)
     }
 
     /// Whether a run task of `ticket` is under way.
@@ -1408,27 +1409,64 @@ mod tests {
         let (_state, _workspace, gateway, agent, id) = desk().await;
         let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
         let conversation = start.conversation;
-        {
+        let compact = |on: bool| {
             let mut store = gateway.lock().unwrap();
             let thread = store.thread_mut(conversation).unwrap();
-            thread.compacting = Some(thread.state.clone());
-            thread.state = RunState::Running;
-        }
+            if on {
+                thread.compacting = Some(thread.state.clone());
+                thread.state = RunState::Running;
+            } else {
+                thread.state = thread.compacting.take().unwrap();
+            }
+        };
+        // The refusal names the compaction, not just a busy conversation.
+        compact(true);
+        let refused = gateway
+            .send(
+                conversation,
+                nonce(),
+                vec![],
+                vec![],
+                None,
+                Some(TicketTurn {
+                    ticket: id,
+                    agent: agent.as_str(),
+                    news: vec![],
+                }),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(GatewayError::Compacting)),
+            "{refused:?}"
+        );
+        // Refused while compacting, the brief is sent again even if the
+        // compaction has ended by the time the refusal is handled.
         let work = gateway.begin_background_work().unwrap().expect("admitting");
         let task = gateway.run_ticket(start, work);
-        tokio::time::sleep(COMPACTION_POLL * 2).await;
-        assert!(!task.is_finished(), "the brief waits while compacting");
-        {
-            let mut store = gateway.lock().unwrap();
-            let thread = store.thread_mut(conversation).unwrap();
-            thread.state = thread.compacting.take().unwrap();
-        }
+        tokio::time::sleep(COMPACTION_POLL / 2).await;
+        compact(false);
         task.await.unwrap();
         // Sent once compaction ended; this agent names no model, so the
         // refusal goes to the user rather than leaving the ticket Active.
         let ticket = gateway.ticket_view(id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
+    }
+
+    #[tokio::test]
+    async fn no_brief_is_admitted_once_a_shutdown_began() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        let work = gateway.begin_background_work().unwrap().expect("admitting");
+        gateway.admission.lock().unwrap().shutting_down = true;
+        gateway.run_ticket(start, work).await.unwrap();
+        // Left Active for recovery after the restart, and no run began.
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Active);
+        let conversation = ticket.conversations[&agent];
+        let store = gateway.lock().unwrap();
+        assert_ne!(store.thread(conversation).unwrap().state, RunState::Running);
+        assert!(gateway.running.lock().unwrap().is_empty());
     }
 
     #[test]
