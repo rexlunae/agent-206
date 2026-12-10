@@ -645,11 +645,17 @@ impl Gateway {
         // A run that moved its own ticket and is still under way stops at
         // the next move made from elsewhere.
         let moved = ticket.status != next.status || ticket.assignee != next.assignee;
+        let working = if ticket.status == TicketStatus::Active
+            && let Party::Agent(agent) = &ticket.assignee
+        {
+            ticket.conversations.get(agent).copied()
+        } else {
+            // Moved by its own run, which went on, to whoever then holds it.
+            self.ticket_run_running(id)?
+        };
         if next.status != TicketStatus::Active
             && moved
-            && (ticket.status == TicketStatus::Active || self.ticket_run_live(id)?)
-            && let Party::Agent(agent) = &ticket.assignee
-            && let Some(&conversation) = ticket.conversations.get(agent)
+            && let Some(conversation) = working
             && !matches!(changer, Changer::Agent { conversation: from, .. }
                 if super::ticket_desk::within(&store, *from, conversation))
         {

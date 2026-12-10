@@ -1119,6 +1119,17 @@ async fn an_unclosed_key_in_one_part_hides_no_other_part() {
 /// when the ticket is then moved from elsewhere.
 #[tokio::test]
 async fn a_run_that_moved_its_ticket_stops_when_it_is_moved_again() {
+    moved_by_its_run_then_cancelled("outside").await;
+}
+
+/// Waiting on the user hands the ticket to the user; the run that did so
+/// still stops when the user then cancels it.
+#[tokio::test]
+async fn a_run_that_handed_its_ticket_to_the_user_stops_when_it_is_cancelled() {
+    moved_by_its_run_then_cancelled("user").await;
+}
+
+async fn moved_by_its_run_then_cancelled(on: &str) {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();
     let api = ProviderApi::OpenAi;
@@ -1136,7 +1147,7 @@ async fn a_run_that_moved_its_ticket_stops_when_it_is_moved_again() {
         serde_json::json!({
             "ticket": ticket.key,
             "revision": desk.get(ticket.id).await.ticket.revision,
-            "on": "outside",
+            "on": on,
             "reason": nonce(),
         }),
     );
@@ -1365,4 +1376,46 @@ async fn a_search_that_stops_short_says_where_it_goes_on() {
         .list(conversation.id, &desk.agent, search(Some(before)))
         .unwrap();
     assert!(next.contains(&format!("{} ", oldest.key)), "{next}");
+}
+
+/// Only the ticket's own run stops: once it ended, a later run in the same
+/// conversation goes on when the ticket moves.
+#[tokio::test]
+async fn a_later_run_in_the_conversation_is_not_stopped() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    let opened = next_request(&mut requests).await;
+    let wait = Call::new(
+        "ticket_wait",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "on": "outside",
+            "reason": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&wait), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
+    let conversation = desk.get(ticket.id).await.ticket.conversations[&desk.agent];
+    let later = send(&desk.gateway, conversation);
+    let held = next_request(&mut requests).await;
+    desk.status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    held.respond(text_response(api, &nonce())).await;
+    let thread = finished(later).await;
+    assert_ne!(thread.state, RunState::Cancelled);
 }

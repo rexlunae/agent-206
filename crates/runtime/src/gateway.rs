@@ -545,8 +545,9 @@ pub struct Gateway {
     /// or a ticket run changed.
     tickets_changed: Arc<tokio::sync::Notify>,
     /// Tickets whose run task is under way, from the start until its send
-    /// returned and anything it reported is recorded.
-    ticket_runs: Arc<Mutex<std::collections::BTreeSet<Id>>>,
+    /// returned and anything it reported is recorded, with the run it was
+    /// admitted as, once it was.
+    ticket_runs: Arc<Mutex<BTreeMap<Id, Option<ticket_work::AdmittedRun>>>>,
     /// Lets a test act between a brief's refusal for compaction and its
     /// retry.
     #[cfg(test)]
@@ -2367,6 +2368,11 @@ impl Gateway {
                 .lock()
                 .map_err(poisoned("run"))?
                 .insert(id, origin);
+            // The ticket's run is this one, known by its first message, so
+            // a later move of the ticket stops it and no run after it.
+            if let Some(turn) = &ticket {
+                self.ticket_run_admitted(turn.ticket, id, origin)?;
+            }
             let admitted = (|| -> Result<()> {
                 // A ticket's message is gateway-started work: none begins
                 // once a shutdown has begun. Checked after the run's token

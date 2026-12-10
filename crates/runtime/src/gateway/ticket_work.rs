@@ -72,11 +72,22 @@ pub struct StartedTicket {
     pub run: tokio::task::JoinHandle<()>,
 }
 
+/// The run a ticket's run task was admitted as: its conversation and the
+/// first message of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdmittedRun {
+    pub conversation: Id,
+    pub origin: Id,
+}
+
+type TicketRuns =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Id, Option<AdmittedRun>>>>;
+
 /// Counts a ticket's run task as under way until it is dropped, when the
 /// task ended, however it ended.
 struct TicketRun {
     ticket: Id,
-    runs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+    runs: TicketRuns,
 }
 impl Drop for TicketRun {
     fn drop(&mut self) {
@@ -354,7 +365,7 @@ impl Gateway {
         self.ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
-            .insert(id);
+            .insert(id, None);
         let live = TicketRun {
             ticket: id,
             runs: self.ticket_runs.clone(),
@@ -446,7 +457,7 @@ impl Gateway {
             self.ticket_runs
                 .lock()
                 .map_err(super::poisoned("ticket runs"))?
-                .insert(id);
+                .insert(id, None);
             let start = Start {
                 ticket: id,
                 agent,
@@ -551,7 +562,45 @@ impl Gateway {
             .ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
-            .contains(&ticket))
+            .contains_key(&ticket))
+    }
+
+    /// Record the run a ticket's run task was admitted as.
+    pub(super) fn ticket_run_admitted(
+        &self,
+        ticket: Id,
+        conversation: Id,
+        origin: Id,
+    ) -> Result<()> {
+        if let Some(run) = self
+            .ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get_mut(&ticket)
+        {
+            *run = Some(AdmittedRun {
+                conversation,
+                origin,
+            });
+        }
+        Ok(())
+    }
+
+    /// The conversation of the ticket's own run, while that very run is
+    /// still under way there: not a later run in the same conversation.
+    pub(super) fn ticket_run_running(&self, ticket: Id) -> Result<Option<Id>> {
+        let run = self
+            .ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get(&ticket)
+            .copied()
+            .flatten();
+        let Some(run) = run else {
+            return Ok(None);
+        };
+        let origins = self.origins.lock().map_err(super::poisoned("run"))?;
+        Ok((origins.get(&run.conversation) == Some(&run.origin)).then_some(run.conversation))
     }
 
     /// The brief, or news, was refused before a run began, other than for
