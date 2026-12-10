@@ -667,6 +667,7 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
 pub async fn probe_instance(
     config: &JoshuaInstanceConfig,
     managed_pid: Option<u32>,
+    auth: Option<client::JoshuaBrokerAuth>,
 ) -> (JoshuaRunState, Vec<JoshuaModelInfo>) {
     let mut by_id: BTreeMap<String, JoshuaModelInfo> = BTreeMap::new();
 
@@ -678,7 +679,7 @@ pub async fn probe_instance(
         }
     }
 
-    let Ok(client) = JoshuaClient::new(config.base_endpoint()) else {
+    let Ok(client) = JoshuaClient::with_auth(config.base_endpoint(), auth) else {
         return (JoshuaRunState::Stopped, by_id.into_values().collect());
     };
 
@@ -1052,6 +1053,7 @@ mod tests {
                 tool_call_parser: Some("hermes".into()),
                 workers: vec!["10.0.0.2:9000".into()],
             },
+            credential: None,
             auto_register_provider: true,
         };
         assert!(validate_instance_config(&cfg).is_ok());

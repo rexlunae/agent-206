@@ -937,6 +937,27 @@ impl Gateway {
         Ok(())
     }
 
+    fn joshua_auth(
+        &self,
+        config: &JoshuaInstanceConfig,
+    ) -> Result<Option<crate::joshua::client::JoshuaBrokerAuth>> {
+        let Some(credential) = config
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let root = self.lock()?.root.clone();
+        let pairing = self.pairing()?;
+        Ok(Some(crate::joshua::client::JoshuaBrokerAuth {
+            credential: credential.to_owned(),
+            root,
+            pairing,
+        }))
+    }
+
     fn ensure_joshua_provider(&self, instance_id: Id) -> Result<Option<Id>> {
         let mut store = self.lock()?;
         let Some(idx) = store
@@ -963,6 +984,7 @@ impl Gateway {
         {
             existing.label = config.name;
             existing.base_url = base_url;
+            existing.credential = config.credential;
             existing.api = ProviderApi::default();
             id
         } else {
@@ -971,7 +993,7 @@ impl Gateway {
                 id,
                 label: config.name,
                 base_url,
-                credential: None,
+                credential: config.credential,
                 api: ProviderApi::default(),
             });
             store.state.joshua_instances[idx].provider_id = Some(id);
@@ -1023,6 +1045,12 @@ impl Gateway {
     async fn save_joshua_instance(&self, mut config: JoshuaInstanceConfig) -> Result<Reply> {
         config.name = config.name.trim().to_owned();
         config.models_dir = config.models_dir.trim().to_owned();
+        config.credential = config
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if config.models_dir.is_empty() {
             config.models_dir = DEFAULT_JOSHUA_MODELS_DIR.to_owned();
         }
@@ -1056,7 +1084,8 @@ impl Gateway {
             if active_owned
                 && (existing.config.host != config.host
                     || existing.config.local_port != config.local_port
-                    || existing.config.models_dir != config.models_dir)
+                    || existing.config.models_dir != config.models_dir
+                    || existing.config.credential != config.credential)
             {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
@@ -1138,6 +1167,7 @@ impl Gateway {
             }
         }
 
+        let auth = self.joshua_auth(&config)?;
         // Wait for Joshua's HTTP API (`/v1/models`) to answer, checking process liveness.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
@@ -1148,7 +1178,8 @@ impl Gateway {
             if alive.is_none() {
                 break;
             }
-            let (run_state, _) = crate::joshua::probe_instance(&config, Some(pid)).await;
+            let (run_state, _) =
+                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await;
             if run_state.is_running() {
                 break;
             }
@@ -1162,7 +1193,8 @@ impl Gateway {
             let mut manager = self.joshua.lock().await;
             manager.check_instance(id)?
         };
-        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid).await;
+        let (run_state, models) =
+            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await;
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();
@@ -1253,15 +1285,16 @@ impl Gateway {
             let mut manager = self.joshua.lock().await;
             manager.stop_instance(id).await?
         };
+        let auth = self.joshua_auth(&config)?;
         if !stopped {
-            let (probe_state, _) = crate::joshua::probe_instance(&config, None).await;
+            let (probe_state, _) = crate::joshua::probe_instance(&config, None, auth.clone()).await;
             if probe_state.is_external() {
                 return Err(crate::joshua::JoshuaError::ExternalProcess.into());
             }
         }
 
         self.clear_joshua_instance_provider(id)?;
-        let (run_state, models) = crate::joshua::probe_instance(&config, None).await;
+        let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await;
         let updated = {
             let mut store = self.lock()?;
             let instance = store
@@ -1298,7 +1331,8 @@ impl Gateway {
             let mut manager = self.joshua.lock().await;
             manager.check_instance(id)?
         };
-        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid).await;
+        let auth = self.joshua_auth(&config)?;
+        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await;
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();
@@ -1429,7 +1463,8 @@ impl Gateway {
                 .config
                 .clone()
         };
-        let client = crate::joshua::client::JoshuaClient::new(config.base_endpoint())
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
             .map_err(crate::joshua::JoshuaError::Api)?;
         client
             .load_model(&model, n_ctx)
@@ -1448,7 +1483,8 @@ impl Gateway {
                 .config
                 .clone()
         };
-        let client = crate::joshua::client::JoshuaClient::new(config.base_endpoint())
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
             .map_err(crate::joshua::JoshuaError::Api)?;
         client
             .unload_model(&model_id)
@@ -1475,7 +1511,8 @@ impl Gateway {
         // Query authoritative live load state so a model auto-loaded by a recent chat
         // cannot be deleted out from under Joshua. Refuse if a live engine's status
         // cannot be determined.
-        let client = crate::joshua::client::JoshuaClient::new(config.base_endpoint())
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
             .map_err(crate::joshua::JoshuaError::Api)?;
         match client.status().await {
             Ok(status) => {
@@ -4562,6 +4599,7 @@ mod tests {
             local_port: 18331,
             models_dir: root.path().join("models").to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
+            credential: None,
             auto_register_provider: true,
         };
         let reply = g
@@ -4586,6 +4624,7 @@ mod tests {
             local_port: 18331,
             models_dir: "~/models".into(),
             options: JoshuaServeOptions::default(),
+            credential: None,
             auto_register_provider: true,
         };
         let err = g
@@ -4615,6 +4654,7 @@ mod tests {
                 n_ctx: Some(8192),
                 ..Default::default()
             },
+            credential: None,
             auto_register_provider: true,
         };
         let reply = g
@@ -4675,6 +4715,7 @@ mod tests {
             local_port: port,
             models_dir: root.path().to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
+            credential: None,
             auto_register_provider: true,
         };
         g.request(Request {
@@ -4765,6 +4806,7 @@ mod tests {
                     local_port: port,
                     models_dir: models_dir.to_string_lossy().into_owned(),
                     options: JoshuaServeOptions::default(),
+                    credential: None,
                     auto_register_provider: false,
                 },
             },

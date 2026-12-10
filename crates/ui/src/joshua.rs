@@ -45,6 +45,7 @@ struct InstanceDraft {
     n_ctx: String,
     tool_call_parser: String,
     workers: String,
+    credential: String,
     auto_register_provider: bool,
 }
 
@@ -62,6 +63,7 @@ impl InstanceDraft {
             n_ctx: String::new(),
             tool_call_parser: String::new(),
             workers: String::new(),
+            credential: String::new(),
             auto_register_provider: true,
         }
     }
@@ -98,6 +100,7 @@ impl InstanceDraft {
                 .unwrap_or_default(),
             tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
             workers: config.options.workers.join(", "),
+            credential: config.credential.clone().unwrap_or_default(),
             auto_register_provider: config.auto_register_provider,
         }
     }
@@ -161,6 +164,8 @@ impl InstanceDraft {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .collect();
+        let credential =
+            (!self.credential.trim().is_empty()).then(|| self.credential.trim().to_owned());
         Ok(JoshuaInstanceConfig {
             id: self.id.unwrap_or_else(Id::new_v4),
             name: name.to_owned(),
@@ -173,6 +178,7 @@ impl InstanceDraft {
                 tool_call_parser,
                 workers,
             },
+            credential,
             auto_register_provider: self.auto_register_provider,
         })
     }
@@ -1011,6 +1017,9 @@ fn DeployTab(
                             };
                             rsx! { Text { tag: HtmlTag::P, "Auto-register chat provider: {provider_mode}" } }
                         }
+                        if let Some(ref cred) = instance.config.credential {
+                            Text { tag: HtmlTag::P, "API token (vault credential): {cred}" }
+                        }
                         if let Some(ref device) = instance.config.options.device {
                             Text { tag: HtmlTag::P, "Device: {device}" }
                         }
@@ -1057,6 +1066,7 @@ fn InstanceFormDialog(
     let mut n_ctx = use_signal(|| initial.n_ctx);
     let mut tool_call_parser = use_signal(|| initial.tool_call_parser);
     let mut workers = use_signal(|| initial.workers);
+    let mut credential = use_signal(|| initial.credential);
     let mut auto_register = use_signal(|| initial.auto_register_provider);
     let mut problem = use_signal(|| None::<FormProblem>);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -1078,6 +1088,7 @@ fn InstanceFormDialog(
             n_ctx: n_ctx(),
             tool_call_parser: tool_call_parser(),
             workers: workers(),
+            credential: credential(),
             auto_register_provider: auto_register(),
         };
         match draft.validate() {
@@ -1192,6 +1203,15 @@ fn InstanceFormDialog(
                         value: ReadSignal::from(models_dir),
                         invalid: problem() == Some(FormProblem::ModelsDir),
                         oninput: move |v| { models_dir.set(v); problem.set(None); },
+                    }
+                }
+                Field {
+                    label: rsx! { "Vault credential (API token)" },
+                    hint: rsx! { "Optional vault credential name for Joshua servers using --api-key / JOSHUA_API_KEY. Bind it to http://127.0.0.1:<port> in Security." },
+                    Input {
+                        value: ReadSignal::from(credential),
+                        placeholder: "Optional vault credential name",
+                        oninput: move |v| credential.set(v),
                     }
                 }
                 Checkbox {

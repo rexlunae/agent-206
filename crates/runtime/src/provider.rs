@@ -408,6 +408,17 @@ pub struct Broker<'a> {
     pub root: &'a std::path::Path,
     pub pairing: Option<&'a a206_core::BrokerPairing>,
 }
+/// Perform a direct or vault-brokered JSON request using `config`'s protocol and optional credential.
+pub(crate) async fn request_json(
+    config: &ProviderConfig,
+    broker: Broker<'_>,
+    method: reqwest::Method,
+    url: Url,
+    body: Option<&Value>,
+) -> Result<Value> {
+    call(config, broker, method, url, body).await
+}
+
 async fn call(
     config: &ProviderConfig,
     broker: Broker<'_>,

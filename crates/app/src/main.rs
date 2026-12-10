@@ -666,6 +666,9 @@ mod native {
             tool_call_parser: Option<String>,
             #[arg(long = "worker")]
             workers: Vec<String>,
+            /// Optional vault credential name presented as Bearer token to Joshua (--api-key).
+            #[arg(long)]
+            credential: Option<String>,
             /// Do not automatically register a chat provider when running.
             #[arg(long)]
             no_provider: bool,
@@ -1617,6 +1620,7 @@ mod native {
                             n_ctx,
                             tool_call_parser,
                             workers,
+                            credential,
                             no_provider,
                         } => {
                             let host = match remote {
@@ -1639,6 +1643,7 @@ mod native {
                                         tool_call_parser,
                                         workers,
                                     },
+                                    credential,
                                     auto_register_provider: !no_provider,
                                 },
                             }

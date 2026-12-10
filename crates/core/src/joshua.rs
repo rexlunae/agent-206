@@ -82,6 +82,10 @@ pub struct JoshuaInstanceConfig {
     /// Optional `joshua serve` launch flags.
     #[serde(default)]
     pub options: JoshuaServeOptions,
+    /// Optional vault credential name presented as `Authorization: Bearer <token>`
+    /// through the vault broker (never a raw secret).
+    #[serde(default)]
+    pub credential: Option<String>,
     /// Automatically register and refresh an OpenAI-compatible provider while running.
     #[serde(default = "default_true")]
     pub auto_register_provider: bool,
