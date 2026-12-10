@@ -2610,18 +2610,30 @@ impl Gateway {
                         .map(|p| (p.order, p.pairing.clone()))
                 };
                 let vault_paired = match stored_pairing {
-                    None => false,
+                    None => Some(false),
                     Some((order, pairing)) => {
                         let root = { self.lock()?.root.clone() };
-                        match provider::verify_pairing(&root, &pairing).await {
-                            Ok(_anchor) => true,
-                            Err(_) => {
+                        match tokio::time::timeout(
+                            std::time::Duration::from_millis(500),
+                            provider::verify_pairing(&root, &pairing),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_anchor)) => Some(true),
+                            // Only drop the anchor when the broker explicitly rejects
+                            // the pairing (e.g., vault locked or pairing voided).
+                            // Transient connect/IO errors or timeouts must preserve
+                            // the live anchor so in-flight requests are not disrupted.
+                            Ok(Err(provider::ProviderError::Broker(
+                                a206_broker::ClientError::Broker(_),
+                            ))) => {
                                 let mut slot = self.pairing.lock().map_err(poisoned("pairing"))?;
                                 if slot.as_ref().is_some_and(|p| p.order == order) {
                                     *slot = None;
                                 }
-                                false
+                                Some(false)
                             }
+                            Ok(Err(_)) | Err(_) => None,
                         }
                     }
                 };
@@ -2634,7 +2646,7 @@ impl Gateway {
                     active_runs: self.running.lock().map_err(poisoned("run"))?.len(),
                     active_downloads: self.downloads.lock().map_err(poisoned("download"))?.len(),
                     accepting_work,
-                    vault_paired: Some(vault_paired),
+                    vault_paired,
                     tool_defaults: true,
                     build: Some(a206_core::BUILD_ID.into()),
                     active_background,

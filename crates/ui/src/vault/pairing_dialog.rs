@@ -98,6 +98,7 @@ pub(crate) fn VaultPairingDialog() -> Element {
     let mut checked_pid = use_signal(|| None::<u32>);
     let mut probing_pid = use_signal(|| None::<u32>);
     let mut probe_attempt = use_signal(|| 0_u64);
+    let mut probe_episode = use_signal(|| 0_u64);
     let mut kind = use_signal(|| PromptKind::Hidden);
     let mut step_up = use_signal(|| false);
     let mut busy = use_signal(|| false);
@@ -118,6 +119,8 @@ pub(crate) fn VaultPairingDialog() -> Element {
     use_effect(move || {
         let _attempt = probe_attempt();
         let Some(pid) = unpaired_pid() else {
+            let next_episode = probe_episode.peek().wrapping_add(1);
+            probe_episode.set(next_episode);
             if dismissed_pid.peek().is_some() {
                 dismissed_pid.set(None);
             }
@@ -148,6 +151,7 @@ pub(crate) fn VaultPairingDialog() -> Element {
             return;
         }
         probing_pid.set(Some(pid));
+        let episode = *probe_episode.peek();
 
         #[cfg(not(target_arch = "wasm32"))]
         match super::placement() {
@@ -159,32 +163,37 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 spawn(async move {
                     match sess.status_if_running().await {
                         Ok(Some(status)) => {
-                            if *unpaired_pid.peek() == Some(pid) {
+                            if *probe_episode.peek() == episode && *unpaired_pid.peek() == Some(pid)
+                            {
                                 checked_pid.set(Some(pid));
                                 kind.set(prompt_for_status(
                                     status.exists,
                                     status.unlocked,
                                     status.totp_enrolled.unwrap_or(false),
                                 ));
-                            }
-                            if *probing_pid.peek() == Some(pid) {
-                                probing_pid.set(None);
+                                if *probing_pid.peek() == Some(pid) {
+                                    probing_pid.set(None);
+                                }
                             }
                         }
                         Ok(None) => {
                             // Broker is not running: inspect disk without starting it.
                             let exists = a206_broker::vault_path(&root).exists();
-                            if *unpaired_pid.peek() == Some(pid) {
+                            if *probe_episode.peek() == episode && *unpaired_pid.peek() == Some(pid)
+                            {
                                 checked_pid.set(Some(pid));
                                 kind.set(prompt_for_stopped_broker(exists));
-                            }
-                            if *probing_pid.peek() == Some(pid) {
-                                probing_pid.set(None);
+                                if *probing_pid.peek() == Some(pid) {
+                                    probing_pid.set(None);
+                                }
                             }
                         }
                         Err(_) => {
                             // Transient probe error: retry after a bounded delay.
                             futures_timer::Delay::new(std::time::Duration::from_secs(5)).await;
+                            if *probe_episode.peek() != episode {
+                                return;
+                            }
                             if *probing_pid.peek() == Some(pid) {
                                 probing_pid.set(None);
                             }
@@ -218,6 +227,9 @@ pub(crate) fn VaultPairingDialog() -> Element {
                     a206_core::VaultRequest::Status,
                 )
                 .await;
+                if *probe_episode.peek() != episode {
+                    return;
+                }
                 if let Ok(reply) = reply
                     && let Some(resolved) = prompt_for_web_reply(&reply)
                 {
@@ -231,6 +243,9 @@ pub(crate) fn VaultPairingDialog() -> Element {
                     return;
                 }
                 futures_timer::Delay::new(std::time::Duration::from_secs(5)).await;
+                if *probe_episode.peek() != episode {
+                    return;
+                }
                 if *probing_pid.peek() == Some(pid) {
                     probing_pid.set(None);
                 }
@@ -323,7 +338,15 @@ pub(crate) fn VaultPairingDialog() -> Element {
                     crate::refresh(state).await;
                 }
                 Err(err) if broker_refused(&err, BrokerError::StepUpRequired) => {
-                    step_up.set(true);
+                    // The broker checks step-up before lock state; verify the
+                    // vault is still unlocked before asking for a code.
+                    if session_is_locked(&sess).await {
+                        step_up.set(false);
+                        error.set(None);
+                        kind.set(PromptKind::OpenSecurity { locked: true });
+                    } else {
+                        step_up.set(true);
+                    }
                     busy.set(false);
                 }
                 Err(err) => {

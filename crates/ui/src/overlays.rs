@@ -248,6 +248,7 @@ impl Overlays {
         (self.appearance)()
             || (self.settings)().is_some()
             || (self.mode_prompts)()
+            || (self.palette)()
             || (self.tasks.open)().is_some()
             || (self.details.open)().is_some()
             || self.ticket.is_some_and(|ticket| ticket().is_some())

@@ -456,10 +456,15 @@ async fn gateway_needs_a_verified_pairing_and_never_persists_it() {
         panic!("paired refresh failed");
     };
     assert_eq!(catalog.models[0].key.model, api.id);
-    // A retry that cannot reach the broker is reported but keeps the pairing.
+    // A retry or GatewayStatus poll that cannot reach the broker must not
+    // drop the live pairing anchor.
     let socket = a206_broker::socket_path(dir.path());
     let aside = socket.with_extension("aside");
     std::fs::rename(&socket, &aside).unwrap();
+    let Reply::Gateway(during_outage) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus during broker outage");
+    };
+    assert_eq!(during_outage.vault_paired, None);
     assert!(matches!(
         run(Command::PairBroker {
             pairing: pairing.clone()
