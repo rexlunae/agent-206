@@ -155,6 +155,7 @@ impl Store {
                 plugins: vec![],
                 last_event: 0,
                 managed_joshua_provider: None,
+                joshua_instances: vec![],
                 messengers: vec![],
                 mcp_servers: vec![],
                 jobs: vec![],
@@ -173,9 +174,9 @@ impl Store {
         crate::provider::validate_presets(&store.state.settings.provider_presets)
             .map_err(StoreError::Presets)?;
         store.state.plugins = bundled_plugins(&store.state.plugins)?;
-        // A fresh gateway has no owned child. Retire its persisted connection, not
-        // arbitrary user-configured endpoints that happen to have the same URL.
-        store.state.clear_managed_joshua();
+        // A fresh gateway has no owned child. Retire persisted managed connections
+        // and reset runtime-only Joshua state without touching user-configured providers.
+        store.state.reset_runtime_joshua();
         // A fresh gateway has no MCP sessions: every configured server starts
         // disconnected, and nothing from an earlier session counts as connected.
         store.state.mcp_servers = store

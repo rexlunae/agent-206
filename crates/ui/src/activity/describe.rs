@@ -207,6 +207,25 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 ),
             )
         }
+        EventKind::JoshuaChanged { id } => {
+            let name = snapshot
+                .joshua_instance(*id)
+                .map_or("a Joshua engine", |inst| inst.config.name.as_str());
+            (
+                IconName::Terminal,
+                (
+                    format!("Joshua engine {name} updated"),
+                    Some(Link::Settings(SettingsSection::Joshua)),
+                ),
+            )
+        }
+        EventKind::JoshuaRemoved { .. } => (
+            IconName::Terminal,
+            (
+                "Joshua engine removed".to_owned(),
+                Some(Link::Settings(SettingsSection::Joshua)),
+            ),
+        ),
         EventKind::JobChanged { id } => (
             IconName::Clock,
             match snapshot.jobs.iter().find(|job| job.id == *id) {

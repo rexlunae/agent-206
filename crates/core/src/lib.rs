@@ -11,6 +11,7 @@ pub mod error;
 pub mod extension;
 pub mod ignore;
 pub mod imports;
+pub mod joshua;
 pub mod operations;
 pub mod profiles;
 pub mod prompts;
@@ -26,6 +27,11 @@ pub use agents::{
 pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditReport, AuditRule};
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
+pub use joshua::{
+    DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JoshuaHost,
+    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions,
+    MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT,
+};
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
 };
@@ -1005,6 +1011,9 @@ pub struct Download {
     pub sha256: Option<String>,
     #[serde(default)]
     pub failure: Option<ErrorReport>,
+    /// Target Joshua instance when this download populates an engine's model directory.
+    #[serde(default)]
+    pub joshua_instance: Option<Id>,
 }
 impl Download {
     /// Record a failure in both the structured and the legacy text field.
@@ -1127,6 +1136,9 @@ pub struct Snapshot {
     pub last_event: u64,
     #[serde(default)]
     pub managed_joshua_provider: Option<Id>,
+    /// Configured Joshua engine instances and their live runtime status.
+    #[serde(default)]
+    pub joshua_instances: Vec<JoshuaInstanceState>,
     /// Runtime state of configured messengers; never a grant.
     #[serde(default)]
     pub messengers: Vec<MessengerStatus>,
@@ -1179,9 +1191,31 @@ impl Snapshot {
             .iter()
             .find(|provider| provider.id == id)
     }
-    /// Retire only the connection owned by the managed process, including its model grants.
-    pub fn clear_managed_joshua(&mut self) -> Option<Id> {
-        let provider = self.managed_joshua_provider.take()?;
+    /// The Joshua engine instance with this id.
+    pub fn joshua_instance(&self, id: Id) -> Option<&JoshuaInstanceState> {
+        self.joshua_instances
+            .iter()
+            .find(|instance| instance.config.id == id)
+    }
+    /// Whether `provider` is currently owned by a managed running Joshua instance.
+    pub fn is_managed_joshua_provider(&self, provider: Id) -> bool {
+        self.managed_joshua_provider == Some(provider)
+            || self.joshua_instances.iter().any(|instance| {
+                instance.provider_id == Some(provider) && instance.run_state.is_managed_running()
+            })
+    }
+    /// Retire a single provider owned by a managed Joshua process, including its model grants.
+    pub fn clear_managed_joshua_provider(&mut self, provider: Id) -> bool {
+        let had = self.settings.providers.iter().any(|p| p.id == provider)
+            || self.catalogs.iter().any(|c| c.provider == provider);
+        if self.managed_joshua_provider == Some(provider) {
+            self.managed_joshua_provider = None;
+        }
+        for instance in &mut self.joshua_instances {
+            if instance.provider_id == Some(provider) {
+                instance.provider_id = None;
+            }
+        }
         self.settings.providers.retain(|entry| entry.id != provider);
         self.catalogs.retain(|catalog| catalog.provider != provider);
         for thread in &mut self.threads {
@@ -1200,7 +1234,37 @@ impl Snapshot {
                 .retain(|key| key.provider != provider);
             thread.grant.models.retain(|key| key.provider != provider);
         }
-        self.settings.revision += 1;
+        if had {
+            self.settings.revision += 1;
+        }
+        had
+    }
+    /// Reset all runtime-only Joshua state on gateway startup and retire any stale managed providers.
+    pub fn reset_runtime_joshua(&mut self) {
+        self.clear_managed_joshua();
+        let stale_providers: Vec<Id> = self
+            .joshua_instances
+            .iter()
+            .filter_map(|instance| instance.provider_id)
+            .collect();
+        for instance in &mut self.joshua_instances {
+            instance.run_state = JoshuaRunState::Stopped;
+            instance.deploy_running = false;
+            instance.provider_id = None;
+            for model in &mut instance.models {
+                model.loaded = false;
+                model.in_flight = None;
+                model.max_concurrency = None;
+            }
+        }
+        for provider in stale_providers {
+            self.clear_managed_joshua_provider(provider);
+        }
+    }
+    /// Retire only the connection owned by the managed process, including its model grants.
+    pub fn clear_managed_joshua(&mut self) -> Option<Id> {
+        let provider = self.managed_joshua_provider.take()?;
+        self.clear_managed_joshua_provider(provider);
         Some(provider)
     }
 }
@@ -1294,6 +1358,14 @@ pub enum EventKind {
         project: Id,
         item: Id,
     },
+    /// A Joshua engine instance's configuration, runtime state, or model inventory changed.
+    JoshuaChanged {
+        id: Id,
+    },
+    /// A Joshua engine instance was removed.
+    JoshuaRemoved {
+        id: Id,
+    },
 }
 
 impl EventKind {
@@ -1354,6 +1426,66 @@ pub enum Command {
     },
     StopJoshua,
     JoshuaStatus,
+    /// Create or update a configured Joshua engine instance.
+    SaveJoshuaInstance {
+        config: JoshuaInstanceConfig,
+    },
+    /// Remove a stopped Joshua engine instance.
+    DeleteJoshuaInstance {
+        id: Id,
+    },
+    /// Start a configured Joshua instance (`joshua serve --model-dir ...`) and register its provider.
+    StartJoshuaInstance {
+        id: Id,
+    },
+    /// Stop a managed Joshua instance. Refuses to stop externally-started servers.
+    StopJoshuaInstance {
+        id: Id,
+    },
+    /// Stop and restart a managed Joshua instance.
+    RestartJoshuaInstance {
+        id: Id,
+    },
+    /// Probe binary installation, process liveness, `/v1/models`, `/status`, and model directory.
+    RefreshJoshuaInstance {
+        id: Id,
+    },
+    /// Install or update `joshua` on the instance's host (local or SSH).
+    InstallJoshua {
+        id: Id,
+        update: bool,
+    },
+    /// Load a model on a running Joshua instance (`POST /v1/models/load`).
+    LoadJoshuaModel {
+        instance_id: Id,
+        model: String,
+        n_ctx: Option<u32>,
+    },
+    /// Unload a model on a running Joshua instance (`POST /v1/models/unload`).
+    UnloadJoshuaModel {
+        instance_id: Id,
+        model_id: String,
+    },
+    /// Delete an unloaded GGUF file from an instance's model directory.
+    DeleteJoshuaModel {
+        instance_id: Id,
+        path: String,
+    },
+    /// Search Hugging Face Hub for GGUF model repositories.
+    SearchModelHub {
+        query: String,
+        limit: u16,
+    },
+    /// List GGUF files (quantizations, sizes, SHA-256 digests) in a Hugging Face Hub repo.
+    ListHubModelFiles {
+        repo_id: String,
+    },
+    /// Download a GGUF file from Hugging Face Hub into a Joshua instance's model directory.
+    DownloadHubModel {
+        instance_id: Id,
+        repo_id: String,
+        file_path: String,
+    },
     Snapshot,
     SaveSettings(Box<Settings>),
     /// Read-only review of a user-selected installation on the gateway host.
@@ -1829,6 +1961,19 @@ impl Command {
             Self::StartJoshua { .. } => "start_joshua",
             Self::StopJoshua => "stop_joshua",
             Self::JoshuaStatus => "joshua_status",
+            Self::SaveJoshuaInstance { .. } => "save_joshua_instance",
+            Self::DeleteJoshuaInstance { .. } => "delete_joshua_instance",
+            Self::StartJoshuaInstance { .. } => "start_joshua_instance",
+            Self::StopJoshuaInstance { .. } => "stop_joshua_instance",
+            Self::RestartJoshuaInstance { .. } => "restart_joshua_instance",
+            Self::RefreshJoshuaInstance { .. } => "refresh_joshua_instance",
+            Self::InstallJoshua { .. } => "install_joshua",
+            Self::LoadJoshuaModel { .. } => "load_joshua_model",
+            Self::UnloadJoshuaModel { .. } => "unload_joshua_model",
+            Self::DeleteJoshuaModel { .. } => "delete_joshua_model",
+            Self::SearchModelHub { .. } => "search_model_hub",
+            Self::ListHubModelFiles { .. } => "list_hub_model_files",
+            Self::DownloadHubModel { .. } => "download_hub_model",
             Self::Snapshot => "snapshot",
             Self::SaveSettings(..) => "save_settings",
             Self::PreviewImport { .. } => "preview_import",
@@ -1960,6 +2105,9 @@ pub enum Reply {
     TicketHistory(TicketHistory),
     TicketTrail(TicketTrail),
     AgentQueue(Box<AgentQueue>),
+    JoshuaInstance(Box<JoshuaInstanceState>),
+    HubModels(Vec<HubModelSummary>),
+    HubFiles(Vec<HubGgufFile>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.
@@ -2582,6 +2730,7 @@ mod tests {
             error: None,
             sha256: None,
             failure: None,
+            joshua_instance: None,
         };
         let report = ErrorReport::new(ErrorKind::Provider, Uuid::new_v4().to_string()).caused_by(
             ErrorReport::new(ErrorKind::Other, Uuid::new_v4().to_string()),

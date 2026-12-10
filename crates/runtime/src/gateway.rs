@@ -198,6 +198,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Joshua(#[from] crate::joshua::JoshuaError),
     #[error(transparent)]
+    Hub(#[from] crate::hub::HubError),
+    #[error(transparent)]
     Provider(#[from] provider::ProviderError),
     #[error(transparent)]
     Endpoint(#[from] provider::EndpointError),
@@ -326,6 +328,7 @@ impl crate::error::Classified for GatewayError {
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
+            Self::Hub(error) => return classify(error),
             Self::Provider(error) => return classify(error),
             Self::Endpoint(error) => return classify(error),
             Self::Presets(error) => return classify(error),
@@ -935,6 +938,820 @@ impl Gateway {
         store.persist(Some(EventKind::SettingsChanged))?;
         Ok(())
     }
+
+    fn read_log_tail(path: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let line = text
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())?;
+        const LIMIT: usize = 240;
+        if line.len() <= LIMIT {
+            Some(line.to_owned())
+        } else {
+            let end = line.floor_char_boundary(LIMIT);
+            Some(format!("{}…", &line[..end]))
+        }
+    }
+
+    fn clear_joshua_instance_provider(&self, instance_id: Id) -> Result<()> {
+        let mut store = self.lock()?;
+        let provider = store
+            .state
+            .joshua_instances
+            .iter()
+            .find(|i| i.config.id == instance_id)
+            .and_then(|i| i.provider_id);
+        let Some(provider) = provider else {
+            return Ok(());
+        };
+        let running = self.running.lock().map_err(poisoned("run"))?;
+        for thread in &store.state.threads {
+            if thread
+                .model
+                .as_ref()
+                .is_some_and(|key| key.provider == provider)
+                && let Some(token) = running.get(&thread.id)
+            {
+                token.cancel();
+            }
+        }
+        drop(running);
+        store.state.clear_managed_joshua_provider(provider);
+        store.persist(Some(EventKind::SettingsChanged))?;
+        Ok(())
+    }
+
+    fn joshua_auth(
+        &self,
+        config: &JoshuaInstanceConfig,
+    ) -> Result<Option<crate::joshua::client::JoshuaBrokerAuth>> {
+        let Some(credential) = config
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let root = self.lock()?.root.clone();
+        let pairing = self.pairing()?;
+        Ok(Some(crate::joshua::client::JoshuaBrokerAuth {
+            credential: credential.to_owned(),
+            root,
+            pairing,
+        }))
+    }
+
+    fn ensure_joshua_provider(&self, instance_id: Id) -> Result<Option<Id>> {
+        let mut store = self.lock()?;
+        let Some(idx) = store
+            .state
+            .joshua_instances
+            .iter()
+            .position(|i| i.config.id == instance_id)
+        else {
+            return Ok(None);
+        };
+        let config = store.state.joshua_instances[idx].config.clone();
+        if !config.auto_register_provider {
+            return Ok(store.state.joshua_instances[idx].provider_id);
+        }
+        let base_url = config.api_base_url();
+        let existing_id = store.state.joshua_instances[idx].provider_id;
+        let provider_id = if let Some(id) = existing_id
+            && let Some(existing) = store
+                .state
+                .settings
+                .providers
+                .iter_mut()
+                .find(|p| p.id == id)
+        {
+            existing.label = config.name;
+            existing.base_url = base_url;
+            existing.credential = config.credential;
+            existing.api = ProviderApi::default();
+            id
+        } else {
+            let id = Id::new_v4();
+            store.state.settings.providers.push(ProviderConfig {
+                id,
+                label: config.name,
+                base_url,
+                credential: config.credential,
+                api: ProviderApi::default(),
+            });
+            store.state.joshua_instances[idx].provider_id = Some(id);
+            id
+        };
+        store.state.settings.revision += 1;
+        store.persist(Some(EventKind::SettingsChanged))?;
+        Ok(Some(provider_id))
+    }
+
+    async fn refresh_provider_catalog_best_effort(&self, provider: Id) {
+        let config = match self.lock() {
+            Ok(store) => store
+                .state
+                .settings
+                .providers
+                .iter()
+                .find(|p| p.id == provider)
+                .cloned(),
+            Err(_) => None,
+        };
+        let Some(config) = config else {
+            return;
+        };
+        let root = match self.lock() {
+            Ok(store) => store.root.clone(),
+            Err(_) => return,
+        };
+        let pairing = match self.pairing() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let broker = provider::Broker {
+            root: &root,
+            pairing: pairing.as_ref(),
+        };
+        if let Ok(catalog) = provider::catalog(&config, broker).await
+            && let Ok(mut store) = self.lock()
+            && store.state.settings.providers.contains(&config)
+        {
+            store.state.catalogs.retain(|c| c.provider != provider);
+            store.state.catalogs.push(catalog);
+            if let Err(err) = store.persist(Some(EventKind::CatalogChanged { provider })) {
+                crate::error::handle("refresh_joshua_catalog", &err);
+            }
+        }
+    }
+
+    async fn save_joshua_instance(&self, mut config: JoshuaInstanceConfig) -> Result<Reply> {
+        config.name = config.name.trim().to_owned();
+        config.models_dir = config.models_dir.trim().to_owned();
+        config.credential = config
+            .credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if config.models_dir.is_empty() {
+            config.models_dir = DEFAULT_JOSHUA_MODELS_DIR.to_owned();
+        }
+        crate::joshua::validate_instance_config(&config)?;
+        // Check live process ownership (including Starting) before allowing endpoint edits.
+        let owned_alive = {
+            let mut manager = self.joshua.lock().await;
+            manager.check_instance(config.id)?.is_some()
+        };
+        let mut store = self.lock()?;
+        if store
+            .state
+            .joshua_instances
+            .iter()
+            .any(|i| i.config.id != config.id && i.config.local_port == config.local_port)
+        {
+            return Err(crate::joshua::JoshuaError::PortConflict {
+                port: config.local_port,
+            }
+            .into());
+        }
+        let (state, provider_sync) = if let Some(existing) = store
+            .state
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == config.id)
+        {
+            let active_owned = owned_alive
+                || existing.run_state.is_managed_running()
+                || matches!(existing.run_state, JoshuaRunState::Starting);
+            if active_owned
+                && (existing.config.host != config.host
+                    || existing.config.local_port != config.local_port
+                    || existing.config.models_dir != config.models_dir
+                    || existing.config.credential != config.credential)
+            {
+                return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+            }
+            existing.config = config.clone();
+            let linked = existing.provider_id;
+            (existing.clone(), linked)
+        } else {
+            let mut created = JoshuaInstanceState::new(config.clone());
+            if matches!(created.config.host, JoshuaHost::Local)
+                && let Ok(dir) = crate::joshua::resolve_local_models_dir(&created.config.models_dir)
+            {
+                created.models = crate::joshua::scan_local_ggufs(&dir);
+            }
+            store.state.joshua_instances.push(created.clone());
+            (created, None)
+        };
+        // Keep the linked auto-registered chat provider synchronized immediately
+        // when allowed edits (e.g. rotating an external engine's vault credential) are saved.
+        if let Some(provider_id) = provider_sync
+            && let Some(provider) = store
+                .state
+                .settings
+                .providers
+                .iter_mut()
+                .find(|p| p.id == provider_id)
+        {
+            provider.label = config.name.clone();
+            provider.base_url = config.api_base_url();
+            provider.credential = config.credential.clone();
+            store.state.settings.revision += 1;
+            store.persist(Some(EventKind::SettingsChanged))?;
+        }
+        store.persist(Some(EventKind::JoshuaChanged { id: config.id }))?;
+        Ok(Reply::JoshuaInstance(Box::new(state)))
+    }
+
+    async fn delete_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let mut manager = self.joshua.lock().await;
+        if manager.check_instance(id)?.is_some() {
+            return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+        }
+        let mut store = self.lock()?;
+        let Some(pos) = store
+            .state
+            .joshua_instances
+            .iter()
+            .position(|i| i.config.id == id)
+        else {
+            return Err(crate::joshua::JoshuaError::NotFound.into());
+        };
+        if store.state.joshua_instances[pos]
+            .run_state
+            .is_managed_running()
+            || matches!(
+                store.state.joshua_instances[pos].run_state,
+                JoshuaRunState::Starting
+            )
+        {
+            return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+        }
+        let provider_id = store.state.joshua_instances[pos].provider_id;
+        store.state.joshua_instances.remove(pos);
+        if let Some(provider) = provider_id {
+            store.state.clear_managed_joshua_provider(provider);
+        }
+        store.persist(Some(EventKind::JoshuaRemoved { id }))?;
+        Ok(Reply::Ok)
+    }
+
+    async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let (config, root) = {
+            let store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instance(id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            (instance.config.clone(), store.root.clone())
+        };
+
+        let pid = {
+            let mut manager = self.joshua.lock().await;
+            manager.start_instance(&config, &root).await?
+        };
+
+        // Mark Starting immediately so the process stays controllable even if interrupted.
+        {
+            let mut store = self.lock()?;
+            if let Some(instance) = store
+                .state
+                .joshua_instances
+                .iter_mut()
+                .find(|i| i.config.id == id)
+            {
+                instance.run_state = JoshuaRunState::Starting;
+                store.persist(Some(EventKind::JoshuaChanged { id }))?;
+            }
+        }
+
+        let auth = self.joshua_auth(&config)?;
+        // Wait for Joshua's HTTP API (`/v1/models`) to answer, checking process liveness.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let alive = {
+                let mut manager = self.joshua.lock().await;
+                manager.check_instance(id)?
+            };
+            if alive.is_none() {
+                break;
+            }
+            let (run_state, _) =
+                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await?;
+            if run_state.is_running() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
+        let managed_pid = {
+            let mut manager = self.joshua.lock().await;
+            manager.check_instance(id)?
+        };
+        let (run_state, models) =
+            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await?;
+        let detection = crate::joshua::detect_binary(&config.host)
+            .await
+            .unwrap_or_default();
+
+        // Distinguish exited process vs. readiness timeout vs. genuinely ready.
+        if !run_state.is_running() {
+            self.clear_joshua_instance_provider(id)?;
+            let failure_state = if managed_pid.is_none() {
+                let detail = Self::read_log_tail(&root.join(format!("joshua-{}.log", id.simple())))
+                    .unwrap_or_else(|| "process exited without log output".to_owned());
+                JoshuaRunState::Error {
+                    message: detail.clone(),
+                }
+            } else {
+                JoshuaRunState::Starting
+            };
+            {
+                let mut store = self.lock()?;
+                if let Some(instance) = store
+                    .state
+                    .joshua_instances
+                    .iter_mut()
+                    .find(|i| i.config.id == id)
+                {
+                    instance.run_state = failure_state.clone();
+                    instance.models = models;
+                    if detection.installed_version.is_some() {
+                        instance.installed_version = detection.installed_version;
+                    }
+                    if detection.binary_path.is_some() {
+                        instance.binary_path = detection.binary_path;
+                    }
+                    store.persist(Some(EventKind::JoshuaChanged { id }))?;
+                }
+            }
+            return match failure_state {
+                JoshuaRunState::Error { message } => {
+                    Err(crate::joshua::JoshuaError::StartupExited { detail: message }.into())
+                }
+                _ => Err(crate::joshua::JoshuaError::StartupTimeout.into()),
+            };
+        }
+
+        let provider_id = self.ensure_joshua_provider(id)?;
+
+        let updated = {
+            let mut store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instances
+                .iter_mut()
+                .find(|i| i.config.id == id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            instance.run_state = run_state;
+            instance.models = models;
+            if detection.installed_version.is_some() {
+                instance.installed_version = detection.installed_version;
+            }
+            if detection.binary_path.is_some() {
+                instance.binary_path = detection.binary_path;
+            }
+            let copy = instance.clone();
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+            copy
+        };
+
+        if let Some(provider) = provider_id {
+            self.refresh_provider_catalog_best_effort(provider).await;
+        }
+
+        Ok(Reply::JoshuaInstance(Box::new(updated)))
+    }
+
+    async fn stop_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let config = {
+            let store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instance(id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            if instance.run_state.is_external() {
+                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
+            }
+            instance.config.clone()
+        };
+
+        let stopped = {
+            let mut manager = self.joshua.lock().await;
+            manager.stop_instance(id).await?
+        };
+        let auth = self.joshua_auth(&config)?;
+        if !stopped {
+            let (probe_state, _) =
+                crate::joshua::probe_instance(&config, None, auth.clone()).await?;
+            if probe_state.is_external() {
+                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
+            }
+        }
+
+        self.clear_joshua_instance_provider(id)?;
+        let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await?;
+        let updated = {
+            let mut store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instances
+                .iter_mut()
+                .find(|i| i.config.id == id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            instance.run_state = run_state;
+            instance.models = models;
+            let copy = instance.clone();
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+            copy
+        };
+        Ok(Reply::JoshuaInstance(Box::new(updated)))
+    }
+
+    async fn restart_joshua_instance(&self, id: Id) -> Result<Reply> {
+        self.stop_joshua_instance(id).await?;
+        self.start_joshua_instance(id).await
+    }
+
+    async fn refresh_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let config = {
+            let store = self.lock()?;
+            store
+                .state
+                .joshua_instance(id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?
+                .config
+                .clone()
+        };
+        let managed_pid = {
+            let mut manager = self.joshua.lock().await;
+            manager.check_instance(id)?
+        };
+        let auth = self.joshua_auth(&config)?;
+        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
+        let detection = crate::joshua::detect_binary(&config.host)
+            .await
+            .unwrap_or_default();
+
+        let provider_id = if run_state.is_running() {
+            self.ensure_joshua_provider(id)?
+        } else {
+            self.clear_joshua_instance_provider(id)?;
+            None
+        };
+
+        let updated = {
+            let mut store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instances
+                .iter_mut()
+                .find(|i| i.config.id == id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            instance.run_state = run_state;
+            instance.models = models;
+            instance.installed_version = detection.installed_version;
+            instance.binary_path = detection.binary_path;
+            let copy = instance.clone();
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+            copy
+        };
+
+        if let Some(provider) = provider_id {
+            self.refresh_provider_catalog_best_effort(provider).await;
+        }
+        Ok(Reply::JoshuaInstance(Box::new(updated)))
+    }
+
+    async fn install_joshua(&self, id: Id, update: bool) -> Result<Reply> {
+        let host = {
+            let mut store = self.lock()?;
+            let instance = store
+                .state
+                .joshua_instances
+                .iter_mut()
+                .find(|i| i.config.id == id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            if instance.run_state.is_external() {
+                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
+            }
+            if instance.deploy_running {
+                return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+            }
+            instance.deploy_running = true;
+            instance.deploy_log.clear();
+            instance.push_deploy_line(if update {
+                "Starting joshua update…".to_owned()
+            } else {
+                "Starting joshua install…".to_owned()
+            });
+            let host = instance.config.host.clone();
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+            host
+        };
+
+        // Detached background install/update job; streams output lines into `deploy_log`
+        // and updates `deploy_running` + `installed_version` on completion.
+        let gateway = self.clone();
+        tokio::spawn(async move {
+            let gw_line = gateway.clone();
+            let result = crate::joshua::install_or_update(&host, update, move |line| {
+                if let Ok(mut store) = gw_line.lock()
+                    && let Some(inst) = store
+                        .state
+                        .joshua_instances
+                        .iter_mut()
+                        .find(|i| i.config.id == id)
+                {
+                    inst.push_deploy_line(line);
+                    if let Err(err) = store.persist(Some(EventKind::JoshuaChanged { id })) {
+                        crate::error::handle("persist_joshua_deploy_line", &err);
+                    }
+                }
+            })
+            .await;
+
+            if let Ok(mut store) = gateway.lock()
+                && let Some(inst) = store
+                    .state
+                    .joshua_instances
+                    .iter_mut()
+                    .find(|i| i.config.id == id)
+            {
+                inst.deploy_running = false;
+                match result {
+                    Ok(detection) => {
+                        inst.installed_version = detection.installed_version;
+                        inst.binary_path = detection.binary_path;
+                        inst.push_deploy_line("Install complete.".to_owned());
+                    }
+                    Err(err) => {
+                        inst.push_deploy_line(format!("Install failed: {err}"));
+                    }
+                }
+                if let Err(err) = store.persist(Some(EventKind::JoshuaChanged { id })) {
+                    crate::error::handle("persist_joshua_deploy", &err);
+                }
+            }
+        });
+
+        let snapshot = self
+            .lock()?
+            .state
+            .joshua_instance(id)
+            .cloned()
+            .ok_or(crate::joshua::JoshuaError::NotFound)?;
+        Ok(Reply::JoshuaInstance(Box::new(snapshot)))
+    }
+
+    async fn load_joshua_model(
+        &self,
+        instance_id: Id,
+        model: String,
+        n_ctx: Option<u32>,
+    ) -> Result<Reply> {
+        let config = {
+            let store = self.lock()?;
+            store
+                .state
+                .joshua_instance(instance_id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?
+                .config
+                .clone()
+        };
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
+            .map_err(crate::joshua::JoshuaError::Api)?;
+        client
+            .load_model(&model, n_ctx)
+            .await
+            .map_err(crate::joshua::JoshuaError::Api)?;
+        self.refresh_joshua_instance(instance_id).await
+    }
+
+    async fn unload_joshua_model(&self, instance_id: Id, model_id: String) -> Result<Reply> {
+        let config = {
+            let store = self.lock()?;
+            store
+                .state
+                .joshua_instance(instance_id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?
+                .config
+                .clone()
+        };
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
+            .map_err(crate::joshua::JoshuaError::Api)?;
+        client
+            .unload_model(&model_id)
+            .await
+            .map_err(crate::joshua::JoshuaError::Api)?;
+        self.refresh_joshua_instance(instance_id).await
+    }
+
+    async fn delete_joshua_model(&self, instance_id: Id, path: String) -> Result<Reply> {
+        let (config, was_live) = {
+            let store = self.lock()?;
+            let inst = store
+                .state
+                .joshua_instance(instance_id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            let live =
+                inst.run_state.is_running() || matches!(inst.run_state, JoshuaRunState::Starting);
+            (inst.config.clone(), live)
+        };
+        let owned_alive = {
+            let mut manager = self.joshua.lock().await;
+            manager.check_instance(instance_id)?.is_some()
+        };
+        // Query authoritative live load state so a model auto-loaded by a recent chat
+        // cannot be deleted out from under Joshua. Refuse if a live engine's status
+        // cannot be determined.
+        let auth = self.joshua_auth(&config)?;
+        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
+            .map_err(crate::joshua::JoshuaError::Api)?;
+        match client.status().await {
+            Ok(status) => {
+                let stem = std::path::Path::new(&path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned());
+                let is_loaded = status
+                    .models
+                    .iter()
+                    .any(|m| m.id == path || stem.as_deref() == Some(m.id.as_str()));
+                if is_loaded {
+                    return Err(crate::joshua::JoshuaError::ModelLoaded.into());
+                }
+            }
+            Err(err) if was_live || owned_alive || crate::joshua::is_auth_or_broker_error(&err) => {
+                return Err(crate::joshua::JoshuaError::Api(err).into());
+            }
+            Err(_) => {}
+        }
+        crate::joshua::delete_model_file(&config.host, &config.models_dir, &path).await?;
+        self.refresh_joshua_instance(instance_id).await
+    }
+
+    async fn download_hub_model(
+        &self,
+        instance_id: Id,
+        repo_id: String,
+        file_path: String,
+    ) -> Result<Reply> {
+        let instance_config = {
+            let store = self.lock()?;
+            store
+                .state
+                .joshua_instance(instance_id)
+                .ok_or(crate::joshua::JoshuaError::NotFound)?
+                .config
+                .clone()
+        };
+
+        let hub = crate::hub::HubClient::default_hub()?;
+        let files = hub.list_gguf_files(&repo_id).await?;
+        let file = files
+            .into_iter()
+            .find(|f| f.path == file_path)
+            .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
+                path: file_path.clone(),
+            })?;
+
+        let file_name = std::path::Path::new(&file.path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
+                path: file_path.clone(),
+            })?;
+
+        let parsed = url::Url::parse(&file.download_url).map_err(GatewayError::DownloadUrl)?;
+        check(
+            parsed.scheme() == "https"
+                && parsed.username().is_empty()
+                && parsed.password().is_none(),
+            GatewayError::Invalid("downloads require credential-free HTTPS URLs"),
+        )?;
+
+        let expected_sha256 =
+            file.sha256
+                .clone()
+                .ok_or_else(|| crate::hub::HubError::MissingDigest {
+                    path: file.path.clone(),
+                })?;
+
+        let download = Download {
+            id: Id::new_v4(),
+            name: file_name.clone(),
+            source: parsed.origin().ascii_serialization(),
+            received: 0,
+            total: (file.size_bytes > 0).then_some(file.size_bytes),
+            state: DownloadState::Queued,
+            error: None,
+            sha256: Some(expected_sha256),
+            failure: None,
+            joshua_instance: Some(instance_id),
+        };
+
+        let (target_dir, remote_ssh) = {
+            let mut store = self.lock()?;
+            let (dir, remote) = match &instance_config.host {
+                JoshuaHost::Local => (
+                    crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                    None,
+                ),
+                JoshuaHost::Ssh { endpoint, .. } => (
+                    store.root.join("joshua-staging"),
+                    Some((endpoint.clone(), instance_config.models_dir.clone())),
+                ),
+            };
+            std::fs::create_dir_all(&dir).map_err(GatewayError::DownloadDirectory)?;
+            if remote.is_none() {
+                check(
+                    !dir.join(&download.name).exists(),
+                    GatewayError::Conflict("destination already exists"),
+                )?;
+            }
+            check(
+                !store.state.downloads.iter().any(|d| {
+                    d.name == download.name
+                        && matches!(d.state, DownloadState::Running | DownloadState::Queued)
+                }),
+                GatewayError::Conflict("filename already has an active transfer"),
+            )?;
+            store.state.downloads.push(download.clone());
+            store.persist(Some(EventKind::DownloadChanged(download.clone())))?;
+            (dir, remote)
+        };
+
+        let token = tokio_util::sync::CancellationToken::new();
+        self.downloads
+            .lock()
+            .map_err(poisoned("transfer"))?
+            .insert(download.id, token.clone());
+
+        let gateway = self.clone();
+        let job = download.clone();
+        let url = file.download_url;
+        // Detached background model download task; tracks progress and failure through
+        // `DownloadChanged`, uploads atomically over SSH when remote, and refreshes the instance.
+        tokio::spawn(async move {
+            let transfer_result = tokio::select! {
+                res = async {
+                    gateway.transfer(&job, &target_dir, &url).await?;
+                    if let Some((endpoint, remote_dir)) = &remote_ssh {
+                        let staged = target_dir.join(&job.name);
+                        let upload = crate::joshua::upload_verified_file_to_ssh(
+                            endpoint,
+                            remote_dir,
+                            &job.name,
+                            &staged,
+                        )
+                        .await;
+                        if let Err(err) = std::fs::remove_file(&staged) {
+                            tracing::warn!(error = &err as &dyn std::error::Error, "could not remove Joshua staging file");
+                        }
+                        upload?;
+                    }
+                    Ok::<_, GatewayError>(())
+                } => res,
+                _ = token.cancelled() => Err(GatewayError::DownloadCancelled),
+            };
+
+            match transfer_result {
+                Ok(()) => {
+                    if let Err(err) = gateway.refresh_joshua_instance(instance_id).await {
+                        crate::error::handle("refresh_joshua_after_download", &err);
+                    }
+                }
+                Err(error) => {
+                    let report = crate::error::report(&error).with_correlation(job.id);
+                    let update = gateway.update_download(job.id, |d| {
+                        if d.state != DownloadState::Cancelled {
+                            d.state = DownloadState::Failed;
+                            crate::error::record("download", &report);
+                            d.fail(report);
+                        }
+                    });
+                    if let Err(err) = update {
+                        crate::error::handle("persist_download_failure", &err);
+                    }
+                }
+            }
+            if let Ok(mut tokens) = gateway.downloads.lock() {
+                tokens.remove(&job.id);
+            }
+        });
+
+        Ok(Reply::Download(download))
+    }
     pub async fn request(&self, request: Request<Command>) -> Response<Reply> {
         self.request_with_effect(request).await.0
     }
@@ -1024,6 +1841,8 @@ impl Gateway {
                 | Command::Drain
                 | Command::CancelDrain
                 | Command::JoshuaStatus
+                | Command::SearchModelHub { .. }
+                | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
                 | Command::GitStatus { .. }
                 | Command::ReadDocument { .. }
@@ -1214,7 +2033,19 @@ impl Gateway {
             &settings.mcp_servers,
             &settings.program_directories,
         )?;
-        if let Some(id) = store.state.managed_joshua_provider {
+        let mut protected_joshua_providers: Vec<Id> = store
+            .state
+            .joshua_instances
+            .iter()
+            .filter(|instance| instance.run_state.is_managed_running())
+            .filter_map(|instance| instance.provider_id)
+            .collect();
+        if let Some(id) = store.state.managed_joshua_provider
+            && !protected_joshua_providers.contains(&id)
+        {
+            protected_joshua_providers.push(id);
+        }
+        for id in protected_joshua_providers {
             let owned = store
                 .state
                 .settings
@@ -1871,6 +2702,43 @@ impl Gateway {
                 manager.stop().await?;
                 self.clear_managed_joshua()?;
                 Ok(Reply::Ok)
+            }
+            Command::SaveJoshuaInstance { config } => self.save_joshua_instance(config).await,
+            Command::DeleteJoshuaInstance { id } => self.delete_joshua_instance(id).await,
+            Command::StartJoshuaInstance { id } => self.start_joshua_instance(id).await,
+            Command::StopJoshuaInstance { id } => self.stop_joshua_instance(id).await,
+            Command::RestartJoshuaInstance { id } => self.restart_joshua_instance(id).await,
+            Command::RefreshJoshuaInstance { id } => self.refresh_joshua_instance(id).await,
+            Command::InstallJoshua { id, update } => self.install_joshua(id, update).await,
+            Command::LoadJoshuaModel {
+                instance_id,
+                model,
+                n_ctx,
+            } => self.load_joshua_model(instance_id, model, n_ctx).await,
+            Command::UnloadJoshuaModel {
+                instance_id,
+                model_id,
+            } => self.unload_joshua_model(instance_id, model_id).await,
+            Command::DeleteJoshuaModel { instance_id, path } => {
+                self.delete_joshua_model(instance_id, path).await
+            }
+            Command::SearchModelHub { query, limit } => {
+                let hub = crate::hub::HubClient::default_hub()?;
+                let results = hub.search_gguf_models(&query, limit).await?;
+                Ok(Reply::HubModels(results))
+            }
+            Command::ListHubModelFiles { repo_id } => {
+                let hub = crate::hub::HubClient::default_hub()?;
+                let files = hub.list_gguf_files(&repo_id).await?;
+                Ok(Reply::HubFiles(files))
+            }
+            Command::DownloadHubModel {
+                instance_id,
+                repo_id,
+                file_path,
+            } => {
+                self.download_hub_model(instance_id, repo_id, file_path)
+                    .await
             }
             Command::Events { after } => Ok(Reply::Events(self.lock()?.events(after)?)),
             Command::SaveSettings(settings) => self.save_settings(settings),
@@ -2566,8 +3434,12 @@ impl Gateway {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                     }
-                    self.joshua.lock().await.stop().await?;
-                    self.clear_managed_joshua()?;
+                    self.joshua.lock().await.stop_all().await;
+                    {
+                        let mut store = self.lock()?;
+                        store.state.reset_runtime_joshua();
+                        store.persist(Some(EventKind::SettingsChanged))?;
+                    }
                     self.mcp.stop_all()?;
                     Ok::<_, GatewayError>(())
                 })
@@ -2639,6 +3511,7 @@ impl Gateway {
             error: None,
             sha256,
             failure: None,
+            joshua_instance: None,
         };
         let target = {
             let mut store = self.lock()?;
@@ -3206,6 +4079,7 @@ mod tests {
                         error: None,
                         sha256: None,
                         failure: None,
+                        joshua_instance: None,
                     })))
                     .unwrap();
             }
@@ -3464,6 +4338,7 @@ mod tests {
                 error: None,
                 sha256: (scenario == "integrity").then(|| "0".repeat(64)),
                 failure: None,
+                joshua_instance: None,
             };
             gateway.lock().unwrap().state.downloads.push(job.clone());
             if scenario == "collision" {
@@ -3847,5 +4722,253 @@ mod tests {
             "one-shot job should disable once actually run"
         );
         assert!(ran.last.is_some(), "one-shot job should record its run");
+    }
+
+    #[tokio::test]
+    async fn joshua_instances_support_multiple_hosts_and_refuse_port_collisions() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        let local_id = Id::new_v4();
+        let remote_id = Id::new_v4();
+
+        let local_cfg = JoshuaInstanceConfig {
+            id: local_id,
+            name: "Local Engine".into(),
+            host: JoshuaHost::Local,
+            local_port: 18331,
+            models_dir: root.path().join("models").to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance {
+                    config: local_cfg.clone(),
+                },
+            })
+            .await
+            .body;
+        assert!(matches!(reply, Reply::JoshuaInstance(_)));
+
+        // Duplicate local_port on a second instance is refused with Conflict.
+        let colliding = JoshuaInstanceConfig {
+            id: remote_id,
+            name: "Remote GPU".into(),
+            host: JoshuaHost::Ssh {
+                endpoint: "ssh://user@gpu-box.example".into(),
+                remote_port: 8331,
+            },
+            local_port: 18331,
+            models_dir: "~/models".into(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        let err = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: colliding },
+            })
+            .await
+            .body;
+        assert!(
+            matches!(err, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+            "expected Conflict for duplicate port, got {err:?}"
+        );
+
+        // Distinct local_port succeeds and both instances coexist.
+        let remote_cfg = JoshuaInstanceConfig {
+            id: remote_id,
+            name: "Remote GPU".into(),
+            host: JoshuaHost::Ssh {
+                endpoint: "ssh://user@gpu-box.example".into(),
+                remote_port: 8331,
+            },
+            local_port: 18332,
+            models_dir: "~/models".into(),
+            options: JoshuaServeOptions {
+                device: Some("cuda".into()),
+                n_ctx: Some(8192),
+                ..Default::default()
+            },
+            credential: None,
+            auto_register_provider: true,
+        };
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: remote_cfg },
+            })
+            .await
+            .body;
+        assert!(matches!(reply, Reply::JoshuaInstance(_)));
+        assert_eq!(g.snapshot().unwrap().joshua_instances.len(), 2);
+
+        // Deleting a stopped instance removes it cleanly.
+        let del = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::DeleteJoshuaInstance { id: remote_id },
+            })
+            .await
+            .body;
+        assert_eq!(del, Reply::Ok);
+        assert_eq!(g.snapshot().unwrap().joshua_instances.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn joshua_refuses_to_stop_or_install_over_external_server() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let model_id = format!("ext-{}", Id::new_v4().simple());
+        let model_for_list = model_id.clone();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || {
+                    let id = model_for_list.clone();
+                    async move { Json(json!({ "data": [{ "id": id, "context_length": 4096 }] })) }
+                }),
+            )
+            .route(
+                "/status",
+                get(|| async { Json(json!({ "version": "0.9.9-ext", "models": [] })) }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let cfg = JoshuaInstanceConfig {
+            id,
+            name: "External Server".into(),
+            host: JoshuaHost::Local,
+            local_port: port,
+            models_dir: root.path().to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        g.request(Request {
+            id: Id::new_v4(),
+            body: Command::SaveJoshuaInstance { config: cfg },
+        })
+        .await;
+
+        let refreshed = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::RefreshJoshuaInstance { id },
+            })
+            .await
+            .body;
+        let Reply::JoshuaInstance(inst) = refreshed else {
+            panic!("expected JoshuaInstance, got {refreshed:?}");
+        };
+        assert!(inst.run_state.is_external());
+        assert!(inst.models.iter().any(|m| m.id == model_id));
+        assert!(inst.provider_id.is_some());
+
+        // Stopping an externally-started server is refused with Conflict.
+        let stop = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StopJoshuaInstance { id },
+            })
+            .await
+            .body;
+        assert!(matches!(stop, Reply::Error(ref r) if r.kind == ErrorKind::Conflict));
+
+        // Installing/updating over an externally-started server is refused with Conflict.
+        let install = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::InstallJoshua { id, update: true },
+            })
+            .await
+            .body;
+        assert!(matches!(install, Reply::Error(ref r) if r.kind == ErrorKind::Conflict));
+    }
+
+    #[tokio::test]
+    async fn delete_joshua_model_checks_live_status_before_unlinking() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let root = tempfile::tempdir().unwrap();
+        let models_dir = root.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let stem = format!("live-{}", Id::new_v4().simple());
+        let file_name = format!("{stem}.gguf");
+        let file_path = models_dir.join(&file_name);
+        std::fs::write(&file_path, b"weights").unwrap();
+
+        let stem_for_status = stem.clone();
+        let app = Router::new()
+            .route("/v1/models", get(|| async { Json(json!({ "data": [] })) }))
+            .route(
+                "/status",
+                get(move || {
+                    let id = stem_for_status.clone();
+                    async move {
+                        Json(json!({
+                            "version": "0.9.9-live",
+                            "models": [{ "id": id, "n_ctx": 4096, "backend": "cpu" }]
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        g.request(Request {
+            id: Id::new_v4(),
+            body: Command::SaveJoshuaInstance {
+                config: JoshuaInstanceConfig {
+                    id,
+                    name: "Live Engine".into(),
+                    host: JoshuaHost::Local,
+                    local_port: port,
+                    models_dir: models_dir.to_string_lossy().into_owned(),
+                    options: JoshuaServeOptions::default(),
+                    credential: None,
+                    auto_register_provider: false,
+                },
+            },
+        })
+        .await;
+
+        // Even without calling Refresh first (stale inventory says unloaded),
+        // DeleteJoshuaModel queries live /status and refuses with Conflict.
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::DeleteJoshuaModel {
+                    instance_id: id,
+                    path: file_name,
+                },
+            })
+            .await
+            .body;
+        assert!(
+            matches!(reply, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
+            "expected Conflict for live-loaded model, got {reply:?}"
+        );
+        assert!(file_path.is_file(), "loaded GGUF must not be deleted");
     }
 }

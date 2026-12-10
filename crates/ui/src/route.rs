@@ -1023,25 +1023,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn joshua_starts_a_model_from_a_dialog() {
+    fn joshua_adds_an_instance_from_a_dialog() {
         let mut app = Live::page(set_up(), || rsx! { crate::joshua::Joshua {} });
         let html = app.html();
         assert!(html.contains(">Joshua</h1>"), "{html}");
-        assert!(html.contains("Start a model…"), "{html}");
-        assert!(!html.contains("Model filename in ~/models"), "{html}");
+        assert!(html.contains("Add local Joshua"), "{html}");
+        assert!(!html.contains("Models directory"), "{html}");
         app.click("fc-btn fc-btn--primary");
         app.settle();
         let html = app.html();
-        assert!(html.contains(">Start a model</h2>"), "{html}");
+        assert!(html.contains(">Add Joshua instance</h2>"), "{html}");
         for field in [
-            "Model filename in ~/models",
-            "API port",
-            "Connection name",
-            "SSH endpoint",
+            "Instance name",
+            "Host",
+            "Local API port",
+            "Models directory",
         ] {
             assert!(html.contains(field), "{field}: {html}");
         }
-        assert!(html.contains("Start Joshua"), "{html}");
+        assert!(html.contains("Add instance"), "{html}");
     }
 
     #[test]
