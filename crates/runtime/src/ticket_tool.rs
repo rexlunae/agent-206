@@ -282,7 +282,7 @@ impl TicketHost {
             ),
             spec(
                 CLOSE,
-                "Close a ticket: `done` once every acceptance criterion is checked (only its owner: a task while working it, a goal whenever it is open), or `cancelled` with a reason (its owner or requester).",
+                "Close a ticket: `done` once every acceptance criterion is checked (only its owner: a task while working it, unless your definition lists a reviewer, then use ticket_submit; a goal whenever it is open), or `cancelled` with a reason (its owner or requester).",
                 json!({
                     "type": "object",
                     "properties": {

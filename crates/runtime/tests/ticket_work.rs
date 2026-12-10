@@ -1977,6 +1977,25 @@ async fn a_reviewer_returns_or_approves_the_work() {
         .respond(calls_response(api, std::slice::from_ref(&check), ""))
         .await;
     let checked = next_request(&mut requests).await;
+    // With a reviewer to send it to, it is not closed on its own say-so.
+    let close = Call::new(
+        "ticket_close",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "as": "done",
+        }),
+    );
+    checked
+        .respond(calls_response(api, std::slice::from_ref(&close), ""))
+        .await;
+    let checked = next_request(&mut requests).await;
+    let refused = result_for(api, &checked.body, &close.id).unwrap();
+    assert!(refused.contains("ticket_submit"), "{refused}");
+    assert_eq!(
+        desk.get(ticket.id).await.ticket.status,
+        TicketStatus::Active
+    );
     let sent = submit(desk.get(ticket.id).await.ticket.revision);
     checked
         .respond(calls_response(api, std::slice::from_ref(&sent), ""))

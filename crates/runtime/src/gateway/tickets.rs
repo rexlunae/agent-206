@@ -580,6 +580,19 @@ impl Gateway {
                     }
                 }
                 TicketChange::Status(status) => {
+                    if agent.is_some()
+                        && status == StatusChange::Done
+                        && next.kind == TicketKind::Task
+                    {
+                        // Work its owner's definition sends for review is
+                        // not closed by an agent's own say-so (TKT-051).
+                        check(
+                            owner_reviewer(&store, &agents, &next)?.is_none(),
+                            GatewayError::Denied(
+                                "the ticket's owner has a reviewer: send it for review with ticket_submit",
+                            ),
+                        )?;
+                    }
                     move_status(&tickets, &mut next, status, at, &mut events)?
                 }
                 TicketChange::HandOff { to, note } => {
@@ -1014,28 +1027,46 @@ fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Par
 /// is staffed on the project and enabled, else its requester if that is
 /// another such agent, else the user.
 fn reviewer_for(store: &Store, agents: &std::path::Path, ticket: &Ticket) -> Result<Party> {
-    let available = |agent: &str| -> Result<bool> {
-        if Party::Agent(agent.to_owned()) == ticket.owner || !staffed(store, ticket.project, agent)
-        {
-            return Ok(false);
-        }
-        match crate::agents::find(agents, agent) {
-            Ok(found) => Ok(!found.definition.disabled),
-            // Listed but deleted since: it reviews nothing.
-            Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    };
-    if let Party::Agent(owner) = &ticket.owner {
-        for reviewer in &crate::agents::find(agents, owner)?.definition.reviewers {
-            if available(reviewer)? {
-                return Ok(Party::Agent(reviewer.clone()));
-            }
-        }
+    if let Some(reviewer) = owner_reviewer(store, agents, ticket)? {
+        return Ok(Party::Agent(reviewer));
     }
     match &ticket.requester {
-        Requester::Agent(requester) if available(requester)? => Ok(Party::Agent(requester.clone())),
+        Requester::Agent(requester) if reviews(store, agents, ticket, requester)? => {
+            Ok(Party::Agent(requester.clone()))
+        }
         _ => Ok(Party::User),
+    }
+}
+
+/// The first reviewer listed by the owner's definition that can review
+/// the ticket now, if any.
+fn owner_reviewer(
+    store: &Store,
+    agents: &std::path::Path,
+    ticket: &Ticket,
+) -> Result<Option<String>> {
+    let Party::Agent(owner) = &ticket.owner else {
+        return Ok(None);
+    };
+    for reviewer in &crate::agents::find(agents, owner)?.definition.reviewers {
+        if reviews(store, agents, ticket, reviewer)? {
+            return Ok(Some(reviewer.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `agent` can review the ticket: not its owner, staffed on its
+/// project and enabled.
+fn reviews(store: &Store, agents: &std::path::Path, ticket: &Ticket, agent: &str) -> Result<bool> {
+    if Party::Agent(agent.to_owned()) == ticket.owner || !staffed(store, ticket.project, agent) {
+        return Ok(false);
+    }
+    match crate::agents::find(agents, agent) {
+        Ok(found) => Ok(!found.definition.disabled),
+        // Listed but deleted since: it reviews nothing.
+        Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
