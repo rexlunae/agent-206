@@ -180,9 +180,10 @@ impl Gateway {
         }
         // Work resumes in the conversation the agent had for the ticket, if
         // it still has it (TKT-020); while a run still works there, the
-        // ticket waits for it rather than starting a second. A conversation
-        // of the agent as it was before its definition changed, its model
-        // for one, is left: the ticket goes to the agent as it is now.
+        // ticket waits for it rather than starting a second. If the agent
+        // was edited since, the conversation keeps its messages and takes
+        // the agent as it is now, its model for one, for this and later
+        // runs (AGT-006).
         let mut kept = None;
         if let Some(&conversation) = ticket.conversations.get(agent)
             && let Ok(thread) = store.thread(conversation)
@@ -193,13 +194,11 @@ impl Gateway {
             if thread.state == RunState::Running {
                 return Ok(None);
             }
-            if of.digest == digest {
-                kept = Some(conversation);
-            }
+            kept = Some((conversation, of.digest != digest));
         }
-        let created = match kept {
-            Some(_) => None,
-            None => {
+        let fresh = match kept {
+            Some((_, false)) => None,
+            _ => {
                 let title = thread_title(&ticket);
                 match super::staffing::agent_thread(
                     &store.state,
@@ -223,9 +222,13 @@ impl Gateway {
                 }
             }
         };
-        let conversation = kept
-            .or(created.as_ref().map(|t| t.id))
-            .ok_or(GatewayError::Invalid("a started ticket has a conversation"))?;
+        let (conversation, refreshed, created) = match (kept, fresh) {
+            (Some((conversation, _)), fresh) => (conversation, fresh, None),
+            (None, Some(fresh)) => (fresh.id, None, Some(fresh)),
+            (None, None) => {
+                return Err(GatewayError::Invalid("a started ticket has a conversation"));
+            }
+        };
         let at = now();
         let mut next = ticket;
         let mut events = vec![];
@@ -243,6 +246,10 @@ impl Gateway {
         if let Some(thread) = created {
             store.state.threads.push(thread);
             store.persist(Some(EventKind::ThreadCreated { id: conversation }))?;
+        }
+        if let Some(fresh) = refreshed {
+            super::staffing::take_agent(store.thread_mut(conversation)?, fresh);
+            store.persist(Some(EventKind::ThreadChanged { id: conversation }))?;
         }
         store.persist_tickets(&[TicketWrite {
             entries: started,

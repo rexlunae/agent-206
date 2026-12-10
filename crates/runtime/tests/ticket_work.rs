@@ -261,8 +261,8 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
     next_request(&mut requests).await.refuse(400, None);
     ended(run).await;
 
-    // Once the agent's definition changed, its model for one, the ticket
-    // goes to the agent as it is now, in a new conversation.
+    // Once the agent's definition changed, the ticket resumes in the same
+    // conversation, which takes the agent as it is now.
     let Reply::Agent(agent) = request(
         &desk.gateway,
         Command::Agent {
@@ -287,12 +287,21 @@ async fn ready_tickets_start_in_their_agents_conversation_with_the_brief() {
     desk.status(later.ticket.id, StatusChange::Ready).await;
     let mut started = desk.work().await;
     let run = started.remove(0);
-    assert_ne!(run.conversation, conversation);
-    next_request(&mut requests)
-        .await
-        .respond(text_response(api, &nonce()))
-        .await;
+    assert_eq!(run.conversation, conversation);
+    let opened = next_request(&mut requests).await;
+    let sent = opened.body.to_string();
+    // Its earlier messages are still there, under the new definition.
+    assert!(sent.matches(later.ticket.brief.as_str()).count() >= 2);
+    opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let thread = snapshot.threads.iter().find(|t| t.id == conversation);
+    let digest = thread
+        .and_then(|t| t.agent.as_ref())
+        .map(|a| a.digest.clone());
+    assert_ne!(digest, Some(agent.digest));
 }
 
 #[tokio::test]

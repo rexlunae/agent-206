@@ -573,6 +573,20 @@ pub(super) fn agent_thread(
     Ok(thread)
 }
 
+/// Give `thread`, an agent's conversation, the agent as `fresh`, a new
+/// conversation of it, has it now: its definition, mode, models and the
+/// authority its staffing gives. The messages stay (AGT-006).
+pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
+    thread.agent = fresh.agent;
+    thread.mode = fresh.mode;
+    thread.model = fresh.model;
+    thread.subagent_models = fresh.subagent_models;
+    thread.grant = fresh.grant;
+    thread.tool_permissions = fresh.tool_permissions;
+    thread.tool_budget = fresh.tool_budget;
+    thread.named_tools = fresh.named_tools;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
