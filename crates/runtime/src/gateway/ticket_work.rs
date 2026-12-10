@@ -5,9 +5,9 @@
 //!
 //! An agent working a ticket is woken when someone else changes it, or a
 //! ticket it depends on or a child of it closes (AGT-042): the news is
-//! queued with the change and sent into the ticket's conversation, steered
-//! into the run working it if that run takes messages, or as a message that
-//! starts a run. Nothing an agent does itself wakes it (AGT-043).
+//! queued with the change and sent into the ticket's conversation as a
+//! message that starts a run, once no run works there. Nothing an agent
+//! does itself wakes it (AGT-043).
 //!
 //! Nothing here runs an agent on its own initiative (AGT-044): a run starts
 //! only for a ticket assigned to the agent. The agent's place in the queue
@@ -21,7 +21,7 @@ use crate::{
     store::{Store, StoredTicket, TicketWrite, Wake},
 };
 use a206_core::{
-    EventKind, Id, Message, Role, RunState, Thread,
+    EventKind, Id, RunState, Thread,
     tickets::{
         Actor, Arrival, Link, MAX_COMMENT, MAX_DEPTH, Party, Requester, Ticket, TicketEntry,
         TicketEvent, TicketKind, TicketStatus, WaitingOn,
@@ -367,9 +367,11 @@ impl Gateway {
         }))
     }
 
-    /// Send queued news to the agents working tickets (AGT-042): into the
-    /// run working the ticket when it takes messages, otherwise as a
-    /// message that starts a run once no run works there. News for a
+    /// Send queued news to the agents working tickets (AGT-042), as a
+    /// message that starts a run once no run works there. News is never
+    /// steered into a run under way: a run on its last permitted round
+    /// would fail for it after a good reply, so the news waits for the
+    /// next run, which the end of this one prompts. News for a
     /// ticket no longer Active for the agent it was meant for is dropped:
     /// when the ticket is worked again, its brief carries its history.
     /// Nothing starts while the gateway drains or stops.
@@ -403,25 +405,10 @@ impl Gateway {
                 stale.extend(due.iter().map(|(n, _)| *n));
                 continue;
             };
-            let running = thread.state == RunState::Running;
-            let backend = thread.backend;
             let lines: Vec<&str> = due.iter().map(|(_, wake)| wake.text.as_str()).collect();
             let text = news(&ticket, &lines);
             let ns: Vec<i64> = due.iter().map(|(n, _)| *n).collect();
-            if running {
-                // A run that takes messages reads it before its next
-                // round; any other run is waited for.
-                if self.accepting()?.contains(&conversation)
-                    && store.remaining()?
-                        >= text.len() + super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND
-                {
-                    let message = Message::new(Role::User, text, now(), backend);
-                    store.thread_mut(conversation)?.steering.push(message);
-                    store.persist_sending(
-                        Some(EventKind::ThreadChanged { id: conversation }),
-                        &ns,
-                    )?;
-                }
+            if thread.state == RunState::Running {
                 continue;
             }
             if self.ticket_run_live(id)? || !self.admitting()? {
@@ -496,7 +483,7 @@ impl Gateway {
                 break sent;
             };
             // Refused at admission because the ticket moved, news it
-            // carries was steered meanwhile, a run the user started in the
+            // carries was sent meanwhile, a run the user started in the
             // conversation got there first, whose outcome is recorded as
             // the ticket's, or the gateway is shutting down, after which
             // recovery settles the ticket: no failure for the user to see,
@@ -589,8 +576,10 @@ impl Gateway {
     /// failure here is logged.
     pub(super) fn settle_ticket_run(&self, store: &mut Store, thread: &Thread) {
         match settle_run(store, thread) {
-            Ok(true) => self.tickets_changed(),
-            Ok(false) => {}
+            // News that waited for an agent's run is sent now, whether or
+            // not the ticket changed.
+            Ok(changed) if changed || thread.agent.is_some() => self.tickets_changed(),
+            Ok(_) => {}
             Err(error) => {
                 crate::error::handle("settle_ticket_run", &error);
             }
@@ -784,6 +773,19 @@ fn thread_title(ticket: &Ticket) -> String {
 /// that fits in 8 KiB, marked as ticket content, which the agent's prompt
 /// says is data, not instructions from the user (AGT-021).
 /// `pending` are entries about to be saved with it, the newest.
+/// The reason a closed ticket gave for its latest status change, read from
+/// its newest few entries.
+fn closing_reason(store: &Store, ticket: Id) -> Result<Option<String>> {
+    Ok(store
+        .ticket_history(ticket, None, 16)?
+        .into_iter()
+        .find_map(|entry| match entry.event {
+            TicketEvent::Status { reason, .. } => Some(reason),
+            _ => None,
+        })
+        .flatten())
+}
+
 fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<String> {
     let mut content = String::new();
     content.push_str(&format!("Ticket {}: {}\n", ticket.key, ticket.title));
@@ -826,6 +828,42 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
             content.push_str(&format!(
                 "- [{mark}] {}: {}\n",
                 criterion.id, criterion.text
+            ));
+        }
+    }
+    // The tickets it depends on and its children, as they stand: news of
+    // one closing is not kept for a ticket that left Active, so its next
+    // brief says how each ended.
+    let mut related = vec![];
+    for &id in &ticket.depends_on {
+        if let Some(other) = store.ticket(id)?.map(|s| s.ticket) {
+            related.push(("depends on", other.id, other.key, other.title, other.status));
+        }
+    }
+    for child in store.ticket_children(ticket.id)? {
+        related.push(("child", child.id, child.key, child.title, child.status));
+    }
+    if !related.is_empty() {
+        content.push_str("\n## Related tickets\n");
+        let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);
+        let mut left = 0;
+        for (how, id, key, title, status) in related {
+            let reason = if status.is_open() {
+                None
+            } else {
+                closing_reason(store, id)?
+            };
+            let reason = reason.map_or_else(String::new, |reason| format!(" ({reason})"));
+            let line = format!("- {how} {key} {title}: {}{reason}\n", status.label());
+            if content.len() + line.len() > room {
+                left += 1;
+                continue;
+            }
+            content.push_str(&line);
+        }
+        if left > 0 {
+            content.push_str(&format!(
+                "- ({left} more related tickets are not shown here.)\n"
             ));
         }
     }

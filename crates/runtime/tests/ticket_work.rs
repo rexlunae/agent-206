@@ -503,14 +503,19 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
     // Said once: delivered, it is not delivered again.
     assert!(desk.deliver().is_empty());
 
-    // A comment while that run works joins it before its next round,
-    // rather than waiting for a run of its own.
+    // A comment while that run works waits for it to end, never steered
+    // into a round the run may not have left, then starts a run of its own.
     let during = nonce();
     desk.comment(worked.id, &during).await;
     assert!(desk.deliver().is_empty());
     opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
     let opened = next_request(&mut requests).await;
-    assert!(opened.body.to_string().contains(&during));
+    let body = opened.body.to_string();
+    assert!(body[body.rfind("News on ticket").expect("news")..].contains(&during));
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     assert!(desk.deliver().is_empty());
@@ -569,6 +574,11 @@ async fn an_agent_hears_what_others_do_on_its_ticket() {
     let sent = opened.body.to_string();
     assert!(sent.contains("You are assigned ticket"));
     assert!(sent.contains(&late));
+    // How the tickets it relates to ended is in the brief too, though the
+    // news of it was given in an earlier run.
+    assert!(sent.contains(&format!("depends on {} ", outside.key)));
+    assert!(sent.contains(&format!("child {} ", child.key)));
+    assert!(sent.contains(&format!(": Cancelled ({reason})")));
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     assert!(desk.deliver().is_empty());
