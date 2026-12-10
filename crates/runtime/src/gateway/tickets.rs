@@ -27,7 +27,7 @@ use a206_core::{
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A project's tickets by id, as summaries.
-type Map = BTreeMap<Id, TicketSummary>;
+pub(super) type Map = BTreeMap<Id, TicketSummary>;
 
 /// History entries a ticket view carries.
 const RECENT: u32 = 20;
@@ -508,6 +508,22 @@ impl Gateway {
             writes.extend(dependents(&store, &after, &next, at)?);
         }
         store.persist_tickets(&writes)?;
+        // A run works a ticket only while it is Active: moved elsewhere by
+        // the user, the agent's run in its conversation stops, under the
+        // same lock, so its outcome is never recorded against the move.
+        if ticket.status == TicketStatus::Active
+            && next.status != TicketStatus::Active
+            && let Party::Agent(agent) = &ticket.assignee
+            && let Some(&conversation) = ticket.conversations.get(agent)
+        {
+            match super::delegation::cancel_locked(self, &store, conversation) {
+                Ok(_) | Err(GatewayError::NotFound(_)) => {}
+                // The change is saved; the run ends on its own.
+                Err(error) => {
+                    crate::error::handle("ticket_run_cancel", &error);
+                }
+            }
+        }
         // Counted before the state lock is released, so a reopen or lend
         // after this write waits for the cleanup that follows it.
         let closure = closure
@@ -517,7 +533,7 @@ impl Gateway {
     }
 }
 
-fn stored(store: &Store, id: Id) -> Result<StoredTicket> {
+pub(super) fn stored(store: &Store, id: Id) -> Result<StoredTicket> {
     store
         .ticket(id)?
         .ok_or(GatewayError::NotFound("ticket: no such ticket"))
@@ -531,7 +547,7 @@ fn project_exists(store: &Store, project: Id) -> Result<()> {
 }
 
 /// Every ticket of a project by id, open and closed, as summaries.
-fn project_map(store: &Store, project: Id) -> Result<Map> {
+pub(super) fn project_map(store: &Store, project: Id) -> Result<Map> {
     Ok(store
         .project_summaries(project)?
         .into_iter()
@@ -551,7 +567,7 @@ fn view(store: &Store, ticket: Ticket) -> Result<TicketView> {
     })
 }
 
-fn staffed(store: &Store, project: Id, agent: &str) -> bool {
+pub(super) fn staffed(store: &Store, project: Id, agent: &str) -> bool {
     store
         .state
         .staffing
@@ -559,7 +575,12 @@ fn staffed(store: &Store, project: Id, agent: &str) -> bool {
         .any(|s| s.project == project && s.agent == agent)
 }
 
-fn entries(first: u64, at: u64, by: &Actor, events: Vec<TicketEvent>) -> Vec<TicketEntry> {
+pub(super) fn entries(
+    first: u64,
+    at: u64,
+    by: &Actor,
+    events: Vec<TicketEvent>,
+) -> Vec<TicketEntry> {
     events
         .into_iter()
         .zip(first..)
@@ -704,7 +725,7 @@ fn below(tickets: &Map, id: Id, depth: usize) -> usize {
         .unwrap_or(0)
 }
 
-fn open_among(tickets: &Map, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
+pub(super) fn open_among(tickets: &Map, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
     ids.iter()
         .copied()
         .filter(|id| tickets.get(id).is_some_and(|t| t.status.is_open()))
@@ -882,7 +903,7 @@ fn resume_owner(next: &mut Ticket, at: u64, events: &mut Vec<TicketEvent>) {
     }
 }
 
-fn hold(
+pub(super) fn hold(
     next: &mut Ticket,
     to: Party,
     how: Arrival,
@@ -901,7 +922,7 @@ fn hold(
     }
 }
 
-fn set_status(
+pub(super) fn set_status(
     next: &mut Ticket,
     to: TicketStatus,
     waiting: Option<WaitingOn>,

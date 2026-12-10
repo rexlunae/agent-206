@@ -43,6 +43,8 @@ mod profiles;
 mod skills;
 mod staffing;
 mod steering;
+mod ticket_work;
+pub use ticket_work::StartedTicket;
 mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -163,6 +165,21 @@ pub enum GatewayError {
     /// The command conflicts with current state; refresh and retry.
     #[error("{0}")]
     Conflict(&'static str),
+    /// The catalog listing a model the command needs has expired; a refresh
+    /// lists it again. Kept apart from other conflicts so work held back
+    /// by it waits for the refresh rather than for the user.
+    #[error("the catalog listing this model has expired; refresh the provider")]
+    CatalogExpired,
+    /// The conversation already has a run.
+    #[error("thread is already running")]
+    Busy,
+    /// The conversation is being compacted.
+    #[error("the conversation is being compacted; send again once it finishes")]
+    Compacting,
+    /// A ticket's message was refused at admission because the ticket
+    /// changed since it was prepared.
+    #[error("{0}")]
+    TicketMoved(&'static str),
     /// Policy or the thread's grants forbid the command.
     #[error("{0}")]
     Denied(&'static str),
@@ -288,7 +305,11 @@ impl crate::error::Classified for GatewayError {
             | Self::SignalDaemon(_)
             | Self::SearchServices(_) => ErrorKind::InvalidRequest,
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::Conflict(_) => ErrorKind::Conflict,
+            Self::Conflict(_)
+            | Self::CatalogExpired
+            | Self::Busy
+            | Self::Compacting
+            | Self::TicketMoved(_) => ErrorKind::Conflict,
             Self::Denied(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
@@ -363,6 +384,17 @@ fn with_profile(prompt: String, thread: &Thread) -> String {
         prompt = format!("{prompt}\n\n{}", agent.prompt().trim_end());
     }
     prompt
+}
+/// Give `thread` `model`. A different model reads none of the old one's
+/// settings or counts: its effort and context usage are cleared, while
+/// the transcript and lifetime usage stay.
+fn switch_model(thread: &mut Thread, model: Option<a206_core::ModelKey>) {
+    if thread.model != model {
+        thread.effort = None;
+        thread.usage = None;
+        thread.run_usage = None;
+    }
+    thread.model = model;
 }
 fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
     move |_| GatewayError::Poisoned { lock }
@@ -503,6 +535,16 @@ pub struct Gateway {
     reserved: delegation::Reserved,
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
+    /// Wakes the ticket supervisor: a ticket, a staffing record, an agent
+    /// or a ticket run changed.
+    tickets_changed: Arc<tokio::sync::Notify>,
+    /// Tickets whose run task is under way, from the start until its send
+    /// returned and anything it reported is recorded.
+    ticket_runs: Arc<Mutex<std::collections::BTreeSet<Id>>>,
+    /// Lets a test act between a brief's refusal for compaction and its
+    /// retry.
+    #[cfg(test)]
+    compaction_pause: Arc<ticket_work::CompactionPause>,
     import_reviews: Arc<Mutex<std::collections::VecDeque<a206_core::imports::Review>>>,
     /// Bounds blocking scans and reads of project skill folders.
     project_skill_io: Arc<tokio::sync::Semaphore>,
@@ -740,6 +782,10 @@ impl Gateway {
             delegation: Default::default(),
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
+            tickets_changed: Arc::default(),
+            ticket_runs: Arc::default(),
+            #[cfg(test)]
+            compaction_pause: Arc::default(),
             import_reviews: Arc::default(),
             project_skill_io: Arc::new(tokio::sync::Semaphore::new(2)),
             lends: Arc::default(),
@@ -2092,6 +2138,7 @@ impl Gateway {
         attachments: Vec<a206_core::TextAttachment>,
         images: Vec<a206_core::ImageAttachment>,
         work_item: Option<Id>,
+        ticket: Option<(Id, &str)>,
     ) -> Result<Reply> {
         check(
             images.len() <= MAX_IMAGES,
@@ -2149,6 +2196,28 @@ impl Gateway {
                         + run::NEXT_ROUND,
                 GatewayError::HistoryFull,
             )?;
+            // A ticket's brief is admitted only while the ticket is still
+            // Active for its agent in this conversation, checked under the
+            // lock a move away from Active is written under.
+            if let Some((ticket, agent)) = ticket {
+                let ticket = tickets::stored(&store, ticket)?.ticket;
+                check(
+                    ticket.status == a206_core::tickets::TicketStatus::Active
+                        && ticket.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                        && ticket.conversations.get(agent) == Some(&id),
+                    GatewayError::TicketMoved("the ticket moved before its run began"),
+                )?;
+                // Refused early too once a shutdown began; checked again
+                // as the run is registered.
+                check(
+                    !self
+                        .admission
+                        .lock()
+                        .map_err(poisoned("gateway admission"))?
+                        .shutting_down,
+                    GatewayError::Draining,
+                )?;
+            }
             // Images never sent are removed under this lock, so one
             // still present now stays once the message refers to it.
             if let Some(gone) = images.iter().find(|i| !self.images.exists(&i.digest)) {
@@ -2158,10 +2227,10 @@ impl Gateway {
                 .into());
             }
             let current = store.thread(id)?;
-            check(
-                current.state != RunState::Running,
-                GatewayError::Conflict("thread is already running"),
-            )?;
+            // A compaction holds the conversation without a run that ends
+            // in an outcome; told apart, so a ticket's brief waits for it.
+            check(current.compacting.is_none(), GatewayError::Compacting)?;
+            check(current.state != RunState::Running, GatewayError::Busy)?;
             // An agent converses only where it is staffed (AGT-031).
             staffing::check_staffed(
                 &store.state,
@@ -2229,7 +2298,9 @@ impl Gateway {
                 .and_then(|id| store.state.projects.iter().find(|p| p.id == id))
                 .map(|p| PathBuf::from(&p.root));
             let root = store.root.clone();
-            let previous = work_item.map(|_| store.thread(id).cloned()).transpose()?;
+            let previous = (work_item.is_some() || ticket.is_some())
+                .then(|| store.thread(id).cloned())
+                .transpose()?;
             let thread = store.thread_mut(id)?;
             let origin = Id::new_v4();
             thread.messages.push(Message {
@@ -2278,6 +2349,19 @@ impl Gateway {
                 .map_err(poisoned("run"))?
                 .insert(id, origin);
             let admitted = (|| -> Result<()> {
+                // A ticket's message is gateway-started work: none begins
+                // once a shutdown has begun. Checked after the run's token
+                // is registered, so a shutdown either sees the run and
+                // cancels it, or is seen here.
+                if ticket.is_some()
+                    && self
+                        .admission
+                        .lock()
+                        .map_err(poisoned("gateway admission"))?
+                        .shutting_down
+                {
+                    return Err(GatewayError::Draining);
+                }
                 if backend.is_none() {
                     self.open_steering(id)?;
                 }
@@ -2355,6 +2439,7 @@ impl Gateway {
                 thread: id,
                 state: thread.state.clone(),
             }))?;
+            self.settle_ticket_run(&mut store, &thread);
             return Ok(Reply::Thread(Box::new(thread)));
         };
         let (sender, mut progress) = tokio::sync::mpsc::channel(32);
@@ -2480,6 +2565,7 @@ impl Gateway {
             thread: id,
             state: thread.state.clone(),
         }))?;
+        self.settle_ticket_run(&mut store, &thread);
         Ok(Reply::Thread(Box::new(thread)))
     }
 
@@ -2764,12 +2850,7 @@ impl Gateway {
                     staffing::check_not_staffed(thread)?;
                 }
                 thread.mode = mode;
-                if thread.model != model {
-                    thread.effort = None;
-                    thread.usage = None;
-                    thread.run_usage = None;
-                }
-                thread.model = model;
+                switch_model(thread, model);
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {
@@ -2821,7 +2902,10 @@ impl Gateway {
                 text,
                 attachments,
                 images,
-            } => self.send(thread, text, attachments, images, None).await,
+            } => {
+                self.send(thread, text, attachments, images, None, None)
+                    .await
+            }
             Command::SearchMessages { query, limit } => {
                 let store = self.store.lock().map_err(poisoned("store"))?;
                 Ok(Reply::Messages(a206_core::search::search(
@@ -3180,14 +3264,20 @@ impl Gateway {
             Command::AgentQueue { agent } => {
                 Ok(Reply::AgentQueue(Box::new(self.agent_queue(agent)?)))
             }
-            Command::OpenTicket { draft } => Ok(Reply::Ticket(Box::new(self.open_ticket(draft)?))),
+            Command::OpenTicket { draft } => {
+                let view = self.open_ticket(draft)?;
+                self.tickets_changed();
+                Ok(Reply::Ticket(Box::new(view)))
+            }
             Command::ChangeTicket {
                 id,
                 expected_revision,
                 change,
-            } => Ok(Reply::Ticket(Box::new(
-                self.change_ticket(id, expected_revision, change).await?,
-            ))),
+            } => {
+                let view = self.change_ticket(id, expected_revision, change).await?;
+                self.tickets_changed();
+                Ok(Reply::Ticket(Box::new(view)))
+            }
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,
@@ -3198,6 +3288,7 @@ impl Gateway {
                     Some(_) => None,
                 };
                 self.save_agent(draft, expected_digest, checked)?;
+                self.tickets_changed();
                 Ok(Reply::Ok)
             }
             Command::DeleteAgent {
@@ -3205,6 +3296,7 @@ impl Gateway {
                 expected_digest,
             } => {
                 self.delete_agent(id, expected_digest)?;
+                self.tickets_changed();
                 Ok(Reply::Ok)
             }
             Command::StartAgentConversation {
@@ -3215,8 +3307,16 @@ impl Gateway {
             Command::PersonalityProposal { project } => Ok(Reply::PersonalityProposal(Box::new(
                 self.personality_proposal(project).await?,
             ))),
-            Command::SetStaffing { staffing, expected } => self.set_staffing(staffing, expected),
-            Command::RemoveStaffing { expected } => self.remove_staffing(expected),
+            Command::SetStaffing { staffing, expected } => {
+                let reply = self.set_staffing(staffing, expected)?;
+                self.tickets_changed();
+                Ok(reply)
+            }
+            Command::RemoveStaffing { expected } => {
+                let reply = self.remove_staffing(expected)?;
+                self.tickets_changed();
+                Ok(reply)
+            }
             Command::SaveAgentProfile {
                 draft,
                 expected_digest,
@@ -3638,7 +3738,21 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
         .ok_or(GatewayError::NotFound("provider not configured"))?;
     Ok((config, info))
 }
+/// Whether `key` is listed only by catalogs that have expired: a refresh
+/// lists it again.
+fn listing_expired(snapshot: &Snapshot, key: &ModelKey) -> bool {
+    let listed = |c: &&a206_core::Catalog| c.models.iter().any(|m| &m.key == key);
+    let mut catalogs = snapshot.catalogs.iter().filter(listed).peekable();
+    catalogs.peek().is_some() && catalogs.all(|c| c.stale(now()))
+}
+/// Refuses a model no live catalog lists: with
+/// [`GatewayError::CatalogExpired`] when only expired catalogs list it, so a
+/// caller can tell a listing a refresh restores from a model that is gone.
 fn validate_model(snapshot: &Snapshot, key: &ModelKey) -> Result<()> {
+    check(
+        !listing_expired(snapshot, key),
+        GatewayError::CatalogExpired,
+    )?;
     check(
         snapshot
             .catalogs

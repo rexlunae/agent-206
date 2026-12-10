@@ -182,6 +182,34 @@ impl Store {
         Ok(None)
     }
 
+    /// Open tickets that are Active and assigned to an agent.
+    pub fn active_agent_tickets(&self) -> Result<Vec<Id>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
+        Ok(summaries(&mut stmt, [])?
+            .into_iter()
+            .filter(|s| s.status == a206_core::tickets::TicketStatus::Active)
+            .map(|s| s.id)
+            .collect())
+    }
+
+    /// The agents assigned an open ticket that is Ready (AGT-041).
+    pub fn agents_holding_ready_tickets(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
+        let mut agents = std::collections::BTreeSet::new();
+        for summary in summaries(&mut stmt, [])? {
+            if summary.status == a206_core::tickets::TicketStatus::Ready
+                && let Party::Agent(agent) = summary.assignee
+            {
+                agents.insert(agent);
+            }
+        }
+        Ok(agents.into_iter().collect())
+    }
+
     pub fn open_tickets_of(&self, party: &Party) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
@@ -257,13 +285,27 @@ impl Store {
     /// [`EventKind::ProjectChanged`] for each, in one transaction with the
     /// snapshot that records the events (TKT-013, INV-008).
     pub fn persist_tickets(&mut self, writes: &[TicketWrite]) -> Result<()> {
-        let kinds = writes
-            .iter()
-            // Tickets have no event of their own until clients show them;
-            // the project's notice tells clients its board changed.
-            .map(|write| EventKind::ProjectChanged {
-                id: write.ticket.project,
-            })
+        self.persist_tickets_publishing(vec![], writes)
+    }
+
+    /// [`Store::persist_tickets`], also publishing `first`, the events of
+    /// snapshot changes saved in the same transaction.
+    pub fn persist_tickets_publishing(
+        &mut self,
+        first: Vec<EventKind>,
+        writes: &[TicketWrite],
+    ) -> Result<()> {
+        let kinds = first
+            .into_iter()
+            .chain(
+                writes
+                    .iter()
+                    // Tickets have no event of their own until clients show them;
+                    // the project's notice tells clients its board changed.
+                    .map(|write| EventKind::ProjectChanged {
+                        id: write.ticket.project,
+                    }),
+            )
             .collect();
         self.persist_with(kinds, None, writes)
     }

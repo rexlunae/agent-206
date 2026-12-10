@@ -77,7 +77,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-003 | Conforms | Unusable agent and profile files are listed with their reasons |
 | AGT-004 | Conforms | No shipped agents or profiles; models typed by the user |
 | AGT-005 | Partial | Typed `Agents` (summaries), `Agent`, `SaveAgent` (create, edit, disable) and `DeleteAgent` commands with digest guards (gateway test); `agent206 agents` lists, shows, creates and edits (from a file or in `$EDITOR`, guarded by the digest of the version shown), disables, enables and deletes them (`crates/app/tests/agents.rs`); the desktop and web app create (a step-by-step dialog), edit, disable and delete agents on the Agents page and each agent's page (UI tests); the terminal client does not; delete is refused while the agent is staffed or owns or holds an open ticket |
-| AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); the record is taken at start, so a later edit reaches new conversations only, not later runs of that one |
+| AGT-006 | Partial | `StartAgentConversation` records the agent's ID, name, SHA-256, role, personality and instructions on the conversation (`Thread::agent`, gateway test); a ticket resuming in its conversation takes the agent as edited since (definition, model, staffing authority; ticket_work test); other conversations keep the record taken at start |
 | AGT-007 | Conforms | A disabled agent starts no conversations and no runs: sending to or compacting its conversations, or a helper under one, is refused (`staffing::check_staffed` reads the definition at admission); it takes no new tickets and its open tickets stay assigned, shown as waiting on a disabled agent; deleting it is refused while it has open tickets |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`), Manage's with ManageCredentials; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
@@ -91,8 +91,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
-| AGT-040 | Missing | |
-| AGT-041 | Partial | Work items start on an explicit user "Start", not automatically |
+| AGT-040 | Partial | `AgentQueue` (and `agent206 agent queue`) lists an agent's Ready tickets by priority, then by when they became ready, and the gateway starts them in that order (`gateway/ticket_work.rs`); clients do not show an agent inbox yet |
+| AGT-041 | Partial | The gateway starts a Ready ticket assigned to an enabled agent staffed on its project, with its dependencies closed, while the agent has fewer than `max_active` Active tickets (`Gateway::work_ready_tickets`, run by `supervise_tickets` when a ticket, staffing record, agent or ticket run changes, and every minute). Nothing starts while the gateway drains. Operate and Manage agents are skipped until they have conversations (AGT-080). Work items still start on an explicit user "Start" |
 | AGT-042 | Missing | |
 | AGT-043 | Missing | |
 | AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
@@ -123,12 +123,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-004 | Conforms | Parent chains, counting a moved ticket's descendants, are at most 8 deep; parents and dependencies cannot form cycles |
 | TKT-010 | Conforms | |
 | TKT-011 | Conforms | Waiting on the user hands the ticket to the user; a ticket waiting on tickets returns to Ready, as the gateway, when they all close |
-| TKT-012 | Partial | No command moves a ticket to Active; the gateway does not start work on tickets yet (AGT-041) |
+| TKT-012 | Conforms | No command moves a ticket to Active; only the gateway does, when it starts work (AGT-041), and only for an agent assignee |
 | TKT-013 | Conforms | Each change appends history entries (who, when, what) in the transaction that writes the ticket and publishes its event |
-| TKT-014 | Partial | `goal` tickets close without criteria and show their children by status; no run works tickets yet |
-| TKT-020 | Partial | Tickets record each holder's conversation, but no conversation is started for a ticket yet; work items keep one linked conversation |
-| TKT-021 | Partial | `WorkItem::prompt` sends title, description and goal; not marked as ticket content, no history |
-| TKT-022 | Missing | Run state is shown on the item; the item does not change |
+| TKT-014 | Conforms | `goal` tickets close without criteria and show their children by status; the gateway never starts a run on one |
+| TKT-020 | Conforms | Starting work creates the agent's conversation for the ticket (titled with its key), recorded on the ticket; work resumes there while the agent still has it |
+| TKT-021 | Conforms | The first message names the key, title, priority, requester, parent and goal, brief, acceptance, links and the newest history lines that fit in 8 KiB, between two lines carrying a random marker, introduced as ticket content that is data and grants nothing; hidden text is removed |
+| TKT-022 | Conforms | A run that ends without changing the ticket leaves it Active with a gateway comment saying how it ended; a failed run, or one that could not start, moves it to Waiting on the user with the report |
 | TKT-023 | Conforms | The linked conversation is an ordinary conversation |
 | TKT-024 | Missing | |
 | TKT-040 | Conforms | |

@@ -123,9 +123,7 @@ fn resolve(
     let mut found = matches.into_iter();
     match (found.next(), found.next()) {
         (Some((key, true)), None) => Ok(key.clone()),
-        (Some((_, false)), None) => Err(GatewayError::Conflict(
-            "the catalog listing a model this agent names has expired; refresh the provider",
-        )),
+        (Some((_, false)), None) => Err(GatewayError::CatalogExpired),
         (None, _) => Err(GatewayError::Conflict(
             "a model this agent names is not listed by any provider catalog; refresh the provider or edit the agent",
         )),
@@ -337,71 +335,9 @@ impl Gateway {
         agent: String,
         title: String,
     ) -> Result<Reply> {
-        check(
-            !title.trim().is_empty() && title.len() <= 512,
-            GatewayError::Invalid("thread title must be 1–512 bytes"),
-        )?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
-        let staffing = store
-            .state
-            .staffing
-            .iter()
-            .find(|s| s.project == project && s.agent == agent)
-            .cloned()
-            .ok_or(GatewayError::Denied(
-                "this agent is not staffed on that project",
-            ))?;
-        let definition: Agent = crate::agents::find(&agents, &agent)?;
-        check(
-            !definition.definition.disabled,
-            GatewayError::Denied("this agent is disabled"),
-        )?;
-        // Operate and Manage have no mode yet; conversations still run by
-        // mode until functions replace modes (AGT-080).
-        let mode = definition
-            .definition
-            .function
-            .mode()
-            .ok_or(GatewayError::Invalid(
-                "conversations with Operate and Manage agents are not available yet",
-            ))?;
-        // The models the definition names, each listed by exactly one fresh
-        // catalog; one that is not is refused rather than replaced.
-        let model = definition
-            .definition
-            .model
-            .as_ref()
-            .map(|m| {
-                resolve(
-                    &store.state.catalogs,
-                    &store.state.settings.providers,
-                    super::now(),
-                    m,
-                )
-            })
-            .transpose()?;
-        let helpers = definition
-            .definition
-            .helper_models
-            .iter()
-            .map(|m| {
-                resolve(
-                    &store.state.catalogs,
-                    &store.state.settings.providers,
-                    super::now(),
-                    m,
-                )
-            })
-            .collect::<Result<std::collections::BTreeSet<_>>>()?;
-        let mut thread = Thread::new(title, mode);
-        thread.project = Some(project);
-        thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
-        thread.grant.models = helpers.clone();
-        thread.grant.models.extend(model.clone());
-        thread.subagent_models = helpers;
-        thread.model = model;
-        apply(&mut thread, &staffing, &definition.ceiling());
+        let thread = agent_thread(&store.state, &agents, project, &agent, title)?;
         store.state.threads.push(thread.clone());
         store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
         Ok(Reply::Thread(Box::new(thread)))
@@ -575,6 +511,80 @@ impl Gateway {
     }
 }
 
+/// A new conversation of `agent` on `project`, not yet stored: staffed
+/// there, enabled, with its models and its staffing's authority.
+pub(super) fn agent_thread(
+    state: &Snapshot,
+    agents: &std::path::Path,
+    project: Id,
+    agent: &str,
+    title: String,
+) -> Result<Thread> {
+    check(
+        !title.trim().is_empty() && title.len() <= 512,
+        GatewayError::Invalid("thread title must be 1–512 bytes"),
+    )?;
+    let staffing = state
+        .staffing
+        .iter()
+        .find(|s| s.project == project && s.agent == agent)
+        .cloned()
+        .ok_or(GatewayError::Denied(
+            "this agent is not staffed on that project",
+        ))?;
+    let definition: Agent = crate::agents::find(agents, agent)?;
+    check(
+        !definition.definition.disabled,
+        GatewayError::Denied("this agent is disabled"),
+    )?;
+    // Operate and Manage have no mode yet; conversations still run by
+    // mode until functions replace modes (AGT-080).
+    let mode = definition
+        .definition
+        .function
+        .mode()
+        .ok_or(GatewayError::Invalid(
+            "conversations with Operate and Manage agents are not available yet",
+        ))?;
+    // The models the definition names, each listed by exactly one fresh
+    // catalog; one that is not is refused rather than replaced.
+    let model = definition
+        .definition
+        .model
+        .as_ref()
+        .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
+        .transpose()?;
+    let helpers = definition
+        .definition
+        .helper_models
+        .iter()
+        .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
+        .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    let mut thread = Thread::new(title, mode);
+    thread.project = Some(project);
+    thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
+    thread.grant.models = helpers.clone();
+    thread.grant.models.extend(model.clone());
+    thread.subagent_models = helpers;
+    thread.model = model;
+    apply(&mut thread, &staffing, &definition.ceiling());
+    Ok(thread)
+}
+
+/// Give `thread`, an agent's conversation, the agent as `fresh`, a new
+/// conversation of it, has it now: its definition, mode, models and the
+/// authority its staffing gives. The messages stay (AGT-006).
+pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
+    thread.agent = fresh.agent;
+    thread.mode = fresh.mode;
+    super::switch_model(thread, fresh.model);
+    thread.subagent_models = fresh.subagent_models;
+    thread.grant = fresh.grant;
+    thread.tool_permissions = fresh.tool_permissions;
+    thread.tool_budget = fresh.tool_budget;
+    thread.named_tools = fresh.named_tools;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +631,34 @@ mod tests {
     }
 
     #[test]
+    fn taking_an_agent_on_another_model_drops_the_old_models_settings() {
+        let key = |model: &str| ModelKey {
+            provider: Id::new_v4(),
+            model: model.into(),
+        };
+        let mut thread = Thread::new("kept".into(), a206_core::Mode::Code);
+        thread.model = Some(key("old"));
+        thread.effort = Some("high".into());
+        let usage = a206_core::Usage {
+            input_tokens: Some(1),
+            output_tokens: None,
+            cost: None,
+        };
+        thread.usage = Some(usage.clone());
+        thread.run_usage = Some(usage);
+        // The same model keeps them.
+        let mut fresh = Thread::new("fresh".into(), a206_core::Mode::Code);
+        fresh.model = thread.model.clone();
+        take_agent(&mut thread, fresh);
+        assert!(thread.effort.is_some() && thread.usage.is_some());
+        let mut fresh = Thread::new("fresh".into(), a206_core::Mode::Code);
+        fresh.model = Some(key("new"));
+        take_agent(&mut thread, fresh.clone());
+        assert_eq!(thread.model, fresh.model);
+        assert!(thread.effort.is_none() && thread.usage.is_none() && thread.run_usage.is_none());
+    }
+
+    #[test]
     fn an_expired_listing_still_makes_a_model_ambiguous() {
         let model = Id::new_v4().to_string();
         let (work, personal) = (provider("work"), provider("personal"));
@@ -629,23 +667,28 @@ mod tests {
             model: model.clone(),
             connection: connection.map(str::to_owned),
         };
-        // Work's listing expired, Personal's is fresh: still two matches.
+        // Work's listing expired, Personal's is fresh: still two matches,
+        // which is the user's to settle, not a refresh's.
         let catalogs = [
             catalog(work.id, &model, now - 1),
             catalog(personal.id, &model, now + 1),
         ];
         let providers = [work.clone(), personal.clone()];
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &named(None))),
-            Some(ErrorKind::Conflict)
+        let ambiguous = resolve(&catalogs, &providers, now, &named(None));
+        assert!(
+            matches!(ambiguous, Err(GatewayError::Conflict(_))),
+            "{ambiguous:?}"
         );
         // Naming the connection picks it, if its listing is fresh.
         let picked = resolve(&catalogs, &providers, now, &named(Some("personal"))).unwrap();
         assert_eq!(picked.provider, personal.id);
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &named(Some("work")))),
-            Some(ErrorKind::Conflict)
+        // Only an expired listing: a refresh lists it again.
+        let expired = resolve(&catalogs, &providers, now, &named(Some("work")));
+        assert!(
+            matches!(expired, Err(GatewayError::CatalogExpired)),
+            "{expired:?}"
         );
+        assert_eq!(kind(expired), Some(ErrorKind::Conflict));
         // A catalog of a connection no longer configured does not count.
         let picked = resolve(&catalogs, &providers[1..], now, &named(None)).unwrap();
         assert_eq!(picked.provider, personal.id);
@@ -654,9 +697,10 @@ mod tests {
             model: Id::new_v4().to_string(),
             connection: None,
         };
-        assert_eq!(
-            kind(resolve(&catalogs, &providers, now, &other)),
-            Some(ErrorKind::Conflict)
+        let unlisted = resolve(&catalogs, &providers, now, &other);
+        assert!(
+            matches!(unlisted, Err(GatewayError::Conflict(_))),
+            "{unlisted:?}"
         );
     }
 }
