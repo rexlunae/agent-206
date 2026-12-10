@@ -416,8 +416,10 @@ impl TicketDesk {
                 links: edit.links.unwrap_or_else(|| current.links.clone()),
             };
             // Fields named as they are, as the writer reads them, change
-            // nothing: with criteria to add they are left out; alone they
-            // are refused as changing nothing.
+            // nothing: with criteria to add they are left out, once checked
+            // as the writer would; alone they are refused as changing
+            // nothing.
+            super::tickets::validate_edit(&next)?;
             if criteria.is_empty() || !super::tickets::edited_fields(&current, &next).is_empty() {
                 changes.push(TicketChange::Edit(next));
             }

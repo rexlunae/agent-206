@@ -869,6 +869,13 @@ pub(super) fn open_among(tickets: &Map, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
         .collect()
 }
 
+/// An edit's own fields as the writer checks them, before what it changes.
+pub(super) fn validate_edit(edit: &TicketEdit) -> Result<()> {
+    validate_text("title", &edit.title, MAX_TITLE, true)?;
+    validate_text("brief", &edit.brief, MAX_BRIEF, false)?;
+    validate_links(&edit.links)
+}
+
 /// The fields `edit` changes on `ticket`, as the writer reads them (a
 /// title is trimmed).
 pub(super) fn edited_fields(ticket: &Ticket, edit: &TicketEdit) -> Vec<TicketField> {
@@ -902,9 +909,7 @@ fn edit_ticket(
     events: &mut Vec<TicketEvent>,
 ) -> Result<()> {
     open(next)?;
-    validate_text("title", &edit.title, MAX_TITLE, true)?;
-    validate_text("brief", &edit.brief, MAX_BRIEF, false)?;
-    validate_links(&edit.links)?;
+    validate_edit(&edit)?;
     check_relations(tickets, next.id, edit.parent, &edit.depends_on)?;
     let fields = edited_fields(next, &edit);
     check(

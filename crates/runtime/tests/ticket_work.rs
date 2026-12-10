@@ -1282,6 +1282,29 @@ async fn cleaned_text_still_pages_within_a_read() {
         .unwrap();
     assert!(edited.ticket.acceptance.iter().any(|c| c.text == criterion));
     assert_eq!(edited.ticket.title, before.title);
+    // ...but is still checked: padded past the limit, it is refused, and
+    // nothing changes.
+    let refused = tools
+        .edit(
+            conversation.id,
+            &desk.agent,
+            &ticket.key,
+            edited.ticket.revision,
+            a206_runtime::gateway::DeskEdit {
+                title: Some(format!(
+                    "{}{}",
+                    " ".repeat(tickets::MAX_TITLE),
+                    before.title
+                )),
+                ..Default::default()
+            },
+            vec![nonce()],
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    let after = desk.get(ticket.id).await.ticket;
+    assert_eq!(after.revision, edited.ticket.revision);
+    assert_eq!(after.acceptance.len(), edited.ticket.acceptance.len());
 
     // A key past any stored number is no ticket, not a failure.
     let key = format!("{}-{}", ticket.key.split('-').next().unwrap(), u64::MAX);
