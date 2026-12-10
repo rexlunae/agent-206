@@ -173,6 +173,9 @@ pub enum GatewayError {
     /// The conversation already has a run.
     #[error("thread is already running")]
     Busy,
+    /// The conversation is being compacted.
+    #[error("the conversation is being compacted; send again once it finishes")]
+    Compacting,
     /// A ticket's message was refused at admission because the ticket
     /// changed since it was prepared.
     #[error("{0}")]
@@ -300,9 +303,11 @@ impl crate::error::Classified for GatewayError {
             | Self::SignalDaemon(_)
             | Self::SearchServices(_) => ErrorKind::InvalidRequest,
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::Conflict(_) | Self::CatalogExpired | Self::Busy | Self::TicketMoved(_) => {
-                ErrorKind::Conflict
-            }
+            Self::Conflict(_)
+            | Self::CatalogExpired
+            | Self::Busy
+            | Self::Compacting
+            | Self::TicketMoved(_) => ErrorKind::Conflict,
             Self::Denied(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
@@ -1365,6 +1370,16 @@ impl Gateway {
                         && ticket.conversations.get(agent) == Some(&id),
                     GatewayError::TicketMoved("the ticket moved before its run began"),
                 )?;
+                // Refused early too once a shutdown began; checked again
+                // as the run is registered.
+                check(
+                    !self
+                        .admission
+                        .lock()
+                        .map_err(poisoned("gateway admission"))?
+                        .shutting_down,
+                    GatewayError::Draining,
+                )?;
             }
             // Images never sent are removed under this lock, so one
             // still present now stays once the message refers to it.
@@ -1375,6 +1390,9 @@ impl Gateway {
                 .into());
             }
             let current = store.thread(id)?;
+            // A compaction holds the conversation without a run that ends
+            // in an outcome; told apart, so a ticket's brief waits for it.
+            check(current.compacting.is_none(), GatewayError::Compacting)?;
             check(current.state != RunState::Running, GatewayError::Busy)?;
             // An agent converses only where it is staffed (AGT-031).
             staffing::check_staffed(
@@ -1443,7 +1461,9 @@ impl Gateway {
                 .and_then(|id| store.state.projects.iter().find(|p| p.id == id))
                 .map(|p| PathBuf::from(&p.root));
             let root = store.root.clone();
-            let previous = work_item.map(|_| store.thread(id).cloned()).transpose()?;
+            let previous = (work_item.is_some() || ticket.is_some())
+                .then(|| store.thread(id).cloned())
+                .transpose()?;
             let thread = store.thread_mut(id)?;
             let origin = Id::new_v4();
             thread.messages.push(Message {
@@ -1492,6 +1512,19 @@ impl Gateway {
                 .map_err(poisoned("run"))?
                 .insert(id, origin);
             let admitted = (|| -> Result<()> {
+                // A ticket's message is gateway-started work: none begins
+                // once a shutdown has begun. Checked after the run's token
+                // is registered, so a shutdown either sees the run and
+                // cancels it, or is seen here.
+                if ticket.is_some()
+                    && self
+                        .admission
+                        .lock()
+                        .map_err(poisoned("gateway admission"))?
+                        .shutting_down
+                {
+                    return Err(GatewayError::Draining);
+                }
                 if backend.is_none() {
                     self.open_steering(id)?;
                 }
