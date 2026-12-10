@@ -120,7 +120,7 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
         failure.set(None);
         outcome.set(None);
     };
-    rsx! { Dialog { open: true, onclose: move |_| if !applying() { onclose.call(()) }, title: rsx! { "Import settings" }, size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: true, onclose: move |_| if !applying() { onclose.call(()) }, title: rsx! { "Import settings" }, size: DialogSize::Xl, scrollable: true,
         footer: rsx! { ImportFooter { shown, has_review, busy: busy(), applying: applying(), ready: !source().trim().is_empty(), onchoose: choose, onclose,
             onpreview: move |_| {
                 busy.set(true); forget();
