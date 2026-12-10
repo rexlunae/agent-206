@@ -269,9 +269,14 @@ impl TicketDesk {
             agent: agent.to_owned(),
             conversation,
         };
-        self.base
+        let view = self
+            .base
             .change_ticket_as(&by, id, revision, changes, note)
-            .await
+            .await?;
+        // As after the user's change: tickets it freed start, and news it
+        // queued is delivered, without waiting for the supervisor's timer.
+        self.base.tickets_changed();
+        Ok(view)
     }
 
     /// Change the title, brief, priority or links of a ticket as the agent,
@@ -305,9 +310,12 @@ impl TicketDesk {
             agent: agent.to_owned(),
             conversation,
         };
-        self.base
+        let view = self
+            .base
             .change_ticket_as(&by, id, Some(revision), changes, None)
-            .await
+            .await?;
+        self.base.tickets_changed();
+        Ok(view)
     }
 
     /// A ticket's ID, by its key or ID, in the caller's project. Checked
