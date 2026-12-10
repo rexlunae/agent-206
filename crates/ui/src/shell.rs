@@ -133,11 +133,18 @@ pub(crate) fn Shell() -> Element {
             .with_ticket(opened.0)
     });
     // Keep native desktop secondary windows synchronized with the latest
-    // snapshot and clear overlay state when the user closes a native window.
+    // snapshot and gateway lifecycle report, and handle cross-window events.
     let native_windows = use_hook(crate::desktop_windows::active);
     use_effect(move || {
         if native_windows {
-            crate::desktop_windows::sync_snapshot(&state.data.read());
+            crate::desktop_windows::sync_main(crate::desktop_windows::MainSync {
+                snapshot: state.data.read().clone(),
+                gateway: state.gateway.read().clone(),
+                connected: (state.connected)(),
+                outage: state.outage.read().clone(),
+                gateway_busy: *state.gateway_busy.read(),
+                gateway_generation: (state.gateway_generation)(),
+            });
         }
     });
     #[cfg(feature = "desktop")]
@@ -145,19 +152,31 @@ pub(crate) fn Shell() -> Element {
         if !native_windows {
             return;
         }
-        let Some(mut rx) = crate::desktop_windows::take_closed_rx() else {
+        let Some(mut rx) = crate::desktop_windows::take_events_rx() else {
             return;
         };
-        while let Some(kind) = rx.recv().await {
-            match kind {
-                crate::desktop_windows::WindowKind::Settings => overlays.close_settings(),
-                crate::desktop_windows::WindowKind::Appearance => {
-                    let mut slot = open.appearance;
-                    slot.set(false);
+        while let Some(event) = rx.recv().await {
+            match event {
+                crate::desktop_windows::WindowEvent::Closed(kind) => match kind {
+                    crate::desktop_windows::WindowKind::Settings => overlays.close_settings(),
+                    crate::desktop_windows::WindowKind::Appearance => {
+                        let mut slot = open.appearance;
+                        slot.set(false);
+                    }
+                    crate::desktop_windows::WindowKind::ModePrompts => {
+                        let mut slot = mode_prompts;
+                        slot.set(false);
+                    }
+                },
+                crate::desktop_windows::WindowEvent::OpenAppearance => overlays.open_appearance(),
+                crate::desktop_windows::WindowEvent::OpenModePrompts => {
+                    overlays.open_mode_prompts();
                 }
-                crate::desktop_windows::WindowKind::ModePrompts => {
-                    let mut slot = mode_prompts;
-                    slot.set(false);
+                crate::desktop_windows::WindowEvent::OpenTask(task) => overlays.open_task(task),
+                crate::desktop_windows::WindowEvent::OpenSetup => {
+                    overlays.close_all();
+                    let mut slot = state.setup;
+                    slot.set(true);
                 }
             }
         }
