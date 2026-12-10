@@ -1226,7 +1226,10 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
             content.push_str(&format!("- {line}\n"));
         }
     }
-    let (mut content, _) = a206_injection_scan::remove_hidden(content);
+    let (content, _) = a206_injection_scan::remove_hidden(content);
+    // A credential pasted into the ticket reaches no agent's model, as
+    // in its reads (`ticket_desk::clean`).
+    let mut content = a206_leak_scan::redact(&content).map_or(content, |r| r.text);
     if content.len() > BRIEF_CONTENT {
         const CUT: &str = "\n(The rest of the ticket is cut here.)\n";
         content = clip_to(content, BRIEF_CONTENT - CUT.len());
@@ -1260,7 +1263,8 @@ fn news(ticket: &Ticket, lines: &[&str]) -> String {
     for line in lines {
         content.push_str(&format!("- {line}\n"));
     }
-    let (mut content, _) = a206_injection_scan::remove_hidden(content);
+    let (content, _) = a206_injection_scan::remove_hidden(content);
+    let mut content = a206_leak_scan::redact(&content).map_or(content, |r| r.text);
     if content.len() > BRIEF_CONTENT {
         const CUT: &str = "\n(The rest of the news is cut here; the ticket's history has it.)\n";
         content = clip_to(content, BRIEF_CONTENT - CUT.len());

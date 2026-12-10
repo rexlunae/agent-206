@@ -582,8 +582,11 @@ impl Gateway {
                         next.owner = to.clone();
                     }
                     hold(&mut next, to, Arrival::Assigned, None, at, &mut events);
-                    // The user answered by reassigning: it no longer waits on them.
-                    if next.waiting == Some(WaitingOn::User) {
+                    // The user answered by reassigning: it no longer waits on
+                    // them. A ticket in review goes back to work for its new
+                    // owner, its review set aside.
+                    if next.waiting == Some(WaitingOn::User) || next.status == TicketStatus::Review
+                    {
                         ready(&tickets, &mut next, at, &mut events);
                     }
                 }
@@ -1084,7 +1087,9 @@ fn reviews(store: &Store, agents: &std::path::Path, ticket: &Ticket, agent: &str
         return Ok(false);
     }
     match crate::agents::find(agents, agent) {
-        Ok(found) => Ok(!found.definition.disabled),
+        // One whose function starts no conversation (Operate, Manage)
+        // would hold the review with no run to do it.
+        Ok(found) => Ok(!found.definition.disabled && found.definition.function.mode().is_some()),
         // Listed but deleted since: it reviews nothing.
         Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
         Err(error) => Err(error.into()),
@@ -1368,8 +1373,10 @@ fn move_status(
     match change {
         StatusChange::Backlog => {
             check(
-                matches!(from, Ready | Waiting),
-                GatewayError::Conflict("only a Ready or Waiting ticket moves to the Backlog"),
+                matches!(from, Ready | Waiting | Review),
+                GatewayError::Conflict(
+                    "only a Ready, Waiting or Review ticket moves to the Backlog",
+                ),
             )?;
             resume_owner(next, at, events);
             set_status(next, Backlog, None, None, at, events);
@@ -1387,9 +1394,13 @@ fn move_status(
         }
         StatusChange::Wait(on) => {
             check(
-                matches!(from, Ready | Active),
-                GatewayError::Conflict("only a Ready or Active ticket can wait"),
+                matches!(from, Ready | Active | Review),
+                GatewayError::Conflict("only a Ready, Active or Review ticket can wait"),
             )?;
+            // Its review is set aside: the work is its owner's again.
+            if from == Review {
+                resume_owner(next, at, events);
+            }
             match &on {
                 WaitingOn::User => {}
                 WaitingOn::Outside(reason) => validate_text("reason", reason, MAX_REASON, true)?,

@@ -913,7 +913,15 @@ impl Gateway {
     /// the message that started it.
     fn end_run(&self, id: Id) -> Result<()> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
-        self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        let origin = self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        // A run that moved its ticket and went on is no longer stopped by
+        // a later move once it has ended: forget it.
+        if let Some(origin) = origin {
+            self.moved_by_run
+                .lock()
+                .map_err(poisoned("ticket runs"))?
+                .retain(|_, run| run.conversation != id || run.origin != origin);
+        }
         Ok(())
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
