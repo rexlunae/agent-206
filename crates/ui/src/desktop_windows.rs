@@ -152,6 +152,25 @@ mod imp {
         });
     }
 
+    #[derive(Clone, Debug, PartialEq, Routable)]
+    enum SecondaryRoute {
+        #[route("/")]
+        Root {},
+        #[route("/:..segments")]
+        Fallback { segments: Vec<String> },
+    }
+
+    #[component]
+    fn Root() -> Element {
+        rsx! { SecondaryWindowContent {} }
+    }
+
+    #[component]
+    fn Fallback(segments: Vec<String>) -> Element {
+        let _ = segments;
+        rsx! { SecondaryWindowContent {} }
+    }
+
     #[component]
     fn SecondaryWindowRoot(kind: WindowKind) -> Element {
         use_hook(|| {
@@ -159,6 +178,13 @@ mod imp {
                 provide_history_context(Rc::new(MemoryHistory::default()));
             }
         });
+        use_context_provider(|| kind);
+        rsx! { Router::<SecondaryRoute> {} }
+    }
+
+    #[component]
+    fn SecondaryWindowContent() -> Element {
+        let kind = use_context::<WindowKind>();
 
         let initial_snapshot = bridge().snapshot_tx.borrow().clone();
         let initial_theme = theme_from(&initial_snapshot.settings);
@@ -179,19 +205,16 @@ mod imp {
         };
         use_context_provider(|| open);
 
+        let palette = use_signal(|| false);
+        use_context_provider(|| crate::palette::Open(palette));
         let tasks = use_context_provider(crate::tasks::Tasks::new);
         let details = crate::conversation::Details::use_new();
         use_context_provider(|| details);
         let mode_prompts = use_signal(|| kind == WindowKind::ModePrompts);
+        let opened = crate::tickets::Opened::use_new();
+        use_context_provider(|| opened);
         let overlays = use_context_provider(|| {
-            Overlays::new(
-                open,
-                mode_prompts,
-                busy,
-                use_signal(|| false),
-                tasks,
-                details,
-            )
+            Overlays::new(open, mode_prompts, busy, palette, tasks, details).with_ticket(opened.0)
         });
 
         let state = State {
@@ -228,17 +251,18 @@ mod imp {
         });
 
         // Keep Settings tab synced when the main window asks for a specific section.
-        if kind == WindowKind::Settings {
-            use_future(move || async move {
-                let mut rx = bridge().section_tx.subscribe();
-                while rx.changed().await.is_ok() {
-                    let next = *rx.borrow_and_update();
-                    if *section_sig.peek() != Some(next) {
-                        section_sig.set(Some(next));
-                    }
+        use_future(move || async move {
+            if kind != WindowKind::Settings {
+                return;
+            }
+            let mut rx = bridge().section_tx.subscribe();
+            while rx.changed().await.is_ok() {
+                let next = *rx.borrow_and_update();
+                if *section_sig.peek() != Some(next) {
+                    section_sig.set(Some(next));
                 }
-            });
-        }
+            }
+        });
 
         // Notify main window when this OS window is closed via OS titlebar or Done.
         use_drop(move || {
@@ -253,7 +277,9 @@ mod imp {
             if (busy.0)() > 0 {
                 return;
             }
-            dioxus::desktop::window().close();
+            if let Some(win) = try_consume_context::<dioxus::desktop::DesktopContext>() {
+                win.close();
+            }
         };
 
         // Close this OS window if an inner control calls overlays.close_settings() etc.
@@ -263,8 +289,10 @@ mod imp {
                 WindowKind::Appearance => !(open.appearance)(),
                 WindowKind::ModePrompts => !mode_prompts(),
             };
-            if should_close {
-                dioxus::desktop::window().close();
+            if should_close
+                && let Some(win) = try_consume_context::<dioxus::desktop::DesktopContext>()
+            {
+                win.close();
             }
         });
 
@@ -324,6 +352,51 @@ mod imp {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn render_window(kind: WindowKind) -> String {
+            let mut dom =
+                VirtualDom::new_with_props(SecondaryWindowRoot, SecondaryWindowRootProps { kind });
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        }
+
+        #[test]
+        fn secondary_settings_window_renders_every_section_without_panicking() {
+            sync_snapshot(&empty_snapshot());
+            for section in SettingsSection::ALL {
+                bridge().section_tx.send_replace(section);
+                let html = render_window(WindowKind::Settings);
+                assert!(
+                    html.contains("a206-native-window"),
+                    "section {section:?} did not render native window container: {html}"
+                );
+                assert!(
+                    html.contains("Done"),
+                    "section {section:?} missing Done button"
+                );
+            }
+        }
+
+        #[test]
+        fn secondary_appearance_window_renders_without_panicking() {
+            sync_snapshot(&empty_snapshot());
+            let html = render_window(WindowKind::Appearance);
+            assert!(html.contains("a206-native-window"));
+            assert!(html.contains("Appearance"));
+        }
+
+        #[test]
+        fn secondary_mode_prompts_window_renders_without_panicking() {
+            sync_snapshot(&empty_snapshot());
+            let html = render_window(WindowKind::ModePrompts);
+            assert!(html.contains("a206-native-window"));
+            assert!(html.contains("Mode prompts"));
         }
     }
 }
