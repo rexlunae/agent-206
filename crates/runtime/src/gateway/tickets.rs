@@ -43,20 +43,10 @@ pub(super) type Map = BTreeMap<Id, TicketSummary>;
 /// History entries a ticket view carries.
 const RECENT: u32 = 20;
 /// Longest text a ticket list is filtered by.
-const MAX_QUERY_TEXT: usize = 256;
+pub(super) const MAX_QUERY_TEXT: usize = 256;
 
 impl Gateway {
     pub(super) fn tickets(&self, query: TicketQuery) -> Result<TicketPage> {
-        self.tickets_matching(query, str::to_owned)
-    }
-
-    /// [`Gateway::tickets`], with a search matching titles and briefs as
-    /// `shown` gives them to whoever reads the page.
-    pub(super) fn tickets_matching(
-        &self,
-        query: TicketQuery,
-        shown: impl Fn(&str) -> String,
-    ) -> Result<TicketPage> {
         check(
             query
                 .text
@@ -85,12 +75,11 @@ impl Gateway {
             let Some(text) = text.as_deref() else {
                 return Ok(true);
             };
-            if t.key.to_lowercase().contains(text) || shown(&t.title).to_lowercase().contains(text)
-            {
+            if t.key.to_lowercase().contains(text) || t.title.to_lowercase().contains(text) {
                 return Ok(true);
             }
             // Only a text search reads the brief.
-            Ok(shown(&full()?.brief).to_lowercase().contains(text))
+            Ok(full()?.brief.to_lowercase().contains(text))
         })?;
         Ok(TicketPage {
             next: page

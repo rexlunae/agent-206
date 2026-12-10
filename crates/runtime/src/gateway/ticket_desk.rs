@@ -10,8 +10,8 @@ use crate::store::Store;
 use a206_core::{
     Id,
     tickets::{
-        Actor, Link, Party, Requester, StatusChange, Ticket, TicketChange, TicketEdit, TicketKind,
-        TicketPage, TicketQuery, TicketStatus, TicketView, WaitingOn,
+        Actor, Link, MAX_PAGE, Party, Requester, StatusChange, Ticket, TicketChange, TicketEdit,
+        TicketKind, TicketPage, TicketQuery, TicketStatus, TicketView, WaitingOn,
     },
 };
 use std::collections::BTreeSet;
@@ -34,6 +34,9 @@ const HISTORY_PAGE: u32 = 64;
 /// whole entry and the line pointing to older ones, so a read always moves
 /// its history on.
 const HISTORY_ROOM: usize = 64 + ENTRY + MORE;
+/// Pages of tickets one search looks through at most before it says where
+/// to go on.
+const SEARCH_PAGES: usize = 4;
 /// Room kept for the mark ending a brief cut short.
 const BRIEF_MARK: usize = 80;
 
@@ -141,21 +144,60 @@ impl TicketDesk {
             .as_deref()
             .map(|parent| self.find(project, parent))
             .transpose()?;
+        let mut filter = TicketQuery {
+            project,
+            statuses: query.statuses,
+            assignee: query.assignee,
+            owner: query.owner,
+            parent,
+            text: None,
+            before: query.before,
+            limit: query.limit,
+        };
+        let Some(text) = query.text else {
+            return self.base.tickets(filter);
+        };
         // A search matches what the model may read, never the credentials
-        // cleaning takes out of it.
-        self.base.tickets_matching(
-            TicketQuery {
-                project,
-                statuses: query.statuses,
-                assignee: query.assignee,
-                owner: query.owner,
-                parent,
-                text: query.text,
-                before: query.before,
-                limit: query.limit,
-            },
-            clean,
-        )
+        // cleaning takes out of it, so it is matched here, after cleaning
+        // and outside the state lock, over a bounded number of tickets: a
+        // page that stops short names where the search goes on.
+        check(
+            text.len() <= super::tickets::MAX_QUERY_TEXT,
+            GatewayError::Invalid("text: a ticket search is at most 256 bytes"),
+        )?;
+        let text = text.to_lowercase();
+        let want = usize::try_from(filter.limit.clamp(1, MAX_PAGE)).unwrap_or(1);
+        filter.limit = MAX_PAGE;
+        let mut found = TicketPage {
+            tickets: vec![],
+            next: None,
+        };
+        for _ in 0..SEARCH_PAGES {
+            let page = self.base.tickets(filter.clone())?;
+            for t in page.tickets {
+                filter.before = Some(t.number);
+                let matches = t.key.to_lowercase().contains(&text)
+                    || clean(&t.title).to_lowercase().contains(&text)
+                    || {
+                        let brief = super::tickets::stored(&*self.base.lock()?, t.id)?
+                            .ticket
+                            .brief;
+                        clean(&brief).to_lowercase().contains(&text)
+                    };
+                if matches {
+                    found.tickets.push(t);
+                    if found.tickets.len() == want {
+                        found.next = filter.before;
+                        return Ok(found);
+                    }
+                }
+            }
+            if page.next.is_none() {
+                return Ok(found);
+            }
+        }
+        found.next = filter.before;
+        Ok(found)
     }
 
     /// One ticket of the caller's project, by its key or ID, as the model

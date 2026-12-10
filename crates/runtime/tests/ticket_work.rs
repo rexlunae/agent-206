@@ -1249,6 +1249,18 @@ async fn cleaned_text_still_pages_within_a_read() {
     };
     let found = tools.list(conversation.id, &desk.agent, query).unwrap();
     assert!(found.contains("No tickets match."), "{found}");
+    // What the model can read is found, a page at a time.
+    let query = a206_runtime::gateway::DeskQuery {
+        text: Some("A://B:".to_owned()),
+        limit: 2,
+        ..Default::default()
+    };
+    let found = tools.list(conversation.id, &desk.agent, query).unwrap();
+    assert_eq!(found.lines().count(), 3, "{found}");
+    assert!(
+        found.starts_with("More tickets: call ticket_list with before "),
+        "{found}"
+    );
 
     // A field named as it is does not stop criteria being added.
     let before = desk.get(ticket.id).await.ticket;
