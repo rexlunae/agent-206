@@ -14,28 +14,52 @@ pub(crate) fn Appearance() -> Element {
     } } }
 }
 #[component]
-pub(crate) fn AppearanceDialog(open: bool, onclose: EventHandler<()>) -> Element {
+pub(crate) fn AppearanceBody() -> Element {
     let mut state = use_context::<State>();
     let ready = (state.loaded)() && (state.connected)();
-    rsx! { Dialog { open, onclose, title: rsx! { "Appearance" }, size: DialogSize::Lg, scrollable: true,
-        close_label: name!("Close appearance"),
-        description: rsx! { "Choose a theme, palette, color scheme and contrast. Changes are saved as you choose." },
-        footer: rsx! { Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" } },
+    rsx! {
         if let Some(report) = state.error.read().clone() {
             crate::error::ErrorNotice { report, title: "Could not complete request".to_string(), dismiss: move |_| state.error.set(None) }
         }
         if !ready { p { role: "status", "Connect to the gateway and wait for settings to load before changing appearance." } }
         fieldset { disabled: !ready, aria_label: "Theme settings",
-        ThemePicker { value: ReadSignal::from(state.theme), onchange: move |choice: ThemeChoice| {
-            // A disabled fieldset handles normal input; also check at activation
-            // so a stale event cannot save settings from an unloaded snapshot.
-            if !*state.loaded.peek() || !*state.connected.peek() { return; }
-            state.theme.set(choice);
-            state.save_settings(|settings| {
-            settings.theme_design = choice.design.as_str().into(); settings.theme_palette = Some(choice.palette.as_str().into());
-            settings.theme_scheme = choice.scheme.as_str().into(); settings.theme_contrast = choice.contrast.as_str().into();
-            });
-        } } }
+            ThemePicker { value: ReadSignal::from(state.theme), onchange: move |choice: ThemeChoice| {
+                // A disabled fieldset handles normal input; also check at activation
+                // so a stale event cannot save settings from an unloaded snapshot.
+                if !*state.loaded.peek() || !*state.connected.peek() { return; }
+                state.theme.set(choice);
+                state.save_settings(|settings| {
+                    settings.theme_design = choice.design.as_str().into();
+                    settings.theme_palette = Some(choice.palette.as_str().into());
+                    settings.theme_scheme = choice.scheme.as_str().into();
+                    settings.theme_contrast = choice.contrast.as_str().into();
+                });
+            } }
+        }
+    }
+}
+
+#[component]
+pub(crate) fn AppearanceDialog(open: bool, onclose: EventHandler<()>) -> Element {
+    let native = use_hook(crate::desktop_windows::active);
+    use_effect(use_reactive!(|open| {
+        if !native {
+            return;
+        }
+        if open {
+            crate::desktop_windows::open_appearance();
+        } else {
+            crate::desktop_windows::close(crate::desktop_windows::WindowKind::Appearance);
+        }
+    }));
+    if native {
+        return rsx! {};
+    }
+    rsx! { Dialog { open, onclose, title: rsx! { "Appearance" }, size: DialogSize::Lg, scrollable: true,
+        close_label: name!("Close appearance"),
+        description: rsx! { "Choose a theme, palette, color scheme and contrast. Changes are saved as you choose." },
+        footer: rsx! { Button { variant: ButtonVariant::Primary, onclick: move |_| onclose.call(()), "Done" } },
+        AppearanceBody {}
     } }
 }
 

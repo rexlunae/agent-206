@@ -25,7 +25,7 @@ pub(super) fn Inspector(thread: Option<Thread>) -> Element {
     } = Details::use_shared();
     let all = expanded();
     let shown = thread.is_some();
-    rsx! { Dialog { open: shown, onclose: move |_| open.set(None), size: DialogSize::Lg, scrollable: true,
+    rsx! { Dialog { open: shown, onclose: move |_| open.set(None), size: DialogSize::Xl, scrollable: true,
         title: rsx! { "Conversation details" },
         description: thread.as_ref().map(|thread| rsx! { "{thread.title}" }),
         close_label: name!("Close details"),

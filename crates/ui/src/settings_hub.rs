@@ -8,21 +8,89 @@ use crate::{
 };
 use fc_dioxus::prelude::*;
 
-/// Unified tabbed Settings dialog. Stays mounted while closed so `Dialog`
-/// restores focus cleanly and reads no snapshot data until opened.
+/// Tabbed Settings body shared by the web/TUI HTML `<dialog>` and the
+/// Desktop native secondary window.
 #[component]
-pub(crate) fn SettingsDialog() -> Element {
+pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
     let state = use_context::<State>();
     let overlays = Overlays::listener();
-    let active = overlays.and_then(|o| o.settings());
-    let open = active.is_some();
-    let busy = open && overlays.is_some_and(|o| o.settings_busy());
+    let busy = overlays.is_some_and(|o| o.settings_busy());
     let active_id = use_memo(move || {
         overlays
             .and_then(|o| o.settings())
             .map(|s| s.id().to_owned())
     });
-    let error = open.then(|| (state.error)()).flatten();
+    let error = (state.error)();
+    rsx! {
+        Stack { class: "a206-settings-body",
+            if let Some(report) = error {
+                ErrorNotice {
+                    report,
+                    title: "Settings change failed".to_string(),
+                    dismiss: move |()| {
+                        let mut slot = state.error;
+                        slot.set(None);
+                    },
+                }
+            }
+            Tabs {
+                label: name!("Settings sections"),
+                value: ReadSignal::from(active_id),
+                onchange: move |id: String| {
+                    if let Some(next) = SettingsSection::from_id(&id)
+                        && let Some(overlays) = overlays
+                    {
+                        overlays.open_settings(next);
+                    }
+                },
+                tabs: rsx! {
+                    for s in SettingsSection::ALL {
+                        Tab {
+                            key: "{s.id()}",
+                            value: s.id(),
+                            availability: Availability::enabled_when(!busy || s == section),
+                            Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S1,
+                                Icon { name: s.icon(), size: IconSize::Sm }
+                                "{s.label()}"
+                            }
+                        }
+                    }
+                },
+                TabPanel { value: SettingsSection::General.id(), GeneralContent {} }
+                TabPanel { value: SettingsSection::Connections.id(), crate::settings::ProvidersContent {} }
+                TabPanel { value: SettingsSection::Messengers.id(), crate::messengers::MessengersContent {} }
+                TabPanel { value: SettingsSection::Joshua.id(), crate::joshua::JoshuaContent {} }
+                TabPanel { value: SettingsSection::Tools.id(), crate::settings::ToolsContent {} }
+                TabPanel { value: SettingsSection::Security.id(), crate::pages::SecurityContent {} }
+                TabPanel { value: SettingsSection::Gateway.id(), crate::pages::GatewayContent {} }
+            }
+        }
+    }
+}
+
+/// Unified tabbed Settings dialog. On Desktop, delegates to a native OS
+/// secondary window; on Web/TUI/tests, stays mounted as an HTML `<dialog>` so
+/// focus restores cleanly and reads no snapshot data until opened.
+#[component]
+pub(crate) fn SettingsDialog() -> Element {
+    let overlays = Overlays::listener();
+    let active = overlays.and_then(|o| o.settings());
+    let native = use_hook(crate::desktop_windows::active);
+    use_effect(move || {
+        if !native {
+            return;
+        }
+        if let Some(section) = overlays.and_then(|o| o.settings()) {
+            crate::desktop_windows::open_settings(section);
+        } else {
+            crate::desktop_windows::close(crate::desktop_windows::WindowKind::Settings);
+        }
+    });
+    if native {
+        return rsx! {};
+    }
+    let open = active.is_some();
+    let busy = open && overlays.is_some_and(|o| o.settings_busy());
     rsx! { Dialog {
         open,
         onclose: move |()| {
@@ -30,7 +98,7 @@ pub(crate) fn SettingsDialog() -> Element {
                 overlays.close_settings();
             }
         },
-        size: DialogSize::Lg,
+        size: DialogSize::Xl,
         scrollable: true,
         title: rsx! { "Settings" },
         description: rsx! { "Configure connections, messengers, local models, tools, security and the gateway without leaving this page." },
@@ -52,49 +120,7 @@ pub(crate) fn SettingsDialog() -> Element {
             }
         }),
         if let Some(section) = active {
-            Stack { class: "a206-settings-body",
-                if let Some(report) = error {
-                    ErrorNotice {
-                        report,
-                        title: "Settings change failed".to_string(),
-                        dismiss: move |()| {
-                            let mut slot = state.error;
-                            slot.set(None);
-                        },
-                    }
-                }
-                Tabs {
-                    label: name!("Settings sections"),
-                    value: ReadSignal::from(active_id),
-                    onchange: move |id: String| {
-                        if let Some(next) = SettingsSection::from_id(&id)
-                            && let Some(overlays) = overlays
-                        {
-                            overlays.open_settings(next);
-                        }
-                    },
-                    tabs: rsx! {
-                        for s in SettingsSection::ALL {
-                            Tab {
-                                key: "{s.id()}",
-                                value: s.id(),
-                                availability: Availability::enabled_when(!busy || s == section),
-                                Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S1,
-                                    Icon { name: s.icon(), size: IconSize::Sm }
-                                    "{s.label()}"
-                                }
-                            }
-                        }
-                    },
-                    TabPanel { value: SettingsSection::General.id(), GeneralContent {} }
-                    TabPanel { value: SettingsSection::Connections.id(), crate::settings::ProvidersContent {} }
-                    TabPanel { value: SettingsSection::Messengers.id(), crate::messengers::MessengersContent {} }
-                    TabPanel { value: SettingsSection::Joshua.id(), crate::joshua::JoshuaContent {} }
-                    TabPanel { value: SettingsSection::Tools.id(), crate::settings::ToolsContent {} }
-                    TabPanel { value: SettingsSection::Security.id(), crate::pages::SecurityContent {} }
-                    TabPanel { value: SettingsSection::Gateway.id(), crate::pages::GatewayContent {} }
-                }
-            }
+            SettingsBody { section }
         }
     } }
 }
