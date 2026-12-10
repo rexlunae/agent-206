@@ -2,8 +2,8 @@
 //!
 //! Without a vault pairing the gateway cannot use saved provider credentials or
 //! refresh provider model catalogs. This component watches only `State::gateway`
-//! via a focused memo (never `State::data`), so streamed chat replies never
-//! re-render it.
+//! and sibling overlay visibility via focused memos (never `State::data`), so
+//! streamed chat replies never re-render it.
 
 use super::{
     panel::{broker_refused, failure},
@@ -15,7 +15,7 @@ use crate::{
     overlays::{Overlays, SettingsSection},
     vault_backend::Session,
 };
-use a206_core::{GatewayPhase, GatewayReport};
+use a206_core::{GatewayPhase, GatewayReport, VaultReply};
 use a206_vault_channel::{Code as BrokerError, Request, Secret as WireSecret};
 use fc_dioxus::prelude::*;
 
@@ -50,6 +50,35 @@ pub(super) fn prompt_for_status(exists: bool, unlocked: bool, totp_enrolled: boo
     }
 }
 
+/// Decide which prompt to show when the local broker is not running: inspect
+/// whether an encrypted vault already exists on disk without starting a broker.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn prompt_for_stopped_broker(vault_exists_on_disk: bool) -> PromptKind {
+    if vault_exists_on_disk {
+        PromptKind::OpenSecurity { locked: true }
+    } else {
+        PromptKind::Hidden
+    }
+}
+
+/// Decide which prompt to show on the web client from the public `/api/vault`
+/// status reply. Returns `None` on transient error replies so callers retry.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(super) fn prompt_for_web_reply(reply: &VaultReply) -> Option<PromptKind> {
+    match reply {
+        VaultReply::Remote { endpoint } => Some(PromptKind::RemoteGateway(endpoint.clone())),
+        VaultReply::State(state) => Some(if !state.exists {
+            PromptKind::Hidden
+        } else {
+            PromptKind::OpenSecurity {
+                locked: !state.unlocked,
+            }
+        }),
+        VaultReply::Locked { .. } => Some(PromptKind::OpenSecurity { locked: true }),
+        VaultReply::Error(_) => None,
+    }
+}
+
 /// Mounted once in [`crate::Shell`]; prompts the user whenever the running
 /// gateway has no vault pairing.
 #[component]
@@ -63,8 +92,12 @@ pub(crate) fn VaultPairingDialog() -> Element {
     let overlays = Overlays::listener();
 
     let unpaired_pid = use_memo(move || unpaired_gateway_pid(state.gateway.read().as_ref()));
+    let other_modal_open =
+        use_memo(move || overlays.is_some_and(Overlays::any_modal_open_reactive));
     let mut dismissed_pid = use_signal(|| None::<u32>);
     let mut checked_pid = use_signal(|| None::<u32>);
+    let mut probing_pid = use_signal(|| None::<u32>);
+    let mut probe_attempt = use_signal(|| 0_u64);
     let mut kind = use_signal(|| PromptKind::Hidden);
     let mut step_up = use_signal(|| false);
     let mut busy = use_signal(|| false);
@@ -81,14 +114,18 @@ pub(crate) fn VaultPairingDialog() -> Element {
     let session = use_signal(|| None::<Session>);
 
     // Reset state when the gateway becomes paired/offline, and probe vault
-    // status once per newly observed unpaired gateway PID.
+    // status until it succeeds for the currently observed unpaired gateway PID.
     use_effect(move || {
+        let _attempt = probe_attempt();
         let Some(pid) = unpaired_pid() else {
             if dismissed_pid.peek().is_some() {
                 dismissed_pid.set(None);
             }
             if checked_pid.peek().is_some() {
                 checked_pid.set(None);
+            }
+            if probing_pid.peek().is_some() {
+                probing_pid.set(None);
             }
             if *kind.peek() != PromptKind::Hidden {
                 kind.set(PromptKind::Hidden);
@@ -104,48 +141,112 @@ pub(crate) fn VaultPairingDialog() -> Element {
             return;
         };
 
-        if *dismissed_pid.peek() == Some(pid) || *checked_pid.peek() == Some(pid) {
+        if *dismissed_pid.peek() == Some(pid)
+            || *checked_pid.peek() == Some(pid)
+            || *probing_pid.peek() == Some(pid)
+        {
             return;
         }
-        checked_pid.set(Some(pid));
+        probing_pid.set(Some(pid));
 
         #[cfg(not(target_arch = "wasm32"))]
         match super::placement() {
-            super::Placement::Local(_) => {
+            super::Placement::Local(root) => {
                 let Some(sess) = session.peek().clone() else {
+                    probing_pid.set(None);
                     return;
                 };
                 spawn(async move {
-                    if let Ok(Some(status)) = sess.status_if_running().await
-                        && *unpaired_pid.peek() == Some(pid)
-                    {
-                        kind.set(prompt_for_status(
-                            status.exists,
-                            status.unlocked,
-                            status.totp_enrolled.unwrap_or(false),
-                        ));
+                    match sess.status_if_running().await {
+                        Ok(Some(status)) => {
+                            if *unpaired_pid.peek() == Some(pid) {
+                                checked_pid.set(Some(pid));
+                                kind.set(prompt_for_status(
+                                    status.exists,
+                                    status.unlocked,
+                                    status.totp_enrolled.unwrap_or(false),
+                                ));
+                            }
+                            if *probing_pid.peek() == Some(pid) {
+                                probing_pid.set(None);
+                            }
+                        }
+                        Ok(None) => {
+                            // Broker is not running: inspect disk without starting it.
+                            let exists = a206_broker::vault_path(&root).exists();
+                            if *unpaired_pid.peek() == Some(pid) {
+                                checked_pid.set(Some(pid));
+                                kind.set(prompt_for_stopped_broker(exists));
+                            }
+                            if *probing_pid.peek() == Some(pid) {
+                                probing_pid.set(None);
+                            }
+                        }
+                        Err(_) => {
+                            // Transient probe error: retry after a bounded delay.
+                            futures_timer::Delay::new(std::time::Duration::from_secs(5)).await;
+                            if *probing_pid.peek() == Some(pid) {
+                                probing_pid.set(None);
+                            }
+                            if *unpaired_pid.peek() == Some(pid)
+                                && *dismissed_pid.peek() != Some(pid)
+                            {
+                                let next = probe_attempt.peek().wrapping_add(1);
+                                probe_attempt.set(next);
+                            }
+                        }
                     }
                 });
             }
             super::Placement::Remote(endpoint) => {
+                checked_pid.set(Some(pid));
+                probing_pid.set(None);
                 kind.set(PromptKind::RemoteGateway(endpoint));
             }
-            super::Placement::NoProfile | super::Placement::Unreadable(_) => {}
+            super::Placement::NoProfile | super::Placement::Unreadable(_) => {
+                checked_pid.set(Some(pid));
+                probing_pid.set(None);
+            }
         }
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (pid, &session);
-            kind.set(PromptKind::OpenSecurity { locked: false });
+            let _ = &session;
+            spawn(async move {
+                let reply = crate::web_request::<a206_core::VaultRequest, VaultReply>(
+                    "/api/vault",
+                    a206_core::VaultRequest::Status,
+                )
+                .await;
+                if let Ok(reply) = reply
+                    && let Some(resolved) = prompt_for_web_reply(&reply)
+                {
+                    if *unpaired_pid.peek() == Some(pid) {
+                        checked_pid.set(Some(pid));
+                        kind.set(resolved);
+                    }
+                    if *probing_pid.peek() == Some(pid) {
+                        probing_pid.set(None);
+                    }
+                    return;
+                }
+                futures_timer::Delay::new(std::time::Duration::from_secs(5)).await;
+                if *probing_pid.peek() == Some(pid) {
+                    probing_pid.set(None);
+                }
+                if *unpaired_pid.peek() == Some(pid) && *dismissed_pid.peek() != Some(pid) {
+                    let next = probe_attempt.peek().wrapping_add(1);
+                    probe_attempt.set(next);
+                }
+            });
         }
     });
 
     let current_kind = kind();
-    let other_modal_open = overlays.is_some_and(|o| o.any_modal_open());
     let open = current_kind != PromptKind::Hidden
         && unpaired_pid().is_some()
         && dismissed_pid() != unpaired_pid()
-        && !other_modal_open;
+        && !other_modal_open();
 
     if !open {
         return rsx! {};
@@ -198,11 +299,17 @@ pub(crate) fn VaultPairingDialog() -> Element {
                         return;
                     }
                     Err(err) => {
-                        error.set(Some(failure(
-                            "vault_step_up",
-                            "Could not confirm it is you",
-                            &err,
-                        )));
+                        if session_is_locked(&sess).await {
+                            step_up.set(false);
+                            error.set(None);
+                            kind.set(PromptKind::OpenSecurity { locked: true });
+                        } else {
+                            error.set(Some(failure(
+                                "vault_step_up",
+                                "Could not confirm it is you",
+                                &err,
+                            )));
+                        }
                         busy.set(false);
                         return;
                     }
@@ -220,11 +327,17 @@ pub(crate) fn VaultPairingDialog() -> Element {
                     busy.set(false);
                 }
                 Err(err) => {
-                    error.set(Some(failure(
-                        "vault_pair",
-                        "The gateway could not be paired",
-                        &err,
-                    )));
+                    if session_is_locked(&sess).await {
+                        step_up.set(false);
+                        error.set(None);
+                        kind.set(PromptKind::OpenSecurity { locked: true });
+                    } else {
+                        error.set(Some(failure(
+                            "vault_pair",
+                            "The gateway could not be paired",
+                            &err,
+                        )));
+                    }
                     busy.set(false);
                 }
             }
@@ -249,6 +362,21 @@ pub(crate) fn VaultPairingDialog() -> Element {
             on_dismiss: move |()| dismiss(),
             on_dismiss_error: move |()| error.set(None),
         }
+    }
+}
+
+async fn session_is_locked(sess: &Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match sess.status_if_running().await {
+            Ok(Some(status)) => !status.unlocked,
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        matches!(sess.status().await, Ok(status) if !status.unlocked)
     }
 }
 
@@ -396,7 +524,7 @@ pub(super) fn VaultPairingModal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{GatewayInfo, GatewayPhase, GatewayReport};
+    use a206_core::{ErrorKind, ErrorReport, GatewayInfo, GatewayPhase, GatewayReport, VaultState};
 
     fn report(phase: GatewayPhase, pid: u32, vault_paired: Option<bool>) -> GatewayReport {
         GatewayReport::new(
@@ -442,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_for_status_hides_when_vault_does_not_exist() {
+    fn prompt_for_status_and_stopped_broker_respect_vault_existence() {
         assert_eq!(prompt_for_status(false, false, false), PromptKind::Hidden);
         assert_eq!(
             prompt_for_status(true, false, true),
@@ -454,6 +582,124 @@ mod tests {
                 totp_enrolled: true
             }
         );
+        assert_eq!(prompt_for_stopped_broker(false), PromptKind::Hidden);
+        assert_eq!(
+            prompt_for_stopped_broker(true),
+            PromptKind::OpenSecurity { locked: true }
+        );
+    }
+
+    #[test]
+    fn prompt_for_web_reply_handles_local_remote_and_errors() {
+        assert_eq!(
+            prompt_for_web_reply(&VaultReply::Remote {
+                endpoint: "ssh-host".into()
+            }),
+            Some(PromptKind::RemoteGateway("ssh-host".into()))
+        );
+        assert_eq!(
+            prompt_for_web_reply(&VaultReply::State(VaultState {
+                broker_running: false,
+                exists: false,
+                unlocked: false,
+                totp_enrolled: None,
+                agent_access: None,
+                gateway_paired: None,
+            })),
+            Some(PromptKind::Hidden)
+        );
+        assert_eq!(
+            prompt_for_web_reply(&VaultReply::State(VaultState {
+                broker_running: false,
+                exists: true,
+                unlocked: false,
+                totp_enrolled: None,
+                agent_access: None,
+                gateway_paired: None,
+            })),
+            Some(PromptKind::OpenSecurity { locked: true })
+        );
+        assert_eq!(
+            prompt_for_web_reply(&VaultReply::State(VaultState {
+                broker_running: true,
+                exists: true,
+                unlocked: true,
+                totp_enrolled: Some(true),
+                agent_access: Some(true),
+                gateway_paired: Some(false),
+            })),
+            Some(PromptKind::OpenSecurity { locked: false })
+        );
+        assert_eq!(
+            prompt_for_web_reply(&VaultReply::Error(ErrorReport::new(
+                ErrorKind::Unavailable,
+                "busy"
+            ))),
+            None
+        );
+    }
+
+    #[test]
+    fn pairing_prompt_reappears_reactively_after_settings_closes() {
+        use crate::overlays::{DialogBusy, Open};
+
+        #[component]
+        fn Host() -> Element {
+            let busy = DialogBusy::new();
+            let open = Open {
+                appearance: use_signal(|| false),
+                settings: use_signal(|| Some(SettingsSection::Gateway)),
+                pending: use_signal(|| None),
+                busy,
+            };
+            let tasks = use_context_provider(crate::tasks::Tasks::new);
+            let details = crate::conversation::Details::use_new();
+            let mode_prompts = use_signal(|| false);
+            let palette = use_signal(|| false);
+            let overlays = use_context_provider(|| {
+                Overlays::new(open, mode_prompts, busy, palette, tasks, details)
+            });
+            let other_modal_open = use_memo(move || overlays.any_modal_open_reactive());
+            let code = use_signal(String::new);
+            let password = use_signal(String::new);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    if !other_modal_open() {
+                        VaultPairingModal {
+                            kind: PromptKind::PairUnlocked { totp_enrolled: false },
+                            step_up: false,
+                            busy: false,
+                            error: None,
+                            code,
+                            password,
+                            on_pair: |_| {},
+                            on_open_security: |_| {},
+                            on_dismiss: |_| {},
+                            on_dismiss_error: |_| {},
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        // While Settings is open, the pairing prompt stays suppressed.
+        assert!(!dioxus_ssr::render(&dom).contains("Pair gateway with vault"));
+
+        // Closing Settings reactively reveals the pairing prompt.
+        let mut overlays = None;
+        for raw in 0..32 {
+            if let Some(found) = dom.in_scope(ScopeId(raw), try_consume_context::<Overlays>) {
+                overlays = Some(found);
+                break;
+            }
+        }
+        let overlays = overlays.expect("Host provided Overlays");
+        dom.in_scope(ScopeId::ROOT, || overlays.close_settings());
+        dom.render_immediate(&mut dioxus_core::NoOpMutations);
+        assert!(dioxus_ssr::render(&dom).contains("Pair gateway with vault"));
     }
 
     #[test]

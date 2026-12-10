@@ -242,6 +242,17 @@ impl Overlays {
             || self.ticket.is_some_and(|ticket| ticket.peek().is_some())
     }
 
+    /// Reactive counterpart to [`Self::any_modal_open`] for components that
+    /// must re-render when sibling modals open or close. Independent of `State::data`.
+    pub(crate) fn any_modal_open_reactive(self) -> bool {
+        (self.appearance)()
+            || (self.settings)().is_some()
+            || (self.mode_prompts)()
+            || (self.tasks.open)().is_some()
+            || (self.details.open)().is_some()
+            || self.ticket.is_some_and(|ticket| ticket().is_some())
+    }
+
     fn close_siblings(mut self) {
         if *self.palette.peek() {
             self.palette.set(false);

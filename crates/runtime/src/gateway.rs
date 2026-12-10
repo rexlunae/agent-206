@@ -2588,17 +2588,43 @@ impl Gateway {
     async fn handle(&self, command: Command) -> Result<Reply> {
         match command {
             Command::GatewayStatus => {
-                let admission = self
-                    .admission
-                    .lock()
-                    .map_err(poisoned("gateway admission"))?;
-                let accepting_work = Some(!admission.closed());
-                // Include admitted in-flight requests (e.g. a Send validating
-                // images before run registration) alongside background turns
-                // and outbound deliveries so graceful restart never treats
-                // work in preparation as idle.
-                let active_background = admission.background.saturating_add(admission.active);
-                drop(admission);
+                let (accepting_work, active_background) = {
+                    let admission = self
+                        .admission
+                        .lock()
+                        .map_err(poisoned("gateway admission"))?;
+                    // Include admitted in-flight requests (e.g. a Send validating
+                    // images before run registration) alongside background turns
+                    // and outbound deliveries so graceful restart never treats
+                    // work in preparation as idle.
+                    (
+                        Some(!admission.closed()),
+                        admission.background.saturating_add(admission.active),
+                    )
+                };
+                let stored_pairing = {
+                    self.pairing
+                        .lock()
+                        .map_err(poisoned("pairing"))?
+                        .as_ref()
+                        .map(|p| (p.order, p.pairing.clone()))
+                };
+                let vault_paired = match stored_pairing {
+                    None => false,
+                    Some((order, pairing)) => {
+                        let root = { self.lock()?.root.clone() };
+                        match provider::verify_pairing(&root, &pairing).await {
+                            Ok(_anchor) => true,
+                            Err(_) => {
+                                let mut slot = self.pairing.lock().map_err(poisoned("pairing"))?;
+                                if slot.as_ref().is_some_and(|p| p.order == order) {
+                                    *slot = None;
+                                }
+                                false
+                            }
+                        }
+                    }
+                };
                 Ok(Reply::Gateway(GatewayInfo {
                     pid: std::process::id(),
                     version: env!("CARGO_PKG_VERSION").into(),
@@ -2608,7 +2634,7 @@ impl Gateway {
                     active_runs: self.running.lock().map_err(poisoned("run"))?.len(),
                     active_downloads: self.downloads.lock().map_err(poisoned("download"))?.len(),
                     accepting_work,
-                    vault_paired: Some(self.pairing()?.is_some()),
+                    vault_paired: Some(vault_paired),
                     tool_defaults: true,
                     build: Some(a206_core::BUILD_ID.into()),
                     active_background,

@@ -469,11 +469,20 @@ async fn gateway_needs_a_verified_pairing_and_never_persists_it() {
     ));
     std::fs::rename(&aside, &socket).unwrap();
     assert!(matches!(run(refresh()).await, Reply::Catalog(_)));
-    // Once the broker voids the pairing, a retry is no longer acknowledged.
+    let Reply::Gateway(info) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus while paired");
+    };
+    assert_eq!(info.vault_paired, Some(true));
+    // Once the broker voids the pairing, a retry is no longer acknowledged
+    // and GatewayStatus reflects that the gateway is no longer paired.
     let mut user = a206_broker::Client::connect(dir.path(), a206_broker::Role::User)
         .await
         .unwrap();
     user.call(a206_broker::Request::Lock).await.unwrap();
+    let Reply::Gateway(info) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus after vault lock");
+    };
+    assert_eq!(info.vault_paired, Some(false));
     assert!(matches!(
         run(Command::PairBroker {
             pairing: pairing.clone()
