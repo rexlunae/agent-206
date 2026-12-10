@@ -448,6 +448,15 @@ impl Gateway {
                 ));
             }
         }
+        // Refused before the project's tickets are read: no change an
+        // agent makes gives it a place on the ticket it lacked, so each is
+        // checked here against the ticket as stored, and again below
+        // against the ticket as the changes before it left it.
+        if let Some(agent) = agent {
+            for change in &changes {
+                super::ticket_desk::agent_may(&ticket, agent, change)?;
+            }
+        }
         let at = now();
         let tickets = project_map(&store, ticket.project)?;
         let mut next = ticket.clone();
@@ -656,14 +665,20 @@ impl Gateway {
         if next.status != TicketStatus::Active
             && moved
             && let Some(conversation) = working
-            && !matches!(changer, Changer::Agent { conversation: from, .. }
-                if super::ticket_desk::within(&store, *from, conversation))
         {
-            match super::delegation::cancel_locked(self, &store, conversation) {
-                Ok(_) | Err(GatewayError::NotFound(_)) => {}
-                // The change is saved; the run ends on its own.
-                Err(error) => {
-                    crate::error::handle("ticket_run_cancel", &error);
+            if matches!(changer, Changer::Agent { conversation: from, .. }
+                if super::ticket_desk::within(&store, *from, conversation))
+            {
+                // Whether the gateway started it or the user did, the run
+                // that moved it goes on until a move from elsewhere.
+                self.ticket_moved_by_run(id, conversation)?;
+            } else {
+                match super::delegation::cancel_locked(self, &store, conversation) {
+                    Ok(_) | Err(GatewayError::NotFound(_)) => {}
+                    // The change is saved; the run ends on its own.
+                    Err(error) => {
+                        crate::error::handle("ticket_run_cancel", &error);
+                    }
                 }
             }
         }

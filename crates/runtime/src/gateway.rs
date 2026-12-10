@@ -548,6 +548,11 @@ pub struct Gateway {
     /// returned and anything it reported is recorded, with the run it was
     /// admitted as, once it was.
     ticket_runs: Arc<Mutex<BTreeMap<Id, Option<ticket_work::AdmittedRun>>>>,
+    /// The run that last moved each ticket from its own conversation and
+    /// went on, a run the gateway started or one the user did: a later
+    /// move from elsewhere stops it, and no run after it. Changed under
+    /// the state lock.
+    moved_by_run: Arc<Mutex<BTreeMap<Id, ticket_work::AdmittedRun>>>,
     /// Lets a test act between a brief's refusal for compaction and its
     /// retry.
     #[cfg(test)]
@@ -791,6 +796,7 @@ impl Gateway {
             jobs_changed: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
+            moved_by_run: Arc::default(),
             #[cfg(test)]
             compaction_pause: Arc::default(),
             import_reviews: Arc::default(),
