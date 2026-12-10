@@ -227,8 +227,12 @@ impl TicketDesk {
         let ticket = super::tickets::stored(&store, id)?.ticket;
         // Only the tickets it names are looked up, never the project's
         // whole history.
-        let key = |id: &Id| {
-            super::tickets::stored(&store, *id).map_or_else(|_| id.to_string(), |t| t.ticket.key)
+        // A ticket no longer stored is named by its ID; a failed lookup
+        // fails the read.
+        let key = |id: &Id| -> Result<String> {
+            Ok(store
+                .ticket(*id)?
+                .map_or_else(|| id.to_string(), |t| t.ticket.key))
         };
         let mut out = format!(
             "{} {}\nrevision: {}\nkind: {}\nstatus: {}\npriority: {}\nowner: {}\nassignee: {}\nrequester: {}\n",
@@ -255,15 +259,19 @@ impl TicketDesk {
                 WaitingOn::Outside(what) => format!("waiting on: {}\n", clean(what)),
                 WaitingOn::Tickets(ids) => format!(
                     "waiting on: {}\n",
-                    ids.iter().map(key).collect::<Vec<_>>().join(", ")
+                    ids.iter().map(key).collect::<Result<Vec<_>>>()?.join(", ")
                 ),
             });
         }
         if let Some(parent) = &ticket.parent {
-            out.push_str(&format!("parent: {}\n", key(parent)));
+            out.push_str(&format!("parent: {}\n", key(parent)?));
         }
         if !ticket.depends_on.is_empty() {
-            let keys: Vec<_> = ticket.depends_on.iter().map(key).collect();
+            let keys = ticket
+                .depends_on
+                .iter()
+                .map(key)
+                .collect::<Result<Vec<_>>>()?;
             out.push_str(&format!("depends on: {}\n", keys.join(", ")));
         }
         let mut children: Vec<(TicketStatus, u32)> = vec![];
