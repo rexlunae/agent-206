@@ -180,8 +180,11 @@ impl TicketDesk {
         };
         for _ in 0..SEARCH_PAGES {
             let page = self.base.tickets(filter.clone())?;
-            for t in page.tickets {
+            let last = page.tickets.len();
+            for (n, t) in page.tickets.into_iter().enumerate() {
                 filter.before = Some(t.number);
+                // Whether tickets remain past this one to look at.
+                let more = n + 1 < last || page.next.is_some();
                 let matches = t.key.to_lowercase().contains(&text)
                     || clean(&t.title).to_lowercase().contains(&text)
                     || {
@@ -193,7 +196,7 @@ impl TicketDesk {
                 if matches {
                     found.tickets.push(t);
                     if found.tickets.len() == want {
-                        found.next = filter.before;
+                        found.next = filter.before.filter(|_| more);
                         return Ok(found);
                     }
                 }
@@ -222,11 +225,10 @@ impl TicketDesk {
         let project = caller_project(&store, &agents, agent, conversation)?;
         let id = find_in(&store, project, ticket)?;
         let ticket = super::tickets::stored(&store, id)?.ticket;
-        let tickets = super::tickets::project_map(&store, project)?;
+        // Only the tickets it names are looked up, never the project's
+        // whole history.
         let key = |id: &Id| {
-            tickets
-                .get(id)
-                .map_or_else(|| id.to_string(), |t| t.key.clone())
+            super::tickets::stored(&store, *id).map_or_else(|_| id.to_string(), |t| t.ticket.key)
         };
         let mut out = format!(
             "{} {}\nrevision: {}\nkind: {}\nstatus: {}\npriority: {}\nowner: {}\nassignee: {}\nrequester: {}\n",

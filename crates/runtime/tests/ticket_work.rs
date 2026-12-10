@@ -1376,6 +1376,13 @@ async fn a_search_that_stops_short_says_where_it_goes_on() {
         .list(conversation.id, &desk.agent, search(Some(before)))
         .unwrap();
     assert!(next.contains(&format!("{} ", oldest.key)), "{next}");
+    assert!(!next.contains("More tickets"), "{next}");
+    // Found as the very last ticket, filling the page: nothing is left.
+    let mut last = search(Some(before));
+    last.limit = 1;
+    let last = tools.list(conversation.id, &desk.agent, last).unwrap();
+    assert!(last.contains(&format!("{} ", oldest.key)), "{last}");
+    assert!(!last.contains("More tickets"), "{last}");
 }
 
 /// Only the ticket's own run stops: once it ended, a later run in the same
