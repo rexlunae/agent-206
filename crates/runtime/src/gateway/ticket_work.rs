@@ -1109,7 +1109,11 @@ enum Asked {
 
 fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) -> Result<String> {
     let mut content = String::new();
-    content.push_str(&format!("Ticket {}: {}\n", ticket.key, ticket.title));
+    content.push_str(&format!(
+        "Ticket {}: {}\n",
+        ticket.key,
+        redacted(&ticket.title)
+    ));
     content.push_str(&format!(
         "Priority: {}. Requested by {}.\n",
         ticket.priority.label(),
@@ -1130,10 +1134,14 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
             break;
         };
         if depth == 0 {
-            content.push_str(&format!("Parent: {} {}\n", parent.key, parent.title));
+            content.push_str(&format!(
+                "Parent: {} {}\n",
+                parent.key,
+                redacted(&parent.title)
+            ));
         }
         if parent.kind == TicketKind::Goal {
-            goal = Some(format!("{} {}", parent.key, parent.title));
+            goal = Some(format!("{} {}", parent.key, redacted(&parent.title)));
         }
         above = parent.parent;
         depth += 1;
@@ -1141,14 +1149,18 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
     if let Some(goal) = goal {
         content.push_str(&format!("Goal: {goal}\n"));
     }
-    content.push_str(&format!("\n## Brief\n\n{}\n", ticket.brief.trim()));
+    content.push_str(&format!(
+        "\n## Brief\n\n{}\n",
+        redacted(ticket.brief.trim())
+    ));
     if !ticket.acceptance.is_empty() {
         content.push_str("\n## Acceptance\n");
         for criterion in &ticket.acceptance {
             let mark = if criterion.check.is_some() { "x" } else { " " };
             content.push_str(&format!(
                 "- [{mark}] {}: {}\n",
-                criterion.id, criterion.text
+                criterion.id,
+                redacted(&criterion.text)
             ));
         }
     }
@@ -1174,7 +1186,9 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
             } else {
                 closing_reason(store, id)?
             };
-            let reason = reason.map_or_else(String::new, |reason| format!(" ({reason})"));
+            let reason =
+                reason.map_or_else(String::new, |reason| format!(" ({})", redacted(&reason)));
+            let title = redacted(&title);
             let line = format!("- {how} {key} {title}: {}{reason}\n", status.label());
             if content.len() + line.len() > room {
                 left += 1;
@@ -1201,7 +1215,7 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
             .iter()
             .partition(|link| matches!(link, Link::WorkItem(_)));
         for link in items.into_iter().chain(others) {
-            let line = format!("- {}\n", link.target());
+            let line = format!("- {}\n", redacted(link.target()));
             if content.len() + line.len() > room {
                 left += 1;
                 continue;
@@ -1214,19 +1228,16 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
     }
     // The note it was handed over with, whatever history came after it.
     if let Some(note) = handoff_note(store, ticket, pending)? {
-        content.push_str(&format!("\n## Handed to you\n\n{note}\n"));
+        content.push_str(&format!("\n## Handed to you\n\n{}\n", redacted(&note)));
     }
     let history = recent_history(store, ticket.id, pending)?;
     if !history.is_empty() {
         content.push_str("\n## Latest history, oldest first\n");
         for line in history {
-            content.push_str(&format!("- {line}\n"));
+            content.push_str(&format!("- {}\n", redacted(&line)));
         }
     }
-    let (content, _) = a206_injection_scan::remove_hidden(content);
-    // A credential pasted into the ticket reaches no agent's model, as
-    // in its reads (`ticket_desk::clean`).
-    let mut content = a206_leak_scan::redact(&content).map_or(content, |r| r.text);
+    let (mut content, _) = a206_injection_scan::remove_hidden(content);
     if content.len() > BRIEF_CONTENT {
         const CUT: &str = "\n(The rest of the ticket is cut here.)\n";
         content = clip_to(content, BRIEF_CONTENT - CUT.len());
@@ -1253,15 +1264,22 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
     ))
 }
 
+/// `text` with any credential in it redacted, as ticket reads are
+/// (`ticket_desk::clean`), so none reaches an agent's model. Each piece of
+/// ticket content is redacted alone: a key's opening line with no end
+/// hides only the rest of its own piece.
+fn redacted(text: &str) -> String {
+    a206_leak_scan::redact(text).map_or_else(|| text.to_owned(), |r| r.text)
+}
+
 /// The message that carries queued news about `ticket` to its agent, each
 /// of `lines` one piece of news, marked as ticket content as its brief is.
 fn news(ticket: &Ticket, lines: &[&str]) -> String {
     let mut content = String::new();
     for line in lines {
-        content.push_str(&format!("- {line}\n"));
+        content.push_str(&format!("- {}\n", redacted(line)));
     }
-    let (content, _) = a206_injection_scan::remove_hidden(content);
-    let mut content = a206_leak_scan::redact(&content).map_or(content, |r| r.text);
+    let (mut content, _) = a206_injection_scan::remove_hidden(content);
     if content.len() > BRIEF_CONTENT {
         const CUT: &str = "\n(The rest of the news is cut here; the ticket's history has it.)\n";
         content = clip_to(content, BRIEF_CONTENT - CUT.len());

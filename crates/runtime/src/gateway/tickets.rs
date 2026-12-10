@@ -588,11 +588,13 @@ impl Gateway {
                         && next.kind == TicketKind::Task
                     {
                         // Work its owner's definition sends for review is
-                        // not closed by an agent's own say-so (TKT-051).
+                        // not closed by an agent's own say-so (TKT-051),
+                        // whether or not a listed reviewer can take it now:
+                        // submitted, it goes to the requester or the user.
                         check(
-                            owner_reviewer(&store, &agents, &next)?.is_none(),
+                            !lists_reviewers(&agents, &next.owner)?,
                             GatewayError::Denied(
-                                "the ticket's owner has a reviewer: send it for review with ticket_submit",
+                                "the ticket's owner has reviewers: send it for review with ticket_submit",
                             ),
                         )?;
                     }
@@ -1038,6 +1040,19 @@ fn reviewer_for(store: &Store, agents: &std::path::Path, ticket: &Ticket) -> Res
             Ok(Party::Agent(requester.clone()))
         }
         _ => Ok(Party::User),
+    }
+}
+
+/// Whether `owner`'s definition lists any reviewer. One deleted since
+/// lists none.
+fn lists_reviewers(agents: &std::path::Path, owner: &Party) -> Result<bool> {
+    let Party::Agent(owner) = owner else {
+        return Ok(false);
+    };
+    match crate::agents::find(agents, owner) {
+        Ok(found) => Ok(!found.definition.reviewers.is_empty()),
+        Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
