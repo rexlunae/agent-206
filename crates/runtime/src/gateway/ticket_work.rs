@@ -1179,6 +1179,13 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
     for child in store.ticket_children(ticket.id)? {
         related.push(("child", child.id, child.key, child.title, child.status));
     }
+    // And those opened while working it, so how each ended is known though
+    // the news of it came while the ticket was not being worked (TKT-054).
+    for asked in store.tickets_asked_from(ticket.id)? {
+        if !ticket.depends_on.contains(&asked.id) && asked.parent != Some(ticket.id) {
+            related.push(("asked for", asked.id, asked.key, asked.title, asked.status));
+        }
+    }
     if !related.is_empty() {
         content.push_str("\n## Related tickets\n");
         let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);

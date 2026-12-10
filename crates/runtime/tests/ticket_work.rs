@@ -2288,6 +2288,36 @@ async fn the_agent_that_asked_for_a_ticket_hears_it_closed() {
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     assert!(desk.deliver().is_empty());
+
+    // Closed while the asking ticket waits: no news then, but its next
+    // brief says how the ticket it asked for ended.
+    let later = tickets_desk
+        .create(conversation, &lead, Some(worked.id), draft())
+        .unwrap()
+        .ticket;
+    desk.status(worked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    let why = nonce();
+    desk.status(
+        later.id,
+        StatusChange::Cancel {
+            reason: why.clone(),
+        },
+    )
+    .await;
+    assert!(desk.deliver().is_empty());
+    desk.status(worked.id, StatusChange::Ready).await;
+    let run = desk.work().await.remove(0);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    let brief = &body[body.rfind("You are assigned ticket").expect("brief")..];
+    assert!(
+        brief.contains(&format!("asked for {} ", later.key)),
+        "{brief}"
+    );
+    assert!(brief.contains(&why), "{brief}");
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
 }
 
 #[tokio::test]

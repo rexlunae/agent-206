@@ -189,6 +189,16 @@ impl Store {
     }
 
     /// A ticket's children.
+    /// The newest tickets, at most 64, an agent opened while working
+    /// `asking` (TKT-054).
+    pub fn tickets_asked_from(&self, asking: Id) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self.db.prepare(
+            "SELECT t.summary FROM ticket_asking a JOIN tickets t ON t.id=a.ticket \
+             WHERE a.asking=?1 ORDER BY a.rowid DESC LIMIT 64",
+        )?;
+        summaries(&mut stmt, [asking.to_string()])
+    }
+
     pub fn ticket_children(&self, parent: Id) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
