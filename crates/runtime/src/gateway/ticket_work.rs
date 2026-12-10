@@ -427,7 +427,9 @@ impl Gateway {
             if recorded && !failed {
                 continue;
             }
-            let text = if failed {
+            // A failure is this activation's only if a run of it was
+            // recorded first: one before may be an earlier activation's.
+            let text = if recorded {
                 format!(
                     "The gateway stopped while this ticket was worked; its last run failed: {}",
                     thread
@@ -942,6 +944,37 @@ mod tests {
         let now = ticket(&gateway);
         assert_eq!(now.status, TicketStatus::Waiting);
         assert_eq!(now.assignee, Party::User);
+        let last_comment = |gateway: &Gateway| {
+            let store = gateway.lock().unwrap();
+            store
+                .whole_ticket_history(id)
+                .unwrap()
+                .into_iter()
+                .rev()
+                .find_map(|e| match e.event {
+                    TicketEvent::Comment(text) => Some(text),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(last_comment(&gateway).contains("restarted while this run"));
+
+        // Started again in that failed conversation and stopped before its
+        // brief was sent: the earlier failure is not reported as this one's.
+        {
+            let mut store = gateway.lock().unwrap();
+            let StoredTicket { ticket, number } = stored(&store, id).unwrap();
+            let mut next = ticket;
+            next.assignee = Party::Agent(agent.clone());
+            next.waiting = None;
+            write(&mut store, next, number, vec![]).unwrap();
+        }
+        activate(&gateway);
+        gateway.settle_unrecorded_failures().unwrap();
+        assert_eq!(ticket(&gateway).status, TicketStatus::Waiting);
+        let text = last_comment(&gateway);
+        assert!(!text.contains("restarted while this run"), "{text}");
+        assert!(text.contains("before how its run ended was recorded"));
     }
 
     #[test]
