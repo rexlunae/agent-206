@@ -1278,13 +1278,8 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
 /// (`ticket_desk::clean`), so none reaches an agent's model. Each piece of
 /// ticket content is redacted alone: a key's opening line with no end
 /// hides only the rest of its own piece.
-///
-/// Hidden text goes first, as in ticket reads: tag characters inside a
-/// credential would keep it from being seen, and removing them afterwards
-/// would join it up again.
 fn redacted(text: &str) -> String {
-    let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
-    a206_leak_scan::redact(&text).map_or(text, |r| r.text)
+    super::ticket_desk::scrub(text).0
 }
 
 /// The message that carries queued news about `ticket` to its agent, each

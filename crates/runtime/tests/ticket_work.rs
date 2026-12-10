@@ -1984,6 +1984,10 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let (head, tail) = secret.split_at(20);
     desk.comment(ticket.id, &format!("the key is {head}\u{E0041}{tail}"))
         .await;
+    // And one set apart from the word before it only by a hidden one.
+    let beside = format!("sk-ant-api03-{}{}", nonce(), nonce());
+    desk.comment(ticket.id, &format!("the key isabc\u{E0041}{beside}"))
+        .await;
     let submit = |revision: u64| {
         Call::new(
             "ticket_submit",
@@ -1995,6 +1999,7 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let run = desk.work().await.remove(0);
     let opened = next_request(&mut requests).await;
     assert!(!opened.body.to_string().contains(&secret));
+    assert!(!opened.body.to_string().contains(&beside));
     let check = Call::new(
         "ticket_check",
         serde_json::json!({
@@ -2045,6 +2050,10 @@ async fn a_reviewer_returns_or_approves_the_work() {
     assert!(brief.contains("review ticket"), "{brief}");
     assert!(
         !brief.contains(&secret),
+        "the credential reached the reviewer"
+    );
+    assert!(
+        !brief.contains(&beside),
         "the credential reached the reviewer"
     );
     assert!(brief.contains(&ticket.key), "{brief}");
