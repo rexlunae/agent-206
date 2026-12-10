@@ -663,12 +663,27 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
     }
 }
 
+/// Whether a Joshua API error means authentication/vault failed rather than the server being offline.
+pub fn is_auth_or_broker_error(err: &client::JoshuaApiError) -> bool {
+    matches!(
+        err,
+        client::JoshuaApiError::Broker(_)
+            | client::JoshuaApiError::HttpStatus {
+                status: 401 | 403,
+                ..
+            }
+    )
+}
+
 /// Probe a Joshua instance: merges local directory scan with live `/v1/models` and `/status`.
+///
+/// Returns `Err(JoshuaError::Api(_))` when authentication or the vault broker failed so callers
+/// never misinterpret a locked vault or bad token as a stopped server.
 pub async fn probe_instance(
     config: &JoshuaInstanceConfig,
     managed_pid: Option<u32>,
     auth: Option<client::JoshuaBrokerAuth>,
-) -> (JoshuaRunState, Vec<JoshuaModelInfo>) {
+) -> Result<(JoshuaRunState, Vec<JoshuaModelInfo>)> {
     let mut by_id: BTreeMap<String, JoshuaModelInfo> = BTreeMap::new();
 
     if matches!(config.host, JoshuaHost::Local)
@@ -680,7 +695,7 @@ pub async fn probe_instance(
     }
 
     let Ok(client) = JoshuaClient::with_auth(config.base_endpoint(), auth) else {
-        return (JoshuaRunState::Stopped, by_id.into_values().collect());
+        return Ok((JoshuaRunState::Stopped, by_id.into_values().collect()));
     };
 
     let api_models = client.list_models().await;
@@ -733,22 +748,23 @@ pub async fn probe_instance(
             } else {
                 None
             };
-            (
+            Ok((
                 JoshuaRunState::Running {
                     managed: managed_pid.is_some(),
                     pid: managed_pid,
                     version,
                 },
                 by_id.into_values().collect(),
-            )
+            ))
         }
+        (Err(err), _) if is_auth_or_broker_error(&err) => Err(JoshuaError::Api(err)),
         (Err(_), _) => {
             let state = if managed_pid.is_some() {
                 JoshuaRunState::Starting
             } else {
                 JoshuaRunState::Stopped
             };
-            (state, by_id.into_values().collect())
+            Ok((state, by_id.into_values().collect()))
         }
     }
 }

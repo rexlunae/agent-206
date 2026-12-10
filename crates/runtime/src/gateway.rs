@@ -1072,7 +1072,7 @@ impl Gateway {
             }
             .into());
         }
-        let state = if let Some(existing) = store
+        let (state, provider_sync) = if let Some(existing) = store
             .state
             .joshua_instances
             .iter_mut()
@@ -1090,7 +1090,8 @@ impl Gateway {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
             existing.config = config.clone();
-            existing.clone()
+            let linked = existing.provider_id;
+            (existing.clone(), linked)
         } else {
             let mut created = JoshuaInstanceState::new(config.clone());
             if matches!(created.config.host, JoshuaHost::Local)
@@ -1099,8 +1100,24 @@ impl Gateway {
                 created.models = crate::joshua::scan_local_ggufs(&dir);
             }
             store.state.joshua_instances.push(created.clone());
-            created
+            (created, None)
         };
+        // Keep the linked auto-registered chat provider synchronized immediately
+        // when allowed edits (e.g. rotating an external engine's vault credential) are saved.
+        if let Some(provider_id) = provider_sync
+            && let Some(provider) = store
+                .state
+                .settings
+                .providers
+                .iter_mut()
+                .find(|p| p.id == provider_id)
+        {
+            provider.label = config.name.clone();
+            provider.base_url = config.api_base_url();
+            provider.credential = config.credential.clone();
+            store.state.settings.revision += 1;
+            store.persist(Some(EventKind::SettingsChanged))?;
+        }
         store.persist(Some(EventKind::JoshuaChanged { id: config.id }))?;
         Ok(Reply::JoshuaInstance(Box::new(state)))
     }
@@ -1179,7 +1196,7 @@ impl Gateway {
                 break;
             }
             let (run_state, _) =
-                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await;
+                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await?;
             if run_state.is_running() {
                 break;
             }
@@ -1194,7 +1211,7 @@ impl Gateway {
             manager.check_instance(id)?
         };
         let (run_state, models) =
-            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await;
+            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await?;
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();
@@ -1287,14 +1304,15 @@ impl Gateway {
         };
         let auth = self.joshua_auth(&config)?;
         if !stopped {
-            let (probe_state, _) = crate::joshua::probe_instance(&config, None, auth.clone()).await;
+            let (probe_state, _) =
+                crate::joshua::probe_instance(&config, None, auth.clone()).await?;
             if probe_state.is_external() {
                 return Err(crate::joshua::JoshuaError::ExternalProcess.into());
             }
         }
 
         self.clear_joshua_instance_provider(id)?;
-        let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await;
+        let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await?;
         let updated = {
             let mut store = self.lock()?;
             let instance = store
@@ -1332,7 +1350,7 @@ impl Gateway {
             manager.check_instance(id)?
         };
         let auth = self.joshua_auth(&config)?;
-        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await;
+        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();
@@ -1527,7 +1545,7 @@ impl Gateway {
                     return Err(crate::joshua::JoshuaError::ModelLoaded.into());
                 }
             }
-            Err(err) if was_live || owned_alive => {
+            Err(err) if was_live || owned_alive || crate::joshua::is_auth_or_broker_error(&err) => {
                 return Err(crate::joshua::JoshuaError::Api(err).into());
             }
             Err(_) => {}
