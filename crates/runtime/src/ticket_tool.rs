@@ -11,7 +11,7 @@
 //! injection marking as every tool result (TKT-062), since ticket text may
 //! come from triggers and other gateways.
 use crate::{
-    gateway::{DeskEdit, DeskQuery, GatewayError, TicketDesk},
+    gateway::{DeskEdit, DeskPart, DeskQuery, GatewayError, TicketDesk},
     tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{
@@ -52,6 +52,8 @@ pub enum TicketToolError {
     Needs(&'static str, &'static str),
     #[error("the update changes nothing; name a field to change")]
     Empty,
+    #[error("name at most one of `criterion`, `link`, `entry` and `history_before`")]
+    OnePart,
 }
 impl crate::error::Classified for TicketToolError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -123,12 +125,15 @@ impl TicketHost {
             ),
             spec(
                 GET,
-                "Read one ticket of this conversation's project: its revision, status and holders, brief, acceptance criteria with evidence, links, its children by status and its history, newest first. Very long criteria and links are cut; older history is read in pages.",
+                "Read one ticket of this conversation's project: its revision, status and holders, brief, acceptance criteria with evidence, links, its children by status and its history, newest first. A line cut short says how to read it whole (`criterion`, `link` or `entry`, one at a time); older history is read in pages.",
                 json!({
                     "type": "object",
                     "properties": {
                         "ticket": ticket,
-                        "history_before": {"type": "integer", "minimum": 1, "description": "Show only history entries numbered below this, as a long ticket's read says."}
+                        "history_before": {"type": "integer", "minimum": 1, "description": "Show only history entries numbered below this, as a long ticket's read says."},
+                        "criterion": {"type": "integer", "minimum": 1, "description": "Read only this criterion, whole, with its evidence."},
+                        "link": {"type": "integer", "minimum": 1, "description": "Read only this link, whole, by its number in the read."},
+                        "entry": {"type": "integer", "minimum": 1, "description": "Read only this history entry, whole."}
                     },
                     "required": ["ticket"],
                     "additionalProperties": false
@@ -227,7 +232,7 @@ impl TicketHost {
             LIST => &[
                 "statuses", "assignee", "owner", "parent", "text", "before", "limit",
             ],
-            GET => &["ticket", "history_before"],
+            GET => &["ticket", "history_before", "criterion", "link", "entry"],
             COMMENT => &["ticket", "text"],
             UPDATE => &[
                 "ticket",
@@ -260,11 +265,12 @@ impl TicketHost {
                 Ok(Value::String(desk.list(at, agent, query).map_err(report)?))
             }
             GET => {
-                let before = whole(args, "history_before")?;
-                let read = desk
-                    .read(at, agent, text(args, "ticket")?, before)
-                    .map_err(report)?;
-                Ok(Value::String(read))
+                let ticket = text(args, "ticket")?;
+                let read = match part(args)? {
+                    Some(part) => desk.read_part(at, agent, ticket, part),
+                    None => desk.read(at, agent, ticket, whole(args, "history_before")?),
+                };
+                Ok(Value::String(read.map_err(report)?))
             }
             COMMENT => {
                 let change = TicketChange::Comment(text(args, "text")?.to_owned());
@@ -547,6 +553,27 @@ fn strings(list: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+/// The one part `ticket_get` names to read whole, if any.
+fn part(args: &Map<String, Value>) -> Result<Option<DeskPart>, ErrorReport> {
+    let criterion = whole(args, "criterion")?;
+    let link = whole(args, "link")?;
+    let entry = whole(args, "entry")?;
+    let named = [criterion.is_some(), link.is_some(), entry.is_some()];
+    let with_page = whole(args, "history_before")?.is_some();
+    match named.iter().filter(|n| **n).count() {
+        0 => return Ok(None),
+        1 if !with_page => {}
+        _ => return Err(fail(TicketToolError::OnePart)),
+    }
+    Ok(Some(if let Some(c) = criterion {
+        DeskPart::Criterion(u32::try_from(c).map_err(|_| fail(TicketToolError::Type("criterion")))?)
+    } else if let Some(l) = link {
+        DeskPart::Link(usize::try_from(l).map_err(|_| fail(TicketToolError::Type("link")))?)
+    } else {
+        DeskPart::Entry(entry.unwrap_or_default())
+    }))
+}
+
 fn revision(args: &Map<String, Value>) -> Result<u64, ErrorReport> {
     whole(args, "revision")?.ok_or_else(|| fail(TicketToolError::Missing("revision")))
 }
@@ -622,6 +649,26 @@ mod tests {
         let read = "API-1 \"quoted\"\n- #3 commented: [\"a\",\"b\"]\nOlder entries: call ticket_get with history_before 3.\n";
         assert_eq!(output_text(Value::String(read.to_owned())), read);
         assert_eq!(output_text(json!({"revision": 2})), r#"{"revision":2}"#);
+    }
+
+    #[test]
+    fn a_read_names_one_part_at_most() {
+        assert_eq!(part(&args(json!({}))).unwrap(), None);
+        assert_eq!(
+            part(&args(json!({"criterion": 3}))).unwrap(),
+            Some(DeskPart::Criterion(3))
+        );
+        assert_eq!(
+            part(&args(json!({"entry": 9}))).unwrap(),
+            Some(DeskPart::Entry(9))
+        );
+        for bad in [
+            json!({"criterion": 1, "link": 1}),
+            json!({"entry": 2, "history_before": 5}),
+            json!({"criterion": u64::from(u32::MAX) + 1}),
+        ] {
+            assert!(part(&args(bad.clone())).is_err(), "{bad}");
+        }
     }
 
     #[test]

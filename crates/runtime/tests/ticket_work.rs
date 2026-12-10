@@ -1031,6 +1031,35 @@ async fn the_largest_ticket_is_read_in_parts() {
         .read(conversation.id, &desk.agent, &opened.key, Some(before))
         .unwrap();
     assert!(older.contains(&format!("- #{} ", before - 1)), "{older}");
+    // A line cut short is read whole on its own.
+    let first = &opened.acceptance[0];
+    assert!(read.contains(&format!("ticket_get criterion {}]", first.id)));
+    let whole = desk
+        .gateway
+        .ticket_desk()
+        .read_part(
+            conversation.id,
+            &desk.agent,
+            &opened.key,
+            a206_runtime::gateway::DeskPart::Criterion(first.id),
+        )
+        .unwrap();
+    assert!(whole.contains(&first.text));
+    assert!(whole.contains(&"e".repeat(tickets::MAX_EVIDENCE)));
+    let entry = desk
+        .gateway
+        .ticket_desk()
+        .read_part(
+            conversation.id,
+            &desk.agent,
+            &opened.key,
+            a206_runtime::gateway::DeskPart::Entry(before),
+        )
+        .unwrap();
+    assert!(
+        entry.contains(&"e".repeat(tickets::MAX_EVIDENCE)),
+        "{entry}"
+    );
     // Another agent's conversation reads nothing through this one.
     let refused = desk
         .gateway

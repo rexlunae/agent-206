@@ -64,6 +64,17 @@ pub struct DeskQuery {
     pub limit: u32,
 }
 
+/// One part of a ticket that `ticket_get` reads whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeskPart {
+    /// A criterion, by its ID.
+    Criterion(u32),
+    /// A link, numbered from 1 as a read lists them.
+    Link(usize),
+    /// A history entry, by its number.
+    Entry(u64),
+}
+
 /// The fields `ticket_update` changes; the rest stay as they are.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeskEdit {
@@ -201,30 +212,16 @@ impl TicketDesk {
             out.push_str("\n## Acceptance\n");
             let each = (CRITERIA_BUDGET / ticket.acceptance.len()).max(LINE);
             for c in &ticket.acceptance {
-                let line = match &c.check {
-                    Some(check) => format!(
-                        "- [x] {}: {}\n  evidence ({}): {}\n",
-                        c.id,
-                        c.text,
-                        actor(&check.by),
-                        check.evidence
-                    ),
-                    None => format!("- [ ] {}: {}\n", c.id, c.text),
-                };
-                out.push_str(&clip_line(line, each));
+                let whole = format!("criterion {}", c.id);
+                out.push_str(&clip_line(criterion_line(c), each, &whole));
             }
         }
         if !ticket.links.is_empty() {
             out.push_str("\n## Links\n");
             let each = (LINKS_BUDGET / ticket.links.len()).max(LINE);
-            for link in &ticket.links {
-                let kind = match link {
-                    Link::WorkItem(_) => "work item",
-                    Link::PullRequest(_) => "pull request",
-                    Link::Commit(_) => "commit",
-                    Link::Url(_) => "url",
-                };
-                out.push_str(&clip_line(format!("- {kind}: {}\n", link.target()), each));
+            for (n, link) in (1..).zip(&ticket.links) {
+                let whole = format!("link {n}");
+                out.push_str(&clip_line(link_line(n, link), each, &whole));
             }
         }
         out.push_str("\n## History, newest first\n");
@@ -232,10 +229,8 @@ impl TicketDesk {
         let mut shown = 0;
         let mut last = None;
         for entry in page.iter().take(HISTORY_PAGE as usize) {
-            let line = clip_line(
-                format!("- #{} {}\n", entry.seq, super::ticket_work::describe(entry)),
-                ENTRY,
-            );
+            let whole = format!("entry {}", entry.seq);
+            let line = clip_line(entry_line(entry), ENTRY, &whole);
             if out.len() + line.len() + MORE > READ_BUDGET {
                 break;
             }
@@ -251,6 +246,46 @@ impl TicketDesk {
             ));
         }
         Ok(out)
+    }
+
+    /// One part of a ticket whole, for a line a read cut short: a
+    /// criterion with its evidence, a link, or a history entry. Each is far
+    /// smaller than a read's budget.
+    pub fn read_part(
+        &self,
+        conversation: Id,
+        agent: &str,
+        ticket: &str,
+        part: DeskPart,
+    ) -> Result<String> {
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.base.lock()?;
+        let project = caller_project(&store, &agents, agent, conversation)?;
+        let id = find_in(&store, project, ticket)?;
+        let ticket = super::tickets::stored(&store, id)?.ticket;
+        let line = match part {
+            DeskPart::Criterion(want) => ticket
+                .acceptance
+                .iter()
+                .find(|c| c.id == want)
+                .map(criterion_line)
+                .ok_or(GatewayError::NotFound("criterion: no such criterion"))?,
+            DeskPart::Link(n) => n
+                .checked_sub(1)
+                .and_then(|i| ticket.links.get(i))
+                .map(|link| link_line(n, link))
+                .ok_or(GatewayError::NotFound("link: no such link"))?,
+            DeskPart::Entry(seq) => store
+                .ticket_history(id, seq.checked_add(1), 1)?
+                .into_iter()
+                .find(|entry| entry.seq == seq)
+                .map(|entry| entry_line(&entry))
+                .ok_or(GatewayError::NotFound("entry: no such history entry"))?,
+        };
+        Ok(format!(
+            "{} (revision {})\n{line}",
+            ticket.key, ticket.revision
+        ))
     }
 
     /// Make `changes` to a ticket of the caller's project as the agent,
@@ -359,12 +394,41 @@ fn clip(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
-/// A line cut to `max` bytes, marked as cut and still ending the line.
-fn clip_line(line: String, max: usize) -> String {
+/// A line cut to `max` bytes, marked as cut with how to read it whole
+/// (`whole`, the `ticket_get` argument naming it), still ending the line.
+fn clip_line(line: String, max: usize, whole: &str) -> String {
     if line.len() <= max {
         return line;
     }
-    format!("{} [cut]\n", clip(&line, max.saturating_sub(7)))
+    let mark = format!(" [cut; read it whole with ticket_get {whole}]\n");
+    format!("{}{mark}", clip(&line, max.saturating_sub(mark.len())))
+}
+
+fn criterion_line(c: &a206_core::tickets::Criterion) -> String {
+    match &c.check {
+        Some(check) => format!(
+            "- [x] {}: {}\n  evidence ({}): {}\n",
+            c.id,
+            c.text,
+            actor(&check.by),
+            check.evidence
+        ),
+        None => format!("- [ ] {}: {}\n", c.id, c.text),
+    }
+}
+
+fn link_line(n: usize, link: &Link) -> String {
+    let kind = match link {
+        Link::WorkItem(_) => "work item",
+        Link::PullRequest(_) => "pull request",
+        Link::Commit(_) => "commit",
+        Link::Url(_) => "url",
+    };
+    format!("- {n}. {kind}: {}\n", link.target())
+}
+
+fn entry_line(entry: &a206_core::tickets::TicketEntry) -> String {
+    format!("- #{} {}\n", entry.seq, super::ticket_work::describe(entry))
 }
 
 /// A ticket of `project` by its key (`API-12`, any case) or ID.
@@ -584,14 +648,19 @@ mod tests {
     #[test]
     fn a_cut_never_leaves_part_of_a_credential() {
         let password = Id::new_v4().simple().to_string();
-        let line = format!("- see https://deploy:{password}@example.invalid/x\n");
+        let line = format!(
+            "- see https://deploy:{password}@example.invalid/{}\n",
+            "x".repeat(200)
+        );
         // Cut just after the password, before the `@` that marks it.
         let at = line.find('@').unwrap();
-        let cut = clip_line(line.clone(), at + 7);
+        let whole = "link 1";
+        let mark = " [cut; read it whole with ticket_get link 1]\n".len();
+        let cut = clip_line(line.clone(), at + mark, whole);
         assert!(!cut.contains(&password), "{cut}");
-        assert!(cut.ends_with("[cut]\n"));
+        assert!(cut.ends_with("ticket_get link 1]\n"), "{cut}");
         // A line that fits is left alone; the run removes what it holds.
-        assert_eq!(clip_line(line.clone(), line.len()), line);
+        assert_eq!(clip_line(line.clone(), line.len(), whole), line);
     }
 
     #[test]
