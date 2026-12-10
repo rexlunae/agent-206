@@ -1216,6 +1216,7 @@ pub(super) fn describe(entry: &TicketEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::tickets::Changer;
     use a206_core::{
         AgentDraft, Command, Function, Mode, Reply, Staffing, ToolBudget,
         agents::ThreadAgent,
@@ -1298,6 +1299,60 @@ mod tests {
             panic!("no ticket");
         };
         (state, workspace, gateway, agent, view.ticket.id)
+    }
+
+    /// A ticket's run that moved its own ticket is stopped by a later move
+    /// from elsewhere only while that very run is under way: a later run in
+    /// the conversation, started while the old run task is still counted,
+    /// is left alone.
+    #[tokio::test]
+    async fn only_the_tickets_own_run_is_stopped_when_it_moves_again() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let start = gateway.start_ticket(id, &agent).unwrap().unwrap();
+        let conversation = start.conversation;
+        let (own, later) = (Id::new_v4(), Id::new_v4());
+        gateway.ticket_run_admitted(id, conversation, own).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let run = |origin: Id| {
+            gateway.origins.lock().unwrap().insert(conversation, origin);
+            gateway
+                .running
+                .lock()
+                .unwrap()
+                .insert(conversation, token.clone());
+        };
+        // Its own run moves the ticket and goes on.
+        run(own);
+        let revision = stored(&gateway.lock().unwrap(), id)
+            .unwrap()
+            .ticket
+            .revision;
+        let by = Changer::Agent {
+            agent: agent.clone(),
+            conversation,
+        };
+        let wait = TicketChange::Status(StatusChange::Wait(WaitingOn::User));
+        gateway
+            .change_ticket_as(&by, id, Some(revision), vec![wait], Some(nonce()))
+            .await
+            .unwrap();
+        assert!(!token.is_cancelled());
+        assert_eq!(gateway.ticket_run_running(id).unwrap(), Some(conversation));
+        // That run ended and a later one began, its task still counted.
+        run(later);
+        assert!(gateway.ticket_run_live(id).unwrap());
+        assert_eq!(gateway.ticket_run_running(id).unwrap(), None);
+        let revision = stored(&gateway.lock().unwrap(), id)
+            .unwrap()
+            .ticket
+            .revision;
+        let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+        gateway
+            .change_ticket_as(&Changer::User, id, Some(revision), vec![cancel], None)
+            .await
+            .unwrap();
+        assert!(!token.is_cancelled(), "a later run was stopped");
+        drop(start);
     }
 
     #[tokio::test]
