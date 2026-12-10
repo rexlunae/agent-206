@@ -35,6 +35,8 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// How often a brief refused by a conversation being compacted is tried
 /// again.
 const COMPACTION_POLL: Duration = Duration::from_secs(1);
+/// What a news message adds around the news itself.
+const NEWS_FRAME: usize = 512;
 /// The most queued news of one ticket read in one delivery pass.
 const WAKES_PER_PASS: u32 = 64;
 
@@ -423,13 +425,19 @@ impl Gateway {
                 .into_iter()
                 .partition(|(_, wake)| wake.agent == agent && wake.conversation == conversation);
             stale.extend(gone.into_iter().map(|(n, _)| n));
-            // Only the news that fits whole in one message is sent and
-            // counted as told; the rest waits for the next run.
+            // Only the news that fits whole in one message, and in what
+            // the conversation has room for, is sent and counted as told;
+            // the rest waits for the next run. A conversation without room
+            // for even the first is full, which is the user's to settle.
+            let room = store
+                .remaining()?
+                .saturating_sub(super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND + NEWS_FRAME)
+                .min(BRIEF_CONTENT);
             let mut lines: Vec<&str> = vec![];
             let mut ns: Vec<i64> = vec![];
             let mut size = 0;
             for (n, wake) in &due {
-                if !lines.is_empty() && size + wake.text.len() + 3 > BRIEF_CONTENT {
+                if !lines.is_empty() && size + wake.text.len() + 3 > room {
                     break;
                 }
                 size += wake.text.len() + 3;
@@ -890,13 +898,21 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
         let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);
         let mut left = 0;
         for (how, id, key, title, status) in related {
+            // Its history is read only for a line that fits without it.
+            let bare = format!("- {how} {key} {title}: {}", status.label());
+            if content.len() + bare.len() + 1 > room {
+                left += 1;
+                continue;
+            }
             let reason = if status.is_open() {
                 None
             } else {
                 closing_reason(store, id)?
             };
-            let reason = reason.map_or_else(String::new, |reason| format!(" ({reason})"));
-            let line = format!("- {how} {key} {title}: {}{reason}\n", status.label());
+            let line = match reason {
+                Some(reason) => format!("{bare} ({reason})\n"),
+                None => format!("{bare}\n"),
+            };
             if content.len() + line.len() > room {
                 left += 1;
                 continue;
