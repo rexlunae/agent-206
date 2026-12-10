@@ -442,6 +442,9 @@ impl Gateway {
         let mut store = self.lock()?;
         let mut stale = vec![];
         let mut started = vec![];
+        // The room left in the snapshot, read once a pass (it is the whole
+        // snapshot encoded) and spent by each message this pass sends.
+        let mut left: Option<usize> = None;
         for id in store.tickets_with_wakes()? {
             // Whom the news is for, and whether they can take it now,
             // before any of it is read: news waiting for a run to end, or
@@ -480,26 +483,34 @@ impl Gateway {
                 .into_iter()
                 .partition(|(_, wake)| wake.agent == agent && wake.conversation == conversation);
             stale.extend(gone.into_iter().map(|(n, _)| n));
-            // Only the news that fits whole in one message is sent and
-            // counted as told; the rest waits for the next run.
-            let mut lines: Vec<&str> = vec![];
-            let mut ns: Vec<i64> = vec![];
-            let mut size = 0;
-            for (n, wake) in &due {
-                if !lines.is_empty() && size + wake.text.len() + 3 > BRIEF_CONTENT {
-                    break;
-                }
-                size += wake.text.len() + 3;
-                lines.push(wake.text.as_str());
-                ns.push(*n);
-            }
-            if lines.is_empty() {
-                continue;
-            }
-            let text = news(&ticket, &lines);
+            // Only the news that fits whole in one message, and in what
+            // the conversation has room for, is sent and counted as told;
+            // the rest waits for the next run. A conversation without room
+            // for even the first is full, which is the user's to settle.
+            // Sized as admission sizes it: the message's frame, the same
+            // for any news on this ticket, and each line of news.
             if self.ticket_run_live(id)? || !self.admitting()? {
                 continue;
             }
+            let frame = news(&ticket, &[]).len();
+            let before = match left {
+                Some(left) => left,
+                None => *left.insert(store.remaining()?),
+            };
+            let taken = fitting(
+                before,
+                frame,
+                due.iter().map(|(_, wake)| wake.text.as_str()),
+            );
+            if taken == 0 {
+                continue;
+            }
+            let (lines, ns): (Vec<&str>, Vec<i64>) = due[..taken]
+                .iter()
+                .map(|(n, wake)| (wake.text.as_str(), *n))
+                .unzip();
+            let text = news(&ticket, &lines);
+            left = Some(after_sending(before, &text));
             self.ticket_runs
                 .lock()
                 .map_err(super::poisoned("ticket runs"))?
@@ -1181,15 +1192,22 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry], asked: Asked) 
         let room = BRIEF_CONTENT.saturating_sub(BRIEF_HISTORY + BRIEF_SPARE);
         let mut left = 0;
         for (how, id, key, title, status) in related {
+            // Its history is read only for a line that fits without it.
+            let title = redacted(&title);
+            let bare = format!("- {how} {key} {title}: {}", status.label());
+            if content.len() + bare.len() + 1 > room {
+                left += 1;
+                continue;
+            }
             let reason = if status.is_open() {
                 None
             } else {
                 closing_reason(store, id)?
             };
-            let reason =
-                reason.map_or_else(String::new, |reason| format!(" ({})", redacted(&reason)));
-            let title = redacted(&title);
-            let line = format!("- {how} {key} {title}: {}{reason}\n", status.label());
+            let line = match reason {
+                Some(reason) => format!("{bare} ({})\n", redacted(&reason)),
+                None => format!("{bare}\n"),
+            };
             if content.len() + line.len() > room {
                 left += 1;
                 continue;
@@ -1274,6 +1292,45 @@ fn redacted(text: &str) -> String {
 
 /// The message that carries queued news about `ticket` to its agent, each
 /// of `lines` one piece of news, marked as ticket content as its brief is.
+/// How long one line of news is in its message, hidden text removed as
+/// [`news`] removes it.
+/// The room left once `text` is stored. Only what the message stores is
+/// spent: the next round's allowance is a threshold each admission
+/// checks, not bytes this message keeps, so the next ticket's news is not
+/// cut short by an allowance the first one never uses.
+fn after_sending(before: usize, text: &str) -> usize {
+    before.saturating_sub(text.len() + super::MESSAGE_OVERHEAD)
+}
+
+/// How many of `lines`, from the first, fit whole in one message with
+/// this `frame`, given `before` bytes left in the snapshot: the room
+/// admission asks for (the message and the next round) less the frame,
+/// capped at a brief's content. At least one when there are any, so a
+/// conversation without room for even the first is refused at admission,
+/// which is the user's to settle.
+fn fitting<'a>(before: usize, frame: usize, lines: impl Iterator<Item = &'a str>) -> usize {
+    let room = before
+        .saturating_sub(super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND + frame)
+        .min(BRIEF_CONTENT);
+    let mut size = 0;
+    let mut taken = 0;
+    for line in lines {
+        let line = rendered_line(line);
+        if taken > 0 && size + line > room {
+            break;
+        }
+        size += line;
+        taken += 1;
+    }
+    taken
+}
+
+fn rendered_line(line: &str) -> usize {
+    a206_injection_scan::remove_hidden(format!("- {line}\n"))
+        .0
+        .len()
+}
+
 fn news(ticket: &Ticket, lines: &[&str]) -> String {
     let mut content = String::new();
     for line in lines {
@@ -2014,19 +2071,98 @@ mod tests {
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
     }
 
+    #[test]
+    fn the_next_tickets_news_is_not_cut_by_the_round_allowance() {
+        // Room for both tickets' news whole and one round's allowance:
+        // the second ticket gets both of its lines in one message.
+        let line = "x".repeat(2048);
+        let frame = 300;
+        let first = news_text(frame, &[&line]);
+        let second = news_text(frame, &[&line, &line]);
+        let before = super::super::run::NEXT_ROUND
+            + 2 * super::super::MESSAGE_OVERHEAD
+            + first.len()
+            + second.len();
+        assert_eq!(fitting(before, frame, [line.as_str()].into_iter()), 1);
+        let left = after_sending(before, &first);
+        assert_eq!(
+            fitting(left, frame, [line.as_str(), line.as_str()].into_iter()),
+            2
+        );
+    }
+
+    /// A message as long as `frame` plus its rendered lines.
+    fn news_text(frame: usize, lines: &[&str]) -> String {
+        let body: usize = lines.iter().map(|line| rendered_line(line)).sum();
+        "f".repeat(frame + body)
+    }
+
+    #[tokio::test]
+    async fn news_is_as_long_as_its_frame_and_lines() {
+        let (_state, _workspace, gateway, _agent, id) = desk().await;
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        // Hidden text, removed from the message, is not counted either.
+        let lines = [
+            nonce(),
+            "x".repeat(7000),
+            format!("{}\u{E0041}\u{E0042}{}", nonce(), nonce()),
+        ];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let frame = news(&ticket, &[]).len();
+        let body: usize = lines.iter().map(|line| rendered_line(line)).sum();
+        assert!(body < lines.iter().map(|line| line.len() + 3).sum::<usize>());
+        assert_eq!(news(&ticket, &lines).len(), frame + body);
+    }
+
     #[tokio::test]
     async fn news_refused_for_an_unstaffed_agent_stays_with_it() {
         let (_state, _workspace, gateway, agent, id) = desk().await;
         let mut start = gateway.start_ticket(id, &agent).unwrap().expect("started");
-        // News refused at admission as the agent was unstaffed, handled
-        // after its staffing came back: the ticket stays the agent's, as
-        // the refusal's reason decides, not the staffing now.
-        start.news = vec![1];
-        let refused = GatewayError::AgentUnavailable("unstaffed");
+        // Real news is queued: the user comments on the Active ticket.
+        let comment = TicketChange::Comment(nonce());
+        gateway.change_ticket(id, None, comment).await.unwrap();
+        let ns: Vec<i64> = {
+            let store = gateway.lock().unwrap();
+            store
+                .wakes_of(id, 64)
+                .unwrap()
+                .into_iter()
+                .map(|(n, _)| n)
+                .collect()
+        };
+        assert_eq!(ns.len(), 1);
+        // The agent loses its staffing before the news is admitted, and
+        // the news is refused for it...
+        let staffing = std::mem::take(&mut gateway.lock().unwrap().state.staffing);
+        let refused = gateway
+            .send(
+                start.conversation,
+                nonce(),
+                vec![],
+                vec![],
+                None,
+                Some(TicketTurn {
+                    ticket: id,
+                    agent: &agent,
+                    news: ns.clone(),
+                }),
+            )
+            .await
+            .expect_err("an unstaffed agent's news is refused");
+        assert!(
+            matches!(refused, GatewayError::AgentUnavailable(_)),
+            "{refused:?}"
+        );
+        // ...then gets it back before the refusal is handled: the ticket
+        // stays the agent's and the news stays queued, as the refusal's
+        // reason decides, not the staffing now.
+        gateway.lock().unwrap().state.staffing = staffing;
+        start.news = ns.clone();
         gateway.run_not_started(&start, &refused).unwrap();
         let ticket = gateway.ticket_view(id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Active);
         assert_eq!(ticket.assignee, Party::Agent(agent.clone()));
+        assert!(gateway.lock().unwrap().wakes_pending(&ns).unwrap());
         // A brief so refused is the user's to settle.
         start.news = vec![];
         gateway.run_not_started(&start, &refused).unwrap();
