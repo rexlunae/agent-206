@@ -2355,3 +2355,77 @@ async fn work_in_review_is_set_aside_or_reassigned() {
     assert_eq!(view.ticket.owner, Party::Agent(other.clone()));
     assert_eq!(view.ticket.assignee, Party::Agent(other));
 }
+
+#[tokio::test]
+async fn listed_reviewers_keep_the_owner_from_closing_its_own_work() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // Its only reviewer starts no conversation, so it can review nothing.
+    let manager = desk
+        .add_agent_as(vec![], vec![], None, 8, Function::Manage)
+        .await;
+    let owner = desk
+        .add_reviewed_agent(vec![], vec![manager], Some(model), 8)
+        .await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(owner.clone());
+    // A key's opening line with no end hides nothing after its own piece.
+    draft.brief = format!("Spot the -----BEGIN PRIVATE KEY----- line {}", nonce());
+    let criterion = draft.acceptance[0].clone();
+    let ticket = desk.ticket(draft).await.ticket;
+
+    let run = desk.work().await.remove(0);
+    let opened = next_request(&mut requests).await;
+    let brief = opened.body.to_string();
+    assert!(brief.contains(&criterion), "{brief}");
+    assert!(!brief.contains("Spot the -----BEGIN"), "{brief}");
+    let check = Call::new(
+        "ticket_check",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "criterion": ticket.acceptance[0].id,
+            "evidence": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&check), ""))
+        .await;
+    let checked = next_request(&mut requests).await;
+    let close = Call::new(
+        "ticket_close",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "as": "done",
+        }),
+    );
+    checked
+        .respond(calls_response(api, std::slice::from_ref(&close), ""))
+        .await;
+    let refused = next_request(&mut requests).await;
+    let answer = result_for(api, &refused.body, &close.id).unwrap();
+    assert!(answer.contains("ticket_submit"), "{answer}");
+    let submit = Call::new(
+        "ticket_submit",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+        }),
+    );
+    refused
+        .respond(calls_response(api, std::slice::from_ref(&submit), ""))
+        .await;
+    let next = next_request(&mut requests).await;
+    let answer = result_for(api, &next.body, &submit.id).unwrap();
+    assert!(answer.contains("\"status\":\"review\""), "{answer}");
+    next.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    // With no reviewer that can take it, the user reviews it.
+    let sent = desk.get(ticket.id).await.ticket;
+    assert_eq!(sent.status, TicketStatus::Review);
+    assert_eq!(sent.assignee, Party::User);
+}
