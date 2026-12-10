@@ -363,6 +363,17 @@ fn with_profile(prompt: String, thread: &Thread) -> String {
     }
     prompt
 }
+/// Give `thread` `model`. A different model reads none of the old one's
+/// settings or counts: its effort and context usage are cleared, while
+/// the transcript and lifetime usage stay.
+fn switch_model(thread: &mut Thread, model: Option<a206_core::ModelKey>) {
+    if thread.model != model {
+        thread.effort = None;
+        thread.usage = None;
+        thread.run_usage = None;
+    }
+    thread.model = model;
+}
 fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
     move |_| GatewayError::Poisoned { lock }
 }
@@ -1904,12 +1915,7 @@ impl Gateway {
                     staffing::check_not_staffed(thread)?;
                 }
                 thread.mode = mode;
-                if thread.model != model {
-                    thread.effort = None;
-                    thread.usage = None;
-                    thread.run_usage = None;
-                }
-                thread.model = model;
+                switch_model(thread, model);
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {

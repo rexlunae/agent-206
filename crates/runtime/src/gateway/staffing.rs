@@ -579,7 +579,7 @@ pub(super) fn agent_thread(
 pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.agent = fresh.agent;
     thread.mode = fresh.mode;
-    thread.model = fresh.model;
+    super::switch_model(thread, fresh.model);
     thread.subagent_models = fresh.subagent_models;
     thread.grant = fresh.grant;
     thread.tool_permissions = fresh.tool_permissions;
@@ -630,6 +630,34 @@ mod tests {
         result
             .err()
             .and_then(|e| crate::error::Classified::kind(&e))
+    }
+
+    #[test]
+    fn taking_an_agent_on_another_model_drops_the_old_models_settings() {
+        let key = |model: &str| ModelKey {
+            provider: Id::new_v4(),
+            model: model.into(),
+        };
+        let mut thread = Thread::new("kept".into(), a206_core::Mode::Code);
+        thread.model = Some(key("old"));
+        thread.effort = Some("high".into());
+        let usage = a206_core::Usage {
+            input_tokens: Some(1),
+            output_tokens: None,
+            cost: None,
+        };
+        thread.usage = Some(usage.clone());
+        thread.run_usage = Some(usage);
+        // The same model keeps them.
+        let mut fresh = Thread::new("fresh".into(), a206_core::Mode::Code);
+        fresh.model = thread.model.clone();
+        take_agent(&mut thread, fresh);
+        assert!(thread.effort.is_some() && thread.usage.is_some());
+        let mut fresh = Thread::new("fresh".into(), a206_core::Mode::Code);
+        fresh.model = Some(key("new"));
+        take_agent(&mut thread, fresh.clone());
+        assert_eq!(thread.model, fresh.model);
+        assert!(thread.effort.is_none() && thread.usage.is_none() && thread.run_usage.is_none());
     }
 
     #[test]
