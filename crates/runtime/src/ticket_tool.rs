@@ -53,7 +53,7 @@ pub enum TicketToolError {
     Needs(&'static str, &'static str),
     #[error("the update changes nothing; name a field to change")]
     Empty,
-    #[error("name at most one of `criterion`, `link`, `entry` and `history_before`")]
+    #[error("name at most one of `criterion`, `link`, `entry`, `brief_from` and `history_before`")]
     OnePart,
 }
 impl crate::error::Classified for TicketToolError {
@@ -126,7 +126,7 @@ impl TicketHost {
             ),
             spec(
                 GET,
-                "Read one ticket of this conversation's project: its revision, status and holders, brief, acceptance criteria with evidence, links, its children by status and its history, newest first. A line cut short says how to read it whole (`criterion`, `link` or `entry`, one at a time); older history is read in pages.",
+                "Read one ticket of this conversation's project: its revision, status and holders, brief, acceptance criteria with evidence, links, its children by status and its history, newest first. A line cut short says how to read it whole (`criterion`, `link` or `entry`, one at a time), a long brief how to read the rest (`brief_from`); older history is read in pages.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -134,7 +134,8 @@ impl TicketHost {
                         "history_before": {"type": "integer", "minimum": 1, "description": "Show only history entries numbered below this, as a long ticket's read says."},
                         "criterion": {"type": "integer", "minimum": 1, "description": "Read only this criterion, whole, with its evidence."},
                         "link": {"type": "integer", "minimum": 1, "description": "Read only this link, whole, by its number in the read."},
-                        "entry": {"type": "integer", "minimum": 1, "description": "Read only this history entry, whole."}
+                        "entry": {"type": "integer", "minimum": 1, "description": "Read only this history entry, whole."},
+                        "brief_from": {"type": "integer", "minimum": 1, "description": "Read only the brief, from this point on, as a read cut short says."}
                     },
                     "required": ["ticket"],
                     "additionalProperties": false
@@ -233,7 +234,14 @@ impl TicketHost {
             LIST => &[
                 "statuses", "assignee", "owner", "parent", "text", "before", "limit",
             ],
-            GET => &["ticket", "history_before", "criterion", "link", "entry"],
+            GET => &[
+                "ticket",
+                "history_before",
+                "criterion",
+                "link",
+                "entry",
+                "brief_from",
+            ],
             COMMENT => &["ticket", "text"],
             UPDATE => &[
                 "ticket",
@@ -559,7 +567,13 @@ fn part(args: &Map<String, Value>) -> Result<Option<DeskPart>, ErrorReport> {
     let criterion = whole(args, "criterion")?;
     let link = whole(args, "link")?;
     let entry = whole(args, "entry")?;
-    let named = [criterion.is_some(), link.is_some(), entry.is_some()];
+    let brief = whole(args, "brief_from")?;
+    let named = [
+        criterion.is_some(),
+        link.is_some(),
+        entry.is_some(),
+        brief.is_some(),
+    ];
     let with_page = whole(args, "history_before")?.is_some();
     match named.iter().filter(|n| **n).count() {
         0 => return Ok(None),
@@ -570,6 +584,10 @@ fn part(args: &Map<String, Value>) -> Result<Option<DeskPart>, ErrorReport> {
         DeskPart::Criterion(u32::try_from(c).map_err(|_| fail(TicketToolError::Type("criterion")))?)
     } else if let Some(l) = link {
         DeskPart::Link(usize::try_from(l).map_err(|_| fail(TicketToolError::Type("link")))?)
+    } else if let Some(from) = brief {
+        DeskPart::Brief(
+            usize::try_from(from).map_err(|_| fail(TicketToolError::Type("brief_from")))?,
+        )
     } else {
         DeskPart::Entry(entry.unwrap_or_default())
     }))
@@ -663,8 +681,13 @@ mod tests {
             part(&args(json!({"entry": 9}))).unwrap(),
             Some(DeskPart::Entry(9))
         );
+        assert_eq!(
+            part(&args(json!({"brief_from": 4096}))).unwrap(),
+            Some(DeskPart::Brief(4096))
+        );
         for bad in [
             json!({"criterion": 1, "link": 1}),
+            json!({"brief_from": 1, "entry": 1}),
             json!({"entry": 2, "history_before": 5}),
             json!({"criterion": u64::from(u32::MAX) + 1}),
         ] {

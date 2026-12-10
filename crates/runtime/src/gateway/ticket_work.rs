@@ -546,7 +546,7 @@ impl Gateway {
     }
 
     /// Whether a run task of `ticket` is under way.
-    fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
+    pub(super) fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
         Ok(self
             .ticket_runs
             .lock()

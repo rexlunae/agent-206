@@ -106,11 +106,15 @@ impl Store {
 
     /// The ticket of `project` numbered `number`, the `<n>` of its key.
     pub fn ticket_numbered(&self, project: Id, number: u64) -> Result<Option<Stored>> {
+        // No ticket is numbered past what SQLite stores.
+        let Ok(stored_as) = i64::try_from(number) else {
+            return Ok(None);
+        };
         let row: Option<Vec<u8>> = self
             .db
             .query_row(
                 "SELECT payload FROM tickets WHERE project=?1 AND number=?2",
-                params![project.to_string(), number],
+                params![project.to_string(), stored_as],
                 |row| row.get(0),
             )
             .optional()?;

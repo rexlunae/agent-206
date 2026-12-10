@@ -3294,7 +3294,6 @@ impl Gateway {
                 change,
             } => {
                 let view = self.change_ticket(id, expected_revision, change).await?;
-                self.tickets_changed();
                 Ok(Reply::Ticket(Box::new(view)))
             }
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),

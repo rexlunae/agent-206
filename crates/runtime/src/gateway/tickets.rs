@@ -47,6 +47,16 @@ const MAX_QUERY_TEXT: usize = 256;
 
 impl Gateway {
     pub(super) fn tickets(&self, query: TicketQuery) -> Result<TicketPage> {
+        self.tickets_matching(query, str::to_owned)
+    }
+
+    /// [`Gateway::tickets`], with a search matching titles and briefs as
+    /// `shown` gives them to whoever reads the page.
+    pub(super) fn tickets_matching(
+        &self,
+        query: TicketQuery,
+        shown: impl Fn(&str) -> String,
+    ) -> Result<TicketPage> {
         check(
             query
                 .text
@@ -75,11 +85,12 @@ impl Gateway {
             let Some(text) = text.as_deref() else {
                 return Ok(true);
             };
-            if t.key.to_lowercase().contains(text) || t.title.to_lowercase().contains(text) {
+            if t.key.to_lowercase().contains(text) || shown(&t.title).to_lowercase().contains(text)
+            {
                 return Ok(true);
             }
             // Only a text search reads the brief.
-            Ok(full()?.brief.to_lowercase().contains(text))
+            Ok(shown(&full()?.brief).to_lowercase().contains(text))
         })?;
         Ok(TicketPage {
             next: page
@@ -345,6 +356,10 @@ impl Gateway {
             None
         };
         let (view, closed) = self.write_ticket_change(by, id, expected_revision, changes, note)?;
+        // The change is saved: tickets it freed start, and news it queued
+        // is delivered, now rather than at the supervisor's next look, and
+        // before any cleanup that a dropped request would cut short.
+        self.tickets_changed();
         if let Some((closure, cleaning)) = closed {
             // The cleanup runs in its own task holding the count, so a
             // dropped request leaves the ticket counted as cleaning until
@@ -358,21 +373,25 @@ impl Gateway {
                 // left unconfirmed: a reopen ends the leases again first.
                 // Lends starting after the write see the ticket closed; one
                 // that failed unanswered is withdrawn with the leases.
-                let lending = this.lending_for(id)?.running;
                 // The change is saved, so a failure is logged rather than
                 // returned: the gateway never names a closed ticket on a
                 // credential use, so its leases cannot be spent; they end
-                // at their own time limit, or before the ticket reopens.
-                match this.try_end_ticket_leases(id).await {
-                    Ok(()) if !lending => this.lock()?.confirm_ticket_closure(id, closure)?,
-                    Ok(()) => {}
-                    Err(error) => {
-                        crate::error::handle("end_ticket_leases", &error);
+                // at their own time limit, or before the ticket reopens. A
+                // closure left unconfirmed has its leases ended again
+                // before a reopen.
+                let ended = async {
+                    let lending = this.lending_for(id)?.running;
+                    this.try_end_ticket_leases(id).await?;
+                    if !lending {
+                        this.lock()?.confirm_ticket_closure(id, closure)?;
                     }
+                    Ok::<_, GatewayError>(())
+                };
+                if let Err(error) = ended.await {
+                    crate::error::handle("end_ticket_leases", &error);
                 }
-                Ok::<_, GatewayError>(())
             })
-            .await??;
+            .await?;
         }
         Ok(view)
     }
@@ -634,8 +653,12 @@ impl Gateway {
         // conversation stops, under the same lock, so its outcome is never
         // recorded against the move. A call from that run itself, or from
         // a helper under it, is not stopped: the run ends when it returns.
-        if ticket.status == TicketStatus::Active
-            && next.status != TicketStatus::Active
+        // A run that moved its own ticket and is still under way stops at
+        // the next move made from elsewhere.
+        let moved = ticket.status != next.status || ticket.assignee != next.assignee;
+        if next.status != TicketStatus::Active
+            && moved
+            && (ticket.status == TicketStatus::Active || self.ticket_run_live(id)?)
             && let Party::Agent(agent) = &ticket.assignee
             && let Some(&conversation) = ticket.conversations.get(agent)
             && !matches!(changer, Changer::Agent { conversation: from, .. }

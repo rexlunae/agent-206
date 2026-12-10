@@ -1114,3 +1114,170 @@ async fn an_unclosed_key_in_one_part_hides_no_other_part() {
     assert!(seen.contains(&opened.acceptance[1].text), "{seen}");
     assert!(seen.contains("## History, newest first"), "{seen}");
 }
+
+/// A run that moved its own ticket goes on until it returns, but stops
+/// when the ticket is then moved from elsewhere.
+#[tokio::test]
+async fn a_run_that_moved_its_ticket_stops_when_it_is_moved_again() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    let opened = next_request(&mut requests).await;
+    let wait = Call::new(
+        "ticket_wait",
+        serde_json::json!({
+            "ticket": ticket.key,
+            "revision": desk.get(ticket.id).await.ticket.revision,
+            "on": "outside",
+            "reason": nonce(),
+        }),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&wait), ""))
+        .await;
+    // The run goes on after its own move.
+    let held = next_request(&mut requests).await;
+    let waited = result_for(api, &held.body, &wait.id).unwrap();
+    assert!(waited.contains("\"status\":\"waiting\""), "{waited}");
+
+    desk.status(ticket.id, StatusChange::Cancel { reason: nonce() })
+        .await;
+    ended(run).await;
+    drop(held);
+    let Reply::Snapshot(snapshot) = request(&desk.gateway, Command::Snapshot).await else {
+        panic!("no snapshot");
+    };
+    let conversation = desk.get(ticket.id).await.ticket.conversations[&desk.agent];
+    let worked = snapshot
+        .threads
+        .iter()
+        .find(|t| t.id == conversation)
+        .unwrap();
+    assert_eq!(worked.state, RunState::Cancelled);
+}
+
+/// What the ticket tools return stays within a read's budget and pages on
+/// from what it showed, even when cleaning makes text longer (TKT-060).
+#[tokio::test]
+async fn cleaned_text_still_pages_within_a_read() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // Each `a://b:c@` names a password the cleaning replaces with a longer
+    // mark.
+    let grows = |max: usize| "a://b:c@ ".repeat(max / 9);
+    let mut opened = vec![];
+    for _ in 0..tickets::MAX_PAGE {
+        let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+        draft.title = grows(tickets::MAX_TITLE);
+        draft.brief = grows(tickets::MAX_BRIEF);
+        draft.backlog = true;
+        opened.push(desk.ticket(draft).await.ticket);
+    }
+    let Reply::Thread(conversation) = request(
+        &desk.gateway,
+        Command::StartAgentConversation {
+            project: desk.project,
+            agent: desk.agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let tools = desk.gateway.ticket_desk();
+    let budget = a206_runtime::gateway::READ_BUDGET;
+
+    // A page of tickets ends at the last row it shows.
+    let query = a206_runtime::gateway::DeskQuery {
+        limit: tickets::MAX_PAGE,
+        ..Default::default()
+    };
+    let list = tools.list(conversation.id, &desk.agent, query).unwrap();
+    assert!(list.len() <= budget, "{}", list.len());
+    let (_, more) = list.split_once("before ").expect("no next page");
+    let next: u64 = more
+        .trim_end_matches(|c: char| !c.is_ascii_digit())
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let last = list.lines().last().unwrap();
+    let shown = opened
+        .iter()
+        .find(|t| t.key.ends_with(&format!("-{next}")))
+        .unwrap();
+    assert!(last.starts_with(&format!("{} ", shown.key)), "{last}");
+
+    // A brief cleaned past its share is read on from where it was cut, and
+    // history still shows.
+    let ticket = &opened[0];
+    let read = tools
+        .read(conversation.id, &desk.agent, &ticket.key, None)
+        .unwrap();
+    assert!(read.len() <= budget, "{}", read.len());
+    assert!(read.contains("## History, newest first\n- #"), "{read}");
+    let (_, rest) = read.split_once("brief_from ").expect("brief not cut");
+    let from: usize = rest.split(']').next().unwrap().parse().unwrap();
+    let part = tools
+        .read_part(
+            conversation.id,
+            &desk.agent,
+            &ticket.key,
+            a206_runtime::gateway::DeskPart::Brief(from),
+        )
+        .unwrap();
+    assert!(part.len() <= budget, "{}", part.len());
+    assert!(part.contains(&format!("brief from {from}:")), "{part}");
+    assert!(!part.contains("c@"), "a password reached the read: {part}");
+
+    // A search matches only what the model may read.
+    let query = a206_runtime::gateway::DeskQuery {
+        text: Some("b:c@".to_owned()),
+        limit: 1,
+        ..Default::default()
+    };
+    let found = tools.list(conversation.id, &desk.agent, query).unwrap();
+    assert!(found.contains("No tickets match."), "{found}");
+
+    // A field named as it is does not stop criteria being added.
+    let before = desk.get(ticket.id).await.ticket;
+    let criterion = nonce();
+    let edited = tools
+        .edit(
+            conversation.id,
+            &desk.agent,
+            &ticket.key,
+            before.revision,
+            a206_runtime::gateway::DeskEdit {
+                title: Some(before.title.clone()),
+                ..Default::default()
+            },
+            vec![criterion.clone()],
+        )
+        .await
+        .unwrap();
+    assert!(edited.ticket.acceptance.iter().any(|c| c.text == criterion));
+    assert_eq!(edited.ticket.title, before.title);
+
+    // A key past any stored number is no ticket, not a failure.
+    let key = format!("{}-{}", ticket.key.split('-').next().unwrap(), u64::MAX);
+    let missing = tools.read(conversation.id, &desk.agent, &key, None);
+    assert!(
+        matches!(
+            missing,
+            Err(a206_runtime::gateway::GatewayError::NotFound(_))
+        ),
+        "{missing:?}"
+    );
+}

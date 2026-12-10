@@ -30,6 +30,12 @@ const ENTRY: usize = 2 * 1024;
 const MORE: usize = 128;
 /// History entries a read shows at most.
 const HISTORY_PAGE: u32 = 64;
+/// Room a read keeps for its history after the brief: its heading, one
+/// whole entry and the line pointing to older ones, so a read always moves
+/// its history on.
+const HISTORY_ROOM: usize = 64 + ENTRY + MORE;
+/// Room kept for the mark ending a brief cut short.
+const BRIEF_MARK: usize = 80;
 
 /// How far up a helper's ancestors the agent's conversation is looked for;
 /// helpers nest far less deep than this.
@@ -73,6 +79,8 @@ pub enum DeskPart {
     Link(usize),
     /// A history entry, by its number.
     Entry(u64),
+    /// The brief, from this byte of it as a read shows it on.
+    Brief(usize),
 }
 
 /// The fields `ticket_update` changes; the rest stay as they are.
@@ -89,17 +97,12 @@ impl TicketDesk {
     /// model reads it.
     pub fn list(&self, conversation: Id, agent: &str, query: DeskQuery) -> Result<String> {
         let page = self.page(conversation, agent, query)?;
-        let mut out = String::new();
-        if let Some(next) = page.next {
-            out.push_str(&format!(
-                "More tickets: call ticket_list with before {next}.\n"
-            ));
-        }
-        if page.tickets.is_empty() {
-            out.push_str("No tickets match.\n");
-        }
-        for t in &page.tickets {
-            out.push_str(&format!(
+        // Rows are kept within a read's budget, so the run never cuts the
+        // page short: the next page starts after the last row shown.
+        let mut rows = String::new();
+        let mut next = page.next;
+        for (n, t) in page.tickets.iter().enumerate() {
+            let row = format!(
                 "{} [{}, {}] {} (owner {}, assignee {})\n",
                 t.key,
                 t.status.name(),
@@ -107,8 +110,23 @@ impl TicketDesk {
                 clean(&t.title),
                 t.owner,
                 t.assignee
+            );
+            if n > 0 && rows.len() + row.len() + MORE > READ_BUDGET {
+                next = Some(page.tickets[n - 1].number);
+                break;
+            }
+            rows.push_str(&row);
+        }
+        let mut out = String::new();
+        if let Some(next) = next {
+            out.push_str(&format!(
+                "More tickets: call ticket_list with before {next}.\n"
             ));
         }
+        if page.tickets.is_empty() {
+            out.push_str("No tickets match.\n");
+        }
+        out.push_str(&rows);
         Ok(out)
     }
 
@@ -123,16 +141,21 @@ impl TicketDesk {
             .as_deref()
             .map(|parent| self.find(project, parent))
             .transpose()?;
-        self.base.tickets(TicketQuery {
-            project,
-            statuses: query.statuses,
-            assignee: query.assignee,
-            owner: query.owner,
-            parent,
-            text: query.text,
-            before: query.before,
-            limit: query.limit,
-        })
+        // A search matches what the model may read, never the credentials
+        // cleaning takes out of it.
+        self.base.tickets_matching(
+            TicketQuery {
+                project,
+                statuses: query.statuses,
+                assignee: query.assignee,
+                owner: query.owner,
+                parent,
+                text: query.text,
+                before: query.before,
+                limit: query.limit,
+            },
+            clean,
+        )
     }
 
     /// One ticket of the caller's project, by its key or ID, as the model
@@ -207,23 +230,33 @@ impl TicketDesk {
                 .collect();
             out.push_str(&format!("children: {}\n", counts.join(", ")));
         }
-        out.push_str(&format!("\n## Brief\n{}\n", clean(&ticket.brief)));
+        // Criteria and links are each bounded; the brief takes the room they
+        // and one page of history leave, and is read on from where it is
+        // cut.
+        let mut sections = String::new();
         if !ticket.acceptance.is_empty() {
-            out.push_str("\n## Acceptance\n");
+            sections.push_str("\n## Acceptance\n");
             let each = (CRITERIA_BUDGET / ticket.acceptance.len()).max(LINE);
             for c in &ticket.acceptance {
                 let whole = format!("criterion {}", c.id);
-                out.push_str(&clip_line(criterion_line(c), each, &whole));
+                sections.push_str(&clip_line(criterion_line(c), each, &whole));
             }
         }
         if !ticket.links.is_empty() {
-            out.push_str("\n## Links\n");
+            sections.push_str("\n## Links\n");
             let each = (LINKS_BUDGET / ticket.links.len()).max(LINE);
             for (n, link) in (1..).zip(&ticket.links) {
                 let whole = format!("link {n}");
-                out.push_str(&clip_line(link_line(n, link), each, &whole));
+                sections.push_str(&clip_line(link_line(n, link), each, &whole));
             }
         }
+        let heading = "\n## Brief\n";
+        let room = READ_BUDGET
+            .saturating_sub(out.len() + heading.len() + 1 + sections.len() + HISTORY_ROOM);
+        out.push_str(heading);
+        out.push_str(&brief_from(&clean(&ticket.brief), 0, room)?);
+        out.push('\n');
+        out.push_str(&sections);
         out.push_str("\n## History, newest first\n");
         let page = store.ticket_history(id, history_before, HISTORY_PAGE + 1)?;
         let mut shown = 0;
@@ -281,6 +314,10 @@ impl TicketDesk {
                 .find(|entry| entry.seq == seq)
                 .map(|entry| entry_line(&entry))
                 .ok_or(GatewayError::NotFound("entry: no such history entry"))?,
+            DeskPart::Brief(from) => format!(
+                "brief from {from}:\n{}\n",
+                brief_from(&clean(&ticket.brief), from, READ_BUDGET - 256)?
+            ),
         };
         Ok(format!(
             "{} (revision {})\n{line}",
@@ -308,9 +345,6 @@ impl TicketDesk {
             .base
             .change_ticket_as(&by, id, revision, changes, note)
             .await?;
-        // As after the user's change: tickets it freed start, and news it
-        // queued is delivered, without waiting for the supervisor's timer.
-        self.base.tickets_changed();
         Ok(view)
     }
 
@@ -331,14 +365,27 @@ impl TicketDesk {
         let mut changes = vec![];
         if edit != DeskEdit::default() {
             let current = super::tickets::stored(&*self.base.lock()?, id)?.ticket;
-            changes.push(TicketChange::Edit(TicketEdit {
-                title: edit.title.unwrap_or(current.title),
-                brief: edit.brief.unwrap_or(current.brief),
-                priority: edit.priority.unwrap_or(current.priority),
+            let unchanged = TicketEdit {
+                title: current.title,
+                brief: current.brief,
+                priority: current.priority,
                 parent: current.parent,
                 depends_on: current.depends_on,
-                links: edit.links.unwrap_or(current.links),
-            }));
+                links: current.links,
+            };
+            let next = TicketEdit {
+                title: edit.title.unwrap_or_else(|| unchanged.title.clone()),
+                brief: edit.brief.unwrap_or_else(|| unchanged.brief.clone()),
+                priority: edit.priority.unwrap_or(unchanged.priority),
+                parent: unchanged.parent,
+                depends_on: unchanged.depends_on.clone(),
+                links: edit.links.unwrap_or_else(|| unchanged.links.clone()),
+            };
+            // Fields named as they are change nothing: with criteria to add
+            // they are left out; alone they are refused as changing nothing.
+            if next != unchanged || criteria.is_empty() {
+                changes.push(TicketChange::Edit(next));
+            }
         }
         changes.extend(criteria.into_iter().map(TicketChange::AddCriterion));
         let by = Changer::Agent {
@@ -349,7 +396,6 @@ impl TicketDesk {
             .base
             .change_ticket_as(&by, id, Some(revision), changes, None)
             .await?;
-        self.base.tickets_changed();
         Ok(view)
     }
 
@@ -389,7 +435,7 @@ fn actor(by: &Actor) -> String {
 /// A piece that held hidden text keeps one tag character, [`HIDDEN`], at
 /// its start: the run removes it again and counts it, so the model is
 /// still told the result holds text addressed to it, once per such piece.
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     let (text, hidden) = a206_injection_scan::remove_hidden(text.to_owned());
     let text = a206_leak_scan::redact(&text).map_or(text, |r| r.text);
     if hidden == 0 {
@@ -400,6 +446,30 @@ fn clean(text: &str) -> String {
 
 /// The tag character standing for a piece's removed hidden text.
 const HIDDEN: char = '\u{E0001}';
+
+/// A cleaned brief from byte `from` on (moved back to a character
+/// boundary), at most `max` bytes, ending with how to read the rest when it
+/// is cut short.
+fn brief_from(brief: &str, from: usize, max: usize) -> Result<String> {
+    if from > 0 && from >= brief.len() {
+        return Err(GatewayError::NotFound(
+            "brief_from: the brief ends before it",
+        ));
+    }
+    let mut from = from;
+    while !brief.is_char_boundary(from) {
+        from -= 1;
+    }
+    let rest = &brief[from..];
+    if rest.len() <= max {
+        return Ok(rest.to_owned());
+    }
+    let kept = cut(rest, max.saturating_sub(BRIEF_MARK));
+    let next = from + kept.len();
+    Ok(format!(
+        "{kept}\n[cut; read the rest with ticket_get brief_from {next}]"
+    ))
+}
 
 /// `text` cut to `max` bytes on a character boundary.
 fn cut(text: &str, max: usize) -> &str {
