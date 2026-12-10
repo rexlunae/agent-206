@@ -26,6 +26,9 @@ use std::time::Duration;
 /// How long the supervisor waits between passes when nothing changed, so a
 /// ticket held back by a stale catalog or a busy agent is tried again.
 const RECHECK: Duration = Duration::from_secs(60);
+/// How often a brief refused by a conversation being compacted is tried
+/// again.
+const COMPACTION_POLL: Duration = Duration::from_secs(1);
 /// The most of a ticket's latest history its brief carries (TKT-021).
 const BRIEF_HISTORY: usize = 8 * 1024;
 /// The longest conversation title.
@@ -76,13 +79,14 @@ struct Start {
 impl Gateway {
     /// Start Ready tickets as agents can take them, until the gateway stops.
     pub async fn supervise_tickets(&self) {
-        // Tickets whose run failed without the failure being recorded,
-        // as when a restart interrupted it, go to the user first, so none
-        // holds its agent's slot with nothing working it.
-        if let Err(error) = self.settle_unrecorded_failures() {
-            crate::error::handle("settle_unrecorded_failures", &error);
-        }
         loop {
+            // Tickets whose run ended without its outcome being recorded,
+            // as when a restart interrupted it or recording it failed, go
+            // to the user first, so none holds its agent's slot with
+            // nothing working it.
+            if let Err(error) = self.settle_unrecorded_outcomes() {
+                crate::error::handle("settle_unrecorded_outcomes", &error);
+            }
             if let Err(error) = self.work_ready_tickets().await {
                 crate::error::handle("work_ready_tickets", &error);
             }
@@ -331,17 +335,29 @@ impl Gateway {
         tokio::spawn(async move {
             let _work = work;
             // Admitted only while the ticket is still Active in this
-            // conversation, checked as the run is admitted.
-            let sent = gateway
-                .send(
-                    start.conversation,
-                    start.brief.clone(),
-                    vec![],
-                    vec![],
-                    None,
-                    Some((start.ticket, &start.agent)),
-                )
-                .await;
+            // conversation, checked as the run is admitted. A conversation
+            // being compacted is no run that will settle the ticket: the
+            // brief waits for it.
+            let sent = loop {
+                let sent = gateway
+                    .send(
+                        start.conversation,
+                        start.brief.clone(),
+                        vec![],
+                        vec![],
+                        None,
+                        Some((start.ticket, &start.agent)),
+                    )
+                    .await;
+                if matches!(sent, Err(GatewayError::Busy)) && gateway.compacting(start.conversation)
+                {
+                    tokio::select! {
+                        () = gateway.stop.cancelled() => break sent,
+                        () = tokio::time::sleep(COMPACTION_POLL) => continue,
+                    }
+                }
+                break sent;
+            };
             // Refused at admission because the ticket moved, or because a
             // run the user started in the conversation got there first,
             // whose outcome is recorded as the ticket's: no failure for the
@@ -360,6 +376,20 @@ impl Gateway {
         })
     }
 
+    /// Whether `conversation` is being compacted, which holds it Running
+    /// with no run that settles its ticket.
+    fn compacting(&self, conversation: Id) -> bool {
+        self.lock()
+            .ok()
+            .and_then(|store| {
+                store
+                    .thread(conversation)
+                    .ok()
+                    .map(|t| t.compacting.is_some())
+            })
+            .unwrap_or(false)
+    }
+
     /// Whether a run task of `ticket` is under way.
     fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
         Ok(self
@@ -376,15 +406,35 @@ impl Gateway {
         let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
         let StoredTicket { ticket, number } = stored(&store, start.ticket)?;
-        let running = store
-            .thread(start.conversation)
-            .is_ok_and(|t| t.state == RunState::Running);
+        let thread = store.thread(start.conversation).ok();
+        let running = thread.is_some_and(|t| t.state == RunState::Running);
         if ticket.status != TicketStatus::Active
             || ticket.assignee != Party::Agent(start.agent.clone())
             || ticket.conversations.get(&start.agent) != Some(&start.conversation)
             || running
         {
             return Ok(());
+        }
+        // Its model's listing expired since the start was prepared: the
+        // ticket goes back to Ready, to start once a refresh lists it.
+        let expired = thread
+            .and_then(|t| t.model.as_ref())
+            .is_some_and(|model| super::listing_expired(&store.state, model));
+        if expired {
+            let mut next = ticket;
+            let text = "The catalog listing its agent's model expired before the run began; \
+                        it starts again once a refresh lists the model."
+                .to_owned();
+            let mut events = vec![TicketEvent::Comment(text)];
+            set_status(
+                &mut next,
+                TicketStatus::Ready,
+                None,
+                None,
+                now(),
+                &mut events,
+            );
+            return write(&mut store, next, number, events);
         }
         let text = format!("The run could not start: {}", report.message);
         ask_user(&mut store, ticket, number, text)
@@ -408,15 +458,16 @@ impl Gateway {
         }
     }
 
-    /// Send to the user every Active agent ticket that no run works and
-    /// whose work has an outcome the gateway never recorded, as when it
-    /// stopped part way: either no outcome is recorded since the ticket last
-    /// became Active (its brief was never sent, or its run was cut short),
-    /// or its conversation holds a failed run, which a recorded failure
-    /// would already have moved. Read from the order of what is saved, not
-    /// from clocks, so a restart part way through finds the rest again. Run
-    /// only before the supervisor starts anything.
-    fn settle_unrecorded_failures(&self) -> Result<()> {
+    /// Send to the user every Active agent ticket that neither a run nor
+    /// the task sending its brief works and whose work has an outcome the
+    /// gateway never recorded, as when it stopped part way or recording
+    /// the outcome failed: either no outcome is recorded since the ticket
+    /// last became Active (its brief was never sent, or its run was cut
+    /// short), or its conversation holds a failed run, which a recorded
+    /// failure would already have moved. Read from the order of what is
+    /// saved, not from clocks, so a restart part way through finds the rest
+    /// again. Run on every pass of the supervisor.
+    fn settle_unrecorded_outcomes(&self) -> Result<()> {
         let mut store = self.lock()?;
         let mut changed = false;
         for id in store.active_agent_tickets()? {
@@ -431,24 +482,11 @@ impl Gateway {
             else {
                 continue;
             };
-            if thread.state == RunState::Running {
+            // A run, or the task sending its brief, is still under way.
+            if thread.state == RunState::Running || self.ticket_run_live(id)? {
                 continue;
             }
-            // Since the latest activation, in the order entries were saved:
-            // every recorded run outcome is a comment of the gateway's.
-            let history = store.whole_ticket_history(id)?;
-            let since = history.iter().rev().take_while(|e| {
-                !matches!(
-                    e.event,
-                    TicketEvent::Status {
-                        to: TicketStatus::Active,
-                        ..
-                    }
-                )
-            });
-            let recorded = since
-                .into_iter()
-                .any(|e| e.by == Actor::Gateway && matches!(e.event, TicketEvent::Comment(_)));
+            let recorded = outcome_recorded(&store, id)?;
             let failed = thread.state == RunState::Failed;
             if recorded && !failed {
                 continue;
@@ -457,16 +495,14 @@ impl Gateway {
             // recorded first: one before may be an earlier activation's.
             let text = if recorded {
                 format!(
-                    "The gateway stopped while this ticket was worked; its last run failed: {}",
+                    "Work on this ticket stopped; its last run failed: {}",
                     thread
                         .error
                         .as_ref()
                         .map_or("no report", |e| e.message.as_str())
                 )
             } else {
-                "The gateway stopped while this ticket was worked, before how its run \
-                 ended was recorded."
-                    .to_owned()
+                "Work on this ticket stopped before how its run ended was recorded.".to_owned()
             };
             ask_user(&mut store, ticket, number, text)?;
             changed = true;
@@ -475,6 +511,35 @@ impl Gateway {
             self.tickets_changed();
         }
         Ok(())
+    }
+}
+
+/// Whether an outcome of a run was recorded on `ticket` since it last
+/// became Active: every recorded outcome is a comment of the gateway's.
+/// Read newest first in pages, only back to that activation.
+fn outcome_recorded(store: &Store, ticket: Id) -> Result<bool> {
+    const PAGE: u32 = 64;
+    let mut before = None;
+    loop {
+        let page = store.ticket_history(ticket, before, PAGE)?;
+        for entry in &page {
+            if matches!(
+                entry.event,
+                TicketEvent::Status {
+                    to: TicketStatus::Active,
+                    ..
+                }
+            ) {
+                return Ok(false);
+            }
+            if entry.by == Actor::Gateway && matches!(entry.event, TicketEvent::Comment(_)) {
+                return Ok(true);
+            }
+        }
+        match page.last() {
+            Some(oldest) if page.len() == PAGE as usize => before = Some(oldest.seq),
+            _ => return Ok(false),
+        }
     }
 }
 
@@ -933,7 +998,7 @@ mod tests {
         };
         // Stopped with nothing recorded since it became Active: to the user.
         activate(&gateway);
-        gateway.settle_unrecorded_failures().unwrap();
+        gateway.settle_unrecorded_outcomes().unwrap();
         let now = ticket(&gateway);
         assert_eq!(now.status, TicketStatus::Waiting);
         assert_eq!(now.waiting, Some(WaitingOn::User));
@@ -953,7 +1018,7 @@ mod tests {
         ended(&gateway, RunState::Complete);
         assert_eq!(ticket(&gateway).status, TicketStatus::Active);
         activate(&gateway);
-        gateway.settle_unrecorded_failures().unwrap();
+        gateway.settle_unrecorded_outcomes().unwrap();
         assert_eq!(ticket(&gateway).status, TicketStatus::Waiting);
 
         // A run whose end was recorded keeps its ticket and slot.
@@ -967,7 +1032,7 @@ mod tests {
         }
         activate(&gateway);
         ended(&gateway, RunState::Complete);
-        gateway.settle_unrecorded_failures().unwrap();
+        gateway.settle_unrecorded_outcomes().unwrap();
         assert_eq!(ticket(&gateway).status, TicketStatus::Active);
 
         // A later run there that failed with nothing recorded, as a restart
@@ -982,7 +1047,7 @@ mod tests {
             ));
             store.persist(None).unwrap();
         }
-        gateway.settle_unrecorded_failures().unwrap();
+        gateway.settle_unrecorded_outcomes().unwrap();
         let now = ticket(&gateway);
         assert_eq!(now.status, TicketStatus::Waiting);
         assert_eq!(now.assignee, Party::User);
@@ -1012,7 +1077,7 @@ mod tests {
             write(&mut store, next, number, vec![]).unwrap();
         }
         activate(&gateway);
-        gateway.settle_unrecorded_failures().unwrap();
+        gateway.settle_unrecorded_outcomes().unwrap();
         assert_eq!(ticket(&gateway).status, TicketStatus::Waiting);
         let text = last_comment(&gateway);
         assert!(!text.contains("restarted while this run"), "{text}");
@@ -1116,9 +1181,28 @@ mod tests {
         {
             let mut store = gateway.lock().unwrap();
             store.thread_mut(conversation).unwrap().model = Some(key.clone());
-            store.state.catalogs = vec![catalog(vec![info])];
+            store.state.catalogs = vec![catalog(vec![info.clone()])];
         }
         assert!(gateway.start_ticket(id, &agent).unwrap().is_none());
+        assert_eq!(
+            gateway.ticket_view(id).unwrap().ticket.status,
+            TicketStatus::Ready
+        );
+        // Listed, it starts; the listing expiring before the brief is
+        // admitted sends the ticket back to Ready rather than to the user.
+        let mut fresh = catalog(vec![info.clone()]);
+        fresh.expires_at = u64::MAX;
+        gateway.lock().unwrap().state.catalogs = vec![fresh];
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        // The task sending its brief is under way: no recovery touches it.
+        gateway.settle_unrecorded_outcomes().unwrap();
+        assert_eq!(
+            gateway.ticket_view(id).unwrap().ticket.status,
+            TicketStatus::Active
+        );
+        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![info])];
+        let work = gateway.begin_background_work().unwrap().expect("admitting");
+        gateway.run_ticket(start, work).await.unwrap();
         assert_eq!(
             gateway.ticket_view(id).unwrap().ticket.status,
             TicketStatus::Ready
@@ -1129,6 +1213,34 @@ mod tests {
         let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
         let work = gateway.begin_background_work().unwrap().expect("admitting");
         gateway.run_ticket(start, work).await.unwrap();
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Waiting);
+        assert_eq!(ticket.waiting, Some(WaitingOn::User));
+    }
+
+    #[tokio::test]
+    async fn a_brief_waits_for_a_compaction_to_finish() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        let conversation = start.conversation;
+        {
+            let mut store = gateway.lock().unwrap();
+            let thread = store.thread_mut(conversation).unwrap();
+            thread.compacting = Some(thread.state.clone());
+            thread.state = RunState::Running;
+        }
+        let work = gateway.begin_background_work().unwrap().expect("admitting");
+        let task = gateway.run_ticket(start, work);
+        tokio::time::sleep(COMPACTION_POLL * 2).await;
+        assert!(!task.is_finished(), "the brief waits while compacting");
+        {
+            let mut store = gateway.lock().unwrap();
+            let thread = store.thread_mut(conversation).unwrap();
+            thread.state = thread.compacting.take().unwrap();
+        }
+        task.await.unwrap();
+        // Sent once compaction ended; this agent names no model, so the
+        // refusal goes to the user rather than leaving the ticket Active.
         let ticket = gateway.ticket_view(id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
