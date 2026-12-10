@@ -35,8 +35,6 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// How often a brief refused by a conversation being compacted is tried
 /// again.
 const COMPACTION_POLL: Duration = Duration::from_secs(1);
-/// What a news message adds around the news itself.
-const NEWS_FRAME: usize = 512;
 /// The most queued news of one ticket read in one delivery pass.
 const WAKES_PER_PASS: u32 = 64;
 
@@ -429,9 +427,12 @@ impl Gateway {
             // the conversation has room for, is sent and counted as told;
             // the rest waits for the next run. A conversation without room
             // for even the first is full, which is the user's to settle.
+            // Sized as admission sizes it: the message's frame, the same
+            // for any news on this ticket, and each line of news.
+            let frame = news(&ticket, &[]).len();
             let room = store
                 .remaining()?
-                .saturating_sub(super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND + NEWS_FRAME)
+                .saturating_sub(super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND + frame)
                 .min(BRIEF_CONTENT);
             let mut lines: Vec<&str> = vec![];
             let mut ns: Vec<i64> = vec![];
@@ -1629,6 +1630,17 @@ mod tests {
         let ticket = gateway.ticket_view(id).unwrap().ticket;
         assert_eq!(ticket.status, TicketStatus::Waiting);
         assert_eq!(ticket.waiting, Some(WaitingOn::User));
+    }
+
+    #[tokio::test]
+    async fn news_is_as_long_as_its_frame_and_lines() {
+        let (_state, _workspace, gateway, _agent, id) = desk().await;
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        let lines = [nonce(), "x".repeat(7000), nonce()];
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let frame = news(&ticket, &[]).len();
+        let body: usize = lines.iter().map(|line| line.len() + 3).sum();
+        assert_eq!(news(&ticket, &lines).len(), frame + body);
     }
 
     #[tokio::test]
