@@ -385,6 +385,9 @@ impl Gateway {
         let mut store = self.lock()?;
         let mut stale = vec![];
         let mut started = vec![];
+        // The room left in the snapshot, read once a pass (it is the whole
+        // snapshot encoded) and spent by each message this pass sends.
+        let mut left: Option<usize> = None;
         for id in store.tickets_with_wakes()? {
             // Whom the news is for, and whether they can take it now,
             // before any of it is read: news waiting for a run to end, or
@@ -429,19 +432,26 @@ impl Gateway {
             // for even the first is full, which is the user's to settle.
             // Sized as admission sizes it: the message's frame, the same
             // for any news on this ticket, and each line of news.
+            if self.ticket_run_live(id)? || !self.admitting()? {
+                continue;
+            }
             let frame = news(&ticket, &[]).len();
-            let room = store
-                .remaining()?
+            let before = match left {
+                Some(left) => left,
+                None => *left.insert(store.remaining()?),
+            };
+            let room = before
                 .saturating_sub(super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND + frame)
                 .min(BRIEF_CONTENT);
             let mut lines: Vec<&str> = vec![];
             let mut ns: Vec<i64> = vec![];
             let mut size = 0;
             for (n, wake) in &due {
-                if !lines.is_empty() && size + wake.text.len() + 3 > room {
+                let line = rendered_line(&wake.text);
+                if !lines.is_empty() && size + line > room {
                     break;
                 }
-                size += wake.text.len() + 3;
+                size += line;
                 lines.push(wake.text.as_str());
                 ns.push(*n);
             }
@@ -449,9 +459,10 @@ impl Gateway {
                 continue;
             }
             let text = news(&ticket, &lines);
-            if self.ticket_run_live(id)? || !self.admitting()? {
-                continue;
-            }
+            left = Some(
+                before
+                    .saturating_sub(text.len() + super::MESSAGE_OVERHEAD + super::run::NEXT_ROUND),
+            );
             self.ticket_runs
                 .lock()
                 .map_err(super::poisoned("ticket runs"))?
@@ -975,6 +986,14 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
 
 /// The message that carries queued news about `ticket` to its agent, each
 /// of `lines` one piece of news, marked as ticket content as its brief is.
+/// How long one line of news is in its message, hidden text removed as
+/// [`news`] removes it.
+fn rendered_line(line: &str) -> usize {
+    a206_injection_scan::remove_hidden(format!("- {line}\n"))
+        .0
+        .len()
+}
+
 fn news(ticket: &Ticket, lines: &[&str]) -> String {
     let mut content = String::new();
     for line in lines {
@@ -1636,10 +1655,16 @@ mod tests {
     async fn news_is_as_long_as_its_frame_and_lines() {
         let (_state, _workspace, gateway, _agent, id) = desk().await;
         let ticket = gateway.ticket_view(id).unwrap().ticket;
-        let lines = [nonce(), "x".repeat(7000), nonce()];
+        // Hidden text, removed from the message, is not counted either.
+        let lines = [
+            nonce(),
+            "x".repeat(7000),
+            format!("{}\u{E0041}\u{E0042}{}", nonce(), nonce()),
+        ];
         let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
         let frame = news(&ticket, &[]).len();
-        let body: usize = lines.iter().map(|line| line.len() + 3).sum();
+        let body: usize = lines.iter().map(|line| rendered_line(line)).sum();
+        assert!(body < lines.iter().map(|line| line.len() + 3).sum::<usize>());
         assert_eq!(news(&ticket, &lines).len(), frame + body);
     }
 
