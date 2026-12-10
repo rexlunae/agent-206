@@ -104,7 +104,7 @@ impl TicketDesk {
                 t.key,
                 t.status.name(),
                 t.priority.name(),
-                t.title,
+                clean(&t.title),
                 t.owner,
                 t.assignee
             ));
@@ -160,7 +160,7 @@ impl TicketDesk {
         let mut out = format!(
             "{} {}\nrevision: {}\nkind: {}\nstatus: {}\npriority: {}\nowner: {}\nassignee: {}\nrequester: {}\n",
             ticket.key,
-            ticket.title,
+            clean(&ticket.title),
             ticket.revision,
             match ticket.kind {
                 TicketKind::Task => "task",
@@ -179,7 +179,7 @@ impl TicketDesk {
         if let Some(waiting) = &ticket.waiting {
             out.push_str(&match waiting {
                 WaitingOn::User => "waiting on: the user\n".to_owned(),
-                WaitingOn::Outside(what) => format!("waiting on: {what}\n"),
+                WaitingOn::Outside(what) => format!("waiting on: {}\n", clean(what)),
                 WaitingOn::Tickets(ids) => format!(
                     "waiting on: {}\n",
                     ids.iter().map(key).collect::<Vec<_>>().join(", ")
@@ -207,7 +207,7 @@ impl TicketDesk {
                 .collect();
             out.push_str(&format!("children: {}\n", counts.join(", ")));
         }
-        out.push_str(&format!("\n## Brief\n{}\n", ticket.brief));
+        out.push_str(&format!("\n## Brief\n{}\n", clean(&ticket.brief)));
         if !ticket.acceptance.is_empty() {
             out.push_str("\n## Acceptance\n");
             let each = (CRITERIA_BUDGET / ticket.acceptance.len()).max(LINE);
@@ -379,11 +379,19 @@ fn actor(by: &Actor) -> String {
     }
 }
 
-/// `text` cut to `max` bytes on a character boundary, its credentials
-/// removed first: a cut can split one so the run's own removal no longer
-/// recognises what is left (a URL's password without its `@`).
-fn clip(text: &str, max: usize) -> String {
-    let text = a206_leak_scan::redact(text).map_or_else(|| text.to_owned(), |r| r.text);
+/// `text` with hidden characters and credentials removed. Each piece of
+/// a read is cleaned on its own before the read is put together, so a
+/// credential the scanner reads to the end of its input (a private key
+/// with no footer) takes only its own piece, and a cut can never split one
+/// into a shape the run's own pass would miss (a URL's password without
+/// its `@`). The run still cleans the whole result as for any tool.
+fn clean(text: &str) -> String {
+    let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
+    a206_leak_scan::redact(&text).map_or(text, |r| r.text)
+}
+
+/// `text` cut to `max` bytes on a character boundary.
+fn cut(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }
@@ -391,17 +399,18 @@ fn clip(text: &str, max: usize) -> String {
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text[..end].to_owned()
+    &text[..end]
 }
 
-/// A line cut to `max` bytes, marked as cut with how to read it whole
-/// (`whole`, the `ticket_get` argument naming it), still ending the line.
+/// A line, cleaned, cut to `max` bytes and marked as cut with how to read
+/// it whole (`whole`, the `ticket_get` argument naming it).
 fn clip_line(line: String, max: usize, whole: &str) -> String {
+    let line = clean(&line);
     if line.len() <= max {
         return line;
     }
     let mark = format!(" [cut; read it whole with ticket_get {whole}]\n");
-    format!("{}{mark}", clip(&line, max.saturating_sub(mark.len())))
+    format!("{}{mark}", cut(&line, max.saturating_sub(mark.len())))
 }
 
 fn criterion_line(c: &a206_core::tickets::Criterion) -> String {
@@ -659,8 +668,10 @@ mod tests {
         let cut = clip_line(line.clone(), at + mark, whole);
         assert!(!cut.contains(&password), "{cut}");
         assert!(cut.ends_with("ticket_get link 1]\n"), "{cut}");
-        // A line that fits is left alone; the run removes what it holds.
-        assert_eq!(clip_line(line.clone(), line.len(), whole), line);
+        // A line that fits is not cut, but is cleaned all the same.
+        let kept = clip_line(line.clone(), line.len(), whole);
+        assert!(!kept.contains(&password), "{kept}");
+        assert!(kept.ends_with(&format!("{}\n", "x".repeat(200))), "{kept}");
     }
 
     #[test]

@@ -1067,3 +1067,42 @@ async fn the_largest_ticket_is_read_in_parts() {
         .read(conversation.id, &nonce(), &opened.key, None);
     assert!(refused.is_err());
 }
+
+#[tokio::test]
+async fn an_unclosed_key_in_one_part_hides_no_other_part() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let key_start = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    let (brief, criterion) = (nonce(), nonce());
+    draft.brief = format!("{brief}\npasted by mistake:\n{key_start}");
+    draft.acceptance = vec![format!("{criterion} {key_start}"), nonce()];
+    draft.backlog = true;
+    let opened = desk.ticket(draft).await.ticket;
+    let Reply::Thread(conversation) = request(
+        &desk.gateway,
+        Command::StartAgentConversation {
+            project: desk.project,
+            agent: desk.agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let read = desk
+        .gateway
+        .ticket_desk()
+        .read(conversation.id, &desk.agent, &opened.key, None)
+        .unwrap();
+    // The run scans the whole result once more before the model sees it.
+    let seen = a206_leak_scan::redact(&read).map_or(read.clone(), |r| r.text);
+    assert!(!seen.contains("MIIEvQ"), "{seen}");
+    assert!(seen.contains(&brief), "{seen}");
+    assert!(seen.contains(&criterion), "{seen}");
+    // The parts after the key are still read.
+    assert!(seen.contains(&opened.acceptance[1].text), "{seen}");
+    assert!(seen.contains("## History, newest first"), "{seen}");
+}
