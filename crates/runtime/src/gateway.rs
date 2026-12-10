@@ -170,6 +170,13 @@ pub enum GatewayError {
     /// by it waits for the refresh rather than for the user.
     #[error("the catalog listing a model this agent names has expired; refresh the provider")]
     CatalogExpired,
+    /// The conversation already has a run.
+    #[error("thread is already running")]
+    Busy,
+    /// A ticket's message was refused at admission because the ticket
+    /// changed since it was prepared.
+    #[error("{0}")]
+    TicketMoved(&'static str),
     /// Policy or the thread's grants forbid the command.
     #[error("{0}")]
     Denied(&'static str),
@@ -293,7 +300,9 @@ impl crate::error::Classified for GatewayError {
             | Self::SignalDaemon(_)
             | Self::SearchServices(_) => ErrorKind::InvalidRequest,
             Self::NotFound(_) => ErrorKind::NotFound,
-            Self::Conflict(_) | Self::CatalogExpired => ErrorKind::Conflict,
+            Self::Conflict(_) | Self::CatalogExpired | Self::Busy | Self::TicketMoved(_) => {
+                ErrorKind::Conflict
+            }
             Self::Denied(_) => ErrorKind::PermissionDenied,
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
@@ -1354,7 +1363,7 @@ impl Gateway {
                     ticket.status == a206_core::tickets::TicketStatus::Active
                         && ticket.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
                         && ticket.conversations.get(agent) == Some(&id),
-                    GatewayError::Conflict("the ticket moved before its run began"),
+                    GatewayError::TicketMoved("the ticket moved before its run began"),
                 )?;
             }
             // Images never sent are removed under this lock, so one
@@ -1366,10 +1375,7 @@ impl Gateway {
                 .into());
             }
             let current = store.thread(id)?;
-            check(
-                current.state != RunState::Running,
-                GatewayError::Conflict("thread is already running"),
-            )?;
+            check(current.state != RunState::Running, GatewayError::Busy)?;
             // An agent converses only where it is staffed (AGT-031).
             staffing::check_staffed(
                 &store.state,
@@ -2819,6 +2825,13 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
         .cloned()
         .ok_or(GatewayError::NotFound("provider not configured"))?;
     Ok((config, info))
+}
+/// Whether `key` is listed only by catalogs that have expired: a refresh
+/// lists it again.
+fn listing_expired(snapshot: &Snapshot, key: &ModelKey) -> bool {
+    let listed = |c: &&a206_core::Catalog| c.models.iter().any(|m| &m.key == key);
+    let mut catalogs = snapshot.catalogs.iter().filter(listed).peekable();
+    catalogs.peek().is_some() && catalogs.all(|c| c.stale(now()))
 }
 fn validate_model(snapshot: &Snapshot, key: &ModelKey) -> Result<()> {
     check(
