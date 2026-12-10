@@ -365,25 +365,18 @@ impl TicketDesk {
         let mut changes = vec![];
         if edit != DeskEdit::default() {
             let current = super::tickets::stored(&*self.base.lock()?, id)?.ticket;
-            let unchanged = TicketEdit {
-                title: current.title,
-                brief: current.brief,
-                priority: current.priority,
-                parent: current.parent,
-                depends_on: current.depends_on,
-                links: current.links,
-            };
             let next = TicketEdit {
-                title: edit.title.unwrap_or_else(|| unchanged.title.clone()),
-                brief: edit.brief.unwrap_or_else(|| unchanged.brief.clone()),
-                priority: edit.priority.unwrap_or(unchanged.priority),
-                parent: unchanged.parent,
-                depends_on: unchanged.depends_on.clone(),
-                links: edit.links.unwrap_or_else(|| unchanged.links.clone()),
+                title: edit.title.unwrap_or_else(|| current.title.clone()),
+                brief: edit.brief.unwrap_or_else(|| current.brief.clone()),
+                priority: edit.priority.unwrap_or(current.priority),
+                parent: current.parent,
+                depends_on: current.depends_on.clone(),
+                links: edit.links.unwrap_or_else(|| current.links.clone()),
             };
-            // Fields named as they are change nothing: with criteria to add
-            // they are left out; alone they are refused as changing nothing.
-            if next != unchanged || criteria.is_empty() {
+            // Fields named as they are, as the writer reads them, change
+            // nothing: with criteria to add they are left out; alone they
+            // are refused as changing nothing.
+            if criteria.is_empty() || !super::tickets::edited_fields(&current, &next).is_empty() {
                 changes.push(TicketChange::Edit(next));
             }
         }

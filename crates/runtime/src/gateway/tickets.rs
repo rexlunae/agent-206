@@ -880,6 +880,31 @@ pub(super) fn open_among(tickets: &Map, ids: &BTreeSet<Id>) -> BTreeSet<Id> {
         .collect()
 }
 
+/// The fields `edit` changes on `ticket`, as the writer reads them (a
+/// title is trimmed).
+pub(super) fn edited_fields(ticket: &Ticket, edit: &TicketEdit) -> Vec<TicketField> {
+    let mut fields = vec![];
+    if edit.title.trim() != ticket.title {
+        fields.push(TicketField::Title);
+    }
+    if edit.brief != ticket.brief {
+        fields.push(TicketField::Brief);
+    }
+    if edit.priority != ticket.priority {
+        fields.push(TicketField::Priority);
+    }
+    if edit.parent != ticket.parent {
+        fields.push(TicketField::Parent);
+    }
+    if edit.depends_on != ticket.depends_on {
+        fields.push(TicketField::DependsOn);
+    }
+    if edit.links != ticket.links {
+        fields.push(TicketField::Links);
+    }
+    fields
+}
+
 fn edit_ticket(
     tickets: &Map,
     next: &mut Ticket,
@@ -892,31 +917,12 @@ fn edit_ticket(
     validate_text("brief", &edit.brief, MAX_BRIEF, false)?;
     validate_links(&edit.links)?;
     check_relations(tickets, next.id, edit.parent, &edit.depends_on)?;
-    let title = edit.title.trim().to_owned();
-    let mut fields = vec![];
-    if title != next.title {
-        fields.push(TicketField::Title);
-    }
-    if edit.brief != next.brief {
-        fields.push(TicketField::Brief);
-    }
-    if edit.priority != next.priority {
-        fields.push(TicketField::Priority);
-    }
-    if edit.parent != next.parent {
-        fields.push(TicketField::Parent);
-    }
-    if edit.depends_on != next.depends_on {
-        fields.push(TicketField::DependsOn);
-    }
-    if edit.links != next.links {
-        fields.push(TicketField::Links);
-    }
+    let fields = edited_fields(next, &edit);
     check(
         !fields.is_empty(),
         GatewayError::Conflict("the edit changes nothing"),
     )?;
-    next.title = title;
+    next.title = edit.title.trim().to_owned();
     next.brief = edit.brief;
     next.priority = edit.priority;
     next.parent = edit.parent;

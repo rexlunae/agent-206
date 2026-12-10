@@ -1260,7 +1260,8 @@ async fn cleaned_text_still_pages_within_a_read() {
             &ticket.key,
             before.revision,
             a206_runtime::gateway::DeskEdit {
-                title: Some(before.title.clone()),
+                // Padded, as the writer trims it.
+                title: Some(format!(" {} ", before.title)),
                 ..Default::default()
             },
             vec![criterion.clone()],
