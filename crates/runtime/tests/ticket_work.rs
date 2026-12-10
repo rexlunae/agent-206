@@ -2288,7 +2288,9 @@ async fn the_agent_that_asked_for_a_ticket_hears_it_closed() {
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
     assert!(desk.deliver().is_empty());
+}
 
+#[tokio::test]
 async fn work_in_review_is_set_aside_or_reassigned() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();
