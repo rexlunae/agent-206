@@ -304,21 +304,28 @@ impl Gateway {
         // Prepared before anything is saved, with the start as its newest
         // history: a ticket never stays Active for want of its brief.
         let brief = brief(&store, &next, &started)?;
+        // The conversation and the ticket naming it are saved together, so
+        // a stop between them never leaves one without the other.
+        let mut kinds = vec![];
         if let Some(thread) = created {
             store.state.threads.push(thread);
-            store.persist(Some(EventKind::ThreadCreated { id: conversation }))?;
+            kinds.push(EventKind::ThreadCreated { id: conversation });
         }
         if let Some(fresh) = refreshed {
             super::staffing::take_agent(store.thread_mut(conversation)?, fresh);
-            store.persist(Some(EventKind::ThreadChanged { id: conversation }))?;
+            kinds.push(EventKind::ThreadChanged { id: conversation });
         }
-        store.persist_tickets(&[TicketWrite {
-            entries: started,
-            ticket: next.clone(),
-            number,
-            new: false,
-            closure: None,
-        }])?;
+        store.persist_tickets_publishing(
+            kinds,
+            &[TicketWrite {
+                entries: started,
+                ticket: next.clone(),
+                number,
+                new: false,
+                closure: None,
+            }],
+            &[],
+        )?;
         // Counted before the state lock is released, until the start is
         // dropped.
         self.ticket_runs

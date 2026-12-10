@@ -309,19 +309,34 @@ impl Store {
     /// [`EventKind::ProjectChanged`] for each, in one transaction with the
     /// snapshot that records the events (TKT-013, INV-008).
     pub fn persist_tickets(&mut self, writes: &[TicketWrite]) -> Result<()> {
-        self.persist_tickets_waking(writes, &[])
+        self.persist_tickets_publishing(vec![], writes, &[])
     }
 
     /// [`Store::persist_tickets`], also queuing news for the agents working
     /// other tickets, or these, after the writes.
     pub fn persist_tickets_waking(&mut self, writes: &[TicketWrite], queue: &[Wake]) -> Result<()> {
-        let kinds = writes
-            .iter()
-            // Tickets have no event of their own until clients show them;
-            // the project's notice tells clients its board changed.
-            .map(|write| EventKind::ProjectChanged {
-                id: write.ticket.project,
-            })
+        self.persist_tickets_publishing(vec![], writes, queue)
+    }
+
+    /// [`Store::persist_tickets_waking`], also publishing `first`, the
+    /// events of snapshot changes saved in the same transaction.
+    pub fn persist_tickets_publishing(
+        &mut self,
+        first: Vec<EventKind>,
+        writes: &[TicketWrite],
+        queue: &[Wake],
+    ) -> Result<()> {
+        let kinds = first
+            .into_iter()
+            .chain(
+                writes
+                    .iter()
+                    // Tickets have no event of their own until clients show them;
+                    // the project's notice tells clients its board changed.
+                    .map(|write| EventKind::ProjectChanged {
+                        id: write.ticket.project,
+                    }),
+            )
             .collect();
         self.persist_with(
             kinds,
