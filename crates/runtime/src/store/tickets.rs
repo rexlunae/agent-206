@@ -3,7 +3,7 @@
 use super::{Result, Store};
 use a206_core::{
     EventKind, Id,
-    tickets::{Party, Ticket, TicketEntry, TicketEvent, TicketSummary},
+    tickets::{Party, Requester, Ticket, TicketEntry, TicketEvent, TicketSummary},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -17,7 +17,9 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));
     CREATE TABLE IF NOT EXISTS ticket_closures(ticket TEXT PRIMARY KEY, closure TEXT NOT NULL, leases_ended INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_wakes(n INTEGER PRIMARY KEY, ticket TEXT NOT NULL, payload BLOB NOT NULL);
-    CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);";
+    CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);
+    CREATE TABLE IF NOT EXISTS ticket_requesters(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -272,6 +274,15 @@ impl Store {
         summaries(&mut stmt, params![party_column(party), limit])
     }
 
+    /// Open tickets, in any project, that `agent` opened (TKT-061).
+    pub fn open_tickets_requested_by(&self, agent: &str) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM ticket_requesters r JOIN tickets t ON t.id=r.ticket WHERE r.agent=?1 AND t.open=1",
+            [agent],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn open_ticket_count(&self, project: Id) -> Result<usize> {
         Ok(self.db.query_row(
             "SELECT COUNT(*) FROM tickets WHERE project=?1 AND open=1",
@@ -469,6 +480,16 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
                 rmp_serde::to_vec_named(ticket)?
             ],
         )?;
+        // A requester never changes: an agent's is recorded once, so the
+        // open tickets it asked for are counted (TKT-061).
+        if write.new
+            && let Requester::Agent(agent) = &ticket.requester
+        {
+            tx.execute(
+                "INSERT INTO ticket_requesters(ticket, agent) VALUES(?1, ?2)",
+                params![id, agent],
+            )?;
+        }
         match write.closure {
             Some(closure) => {
                 tx.execute(

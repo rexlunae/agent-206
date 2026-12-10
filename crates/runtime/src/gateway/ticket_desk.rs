@@ -95,7 +95,68 @@ pub struct DeskEdit {
     pub links: Option<Vec<a206_core::tickets::Link>>,
 }
 
+/// What `ticket_create` opens: a task in the caller's project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeskTicket {
+    pub title: String,
+    pub brief: String,
+    pub acceptance: Vec<String>,
+    pub priority: a206_core::tickets::TicketPriority,
+    pub owner: Party,
+    /// A child of the ticket the conversation works.
+    pub child: bool,
+    pub links: Vec<Link>,
+}
+
 impl TicketDesk {
+    /// Open a ticket as the agent, which becomes its requester: for an
+    /// owner its routes allow (AGT-050), within the tickets it may open
+    /// (TKT-061). `current` is the ticket the conversation works, the
+    /// parent of a child.
+    pub fn create(
+        &self,
+        conversation: Id,
+        agent: &str,
+        current: Option<Id>,
+        ticket: DeskTicket,
+    ) -> Result<TicketView> {
+        let project = {
+            let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+            let store = self.base.lock()?;
+            caller_project(&store, &agents, agent, conversation)?
+        };
+        let parent = if ticket.child {
+            Some(current.ok_or(GatewayError::Invalid(
+                "child: this conversation works no ticket to be its parent",
+            ))?)
+        } else {
+            None
+        };
+        let by = Changer::Agent {
+            agent: agent.to_owned(),
+            conversation,
+        };
+        let view = self.base.open_ticket_as(
+            &by,
+            a206_core::tickets::TicketDraft {
+                project,
+                kind: TicketKind::Task,
+                title: ticket.title,
+                brief: ticket.brief,
+                acceptance: ticket.acceptance,
+                priority: ticket.priority,
+                owner: ticket.owner,
+                parent,
+                depends_on: BTreeSet::new(),
+                links: ticket.links,
+                backlog: false,
+            },
+        )?;
+        // Its owner may start it now.
+        self.base.tickets_changed();
+        Ok(view)
+    }
+
     /// A page of the tickets of the caller's project, one line each, as the
     /// model reads it.
     pub fn list(&self, conversation: Id, agent: &str, query: DeskQuery) -> Result<String> {
@@ -610,6 +671,17 @@ pub(super) fn caller_project(
     agent: &str,
     conversation: Id,
 ) -> Result<Id> {
+    caller(store, agents, agent, conversation).map(|(project, _)| project)
+}
+
+/// [`caller_project`], with the conversation `agent` holds: `conversation`
+/// itself or, for a helper, the ancestor its run is part of.
+pub(super) fn caller(
+    store: &Store,
+    agents: &std::path::Path,
+    agent: &str,
+    conversation: Id,
+) -> Result<(Id, Id)> {
     const NOT_AN_AGENT: GatewayError =
         GatewayError::Denied("ticket tools work only in an agent's conversation in a project");
     let mut current = Some(conversation);
@@ -630,7 +702,7 @@ pub(super) fn caller_project(
     // Staffing, disabling and deletion are read under the state lock, as
     // run admission reads them (AGT-007, AGT-033).
     super::staffing::check_staffed(&store.state, thread, agents)?;
-    Ok(project)
+    Ok((project, thread.id))
 }
 
 /// Whether `agent` may make `change` to `ticket` as it stands (the "who
@@ -679,6 +751,12 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
         TicketChange::Status(StatusChange::Cancel { .. }) => (
             owner || requester,
             "only the ticket's owner or requester cancels it",
+        ),
+        TicketChange::HandOff { .. } => (
+            owner
+                && assignee
+                && matches!(ticket.status, TicketStatus::Ready | TicketStatus::Active),
+            "only the ticket's owner, while it holds the ticket, Ready or Active, hands it off",
         ),
         TicketChange::Assign { .. }
         | TicketChange::RemoveCriterion(_)
@@ -767,6 +845,15 @@ mod tests {
         assert!(agent_may(&goal, "lead", &done).is_err());
         // The assignee comments.
         assert!(agent_may(&review, "reviewer", &comment).is_ok());
+        // Only the owner holding it hands it off.
+        let handoff = TicketChange::HandOff {
+            to: Party::Agent("other".into()),
+            note: "over to you".into(),
+        };
+        assert!(agent_may(&active, "coder", &handoff).is_ok());
+        assert!(agent_may(&active, "lead", &handoff).is_err());
+        assert!(agent_may(&review, "coder", &handoff).is_err());
+        assert!(agent_may(&review, "reviewer", &handoff).is_err());
         // The user's own moves are never an agent's.
         for change in [
             TicketChange::Status(StatusChange::Reopen),

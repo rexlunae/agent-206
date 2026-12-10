@@ -17,11 +17,11 @@ use a206_core::{
     tickets::{
         Actor, AgentBlock, AgentQueue, Arrival, Criterion, CriterionCheck, LastHeld, Link,
         MAX_AGENT_ID, MAX_BRIEF, MAX_COMMENT, MAX_CRITERIA, MAX_CRITERION, MAX_DEPENDS_ON,
-        MAX_DEPTH, MAX_EVIDENCE, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT, MAX_PAGE, MAX_REASON,
-        MAX_TITLE, Party, RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange,
-        TicketDraft, TicketEdit, TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind,
-        TicketPage, TicketQuery, TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn,
-        WaitingTicket, key_prefix,
+        MAX_DEPTH, MAX_EVIDENCE, MAX_HANDOFFS, MAX_LINK, MAX_LINKS, MAX_OPEN_PER_PROJECT,
+        MAX_OPENED_BY_AGENT, MAX_OPENED_PER_RUN, MAX_PAGE, MAX_REASON, MAX_TITLE, Party,
+        RECENTLY_CLOSED, Requester, StatusChange, Ticket, TicketChange, TicketDraft, TicketEdit,
+        TicketEntry, TicketEvent, TicketField, TicketHistory, TicketKind, TicketPage, TicketQuery,
+        TicketStatus, TicketSummary, TicketTrail, TicketView, WaitingOn, WaitingTicket, key_prefix,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,6 +181,14 @@ impl Gateway {
     }
 
     pub(super) fn open_ticket(&self, draft: TicketDraft) -> Result<TicketView> {
+        self.open_ticket_as(&Changer::User, draft)
+    }
+
+    /// Open a ticket as `by`. An agent opens one only in the project of
+    /// the conversation it works in, for an owner its routes allow
+    /// (AGT-050), within the open tickets it may have opened and those
+    /// its run may open (TKT-061); it is the ticket's requester.
+    pub(super) fn open_ticket_as(&self, by: &Changer, draft: TicketDraft) -> Result<TicketView> {
         validate_text("title", &draft.title, MAX_TITLE, true)?;
         validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
         validate_links(&draft.links)?;
@@ -201,6 +209,55 @@ impl Gateway {
             .ok_or(GatewayError::NotFound("project: no such project"))?;
         let prefix = key_prefix(&project.name);
         check_party(&store, &agents, draft.project, &draft.owner)?;
+        let (requester, actor, run) = match by {
+            Changer::User => (Requester::User, Actor::User, None),
+            Changer::Agent {
+                agent,
+                conversation,
+            } => {
+                let (project, root) =
+                    super::ticket_desk::caller(&store, &agents, agent, *conversation)?;
+                check(
+                    draft.project == project,
+                    GatewayError::Denied(
+                        "an agent opens tickets only in its conversation's project",
+                    ),
+                )?;
+                let requester = Requester::Agent(agent.clone());
+                let definition = crate::agents::find(&agents, agent)?.definition;
+                routed(&definition, agent, &requester, &draft.owner)?;
+                check(
+                    store.open_tickets_requested_by(agent)? < MAX_OPENED_BY_AGENT,
+                    GatewayError::Conflict(
+                        "you already have 64 open tickets you opened; wait for some to close, or cancel ones no longer needed, before opening more",
+                    ),
+                )?;
+                let origin = self
+                    .origins
+                    .lock()
+                    .map_err(super::poisoned("run"))?
+                    .get(&root)
+                    .copied();
+                let opened = self
+                    .opened_in_run
+                    .lock()
+                    .map_err(super::poisoned("run"))?
+                    .get(&root)
+                    .filter(|(of, _)| Some(*of) == origin)
+                    .map_or(0, |(_, n)| *n);
+                check(
+                    opened < MAX_OPENED_PER_RUN,
+                    GatewayError::Conflict(
+                        "a run opens at most 32 tickets; say what else is needed and stop here",
+                    ),
+                )?;
+                (
+                    requester,
+                    Actor::Agent(agent.clone()),
+                    origin.map(|origin| (root, origin, opened)),
+                )
+            }
+        };
         check(
             store.open_ticket_count(draft.project)? < MAX_OPEN_PER_PROJECT,
             GatewayError::Conflict("the project already has 4,096 open tickets"),
@@ -242,7 +299,7 @@ impl Gateway {
             priority: draft.priority,
             owner: draft.owner.clone(),
             assignee: draft.owner.clone(),
-            requester: Requester::User,
+            requester,
             parent: draft.parent,
             depends_on: draft.depends_on,
             links: draft.links,
@@ -274,13 +331,20 @@ impl Gateway {
             });
         }
         let write = TicketWrite {
-            entries: entries(1, at, &Actor::User, events),
+            entries: entries(1, at, &actor, events),
             ticket,
             number,
             new: true,
             closure: None,
         };
         store.persist_tickets(std::slice::from_ref(&write))?;
+        // Counted under the state lock it was checked under.
+        if let Some((root, origin, opened)) = run {
+            self.opened_in_run
+                .lock()
+                .map_err(super::poisoned("run"))?
+                .insert(root, (origin, opened + 1));
+        }
         view(&store, write.ticket)
     }
 
@@ -450,6 +514,18 @@ impl Gateway {
         }
         let at = now();
         let tickets = project_map(&store, ticket.project)?;
+        // Whom an agent may hand work to is read under the state lock,
+        // as agent saves write it.
+        let definition = match agent {
+            Some(agent)
+                if changes
+                    .iter()
+                    .any(|c| matches!(c, TicketChange::HandOff { .. })) =>
+            {
+                Some(crate::agents::find(&agents, agent)?.definition)
+            }
+            _ => None,
+        };
         let mut next = ticket.clone();
         let mut events = vec![];
         for change in changes {
@@ -490,6 +566,69 @@ impl Gateway {
                 }
                 TicketChange::Status(status) => {
                     move_status(&tickets, &mut next, status, at, &mut events)?
+                }
+                TicketChange::HandOff { to, note } => {
+                    open(&next)?;
+                    validate_text("note", &note, MAX_REASON, true)?;
+                    check(
+                        matches!(to, Party::Agent(_)),
+                        GatewayError::Invalid(
+                            "to: a ticket is handed off to an agent; to ask the user, wait on them",
+                        ),
+                    )?;
+                    check(
+                        matches!(next.status, TicketStatus::Ready | TicketStatus::Active),
+                        GatewayError::Conflict("only a Ready or Active ticket is handed off"),
+                    )?;
+                    check(
+                        next.owner != to,
+                        GatewayError::Conflict("the ticket is already that agent's"),
+                    )?;
+                    if let (Some(agent), Some(definition)) = (agent, &definition) {
+                        routed(definition, agent, &next.requester, &to)?;
+                    }
+                    check_party(&store, &agents, next.project, &to)?;
+                    let earlier = recent_handoffs(&store, id, &by, &events)?;
+                    if earlier.len() >= MAX_HANDOFFS {
+                        // Passed on too often without the user: it is theirs
+                        // to decide where it goes (TKT-053).
+                        let note = loop_note(&next.owner, &to, &earlier);
+                        set_status(
+                            &mut next,
+                            TicketStatus::Waiting,
+                            Some(WaitingOn::User),
+                            None,
+                            at,
+                            &mut events,
+                        );
+                        hold(
+                            &mut next,
+                            Party::User,
+                            Arrival::AskedUser,
+                            Some(note),
+                            at,
+                            &mut events,
+                        );
+                    } else {
+                        events.push(TicketEvent::Owner {
+                            from: next.owner.clone(),
+                            to: to.clone(),
+                        });
+                        next.owner = to.clone();
+                        hold(
+                            &mut next,
+                            to,
+                            Arrival::HandedOff,
+                            Some(note),
+                            at,
+                            &mut events,
+                        );
+                        // The new owner starts it in its own conversation,
+                        // from Ready (TKT-050).
+                        if next.status == TicketStatus::Active {
+                            ready(&tickets, &mut next, at, &mut events);
+                        }
+                    }
                 }
                 TicketChange::Comment(text) => {
                     validate_text("comment", &text, MAX_COMMENT, true)?;
@@ -744,6 +883,7 @@ fn validate_text(field: &'static str, text: &str, max: usize, required: bool) ->
         "comment" => "comment: a comment is 1–8 KiB",
         "evidence" => "evidence: evidence is 1–4 KiB",
         "reason" => "reason: a reason is 1–2 KiB",
+        "note" => "note: a handoff note is 1–2 KiB",
         _ => "a ticket field is out of bounds",
     };
     check(
@@ -785,6 +925,108 @@ fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Par
         )?;
     }
     Ok(())
+}
+
+/// Whether `agent` may make `to` a ticket's owner: an agent in its
+/// routes or reviewers, the ticket's requester, or the user (AGT-050).
+/// Refused naming what would allow it (AGT-052).
+pub(super) fn routed(
+    definition: &a206_core::AgentDraft,
+    agent: &str,
+    requester: &Requester,
+    to: &Party,
+) -> Result<()> {
+    let Party::Agent(to) = to else {
+        return Ok(());
+    };
+    if definition.routes.contains(to)
+        || definition.reviewers.contains(to)
+        || *requester == Requester::Agent(to.clone())
+    {
+        return Ok(());
+    }
+    Err(GatewayError::NotRouted {
+        agent: agent.to_owned(),
+        to: to.clone(),
+        routes: definition.routes.clone(),
+        reviewers: definition.reviewers.clone(),
+    })
+}
+
+/// The ticket's handoffs and returns since the user was last involved in
+/// it, newest first, at most [`MAX_HANDOFFS`]: those in `pending`, about
+/// to be written by `by`, then the saved ones, read in pages back to the
+/// user's latest entry.
+fn recent_handoffs(
+    store: &Store,
+    ticket: Id,
+    by: &Actor,
+    pending: &[TicketEvent],
+) -> Result<Vec<String>> {
+    const PAGE: u32 = 64;
+    if *by == Actor::User {
+        return Ok(vec![]);
+    }
+    let passed = |event: &TicketEvent| {
+        matches!(
+            event,
+            TicketEvent::Held {
+                how: Arrival::HandedOff | Arrival::Returned,
+                ..
+            }
+        )
+    };
+    let mut found: Vec<String> = pending
+        .iter()
+        .rev()
+        .filter(|event| passed(event))
+        .map(|event| {
+            super::ticket_work::describe(&TicketEntry {
+                seq: 0,
+                at: 0,
+                by: by.clone(),
+                event: event.clone(),
+            })
+        })
+        .collect();
+    let mut before = None;
+    while found.len() < MAX_HANDOFFS {
+        let page = store.ticket_history(ticket, before, PAGE)?;
+        for entry in &page {
+            if entry.by == Actor::User {
+                return Ok(found);
+            }
+            if passed(&entry.event) {
+                found.push(super::ticket_work::describe(entry));
+                if found.len() == MAX_HANDOFFS {
+                    return Ok(found);
+                }
+            }
+        }
+        match page.last() {
+            Some(oldest) if page.len() == PAGE as usize => before = Some(oldest.seq),
+            _ => break,
+        }
+    }
+    found.truncate(MAX_HANDOFFS);
+    Ok(found)
+}
+
+/// What the user is told when a handoff from `from` to `to` was stopped
+/// for the loop limit, with the handoffs before it, within a reason's
+/// bound.
+fn loop_note(from: &Party, to: &Party, earlier: &[String]) -> String {
+    let mut note = format!(
+        "This ticket was handed off or returned {MAX_HANDOFFS} times without you, so the next handoff, from {from} to {to}, comes to you instead: say who should take it. The latest handoffs, newest first:"
+    );
+    for line in earlier {
+        let line = format!("\n- {line}");
+        if note.len() + line.len() > MAX_REASON {
+            break;
+        }
+        note.push_str(&line);
+    }
+    note
 }
 
 fn open(ticket: &Ticket) -> Result<()> {

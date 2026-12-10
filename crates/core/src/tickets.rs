@@ -359,7 +359,24 @@ pub enum TicketChange {
         criterion: u32,
         evidence: String,
     },
+    /// Make the agent `to` the owner and the assignee with `note`, as the
+    /// owning agent passes on its work (TKT-050); a ticket being worked
+    /// returns to Ready for its new owner. Past [`MAX_HANDOFFS`] handoffs
+    /// and returns without the user, the ticket goes to the user instead
+    /// (TKT-053).
+    HandOff {
+        to: Party,
+        note: String,
+    },
 }
+
+/// Handoffs and returns a ticket takes without the user's involvement
+/// before the next goes to the user instead (TKT-053).
+pub const MAX_HANDOFFS: usize = 16;
+/// Open tickets one agent may have opened, in all projects (TKT-061).
+pub const MAX_OPENED_BY_AGENT: usize = 64;
+/// Tickets one agent's run may open (TKT-061).
+pub const MAX_OPENED_PER_RUN: u32 = 32;
 
 /// How a holder came to hold a ticket, for its trail (TKT-093).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
