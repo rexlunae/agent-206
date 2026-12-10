@@ -242,6 +242,16 @@ impl Gateway {
             if thread.state == RunState::Running {
                 return Ok(None);
             }
+            // Kept as it is, it runs on the model it has: while only an
+            // expired catalog lists that, the ticket stays Ready until a
+            // refresh. A model no catalog lists is the user's to settle,
+            // when the brief is refused.
+            if of.digest == digest
+                && let Some(model) = &thread.model
+                && super::listing_expired(&store.state, model)
+            {
+                return Ok(None);
+            }
             kept = Some((conversation, of.digest != digest));
         }
         let fresh = match kept {
@@ -439,13 +449,14 @@ impl Gateway {
                     }),
                 )
                 .await;
-            // A conflict at admission is no failure for the user to see:
-            // the ticket moved, a run the user started in the conversation
-            // got there first and its outcome is recorded as the ticket's,
-            // or news was steered meanwhile; news refused so stays queued
-            // or was sent.
+            // Refused at admission because the ticket moved, news it
+            // carries was steered meanwhile, or a run the user started in
+            // the conversation got there first, whose outcome is recorded
+            // as the ticket's: no failure for the user to see, and news
+            // refused so stays queued or was sent. Anything else, such as
+            // a model no catalog lists, is.
             if let Err(error) = sent
-                && !matches!(error, GatewayError::Conflict(_))
+                && !matches!(error, GatewayError::Busy | GatewayError::TicketMoved(_))
                 && let Err(error) = gateway.run_not_started(&start, &error)
             {
                 crate::error::handle("ticket_run", &error);
@@ -466,9 +477,9 @@ impl Gateway {
             .contains(&ticket))
     }
 
-    /// The brief, or news, was refused before a run began, for a reason
-    /// other than a conflict: the user decides, unless the ticket moved
-    /// meanwhile or another run works it.
+    /// The brief, or news, was refused before a run began, other than for
+    /// the ticket moving or the conversation being busy: the user decides,
+    /// unless the ticket moved meanwhile or another run works it.
     fn run_not_started(&self, start: &Start, error: &GatewayError) -> Result<()> {
         let report = crate::error::handle("ticket_run", error);
         let mut store = self.lock()?;
@@ -1046,7 +1057,7 @@ mod tests {
             )
             .await;
         let error = sent.expect_err("a moved ticket's brief is refused");
-        assert!(matches!(error, GatewayError::Conflict(_)), "{error:?}");
+        assert!(matches!(error, GatewayError::TicketMoved(_)), "{error:?}");
         gateway.run_not_started(&first, &error).unwrap();
         assert_eq!(ticket(&gateway).status, TicketStatus::Ready);
         // Once it is dropped, however its task ended, the ticket starts.
@@ -1228,6 +1239,77 @@ mod tests {
         let whole = store.whole_ticket_history(id).unwrap();
         let lines = recent_history(&store, id, &[]).unwrap();
         assert_eq!(lines, whole.iter().map(describe).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_ticket_waits_for_its_models_listing_to_be_refreshed() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let first = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        let conversation = first.conversation;
+        drop(first);
+        let back_to_ready = |gateway: &Gateway| {
+            let gateway = gateway.clone();
+            async move {
+                for status in [
+                    StatusChange::Wait(WaitingOn::Outside(nonce())),
+                    StatusChange::Ready,
+                ] {
+                    let revision = gateway.ticket_view(id).unwrap().ticket.revision;
+                    let change = TicketChange::Status(status);
+                    gateway
+                        .change_ticket(id, Some(revision), change)
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        back_to_ready(&gateway).await;
+        // The kept conversation runs on a model only an expired catalog
+        // lists: the ticket stays Ready, for a refresh to list it again.
+        let key = a206_core::ModelKey {
+            provider: Id::new_v4(),
+            model: nonce(),
+        };
+        let catalog = |models: Vec<a206_core::ModelInfo>| a206_core::Catalog {
+            provider: key.provider,
+            source: String::new(),
+            fetched_at: 0,
+            expires_at: 1,
+            models,
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        };
+        let info = a206_core::ModelInfo {
+            key: key.clone(),
+            name: key.model.clone(),
+            context_limit: None,
+            output_limit: None,
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            reasoning: None,
+            reasoning_efforts: vec![],
+            image_input: None,
+        };
+        {
+            let mut store = gateway.lock().unwrap();
+            store.thread_mut(conversation).unwrap().model = Some(key.clone());
+            store.state.catalogs = vec![catalog(vec![info])];
+        }
+        assert!(gateway.start_ticket(id, &agent).unwrap().is_none());
+        assert_eq!(
+            gateway.ticket_view(id).unwrap().ticket.status,
+            TicketStatus::Ready
+        );
+        // A model no catalog lists is the user's to settle: the brief is
+        // refused and the ticket goes to them, not left Active.
+        gateway.lock().unwrap().state.catalogs = vec![catalog(vec![])];
+        let start = gateway.start_ticket(id, &agent).unwrap().expect("started");
+        let work = gateway.begin_background_work().unwrap().expect("admitting");
+        gateway.run_ticket(start, work).await.unwrap();
+        let ticket = gateway.ticket_view(id).unwrap().ticket;
+        assert_eq!(ticket.status, TicketStatus::Waiting);
+        assert_eq!(ticket.waiting, Some(WaitingOn::User));
     }
 
     #[test]
