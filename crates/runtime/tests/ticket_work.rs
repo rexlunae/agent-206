@@ -1317,3 +1317,52 @@ async fn cleaned_text_still_pages_within_a_read() {
         "{missing:?}"
     );
 }
+
+/// A search looks through a bounded number of tickets per call, and says
+/// so when it stops short rather than that nothing matches.
+#[tokio::test]
+async fn a_search_that_stops_short_says_where_it_goes_on() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let wanted = nonce();
+    let mut oldest = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    oldest.title = format!("{wanted} {}", oldest.title);
+    oldest.backlog = true;
+    let oldest = desk.ticket(oldest).await.ticket;
+    for _ in 0..4 * tickets::MAX_PAGE {
+        let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+        draft.backlog = true;
+        desk.ticket(draft).await;
+    }
+    let Reply::Thread(conversation) = request(
+        &desk.gateway,
+        Command::StartAgentConversation {
+            project: desk.project,
+            agent: desk.agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let tools = desk.gateway.ticket_desk();
+    let search = |before| a206_runtime::gateway::DeskQuery {
+        text: Some(wanted.clone()),
+        before,
+        limit: 10,
+        ..Default::default()
+    };
+    let first = tools
+        .list(conversation.id, &desk.agent, search(None))
+        .unwrap();
+    assert!(!first.contains("No tickets match."), "{first}");
+    assert!(first.contains("looked at so far"), "{first}");
+    let (_, more) = first.split_once("before ").expect("no way on");
+    let before: u64 = more.split('.').next().unwrap().parse().unwrap();
+    let next = tools
+        .list(conversation.id, &desk.agent, search(Some(before)))
+        .unwrap();
+    assert!(next.contains(&format!("{} ", oldest.key)), "{next}");
+}

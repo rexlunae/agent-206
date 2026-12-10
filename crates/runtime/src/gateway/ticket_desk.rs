@@ -127,7 +127,13 @@ impl TicketDesk {
             ));
         }
         if page.tickets.is_empty() {
-            out.push_str("No tickets match.\n");
+            // A search that stopped short has more tickets to look at.
+            out.push_str(match next {
+                Some(_) => {
+                    "None of the tickets looked at so far match; call again as above to go on.\n"
+                }
+                None => "No tickets match.\n",
+            });
         }
         out.push_str(&rows);
         Ok(out)
