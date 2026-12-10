@@ -2061,6 +2061,25 @@ impl Gateway {
                 GatewayError::Invalid("each mode needs exactly one prompt"),
             )?;
         }
+        for prompt in &mut settings.prompts {
+            if let Some(custom) = &mut prompt.default_capabilities {
+                let ceiling = prompt.mode.ceiling();
+                custom.retain(|c| ceiling.contains(c));
+            }
+        }
+        check(
+            (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.rounds)
+                && (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.tool_calls)
+                && settings.default_tool_budget.tokens != Some(0),
+            GatewayError::Invalid(
+                "default tool budget rounds and tool calls must be 1..=256 and tokens nonzero",
+            ),
+        )?;
+        if let Some(ref model) = settings.default_model
+            && !settings.providers.iter().any(|p| p.id == model.provider)
+        {
+            settings.default_model = None;
+        }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut store = self.lock()?;
         let mut hidden = a206_sandbox::hidden_home_paths();
@@ -2888,8 +2907,27 @@ impl Gateway {
                     !title.trim().is_empty() && title.len() <= 512,
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
-                let thread = Thread::new(title, mode);
+                let mut thread = Thread::new(title, mode);
                 let mut store = self.lock()?;
+                thread.grant.capabilities = store.state.settings.default_capabilities_for(mode);
+                thread.tool_budget = store.state.settings.default_tool_budget;
+                let preferred_model = store.state.settings.default_model.clone().or_else(|| {
+                    store
+                        .state
+                        .threads
+                        .iter()
+                        .rev()
+                        .find_map(|t| t.model.clone())
+                });
+                if let Some(model) = preferred_model
+                    && validate_model(&store.state, &model).is_ok()
+                {
+                    thread.grant.models.insert(model.clone());
+                    thread.model = Some(model);
+                }
+                if store.state.projects.len() == 1 {
+                    thread.project = Some(store.state.projects[0].id);
+                }
                 store.state.threads.push(thread.clone());
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
                 Ok(Reply::Thread(Box::new(thread)))
@@ -5112,5 +5150,93 @@ mod tests {
             g.refreshed.lock().unwrap().contains_key(&provider_id),
             "catalog within REFRESH_LEAD must be refreshed proactively before expiry"
         );
+    }
+
+    #[tokio::test]
+    async fn create_thread_applies_mode_defaults_budget_model_and_sole_project() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        // Create a single project so CreateThread auto-attaches it.
+        let Reply::Project(project) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateProject {
+                    name: "Solo".into(),
+                    root: workspace.path().to_string_lossy().into_owned(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Project");
+        };
+
+        // Add a provider + fresh catalog with a runtime-generated model id and set it as default.
+        let provider_id = Id::new_v4();
+        let model_id = format!("m-{}", Id::new_v4().simple());
+        let key = ModelKey {
+            provider: provider_id,
+            model: model_id.clone(),
+        };
+        {
+            let mut store = g.lock().unwrap();
+            store.state.settings.providers.push(ProviderConfig {
+                id: provider_id,
+                label: "Local".into(),
+                base_url: "http://127.0.0.1:18331/v1".into(),
+                credential: None,
+                api: Default::default(),
+            });
+            let now = now();
+            store.state.catalogs.push(Catalog {
+                provider: provider_id,
+                source: "http://127.0.0.1:18331/v1/models".into(),
+                fetched_at: now,
+                expires_at: now + 3600,
+                models: vec![ModelInfo {
+                    key: key.clone(),
+                    name: model_id,
+                    context_limit: Some(8192),
+                    output_limit: None,
+                    input_cost_per_token: None,
+                    output_cost_per_token: None,
+                    reasoning: None,
+                    reasoning_efforts: vec![],
+                    image_input: None,
+                }],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+            store.state.settings.default_model = Some(key.clone());
+            store.state.settings.default_tool_budget = ToolBudget {
+                rounds: 12,
+                tool_calls: 40,
+                tokens: None,
+            };
+        }
+
+        let Reply::Thread(thread) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Defaulted".into(),
+                    mode: Mode::Code,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Thread");
+        };
+
+        assert_eq!(thread.grant.capabilities, Mode::Code.default_capabilities());
+        assert_eq!(thread.tool_budget.rounds, 12);
+        assert_eq!(thread.tool_budget.tool_calls, 40);
+        assert_eq!(thread.model.as_ref(), Some(&key));
+        assert!(thread.grant.models.contains(&key));
+        assert_eq!(thread.project, Some(project.id));
     }
 }

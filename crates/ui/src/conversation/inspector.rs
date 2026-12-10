@@ -233,6 +233,34 @@ fn BackendControls(thread: Thread) -> Element {
             Text { tone: TextTone::Muted, "Project tools are off until you grant them. External subagents and direct network access are disabled." }
         }
         if thread.project.is_none() { Text { tone: TextTone::Muted, "Open a project coordinator to grant workspace and git tools." } }
+        Cluster {
+            Button {
+                id: "inspector-apply-mode-defaults",
+                variant: ButtonVariant::Secondary,
+                size: ButtonSize::Sm,
+                availability: Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some())),
+                onclick: move |_| {
+                    let info = {
+                        let snap = state.data.read();
+                        snap.thread(id).map(|t| {
+                            let defaults = snap.settings.default_capabilities_for(t.mode);
+                            let allowed: BTreeSet<Capability> = defaults
+                                .into_iter()
+                                .filter(|c| t.backend.grantable().contains(c))
+                                .collect();
+                            (t.backend, t.acp_agent.clone(), allowed)
+                        })
+                    };
+                    if let Some((backend, agent, capabilities)) = info {
+                        match (backend, agent) {
+                            (CodingBackend::Acp, Some(agent)) => dispatch(state, Command::SetAcpAgent { thread: id, agent, capabilities }),
+                            (backend, _) => dispatch(state, Command::SetBackend { thread: id, backend, capabilities }),
+                        }
+                    }
+                },
+                "Apply {thread.mode.label()} defaults"
+            }
+        }
         for capability in thread.backend.grantable().iter().copied() {
             BackendGrant { key: "{capability:?}", thread: id, capability }
         }

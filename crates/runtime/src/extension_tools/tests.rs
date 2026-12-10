@@ -18,7 +18,12 @@ struct Rig {
 }
 fn rig() -> Rig {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(Mutex::new(Store::open(&dir.path().join("data")).unwrap()));
+    let mut raw_store = Store::open(&dir.path().join("data")).unwrap();
+    // Start from zero grants so each unit test controls the exact grant transition.
+    for plugin in &mut raw_store.state.plugins {
+        plugin.granted.clear();
+    }
+    let store = Arc::new(Mutex::new(raw_store));
     let host = ExtensionToolHost::new(ExtensionHost::new(store.clone(), dir.path().into()));
     Rig { dir, store, host }
 }

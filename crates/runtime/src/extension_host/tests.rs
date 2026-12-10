@@ -1037,6 +1037,13 @@ async fn policy_is_checked_before_the_guest_runs() {
     let kind = |error: ExtensionError| crate::error::report(&error).kind;
     use a206_core::extension::Value;
 
+    // Revoke default bundled grants first so we verify the ungranted denial path.
+    {
+        let mut s = store.lock().unwrap();
+        for plugin in &mut s.state.plugins {
+            plugin.granted.clear();
+        }
+    }
     assert!(host.tools().unwrap().is_empty(), "no tools before a grant");
     let error = host
         .call_tool(&id, &tool.name, path("."), workspace())
