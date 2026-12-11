@@ -4,6 +4,7 @@
 //! it is at that moment (TRG-002).
 use crate::{
     ErrorReport, Id,
+    extension::Args,
     schedule::Schedule,
     tickets::{Link, Party, Ticket, TicketKind, TicketPriority, TicketStatus},
 };
@@ -30,7 +31,8 @@ pub const MAX_MESSAGE: usize = 128 * 1024;
 pub const MESSAGE_HEADER: &str = "Trigger ";
 
 /// The message a send-message firing `firing` of `trigger` sends: a line
-/// naming both, then `text`, then what the source reports under `heading`.
+/// naming both, then `text` unless it is blank, then what the source
+/// reports under `heading`.
 pub fn trigger_message(
     trigger: &Trigger,
     firing: Id,
@@ -38,9 +40,13 @@ pub fn trigger_message(
     report: Option<(&str, &str)>,
 ) -> String {
     let mut message = format!(
-        "{MESSAGE_HEADER}\"{}\" ({}) fired, firing {firing}.\n\n{text}",
+        "{MESSAGE_HEADER}\"{}\" ({}) fired, firing {firing}.",
         trigger.name, trigger.id
     );
+    // A check's message may have no text of its own.
+    if !text.trim().is_empty() {
+        message.push_str(&format!("\n\n{text}"));
+    }
     if let Some((heading, report)) = report {
         message.push_str(&format!("\n\n## {heading}\n\n{report}"));
     }
@@ -48,11 +54,26 @@ pub fn trigger_message(
 }
 
 /// What makes a trigger fire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerSource {
     /// At a time, on an interval or on a cron expression (TRG-010).
     Clock { schedule: Schedule },
+    /// On a clock, the checklist in `HEARTBEAT.md` at the project root,
+    /// read as the target agent's staffing allows then (TRG-020). An empty
+    /// checklist fires quiet; with a send-message action, a reply of
+    /// exactly [`crate::schedule::HEARTBEAT_OK`] does too (TRG-022).
+    Heartbeat { schedule: Schedule },
+    /// On a clock, ask `extension` whether its declared trigger `check`
+    /// fired, with `args` matching its declared parameters, under the target
+    /// agent's staffing (TRG-030, TRG-031). Only the user adds these.
+    ExtensionCheck {
+        schedule: Schedule,
+        extension: String,
+        check: String,
+        #[serde(default)]
+        args: Args,
+    },
     /// When a ticket of the trigger's project changes in one of the ways
     /// `on` names and matches `filter` (TRG-040).
     TicketEvent {
@@ -61,6 +82,26 @@ pub enum TriggerSource {
         filter: TicketFilter,
     },
 }
+impl TriggerSource {
+    /// The schedule a timed source fires on; `None` for a ticket-event one.
+    pub fn schedule(&self) -> Option<&Schedule> {
+        match self {
+            Self::Clock { schedule }
+            | Self::Heartbeat { schedule }
+            | Self::ExtensionCheck { schedule, .. } => Some(schedule),
+            Self::TicketEvent { .. } => None,
+        }
+    }
+    /// Whether each firing first reads something, `HEARTBEAT.md` or an
+    /// extension's report, that decides whether the action runs.
+    pub fn checks(&self) -> bool {
+        matches!(self, Self::Heartbeat { .. } | Self::ExtensionCheck { .. })
+    }
+}
+
+/// What a send-message action of a heartbeat trigger asks for, before the
+/// checklist (TRG-020, TRG-022).
+pub const HEARTBEAT_ASK: &str = "Work through this checklist from HEARTBEAT.md now. Do not repeat tasks from earlier conversations that it does not list. If nothing needs attention, reply with exactly HEARTBEAT_OK and nothing else; otherwise reply with what needs attention and leave HEARTBEAT_OK out.";
 
 /// A way a ticket changes that a ticket-event trigger fires on (TRG-040).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -145,7 +186,8 @@ pub enum TriggerAction {
     /// reply is posted to that messenger destination (TRG-083).
     SendMessage {
         conversation: Id,
-        /// 1–128 KiB.
+        /// 1–126 KiB; for a heartbeat or extension check, empty or at most
+        /// 64 KiB, before what the source reports.
         text: String,
         #[serde(default)]
         deliver_to: Option<String>,
@@ -224,7 +266,7 @@ impl Firing {
 }
 
 /// What the user sends to add or edit a trigger.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TriggerDraft {
     /// 1–200 bytes.
@@ -274,6 +316,11 @@ pub struct Trigger {
     /// firing comments on while it is open.
     #[serde(default)]
     pub opened: Option<Id>,
+    /// What an extension check's extension kept for its next check, at
+    /// most [`crate::extension::MAX_TRIGGER_CURSOR`] bytes, saved only when
+    /// a check's firing was not refused (TRG-032).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<serde_bytes::ByteBuf>,
     /// Changes with every edit, so an edit made from a stale copy is
     /// refused.
     pub revision: u64,

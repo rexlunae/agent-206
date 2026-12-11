@@ -367,13 +367,27 @@ fn describe(trigger: &Trigger, agent: &str) -> Value {
             .and_then(|s| jiff::Timestamp::from_second(s).ok())
             .map(|t| t.to_string())
     };
+    let when = |schedule: &Schedule| match schedule {
+        Schedule::At { at } => json!({ "at": time(*at) }),
+        Schedule::In { seconds } => json!({ "in_seconds": seconds }),
+        Schedule::Every { seconds, .. } => json!({ "every_seconds": seconds }),
+        Schedule::Cron { expression, zone } => json!({ "cron": expression, "zone": zone }),
+    };
     let source = match &trigger.source {
-        TriggerSource::Clock { schedule } => match schedule {
-            Schedule::At { at } => json!({ "at": time(*at) }),
-            Schedule::In { seconds } => json!({ "in_seconds": seconds }),
-            Schedule::Every { seconds, .. } => json!({ "every_seconds": seconds }),
-            Schedule::Cron { expression, zone } => json!({ "cron": expression, "zone": zone }),
-        },
+        TriggerSource::Clock { schedule } => when(schedule),
+        TriggerSource::Heartbeat { schedule } => json!({ "heartbeat": when(schedule) }),
+        TriggerSource::ExtensionCheck {
+            schedule,
+            extension,
+            check,
+            ..
+        } => json!({
+            "extension_check": {
+                "extension": preview(extension, TEXT_BYTES),
+                "check": preview(check, TEXT_BYTES),
+                "when": when(schedule),
+            }
+        }),
         TriggerSource::TicketEvent { on, filter } => {
             let on: Vec<String> = on
                 .iter()

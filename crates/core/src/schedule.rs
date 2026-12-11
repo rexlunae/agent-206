@@ -82,7 +82,8 @@ pub const HEARTBEAT_HEADER: &str = "Scheduled heartbeat check ";
 /// restart.
 pub fn heartbeat_message(checklist: &str, run: Id) -> String {
     format!(
-        "{HEARTBEAT_HEADER}{run}. Work through this checklist from HEARTBEAT.md now. Do not repeat tasks from earlier conversations that it does not list. If nothing needs attention, reply with exactly {HEARTBEAT_OK} and nothing else; otherwise reply with what needs attention and leave {HEARTBEAT_OK} out.\n\n{}",
+        "{HEARTBEAT_HEADER}{run}. {}\n\n{}",
+        crate::triggers::HEARTBEAT_ASK,
         checklist.trim()
     )
 }

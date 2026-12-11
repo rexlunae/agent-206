@@ -5,7 +5,7 @@
 mod support;
 
 use a206_core::{
-    schedule::Schedule,
+    schedule::{self, Schedule},
     tickets::{Party, TicketChange, TicketDraft, TicketKind, TicketPriority},
     triggers::{
         FiringOutcome, MAX_AGENT_TRIGGERS, MAX_MESSAGE, TicketChangeKind, TicketFilter, Trigger,
@@ -23,7 +23,7 @@ struct Desk {
     project: Id,
     agent: String,
     conversation: Id,
-    _workspace: tempfile::TempDir,
+    workspace: tempfile::TempDir,
 }
 
 impl Desk {
@@ -109,8 +109,34 @@ impl Desk {
             project: project.id,
             agent,
             conversation: conversation.id,
-            _workspace: workspace,
+            workspace,
         }
+    }
+
+    /// Grant the agent `capabilities` on the project.
+    async fn staff(&self, capabilities: &[Capability]) {
+        // As the gateway keeps it, which may differ from what was sent.
+        let expected = self
+            .gateway
+            .snapshot()
+            .unwrap()
+            .staffing
+            .into_iter()
+            .find(|s| s.project == self.project && s.agent == self.agent)
+            .unwrap();
+        let staffing = Staffing {
+            capabilities: capabilities.iter().copied().collect(),
+            ..expected.clone()
+        };
+        let saved = request(
+            &self.gateway,
+            Command::SetStaffing {
+                staffing: staffing.clone(),
+                expected: Some(expected),
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
     }
 
     fn draft(&self, source: TriggerSource, text: &str) -> TriggerDraft {
@@ -789,4 +815,164 @@ async fn an_agent_with_triggers_cannot_be_deleted() {
     let removed = request(&desk.gateway, Command::RemoveTrigger { id: added.id }).await;
     assert_eq!(removed, Reply::Ok);
     assert_eq!(delete().await, Reply::Ok);
+}
+
+fn heartbeat() -> TriggerSource {
+    TriggerSource::Heartbeat {
+        schedule: Schedule::Every {
+            seconds: 3600,
+            anchor: None,
+        },
+    }
+}
+
+/// TRG-020 – TRG-022: a heartbeat reads HEARTBEAT.md as the agent's
+/// staffing allows when it fires; a missing file or grant refuses, a blank
+/// one fires quiet, and a reply of exactly HEARTBEAT_OK is quiet too.
+#[tokio::test]
+async fn a_heartbeat_sends_its_checklist_as_the_staffing_allows() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    // A heartbeat's message may leave its text out; the source supplies it.
+    let Reply::Trigger(added) = desk.add(desk.draft(heartbeat(), "")).await else {
+        panic!("heartbeat refused");
+    };
+    let id = added.id;
+    let refused = |trigger: Trigger| match trigger.last.map(|last| last.outcome) {
+        Some(FiringOutcome::Refused(report)) => report.kind,
+        other => panic!("not refused: {other:?}"),
+    };
+    let fire = |desk: &Desk| {
+        let desk_gateway = desk.gateway.clone();
+        async move {
+            let Reply::Trigger(fired) = request(&desk_gateway, Command::FireTrigger { id }).await
+            else {
+                panic!("not fired");
+            };
+            fired.last.unwrap().id
+        }
+    };
+
+    // Without ReadWorkspace on the project, nothing is read.
+    let path = desk.workspace.path().join("HEARTBEAT.md");
+    std::fs::write(&path, format!("- {}\n", nonce())).unwrap();
+    fire(&desk).await;
+    assert_eq!(refused(desk.ended(id).await), ErrorKind::PermissionDenied);
+    desk.staff(&[Capability::ReadWorkspace]).await;
+
+    // No checklist: refused. A blank one: quiet, and nothing is sent.
+    std::fs::remove_file(&path).unwrap();
+    fire(&desk).await;
+    assert_eq!(refused(desk.ended(id).await), ErrorKind::NotFound);
+    std::fs::write(&path, " \n").unwrap();
+    fire(&desk).await;
+    assert_eq!(
+        desk.ended(id).await.last.unwrap().outcome,
+        FiringOutcome::Quiet
+    );
+    // Blank as far as it was read, with more after: refused.
+    let limit = a206_runtime::instructions::MAX_FILE;
+    std::fs::write(&path, format!("{}- {}", " ".repeat(limit), nonce())).unwrap();
+    fire(&desk).await;
+    assert_eq!(refused(desk.ended(id).await), ErrorKind::InvalidRequest);
+    assert!(requests.try_recv().is_err(), "a model was asked");
+
+    // A checklist is sent with what to do; exactly HEARTBEAT_OK is quiet.
+    let item = nonce();
+    std::fs::write(&path, format!("- check {item}\n")).unwrap();
+    let firing = fire(&desk).await;
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    for part in [item.as_str(), schedule::HEARTBEAT_OK, &firing.to_string()] {
+        assert!(body.contains(part), "{body}");
+    }
+    opened
+        .respond(text_response(
+            api,
+            &format!(" {} \n", schedule::HEARTBEAT_OK),
+        ))
+        .await;
+    let ended = desk.ended(id).await.last.unwrap();
+    assert_eq!((ended.id, ended.outcome), (firing, FiringOutcome::Quiet));
+
+    // Anything else needs attention.
+    fire(&desk).await;
+    let alert = format!("{} {}", schedule::HEARTBEAT_OK, nonce());
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &alert))
+        .await;
+    assert_eq!(
+        desk.ended(id).await.last.unwrap().outcome,
+        FiringOutcome::Complete
+    );
+    // The staffing is read again when it fires.
+    desk.staff(&[]).await;
+    fire(&desk).await;
+    assert_eq!(refused(desk.ended(id).await), ErrorKind::PermissionDenied);
+}
+
+/// TRG-070, TRG-060: a heartbeat with an open-ticket action puts the
+/// checklist in the ticket's brief; an agent cannot add a heartbeat.
+#[tokio::test]
+async fn a_heartbeat_opens_a_ticket_with_its_checklist() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    desk.staff(&[Capability::ReadWorkspace]).await;
+    let item = nonce();
+    std::fs::write(
+        desk.workspace.path().join("HEARTBEAT.md"),
+        format!("- check {item}\n"),
+    )
+    .unwrap();
+    let brief = nonce();
+    let draft = TriggerDraft {
+        action: TriggerAction::OpenTicket {
+            template: a206_core::triggers::TicketTemplate {
+                kind: TicketKind::Task,
+                title: nonce(),
+                brief: brief.clone(),
+                acceptance: vec![],
+                priority: TicketPriority::Normal,
+                parent: None,
+                links: vec![],
+            },
+            coalesce: true,
+        },
+        ..desk.draft(heartbeat(), "")
+    };
+    // Its brief leaves room for the checklist.
+    let mut long = draft.clone();
+    let TriggerAction::OpenTicket { template, .. } = &mut long.action else {
+        unreachable!()
+    };
+    template.brief = "b".repeat(a206_core::tickets::MAX_BRIEF - 1024);
+    assert_eq!(kind(desk.add(long).await), Some(ErrorKind::InvalidRequest));
+    let Reply::Trigger(added) = desk.add(draft).await else {
+        panic!("heartbeat refused");
+    };
+    desk.fire(added.id).await;
+    let Some(FiringOutcome::Opened { ticket }) = desk.ended(added.id).await.last.map(|l| l.outcome)
+    else {
+        panic!("no ticket opened");
+    };
+    let Reply::Ticket(view) = request(&desk.gateway, Command::Ticket { id: ticket }).await else {
+        panic!("no ticket");
+    };
+    assert!(
+        view.ticket.brief.starts_with(&brief),
+        "{}",
+        view.ticket.brief
+    );
+    assert!(view.ticket.brief.contains(&item), "{}", view.ticket.brief);
+    assert!(
+        view.ticket.brief.contains("HEARTBEAT.md"),
+        "{}",
+        view.ticket.brief
+    );
 }

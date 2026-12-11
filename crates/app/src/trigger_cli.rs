@@ -25,9 +25,11 @@ pub enum TriggerCommand {
         #[arg(long)]
         project: Option<Uuid>,
     },
-    /// Add a trigger that opens a ticket for an agent on a clock, or when
-    /// a ticket of the project changes. Give exactly one of --at, --in,
-    /// --every, --cron or --on.
+    /// Add a trigger that opens a ticket for an agent, or messages one of
+    /// its conversations, on a clock or when a ticket of the project
+    /// changes. Give exactly one of --at, --in, --every, --cron or --on;
+    /// with a clock, --heartbeat or --check reads something first and acts
+    /// only on what it reports.
     Add(Box<TriggerArgs>),
     /// Replace a trigger's definition, naming the revision you read.
     Edit {
@@ -59,20 +61,33 @@ pub struct TriggerArgs {
     /// A short name for the trigger.
     #[arg(long)]
     name: String,
-    /// The title of each ticket it opens. Give this or --message.
+    /// The title of each ticket it opens. Give this or --conversation.
     #[arg(long, group = "what")]
     title: Option<String>,
-    /// Instead of opening tickets, send this message into --conversation,
-    /// one of the agent's conversations in the project, as if typed there.
-    #[arg(long, group = "what", requires = "conversation")]
-    message: Option<String>,
-    /// With --message: the conversation it goes to.
-    #[arg(long, requires = "message")]
+    /// Instead of opening tickets, send a message into this conversation,
+    /// one of the agent's in the project, as if typed there.
+    #[arg(long, group = "what")]
     conversation: Option<Uuid>,
-    /// With --message: also post each run's reply to this messenger
+    /// With --conversation: the message. A heartbeat or check sends what
+    /// it reports after it, and may leave it out.
+    #[arg(long, requires = "conversation")]
+    message: Option<String>,
+    /// With --conversation: also post each run's reply to this messenger
     /// destination (a webhook, or name/chat).
-    #[arg(long, requires = "message")]
+    #[arg(long, requires = "conversation")]
     deliver_to: Option<String>,
+    /// On its clock, read HEARTBEAT.md at the project root and act on its
+    /// checklist; an empty one fires quiet, as does a reply of exactly
+    /// HEARTBEAT_OK.
+    #[arg(long, conflicts_with_all = ["check", "on"])]
+    heartbeat: bool,
+    /// On its clock, ask an extension's trigger, as EXTENSION/TRIGGER (see
+    /// `extension list`), whether it fired, and act on its report.
+    #[arg(long, value_parser = crate::schedule_cli::trigger, conflicts_with = "on")]
+    check: Option<(String, String)>,
+    /// With --check: its arguments as TOML, e.g. --args 'url = "https://example.org/"'.
+    #[arg(long, requires = "check", default_value = "")]
+    args: String,
     #[arg(long, default_value = "")]
     brief: String,
     /// Open goal tickets, whose children carry the work.
@@ -174,15 +189,23 @@ fn party(text: String) -> Party {
 
 fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
     let source = if args.on.is_empty() {
-        TriggerSource::Clock {
-            schedule: crate::schedule_cli::schedule(
-                args.at,
-                args.after,
-                args.every,
-                args.anchor,
-                args.cron,
-                args.zone,
-            )?,
+        let schedule = crate::schedule_cli::schedule(
+            args.at,
+            args.after,
+            args.every,
+            args.anchor,
+            args.cron,
+            args.zone,
+        )?;
+        match args.check {
+            Some((extension, check)) => TriggerSource::ExtensionCheck {
+                schedule,
+                extension,
+                check,
+                args: crate::extension_cli::toml_args(&args.args)?,
+            },
+            None if args.heartbeat => TriggerSource::Heartbeat { schedule },
+            None => TriggerSource::Clock { schedule },
         }
     } else {
         TriggerSource::TicketEvent {
@@ -206,22 +229,22 @@ fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
         project: args.project,
         agent: args.agent,
         source,
-        action: match (args.message, args.conversation) {
-            (Some(text), Some(conversation)) => TriggerAction::SendMessage {
+        action: match args.conversation {
+            Some(conversation) => TriggerAction::SendMessage {
                 conversation,
-                text,
+                text: args.message.unwrap_or_default(),
                 deliver_to: args.deliver_to,
             },
-            _ => TriggerAction::OpenTicket {
+            None => TriggerAction::OpenTicket {
                 template: TicketTemplate {
                     kind: if args.goal {
                         TicketKind::Goal
                     } else {
                         TicketKind::Task
                     },
-                    title: args.title.ok_or_else(|| {
-                        anyhow::anyhow!("give --title, or --message with --conversation")
-                    })?,
+                    title: args
+                        .title
+                        .ok_or_else(|| anyhow::anyhow!("give --title, or --conversation"))?,
                     brief: args.brief,
                     acceptance: args.criterion,
                     priority: TicketPriority::from(args.priority),
@@ -505,6 +528,7 @@ mod tests {
             next: None,
             last: Some(firing(FiringOutcome::Refused(report))),
             opened: None,
+            cursor: None,
             revision: 1,
         };
         assert!(refusal(&trigger).is_err());
@@ -560,6 +584,77 @@ mod tests {
         .concat();
         assert!(Cli::try_parse_from(both).is_err());
         assert!(Cli::try_parse_from(base).is_err());
+    }
+
+    #[test]
+    fn a_heartbeat_or_check_reads_on_its_clock_and_may_send_no_text() {
+        use a206_core::extension::Value;
+        let project = Uuid::new_v4().to_string();
+        let conversation = Uuid::new_v4().to_string();
+        let (extension, name, url) = (
+            format!("e{}", Uuid::new_v4().simple()),
+            format!("t{}", Uuid::new_v4().simple()),
+            format!("https://example.org/{}", Uuid::new_v4()),
+        );
+        let base = [
+            "trigger",
+            "add",
+            &project,
+            "a",
+            "--name",
+            "n",
+            "--every",
+            "1h",
+            "--conversation",
+            &conversation,
+        ];
+        let parsed = |extra: &[&str]| {
+            let cli = Cli::try_parse_from([&base[..], extra].concat())?;
+            let TriggerCommand::Add(args) = cli.action else {
+                panic!("not an add");
+            };
+            Ok::<_, clap::Error>(draft(*args).unwrap())
+        };
+        let heartbeat = parsed(&["--heartbeat"]).unwrap();
+        assert!(matches!(heartbeat.source, TriggerSource::Heartbeat { .. }));
+        assert_eq!(
+            heartbeat.action,
+            TriggerAction::SendMessage {
+                conversation: conversation.parse().unwrap(),
+                text: String::new(),
+                deliver_to: None,
+            }
+        );
+        let named = format!("{extension}/{name}");
+        let args = format!("url = \"{url}\"");
+        let check = parsed(&["--check", &named, "--args", &args]).unwrap();
+        let TriggerSource::ExtensionCheck {
+            extension: e,
+            check: c,
+            args,
+            ..
+        } = check.source
+        else {
+            panic!("not an extension check");
+        };
+        assert_eq!((e, c), (extension, name));
+        assert_eq!(args.get("url"), Some(&Value::Str(url)));
+        // One source: a check is not also a heartbeat or a ticket event.
+        assert!(parsed(&["--heartbeat", "--check", &named]).is_err());
+        let on = Cli::try_parse_from([
+            "trigger",
+            "add",
+            &project,
+            "a",
+            "--name",
+            "n",
+            "--title",
+            "t",
+            "--on",
+            "opened",
+            "--heartbeat",
+        ]);
+        assert!(on.is_err());
     }
 
     #[test]
