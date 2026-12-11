@@ -36,24 +36,39 @@ pub(crate) fn count(snapshot: &Snapshot) -> usize {
 pub(crate) fn Inbox() -> Element {
     let state = use_context::<State>();
     let connected = (state.connected)();
-    let snapshot = state.data.read();
-    let waiting: Vec<Thread> = waiting(&snapshot).into_iter().cloned().collect();
-    let delegator = |thread: &Thread| {
-        thread
-            .parent
-            .and_then(|parent| snapshot.thread(parent))
-            .map(|t| t.title.clone())
-    };
+    // Select only waiting threads without message bodies so streamed replies
+    // elsewhere never re-render the Inbox.
+    let items = crate::use_snapshot(|snapshot| {
+        waiting(snapshot)
+            .into_iter()
+            .map(|thread| {
+                let parent = thread
+                    .parent
+                    .and_then(|parent| snapshot.thread(parent))
+                    .map(|t| t.title.clone());
+                (crate::without_messages(thread), parent)
+            })
+            .collect::<Vec<_>>()
+    });
+    let waiting = items.read();
     rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval and questions agents asked, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
         if !connected {
             // The cards would only fail; the last report may be stale too.
             Alert { tone: AlertTone::Warning, title: rsx! { "The gateway is not connected" }, "Approvals and questions can be answered once it reconnects." }
         } else if waiting.is_empty() {
-            EmptyState { title: rsx! { "Nothing is waiting on you" }, body: rsx! { "When an agent asks to run a tool or asks you a question, it appears here and in its conversation." } }
+            EmptyState {
+                title: rsx! { "Nothing is waiting on you" },
+                body: rsx! { "When an agent asks to run a tool or asks you a question, it appears here and in its conversation." },
+                actions: rsx! {
+                    Cluster {
+                        LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, href: Route::Conversations {}.to_string(), "Open conversations" }
+                        LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Running {}.to_string(), "View running" }
+                    }
+                },
+            }
         } else {
-            for thread in waiting {
+            for (thread, parent) in waiting.iter() {
                 { let id = thread.id;
-                  let parent = delegator(&thread);
                   rsx! { Card { key: "{id}", variant: CardVariant::Elevated,
                     CardHeader {
                         CardTitle { LinkButton { variant: ButtonVariant::Ghost, href: Route::Chat { id, split: None, message: None }.to_string(), "{thread.title}" } }
