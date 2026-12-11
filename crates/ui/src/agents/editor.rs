@@ -190,13 +190,38 @@ pub(crate) fn AgentDialog(
     let digest = use_hook(|| initial.as_ref().map(|agent| agent.digest.clone()));
     let kept = use_hook(|| start.clone());
     let mut id = use_signal(|| start.id.clone());
+    let mut id_edited = use_signal(|| !creating);
     let mut name = use_signal(|| start.name.clone());
     let mut avatar = use_signal(|| start.avatar.clone().unwrap_or_default());
     let mut role = use_signal(|| start.role.clone());
     let mut personality = use_signal(|| start.personality.clone().unwrap_or_default());
     let mut instructions = use_signal(|| start.instructions.clone());
     let mut function = use_signal(|| start.function);
-    let mut model = use_signal(|| start.model.clone());
+    let state = use_context::<crate::State>();
+    let models = crate::use_snapshot(model_choices);
+    let initial_model = if creating {
+        let data = state.data.peek();
+        let default_agent_model = data.settings.default_model.as_ref().and_then(|key| {
+            let label = data
+                .settings
+                .providers
+                .iter()
+                .find(|p| p.id == key.provider)?
+                .label
+                .clone();
+            Some(AgentModel {
+                model: key.model.clone(),
+                connection: Some(label),
+            })
+        });
+        let choices = models.peek();
+        default_agent_model
+            .filter(|m| choices.iter().any(|(c, _)| c == m))
+            .or_else(|| (choices.len() == 1).then(|| choices[0].0.clone()))
+    } else {
+        start.model.clone()
+    };
+    let mut model = use_signal(|| initial_model);
     let mut own = use_signal(|| start.capabilities.clone());
     let mut routes = use_signal(|| start.routes.clone());
     let mut reviewers = use_signal(|| start.reviewers.clone());
@@ -206,8 +231,6 @@ pub(crate) fn AgentDialog(
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let others = super::use_agents();
-    let state = use_context::<crate::State>();
-    let models = crate::use_snapshot(model_choices);
 
     let fields = Fields {
         id: id(),
@@ -312,11 +335,11 @@ pub(crate) fn AgentDialog(
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(previous), "Back" }
             }
             if let Some(next) = shown.next() {
-                Button { variant: if creating { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                Button { variant: if creating && !complete { ButtonVariant::Primary } else { ButtonVariant::Secondary },
                     availability: Availability::enabled_when(problem.is_none()),
                     onclick: move |_| at.set(next), "Next" }
             }
-            if !creating || shown.next().is_none() {
+            if !creating || shown.next().is_none() || complete {
                 Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(complete && !busy()), onclick: save,
                     if busy() { "Saving…" } else if creating { "Create agent" } else { "Save agent" } }
             }
@@ -334,14 +357,22 @@ pub(crate) fn AgentDialog(
             }
             match shown {
                 Part::Who => rsx! {
+                    Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value: String| {
+                        if creating && !*id_edited.peek() {
+                            id.set(slugify_agent_id(&value));
+                        }
+                        name.set(value);
+                    }, placeholder: "What you call it" } }
                     if creating {
-                        Field { label: rsx! { "ID" }, hint: rsx! { "Its file name: lowercase letters, digits, - and _. It cannot be changed later." },
-                            Input { value: ReadSignal::from(id), oninput: move |value| id.set(value), placeholder: "release-manager" }
+                        Field { label: rsx! { "ID" }, hint: rsx! { "Auto-filled from name. Lowercase letters, digits, - and _. Cannot be changed later." },
+                            Input { value: ReadSignal::from(id), oninput: move |value| {
+                                id_edited.set(true);
+                                id.set(value);
+                            }, placeholder: "release-manager" }
                         }
                     } else {
                         Field { label: rsx! { "ID" }, code { "{kept.id}" } }
                     }
-                    Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value| name.set(value), placeholder: "What you call it" } }
                     Field { label: rsx! { "Avatar" }, hint: rsx! { "An emoji or a short glyph shown beside its name. Leave empty for its initials." },
                         Input { value: ReadSignal::from(avatar), oninput: move |value| avatar.set(value) }
                     }
@@ -452,6 +483,24 @@ fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> V
         }
     }
     options
+}
+
+fn slugify_agent_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !slug.is_empty() && !prev_dash {
+            slug.push(if ch == '_' { '_' } else { '-' });
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with(['-', '_']) {
+        slug.pop();
+    }
+    slug
 }
 
 #[cfg(test)]
@@ -642,6 +691,16 @@ mod typing_tests {
     #[test]
     fn fast_typing_in_the_middle_of_the_name_keeps_every_key_and_the_caret() {
         types_into(Part::Who, "Rae Lindqvist", 3, "-Ann");
+    }
+
+    #[test]
+    fn slugify_agent_id_produces_valid_file_identifiers() {
+        assert_eq!(
+            super::slugify_agent_id("Release Manager"),
+            "release-manager"
+        );
+        assert_eq!(super::slugify_agent_id("  QA_Bot 2! "), "qa_bot-2");
+        assert_eq!(super::slugify_agent_id("---"), "");
     }
 
     #[test]

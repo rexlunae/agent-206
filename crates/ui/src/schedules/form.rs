@@ -90,7 +90,7 @@ pub(super) struct When {
 impl When {
     pub(super) fn use_when() -> Self {
         Self {
-            kind: use_signal(|| Kind::Once),
+            kind: use_signal(|| Kind::Daily),
             date: use_signal(String::new),
             time: use_signal(String::new),
             every: use_signal(|| "1".to_owned()),
@@ -137,7 +137,11 @@ impl When {
 pub(super) fn AddJob(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
-    let mut thread = use_signal(|| None::<String>);
+    let default_thread = {
+        let data = state.data.peek();
+        (data.threads.len() == 1).then(|| data.threads[0].id.to_string())
+    };
+    let mut thread = use_signal(|| default_thread);
     let text = use_signal(String::new);
     let sends = use_signal(|| Sends::Message);
     let inputs = use_signal(std::collections::BTreeMap::<String, String>::new);

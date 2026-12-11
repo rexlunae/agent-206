@@ -80,13 +80,16 @@ pub(crate) fn AgentsCard() -> Element {
             .collect::<Vec<_>>()
     });
     let listed = agents.value.read().clone();
+    let empty_agents = listed
+        .as_ref()
+        .is_some_and(|l| l.agents.is_empty() && l.problems.is_empty());
     rsx! {
         crate::forms::PageSection { title: "Agents",
             note: "Named workers with a role, a personality and a function. An agent works only on the projects it is staffed on, with the access you give it there.",
-            actions: rsx! {
+            actions: (!empty_agents).then(|| rsx! {
                 Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", aria_label: "New agent", onclick: move |_| creating.set(true),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "New agent" }
-            },
+            }),
             if let Some(report) = (agents.failure)() {
                 ErrorNotice { report, title: "Agents unavailable".to_string() }
                 Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| agents.reload(), "Try again" } }
@@ -99,6 +102,10 @@ pub(crate) fn AgentsCard() -> Element {
                         icon: rsx! { Icon { name: IconName::User } },
                         title: rsx! { "No agents yet" },
                         body: rsx! { "Create an agent, then staff it on a project so it can take tickets and conversations there." },
+                        actions: rsx! {
+                            Button { variant: ButtonVariant::Primary, size: ButtonSize::Sm, aria_haspopup: "dialog", aria_label: "New agent", onclick: move |_| creating.set(true),
+                                Icon { name: IconName::Plus, size: IconSize::Sm } "New agent" }
+                        },
                     }
                 },
                 Some(listed) => rsx! {

@@ -385,6 +385,7 @@ fn InstanceWorkspace(
     onedit: EventHandler<JoshuaInstanceConfig>,
 ) -> Element {
     let overlays = crate::overlays::Overlays::listener();
+    let state = use_context::<State>();
     let navigator = use_navigator();
     let id = instance.config.id;
     let config = instance.config.clone();
@@ -476,6 +477,19 @@ fn InstanceWorkspace(
                             },
                             "Edit"
                         }
+                        if running && instance.provider_id.is_some() {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                onclick: move |_| {
+                                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: a206_core::Mode::Chat });
+                                    if let Some(overlays) = overlays {
+                                        overlays.close_all();
+                                    }
+                                    navigator.push(Route::Workspace {});
+                                },
+                                Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat"
+                            }
+                        }
                         if instance.provider_id.is_some() {
                             Button {
                                 id: "joshua-discover-models",
@@ -503,6 +517,30 @@ fn InstanceWorkspace(
             if external {
                 Text { tag: HtmlTag::P, tone: TextTone::Muted, role: "status",
                     "An externally-started Joshua server is answering on this port. Agent 206 will not stop or update it."
+                }
+            } else if !running && !starting && instance.installed_version.is_none() && !instance.deploy_running {
+                Alert {
+                    tone: AlertTone::Info,
+                    title: rsx! { "Joshua binary not detected yet" },
+                    p { "Install Joshua on this host first, or click Refresh if it is already installed." }
+                    Cluster {
+                        Button {
+                            size: ButtonSize::Sm,
+                            variant: ButtonVariant::Primary,
+                            availability: Availability::enabled_when(!busy()),
+                            onclick: move |_| {
+                                active_tab.set("deploy".to_owned());
+                                run_cmd(Command::InstallJoshua { id, update: true });
+                            },
+                            "Install Joshua"
+                        }
+                        Button {
+                            size: ButtonSize::Sm,
+                            variant: ButtonVariant::Ghost,
+                            onclick: move |_| active_tab.set("deploy".to_owned()),
+                            "Open Deploy & Config"
+                        }
+                    }
                 }
             }
 
@@ -1015,35 +1053,28 @@ fn DeployTab(
                     }
                 }
                 CardBody {
-                    Stack { gap: StackGap::S1,
-                        Text { tag: HtmlTag::P, "Host: {instance.config.host.summary()}" }
-                        Text { tag: HtmlTag::P, "Local API port: {instance.config.local_port}" }
-                        Text { tag: HtmlTag::P, "Models directory: {instance.config.models_dir}" }
-                        {
-                            let provider_mode = if instance.config.auto_register_provider {
-                                "Enabled"
-                            } else {
-                                "Disabled"
-                            };
-                            rsx! { Text { tag: HtmlTag::P, "Auto-register chat provider: {provider_mode}" } }
+                    DescriptionList {
+                        DescriptionItem { term: rsx! { "Host" }, "{instance.config.host.summary()}" }
+                        DescriptionItem { term: rsx! { "Local API port" }, "{instance.config.local_port}" }
+                        DescriptionItem { term: rsx! { "Models directory" }, "{instance.config.models_dir}" }
+                        DescriptionItem {
+                            term: rsx! { "Auto-register chat provider" },
+                            if instance.config.auto_register_provider { "Enabled" } else { "Disabled" }
                         }
                         if let Some(ref cred) = instance.config.credential {
-                            Text { tag: HtmlTag::P, "API token (vault credential): {cred}" }
+                            DescriptionItem { term: rsx! { "API token (vault credential)" }, "{cred}" }
                         }
                         if let Some(ref device) = instance.config.options.device {
-                            Text { tag: HtmlTag::P, "Device: {device}" }
+                            DescriptionItem { term: rsx! { "Device" }, "{device}" }
                         }
                         if let Some(n_ctx) = instance.config.options.n_ctx {
-                            Text { tag: HtmlTag::P, "Context window (--n-ctx): {n_ctx}" }
+                            DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{n_ctx}" }
                         }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
-                            Text { tag: HtmlTag::P, "Tool-call parser: {parser}" }
+                            DescriptionItem { term: rsx! { "Tool-call parser" }, "{parser}" }
                         }
                         if !instance.config.options.workers.is_empty() {
-                            {
-                                let workers_joined = instance.config.options.workers.join(", ");
-                                rsx! { Text { tag: HtmlTag::P, "Workers: {workers_joined}" } }
-                            }
+                            DescriptionItem { term: rsx! { "Workers" }, "{instance.config.options.workers.join(\", \")}" }
                         }
                     }
                 }

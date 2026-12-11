@@ -104,8 +104,12 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
     // The dialog closes once the gateway has taken the connection; one it
     // refuses is shown here, with the fields as they were.
     let saving = Saving::use_new();
+    let mut created_id = use_signal(|| None::<Uuid>);
     use_effect(move || {
         if saving.saved() {
+            if let Some(provider) = created_id.take() {
+                dispatch(state, Command::RefreshCatalog { provider });
+            }
             onclose.call(());
         }
     });
@@ -115,8 +119,10 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
         footer: rsx! {
             Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!(adding || sending)), onclick: move |_| if !saving.sending() && adding_key.peek().is_none() { onclose.call(()); }, "Cancel" }
             Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(!(adding || sending || label().trim().is_empty() || endpoint().trim().is_empty())), onclick: move |_| {
+                let id = Uuid::new_v4();
+                created_id.set(Some(id));
                 state.save_settings_for(saving, |settings| {
-                    settings.providers.push(ProviderConfig { id: Uuid::new_v4(), label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
+                    settings.providers.push(ProviderConfig { id, label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
                 });
             }, if sending { "Saving…" } else { "Save connection" } }
         },
@@ -170,9 +176,12 @@ fn use_snapshot_presets() -> Memo<Vec<a206_core::ProviderPreset>> {
 #[component]
 fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Element {
     let state = use_context::<State>();
+    let overlays = crate::overlays::Overlays::listener();
+    let navigator = use_navigator();
     let provider_id = provider.id;
     let snapshot = state.data.read();
     let catalog = snapshot.catalog(provider_id).cloned();
+    let has_models = catalog.as_ref().is_some_and(|c| !c.models.is_empty());
     rsx! { Card {
         CardHeader { CardHeading { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } } }
         CardBody {
@@ -195,6 +204,15 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
             }
         }
         CardFooter {
+            if has_models {
+                Button { variant: ButtonVariant::Primary, onclick: move |_| {
+                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: a206_core::Mode::Chat });
+                    if let Some(overlays) = overlays {
+                        overlays.close_all();
+                    }
+                    navigator.push(crate::route::Route::Workspace {});
+                }, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat" }
+            }
             Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::RefreshCatalog { provider: provider_id }), Icon { name: IconName::Refresh, size: IconSize::Sm } "Refresh models" }
             Button { variant: ButtonVariant::Ghost, onclick: move |_| state.save_settings(|settings| settings.providers.retain(|p| p.id != provider_id)), Icon { name: IconName::Trash, size: IconSize::Sm } "Remove connection" }
