@@ -225,16 +225,16 @@ fn cursor(text: &str) -> Result<(u64, Id), ErrorReport> {
             .map_err(|e| fail(ScheduleToolError::CursorId(e)))?,
     ))
 }
-fn allow(args: &Map<String, Value>, known: &[&str]) -> Result<(), ErrorReport> {
+pub(crate) fn allow(args: &Map<String, Value>, known: &[&str]) -> Result<(), ErrorReport> {
     match args.keys().find(|key| !known.contains(&key.as_str())) {
         Some(key) => Err(fail(ScheduleToolError::Unknown(key.clone()))),
         None => Ok(()),
     }
 }
-fn optional<'a>(args: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub(crate) fn optional<'a>(args: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     args.get(name).filter(|value| !value.is_null())
 }
-fn text(args: &Map<String, Value>, name: &'static str) -> Result<String, ErrorReport> {
+pub(crate) fn text(args: &Map<String, Value>, name: &'static str) -> Result<String, ErrorReport> {
     optional(args, name)
         .ok_or_else(|| fail(ScheduleToolError::Missing(name)))?
         .as_str()
@@ -243,7 +243,7 @@ fn text(args: &Map<String, Value>, name: &'static str) -> Result<String, ErrorRe
 }
 
 /// The one schedule the arguments describe. The gateway validates its range.
-fn schedule(args: &Map<String, Value>) -> Result<Schedule, ErrorReport> {
+pub(crate) fn schedule(args: &Map<String, Value>) -> Result<Schedule, ErrorReport> {
     let at = optional(args, "at");
     let every = optional(args, "every_seconds");
     let cron = optional(args, "cron");
@@ -291,7 +291,7 @@ fn schedule(args: &Map<String, Value>) -> Result<Schedule, ErrorReport> {
 
 /// A job as the model sees it, with times in RFC 3339.
 /// The start of `text`, at most `bytes` long and cut at a character boundary.
-fn preview(text: &str, bytes: usize) -> &str {
+pub(crate) fn preview(text: &str, bytes: usize) -> &str {
     let end = (0..=bytes.min(text.len()))
         .rev()
         .find(|end| text.is_char_boundary(*end))

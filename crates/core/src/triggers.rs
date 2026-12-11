@@ -12,6 +12,8 @@ use std::collections::BTreeSet;
 
 /// Most triggers one gateway keeps (TRG-003).
 pub const MAX_TRIGGERS: usize = 256;
+/// Triggers an agent may hold that it added itself (TRG-061).
+pub const MAX_AGENT_TRIGGERS: usize = 16;
 /// Most firings of one trigger the gateway keeps in its history (TRG-090).
 pub const MAX_FIRINGS: usize = 50;
 /// How every comment a coalescing trigger adds to its open ticket begins
