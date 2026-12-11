@@ -184,7 +184,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TRG-082 | Partial | A send-message trigger's message names the trigger and the firing ID (`triggers::trigger_message`); heartbeat and extension-check jobs name the run; plain job messages do not |
 | TRG-083 | Conforms | Job delivery ([schedules.md](../schedules.md#posting-replies-to-a-messenger)); a send-message trigger's `deliver_to` posts its run's reply the same way, recording `Posting`, then `Sent` or `Failed` on the firing, and `Unrecorded` after a restart |
 | TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart. 50 firings per trigger in `trigger_firings`, written with the trigger and any ticket it changed; open-ticket firings end within their transaction, and a send-message firing, or a heartbeat or extension check still reading, still running, or posting, when the gateway stops ends `Unrecorded` when it starts again |
-| TRG-092 | Partial | Commands `Triggers` (paged to fit one reply), `AddTrigger`, `EditTrigger` (by revision), `SetTriggerEnabled`, `FireTrigger`, `RemoveTrigger`, `TriggerFirings`, and the `agent206 trigger` CLI over them; no Triggers page yet (jobs keep the Schedules page and `schedule` command) |
+| TRG-092 | Partial | Commands `Triggers` (paged to fit one reply), `AddTrigger`, `EditTrigger` (by revision), `SetTriggerEnabled`, `FireTrigger`, `RemoveTrigger`, `TriggerFirings`, and the `agent206 trigger` CLI over them; the Schedules page's Triggers tab lists triggers with their latest firing and history and adds, pauses, resumes, fires and removes them, but does not edit one yet |
 | TRG-100 | Conflicts | Migration not written; jobs are the live model |
 
 ## Runs

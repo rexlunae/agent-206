@@ -290,7 +290,7 @@ fn render(path: &str, page: Page, details: Details) -> String {
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
-    let asks_gateway = ["/agents", "/work"]
+    let asks_gateway = ["/agents", "/work", "/schedules"]
         .iter()
         .any(|page| path.starts_with(page));
     if asks_gateway {

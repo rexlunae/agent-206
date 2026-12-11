@@ -1074,9 +1074,9 @@ pub(crate) mod tests {
             ),
             (
                 Route::Schedules {},
-                "Schedule a message",
-                ">Schedule a message</h2>",
-                &["How the message repeats"][..],
+                "Add a trigger",
+                ">Add a trigger</h2>",
+                &["What makes the trigger fire", "How it repeats"][..],
             ),
         ] {
             let mut app = Live::app(&page.to_string(), set_up());

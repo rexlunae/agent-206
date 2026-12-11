@@ -31,7 +31,7 @@ fn job(thread: Uuid) -> Job {
 }
 
 fn render(snapshot: Snapshot) -> String {
-    crate::route::tests::render_page(snapshot, || rsx! { Schedules {} })
+    crate::route::tests::render_page(snapshot, || rsx! { ScheduledMessages {} })
 }
 
 #[test]
@@ -459,4 +459,389 @@ fn trigger_checks_show_their_extension_arguments_and_whether_they_fired() {
         gone.contains(&watcher.id) && gone.contains("not installed"),
         "{gone}"
     );
+}
+
+mod trigger_tests {
+    use super::super::{
+        trigger_form::{Answers, Does, Fires, Incomplete, draft, fire_choices, still_offered},
+        triggers::{describe_source, ran_out},
+    };
+    use super::*;
+    use crate::route::tests::Live;
+    use a206_core::{
+        Command, Reply,
+        extension::TriggerSpec,
+        tickets::{TicketKind, TicketPriority},
+        triggers::{
+            Firing, FiringOutcome, TicketChangeKind, TicketTemplate, Trigger, TriggerAction,
+            TriggerAuthor, TriggerCursor, TriggerPage, TriggerSource,
+        },
+    };
+
+    fn unique(what: &str) -> String {
+        format!("{what}-{}", Uuid::new_v4().simple())
+    }
+
+    fn hourly() -> Schedule {
+        Schedule::Every {
+            seconds: 3_600 * (1 + arbitrary(48)),
+            anchor: None,
+        }
+    }
+
+    fn trigger(project: Uuid, source: TriggerSource, action: TriggerAction) -> Trigger {
+        let created = 86_400 + arbitrary(4_000_000_000);
+        Trigger {
+            id: Uuid::new_v4(),
+            name: unique("trigger"),
+            project,
+            agent: "rae".into(),
+            source,
+            action,
+            enabled: true,
+            author: TriggerAuthor::User,
+            created,
+            next: Some(created + 3_600),
+            last: None,
+            opened: None,
+            cursor: None,
+            revision: 1,
+        }
+    }
+
+    fn ticket_action(title: &str) -> TriggerAction {
+        TriggerAction::OpenTicket {
+            template: TicketTemplate {
+                kind: TicketKind::Task,
+                title: title.to_owned(),
+                brief: String::new(),
+                acceptance: vec![],
+                priority: TicketPriority::Normal,
+                parent: None,
+                links: vec![],
+            },
+            coalesce: true,
+        }
+    }
+
+    /// The Schedules page as the gateway lists `pages` of triggers, each page
+    /// after the one before.
+    fn page_with(snapshot: Snapshot, pages: Vec<Vec<Trigger>>) -> Live {
+        let cursors: Vec<Option<TriggerCursor>> = std::iter::once(None)
+            .chain(pages.iter().map(|page| {
+                page.last().map(|t| TriggerCursor {
+                    created: t.created,
+                    id: t.id,
+                })
+            }))
+            .collect();
+        let mut app = Live::app_answering("/schedules", snapshot, move |command| {
+            let Command::Triggers {
+                project: None,
+                after,
+            } = command
+            else {
+                return None;
+            };
+            let n = cursors.iter().position(|cursor| cursor == after)?;
+            let triggers = pages.get(n)?.clone();
+            let next = cursors
+                .get(n + 1)
+                .copied()
+                .flatten()
+                .filter(|_| n + 1 < pages.len());
+            Some(Reply::Triggers(TriggerPage { triggers, next }))
+        });
+        app.work();
+        app
+    }
+
+    #[test]
+    fn triggers_show_what_fires_them_what_they_do_and_how_they_went() {
+        let (mut snapshot, project) = crate::agents::tests::staffed();
+        let mut conversation = Thread::new(unique("conversation"), Mode::Code);
+        conversation.project = Some(project);
+        snapshot.threads.push(conversation.clone());
+        let refusal = unique("no-checklist");
+        let opens = unique("ticket");
+        let mut heartbeat = trigger(
+            project,
+            TriggerSource::Heartbeat { schedule: hourly() },
+            ticket_action(&opens),
+        );
+        heartbeat.last = Some(Firing {
+            id: Uuid::new_v4(),
+            at: heartbeat.created,
+            due: None,
+            by_hand: true,
+            chain: vec![],
+            outcome: FiringOutcome::Refused(ErrorReport::new(ErrorKind::NotFound, refusal.clone())),
+            ended: Some(heartbeat.created),
+            delivery: None,
+        });
+        let text = unique("message");
+        let mut check = trigger(
+            project,
+            TriggerSource::ExtensionCheck {
+                schedule: hourly(),
+                extension: unique("extension"),
+                check: unique("check"),
+                args: Default::default(),
+            },
+            TriggerAction::SendMessage {
+                conversation: conversation.id,
+                text: text.clone(),
+                deliver_to: None,
+            },
+        );
+        check.enabled = false;
+        check.next = None;
+        let mut watcher = trigger(
+            project,
+            TriggerSource::TicketEvent {
+                on: [TicketChangeKind::Closed].into(),
+                filter: Default::default(),
+            },
+            ticket_action(&unique("ticket")),
+        );
+        watcher.next = None;
+        watcher.author = TriggerAuthor::Agent("rae".into());
+        // Listed over two pages; both show.
+        let app = page_with(
+            snapshot,
+            vec![
+                vec![heartbeat.clone(), check.clone()],
+                vec![watcher.clone()],
+            ],
+        );
+        let html = app.html();
+        for trigger in [&heartbeat, &check, &watcher] {
+            assert!(html.contains(&trigger.name), "{html}");
+        }
+        assert!(html.contains("after reading HEARTBEAT.md"), "{html}");
+        assert!(html.contains(&opens), "{html}");
+        assert!(
+            html.contains("Refused") && html.contains(&refusal),
+            "{html}"
+        );
+        assert!(
+            html.contains(&format!("/conversations/{}", conversation.id)) && html.contains(&text),
+            "{html}"
+        );
+        assert!(html.contains("When a ticket is closed"), "{html}");
+        assert!(html.contains("Waiting for a ticket change."), "{html}");
+        assert!(html.contains("Added by rae, with your approval"), "{html}");
+        assert!(
+            html.contains(">Resume<") && html.contains(">Fire now<"),
+            "{html}"
+        );
+        // Paused ones come last.
+        assert!(html.find(&check.name) > html.find(&watcher.name), "{html}");
+    }
+
+    #[test]
+    fn no_triggers_says_so_and_offers_the_form() {
+        let (snapshot, _) = crate::agents::tests::staffed();
+        let mut app = page_with(snapshot, vec![vec![]]);
+        let html = app.html();
+        assert!(html.contains("No triggers"), "{html}");
+        // The form opens in a dialog, offering the staffed agent's project.
+        app.click("fc-btn--primary fc-btn--sm");
+        app.work();
+        let html = app.html();
+        for part in [
+            "Add a trigger",
+            "What makes the trigger fire",
+            "Shipyard",
+            "Give it a name.",
+        ] {
+            assert!(html.contains(part), "{part} in {html}");
+        }
+    }
+
+    fn answers(project: Uuid) -> Answers {
+        Answers {
+            name: unique("name"),
+            project: Some(project),
+            agent: Some("rae".into()),
+            fires: Fires::Clock,
+            inputs: Default::default(),
+            changes: vec![],
+            does: Does::OpenTicket,
+            title: unique("title"),
+            brief: unique("brief"),
+            priority: TicketPriority::High,
+            coalesce: false,
+            conversation: None,
+            text: String::new(),
+            deliver_to: None,
+        }
+    }
+
+    #[test]
+    fn a_spent_one_time_trigger_is_done_and_not_offered_to_resume() {
+        let project = Uuid::new_v4();
+        let at = 1_000 + arbitrary(1_000_000);
+        let mut once = trigger(
+            project,
+            TriggerSource::Clock {
+                schedule: Schedule::At { at },
+            },
+            ticket_action(&unique("title")),
+        );
+        let fired = |due: Option<u64>| Firing {
+            id: Uuid::new_v4(),
+            at,
+            due,
+            by_hand: due.is_none(),
+            outcome: FiringOutcome::Opened {
+                ticket: Uuid::new_v4(),
+            },
+            ended: Some(at),
+            delivery: None,
+            chain: vec![],
+        };
+        // Paused before the gateway fired it at its time: it can be resumed,
+        // whatever this machine's clock says; the gateway decides.
+        once.enabled = false;
+        once.last = None;
+        assert!(!ran_out(&once));
+        once.last = Some(fired(None));
+        assert!(!ran_out(&once));
+        // Fired at its one time and paused by the gateway: done.
+        once.last = Some(fired(Some(at)));
+        assert!(ran_out(&once));
+        once.enabled = true;
+        assert!(!ran_out(&once));
+        // A repeating schedule always has a next time.
+        once.enabled = false;
+        once.source = TriggerSource::Clock { schedule: hourly() };
+        assert!(!ran_out(&once));
+    }
+
+    #[test]
+    fn a_conversation_chosen_for_another_agent_is_no_choice() {
+        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let offered = vec![SelectChoice::new(mine.to_string(), unique("title"))];
+        assert_eq!(still_offered(Some(mine), &offered), Some(mine));
+        assert_eq!(still_offered(Some(theirs), &offered), None);
+        assert_eq!(still_offered(None, &offered), None);
+    }
+
+    #[test]
+    fn the_trigger_form_builds_exactly_the_draft_it_shows() {
+        let project = Uuid::new_v4();
+        let schedule = hourly();
+        let made = draft(answers(project), Some(Ok(schedule.clone()))).unwrap();
+        assert_eq!(
+            made.source,
+            TriggerSource::Clock {
+                schedule: schedule.clone()
+            }
+        );
+        let TriggerAction::OpenTicket { template, coalesce } = made.action else {
+            panic!("not a ticket");
+        };
+        assert_eq!(template.priority, TicketPriority::High);
+        assert!(!coalesce);
+        // What is missing is said, one thing at a time.
+        let missing = |change: &dyn Fn(&mut Answers)| {
+            let mut answers = answers(project);
+            change(&mut answers);
+            draft(answers, Some(Ok(schedule.clone()))).unwrap_err()
+        };
+        assert_eq!(missing(&|a| a.name = " ".into()), Incomplete::Name);
+        assert_eq!(missing(&|a| a.agent = None), Incomplete::Target);
+        assert_eq!(missing(&|a| a.title = String::new()), Incomplete::Title);
+        assert!(matches!(
+            draft(answers(project), None),
+            Err(Incomplete::Schedule(_))
+        ));
+        assert_eq!(
+            missing(&|a| a.fires = Fires::TicketChange),
+            Incomplete::Changes
+        );
+        // A ticket change needs no schedule.
+        let mut changes = answers(project);
+        changes.fires = Fires::TicketChange;
+        changes.changes = vec![TicketChangeKind::Commented];
+        assert!(matches!(
+            draft(changes, None).unwrap().source,
+            TriggerSource::TicketEvent { .. }
+        ));
+        // A message needs text, unless a check reports something to send.
+        let conversation = Uuid::new_v4();
+        let message = |a: &mut Answers| {
+            a.does = Does::Message;
+            a.conversation = Some(conversation);
+        };
+        assert_eq!(missing(&message), Incomplete::Text);
+        assert_eq!(
+            missing(&|a| {
+                message(a);
+                a.conversation = None;
+            }),
+            Incomplete::Conversation
+        );
+        let mut heartbeat = answers(project);
+        message(&mut heartbeat);
+        heartbeat.fires = Fires::Heartbeat;
+        let made = draft(heartbeat, Some(Ok(schedule.clone()))).unwrap();
+        assert_eq!(made.source, TriggerSource::Heartbeat { schedule });
+        assert_eq!(
+            made.action,
+            TriggerAction::SendMessage {
+                conversation,
+                text: String::new(),
+                deliver_to: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_extension_check_is_offered_by_its_extension_and_named_by_it() {
+        let (id, name, check) = (unique("ext"), unique("Name"), unique("check"));
+        let spec = TriggerSpec {
+            name: check.clone(),
+            description: unique("description"),
+            params: vec![],
+            capabilities: Default::default(),
+        };
+        let mut plugin = PluginSummary {
+            id: id.clone(),
+            name: name.clone(),
+            description: unique("description"),
+            capabilities: Default::default(),
+            enabled: true,
+            version: String::new(),
+            granted: Default::default(),
+            tools: vec![],
+            panels: vec![],
+            triggers: vec![spec],
+            hosts: vec![],
+            source: Default::default(),
+        };
+        let offered = fire_choices(std::slice::from_ref(&plugin));
+        assert!(
+            offered.iter().any(
+                |(fires, label)| matches!(fires, Fires::Check { extension, .. } if *extension == id)
+                    && label.contains(&name)
+            ),
+            "{offered:?}"
+        );
+        let source = TriggerSource::ExtensionCheck {
+            schedule: hourly(),
+            extension: id.clone(),
+            check: check.clone(),
+            args: Default::default(),
+        };
+        let said = describe_source(&source, std::slice::from_ref(&plugin));
+        assert!(said.contains(&name) && said.contains(&check), "{said}");
+        plugin.enabled = false;
+        assert!(
+            !fire_choices(&[plugin])
+                .iter()
+                .any(|(fires, _)| matches!(fires, Fires::Check { .. }))
+        );
+    }
 }

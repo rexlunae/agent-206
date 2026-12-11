@@ -352,7 +352,66 @@ pub(crate) mod tests {
                     ],
                 }))
             }
+            Command::Triggers {
+                project: None,
+                after: None,
+            } => Some(Reply::Triggers(a206_core::triggers::TriggerPage {
+                triggers: vec![morning_check(project)],
+                next: None,
+            })),
             _ => None,
+        }
+    }
+
+    /// Rae's morning heartbeat, whose latest firing was refused.
+    fn morning_check(project: Uuid) -> a206_core::triggers::Trigger {
+        use a206_core::triggers::{
+            Firing, FiringOutcome, TicketTemplate, Trigger, TriggerAction, TriggerSource,
+        };
+        let created = crate::catalogs::now().saturating_sub(86_400);
+        Trigger {
+            id: Uuid::from_u128(0x7419),
+            name: "Morning checklist".into(),
+            project,
+            agent: "rae".into(),
+            source: TriggerSource::Heartbeat {
+                schedule: a206_core::Schedule::Cron {
+                    expression: "0 9 * * 1-5".into(),
+                    zone: Some("Europe/Stockholm".into()),
+                },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: "Work through the morning checklist".into(),
+                    brief: String::new(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+            enabled: true,
+            author: Default::default(),
+            created,
+            next: Some(created + 2 * 86_400),
+            last: Some(Firing {
+                id: Uuid::from_u128(0x7420),
+                at: created + 3_600,
+                due: None,
+                by_hand: false,
+                chain: vec![],
+                outcome: FiringOutcome::Refused(a206_core::ErrorReport::new(
+                    a206_core::ErrorKind::NotFound,
+                    "the project has no HEARTBEAT.md",
+                )),
+                ended: Some(created + 3_600),
+                delivery: None,
+            }),
+            opened: None,
+            cursor: None,
+            revision: 1,
         }
     }
 
