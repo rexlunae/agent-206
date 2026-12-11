@@ -29,6 +29,7 @@ mod staffing_cli;
 mod teams_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod tickets_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod trigger_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod vault_cli;
