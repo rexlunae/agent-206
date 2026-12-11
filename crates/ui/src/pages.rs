@@ -195,9 +195,30 @@ fn Glance(
 }
 #[component]
 pub(crate) fn Projects() -> Element {
-    let projects = crate::use_snapshot(|snapshot| snapshot.projects.clone());
     let mut adding = use_signal(|| false);
-    let empty = projects.read().is_empty();
+    let project_cards = crate::use_snapshot(|snapshot| {
+        snapshot
+            .projects
+            .iter()
+            .map(|project| {
+                let staffed = snapshot
+                    .staffing
+                    .iter()
+                    .filter(|s| s.project == project.id)
+                    .count();
+                let running = snapshot
+                    .thread(project.manager)
+                    .is_some_and(|t| t.state == a206_core::RunState::Running);
+                let threads = snapshot
+                    .threads
+                    .iter()
+                    .filter(|t| t.project == Some(project.id))
+                    .count();
+                (project.clone(), staffed, threads, running)
+            })
+            .collect::<Vec<_>>()
+    });
+    let empty = project_cards.read().is_empty();
     rsx! { PageFrame { icon: IconName::Folder, title: "Projects", description: "Each project has a workspace directory, a coordinator conversation, a work board and memory.",
         actions: (!empty).then(|| rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
             Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } }),
@@ -207,15 +228,42 @@ pub(crate) fn Projects() -> Element {
                 actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } } }
         }
-        GridAuto { for project in projects.read().iter() {
-            { let manager = project.manager; let project_id = project.id; rsx! { Card { key: "{project_id}",
-                CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } } CardSubtitle { "{project.root}" } }
-                CardFooter {
-                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open coordinator" }
-                    LinkButton { variant: ButtonVariant::Secondary, href: Route::Work { project: Some(project_id) }.to_string(), Icon { name: IconName::Check, size: IconSize::Sm } "Work board" }
-                    LinkButton { variant: ButtonVariant::Ghost, href: Route::Memory { project: Some(project_id) }.to_string(), Icon { name: IconName::File, size: IconSize::Sm } "Project memory" }
-                }
-            } } }
+        GridAuto { for (project, staffed, threads, running) in project_cards.read().iter() {
+            {
+                let manager = project.manager;
+                let project_id = project.id;
+                let staffed_label = match *staffed {
+                    0 => "No agents staffed".to_owned(),
+                    1 => "1 agent staffed".to_owned(),
+                    n => format!("{n} agents staffed"),
+                };
+                let threads_label = match *threads {
+                    1 => "1 conversation".to_owned(),
+                    n => format!("{n} conversations"),
+                };
+                rsx! { Card { key: "{project_id}", variant: CardVariant::Elevated,
+                    CardHeader {
+                        CardHeading {
+                            CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Folder, size: IconSize::Sm } "{project.name}" } }
+                            CardSubtitle { "{project.root}" }
+                        }
+                        if *running {
+                            Badge { tone: BadgeTone::Accent, dot: true, "Running" }
+                        }
+                    }
+                    CardBody {
+                        Cluster { gap: ClusterGap::S2,
+                            Badge { tone: if *staffed > 0 { BadgeTone::Success } else { BadgeTone::Neutral }, "{staffed_label}" }
+                            Badge { tone: BadgeTone::Neutral, "{threads_label}" }
+                        }
+                    }
+                    CardFooter {
+                        LinkButton { variant: ButtonVariant::Primary, size: ButtonSize::Sm, href: Route::Work { project: Some(project_id) }.to_string(), Icon { name: IconName::Check, size: IconSize::Sm } "Work board" }
+                        LinkButton { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Coordinator" }
+                        LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: Route::Memory { project: Some(project_id) }.to_string(), Icon { name: IconName::File, size: IconSize::Sm } "Memory" }
+                    }
+                } }
+            }
         } }
         if adding() { NewProject { onclose: move |_| adding.set(false) } }
     } }
