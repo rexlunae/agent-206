@@ -75,7 +75,7 @@ pub(super) fn form_schedule(
 /// The form's schedule fields. Every kind keeps its own values, so switching
 /// the kind back and forth loses nothing typed.
 #[derive(Clone, Copy, PartialEq)]
-struct When {
+pub(super) struct When {
     kind: Signal<Kind>,
     date: Signal<String>,
     time: Signal<String>,
@@ -88,7 +88,7 @@ struct When {
 }
 
 impl When {
-    fn use_when() -> Self {
+    pub(super) fn use_when() -> Self {
         Self {
             kind: use_signal(|| Kind::Once),
             date: use_signal(String::new),
@@ -109,7 +109,7 @@ impl When {
     }
 
     /// The schedule the fields describe, or why they cannot be one.
-    fn schedule(self) -> Option<Result<Schedule, ScheduleInputError>> {
+    pub(super) fn schedule(self) -> Option<Result<Schedule, ScheduleInputError>> {
         let kind = (self.kind)();
         let expression = match kind {
             Kind::Daily => calendar_expression(&(self.calendar_time)(), None).unwrap_or_default(),
@@ -239,7 +239,7 @@ fn SendFields(
 /// How the job repeats, with the fields its kind needs; `invalid` is why
 /// they do not make a schedule yet.
 #[component]
-fn RepeatFields(when: When, invalid: Option<String>) -> Element {
+pub(super) fn RepeatFields(when: When, invalid: Option<String>) -> Element {
     let When {
         mut kind,
         mut date,
@@ -253,7 +253,7 @@ fn RepeatFields(when: When, invalid: Option<String>) -> Element {
     } = when;
     let kind_label = use_memo(move || Some(kind().label().to_owned()));
     rsx! {
-        Field { label: rsx! { "Repeat" }, Select { label: name!("How the message repeats"), value: ReadSignal::from(kind_label),
+        Field { label: rsx! { "Repeat" }, Select { label: name!("How it repeats"), value: ReadSignal::from(kind_label),
             options: Kind::ALL.into_iter().map(|k| SelectChoice::new(k.label(), k.label())).collect(),
             onchange: move |label: String| if let Some(k) = Kind::ALL.into_iter().find(|k| k.label() == label) { kind.set(k) }
         } }

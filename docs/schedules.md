@@ -217,7 +217,23 @@ and `schedule pause|resume|run|runs|remove ID` (`runs` prints the job's run hist
 ## Schedules page
 
 Desktop, TUI and web share the Schedules page (`/schedules`, `crates/ui/src/schedules.rs`).
-It lists every job, soonest first, with its conversation, what its schedule means,
+It has two tabs. **Triggers** (`schedules/triggers.rs`) reads every trigger
+from the gateway page by page and again after each change the gateway
+records, soonest first, triggers waiting for ticket changes next, paused and
+finished ones last. Each card says what fires it (a schedule, a heartbeat, an
+extension check named by its extension, or the ticket changes it waits for),
+whom it acts for on which project, what it does (the ticket it opens, or the
+conversation it messages with its text, arguments and destination), who added
+it, when it fires next, and its latest firing with any refusal or failure;
+Pause/Resume, Fire now, Firings (its latest 50, by hand or late, with
+delivery) and Remove act on it. Add a trigger (`schedules/trigger_form.rs`)
+opens a dialog: name, project, an agent staffed on it, what fires it (with
+the same schedule fields as a job, an extension check's parameters, or the
+ticket changes Opened, Commented on and Closed), and what it does: open a
+ticket (title, brief, priority, whether a later firing comments on the open
+one) or message one of the agent's conversations on the project (text,
+optional for checks, and where replies are posted). Editing a trigger is done
+from the CLI for now. **Scheduled messages** lists every job, soonest first, with its conversation, what its schedule means,
 who added it, its next time and its latest run (a refusal shows the gateway's
 report; a heartbeat check shows whether anything needed attention; a trigger
 check names its extension, the trigger's description and its arguments, and
