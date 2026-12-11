@@ -44,7 +44,7 @@ user permitted for the delegating conversation's subagents.
 ## What a profile can and cannot do
 
 A profile only narrows. Starting a subagent from one (`CreateProfileSubagent`,
-used by the desktop/web/TUI and by `subagent_spawn`):
+used by the desktop/web/TUI and by `helper_spawn`):
 
 - The subagent's mode must be the profile's `mode`, when it names one.
 - Its model must be the profile's `model` (and `connection`), when it names one,
@@ -63,7 +63,7 @@ enforces is the file as it is then.
 
 ## Using profiles
 
-- `subagent_spawn` takes an optional `profile`. The usable profiles are offered
+- `helper_spawn` takes an optional `profile`. The usable profiles are offered
   in its schema with their names and descriptions; with a profile, `mode` and
   `model` default to the profile's. An explicit `mode` or `model` that differs
   from the profile's is refused. If the profile directory cannot be read, the

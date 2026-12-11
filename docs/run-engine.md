@@ -109,7 +109,7 @@ run ends or the gateway restarts. Agents cannot pause or resume runs.
 
 `Steer { thread, text }` adds a message to a native run while it works, from the
 composer (Enter while the response runs), `agent206 steer THREAD TEXT` or a
-parent's `subagent_send`. It is refused with a conflict when the conversation
+parent's `helper_send`. It is refused with a conflict when the conversation
 has no native run taking messages (none is going, it is ending, or it belongs to
 another coding engine) and is sized like `Send`, room for its reply included.
 The message waits in `Thread::steering` and joins the conversation as an
@@ -442,8 +442,8 @@ get confined to memory files, and saving only with the separate write grant.
 
 ### Subagents
 
-`crate::delegation_tool` offers `subagent_spawn`, `subagent_send`,
-`subagent_list`, `subagent_status`, `subagent_wait` and `subagent_cancel`
+`crate::delegation_tool` offers `helper_spawn`, `helper_send`,
+`helper_list`, `helper_status`, `helper_wait` and `helper_cancel`
 (RustyClaw's `sessions_spawn/send/list/history/kill`). They are listed only to
 conversations the user gave subagent models, and, like every tool, are denied
 until the user permits them on that conversation.
@@ -459,18 +459,18 @@ until the user permits them on that conversation.
 - A model addresses only its own conversation's direct subagents. A conversation
   descended from 3 others cannot spawn, and at most 8 of a conversation's
   subagents run at once.
-- `subagent_send` to a subagent whose run is going steers it (`Steer`);
-  otherwise `subagent_spawn` and `subagent_send` start the run in the background through
+- `helper_send` to a subagent whose run is going steers it (`Steer`);
+  otherwise `helper_spawn` and `helper_send` start the run in the background through
   `Send`, so it is admitted, journaled and shown like any other run, approvals
-  included; a message the gateway refuses is reported by `subagent_status`.
-  `subagent_wait` waits at most 600 seconds and is cancel-safe; it follows a
+  included; a message the gateway refuses is reported by `helper_status`.
+  `helper_wait` waits at most 600 seconds and is cancel-safe; it follows a
   run the user started in the subagent's thread too, re-reading it every
   250 ms.
-- `subagent_spawn` may start from one of the user's agent profiles
+- `helper_spawn` may start from one of the user's agent profiles
   (`profile`): its mode and model become the defaults, its capabilities narrow
   the grant and its instructions join the subagent's prompt. A profile only
   narrows; see [agent-profiles.md](agent-profiles.md).
-- A team coordinator's `subagent_spawn` offers only the team's member profiles
+- A team coordinator's `helper_spawn` offers only the team's member profiles
   and requires one, and the gateway refuses any other; see
   [agent-teams.md](agent-teams.md).
 - `CancelRunOf { thread, message }` cancels the same way, but only if
@@ -482,7 +482,7 @@ until the user permits them on that conversation.
   a run someone started after it ended; `agent206 acp` uses it.
 - `CancelRun` cancels the thread's run and the runs of every thread delegated
   from it, whoever started them. A subagent run is reserved under its parent's
-  run token before `subagent_spawn`/`subagent_send` returns, and only that
+  run token before `helper_spawn`/`helper_send` returns, and only that
   tool's own `Send` admits the run with it (other messages to the subagent
   neither take nor drop it). Cancelling the parent therefore also cancels a
   subagent whose run has not been admitted yet.
@@ -613,7 +613,7 @@ left out, keeping only what fits its share of the output limit, so the status
 is never refused for its size. A conversation reads only itself and the subagents it started, never
 another conversation. The tool changes nothing, uses no capability, and like
 every tool is denied until the user permits it. RustyClaw's lookup of another
-session by key is not ported: `subagent_status` covers the conversations a
+session by key is not ported: `helper_status` covers the conversations a
 model started.
 
 ## Messages out (`send_message`)

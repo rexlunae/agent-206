@@ -19,7 +19,7 @@ use crate::{
     tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{
-    ErrorKind, ErrorReport, Id, ToolPermission,
+    ErrorKind, ErrorReport, Id, ToolPermission, UnavailableTools,
     tickets::{
         Link, MAX_PAGE, Party, StatusChange, TicketChange, TicketPriority, TicketStatus,
         TicketView, Verdict, WaitingOn,
@@ -40,6 +40,8 @@ pub const CREATE: &str = "ticket_create";
 pub const HANDOFF: &str = "ticket_handoff";
 pub const SUBMIT: &str = "ticket_submit";
 pub const REVIEW: &str = "ticket_review";
+/// The source named when the ticket tools cannot be listed.
+pub const SOURCE: &str = "tickets";
 /// Tickets a list returns when the call names no limit.
 const DEFAULT_PAGE: u32 = 20;
 
@@ -814,12 +816,29 @@ fn whole(args: &Map<String, Value>, name: &'static str) -> Result<Option<u64>, E
 impl ToolHost for TicketHost {
     fn list<'a>(&'a self, scope: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
         Box::pin(async move {
+            if !Self::offered(scope) {
+                return ToolListing::default();
+            }
+            // A helper is never offered ticket_create (RUN-055); the desk
+            // refuses one anyway, should the listing be stale.
+            let helper = match self.desk.is_helper(scope.thread) {
+                Ok(helper) => helper,
+                Err(error) => {
+                    let report = crate::error::handle("list_ticket_tools", &error);
+                    return ToolListing {
+                        tools: vec![],
+                        unavailable: vec![UnavailableTools {
+                            source: SOURCE.into(),
+                            error: report,
+                        }],
+                    };
+                }
+            };
             ToolListing {
-                tools: if Self::offered(scope) {
-                    Self::specs()
-                } else {
-                    vec![]
-                },
+                tools: Self::specs()
+                    .into_iter()
+                    .filter(|spec| !(helper && spec.name == CREATE))
+                    .collect(),
                 unavailable: vec![],
             }
         })

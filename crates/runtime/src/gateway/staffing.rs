@@ -142,6 +142,8 @@ impl Gateway {
         mut staffing: Staffing,
         expected: Option<Staffing>,
     ) -> Result<Reply> {
+        // A tool named by its old name is set under its new one (RUN-054).
+        a206_core::tools::rename_sent_tools(&mut staffing.tool_permissions);
         let budget = staffing.budget;
         check(
             (1..=ToolBudget::MAX).contains(&budget.rounds)

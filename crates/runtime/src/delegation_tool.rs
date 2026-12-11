@@ -34,29 +34,29 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// Starts a subagent on a task.
-pub const SPAWN: &str = "subagent_spawn";
+pub const SPAWN: &str = "helper_spawn";
 /// Sends a finished subagent another message.
-pub const SEND: &str = "subagent_send";
+pub const SEND: &str = "helper_send";
 /// Lists this conversation's subagents.
-pub const LIST: &str = "subagent_list";
+pub const LIST: &str = "helper_list";
 /// Shows one subagent's state and latest reply.
-pub const STATUS: &str = "subagent_status";
+pub const STATUS: &str = "helper_status";
 /// Waits for a subagent's run to end.
-pub const WAIT: &str = "subagent_wait";
+pub const WAIT: &str = "helper_wait";
 /// Cancels a subagent's run.
-pub const CANCEL: &str = "subagent_cancel";
+pub const CANCEL: &str = "helper_cancel";
 /// Every subagent tool; a subagent does not inherit permission for them.
 pub const ALL: [&str; 6] = [SPAWN, SEND, LIST, STATUS, WAIT, CANCEL];
 /// The source named when subagents cannot be listed.
-pub const SOURCE: &str = "subagents";
+pub const SOURCE: &str = "helpers";
 /// Most conversations a delegating conversation may itself descend from.
 pub const MAX_DEPTH: usize = 3;
 /// Most subagents of one conversation running at once.
 pub const MAX_RUNNING: usize = 8;
-/// Longest `subagent_wait`, in seconds.
+/// Longest `helper_wait`, in seconds.
 pub const MAX_WAIT: u64 = 600;
 const DEFAULT_WAIT: u64 = 60;
-/// How often `subagent_wait` re-reads a run this host did not start.
+/// How often `helper_wait` re-reads a run this host did not start.
 const POLL: Duration = Duration::from_millis(250);
 /// Longest title derived from a task.
 const TITLE: usize = 80;
@@ -78,11 +78,11 @@ pub enum DelegationToolError {
     Type(&'static str),
     #[error("unknown argument `{0}`")]
     Unknown(String),
-    #[error("unknown subagent tool `{0}`")]
+    #[error("unknown helper tool `{0}`")]
     UnknownTool(String),
-    #[error("`thread` is not a subagent ID")]
+    #[error("`thread` is not a helper ID")]
     Id(#[source] uuid::Error),
-    #[error("no subagent of this conversation has that ID")]
+    #[error("no helper of this conversation has that ID")]
     NotAChild,
     #[error("unknown mode `{0}`")]
     Mode(String),
@@ -90,21 +90,21 @@ pub enum DelegationToolError {
     Capability(String),
     #[error("`tools` names at most {MAX_TOOLS} tools, each at most {TOOL_NAME} bytes")]
     Tools,
-    #[error("a subagent cannot be given `{0}`; the user permits delegation on it")]
+    #[error("a helper cannot be given `{0}`; the user permits delegation on it")]
     Withheld(String),
-    #[error("the user has not permitted any subagent models for this conversation")]
+    #[error("the user has not permitted any helper models for this conversation")]
     NoModels,
-    #[error("several subagent models are permitted; name one with `model`")]
+    #[error("several helper models are permitted; name one with `model`")]
     ChooseModel,
-    #[error("model `{0}` is not permitted for this conversation's subagents")]
+    #[error("model `{0}` is not permitted for this conversation's helpers")]
     ModelDenied(String),
     #[error("model `{0}` matches several providers; name it as `provider/model`")]
     AmbiguousModel(String),
-    #[error("subagents may delegate at most {limit} levels deep")]
+    #[error("helpers may delegate at most {limit} levels deep")]
     TooDeep { limit: usize },
-    #[error("this conversation already has {limit} subagents running; wait for one to finish")]
+    #[error("this conversation already has {limit} helpers running; wait for one to finish")]
     TooMany { limit: usize },
-    #[error("the subagent is starting; wait for it to begin, then send again")]
+    #[error("the helper is starting; wait for it to begin, then send again")]
     Busy,
     #[error("`seconds` must be 1–{MAX_WAIT}")]
     WaitRange,
@@ -249,7 +249,7 @@ impl DelegationHost {
                 .map(|p| (p.id.as_str(), p.name.as_str(), p.description.as_ref()))
                 .collect(),
         };
-        let thread = json!({"type": "string", "description": "The subagent's ID, as subagent_spawn or subagent_list returned it."});
+        let thread = json!({"type": "string", "description": "The helper's ID, as helper_spawn or helper_list returned it."});
         let modes: Vec<Value> = Mode::ALL.iter().map(|m| json!(m)).collect();
         let capabilities: Vec<Value> = caller.capabilities.iter().map(|c| json!(c)).collect();
         let models: Vec<Value> = model_names(&caller.subagent_models)
@@ -257,10 +257,10 @@ impl DelegationHost {
             .map(Value::String)
             .collect();
         let mut spawn = json!({
-            "task": {"type": "string", "description": "Complete instructions for the subagent."},
-            "title": {"type": "string", "description": "A short name for the subagent's conversation."},
-            "mode": {"type": "string", "enum": modes, "description": "The subagent's mode; defaults to the profile's, else yours."},
-            "model": {"type": "string", "enum": models, "description": "Defaults to the profile's model, else your model when it is permitted for subagents."},
+            "task": {"type": "string", "description": "Complete instructions for the helper."},
+            "title": {"type": "string", "description": "A short name for the helper's conversation."},
+            "mode": {"type": "string", "enum": modes, "description": "The helper's mode; defaults to the profile's, else yours."},
+            "model": {"type": "string", "enum": models, "description": "Defaults to the profile's model, else your model when it is permitted for helpers."},
             "capabilities": {"type": "array", "items": {"type": "string", "enum": capabilities}, "description": "Only the capabilities the task needs. Omitted means none: it gets nothing of yours by default."},
             "tools": {"type": "array", "maxItems": MAX_TOOLS, "items": {"type": "string", "maxLength": TOOL_NAME}, "description": "Names of only the tools the task needs, from the ones you have. Omitted means none; each keeps at most your permission."}
         });
@@ -296,7 +296,7 @@ impl DelegationHost {
             capabilities: Default::default(),
             permission: ToolPermission::Allow,
             whole_output: false,
-            // Starting, steering or stopping a subagent spends the user's
+            // Starting, steering or stopping a helper spends the user's
             // budget; listing and waiting only read.
             side_effects: matches!(name, SPAWN | SEND | CANCEL),
             waits_for_user: false,
@@ -304,7 +304,7 @@ impl DelegationHost {
         vec![
             spec(
                 SPAWN,
-                "Start a subagent: a separate conversation that works on `task` in the background while you continue. It sees only the task, not this conversation, so include everything it needs. Give it the least it needs: name only the capabilities and tools the task requires, because it gets none by default and never more than you have. Check on it with subagent_wait or subagent_status.",
+                "Start a helper: a separate conversation that works on `task` in the background while you continue. It sees only the task, not this conversation, so include everything it needs. Give it the least it needs: name only the capabilities and tools the task requires, because it gets none by default and never more than you have. Check on it with helper_wait or helper_status.",
                 json!({
                     "type": "object",
                     "properties": spawn,
@@ -314,7 +314,7 @@ impl DelegationHost {
             ),
             spec(
                 SEND,
-                "Send a subagent another message. A subagent whose run has ended continues in the background; a running one reads it before its next model request and answers it before ending.",
+                "Send a helper another message. A helper whose run has ended continues in the background; a running one reads it before its next model request and answers it before ending.",
                 json!({
                     "type": "object",
                     "properties": {"thread": thread, "message": {"type": "string"}},
@@ -324,12 +324,12 @@ impl DelegationHost {
             ),
             spec(
                 LIST,
-                "List your subagents and whether each is running.",
+                "List your helpers and whether each is running.",
                 json!({"type": "object", "properties": {}, "additionalProperties": false}),
             ),
             spec(
                 STATUS,
-                "Show a subagent's state, its latest reply and any failure.",
+                "Show a helper's state, its latest reply and any failure.",
                 json!({
                     "type": "object",
                     "properties": {"thread": thread},
@@ -339,7 +339,7 @@ impl DelegationHost {
             ),
             spec(
                 WAIT,
-                "Wait until a subagent's run ends, or `seconds` pass, then show its status.",
+                "Wait until a helper's run ends, or `seconds` pass, then show its status.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -352,7 +352,7 @@ impl DelegationHost {
             ),
             spec(
                 CANCEL,
-                "Cancel a subagent's run, and its own subagents' runs.",
+                "Cancel a helper's run, and its own helpers' runs.",
                 json!({
                     "type": "object",
                     "properties": {"thread": thread},

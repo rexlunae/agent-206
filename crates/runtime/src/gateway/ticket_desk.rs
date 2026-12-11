@@ -109,6 +109,13 @@ pub struct DeskTicket {
 }
 
 impl TicketDesk {
+    /// Whether `conversation` is a helper: one with a parent. Helpers
+    /// report what needs an owner to their agent, which opens the ticket
+    /// (RUN-055).
+    pub fn is_helper(&self, conversation: Id) -> Result<bool> {
+        Ok(self.base.lock()?.thread(conversation)?.parent.is_some())
+    }
+
     /// Open a ticket as the agent, which becomes its requester: for an
     /// owner its routes allow (AGT-050), within the tickets it may open
     /// (TKT-061). `current` is the ticket the conversation works, the
@@ -123,7 +130,14 @@ impl TicketDesk {
         let project = {
             let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
             let store = self.base.lock()?;
-            caller_project(&store, &agents, agent, conversation)?
+            let (project, holder) = caller(&store, &agents, agent, conversation)?;
+            check(
+                holder == conversation,
+                GatewayError::Denied(
+                    "a helper cannot open tickets; tell the agent that started it what needs an owner",
+                ),
+            )?;
+            project
         };
         let parent = if ticket.child {
             Some(current.ok_or(GatewayError::Invalid(

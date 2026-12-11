@@ -35,6 +35,49 @@ impl ToolPermission {
     }
 }
 
+/// Tools that were renamed, old name to new (RUN-054): a permission the
+/// user saved under an old name keeps applying under the new one.
+pub const RENAMED_TOOLS: [(&str, &str); 6] = [
+    ("subagent_spawn", "helper_spawn"),
+    ("subagent_send", "helper_send"),
+    ("subagent_list", "helper_list"),
+    ("subagent_status", "helper_status"),
+    ("subagent_wait", "helper_wait"),
+    ("subagent_cancel", "helper_cancel"),
+];
+
+/// The tool's current name: the new name of a [renamed](RENAMED_TOOLS)
+/// tool, else `name` itself.
+pub fn current_tool_name(name: &str) -> &str {
+    RENAMED_TOOLS
+        .iter()
+        .find(|(from, _)| *from == name)
+        .map_or(name, |(_, to)| to)
+}
+
+/// Move each [renamed](RENAMED_TOOLS) tool's setting to its new name. Where
+/// both names are saved, the new name's setting wins. The gateway applies
+/// this to what it stores, never to what travels between it and clients,
+/// so a record sent back as `expected` stays as the gateway sent it.
+pub fn rename_tools(permissions: &mut std::collections::BTreeMap<String, ToolPermission>) {
+    for (from, to) in RENAMED_TOOLS {
+        if let Some(permission) = permissions.remove(from) {
+            permissions.entry(to.to_owned()).or_insert(permission);
+        }
+    }
+}
+
+/// [`rename_tools`] for settings a client sends: only a client from before
+/// the rename names a tool by its old name, and means it, so the old name's
+/// setting wins over a new one it passed back unread.
+pub fn rename_sent_tools(permissions: &mut std::collections::BTreeMap<String, ToolPermission>) {
+    for (from, to) in RENAMED_TOOLS {
+        if let Some(permission) = permissions.remove(from) {
+            permissions.insert(to.to_owned(), permission);
+        }
+    }
+}
+
 /// How much tool work one run (one user message) may do before it stops.
 /// These are the user's limits on this conversation, not model facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,4 +294,42 @@ pub struct UnavailableTools {
     /// The host or server that failed, as it names itself.
     pub source: String,
     pub error: ErrorReport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_permission_saved_under_a_renamed_tool_applies_under_its_new_name() {
+        let mut saved: std::collections::BTreeMap<String, ToolPermission> = [
+            ("subagent_spawn".to_owned(), ToolPermission::Allow),
+            ("subagent_wait".to_owned(), ToolPermission::Allow),
+            ("helper_wait".to_owned(), ToolPermission::Ask),
+            ("read_file".to_owned(), ToolPermission::Allow),
+        ]
+        .into();
+        rename_tools(&mut saved);
+        assert_eq!(
+            saved,
+            [
+                ("helper_spawn".to_owned(), ToolPermission::Allow),
+                ("helper_wait".to_owned(), ToolPermission::Ask),
+                ("read_file".to_owned(), ToolPermission::Allow),
+            ]
+            .into()
+        );
+        let mut sent: std::collections::BTreeMap<String, ToolPermission> = [
+            ("subagent_spawn".to_owned(), ToolPermission::Deny),
+            ("helper_spawn".to_owned(), ToolPermission::Allow),
+        ]
+        .into();
+        rename_sent_tools(&mut sent);
+        assert_eq!(
+            sent,
+            [("helper_spawn".to_owned(), ToolPermission::Deny)].into()
+        );
+        assert_eq!(current_tool_name("subagent_cancel"), "helper_cancel");
+        assert_eq!(current_tool_name("read_file"), "read_file");
+    }
 }

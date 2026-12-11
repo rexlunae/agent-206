@@ -65,9 +65,9 @@ current team. CLI team editing is not implemented.
 
 The coordinator's prompt adds, after its profile instructions, the team's
 shared instructions and its members with their descriptions. It hands out
-tasks with `subagent_spawn`, which for a coordinator offers only the member
-profiles and requires one; it follows them with `subagent_wait`,
-`subagent_status`, `subagent_send` and `subagent_cancel`, as any delegating
+tasks with `helper_spawn`, which for a coordinator offers only the member
+profiles and requires one; it follows them with `helper_wait`,
+`helper_status`, `helper_send` and `helper_cancel`, as any delegating
 run does. The gateway refuses a coordinator subagent, from a client as well as
 from the tools, that does not start from a member profile.
 

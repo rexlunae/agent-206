@@ -1538,6 +1538,20 @@ impl Desk {
         tool_calls: u32,
         function: Function,
     ) -> String {
+        self.add_agent_with(routes, reviewers, model, vec![], tool_calls, function)
+            .await
+    }
+
+    /// [`Desk::add_agent_as`], with `helper_models`.
+    async fn add_agent_with(
+        &self,
+        routes: Vec<String>,
+        reviewers: Vec<String>,
+        model: Option<ModelKey>,
+        helper_models: Vec<ModelKey>,
+        tool_calls: u32,
+        function: Function,
+    ) -> String {
         let agent = format!("a{}", &nonce()[..12]);
         let draft = AgentDraft {
             id: agent.clone(),
@@ -1550,7 +1564,13 @@ impl Desk {
                 model: key.model,
                 connection: None,
             }),
-            helper_models: vec![],
+            helper_models: helper_models
+                .into_iter()
+                .map(|key| AgentModel {
+                    model: key.model,
+                    connection: None,
+                })
+                .collect(),
             capabilities: None,
             routes,
             reviewers,
@@ -1852,6 +1872,183 @@ async fn work_passed_in_a_loop_goes_to_the_user() {
 
 /// An agent has at most 64 open tickets it opened, and a run opens at
 /// most 32 (TKT-061); a refusal says why.
+#[tokio::test]
+async fn a_helper_reports_to_its_agent_and_opens_no_tickets() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let agent = desk
+        .add_agent_with(
+            vec![],
+            vec![],
+            Some(model.clone()),
+            vec![model.clone()],
+            8,
+            Function::Code,
+        )
+        .await;
+    let conversation = desk.conversation(&agent).await;
+    let Reply::Thread(helper) = request(
+        &desk.gateway,
+        Command::CreateSubagent {
+            parent: conversation,
+            title: nonce(),
+            mode: Mode::Code,
+            model,
+            requested: BTreeSet::new(),
+        },
+    )
+    .await
+    else {
+        panic!("helper refused");
+    };
+    let draft = || a206_runtime::gateway::DeskTicket {
+        title: nonce(),
+        brief: String::new(),
+        acceptance: vec![],
+        priority: TicketPriority::Low,
+        owner: Party::User,
+        child: false,
+        links: vec![],
+    };
+    let tickets_desk = desk.gateway.ticket_desk();
+    let refused = tickets_desk
+        .create(helper.id, &agent, None, draft())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("a helper cannot open tickets"),
+        "{refused}"
+    );
+    // Nor by a trigger later; a message to its agent is fine.
+    let triggers = desk.gateway.trigger_desk();
+    let hourly = || a206_core::triggers::TriggerSource::Clock {
+        schedule: a206_core::schedule::Schedule::Every {
+            seconds: 3600,
+            anchor: None,
+        },
+    };
+    let ticket_trigger = triggers
+        .add(
+            helper.id,
+            &agent,
+            nonce(),
+            hourly(),
+            a206_runtime::gateway::AgentAction::Ticket {
+                title: nonce(),
+                brief: String::new(),
+                priority: TicketPriority::Low,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ticket_trigger.contains("a helper cannot open tickets"),
+        "{ticket_trigger}"
+    );
+    triggers
+        .add(
+            helper.id,
+            &agent,
+            nonce(),
+            hourly(),
+            a206_runtime::gateway::AgentAction::Message(nonce()),
+        )
+        .unwrap();
+    // It still reads its project's tickets.
+    tickets_desk
+        .list(helper.id, &agent, Default::default())
+        .unwrap();
+    // A permission set under a tool's old name is set under its new one.
+    let set = request(
+        &desk.gateway,
+        Command::SetToolPermission {
+            thread: helper.id,
+            tool: "subagent_spawn".into(),
+            permission: Some(ToolPermission::Ask),
+        },
+    )
+    .await;
+    assert_eq!(set, Reply::Ok);
+    let stored = desk
+        .gateway
+        .snapshot()
+        .unwrap()
+        .threads
+        .into_iter()
+        .find(|t| t.id == helper.id)
+        .unwrap()
+        .tool_permissions;
+    assert_eq!(stored.get("helper_spawn"), Some(&ToolPermission::Ask));
+    assert!(!stored.contains_key("subagent_spawn"), "{stored:?}");
+    // So is one on staffing: a client from before the rename means its old
+    // name, whatever new name it passed back unread.
+    let staffed = || {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .staffing
+            .into_iter()
+            .find(|s| s.agent == agent)
+            .unwrap()
+    };
+    let before = staffed();
+    let mut sent = before.clone();
+    sent.tool_permissions
+        .insert("helper_spawn".into(), ToolPermission::Allow);
+    sent.tool_permissions
+        .insert("subagent_spawn".into(), ToolPermission::Deny);
+    let set = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing: sent,
+            expected: Some(before),
+        },
+    )
+    .await;
+    assert_eq!(set, Reply::Ok);
+    let after = staffed().tool_permissions;
+    assert_eq!(after.get("helper_spawn"), Some(&ToolPermission::Deny));
+    assert!(!after.contains_key("subagent_spawn"), "{after:?}");
+    // Its agent can open tickets, and the helper is not offered the tool
+    // (RUN-055).
+    tickets_desk
+        .create(conversation, &agent, None, draft())
+        .unwrap();
+    let host = a206_runtime::ticket_tool::TicketHost::new(tickets_desk);
+    let offered = |thread| {
+        let scope = a206_runtime::tools::ToolScope {
+            thread,
+            workspace: None,
+            capabilities: BTreeSet::new(),
+            programs: vec![],
+            agent: Some(agent.clone()),
+            ticket: None,
+        };
+        let host = &host;
+        async move {
+            a206_runtime::tools::ToolHost::list(host, &scope)
+                .await
+                .tools
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect::<Vec<_>>()
+        }
+    };
+    let own = offered(conversation).await;
+    assert!(own.iter().any(|name| name == "ticket_create"), "{own:?}");
+    let helpers = offered(helper.id).await;
+    assert!(
+        !helpers.iter().any(|name| name == "ticket_create"),
+        "{helpers:?}"
+    );
+    assert!(
+        helpers.iter().any(|name| name == "ticket_comment"),
+        "{helpers:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_agent_opens_a_bounded_number_of_tickets() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
