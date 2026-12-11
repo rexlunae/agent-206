@@ -553,11 +553,23 @@ impl Gateway {
         }
     }
 
-    /// Run jobs as they come due until the gateway stops.
+    /// Run jobs, and fire triggers, as they come due until the gateway
+    /// stops.
     pub async fn supervise_schedule(&self) {
         loop {
+            let triggers = match self.fire_due_triggers(now()) {
+                Ok(next) => next,
+                Err(error) => {
+                    crate::error::handle("fire_due_triggers", &error);
+                    None
+                }
+            };
             let wait = match self.run_due_jobs(now()) {
-                Ok(next) => next.map_or(RECHECK, |next| next.saturating_sub(now())),
+                Ok(next) => next
+                    .into_iter()
+                    .chain(triggers)
+                    .min()
+                    .map_or(RECHECK, |next| next.saturating_sub(now())),
                 // The scheduler must not stop; it tries again after a while.
                 Err(error) => {
                     crate::error::handle("schedule_jobs", &error);

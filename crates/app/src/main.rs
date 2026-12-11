@@ -29,6 +29,7 @@ mod staffing_cli;
 mod teams_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod tickets_cli;
+mod trigger_cli;
 #[cfg(all(unix, not(target_arch = "wasm32")))]
 mod vault_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -183,6 +184,12 @@ mod native {
         Ticket {
             #[command(subcommand)]
             command: crate::tickets_cli::TicketAction,
+        },
+        /// Add, list, change, fire and remove triggers: rules that open a
+        /// ticket for an agent on a clock.
+        Trigger {
+            #[command(subcommand)]
+            command: crate::trigger_cli::TriggerCommand,
         },
         /// Agents' ticket queues.
         Agent {
@@ -1251,6 +1258,9 @@ mod native {
                 }
                 if let Action::Ticket { command } = action {
                     return crate::tickets_cli::run(&client, command).await;
+                }
+                if let Action::Trigger { command } = action {
+                    return crate::trigger_cli::run(&client, command).await;
                 }
                 if let Action::Agent { command } = action {
                     return crate::tickets_cli::agent(&client, command).await;

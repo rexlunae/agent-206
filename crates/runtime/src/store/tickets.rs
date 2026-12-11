@@ -70,6 +70,8 @@ pub struct Batch<'a> {
     /// Reviews started: each ticket, with the history entry that sent it
     /// for the review its reviewer's run now works.
     pub reviews: &'a [(Id, u64)],
+    /// Trigger changes saved with these tickets (TRG-090).
+    pub triggers: &'a [super::triggers::TriggerWrite],
 }
 
 /// How an owner or assignee is indexed.

@@ -1,0 +1,164 @@
+//! Triggers (TRG-001): rules that, when their source fires, perform their
+//! action for their target agent in their project. A trigger carries no
+//! authority: each firing is checked against the target agent's staffing as
+//! it is at that moment (TRG-002).
+use crate::{
+    ErrorReport, Id,
+    schedule::Schedule,
+    tickets::{Link, TicketKind, TicketPriority},
+};
+use serde::{Deserialize, Serialize};
+
+/// Most triggers one gateway keeps (TRG-003).
+pub const MAX_TRIGGERS: usize = 256;
+/// Most firings of one trigger the gateway keeps in its history (TRG-090).
+pub const MAX_FIRINGS: usize = 50;
+/// How every comment a coalescing trigger adds to its open ticket begins
+/// (TRG-072), followed by the trigger's name.
+pub const FIRED_AGAIN: &str = "Trigger fired again: ";
+
+/// What makes a trigger fire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerSource {
+    /// At a time, on an interval or on a cron expression (TRG-010).
+    Clock { schedule: Schedule },
+}
+
+/// The ticket an open-ticket action opens (TRG-070). Its owner and
+/// assignee are the trigger's target agent, and it starts Ready (TRG-071).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketTemplate {
+    pub kind: TicketKind,
+    pub title: String,
+    pub brief: String,
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    pub priority: TicketPriority,
+    #[serde(default)]
+    pub parent: Option<Id>,
+    #[serde(default)]
+    pub links: Vec<Link>,
+}
+
+fn coalesce_by_default() -> bool {
+    true
+}
+
+/// What a trigger does when it fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TriggerAction {
+    /// Open a ticket for the target agent from `template`. With `coalesce`
+    /// (the default), a firing while the ticket this trigger opened last is
+    /// still open comments on that ticket instead (TRG-072).
+    OpenTicket {
+        template: TicketTemplate,
+        #[serde(default = "coalesce_by_default")]
+        coalesce: bool,
+    },
+}
+
+/// Who added a trigger.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerAuthor {
+    #[default]
+    User,
+    /// The agent it targets (TRG-060).
+    Agent(String),
+}
+
+/// How a firing went (TRG-090).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FiringOutcome {
+    /// It is still under way.
+    Running,
+    /// The source fired with nothing to act on.
+    Quiet,
+    /// It opened this ticket.
+    Opened {
+        ticket: Id,
+    },
+    /// It commented on this ticket, which it opened earlier and is still
+    /// open, and woke its agent.
+    Updated {
+        ticket: Id,
+    },
+    Complete,
+    Failed(ErrorReport),
+    Cancelled,
+    /// It did not act: the target agent's staffing did not allow it, or the
+    /// action was refused.
+    Refused(ErrorReport),
+    /// The gateway stopped before it saw how the firing ended.
+    Unrecorded,
+}
+
+/// One firing of a trigger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Firing {
+    pub id: Id,
+    /// When it fired, in Unix seconds.
+    pub at: u64,
+    /// When it was due, for a firing missed while the gateway was stopped
+    /// (TRG-012); `None` when it fired on time or was fired by hand.
+    #[serde(default)]
+    pub due: Option<u64>,
+    /// Whether the user fired it by hand (TRG-092).
+    #[serde(default)]
+    pub by_hand: bool,
+    pub outcome: FiringOutcome,
+    /// When it ended, in Unix seconds; `None` while it runs.
+    #[serde(default)]
+    pub ended: Option<u64>,
+}
+impl Firing {
+    /// How late it fired, in seconds, when it was missed while the gateway
+    /// was stopped.
+    pub fn late_by(&self) -> Option<u64> {
+        self.due.map(|due| self.at.saturating_sub(due))
+    }
+}
+
+/// What the user sends to add or edit a trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriggerDraft {
+    /// 1–200 bytes.
+    pub name: String,
+    pub project: Id,
+    /// The target agent, staffed on `project`.
+    pub agent: String,
+    pub source: TriggerSource,
+    pub action: TriggerAction,
+}
+
+/// A trigger (TRG-001).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Trigger {
+    pub id: Id,
+    pub name: String,
+    pub project: Id,
+    pub agent: String,
+    pub source: TriggerSource,
+    pub action: TriggerAction,
+    pub enabled: bool,
+    pub author: TriggerAuthor,
+    /// Unix seconds.
+    pub created: u64,
+    /// When it is next due, in Unix seconds; `None` when disabled or when
+    /// it will not fire again.
+    pub next: Option<u64>,
+    /// The latest firing; the rest are in its history.
+    pub last: Option<Firing>,
+    /// The ticket its open-ticket action opened last, which a coalescing
+    /// firing comments on while it is open.
+    #[serde(default)]
+    pub opened: Option<Id>,
+    /// Changes with every edit, so an edit made from a stale copy is
+    /// refused.
+    pub revision: u64,
+}

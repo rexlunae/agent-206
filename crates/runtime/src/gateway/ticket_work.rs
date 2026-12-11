@@ -946,7 +946,8 @@ fn sent_for_review(store: &Store, ticket: Id) -> Result<Option<u64>> {
 }
 
 /// Whether an outcome of a run was recorded on `ticket` since it last
-/// became Active: every recorded outcome is a comment of the gateway's.
+/// became Active: every recorded outcome is a comment of the gateway's,
+/// other than a trigger's.
 /// Read newest first in pages, only back to that activation.
 fn outcome_recorded(store: &Store, ticket: Id) -> Result<bool> {
     const PAGE: u32 = 64;
@@ -963,7 +964,12 @@ fn outcome_recorded(store: &Store, ticket: Id) -> Result<bool> {
             ) {
                 return Ok(false);
             }
-            if entry.by == Actor::Gateway && matches!(entry.event, TicketEvent::Comment(_)) {
+            // A trigger's comment on the ticket it opened is news, not a
+            // run's outcome (TRG-072).
+            if entry.by == Actor::Gateway
+                && matches!(&entry.event, TicketEvent::Comment(text)
+                    if !text.starts_with(a206_core::triggers::FIRED_AGAIN))
+            {
                 return Ok(true);
             }
         }
@@ -2336,5 +2342,74 @@ mod tests {
             };
             assert_eq!(wake_with(&held, &Actor::User, vec![nonce()]), None);
         }
+    }
+
+    /// A coalescing trigger's comment on the Active ticket it opened is
+    /// news for the agent working it (TRG-072), never taken for the
+    /// outcome of that agent's run.
+    #[tokio::test]
+    async fn a_triggers_comment_wakes_the_agent_and_is_no_run_outcome() {
+        use a206_core::{
+            schedule::Schedule,
+            triggers::{FiringOutcome, TicketTemplate, TriggerAction, TriggerDraft, TriggerSource},
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let draft = TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::Every {
+                    seconds: 3600,
+                    anchor: None,
+                },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+        };
+        let Reply::Trigger(trigger) = gateway.handle(Command::AddTrigger { draft }).await.unwrap()
+        else {
+            panic!("no trigger");
+        };
+        let Reply::Trigger(fired) = gateway
+            .handle(Command::FireTrigger { id: trigger.id })
+            .await
+            .unwrap()
+        else {
+            panic!("not fired");
+        };
+        let Some(FiringOutcome::Opened { ticket }) = fired.last.map(|f| f.outcome) else {
+            panic!("no ticket opened");
+        };
+        // The agent's run took its brief and is recorded as under way.
+        gateway.start_ticket(ticket, &agent).unwrap().unwrap();
+        assert!(!outcome_recorded(&gateway.lock().unwrap(), ticket).unwrap());
+        let Reply::Trigger(again) = gateway
+            .handle(Command::FireTrigger { id: trigger.id })
+            .await
+            .unwrap()
+        else {
+            panic!("not fired");
+        };
+        assert_eq!(
+            again.last.map(|f| f.outcome),
+            Some(FiringOutcome::Updated { ticket })
+        );
+        let store = gateway.lock().unwrap();
+        let wakes = store.wakes_of(ticket, 8).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].1.text.contains(&trigger.name));
+        assert!(!outcome_recorded(&store, ticket).unwrap());
     }
 }

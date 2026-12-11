@@ -1,0 +1,465 @@
+//! Triggers through the gateway's typed commands (docs/spec/triggers.md).
+use a206_core::{
+    AgentDraft, Command, ErrorKind, Function, Id, Reply, Schedule, Staffing, ToolBudget,
+    tickets::{
+        Actor, Party, Requester, StatusChange, TicketChange, TicketEvent, TicketKind,
+        TicketPriority, TicketStatus, TicketView,
+    },
+    triggers::{
+        FIRED_AGAIN, FiringOutcome, MAX_TRIGGERS, TicketTemplate, Trigger, TriggerAction,
+        TriggerDraft, TriggerSource,
+    },
+};
+use a206_protocol::Request;
+use a206_runtime::gateway::Gateway;
+use std::collections::BTreeSet;
+
+fn nonce() -> String {
+    Id::new_v4().simple().to_string()
+}
+
+async fn send(gateway: &Gateway, body: Command) -> Reply {
+    gateway
+        .request(Request {
+            id: Id::new_v4(),
+            body,
+        })
+        .await
+        .body
+}
+
+fn kind(reply: Reply) -> Option<ErrorKind> {
+    match reply {
+        Reply::Error(report) => Some(report.kind),
+        _ => None,
+    }
+}
+
+fn trigger(reply: Reply) -> Trigger {
+    match reply {
+        Reply::Trigger(trigger) => *trigger,
+        other => panic!("expected a trigger, got {other:?}"),
+    }
+}
+
+fn view(reply: Reply) -> TicketView {
+    match reply {
+        Reply::Ticket(view) => *view,
+        other => panic!("expected a ticket, got {other:?}"),
+    }
+}
+
+fn outcome(trigger: &Trigger) -> FiringOutcome {
+    trigger.last.as_ref().expect("a firing").outcome.clone()
+}
+
+struct Setup {
+    _profile: tempfile::TempDir,
+    _workspace: tempfile::TempDir,
+    gateway: Gateway,
+    project: Id,
+    agent: String,
+}
+
+fn staffing(agent: &str, project: Id) -> Staffing {
+    Staffing {
+        agent: agent.into(),
+        project,
+        capabilities: BTreeSet::new(),
+        tool_permissions: Default::default(),
+        budget: ToolBudget::default(),
+        daily_tokens: None,
+        default: false,
+    }
+}
+
+/// A project with one staffed agent.
+async fn setup() -> Setup {
+    let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(profile.path()).unwrap();
+    let Reply::Project(project) = send(
+        &gateway,
+        Command::CreateProject {
+            name: nonce(),
+            root: workspace.path().to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    else {
+        panic!("project creation failed");
+    };
+    let agent = format!("a{}", &nonce()[..12]);
+    let draft = AgentDraft {
+        id: agent.clone(),
+        name: nonce(),
+        role: nonce(),
+        personality: None,
+        function: Function::Code,
+        instructions: String::new(),
+        model: None,
+        helper_models: vec![],
+        capabilities: None,
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 2,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    let saved = send(
+        &gateway,
+        Command::SaveAgent {
+            draft,
+            expected_digest: None,
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let staffed = send(
+        &gateway,
+        Command::SetStaffing {
+            staffing: staffing(&agent, project.id),
+            expected: None,
+        },
+    )
+    .await;
+    assert_eq!(staffed, Reply::Ok);
+    Setup {
+        _profile: profile,
+        _workspace: workspace,
+        gateway,
+        project: project.id,
+        agent,
+    }
+}
+
+impl Setup {
+    fn draft(&self, schedule: Schedule, coalesce: bool) -> TriggerDraft {
+        TriggerDraft {
+            name: nonce(),
+            project: self.project,
+            agent: self.agent.clone(),
+            source: TriggerSource::Clock { schedule },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![nonce()],
+                    priority: TicketPriority::High,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce,
+            },
+        }
+    }
+
+    fn hourly(&self) -> TriggerDraft {
+        self.draft(
+            Schedule::Every {
+                seconds: 3600,
+                anchor: None,
+            },
+            true,
+        )
+    }
+
+    async fn add(&self, draft: TriggerDraft) -> Trigger {
+        trigger(send(&self.gateway, Command::AddTrigger { draft }).await)
+    }
+
+    async fn fire(&self, id: Id) -> Trigger {
+        trigger(send(&self.gateway, Command::FireTrigger { id }).await)
+    }
+
+    async fn ticket(&self, id: Id) -> TicketView {
+        view(send(&self.gateway, Command::Ticket { id }).await)
+    }
+
+    async fn open_count(&self) -> usize {
+        let Reply::Tickets(page) = send(
+            &self.gateway,
+            Command::Tickets {
+                query: a206_core::tickets::TicketQuery {
+                    project: self.project,
+                    limit: 50,
+                    ..Default::default()
+                },
+            },
+        )
+        .await
+        else {
+            panic!("no tickets");
+        };
+        page.tickets.len()
+    }
+}
+
+/// TRG-070, TRG-071, TRG-073: a firing opens the template's ticket, Ready,
+/// owned by the target agent and requested by the trigger.
+#[tokio::test]
+async fn a_firing_opens_its_ticket_for_the_target_agent() {
+    let setup = setup().await;
+    let draft = setup.hourly();
+    let TriggerAction::OpenTicket { template, .. } = draft.action.clone();
+    let added = setup.add(draft).await;
+    assert!(added.enabled);
+    assert!(added.next.is_some());
+    let fired = setup.fire(added.id).await;
+    let FiringOutcome::Opened { ticket } = outcome(&fired) else {
+        panic!("no ticket opened: {:?}", fired.last);
+    };
+    // Fired by hand: the schedule stays as it was.
+    assert_eq!(fired.next, added.next);
+    assert!(fired.last.as_ref().unwrap().by_hand);
+    let view = setup.ticket(ticket).await;
+    let opened = view.ticket;
+    assert_eq!(opened.title, template.title);
+    assert_eq!(opened.brief, template.brief);
+    assert_eq!(opened.priority, template.priority);
+    assert_eq!(opened.acceptance[0].text, template.acceptance[0]);
+    assert_eq!(opened.status, TicketStatus::Ready);
+    assert_eq!(opened.owner, Party::Agent(setup.agent.clone()));
+    assert_eq!(opened.assignee, Party::Agent(setup.agent.clone()));
+    assert_eq!(opened.requester, Requester::Trigger(added.id));
+    // The firing is in the history saved with the ticket.
+    let Reply::TriggerFirings(firings) =
+        send(&setup.gateway, Command::TriggerFirings { id: added.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    assert_eq!(firings[0].outcome, FiringOutcome::Opened { ticket });
+}
+
+/// TRG-072: while the ticket it opened is open, a coalescing trigger
+/// comments on it; once it closed, the next firing opens another. One that
+/// does not coalesce opens a ticket every time.
+#[tokio::test]
+async fn a_coalescing_trigger_comments_until_its_ticket_closes() {
+    let setup = setup().await;
+    let added = setup.add(setup.hourly()).await;
+    let FiringOutcome::Opened { ticket } = outcome(&setup.fire(added.id).await) else {
+        panic!("no ticket opened");
+    };
+    let again = setup.fire(added.id).await;
+    assert_eq!(outcome(&again), FiringOutcome::Updated { ticket });
+    assert_eq!(setup.open_count().await, 1);
+    let shown = setup.ticket(ticket).await;
+    let comment = shown
+        .recent
+        .iter()
+        .find_map(|entry| match &entry.event {
+            TicketEvent::Comment(text) => Some((entry.by.clone(), text.clone())),
+            _ => None,
+        })
+        .expect("a comment");
+    assert_eq!(
+        comment,
+        (Actor::Gateway, format!("{FIRED_AGAIN}{}", added.name))
+    );
+    // Closed, it is no longer commented on.
+    let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+    let closed = send(
+        &setup.gateway,
+        Command::ChangeTicket {
+            id: ticket,
+            expected_revision: Some(shown.ticket.revision),
+            change: cancel,
+        },
+    )
+    .await;
+    assert_eq!(view(closed).ticket.status, TicketStatus::Cancelled);
+    let FiringOutcome::Opened { ticket: second } = outcome(&setup.fire(added.id).await) else {
+        panic!("no second ticket");
+    };
+    assert_ne!(second, ticket);
+    // Without coalescing, each firing opens its own.
+    let separate = setup
+        .add(setup.draft(
+            Schedule::Every {
+                seconds: 3600,
+                anchor: None,
+            },
+            false,
+        ))
+        .await;
+    let first = outcome(&setup.fire(separate.id).await);
+    let next = outcome(&setup.fire(separate.id).await);
+    assert!(matches!(first, FiringOutcome::Opened { .. }));
+    assert!(matches!(next, FiringOutcome::Opened { .. }));
+    assert_ne!(first, next);
+    assert_eq!(setup.open_count().await, 3);
+}
+
+/// TRG-002: a firing is checked against the target's staffing as it is
+/// then, and refused with the reason, opening nothing, when it no longer
+/// holds.
+#[tokio::test]
+async fn a_firing_the_staffing_no_longer_allows_is_refused() {
+    let setup = setup().await;
+    let added = setup.add(setup.hourly()).await;
+    let removed = send(
+        &setup.gateway,
+        // The project's only staffing is its default.
+        Command::RemoveStaffing {
+            expected: Staffing {
+                default: true,
+                ..staffing(&setup.agent, setup.project)
+            },
+        },
+    )
+    .await;
+    assert_eq!(removed, Reply::Ok);
+    let fired = setup.fire(added.id).await;
+    let FiringOutcome::Refused(report) = outcome(&fired) else {
+        panic!("not refused: {:?}", fired.last);
+    };
+    assert_eq!(report.kind, ErrorKind::Conflict);
+    assert_eq!(setup.open_count().await, 0);
+    // A trigger is only added for an agent staffed on its project.
+    let refused = send(
+        &setup.gateway,
+        Command::AddTrigger {
+            draft: setup.hourly(),
+        },
+    )
+    .await;
+    assert_eq!(kind(refused), Some(ErrorKind::Conflict));
+}
+
+/// TRG-012: a time missed while the gateway did not look fires once, and
+/// the firing says when it was due; a one-time trigger is then done.
+#[tokio::test]
+async fn a_missed_time_fires_once_and_says_how_late() {
+    let setup = setup().await;
+    let at = a206_runtime::provider::now() + 3600;
+    let added = setup.add(setup.draft(Schedule::At { at }, true)).await;
+    assert_eq!(added.next, Some(at));
+    // Not due yet: nothing fires.
+    assert_eq!(setup.gateway.fire_due_triggers(at - 1).unwrap(), Some(at));
+    assert_eq!(setup.open_count().await, 0);
+    let late = at + 7200;
+    assert_eq!(setup.gateway.fire_due_triggers(late).unwrap(), None);
+    assert_eq!(setup.gateway.fire_due_triggers(late + 1).unwrap(), None);
+    let Reply::Triggers(triggers) = send(&setup.gateway, Command::Triggers { project: None }).await
+    else {
+        panic!("no triggers");
+    };
+    let fired = &triggers[0];
+    let firing = fired.last.as_ref().unwrap();
+    assert_eq!(firing.due, Some(at));
+    assert_eq!(firing.late_by(), Some(7200));
+    assert!(!firing.by_hand);
+    assert!(matches!(firing.outcome, FiringOutcome::Opened { .. }));
+    assert!(!fired.enabled);
+    assert_eq!(fired.next, None);
+    assert_eq!(setup.open_count().await, 1);
+}
+
+/// An interval trigger fires once however many times passed, then waits
+/// for its next time; a disabled one does not fire.
+#[tokio::test]
+async fn a_repeating_trigger_fires_once_per_look_and_not_while_disabled() {
+    let setup = setup().await;
+    let added = setup
+        .add(setup.draft(
+            Schedule::Every {
+                seconds: 60,
+                anchor: None,
+            },
+            false,
+        ))
+        .await;
+    let first = added.next.unwrap();
+    let later = first + 600;
+    let next = setup.gateway.fire_due_triggers(later).unwrap().unwrap();
+    assert!(next > later);
+    assert_eq!(setup.open_count().await, 1);
+    let disabled = trigger(
+        send(
+            &setup.gateway,
+            Command::SetTriggerEnabled {
+                id: added.id,
+                enabled: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(disabled.next, None);
+    assert_eq!(setup.gateway.fire_due_triggers(next + 600).unwrap(), None);
+    assert_eq!(setup.open_count().await, 1);
+}
+
+/// TRG-092: an edit names the revision it read; removing a trigger removes
+/// its history and leaves its tickets.
+#[tokio::test]
+async fn edits_name_their_revision_and_removal_leaves_tickets() {
+    let setup = setup().await;
+    let added = setup.add(setup.hourly()).await;
+    let mut draft = setup.hourly();
+    draft.name = nonce();
+    let stale = send(
+        &setup.gateway,
+        Command::EditTrigger {
+            id: added.id,
+            expected_revision: added.revision + 1,
+            draft: draft.clone(),
+        },
+    )
+    .await;
+    assert_eq!(kind(stale), Some(ErrorKind::Conflict));
+    let edited = trigger(
+        send(
+            &setup.gateway,
+            Command::EditTrigger {
+                id: added.id,
+                expected_revision: added.revision,
+                draft: draft.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(edited.name, draft.name);
+    assert!(edited.revision > added.revision);
+    let FiringOutcome::Opened { ticket } = outcome(&setup.fire(added.id).await) else {
+        panic!("no ticket");
+    };
+    let removed = send(&setup.gateway, Command::RemoveTrigger { id: added.id }).await;
+    assert_eq!(removed, Reply::Ok);
+    let gone = send(&setup.gateway, Command::TriggerFirings { id: added.id }).await;
+    assert_eq!(kind(gone), Some(ErrorKind::NotFound));
+    assert_eq!(setup.ticket(ticket).await.ticket.id, ticket);
+}
+
+/// TRG-001, TRG-003: bounds are checked when a trigger is saved.
+#[tokio::test]
+async fn triggers_are_bounded() {
+    let setup = setup().await;
+    let mut unnamed = setup.hourly();
+    unnamed.name = " ".into();
+    let refused = send(&setup.gateway, Command::AddTrigger { draft: unnamed }).await;
+    assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
+    let mut untitled = setup.hourly();
+    let TriggerAction::OpenTicket { template, .. } = &mut untitled.action;
+    template.title = String::new();
+    let refused = send(&setup.gateway, Command::AddTrigger { draft: untitled }).await;
+    assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
+    let mut elsewhere = setup.hourly();
+    elsewhere.project = Id::new_v4();
+    let refused = send(&setup.gateway, Command::AddTrigger { draft: elsewhere }).await;
+    assert_eq!(kind(refused), Some(ErrorKind::NotFound));
+    for _ in 0..MAX_TRIGGERS {
+        setup.add(setup.hourly()).await;
+    }
+    let refused = send(
+        &setup.gateway,
+        Command::AddTrigger {
+            draft: setup.hourly(),
+        },
+    )
+    .await;
+    assert_eq!(kind(refused), Some(ErrorKind::Conflict));
+}

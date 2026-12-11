@@ -48,6 +48,7 @@ pub use ticket_work::StartedTicket;
 mod ticket_desk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 mod tickets;
+mod triggers;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
 pub use messengers::Outbox;
@@ -3479,6 +3480,28 @@ impl Gateway {
                 let view = self.change_ticket(id, expected_revision, change).await?;
                 Ok(Reply::Ticket(Box::new(view)))
             }
+            Command::Triggers { project } => Ok(Reply::Triggers(self.list_triggers(project)?)),
+            Command::AddTrigger { draft } => Ok(Reply::Trigger(Box::new(
+                self.add_trigger(draft, a206_core::triggers::TriggerAuthor::User)?,
+            ))),
+            Command::EditTrigger {
+                id,
+                expected_revision,
+                draft,
+            } => Ok(Reply::Trigger(Box::new(self.edit_trigger(
+                id,
+                expected_revision,
+                draft,
+            )?))),
+            Command::SetTriggerEnabled { id, enabled } => Ok(Reply::Trigger(Box::new(
+                self.set_trigger_enabled(id, enabled)?,
+            ))),
+            Command::FireTrigger { id } => Ok(Reply::Trigger(Box::new(self.fire_trigger_now(id)?))),
+            Command::RemoveTrigger { id } => {
+                self.remove_trigger(id)?;
+                Ok(Reply::Ok)
+            }
+            Command::TriggerFirings { id } => Ok(Reply::TriggerFirings(self.trigger_firings(id)?)),
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,

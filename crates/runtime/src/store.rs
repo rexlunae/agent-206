@@ -6,7 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 mod tickets;
+mod triggers;
 pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};
+pub use triggers::TriggerWrite;
 
 /// Why durable gateway state could not be opened, read or written.
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +131,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS job_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, run TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
         db.execute_batch(tickets::SCHEMA)?;
+        db.execute_batch(triggers::SCHEMA)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -316,6 +319,7 @@ impl Store {
             )?;
         }
         tickets::write(&tx, tickets)?;
+        triggers::write(&tx, tickets.triggers)?;
         for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),

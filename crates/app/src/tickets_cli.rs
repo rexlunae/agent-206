@@ -213,7 +213,7 @@ impl<'a> Changed<'a> {
     }
 }
 
-fn link(text: &str) -> Result<Link> {
+pub(crate) fn link(text: &str) -> Result<Link> {
     let Some((kind, target)) = text.split_once('=') else {
         bail!("a link is KIND=TARGET, for example url=https://example.com");
     };
