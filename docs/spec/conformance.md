@@ -24,7 +24,7 @@ structure:
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 12 | 14 | 15 | 2 |
 | Tickets | 19 | 15 | 11 | 0 |
-| Triggers | 16 | 6 | 9 | 2 |
+| Triggers | 22 | 6 | 3 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
@@ -161,26 +161,30 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| TRG-001 | Partial | Jobs target a conversation, not an agent and project |
-| TRG-002 | Conforms | Each run is authorized against the conversation's current grants |
-| TRG-003 | Conforms | 256 jobs |
+| TRG-001 | Partial | Triggers (`a206_core::triggers`, `gateway/triggers.rs`, kept in the `triggers` table) carry an ID, a 1–200 byte name, a project, a target agent that must exist and be staffed on it when saved, a source, an action, enabled, author and history; no condition yet, and jobs still target a conversation until TRG-100 |
+| TRG-002 | Conforms | Each job run is authorized against the conversation's current grants; each trigger firing against the target agent's staffing and enabled state as they are then, else recorded `Refused` with the report and nothing opened (triggers test) |
+| TRG-003 | Conforms | 256 jobs; 256 triggers, the 257th refused with a conflict naming the limit (triggers test) |
 | TRG-010, TRG-011 | Conforms | `schedule.rs`, `parse_local` |
-| TRG-012 | Partial | A missed job runs once on start; lateness is not recorded |
+| TRG-012 | Partial | A missed trigger time fires once, its firing recording when it was due (`Firing::due`, `late_by`); a missed job runs once on start but its lateness is not recorded |
 | TRG-013 | Missing | "Not yet: jitter" in schedules.md |
 | TRG-020 – TRG-022 | Conforms | Heartbeat behavior ([schedules.md](../schedules.md#heartbeat-checks)) |
 | TRG-030 – TRG-033 | Conforms | Extension trigger checks |
-| TRG-040, TRG-041 | Missing | |
+| TRG-040 | Conforms | `TriggerSource::TicketEvent` names the changes it fires on (opened, status changed to a named status, closed, commented) and filters by assignee, owner, kind, priority, parent or link target. Every ticket write queues its change (`ticket_changes`) in its own transaction; the ticket supervisor fires each matching trigger once per change, noted in the firing's transaction (triggers test) |
+| TRG-041 | Conforms | A trigger never fires on a ticket it opened or on a change its own firing made; each firing carries the chain of ticket-event firings before it (`Firing::chain`), and the fifth step is recorded `Refused` with the chain (triggers test) |
 | TRG-050, TRG-051 | Missing | |
 | TRG-060 | Partial | `schedule_add` needs per-call approval; clock only, per conversation |
 | TRG-061 | Partial | 16 per conversation, not per agent |
 | TRG-062 | Conforms | Tools cannot set delivery, triggers or other targets |
-| TRG-070 – TRG-073 | Missing | |
+| TRG-070 | Conforms | An open-ticket action carries a template (kind, title, brief, acceptance, priority, parent, links), checked against ticket bounds when saved; a ticket change's description is appended to the brief under "From a ticket change", or to a coalescing comment |
+| TRG-071 | Conforms | The opened ticket's requester is `Requester::Trigger`, its owner and assignee the target agent, Ready (triggers test) |
+| TRG-072 | Conforms | With `coalesce` (the default), a firing while the ticket it opened last is open adds a gateway comment beginning `FIRED_AGAIN` and wakes the agent working it; that comment is never read as a run's outcome (`outcome_recorded`); once the ticket closes the next firing opens another |
+| TRG-073 | Conforms | Firings record `Opened { ticket }` or `Updated { ticket }`, saved in the same transaction as the ticket |
 | TRG-080 | Conflicts | Target is any conversation, not one of an agent's |
 | TRG-081 | Conforms | Refused when busy; run like a typed message |
 | TRG-082 | Partial | Heartbeat and trigger messages name the run; plain messages do not |
 | TRG-083 | Conforms | Job delivery ([schedules.md](../schedules.md#posting-replies-to-a-messenger)) |
-| TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart |
-| TRG-092 | Partial | Schedules page and `schedule` command; named for schedules, no edit command |
+| TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart. 50 firings per trigger in `trigger_firings`, written with the trigger and any ticket it changed; open-ticket firings end within their transaction, so none is left running |
+| TRG-092 | Partial | Commands `Triggers`, `AddTrigger`, `EditTrigger` (by revision), `SetTriggerEnabled`, `FireTrigger`, `RemoveTrigger`, `TriggerFirings`, and the `agent206 trigger` CLI over them; no Triggers page yet (jobs keep the Schedules page and `schedule` command) |
 | TRG-100 | Conflicts | Migration not written; jobs are the live model |
 
 ## Runs

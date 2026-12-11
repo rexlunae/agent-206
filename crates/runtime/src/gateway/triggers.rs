@@ -1,0 +1,685 @@
+//! Triggers (TRG-001): rules that perform an action for their target agent
+//! when their source fires. A clock source comes due on its schedule, read
+//! by the same scheduler as jobs; an open-ticket action opens a ticket the
+//! target agent owns, or comments on the one it opened last while that is
+//! still open. A trigger carries no authority: each firing is checked
+//! against the target agent's staffing as it is when it fires, and refused
+//! with the reason when that does not allow it (TRG-002). A firing is saved
+//! in the same transaction as the ticket it opened or updated (TRG-090).
+use super::{
+    Gateway, GatewayError, Result, check,
+    tickets::{Changer, check_party, entries, staffed, stored, validate_draft},
+};
+use crate::{
+    provider::now,
+    schedule,
+    store::{Fired, QueuedChange, Store, StoredTicket, TicketWrite, TriggerWrite},
+};
+use a206_core::{
+    Id,
+    tickets::Requester,
+    tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
+    triggers::{
+        FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_TRIGGERS, TicketChangeKind, Trigger,
+        TriggerAction, TriggerAuthor, TriggerDraft, TriggerSource,
+    },
+};
+use std::path::Path;
+
+/// Room a ticket-event trigger's brief leaves for the change it reports,
+/// so the ticket it opens always fits [`a206_core::tickets::MAX_BRIEF`].
+const EVENT_ROOM: usize = 1024;
+/// The most a change's description takes, leaving room for its heading.
+const MAX_DESCRIPTION: usize = EVENT_ROOM - 64;
+
+const MAX_NAME: usize = 200;
+const MAX_AGENT_ID: usize = 64;
+/// Longest link target a ticket filter matches, as a ticket's links are.
+const MAX_LINK: usize = 2048;
+/// Queued ticket changes looked at in one pass.
+const CHANGES_PER_PASS: u32 = 64;
+
+/// What fired a trigger.
+#[derive(Debug, Clone, Default)]
+struct Spark {
+    /// The time a clock source was due; none for any other firing.
+    due: Option<u64>,
+    /// What the source reports, appended to the ticket it opens or the
+    /// comment it adds (TRG-070).
+    text: Option<(&'static str, String)>,
+    /// The ticket-event firings that led to this one (TRG-041).
+    chain: Vec<Id>,
+    /// The queued ticket change it answers, with its number.
+    answers: Option<(i64, QueuedChange)>,
+}
+impl Spark {
+    fn by_hand(&self) -> bool {
+        self.due.is_none() && self.answers.is_none()
+    }
+}
+
+impl Gateway {
+    /// See [`a206_core::Command::Triggers`].
+    pub(super) fn list_triggers(&self, project: Option<Id>) -> Result<Vec<Trigger>> {
+        Ok(self.lock()?.triggers(project)?)
+    }
+
+    /// See [`a206_core::Command::TriggerFirings`].
+    pub(super) fn trigger_firings(&self, id: Id) -> Result<Vec<Firing>> {
+        let store = self.lock()?;
+        found(&store, id)?;
+        Ok(store.trigger_firings(id)?)
+    }
+
+    /// Add a trigger (TRG-001). Its target must be an agent staffed on its
+    /// project; whether that still holds is checked again at each firing.
+    pub(super) fn add_trigger(
+        &self,
+        draft: TriggerDraft,
+        author: TriggerAuthor,
+    ) -> Result<Trigger> {
+        let created = now();
+        let draft = checked(draft, created)?;
+        let next = first_due(&draft.source, created)?;
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        target(&store, &agents, &draft)?;
+        check(
+            store.trigger_count()? < MAX_TRIGGERS,
+            GatewayError::Conflict("a gateway keeps at most 256 triggers; remove one first"),
+        )?;
+        let trigger = Trigger {
+            id: Id::new_v4(),
+            name: draft.name,
+            project: draft.project,
+            agent: draft.agent,
+            source: draft.source,
+            action: draft.action,
+            enabled: true,
+            author,
+            created,
+            next,
+            last: None,
+            opened: None,
+            revision: 1,
+        };
+        save(&mut store, &trigger)?;
+        drop(store);
+        self.jobs_changed.notify_one();
+        Ok(trigger)
+    }
+
+    /// See [`a206_core::Command::EditTrigger`]. The history, enabled state
+    /// and author stay; a new schedule starts from now.
+    pub(super) fn edit_trigger(
+        &self,
+        id: Id,
+        expected_revision: u64,
+        draft: TriggerDraft,
+    ) -> Result<Trigger> {
+        let at = now();
+        let draft = checked(draft, at)?;
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        let mut trigger = found(&store, id)?;
+        check(
+            trigger.revision == expected_revision,
+            GatewayError::Conflict("the trigger changed since it was read"),
+        )?;
+        target(&store, &agents, &draft)?;
+        // Only a new schedule must still come due; an unchanged one keeps
+        // when it is next due, or that it is done.
+        if draft.source != trigger.source {
+            let next = first_due(&draft.source, at)?;
+            if trigger.enabled {
+                trigger.next = next;
+            }
+        }
+        // A ticket of another project or agent is no longer this trigger's
+        // to comment on.
+        if draft.project != trigger.project || draft.agent != trigger.agent {
+            trigger.opened = None;
+        }
+        trigger.name = draft.name;
+        trigger.project = draft.project;
+        trigger.agent = draft.agent;
+        trigger.source = draft.source;
+        trigger.action = draft.action;
+        trigger.revision = next_revision(&trigger)?;
+        save(&mut store, &trigger)?;
+        drop(store);
+        self.jobs_changed.notify_one();
+        Ok(trigger)
+    }
+
+    /// Enable or disable a trigger. Enabling starts its schedule from now:
+    /// times passed while it was disabled are skipped.
+    pub(super) fn set_trigger_enabled(&self, id: Id, enabled: bool) -> Result<Trigger> {
+        let mut store = self.lock()?;
+        let mut trigger = found(&store, id)?;
+        trigger.next = if enabled {
+            first_due(&trigger.source, now())?
+        } else {
+            None
+        };
+        trigger.enabled = enabled;
+        trigger.revision = next_revision(&trigger)?;
+        save(&mut store, &trigger)?;
+        drop(store);
+        self.jobs_changed.notify_one();
+        Ok(trigger)
+    }
+
+    /// Remove a trigger and its history. What it made stays.
+    pub(super) fn remove_trigger(&self, id: Id) -> Result<()> {
+        let mut store = self.lock()?;
+        let trigger = found(&store, id)?;
+        let fired = Fired {
+            writes: vec![TriggerWrite::Remove(id)],
+            ..Fired::default()
+        };
+        store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+        Ok(())
+    }
+
+    /// Fire a trigger now, by hand, leaving its schedule as it is.
+    pub(super) fn fire_trigger_now(&self, id: Id) -> Result<Trigger> {
+        let trigger = self.fire_trigger(id, now(), Spark::default())?;
+        self.tickets_changed();
+        Ok(trigger)
+    }
+
+    /// Fire every enabled trigger due at `now` once, however many of its
+    /// times passed since it last fired (TRG-012), and schedule its next
+    /// time. Returns when the next trigger is due. Nothing fires while the
+    /// gateway drains or stops.
+    pub fn fire_due_triggers(&self, now: u64) -> Result<Option<u64>> {
+        let Some(_work) = self.begin_background_work()? else {
+            return Ok(None);
+        };
+        let due: Vec<(Id, u64)> = self
+            .lock()?
+            .triggers(None)?
+            .into_iter()
+            .filter(|trigger| trigger.enabled)
+            .filter_map(|trigger| Some((trigger.id, trigger.next.filter(|at| *at <= now)?)))
+            .collect();
+        let fired = !due.is_empty();
+        for (id, at) in due {
+            let spark = Spark {
+                due: Some(at),
+                ..Spark::default()
+            };
+            if let Err(error) = self.fire_trigger(id, now, spark) {
+                crate::error::handle("fire_trigger", &error);
+            }
+        }
+        if fired {
+            self.tickets_changed();
+        }
+        Ok(self
+            .lock()?
+            .triggers(None)?
+            .iter()
+            .filter(|trigger| trigger.enabled)
+            .filter_map(|trigger| trigger.next)
+            .min())
+    }
+
+    /// Fire the ticket-event triggers each queued ticket change matches,
+    /// once each (TRG-040), then forget the change. A trigger never fires
+    /// on a ticket it opened or on its own change, and a chain of such
+    /// firings is refused at its fifth step (TRG-041). Returns whether any
+    /// trigger fired, or more changes wait, so the supervisor looks again.
+    pub fn answer_ticket_changes(&self) -> Result<bool> {
+        let Some(_work) = self.begin_background_work()? else {
+            return Ok(false);
+        };
+        let queued = self.lock()?.queued_ticket_changes(CHANGES_PER_PASS)?;
+        // More wait: the next pass takes them.
+        let mut fired = queued.len() == CHANGES_PER_PASS as usize;
+        for (n, change, answered) in queued {
+            let triggers = self.lock()?.triggers(Some(change.ticket.project))?;
+            for trigger in triggers {
+                if answered.contains(&trigger.id) || !fires_on(&trigger, &change) {
+                    continue;
+                }
+                let spark = Spark {
+                    due: None,
+                    text: Some(("From a ticket change", describe(&change))),
+                    chain: change.chain.clone(),
+                    answers: Some((n, change.clone())),
+                };
+                self.fire_trigger(trigger.id, now(), spark)?;
+                fired = true;
+            }
+            self.lock()?.forget_ticket_change(n)?;
+        }
+        if fired {
+            self.tickets_changed();
+        }
+        Ok(fired)
+    }
+
+    /// Fire `id` at `at` for `spark`. The firing and what it changed are
+    /// saved together.
+    fn fire_trigger(&self, id: Id, at: u64, spark: Spark) -> Result<Trigger> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        let mut trigger = found(&store, id)?;
+        // A ticket change is answered only by the trigger as it is now:
+        // still enabled, in the ticket's project, matching it, and enabled
+        // as it is since before the change was queued.
+        if let Some((n, change)) = &spark.answers
+            && (!fires_on(&trigger, change) || *n <= store.trigger_cutoff(id)?)
+        {
+            return Ok(trigger);
+        }
+        let due = spark.due;
+        if let Some(due) = due {
+            // Fired already, or changed since it was found due.
+            if !trigger.enabled || trigger.next != Some(due) {
+                return Ok(trigger);
+            }
+            match schedule_after(&trigger.source, at) {
+                Ok(next) => {
+                    trigger.next = next;
+                    trigger.enabled = next.is_some();
+                }
+                // A schedule that stopped resolving (a time zone removed from
+                // the system) is paused with the reason, never retried blindly.
+                Err(error) => {
+                    trigger.next = None;
+                    trigger.enabled = false;
+                    let report = crate::error::handle("fire_trigger", &error);
+                    return finish(
+                        &mut store,
+                        trigger,
+                        at,
+                        &spark,
+                        FiringOutcome::Refused(report),
+                    );
+                }
+            }
+        }
+        let firing = Firing {
+            id: Id::new_v4(),
+            at,
+            due,
+            by_hand: spark.by_hand(),
+            chain: spark.chain.clone(),
+            outcome: FiringOutcome::Running,
+            ended: None,
+        };
+        // A chain of ticket-event firings stops here (TRG-041).
+        if spark.chain.len() >= MAX_CHAIN {
+            let report = crate::error::handle(
+                "fire_trigger",
+                &GatewayError::Conflict(
+                    "a chain of ticket-event triggers stops after 4 firings; the firing records the chain",
+                ),
+            );
+            return finish(
+                &mut store,
+                trigger,
+                at,
+                &spark,
+                FiringOutcome::Refused(report),
+            );
+        }
+        // The target agent's staffing decides, as it is now (TRG-002).
+        let allowed = check_party(
+            &store,
+            &agents,
+            trigger.project,
+            &Party::Agent(trigger.agent.clone()),
+        );
+        if let Err(error) = allowed {
+            let report = crate::error::handle("fire_trigger", &error);
+            return finish(
+                &mut store,
+                trigger,
+                at,
+                &spark,
+                FiringOutcome::Refused(report),
+            );
+        }
+        // The changes this firing makes carry the chain on, when a ticket
+        // change fired it.
+        let chain = match trigger.source {
+            TriggerSource::TicketEvent { .. } => {
+                let mut chain = spark.chain.clone();
+                chain.push(trigger.id);
+                chain
+            }
+            TriggerSource::Clock { .. } => vec![],
+        };
+        let answers = spark.answers.as_ref().map(|(n, _)| (*n, trigger.id));
+        let TriggerAction::OpenTicket { template, coalesce } = trigger.action.clone();
+        // While the ticket it opened last is open, a coalescing trigger
+        // comments on it; once it closed or is gone, it opens another.
+        if let Some(ticket) = trigger.opened.filter(|_| coalesce)
+            && let Ok(StoredTicket { ticket, number }) = stored(&store, ticket)
+            && ticket.status.is_open()
+        {
+            let text = match &spark.text {
+                Some((_, text)) => format!("{FIRED_AGAIN}{}\n\n{text}", trigger.name),
+                None => format!("{FIRED_AGAIN}{}", trigger.name),
+            };
+            let fired = Fired {
+                chain,
+                answers,
+                ..Fired::default()
+            };
+            return comment(&mut store, trigger, firing, ticket, number, text, fired);
+        }
+        let draft = TicketDraft {
+            project: trigger.project,
+            kind: template.kind,
+            title: template.title,
+            brief: match &spark.text {
+                Some((heading, text)) => format!("{}\n\n## {heading}\n\n{text}", template.brief),
+                None => template.brief,
+            },
+            acceptance: template.acceptance,
+            priority: template.priority,
+            owner: Party::Agent(trigger.agent.clone()),
+            parent: template.parent,
+            depends_on: Default::default(),
+            links: template.links,
+            backlog: false,
+        };
+        let mut saved = None;
+        let opened = self.open_ticket_locked(
+            &mut store,
+            &agents,
+            &Changer::Trigger(trigger.id),
+            draft,
+            None,
+            |ticket: &Ticket| {
+                let mut next = trigger.clone();
+                next.opened = Some(ticket.id);
+                next.last = Some(Firing {
+                    outcome: FiringOutcome::Opened { ticket: ticket.id },
+                    ended: Some(at),
+                    ..firing.clone()
+                });
+                saved = Some(next.clone());
+                Fired {
+                    writes: vec![TriggerWrite::Save(Box::new(next))],
+                    chain,
+                    answers,
+                }
+            },
+        );
+        match (opened, saved) {
+            (Ok(_), Some(saved)) => Ok(saved),
+            (Ok(_), None) => Err(GatewayError::Invalid("the trigger's ticket was not saved")),
+            (Err(error), _) => {
+                let report = crate::error::handle("fire_trigger", &error);
+                finish(
+                    &mut store,
+                    trigger,
+                    at,
+                    &spark,
+                    FiringOutcome::Refused(report),
+                )
+            }
+        }
+    }
+}
+
+/// Save a firing that ended without changing a ticket.
+fn finish(
+    store: &mut Store,
+    mut trigger: Trigger,
+    at: u64,
+    spark: &Spark,
+    outcome: FiringOutcome,
+) -> Result<Trigger> {
+    trigger.last = Some(Firing {
+        id: Id::new_v4(),
+        at,
+        due: spark.due,
+        by_hand: spark.by_hand(),
+        chain: spark.chain.clone(),
+        outcome,
+        ended: Some(at),
+    });
+    let fired = Fired {
+        writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+        chain: vec![],
+        answers: spark.answers.as_ref().map(|(n, _)| (*n, trigger.id)),
+    };
+    store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+    Ok(trigger)
+}
+
+/// Whether `trigger` fires on `change` (TRG-040): it listens for one of
+/// the ways the ticket changed and the ticket matches its filter, and the
+/// ticket is not one it opened, nor the change its own (TRG-041).
+fn fires_on(trigger: &Trigger, change: &QueuedChange) -> bool {
+    let TriggerSource::TicketEvent { on, filter } = &trigger.source else {
+        return false;
+    };
+    trigger.enabled
+        && change.ticket.project == trigger.project
+        && change.ticket.requester != Requester::Trigger(trigger.id)
+        && change.chain.last() != Some(&trigger.id)
+        && change.changes.iter().any(|kind| on.contains(kind))
+        && filter.matches(&change.ticket)
+}
+
+/// What a ticket change says to the agent its firing serves.
+fn describe(change: &QueuedChange) -> String {
+    let what: Vec<String> = change
+        .changes
+        .iter()
+        .map(|kind| match kind {
+            TicketChangeKind::Opened => "was opened".to_owned(),
+            TicketChangeKind::StatusChanged(status) => format!("moved to {}", status.label()),
+            TicketChangeKind::Closed => "closed".to_owned(),
+            TicketChangeKind::Commented => "was commented on".to_owned(),
+        })
+        .collect();
+    let by = match &change.by {
+        Actor::User => "the user".to_owned(),
+        Actor::Agent(agent) => format!("agent {agent}"),
+        Actor::Gateway => "the gateway".to_owned(),
+    };
+    let mut text = format!(
+        "Ticket {} ({}), \"{}\", {}, by {by}. Its status is now {}.",
+        change.ticket.key,
+        change.ticket.id,
+        change.ticket.title,
+        what.join(", "),
+        change.ticket.status.label(),
+    );
+    if text.len() > MAX_DESCRIPTION {
+        let mut end = MAX_DESCRIPTION - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    text
+}
+
+/// Comment on `ticket`, the open ticket `trigger` opened last, and wake the
+/// agent working it (TRG-072), saving the firing with it.
+fn comment(
+    store: &mut Store,
+    mut trigger: Trigger,
+    firing: Firing,
+    ticket: Ticket,
+    number: u64,
+    text: String,
+    mut fired: Fired,
+) -> Result<Trigger> {
+    let mut next = ticket.clone();
+    next.revision = next
+        .revision
+        .checked_add(1)
+        .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
+    let first = store.last_ticket_entry(ticket.id)? + 1;
+    let written = entries(
+        first,
+        firing.at,
+        &Actor::Gateway,
+        vec![TicketEvent::Comment(text)],
+    );
+    let wakes: Vec<_> =
+        super::ticket_work::wake_for(&next, &Actor::Gateway, &written, &|id| id.to_string())
+            .into_iter()
+            .collect();
+    trigger.last = Some(Firing {
+        outcome: FiringOutcome::Updated { ticket: ticket.id },
+        ended: Some(firing.at),
+        ..firing
+    });
+    let write = TicketWrite {
+        entries: written,
+        ticket: next,
+        number,
+        new: false,
+        closure: None,
+        asked_from: None,
+    };
+    fired.writes = vec![TriggerWrite::Save(Box::new(trigger.clone()))];
+    store.persist_triggers(
+        &fired,
+        &[trigger.project],
+        std::slice::from_ref(&write),
+        &wakes,
+    )?;
+    Ok(trigger)
+}
+
+fn save(store: &mut Store, trigger: &Trigger) -> Result<()> {
+    let fired = Fired {
+        writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+        ..Fired::default()
+    };
+    store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+    Ok(())
+}
+
+fn found(store: &Store, id: Id) -> Result<Trigger> {
+    store
+        .trigger(id)?
+        .ok_or(GatewayError::NotFound("trigger: no such trigger"))
+}
+
+fn next_revision(trigger: &Trigger) -> Result<u64> {
+    trigger
+        .revision
+        .checked_add(1)
+        .ok_or(GatewayError::Conflict(
+            "the trigger's revision is exhausted",
+        ))
+}
+
+/// The draft with its name trimmed and its schedule resolved against
+/// `now`; refused when out of bounds.
+fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
+    draft.name = draft.name.trim().to_owned();
+    check(
+        !draft.name.is_empty() && draft.name.len() <= MAX_NAME,
+        GatewayError::Invalid("name: a trigger name is 1–200 bytes"),
+    )?;
+    check(
+        !draft.agent.is_empty() && draft.agent.len() <= MAX_AGENT_ID,
+        GatewayError::Invalid("agent: an agent id is 1–64 bytes"),
+    )?;
+    let TriggerAction::OpenTicket { template, .. } = &draft.action;
+    validate_draft(&TicketDraft {
+        project: draft.project,
+        kind: template.kind,
+        title: template.title.clone(),
+        brief: template.brief.clone(),
+        acceptance: template.acceptance.clone(),
+        priority: template.priority,
+        owner: Party::Agent(draft.agent.clone()),
+        parent: template.parent,
+        depends_on: Default::default(),
+        links: template.links.clone(),
+        backlog: false,
+    })?;
+    // Relative schedules count from now by this clock, not the client's.
+    draft.source = match draft.source {
+        TriggerSource::Clock { schedule } => TriggerSource::Clock {
+            schedule: schedule::resolve(schedule, now)?,
+        },
+        TriggerSource::TicketEvent { on, filter } => {
+            check(
+                !on.is_empty(),
+                GatewayError::Invalid("on: a ticket-event trigger names the changes it fires on"),
+            )?;
+            let TriggerAction::OpenTicket { template, .. } = &draft.action;
+            check(
+                template.brief.len() <= a206_core::tickets::MAX_BRIEF - EVENT_ROOM,
+                GatewayError::Invalid(
+                    "brief: a ticket-event trigger's brief is at most 15 KiB, leaving room for the change it reports",
+                ),
+            )?;
+            check(
+                filter
+                    .link
+                    .as_ref()
+                    .is_none_or(|link| !link.trim().is_empty() && link.len() <= MAX_LINK),
+                GatewayError::Invalid("filter: a link target is 1–2,048 bytes"),
+            )?;
+            check(
+                [&filter.assignee, &filter.owner]
+                    .into_iter()
+                    .flatten()
+                    .all(|party| {
+                        party
+                            .agent()
+                            .is_none_or(|a| !a.is_empty() && a.len() <= MAX_AGENT_ID)
+                    }),
+                GatewayError::Invalid("filter: an agent id is 1–64 bytes"),
+            )?;
+            TriggerSource::TicketEvent { on, filter }
+        }
+    };
+    Ok(draft)
+}
+
+/// The project exists, and the target agent exists and is staffed on it.
+fn target(store: &Store, agents: &Path, draft: &TriggerDraft) -> Result<()> {
+    check(
+        store.state.projects.iter().any(|p| p.id == draft.project),
+        GatewayError::NotFound("project: no such project"),
+    )?;
+    crate::agents::find(agents, &draft.agent)?;
+    check(
+        staffed(store, draft.project, &draft.agent),
+        GatewayError::Conflict("the agent is not staffed on the trigger's project"),
+    )?;
+    let TriggerAction::OpenTicket { template, .. } = &draft.action;
+    if let Some(parent) = template.parent {
+        let StoredTicket { ticket, .. } = stored(store, parent)?;
+        check(
+            ticket.project == draft.project,
+            GatewayError::Invalid("parent: the parent is a ticket of the trigger's project"),
+        )?;
+    }
+    Ok(())
+}
+
+/// When a clock source is first due; other sources are not timed.
+fn first_due(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
+    match source {
+        TriggerSource::Clock { schedule } => Ok(Some(schedule::first(schedule, now)?)),
+        TriggerSource::TicketEvent { .. } => Ok(None),
+    }
+}
+
+fn schedule_after(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
+    match source {
+        TriggerSource::Clock { schedule } => Ok(schedule::next_after(schedule, now)?),
+        TriggerSource::TicketEvent { .. } => Ok(None),
+    }
+}

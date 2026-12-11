@@ -100,7 +100,7 @@ fn kind(heartbeat: bool, trigger: Option<(String, String)>, args: &str) -> Resul
     })
 }
 
-fn schedule(
+pub(crate) fn schedule(
     at: Option<String>,
     after: Option<String>,
     every: Option<String>,

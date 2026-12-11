@@ -1,0 +1,498 @@
+//! `agent206 trigger`: rules that open a ticket for an agent when their
+//! source fires, over the same gateway commands every client uses
+//! (TRG-092). Output is TOML.
+use crate::tickets_cli::PriorityArg;
+use a206_core::{
+    Command, Reply,
+    tickets::{Party, TicketStatus},
+    tickets::{TicketKind, TicketPriority},
+    triggers::{
+        Firing, FiringOutcome, TicketChangeKind, TicketFilter, TicketTemplate, Trigger,
+        TriggerAction, TriggerDraft, TriggerSource,
+    },
+};
+use a206_runtime::client::Client;
+use anyhow::{Result, bail};
+use clap::Subcommand;
+use serde::Serialize;
+use uuid::Uuid;
+
+#[derive(Subcommand)]
+pub enum TriggerCommand {
+    /// List triggers with their next and latest firings.
+    List {
+        /// Only this project's triggers.
+        #[arg(long)]
+        project: Option<Uuid>,
+    },
+    /// Add a trigger that opens a ticket for an agent on a clock, or when
+    /// a ticket of the project changes. Give exactly one of --at, --in,
+    /// --every, --cron or --on.
+    Add(Box<TriggerArgs>),
+    /// Replace a trigger's definition, naming the revision you read.
+    Edit {
+        id: Uuid,
+        #[arg(long)]
+        revision: u64,
+        #[command(flatten)]
+        definition: Box<TriggerArgs>,
+    },
+    /// Let a trigger fire again, from now; times passed meanwhile are skipped.
+    Enable { id: Uuid },
+    /// Stop a trigger from firing until it is enabled.
+    Disable { id: Uuid },
+    /// Fire a trigger now, leaving its schedule as it is.
+    Fire { id: Uuid },
+    /// List a trigger's latest firings, newest first.
+    Firings { id: Uuid },
+    /// Remove a trigger and its history. Tickets it opened stay.
+    Remove { id: Uuid },
+}
+
+#[derive(clap::Args)]
+pub struct TriggerArgs {
+    /// The project whose agent the trigger serves.
+    project: Uuid,
+    /// The target agent, staffed on the project.
+    agent: String,
+    /// A short name for the trigger.
+    #[arg(long)]
+    name: String,
+    /// The title of each ticket it opens.
+    #[arg(long)]
+    title: String,
+    #[arg(long, default_value = "")]
+    brief: String,
+    /// Open goal tickets, whose children carry the work.
+    #[arg(long)]
+    goal: bool,
+    /// An acceptance criterion; repeat for more.
+    #[arg(long)]
+    criterion: Vec<String>,
+    #[arg(long, value_enum, default_value = "normal")]
+    priority: PriorityArg,
+    #[arg(long)]
+    parent: Option<Uuid>,
+    /// `work-item=ID`, `pull-request=URL`, `commit=SHA` or `url=URL`; repeat for more.
+    #[arg(long)]
+    link: Vec<String>,
+    /// Open a new ticket at every firing, rather than commenting on the
+    /// one it opened last while that is still open.
+    #[arg(long)]
+    no_coalesce: bool,
+    /// Once, at an RFC 3339 time such as 2026-10-18T09:00:00Z.
+    #[arg(long, group = "when")]
+    at: Option<String>,
+    /// Once, after this long (for example "90m" or "1d"), by the gateway's clock.
+    #[arg(long = "in", group = "when")]
+    after: Option<String>,
+    /// Repeatedly, at this interval (for example "90m" or "1d").
+    #[arg(long, group = "when")]
+    every: Option<String>,
+    /// Start the --every grid at this RFC 3339 time instead of when the
+    /// gateway accepts the trigger.
+    #[arg(long, requires = "every")]
+    anchor: Option<String>,
+    /// On a cron expression: five fields, or six with seconds first.
+    #[arg(long, group = "when")]
+    cron: Option<String>,
+    /// The IANA time zone of --cron, when not the gateway's own.
+    #[arg(long, requires = "cron")]
+    zone: Option<String>,
+    /// When a ticket of the project changes: `opened`, `closed`,
+    /// `commented`, or `status=STATUS` (backlog, ready, active, waiting,
+    /// review, done, cancelled); repeat for more.
+    #[arg(long, group = "when")]
+    on: Vec<String>,
+    /// With --on, only tickets assigned to `user` or this agent.
+    #[arg(long, requires = "on")]
+    if_assignee: Option<String>,
+    /// With --on, only tickets owned by `user` or this agent.
+    #[arg(long, requires = "on")]
+    if_owner: Option<String>,
+    /// With --on, only tickets of this priority.
+    #[arg(long, value_enum, requires = "on")]
+    if_priority: Option<PriorityArg>,
+    /// With --on, only children of this ticket.
+    #[arg(long, requires = "on")]
+    if_parent: Option<Uuid>,
+    /// With --on, only tickets carrying a link to exactly this target.
+    #[arg(long, requires = "on")]
+    if_link: Option<String>,
+}
+
+/// A way a ticket changes, as `--on` names it.
+fn change_kind(text: &str) -> Result<TicketChangeKind> {
+    Ok(match text {
+        "opened" => TicketChangeKind::Opened,
+        "closed" => TicketChangeKind::Closed,
+        "commented" => TicketChangeKind::Commented,
+        _ => {
+            let Some(status) = text.strip_prefix("status=") else {
+                bail!("--on is opened, closed, commented or status=STATUS");
+            };
+            let status = match status {
+                "backlog" => TicketStatus::Backlog,
+                "ready" => TicketStatus::Ready,
+                "active" => TicketStatus::Active,
+                "waiting" => TicketStatus::Waiting,
+                "review" => TicketStatus::Review,
+                "done" => TicketStatus::Done,
+                "cancelled" => TicketStatus::Cancelled,
+                _ => {
+                    bail!("a status is backlog, ready, active, waiting, review, done or cancelled")
+                }
+            };
+            TicketChangeKind::StatusChanged(status)
+        }
+    })
+}
+
+/// `user` is the user; `agent:ID` names an agent, also one whose id is
+/// `user`; any other text is an agent's id.
+fn party(text: String) -> Party {
+    if text == "user" {
+        Party::User
+    } else if let Some(agent) = text.strip_prefix("agent:") {
+        Party::Agent(agent.to_owned())
+    } else {
+        Party::Agent(text)
+    }
+}
+
+fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
+    let source = if args.on.is_empty() {
+        TriggerSource::Clock {
+            schedule: crate::schedule_cli::schedule(
+                args.at,
+                args.after,
+                args.every,
+                args.anchor,
+                args.cron,
+                args.zone,
+            )?,
+        }
+    } else {
+        TriggerSource::TicketEvent {
+            on: args
+                .on
+                .iter()
+                .map(|kind| change_kind(kind))
+                .collect::<Result<_>>()?,
+            filter: TicketFilter {
+                assignee: args.if_assignee.map(party),
+                owner: args.if_owner.map(party),
+                kind: None,
+                priority: args.if_priority.map(TicketPriority::from),
+                parent: args.if_parent,
+                link: args.if_link,
+            },
+        }
+    };
+    Ok(TriggerDraft {
+        name: args.name,
+        project: args.project,
+        agent: args.agent,
+        source,
+        action: TriggerAction::OpenTicket {
+            template: TicketTemplate {
+                kind: if args.goal {
+                    TicketKind::Goal
+                } else {
+                    TicketKind::Task
+                },
+                title: args.title,
+                brief: args.brief,
+                acceptance: args.criterion,
+                priority: TicketPriority::from(args.priority),
+                parent: args.parent,
+                links: args
+                    .link
+                    .iter()
+                    .map(|link| crate::tickets_cli::link(link))
+                    .collect::<Result<_>>()?,
+            },
+            coalesce: !args.no_coalesce,
+        },
+    })
+}
+
+/// A firing the gateway refused fails the command, with its report, after
+/// the trigger is printed.
+fn refusal(trigger: &Trigger) -> Result<()> {
+    match trigger.last.as_ref().map(|firing| &firing.outcome) {
+        Some(FiringOutcome::Refused(report)) => Err(report.clone().into()),
+        _ => Ok(()),
+    }
+}
+
+fn print(value: &impl Serialize) -> Result<()> {
+    print!("{}", toml::to_string_pretty(value)?);
+    Ok(())
+}
+
+async fn call(client: &Client, command: Command) -> Result<Reply> {
+    match client.call(command).await? {
+        Reply::Error(report) => Err(report.into()),
+        reply => Ok(reply),
+    }
+}
+
+async fn one(client: &Client, command: Command) -> Result<()> {
+    match call(client, command).await? {
+        Reply::Trigger(trigger) => print(&*trigger),
+        _ => bail!("gateway did not return the trigger"),
+    }
+}
+
+pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
+    match action {
+        TriggerCommand::List { project } => {
+            match call(client, Command::Triggers { project }).await? {
+                Reply::Triggers(triggers) => {
+                    #[derive(Serialize)]
+                    struct Listing {
+                        triggers: Vec<Trigger>,
+                    }
+                    print(&Listing { triggers })
+                }
+                _ => bail!("gateway did not return its triggers"),
+            }
+        }
+        TriggerCommand::Add(args) => {
+            one(
+                client,
+                Command::AddTrigger {
+                    draft: draft(*args)?,
+                },
+            )
+            .await
+        }
+        TriggerCommand::Edit {
+            id,
+            revision,
+            definition,
+        } => {
+            one(
+                client,
+                Command::EditTrigger {
+                    id,
+                    expected_revision: revision,
+                    draft: draft(*definition)?,
+                },
+            )
+            .await
+        }
+        TriggerCommand::Enable { id } => {
+            one(client, Command::SetTriggerEnabled { id, enabled: true }).await
+        }
+        TriggerCommand::Disable { id } => {
+            one(client, Command::SetTriggerEnabled { id, enabled: false }).await
+        }
+        TriggerCommand::Fire { id } => match call(client, Command::FireTrigger { id }).await? {
+            Reply::Trigger(trigger) => {
+                print(&*trigger)?;
+                refusal(&trigger)
+            }
+            _ => bail!("gateway did not return the trigger"),
+        },
+        TriggerCommand::Firings { id } => {
+            match call(client, Command::TriggerFirings { id }).await? {
+                Reply::TriggerFirings(firings) => {
+                    #[derive(Serialize)]
+                    struct History {
+                        firings: Vec<Firing>,
+                    }
+                    print(&History { firings })
+                }
+                _ => bail!("gateway did not return the trigger's firings"),
+            }
+        }
+        TriggerCommand::Remove { id } => match call(client, Command::RemoveTrigger { id }).await? {
+            Reply::Ok => Ok(()),
+            _ => bail!("gateway did not confirm the removal"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::Schedule;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        action: TriggerCommand,
+    }
+
+    #[test]
+    fn an_added_trigger_opens_the_ticket_it_describes_on_its_clock() {
+        let project = Uuid::new_v4();
+        let agent = format!("agent-{}", Uuid::new_v4().simple());
+        let title = format!("title {}", Uuid::new_v4());
+        let cli = Cli::try_parse_from([
+            "trigger",
+            "add",
+            &project.to_string(),
+            &agent,
+            "--name",
+            "nightly",
+            "--title",
+            &title,
+            "--criterion",
+            "one",
+            "--criterion",
+            "two",
+            "--priority",
+            "high",
+            "--link",
+            "url=https://example.org/",
+            "--every",
+            "1d",
+            "--no-coalesce",
+        ])
+        .unwrap();
+        let TriggerCommand::Add(args) = cli.action else {
+            panic!("not an add");
+        };
+        let draft = draft(*args).unwrap();
+        assert_eq!(draft.project, project);
+        assert_eq!(draft.agent, agent);
+        assert_eq!(
+            draft.source,
+            TriggerSource::Clock {
+                schedule: Schedule::Every {
+                    seconds: 86_400,
+                    anchor: None
+                }
+            }
+        );
+        let TriggerAction::OpenTicket { template, coalesce } = draft.action;
+        assert!(!coalesce);
+        assert_eq!(template.title, title);
+        assert_eq!(template.acceptance, ["one", "two"]);
+        assert_eq!(template.priority, TicketPriority::High);
+        assert_eq!(template.kind, TicketKind::Task);
+        assert_eq!(template.links.len(), 1);
+    }
+
+    #[test]
+    fn a_ticket_event_trigger_names_its_changes_and_filter() {
+        let project = Uuid::new_v4().to_string();
+        let owner = format!("agent-{}", Uuid::new_v4().simple());
+        let cli = Cli::try_parse_from([
+            "trigger",
+            "add",
+            &project,
+            "a",
+            "--name",
+            "n",
+            "--title",
+            "t",
+            "--on",
+            "closed",
+            "--on",
+            "status=review",
+            "--if-owner",
+            &owner,
+            "--if-priority",
+            "urgent",
+        ])
+        .unwrap();
+        let TriggerCommand::Add(args) = cli.action else {
+            panic!("not an add");
+        };
+        let TriggerSource::TicketEvent { on, filter } = draft(*args).unwrap().source else {
+            panic!("not a ticket-event source");
+        };
+        assert_eq!(
+            on.into_iter().collect::<Vec<_>>(),
+            [
+                TicketChangeKind::StatusChanged(TicketStatus::Review),
+                TicketChangeKind::Closed
+            ]
+        );
+        assert_eq!(filter.owner, Some(Party::Agent(owner)));
+        assert_eq!(filter.priority, Some(TicketPriority::Urgent));
+        assert_eq!(filter.assignee, None);
+        // A clock and a ticket change cannot both fire one trigger.
+        assert!(
+            Cli::try_parse_from([
+                "trigger", "add", &project, "a", "--name", "n", "--title", "t", "--on", "closed",
+                "--every", "1h",
+            ])
+            .is_err()
+        );
+        assert!(change_kind("status=nowhere").is_err());
+    }
+
+    #[test]
+    fn a_refused_firing_fails_the_command() {
+        let report = a206_core::ErrorReport {
+            kind: a206_core::ErrorKind::Conflict,
+            message: "the agent is not staffed on the ticket's project".into(),
+            source: None,
+            correlation: None,
+        };
+        let firing = |outcome| Firing {
+            id: Uuid::new_v4(),
+            at: 1,
+            due: None,
+            by_hand: true,
+            outcome,
+            ended: Some(1),
+            chain: vec![],
+        };
+        let mut trigger = Trigger {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            project: Uuid::new_v4(),
+            agent: "a".into(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at: 2 },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: "t".into(),
+                    brief: String::new(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+            enabled: true,
+            author: Default::default(),
+            created: 1,
+            next: None,
+            last: Some(firing(FiringOutcome::Refused(report))),
+            opened: None,
+            revision: 1,
+        };
+        assert!(refusal(&trigger).is_err());
+        trigger.last = Some(firing(FiringOutcome::Opened {
+            ticket: Uuid::new_v4(),
+        }));
+        assert!(refusal(&trigger).is_ok());
+    }
+
+    #[test]
+    fn a_trigger_needs_exactly_one_time() {
+        let project = Uuid::new_v4().to_string();
+        let base = [
+            "trigger", "add", &project, "a", "--name", "n", "--title", "t",
+        ];
+        let none = Cli::try_parse_from(base).unwrap();
+        let TriggerCommand::Add(args) = none.action else {
+            panic!("not an add");
+        };
+        assert!(draft(*args).is_err());
+        let mut both = base.to_vec();
+        both.extend(["--every", "1h", "--cron", "0 * * * *"]);
+        assert!(Cli::try_parse_from(both).is_err());
+    }
+}

@@ -20,6 +20,7 @@ pub mod ssh_host;
 pub mod teams;
 pub mod tickets;
 pub mod tools;
+pub mod triggers;
 pub mod web_search;
 pub use agents::{
     Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, PersonalityProposal, Staffing,
@@ -2048,6 +2049,38 @@ pub enum Command {
         expected_revision: Option<u64>,
         change: TicketChange,
     },
+    /// The triggers of `project`, or every trigger when unset (TRG-092).
+    Triggers {
+        project: Option<Id>,
+    },
+    /// Add a trigger as the user (TRG-001).
+    AddTrigger {
+        draft: triggers::TriggerDraft,
+    },
+    /// Replace a trigger's definition; `expected_revision` names the
+    /// revision the user read. Its history and enabled state stay.
+    EditTrigger {
+        id: Id,
+        expected_revision: u64,
+        draft: triggers::TriggerDraft,
+    },
+    /// Enable or disable a trigger. Enabling one starts its schedule from now.
+    SetTriggerEnabled {
+        id: Id,
+        enabled: bool,
+    },
+    /// Fire a trigger now, leaving its schedule as it is.
+    FireTrigger {
+        id: Id,
+    },
+    /// Remove a trigger and its history; what it made stays.
+    RemoveTrigger {
+        id: Id,
+    },
+    /// A trigger's latest firings, newest first (TRG-090).
+    TriggerFirings {
+        id: Id,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -2161,6 +2194,13 @@ impl Command {
             Self::AgentQueue { .. } => "agent_queue",
             Self::OpenTicket { .. } => "open_ticket",
             Self::ChangeTicket { .. } => "change_ticket",
+            Self::Triggers { .. } => "triggers",
+            Self::AddTrigger { .. } => "add_trigger",
+            Self::EditTrigger { .. } => "edit_trigger",
+            Self::SetTriggerEnabled { .. } => "set_trigger_enabled",
+            Self::FireTrigger { .. } => "fire_trigger",
+            Self::RemoveTrigger { .. } => "remove_trigger",
+            Self::TriggerFirings { .. } => "trigger_firings",
         }
     }
 }
@@ -2199,6 +2239,9 @@ pub enum Reply {
     WorkItem(Box<WorkItem>),
     Tickets(TicketPage),
     Ticket(Box<TicketView>),
+    Triggers(Vec<triggers::Trigger>),
+    Trigger(Box<triggers::Trigger>),
+    TriggerFirings(Vec<triggers::Firing>),
     TicketHistory(TicketHistory),
     TicketTrail(TicketTrail),
     AgentQueue(Box<AgentQueue>),

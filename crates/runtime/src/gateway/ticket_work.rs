@@ -135,6 +135,11 @@ impl Gateway {
             if let Err(error) = self.settle_unrecorded_outcomes() {
                 crate::error::handle("settle_unrecorded_outcomes", &error);
             }
+            // Ticket-event triggers answer what changed first, so tickets
+            // they open start in this pass.
+            if let Err(error) = self.answer_ticket_changes() {
+                crate::error::handle("answer_ticket_changes", &error);
+            }
             if let Err(error) = self.deliver_wakes() {
                 crate::error::handle("deliver_wakes", &error);
             }
@@ -946,7 +951,8 @@ fn sent_for_review(store: &Store, ticket: Id) -> Result<Option<u64>> {
 }
 
 /// Whether an outcome of a run was recorded on `ticket` since it last
-/// became Active: every recorded outcome is a comment of the gateway's.
+/// became Active: every recorded outcome is a comment of the gateway's,
+/// other than a trigger's.
 /// Read newest first in pages, only back to that activation.
 fn outcome_recorded(store: &Store, ticket: Id) -> Result<bool> {
     const PAGE: u32 = 64;
@@ -963,7 +969,12 @@ fn outcome_recorded(store: &Store, ticket: Id) -> Result<bool> {
             ) {
                 return Ok(false);
             }
-            if entry.by == Actor::Gateway && matches!(entry.event, TicketEvent::Comment(_)) {
+            // A trigger's comment on the ticket it opened is news, not a
+            // run's outcome (TRG-072).
+            if entry.by == Actor::Gateway
+                && matches!(&entry.event, TicketEvent::Comment(text)
+                    if !text.starts_with(a206_core::triggers::FIRED_AGAIN))
+            {
                 return Ok(true);
             }
         }
@@ -2336,5 +2347,273 @@ mod tests {
             };
             assert_eq!(wake_with(&held, &Actor::User, vec![nonce()]), None);
         }
+    }
+
+    /// A coalescing trigger's comment on the Active ticket it opened is
+    /// news for the agent working it (TRG-072), never taken for the
+    /// outcome of that agent's run.
+    #[tokio::test]
+    async fn a_triggers_comment_wakes_the_agent_and_is_no_run_outcome() {
+        use a206_core::{
+            schedule::Schedule,
+            triggers::{FiringOutcome, TicketTemplate, TriggerAction, TriggerDraft, TriggerSource},
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let draft = TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::Every {
+                    seconds: 3600,
+                    anchor: None,
+                },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+        };
+        let Reply::Trigger(trigger) = gateway.handle(Command::AddTrigger { draft }).await.unwrap()
+        else {
+            panic!("no trigger");
+        };
+        let Reply::Trigger(fired) = gateway
+            .handle(Command::FireTrigger { id: trigger.id })
+            .await
+            .unwrap()
+        else {
+            panic!("not fired");
+        };
+        let Some(FiringOutcome::Opened { ticket }) = fired.last.map(|f| f.outcome) else {
+            panic!("no ticket opened");
+        };
+        // The agent's run took its brief and is recorded as under way.
+        gateway.start_ticket(ticket, &agent).unwrap().unwrap();
+        assert!(!outcome_recorded(&gateway.lock().unwrap(), ticket).unwrap());
+        let Reply::Trigger(again) = gateway
+            .handle(Command::FireTrigger { id: trigger.id })
+            .await
+            .unwrap()
+        else {
+            panic!("not fired");
+        };
+        assert_eq!(
+            again.last.map(|f| f.outcome),
+            Some(FiringOutcome::Updated { ticket })
+        );
+        let store = gateway.lock().unwrap();
+        let wakes = store.wakes_of(ticket, 8).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert!(wakes[0].1.text.contains(&trigger.name));
+        assert!(!outcome_recorded(&store, ticket).unwrap());
+    }
+
+    /// A trigger whose one time has passed can still be edited while its
+    /// schedule stays as it is; only a changed schedule must come due.
+    #[tokio::test]
+    async fn a_finished_triggers_passed_time_does_not_block_an_edit() {
+        use a206_core::{
+            schedule::Schedule,
+            triggers::{TicketTemplate, TriggerAction, TriggerDraft, TriggerSource},
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let draft = |at: u64| TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+        };
+        let added = gateway
+            .add_trigger(draft(now() + 3600), Default::default())
+            .unwrap();
+        // As if its time came and went: it fired and is done.
+        let passed = now() - 60;
+        let mut done = added.clone();
+        done.source = TriggerSource::Clock {
+            schedule: Schedule::At { at: passed },
+        };
+        done.enabled = false;
+        done.next = None;
+        gateway
+            .lock()
+            .unwrap()
+            .persist_triggers(
+                &crate::store::Fired {
+                    writes: vec![crate::store::TriggerWrite::Save(Box::new(done.clone()))],
+                    ..Default::default()
+                },
+                &[project],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let edited = gateway
+            .edit_trigger(done.id, done.revision, draft(passed))
+            .unwrap();
+        assert_eq!(edited.next, None);
+        assert!(!edited.enabled);
+        // A changed time that has passed is refused.
+        assert!(
+            gateway
+                .edit_trigger(done.id, edited.revision, draft(passed - 60))
+                .is_err()
+        );
+    }
+
+    /// TRG-041: a ticket a chain of firings opened or commented on keeps
+    /// the longest such chain, so the gateway's or an agent's later change
+    /// to it carries the chain on (two coalescing triggers waking each
+    /// other's agents still stop); the user's own change starts afresh.
+    #[tokio::test]
+    async fn a_tickets_chain_grows_with_coalescing_and_ends_at_the_user() {
+        use a206_core::triggers::{
+            TicketChangeKind, TicketFilter, TicketTemplate, TriggerAction, TriggerDraft,
+            TriggerSource,
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let trigger = |when: TicketPriority, makes: TicketPriority, coalesce: bool| TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::TicketEvent {
+                on: [TicketChangeKind::Opened].into(),
+                filter: TicketFilter {
+                    priority: Some(when),
+                    ..TicketFilter::default()
+                },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: makes,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce,
+            },
+        };
+        let add = |draft| async {
+            let Reply::Trigger(added) =
+                gateway.handle(Command::AddTrigger { draft }).await.unwrap()
+            else {
+                panic!("no trigger");
+            };
+            added
+        };
+        let a = add(trigger(TicketPriority::Urgent, TicketPriority::High, false)).await;
+        let b = add(trigger(TicketPriority::High, TicketPriority::Low, true)).await;
+        let open = |priority| {
+            let draft = TicketDraft {
+                project,
+                kind: TicketKind::Task,
+                title: nonce(),
+                brief: nonce(),
+                acceptance: vec![],
+                priority,
+                owner: Party::Agent(agent.clone()),
+                parent: None,
+                depends_on: BTreeSet::new(),
+                links: vec![],
+                backlog: false,
+            };
+            let gateway = &gateway;
+            async move {
+                let reply = gateway.handle(Command::OpenTicket { draft }).await.unwrap();
+                assert!(matches!(reply, Reply::Ticket(_)));
+            }
+        };
+        let settle = || {
+            for _ in 0..8 {
+                if !gateway.answer_ticket_changes().unwrap() {
+                    return;
+                }
+            }
+            panic!("triggers kept firing");
+        };
+        // The user's High ticket: `b` opens its Low ticket, chain [b].
+        open(TicketPriority::High).await;
+        settle();
+        let low = gateway
+            .lock()
+            .unwrap()
+            .trigger(b.id)
+            .unwrap()
+            .unwrap()
+            .opened
+            .unwrap();
+        // The user's Urgent ticket: `a` opens a High one, which `b` answers
+        // by commenting on its Low ticket with the chain [a, b].
+        open(TicketPriority::Urgent).await;
+        settle();
+        let comment = TicketChange::Comment(nonce());
+        let queued = |by: Changer| {
+            let gateway = &gateway;
+            let comment = comment.clone();
+            async move {
+                gateway
+                    .change_ticket_as(&by, low, None, vec![comment], None)
+                    .await
+                    .unwrap();
+                let queued = gateway.lock().unwrap().queued_ticket_changes(50).unwrap();
+                let (n, change, _) = queued.last().unwrap().clone();
+                gateway.lock().unwrap().forget_ticket_change(n).unwrap();
+                change.chain
+            }
+        };
+        // The gateway's own comment, as a run's outcome is recorded.
+        assert_eq!(queued(Changer::Trigger(Id::new_v4())).await, [a.id, b.id]);
+        assert_eq!(queued(Changer::User).await, Vec::<Id>::new());
+        // Moved to a clock, `b` comments on the same ticket with a chain of
+        // its own: none, whatever the ticket keeps.
+        let current = gateway.lock().unwrap().trigger(b.id).unwrap().unwrap();
+        let mut draft = trigger(TicketPriority::High, TicketPriority::Low, true);
+        draft.name = current.name.clone();
+        draft.source = TriggerSource::Clock {
+            schedule: a206_core::schedule::Schedule::Every {
+                seconds: 3600,
+                anchor: None,
+            },
+        };
+        let edited = gateway.handle(Command::EditTrigger {
+            id: b.id,
+            expected_revision: current.revision,
+            draft,
+        });
+        assert!(matches!(edited.await.unwrap(), Reply::Trigger(_)));
+        let fired = gateway.handle(Command::FireTrigger { id: b.id });
+        assert!(matches!(fired.await.unwrap(), Reply::Trigger(_)));
+        let queued = gateway.lock().unwrap().queued_ticket_changes(50).unwrap();
+        let (_, change, _) = queued.last().unwrap();
+        assert_eq!(change.ticket.id, low);
+        assert!(change.chain.is_empty(), "{:?}", change.chain);
     }
 }

@@ -36,6 +36,8 @@ pub(super) enum Changer {
         agent: String,
         conversation: Id,
     },
+    /// A trigger's firing (TRG-071), recorded as the gateway's.
+    Trigger(Id),
 }
 
 /// A project's tickets by id, as summaries.
@@ -197,18 +199,26 @@ impl Gateway {
         draft: TicketDraft,
         asking: Option<Id>,
     ) -> Result<TicketView> {
-        validate_text("title", &draft.title, MAX_TITLE, true)?;
-        validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
-        validate_links(&draft.links)?;
-        check(
-            draft.acceptance.len() <= MAX_CRITERIA,
-            GatewayError::Invalid("acceptance: a ticket has at most 64 criteria"),
-        )?;
-        for criterion in &draft.acceptance {
-            validate_text("acceptance", criterion, MAX_CRITERION, true)?;
-        }
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
+        self.open_ticket_locked(&mut store, &agents, by, draft, asking, |_| {
+            crate::store::Fired::default()
+        })
+    }
+
+    /// [`Gateway::open_ticket_as`] under the state lock, saving the
+    /// trigger changes `with` makes of the new ticket in the same
+    /// transaction.
+    pub(super) fn open_ticket_locked(
+        &self,
+        store: &mut Store,
+        agents: &std::path::Path,
+        by: &Changer,
+        draft: TicketDraft,
+        asking: Option<Id>,
+        with: impl FnOnce(&Ticket) -> crate::store::Fired,
+    ) -> Result<TicketView> {
+        validate_draft(&draft)?;
         let project = store
             .state
             .projects
@@ -216,15 +226,16 @@ impl Gateway {
             .find(|p| p.id == draft.project)
             .ok_or(GatewayError::NotFound("project: no such project"))?;
         let prefix = key_prefix(&project.name);
-        check_party(&store, &agents, draft.project, &draft.owner)?;
+        check_party(store, agents, draft.project, &draft.owner)?;
         let (requester, actor, run) = match by {
             Changer::User => (Requester::User, Actor::User, None),
+            Changer::Trigger(trigger) => (Requester::Trigger(*trigger), Actor::Gateway, None),
             Changer::Agent {
                 agent,
                 conversation,
             } => {
                 let (project, root) =
-                    super::ticket_desk::caller(&store, &agents, agent, *conversation)?;
+                    super::ticket_desk::caller(store, agents, agent, *conversation)?;
                 check(
                     draft.project == project,
                     GatewayError::Denied(
@@ -232,7 +243,7 @@ impl Gateway {
                     ),
                 )?;
                 let requester = Requester::Agent(agent.clone());
-                let definition = crate::agents::find(&agents, agent)?.definition;
+                let definition = crate::agents::find(agents, agent)?.definition;
                 routed(&definition, agent, &requester, &draft.owner)?;
                 check(
                     store.open_tickets_requested_by(agent)? < MAX_OPENED_BY_AGENT,
@@ -275,7 +286,7 @@ impl Gateway {
             store.open_ticket_count(draft.project)? < MAX_OPEN_PER_PROJECT,
             GatewayError::Conflict("the project already has 4,096 open tickets"),
         )?;
-        let tickets = project_map(&store, draft.project)?;
+        let tickets = project_map(store, draft.project)?;
         let id = Id::new_v4();
         check_relations(&tickets, id, draft.parent, &draft.depends_on)?;
         let number = store.next_ticket_number(draft.project)?;
@@ -351,7 +362,8 @@ impl Gateway {
             closure: None,
             asked_from: asking,
         };
-        store.persist_tickets(std::slice::from_ref(&write))?;
+        let fired = with(&write.ticket);
+        store.persist_triggers(&fired, &[], std::slice::from_ref(&write), &[])?;
         // Counted under the state lock it was checked under.
         if let Some((root, origin, opened)) = run {
             self.opened_in_run
@@ -359,7 +371,7 @@ impl Gateway {
                 .map_err(super::poisoned("run"))?
                 .insert(root, (origin, opened + 1));
         }
-        view(&store, write.ticket)
+        view(store, write.ticket)
     }
 
     /// Change a ticket as the user. When the change closes it, the leases
@@ -498,6 +510,7 @@ impl Gateway {
         )?;
         let (by, agent) = match changer {
             Changer::User => (Actor::User, None),
+            Changer::Trigger(_) => (Actor::Gateway, None),
             Changer::Agent {
                 agent,
                 conversation,
@@ -997,6 +1010,21 @@ pub(super) fn entries(
         .collect()
 }
 
+/// Check a new ticket's text and links against their bounds.
+pub(super) fn validate_draft(draft: &TicketDraft) -> Result<()> {
+    validate_text("title", &draft.title, MAX_TITLE, true)?;
+    validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
+    validate_links(&draft.links)?;
+    check(
+        draft.acceptance.len() <= MAX_CRITERIA,
+        GatewayError::Invalid("acceptance: a ticket has at most 64 criteria"),
+    )?;
+    for criterion in &draft.acceptance {
+        validate_text("acceptance", criterion, MAX_CRITERION, true)?;
+    }
+    Ok(())
+}
+
 fn validate_text(field: &'static str, text: &str, max: usize, required: bool) -> Result<()> {
     let message = match field {
         "title" => "title: a ticket title is 1–160 bytes",
@@ -1030,7 +1058,12 @@ fn validate_links(links: &[Link]) -> Result<()> {
 /// A new owner or assignee that is an agent must be enabled and staffed on
 /// the ticket's project: a ticket carries no authority, so whoever works it
 /// does so under their own staffing (TKT-003, AGT-007).
-fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Party) -> Result<()> {
+pub(super) fn check_party(
+    store: &Store,
+    agents: &std::path::Path,
+    project: Id,
+    party: &Party,
+) -> Result<()> {
     if let Party::Agent(agent) = party {
         check(
             !agent.is_empty() && agent.len() <= MAX_AGENT_ID,
