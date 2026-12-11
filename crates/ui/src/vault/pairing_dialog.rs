@@ -39,9 +39,16 @@ pub(super) struct UnpairedGateway {
     pub(super) pid: u32,
     pub(super) outdated: bool,
     pub(super) active_work: usize,
-    pub(super) draining: bool,
+    pub(super) pending_restart: bool,
+    pub(super) accepting_work: bool,
     pub(super) remote: bool,
     pub(super) build: Option<String>,
+}
+
+impl UnpairedGateway {
+    pub(super) fn is_draining(&self) -> bool {
+        self.pending_restart || !self.accepting_work
+    }
 }
 
 /// Returns details of the running gateway when it explicitly reports
@@ -59,7 +66,8 @@ pub(super) fn unpaired_gateway(report: Option<&GatewayReport>) -> Option<Unpaire
         pid: info.pid,
         outdated: info.is_outdated(BUILD_ID),
         active_work: info.active_work(),
-        draining: report.pending_restart || info.accepting_work == Some(false),
+        pending_restart: report.pending_restart,
+        accepting_work: info.accepting_work != Some(false),
         remote: is_remote_target(&report.target),
         build: info.build.clone(),
     })
@@ -138,6 +146,7 @@ pub(crate) fn VaultPairingDialog() -> Element {
     // When set to the old gateway PID, automatically pair once the restarted
     // (new PID, current build) gateway comes back up.
     let mut pair_after_restart = use_signal(|| None::<u32>);
+    let mut restart_request = use_signal(|| 0_u64);
     let code = use_signal(String::new);
     let password = use_signal(String::new);
 
@@ -411,7 +420,10 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 pair_after_restart.set(None);
                 auto_pair(false, totp_enrolled);
             }
-        } else if gw.pid == old_pid && !gw.draining && state.error.read().is_some() {
+        } else if gw.pid == old_pid
+            && !gw.pending_restart
+            && (error.read().is_some() || state.error.read().is_some())
+        {
             // Restart failed without replacing the gateway: stop waiting.
             pair_after_restart.set(None);
         }
@@ -437,6 +449,8 @@ pub(crate) fn VaultPairingDialog() -> Element {
         take(password);
         step_up.set(false);
         pair_after_restart.set(None);
+        let next_req = restart_request.peek().wrapping_add(1);
+        restart_request.set(next_req);
         error.set(None);
         dismissed_pid.set(unpaired.peek().as_ref().map(|g| g.pid));
         kind.set(PromptKind::Hidden);
@@ -460,8 +474,34 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 } else {
                     pair_after_restart.set(None);
                 }
+                let req_id = restart_request.peek().wrapping_add(1);
+                restart_request.set(req_id);
                 error.set(None);
-                crate::control_gateway(state, action);
+                crate::control_gateway_with(state, action, move |report| {
+                    let same_request = restart_request.try_read().is_ok_and(|id| *id == req_id);
+                    let visible = same_request
+                        && kind.try_read().is_ok_and(|k| *k != PromptKind::Hidden)
+                        && !other_modal_open.try_read().is_ok_and(|open| *open)
+                        && unpaired.try_read().ok().and_then(|g| g.as_ref().map(|gw| gw.pid))
+                            .is_some_and(|pid| {
+                                dismissed_pid.try_read().is_ok_and(|d| *d != Some(pid))
+                            });
+                    if !visible {
+                        return false;
+                    }
+                    if let Ok(mut pending) = pair_after_restart.try_write() {
+                        *pending = None;
+                    }
+                    if let Ok(mut slot) = error.try_write() {
+                        *slot = Some(super::Failure {
+                            title: gateway_action_error_title(action).into(),
+                            report,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                });
             },
             on_open_security: move |()| {
                 dismiss();
@@ -490,6 +530,14 @@ async fn session_is_locked(sess: &Session) -> bool {
     }
 }
 
+fn gateway_action_error_title(action: GatewayAction) -> &'static str {
+    match action {
+        GatewayAction::RestartWhenIdle => "Could not schedule gateway restart",
+        GatewayAction::CancelRestart => "Could not cancel gateway restart",
+        _ => "Could not restart gateway",
+    }
+}
+
 #[component]
 pub(super) fn VaultPairingModal(
     kind: PromptKind,
@@ -506,8 +554,11 @@ pub(super) fn VaultPairingModal(
     on_dismiss: EventHandler<()>,
     on_dismiss_error: EventHandler<()>,
 ) -> Element {
+    let mut confirm_now = use_signal(|| false);
     let availability = Availability::enabled_when(!busy);
     let outdated = gateway.outdated;
+    let draining = gateway.is_draining();
+    let can_auto_pair = matches!(kind, PromptKind::PairUnlocked { .. });
     let gw_build = gateway
         .build
         .as_deref()
@@ -521,15 +572,40 @@ pub(super) fn VaultPairingModal(
                     "The remote gateway is running {gw_build} (this client is {BUILD_ID}) and is not paired with its vault. Update and restart the remote gateway first, then pair it."
                 ),
             )
-        } else if gateway.draining {
+        } else if gateway.pending_restart {
             (
                 "Waiting to restart gateway",
-                format!(
-                    "Waiting for {} active task(s) to finish before restarting to {BUILD_ID}. Pairing will follow once the new gateway starts.",
-                    gateway.active_work
-                ),
+                if gateway.active_work > 0 {
+                    if can_auto_pair {
+                        format!(
+                            "Waiting for {} active task(s) to finish before restarting to {BUILD_ID}. New work is paused; pairing will follow once the new gateway starts.",
+                            gateway.active_work
+                        )
+                    } else {
+                        format!(
+                            "Waiting for {} active task(s) to finish before restarting to {BUILD_ID}. New work is paused.",
+                            gateway.active_work
+                        )
+                    }
+                } else {
+                    format!("Background work finished; restarting gateway to {BUILD_ID}…")
+                },
             )
-        } else if matches!(kind, PromptKind::PairUnlocked { .. }) {
+        } else if !gateway.accepting_work {
+            (
+                "Gateway is draining",
+                if gateway.active_work > 0 {
+                    format!(
+                        "New work is paused while {} active task(s) finish, and no restart is currently scheduled. Schedule a restart when idle, restart now, or resume accepting work.",
+                        gateway.active_work
+                    )
+                } else {
+                    format!(
+                        "New work is paused and no restart is currently scheduled. Restart the gateway to {BUILD_ID} or resume accepting work."
+                    )
+                },
+            )
+        } else if can_auto_pair {
             (
                 "Restart gateway before pairing",
                 format!(
@@ -566,11 +642,14 @@ pub(super) fn VaultPairingModal(
         }
     };
 
+    let confirming = confirm_now();
+
     rsx! {
         Dialog {
             open: true,
             onclose: move |()| {
                 if !busy {
+                    confirm_now.set(false);
                     on_dismiss.call(());
                 }
             },
@@ -580,67 +659,168 @@ pub(super) fn VaultPairingModal(
             close_label: name!("Dismiss vault pairing prompt"),
             footer: rsx! {
                 if outdated && !gateway.remote && !matches!(kind, PromptKind::RemoteGateway(_)) {
-                    {
-                        let can_auto_pair = matches!(kind, PromptKind::PairUnlocked { .. });
-                        if gateway.draining {
-                            rsx! {
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    availability: availability.clone(),
-                                    onclick: move |_| on_restart.call((GatewayAction::CancelRestart, false)),
-                                    "Cancel restart"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    availability: availability.clone(),
-                                    onclick: move |_| on_dismiss.call(()),
-                                    "Not now"
+                    if draining {
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: availability.clone(),
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_dismiss.call(());
+                            },
+                            "Not now"
+                        }
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: availability.clone(),
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_restart.call((GatewayAction::CancelRestart, false));
+                            },
+                            if gateway.pending_restart {
+                                "Cancel restart"
+                            } else {
+                                "Resume accepting work"
+                            }
+                        }
+                        if gateway.active_work == 0 {
+                            Button {
+                                variant: if gateway.pending_restart {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Primary
+                                },
+                                availability: availability.clone(),
+                                busy: restarting,
+                                onclick: move |_| {
+                                    confirm_now.set(false);
+                                    on_restart.call((GatewayAction::Restart, can_auto_pair));
+                                },
+                                if can_auto_pair {
+                                    "Restart and pair"
+                                } else {
+                                    "Restart now"
                                 }
                             }
-                        } else if gateway.active_work > 0 {
-                            rsx! {
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    availability: availability.clone(),
-                                    onclick: move |_| on_dismiss.call(()),
-                                    "Not now"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    availability: availability.clone(),
-                                    busy: restarting,
-                                    onclick: move |_| on_restart.call((GatewayAction::Restart, can_auto_pair)),
-                                    if can_auto_pair { "Restart now and pair" } else { "Restart now" }
-                                }
-                                Button {
-                                    variant: ButtonVariant::Primary,
-                                    availability: availability.clone(),
-                                    busy: restarting,
-                                    onclick: move |_| on_restart.call((GatewayAction::RestartWhenIdle, can_auto_pair)),
-                                    "Restart when idle"
+                        } else if confirming {
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| confirm_now.set(false),
+                                "Keep waiting"
+                            }
+                            Button {
+                                variant: ButtonVariant::Danger,
+                                availability: availability.clone(),
+                                busy: restarting,
+                                onclick: move |_| {
+                                    confirm_now.set(false);
+                                    on_restart.call((GatewayAction::Restart, can_auto_pair));
+                                },
+                                if can_auto_pair {
+                                    "Confirm restart and pair (interrupts work)"
+                                } else {
+                                    "Confirm restart (interrupts work)"
                                 }
                             }
                         } else {
-                            rsx! {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    availability: availability.clone(),
-                                    onclick: move |_| on_dismiss.call(()),
-                                    "Not now"
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                availability: availability.clone(),
+                                onclick: move |_| confirm_now.set(true),
+                                if can_auto_pair {
+                                    "Restart now and pair"
+                                } else {
+                                    "Restart now"
                                 }
-                                Button {
-                                    variant: ButtonVariant::Primary,
-                                    availability: availability.clone(),
-                                    busy: restarting,
-                                    onclick: move |_| on_restart.call((GatewayAction::Restart, can_auto_pair)),
-                                    if restarting {
-                                        "Restarting…"
-                                    } else if can_auto_pair {
-                                        "Restart and pair"
-                                    } else {
-                                        "Restart gateway"
-                                    }
+                            }
+                        }
+                        if !gateway.pending_restart && gateway.active_work > 0 {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                availability: availability.clone(),
+                                busy: restarting,
+                                onclick: move |_| {
+                                    confirm_now.set(false);
+                                    on_restart.call((GatewayAction::RestartWhenIdle, can_auto_pair));
+                                },
+                                "Restart when idle"
+                            }
+                        }
+                    } else if gateway.active_work > 0 {
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            availability: availability.clone(),
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_dismiss.call(());
+                            },
+                            "Not now"
+                        }
+                        if confirming {
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| confirm_now.set(false),
+                                "Keep waiting"
+                            }
+                            Button {
+                                variant: ButtonVariant::Danger,
+                                availability: availability.clone(),
+                                busy: restarting,
+                                onclick: move |_| {
+                                    confirm_now.set(false);
+                                    on_restart.call((GatewayAction::Restart, can_auto_pair));
+                                },
+                                if can_auto_pair {
+                                    "Confirm restart and pair (interrupts work)"
+                                } else {
+                                    "Confirm restart (interrupts work)"
                                 }
+                            }
+                        } else {
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                availability: availability.clone(),
+                                onclick: move |_| confirm_now.set(true),
+                                if can_auto_pair {
+                                    "Restart now and pair"
+                                } else {
+                                    "Restart now"
+                                }
+                            }
+                        }
+                        Button {
+                            variant: ButtonVariant::Primary,
+                            availability: availability.clone(),
+                            busy: restarting,
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_restart.call((GatewayAction::RestartWhenIdle, can_auto_pair));
+                            },
+                            "Restart when idle"
+                        }
+                    } else {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            availability: availability.clone(),
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_dismiss.call(());
+                            },
+                            "Not now"
+                        }
+                        Button {
+                            variant: ButtonVariant::Primary,
+                            availability: availability.clone(),
+                            busy: restarting,
+                            onclick: move |_| {
+                                confirm_now.set(false);
+                                on_restart.call((GatewayAction::RestartWhenIdle, can_auto_pair));
+                            },
+                            if restarting {
+                                "Restarting…"
+                            } else if can_auto_pair {
+                                "Restart and pair"
+                            } else {
+                                "Restart gateway"
                             }
                         }
                     }
@@ -695,7 +875,7 @@ pub(super) fn VaultPairingModal(
                         dismiss: move |()| on_dismiss_error.call(()),
                     }
                 }
-                if outdated && gateway.active_work > 0 && !gateway.remote && !gateway.draining {
+                if outdated && gateway.active_work > 0 && !gateway.remote && !draining {
                     Text {
                         tone: TextTone::Muted,
                         "{gateway.active_work} active background task(s) are running. Choose Restart when idle to avoid interrupting them."
@@ -787,7 +967,8 @@ mod tests {
             pid: 42,
             outdated: false,
             active_work: 0,
-            draining: false,
+            pending_restart: false,
+            accepting_work: true,
             remote: false,
             build: Some(BUILD_ID.into()),
         }
@@ -1097,5 +1278,141 @@ mod tests {
         );
         assert!(step_up_html.contains("Authenticator code"));
         assert!(step_up_html.contains("Verify and pair"));
+    }
+
+    #[test]
+    fn unpaired_gateway_separates_pending_restart_from_draining_admission() {
+        let mut draining_unscheduled =
+            report(GatewayPhase::Running, 51, Some(false), Some("older-build"));
+        if let Some(info) = draining_unscheduled.info.as_mut() {
+            info.accepting_work = Some(false);
+            info.active_downloads = 1;
+        }
+        let gw = unpaired_gateway(Some(&draining_unscheduled)).expect("draining gateway");
+        assert!(!gw.pending_restart);
+        assert!(!gw.accepting_work);
+        assert!(gw.is_draining());
+        assert_eq!(gw.active_work, 1);
+
+        let mut scheduled = draining_unscheduled.clone();
+        scheduled.pending_restart = true;
+        let gw_scheduled = unpaired_gateway(Some(&scheduled)).expect("scheduled gateway");
+        assert!(gw_scheduled.pending_restart);
+        assert!(!gw_scheduled.accepting_work);
+        assert!(gw_scheduled.is_draining());
+    }
+
+    #[test]
+    fn pairing_modal_offers_recovery_actions_when_draining_without_scheduled_restart_and_shows_errors()
+     {
+        #[component]
+        fn Host(
+            kind: PromptKind,
+            gateway: UnpairedGateway,
+            error: Option<super::super::Failure>,
+        ) -> Element {
+            let code = use_signal(String::new);
+            let password = use_signal(String::new);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    VaultPairingModal {
+                        kind,
+                        gateway,
+                        step_up: false,
+                        busy: false,
+                        restarting: false,
+                        error,
+                        code,
+                        password,
+                        on_pair: |_| {},
+                        on_restart: |_| {},
+                        on_open_security: |_| {},
+                        on_dismiss: |_| {},
+                        on_dismiss_error: |_| {},
+                    }
+                }
+            }
+        }
+
+        let render = |gateway: UnpairedGateway, error: Option<super::super::Failure>| -> String {
+            let mut dom = VirtualDom::new_with_props(
+                Host,
+                HostProps {
+                    kind: PromptKind::PairUnlocked {
+                        totp_enrolled: false,
+                    },
+                    gateway,
+                    error,
+                },
+            );
+            dom.rebuild_in_place();
+            dioxus_ssr::render(&dom)
+        };
+
+        // Reopened client mid-drain with active work and no scheduled restart:
+        // must offer Restart when idle, Restart now and pair, and Resume accepting work.
+        let unscheduled_busy = UnpairedGateway {
+            outdated: true,
+            active_work: 1,
+            pending_restart: false,
+            accepting_work: false,
+            build: Some("old-build".into()),
+            ..current_gw()
+        };
+        let html = render(unscheduled_busy, None);
+        assert!(html.contains("Gateway is draining"));
+        assert!(html.contains("Restart when idle"));
+        assert!(html.contains("Restart now and pair"));
+        assert!(html.contains("Resume accepting work"));
+        assert!(!html.contains("Confirm restart"));
+
+        // Reopened client mid-drain after work finished: offers immediate Restart and pair + Resume.
+        let unscheduled_idle = UnpairedGateway {
+            outdated: true,
+            active_work: 0,
+            pending_restart: false,
+            accepting_work: false,
+            build: Some("old-build".into()),
+            ..current_gw()
+        };
+        let html_idle = render(unscheduled_idle, None);
+        assert!(html_idle.contains("Gateway is draining"));
+        assert!(html_idle.contains("Restart and pair"));
+        assert!(html_idle.contains("Resume accepting work"));
+
+        // Active scheduled restart shows Waiting to restart gateway + Cancel restart.
+        let scheduled_busy = UnpairedGateway {
+            outdated: true,
+            active_work: 2,
+            pending_restart: true,
+            accepting_work: false,
+            build: Some("old-build".into()),
+            ..current_gw()
+        };
+        let html_scheduled = render(scheduled_busy, None);
+        assert!(html_scheduled.contains("Waiting to restart gateway"));
+        assert!(html_scheduled.contains("Cancel restart"));
+        assert!(!html_scheduled.contains("Resume accepting work"));
+
+        // Structured restart failure renders inside the pairing dialog.
+        let failure = super::super::Failure {
+            title: gateway_action_error_title(GatewayAction::RestartWhenIdle).into(),
+            report: ErrorReport::new(
+                ErrorKind::Conflict,
+                "gateway does not support draining while work is active",
+            ),
+        };
+        let html_err = render(
+            UnpairedGateway {
+                outdated: true,
+                active_work: 1,
+                build: Some("old-build".into()),
+                ..current_gw()
+            },
+            Some(failure),
+        );
+        assert!(html_err.contains("Could not schedule gateway restart"));
+        assert!(html_err.contains("gateway does not support draining while work is active"));
     }
 }

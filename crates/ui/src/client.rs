@@ -121,7 +121,19 @@ pub(crate) async fn control(action: GatewayAction) -> Result<GatewayReport, Erro
     }
     result
 }
-pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
+pub(crate) fn control_gateway(state: State, action: GatewayAction) {
+    control_gateway_with(state, action, |_| false);
+}
+
+/// Runs a gateway lifecycle action. `on_failure` receives any resulting
+/// structured [`ErrorReport`] and returns `true` when the initiating view
+/// displays it directly, keeping the shell banner from duplicating it behind
+/// an open modal.
+pub(crate) fn control_gateway_with(
+    mut state: State,
+    action: GatewayAction,
+    on_failure: impl FnOnce(ErrorReport) -> bool + 'static,
+) {
     if state.gateway_busy.peek().is_some() {
         return;
     }
@@ -132,17 +144,23 @@ pub(crate) fn control_gateway(mut state: State, action: GatewayAction) {
     // browser Back/Forward) cannot cancel the lifecycle request before
     // `gateway_busy` clears and the outcome reaches shell state.
     dioxus::core::spawn_forever(async move {
-        match control(action).await {
+        let failure = match control(action).await {
             Ok(report) => {
                 state.connected.set(report.phase == GatewayPhase::Running);
-                state.error.set(report.failure_report());
+                let failure = report.failure_report();
                 state.gateway.set(Some(report));
+                failure
             }
             Err(error) => {
                 state.connected.set(false);
-                state.error.set(Some(error));
+                Some(error)
             }
-        }
+        };
+        let shell_error = match failure {
+            Some(report) if on_failure(report.clone()) => None,
+            other => other,
+        };
+        state.error.set(shell_error);
         state.gateway_busy.set(None);
         refresh(state).await;
     });
