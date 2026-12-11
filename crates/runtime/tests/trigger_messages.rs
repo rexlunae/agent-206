@@ -5,7 +5,7 @@ mod support;
 
 use a206_core::{
     schedule::Schedule,
-    tickets::{Party, TicketDraft, TicketKind, TicketPriority},
+    tickets::{Party, TicketChange, TicketDraft, TicketKind, TicketPriority},
     triggers::{
         FiringOutcome, TicketChangeKind, TicketFilter, Trigger, TriggerAction, TriggerDraft,
         TriggerSource,
@@ -134,6 +134,21 @@ impl Desk {
             Reply::Trigger(trigger) => *trigger,
             other => panic!("not fired: {other:?}"),
         }
+    }
+
+    /// The trigger as it is now.
+    async fn latest(&self, id: Id) -> Trigger {
+        let Reply::Triggers(triggers) = request(
+            &self.gateway,
+            Command::Triggers {
+                project: Some(self.project),
+            },
+        )
+        .await
+        else {
+            panic!("no triggers");
+        };
+        triggers.into_iter().find(|t| t.id == id).unwrap()
     }
 
     /// The trigger once its latest firing has ended.
@@ -335,4 +350,82 @@ async fn a_ticket_change_sends_the_message_with_what_changed() {
     opened.respond(text_response(api, &nonce())).await;
     let ended = desk.ended(added.id).await;
     assert_eq!(ended.last.unwrap().outcome, FiringOutcome::Complete);
+}
+
+/// TRG-041: a ticket the agent changes from a run a trigger sent carries
+/// that firing's chain, so the trigger does not answer its own run's
+/// changes, which would fire it for ever.
+#[tokio::test]
+async fn ticket_changes_from_a_triggered_run_carry_its_chain() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let source = TriggerSource::TicketEvent {
+        on: [TicketChangeKind::Commented].into(),
+        filter: TicketFilter::default(),
+    };
+    let Reply::Trigger(added) = desk.add(desk.draft(source, &nonce())).await else {
+        panic!("trigger refused");
+    };
+    let draft = TicketDraft {
+        project: desk.project,
+        kind: TicketKind::Task,
+        title: nonce(),
+        brief: nonce(),
+        acceptance: vec![],
+        priority: TicketPriority::Normal,
+        owner: Party::Agent(desk.agent.clone()),
+        parent: None,
+        depends_on: BTreeSet::new(),
+        links: vec![],
+        backlog: true,
+    };
+    let Reply::Ticket(ticket) = request(&desk.gateway, Command::OpenTicket { draft }).await else {
+        panic!("no ticket");
+    };
+    let commented = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: ticket.ticket.id,
+            expected_revision: None,
+            change: TicketChange::Comment(nonce()),
+        },
+    )
+    .await;
+    assert!(matches!(commented, Reply::Ticket(_)), "{commented:?}");
+    assert!(desk.gateway.answer_ticket_changes().unwrap());
+    // The run comments on the ticket.
+    let opened = next_request(&mut requests).await;
+    let comment = Call::new(
+        "ticket_comment",
+        serde_json::json!({"ticket": ticket.ticket.key, "text": nonce()}),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&comment), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    let result = result_for(api, &opened.body, &comment.id).unwrap();
+    opened.respond(text_response(api, &nonce())).await;
+    let ended = desk.ended(added.id).await;
+    let first = ended.last.unwrap();
+    assert_eq!(first.outcome, FiringOutcome::Complete, "{result}");
+    let Reply::Ticket(after) = request(
+        &desk.gateway,
+        Command::Ticket {
+            id: ticket.ticket.id,
+        },
+    )
+    .await
+    else {
+        panic!("no ticket");
+    };
+    assert!(
+        after.ticket.revision > ticket.ticket.revision + 1,
+        "the run's comment was not made: {result}"
+    );
+    // That comment is the firing's own doing: the trigger does not answer it.
+    assert!(!desk.gateway.answer_ticket_changes().unwrap());
+    assert_eq!(desk.latest(added.id).await.last.unwrap().id, first.id);
 }

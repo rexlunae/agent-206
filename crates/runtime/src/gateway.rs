@@ -567,6 +567,9 @@ pub struct Gateway {
     reserved: delegation::Reserved,
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
+    /// The ticket-event firing chain each conversation's trigger-sent run
+    /// carries into the ticket changes it makes (TRG-041), by conversation.
+    run_chains: Arc<Mutex<std::collections::HashMap<Id, Vec<Id>>>>,
     /// Wakes the ticket supervisor: a ticket, a staffing record, an agent
     /// or a ticket run changed.
     tickets_changed: Arc<tokio::sync::Notify>,
@@ -829,6 +832,7 @@ impl Gateway {
             delegation: Default::default(),
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
+            run_chains: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
             opened_in_run: Arc::default(),

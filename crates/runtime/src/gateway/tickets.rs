@@ -201,9 +201,37 @@ impl Gateway {
     ) -> Result<TicketView> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
+        let chain = self.run_chain(&store, by).unwrap_or_default();
         self.open_ticket_locked(&mut store, &agents, by, draft, asking, |_| {
-            crate::store::Fired::default()
+            crate::store::Fired {
+                chain,
+                ..crate::store::Fired::default()
+            }
         })
+    }
+
+    /// The firing chain an agent's change carries when a trigger's message
+    /// started the run it comes from, in its conversation or one of that
+    /// conversation's helpers (TRG-041).
+    fn run_chain(&self, store: &Store, by: &Changer) -> Option<Vec<Id>> {
+        let Changer::Agent { conversation, .. } = by else {
+            return None;
+        };
+        let chains = self
+            .run_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut at = Some(*conversation);
+        // Helpers nest a bounded number of levels; the bound only guards
+        // against a malformed parent loop.
+        for _ in 0..64 {
+            let id = at?;
+            if let Some(chain) = chains.get(&id) {
+                return Some(chain.clone());
+            }
+            at = store.thread(id).ok().and_then(|thread| thread.parent);
+        }
+        None
     }
 
     /// [`Gateway::open_ticket_as`] under the state lock, saving the
@@ -904,7 +932,8 @@ impl Gateway {
                 wakes.extend(super::ticket_work::wake_with(&asking, &by, vec![line]));
             }
         }
-        store.persist_tickets_waking(&writes, &wakes)?;
+        let chain = self.run_chain(&store, changer);
+        store.persist_tickets_chained(&writes, &wakes, chain)?;
         // A run works a ticket only while it is Active: moved elsewhere by
         // the user, or from any other conversation, the agent's run in its
         // conversation stops, under the same lock, so its outcome is never
