@@ -135,6 +135,11 @@ impl Gateway {
             if let Err(error) = self.settle_unrecorded_outcomes() {
                 crate::error::handle("settle_unrecorded_outcomes", &error);
             }
+            // Ticket-event triggers answer what changed first, so tickets
+            // they open start in this pass.
+            if let Err(error) = self.answer_ticket_changes() {
+                crate::error::handle("answer_ticket_changes", &error);
+            }
             if let Err(error) = self.deliver_wakes() {
                 crate::error::handle("deliver_wakes", &error);
             }

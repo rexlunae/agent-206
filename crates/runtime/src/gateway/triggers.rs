@@ -13,20 +13,44 @@ use super::{
 use crate::{
     provider::now,
     schedule,
-    store::{Store, StoredTicket, TicketWrite, TriggerWrite},
+    store::{Fired, QueuedChange, Store, StoredTicket, TicketWrite, TriggerWrite},
 };
 use a206_core::{
     Id,
+    tickets::Requester,
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
     triggers::{
-        FIRED_AGAIN, Firing, FiringOutcome, MAX_TRIGGERS, Trigger, TriggerAction, TriggerAuthor,
-        TriggerDraft, TriggerSource,
+        FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_TRIGGERS, TicketChangeKind, Trigger,
+        TriggerAction, TriggerAuthor, TriggerDraft, TriggerSource,
     },
 };
 use std::path::Path;
 
 const MAX_NAME: usize = 200;
 const MAX_AGENT_ID: usize = 64;
+/// Longest link target a ticket filter matches, as a ticket's links are.
+const MAX_LINK: usize = 2048;
+/// Queued ticket changes looked at in one pass.
+const CHANGES_PER_PASS: u32 = 64;
+
+/// What fired a trigger.
+#[derive(Debug, Clone, Default)]
+struct Spark {
+    /// The time a clock source was due; none for any other firing.
+    due: Option<u64>,
+    /// What the source reports, appended to the ticket it opens or the
+    /// comment it adds (TRG-070).
+    text: Option<(&'static str, String)>,
+    /// The ticket-event firings that led to this one (TRG-041).
+    chain: Vec<Id>,
+    /// The queued ticket change it answers.
+    answers: Option<i64>,
+}
+impl Spark {
+    fn by_hand(&self) -> bool {
+        self.due.is_none() && self.answers.is_none()
+    }
+}
 
 impl Gateway {
     /// See [`a206_core::Command::Triggers`].
@@ -137,13 +161,17 @@ impl Gateway {
     pub(super) fn remove_trigger(&self, id: Id) -> Result<()> {
         let mut store = self.lock()?;
         let trigger = found(&store, id)?;
-        store.persist_triggers(&[TriggerWrite::Remove(id)], &[trigger.project], &[], &[])?;
+        let fired = Fired {
+            writes: vec![TriggerWrite::Remove(id)],
+            ..Fired::default()
+        };
+        store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
         Ok(())
     }
 
     /// Fire a trigger now, by hand, leaving its schedule as it is.
     pub(super) fn fire_trigger_now(&self, id: Id) -> Result<Trigger> {
-        let trigger = self.fire_trigger(id, now(), None)?;
+        let trigger = self.fire_trigger(id, now(), Spark::default())?;
         self.tickets_changed();
         Ok(trigger)
     }
@@ -165,7 +193,11 @@ impl Gateway {
             .collect();
         let fired = !due.is_empty();
         for (id, at) in due {
-            if let Err(error) = self.fire_trigger(id, now, Some(at)) {
+            let spark = Spark {
+                due: Some(at),
+                ..Spark::default()
+            };
+            if let Err(error) = self.fire_trigger(id, now, spark) {
                 crate::error::handle("fire_trigger", &error);
             }
         }
@@ -181,12 +213,48 @@ impl Gateway {
             .min())
     }
 
-    /// Fire `id` at `at`: scheduled when `due` names the time it was due,
-    /// by hand otherwise. The firing and what it changed are saved together.
-    fn fire_trigger(&self, id: Id, at: u64, due: Option<u64>) -> Result<Trigger> {
+    /// Fire the ticket-event triggers each queued ticket change matches,
+    /// once each (TRG-040), then forget the change. A trigger never fires
+    /// on a ticket it opened or on its own change, and a chain of such
+    /// firings is refused at its fifth step (TRG-041). Returns whether any
+    /// trigger fired, or more changes wait, so the supervisor looks again.
+    pub fn answer_ticket_changes(&self) -> Result<bool> {
+        let Some(_work) = self.begin_background_work()? else {
+            return Ok(false);
+        };
+        let queued = self.lock()?.queued_ticket_changes(CHANGES_PER_PASS)?;
+        // More wait: the next pass takes them.
+        let mut fired = queued.len() == CHANGES_PER_PASS as usize;
+        for (n, change, answered) in queued {
+            let triggers = self.lock()?.triggers(Some(change.ticket.project))?;
+            for trigger in triggers {
+                if answered.contains(&trigger.id) || !fires_on(&trigger, &change) {
+                    continue;
+                }
+                let spark = Spark {
+                    due: None,
+                    text: Some(("From a ticket change", describe(&change))),
+                    chain: change.chain.clone(),
+                    answers: Some(n),
+                };
+                self.fire_trigger(trigger.id, now(), spark)?;
+                fired = true;
+            }
+            self.lock()?.forget_ticket_change(n)?;
+        }
+        if fired {
+            self.tickets_changed();
+        }
+        Ok(fired)
+    }
+
+    /// Fire `id` at `at` for `spark`. The firing and what it changed are
+    /// saved together.
+    fn fire_trigger(&self, id: Id, at: u64, spark: Spark) -> Result<Trigger> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let mut trigger = found(&store, id)?;
+        let due = spark.due;
         if let Some(due) = due {
             // Fired already, or changed since it was found due.
             if !trigger.enabled || trigger.next != Some(due) {
@@ -203,11 +271,11 @@ impl Gateway {
                     trigger.next = None;
                     trigger.enabled = false;
                     let report = crate::error::handle("fire_trigger", &error);
-                    return self.finish(
+                    return finish(
                         &mut store,
                         trigger,
                         at,
-                        Some(due),
+                        &spark,
                         FiringOutcome::Refused(report),
                     );
                 }
@@ -217,10 +285,27 @@ impl Gateway {
             id: Id::new_v4(),
             at,
             due,
-            by_hand: due.is_none(),
+            by_hand: spark.by_hand(),
+            chain: spark.chain.clone(),
             outcome: FiringOutcome::Running,
             ended: None,
         };
+        // A chain of ticket-event firings stops here (TRG-041).
+        if spark.chain.len() >= MAX_CHAIN {
+            let report = crate::error::handle(
+                "fire_trigger",
+                &GatewayError::Conflict(
+                    "a chain of ticket-event triggers stops after 4 firings; the firing records the chain",
+                ),
+            );
+            return finish(
+                &mut store,
+                trigger,
+                at,
+                &spark,
+                FiringOutcome::Refused(report),
+            );
+        }
         // The target agent's staffing decides, as it is now (TRG-002).
         let allowed = check_party(
             &store,
@@ -230,8 +315,25 @@ impl Gateway {
         );
         if let Err(error) = allowed {
             let report = crate::error::handle("fire_trigger", &error);
-            return self.finish(&mut store, trigger, at, due, FiringOutcome::Refused(report));
+            return finish(
+                &mut store,
+                trigger,
+                at,
+                &spark,
+                FiringOutcome::Refused(report),
+            );
         }
+        // The changes this firing makes carry the chain on, when a ticket
+        // change fired it.
+        let chain = match trigger.source {
+            TriggerSource::TicketEvent { .. } => {
+                let mut chain = spark.chain.clone();
+                chain.push(trigger.id);
+                chain
+            }
+            TriggerSource::Clock { .. } => vec![],
+        };
+        let answers = spark.answers.map(|n| (n, trigger.id));
         let TriggerAction::OpenTicket { template, coalesce } = trigger.action.clone();
         // While the ticket it opened last is open, a coalescing trigger
         // comments on it; once it closed or is gone, it opens another.
@@ -239,13 +341,25 @@ impl Gateway {
             && let Ok(StoredTicket { ticket, number }) = stored(&store, ticket)
             && ticket.status.is_open()
         {
-            return comment(&mut store, trigger, firing, ticket, number);
+            let text = match &spark.text {
+                Some((_, text)) => format!("{FIRED_AGAIN}{}\n\n{text}", trigger.name),
+                None => format!("{FIRED_AGAIN}{}", trigger.name),
+            };
+            let fired = Fired {
+                chain,
+                answers,
+                ..Fired::default()
+            };
+            return comment(&mut store, trigger, firing, ticket, number, text, fired);
         }
         let draft = TicketDraft {
             project: trigger.project,
             kind: template.kind,
             title: template.title,
-            brief: template.brief,
+            brief: match &spark.text {
+                Some((heading, text)) => format!("{}\n\n## {heading}\n\n{text}", template.brief),
+                None => template.brief,
+            },
             acceptance: template.acceptance,
             priority: template.priority,
             owner: Party::Agent(trigger.agent.clone()),
@@ -270,7 +384,11 @@ impl Gateway {
                     ..firing.clone()
                 });
                 saved = Some(next.clone());
-                vec![TriggerWrite::Save(Box::new(next))]
+                Fired {
+                    writes: vec![TriggerWrite::Save(Box::new(next))],
+                    chain,
+                    answers,
+                }
             },
         );
         match (opened, saved) {
@@ -278,31 +396,84 @@ impl Gateway {
             (Ok(_), None) => Err(GatewayError::Invalid("the trigger's ticket was not saved")),
             (Err(error), _) => {
                 let report = crate::error::handle("fire_trigger", &error);
-                self.finish(&mut store, trigger, at, due, FiringOutcome::Refused(report))
+                finish(
+                    &mut store,
+                    trigger,
+                    at,
+                    &spark,
+                    FiringOutcome::Refused(report),
+                )
             }
         }
     }
+}
 
-    /// Save a firing that ended without changing a ticket.
-    fn finish(
-        &self,
-        store: &mut Store,
-        mut trigger: Trigger,
-        at: u64,
-        due: Option<u64>,
-        outcome: FiringOutcome,
-    ) -> Result<Trigger> {
-        trigger.last = Some(Firing {
-            id: Id::new_v4(),
-            at,
-            due,
-            by_hand: due.is_none(),
-            outcome,
-            ended: Some(at),
-        });
-        save(store, &trigger)?;
-        Ok(trigger)
-    }
+/// Save a firing that ended without changing a ticket.
+fn finish(
+    store: &mut Store,
+    mut trigger: Trigger,
+    at: u64,
+    spark: &Spark,
+    outcome: FiringOutcome,
+) -> Result<Trigger> {
+    trigger.last = Some(Firing {
+        id: Id::new_v4(),
+        at,
+        due: spark.due,
+        by_hand: spark.by_hand(),
+        chain: spark.chain.clone(),
+        outcome,
+        ended: Some(at),
+    });
+    let fired = Fired {
+        writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+        chain: vec![],
+        answers: spark.answers.map(|n| (n, trigger.id)),
+    };
+    store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+    Ok(trigger)
+}
+
+/// Whether `trigger` fires on `change` (TRG-040): it listens for one of
+/// the ways the ticket changed and the ticket matches its filter, and the
+/// ticket is not one it opened, nor the change its own (TRG-041).
+fn fires_on(trigger: &Trigger, change: &QueuedChange) -> bool {
+    let TriggerSource::TicketEvent { on, filter } = &trigger.source else {
+        return false;
+    };
+    trigger.enabled
+        && change.ticket.project == trigger.project
+        && change.ticket.requester != Requester::Trigger(trigger.id)
+        && change.chain.last() != Some(&trigger.id)
+        && change.changes.iter().any(|kind| on.contains(kind))
+        && filter.matches(&change.ticket)
+}
+
+/// What a ticket change says to the agent its firing serves.
+fn describe(change: &QueuedChange) -> String {
+    let what: Vec<String> = change
+        .changes
+        .iter()
+        .map(|kind| match kind {
+            TicketChangeKind::Opened => "was opened".to_owned(),
+            TicketChangeKind::StatusChanged(status) => format!("moved to {}", status.label()),
+            TicketChangeKind::Closed => "closed".to_owned(),
+            TicketChangeKind::Commented => "was commented on".to_owned(),
+        })
+        .collect();
+    let by = match &change.by {
+        Actor::User => "the user".to_owned(),
+        Actor::Agent(agent) => format!("agent {agent}"),
+        Actor::Gateway => "the gateway".to_owned(),
+    };
+    format!(
+        "Ticket {} ({}), \"{}\", {}, by {by}. Its status is now {}.",
+        change.ticket.key,
+        change.ticket.id,
+        change.ticket.title,
+        what.join(", "),
+        change.ticket.status.label(),
+    )
 }
 
 /// Comment on `ticket`, the open ticket `trigger` opened last, and wake the
@@ -313,6 +484,8 @@ fn comment(
     firing: Firing,
     ticket: Ticket,
     number: u64,
+    text: String,
+    mut fired: Fired,
 ) -> Result<Trigger> {
     let mut next = ticket.clone();
     next.revision = next
@@ -320,7 +493,6 @@ fn comment(
         .checked_add(1)
         .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
     let first = store.last_ticket_entry(ticket.id)? + 1;
-    let text = format!("{FIRED_AGAIN}{}", trigger.name);
     let written = entries(
         first,
         firing.at,
@@ -344,8 +516,9 @@ fn comment(
         closure: None,
         asked_from: None,
     };
+    fired.writes = vec![TriggerWrite::Save(Box::new(trigger.clone()))];
     store.persist_triggers(
-        &[TriggerWrite::Save(Box::new(trigger.clone()))],
+        &fired,
         &[trigger.project],
         std::slice::from_ref(&write),
         &wakes,
@@ -354,12 +527,11 @@ fn comment(
 }
 
 fn save(store: &mut Store, trigger: &Trigger) -> Result<()> {
-    store.persist_triggers(
-        &[TriggerWrite::Save(Box::new(trigger.clone()))],
-        &[trigger.project],
-        &[],
-        &[],
-    )?;
+    let fired = Fired {
+        writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+        ..Fired::default()
+    };
+    store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
     Ok(())
 }
 
@@ -409,6 +581,31 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<(TriggerDraft, Option<u6
         TriggerSource::Clock { schedule } => TriggerSource::Clock {
             schedule: schedule::resolve(schedule, now)?,
         },
+        TriggerSource::TicketEvent { on, filter } => {
+            check(
+                !on.is_empty(),
+                GatewayError::Invalid("on: a ticket-event trigger names the changes it fires on"),
+            )?;
+            check(
+                filter
+                    .link
+                    .as_ref()
+                    .is_none_or(|link| !link.trim().is_empty() && link.len() <= MAX_LINK),
+                GatewayError::Invalid("filter: a link target is 1–2,048 bytes"),
+            )?;
+            check(
+                [&filter.assignee, &filter.owner]
+                    .into_iter()
+                    .flatten()
+                    .all(|party| {
+                        party
+                            .agent()
+                            .is_none_or(|a| !a.is_empty() && a.len() <= MAX_AGENT_ID)
+                    }),
+                GatewayError::Invalid("filter: an agent id is 1–64 bytes"),
+            )?;
+            TriggerSource::TicketEvent { on, filter }
+        }
     };
     let next = first_due(&draft.source, now)?;
     Ok((draft, next))
@@ -436,14 +633,17 @@ fn target(store: &Store, agents: &Path, draft: &TriggerDraft) -> Result<()> {
     Ok(())
 }
 
+/// When a clock source is first due; other sources are not timed.
 fn first_due(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
     match source {
         TriggerSource::Clock { schedule } => Ok(Some(schedule::first(schedule, now)?)),
+        TriggerSource::TicketEvent { .. } => Ok(None),
     }
 }
 
 fn schedule_after(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
     match source {
         TriggerSource::Clock { schedule } => Ok(schedule::next_after(schedule, now)?),
+        TriggerSource::TicketEvent { .. } => Ok(None),
     }
 }

@@ -463,3 +463,204 @@ async fn triggers_are_bounded() {
     .await;
     assert_eq!(kind(refused), Some(ErrorKind::Conflict));
 }
+
+impl Setup {
+    fn on(
+        &self,
+        on: &[a206_core::triggers::TicketChangeKind],
+        filter: a206_core::triggers::TicketFilter,
+        coalesce: bool,
+    ) -> TriggerDraft {
+        let mut draft = self.hourly();
+        draft.source = TriggerSource::TicketEvent {
+            on: on.iter().copied().collect(),
+            filter,
+        };
+        let TriggerAction::OpenTicket { coalesce: c, .. } = &mut draft.action;
+        *c = coalesce;
+        draft
+    }
+
+    async fn open_ticket(&self, priority: TicketPriority) -> TicketView {
+        view(
+            send(
+                &self.gateway,
+                Command::OpenTicket {
+                    draft: a206_core::tickets::TicketDraft {
+                        project: self.project,
+                        kind: TicketKind::Task,
+                        title: nonce(),
+                        brief: nonce(),
+                        acceptance: vec![],
+                        priority,
+                        owner: Party::Agent(self.agent.clone()),
+                        parent: None,
+                        depends_on: BTreeSet::new(),
+                        links: vec![],
+                        backlog: false,
+                    },
+                },
+            )
+            .await,
+        )
+    }
+
+    /// Answer queued ticket changes until none fires, at most `passes` times.
+    fn settle(&self, passes: usize) {
+        for _ in 0..passes {
+            if !self.gateway.answer_ticket_changes().unwrap() {
+                return;
+            }
+        }
+        panic!("ticket-event triggers kept firing");
+    }
+
+    async fn triggers(&self) -> Vec<Trigger> {
+        let Reply::Triggers(triggers) = send(
+            &self.gateway,
+            Command::Triggers {
+                project: Some(self.project),
+            },
+        )
+        .await
+        else {
+            panic!("no triggers");
+        };
+        triggers
+    }
+}
+
+/// TRG-040, TRG-070: a ticket-event trigger fires once on the changes and
+/// tickets it names, opening its ticket with what changed under a heading.
+#[tokio::test]
+async fn a_ticket_change_fires_the_triggers_that_name_it_once() {
+    use a206_core::triggers::{TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    let urgent = TicketFilter {
+        priority: Some(TicketPriority::Urgent),
+        ..TicketFilter::default()
+    };
+    let on_close = setup
+        .add(setup.on(&[TicketChangeKind::Closed], urgent, false))
+        .await;
+    assert_eq!(on_close.next, None);
+    // Commented, or not urgent: it does not fire.
+    let low = setup.open_ticket(TicketPriority::Low).await;
+    let urgent = setup.open_ticket(TicketPriority::Urgent).await;
+    let comment = TicketChange::Comment(nonce());
+    let commented = send(
+        &setup.gateway,
+        Command::ChangeTicket {
+            id: urgent.ticket.id,
+            expected_revision: None,
+            change: comment,
+        },
+    )
+    .await;
+    assert!(matches!(commented, Reply::Ticket(_)));
+    for shown in [&low, &urgent] {
+        let current = setup.ticket(shown.ticket.id).await;
+        let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+        let closed = send(
+            &setup.gateway,
+            Command::ChangeTicket {
+                id: shown.ticket.id,
+                expected_revision: Some(current.ticket.revision),
+                change: cancel,
+            },
+        )
+        .await;
+        assert!(matches!(closed, Reply::Ticket(_)));
+    }
+    setup.settle(4);
+    // Looked at again, nothing fires twice.
+    assert!(!setup.gateway.answer_ticket_changes().unwrap());
+    let fired = &setup.triggers().await[0];
+    let FiringOutcome::Opened { ticket } = outcome(fired) else {
+        panic!("no ticket opened: {:?}", fired.last);
+    };
+    let Reply::TriggerFirings(firings) =
+        send(&setup.gateway, Command::TriggerFirings { id: fired.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    assert!(!firings[0].by_hand);
+    assert!(firings[0].chain.is_empty());
+    let brief = setup.ticket(ticket).await.ticket.brief;
+    assert!(brief.contains("## From a ticket change"));
+    assert!(brief.contains(&urgent.ticket.key));
+    assert!(!brief.contains(&low.ticket.key));
+}
+
+/// TRG-041: a trigger never fires on a ticket it opened, and a chain of
+/// ticket-event firings is refused at its fifth step, recording the chain.
+#[tokio::test]
+async fn ticket_event_triggers_cannot_loop() {
+    use a206_core::triggers::{MAX_CHAIN, TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    // Alone, a trigger on every opened ticket does not answer its own.
+    let alone = setup
+        .add(setup.on(&[TicketChangeKind::Opened], TicketFilter::default(), false))
+        .await;
+    setup.open_ticket(TicketPriority::Normal).await;
+    setup.settle(8);
+    assert_eq!(setup.open_count().await, 2);
+    // Nor does one on closed tickets answer the closing of one it opened.
+    let on_close = setup
+        .add(setup.on(&[TicketChangeKind::Closed], TicketFilter::default(), false))
+        .await;
+    let FiringOutcome::Opened { ticket } = outcome(&setup.fire(on_close.id).await) else {
+        panic!("no ticket opened");
+    };
+    setup.settle(8);
+    let current = setup.ticket(ticket).await;
+    let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+    let closed = send(
+        &setup.gateway,
+        Command::ChangeTicket {
+            id: ticket,
+            expected_revision: Some(current.ticket.revision),
+            change: cancel,
+        },
+    )
+    .await;
+    assert!(matches!(closed, Reply::Ticket(_)));
+    setup.settle(8);
+    let Reply::TriggerFirings(firings) =
+        send(&setup.gateway, Command::TriggerFirings { id: on_close.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    // `alone` answered the opening of that ticket with one of its own.
+    assert_eq!(setup.open_count().await, 3);
+    for id in [alone.id, on_close.id] {
+        let removed = send(&setup.gateway, Command::RemoveTrigger { id }).await;
+        assert_eq!(removed, Reply::Ok);
+    }
+    // Two such triggers answer each other until the chain is long enough.
+    let first = setup
+        .add(setup.on(&[TicketChangeKind::Opened], TicketFilter::default(), false))
+        .await;
+    let second = setup
+        .add(setup.on(&[TicketChangeKind::Opened], TicketFilter::default(), false))
+        .await;
+    setup.open_ticket(TicketPriority::Normal).await;
+    setup.settle(16);
+    // The three open before, the user's new ticket, then two chains of
+    // four firings each.
+    assert_eq!(setup.open_count().await, 4 + 2 * MAX_CHAIN);
+    for id in [first.id, second.id] {
+        let Reply::TriggerFirings(firings) =
+            send(&setup.gateway, Command::TriggerFirings { id }).await
+        else {
+            panic!("no firings");
+        };
+        let refused = firings
+            .iter()
+            .find(|firing| matches!(firing.outcome, FiringOutcome::Refused(_)))
+            .expect("a refused firing");
+        assert_eq!(refused.chain.len(), MAX_CHAIN);
+    }
+}

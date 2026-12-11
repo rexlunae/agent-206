@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 mod tickets;
 mod triggers;
 pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};
-pub use triggers::TriggerWrite;
+pub use triggers::{Fired, QueuedChange, TriggerWrite};
 
 /// Why durable gateway state could not be opened, read or written.
 #[derive(Debug, thiserror::Error)]
@@ -319,7 +319,10 @@ impl Store {
             )?;
         }
         tickets::write(&tx, tickets)?;
-        triggers::write(&tx, tickets.triggers)?;
+        let fired = tickets.fired.cloned().unwrap_or_default();
+        triggers::write(&tx, &fired.writes)?;
+        triggers::note_answered(&tx, fired.answers)?;
+        triggers::queue_changes(&tx, tickets.writes, &fired.chain)?;
         for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),

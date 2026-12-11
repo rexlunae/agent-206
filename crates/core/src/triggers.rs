@@ -5,9 +5,10 @@
 use crate::{
     ErrorReport, Id,
     schedule::Schedule,
-    tickets::{Link, TicketKind, TicketPriority},
+    tickets::{Link, Party, Ticket, TicketKind, TicketPriority, TicketStatus},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Most triggers one gateway keeps (TRG-003).
 pub const MAX_TRIGGERS: usize = 256;
@@ -17,12 +18,68 @@ pub const MAX_FIRINGS: usize = 50;
 /// (TRG-072), followed by the trigger's name.
 pub const FIRED_AGAIN: &str = "Trigger fired again: ";
 
+/// Longest chain of ticket-event firings, each caused by a ticket change
+/// the one before made; the next is refused (TRG-041).
+pub const MAX_CHAIN: usize = 4;
+
 /// What makes a trigger fire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum TriggerSource {
     /// At a time, on an interval or on a cron expression (TRG-010).
     Clock { schedule: Schedule },
+    /// When a ticket of the trigger's project changes in one of the ways
+    /// `on` names and matches `filter` (TRG-040).
+    TicketEvent {
+        on: BTreeSet<TicketChangeKind>,
+        #[serde(default)]
+        filter: TicketFilter,
+    },
+}
+
+/// A way a ticket changes that a ticket-event trigger fires on (TRG-040).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketChangeKind {
+    Opened,
+    /// Its status changed to this one.
+    StatusChanged(TicketStatus),
+    /// It closed, as Done or Cancelled.
+    Closed,
+    Commented,
+}
+
+/// Which tickets a ticket-event trigger fires on; an unset field matches
+/// every ticket (TRG-040).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TicketFilter {
+    #[serde(default)]
+    pub assignee: Option<Party>,
+    #[serde(default)]
+    pub owner: Option<Party>,
+    #[serde(default)]
+    pub kind: Option<TicketKind>,
+    #[serde(default)]
+    pub priority: Option<TicketPriority>,
+    #[serde(default)]
+    pub parent: Option<Id>,
+    /// A link target the ticket carries, exactly.
+    #[serde(default)]
+    pub link: Option<String>,
+}
+impl TicketFilter {
+    pub fn matches(&self, ticket: &Ticket) -> bool {
+        self.assignee.as_ref().is_none_or(|p| *p == ticket.assignee)
+            && self.owner.as_ref().is_none_or(|p| *p == ticket.owner)
+            && self.kind.is_none_or(|k| k == ticket.kind)
+            && self.priority.is_none_or(|p| p == ticket.priority)
+            && self.parent.is_none_or(|p| Some(p) == ticket.parent)
+            && self
+                .link
+                .as_deref()
+                .is_none_or(|l| ticket.links.iter().any(|link| link.target() == l))
+    }
 }
 
 /// The ticket an open-ticket action opens (TRG-070). Its owner and
@@ -110,6 +167,10 @@ pub struct Firing {
     /// Whether the user fired it by hand (TRG-092).
     #[serde(default)]
     pub by_hand: bool,
+    /// The ticket-event triggers whose firings led to this one, first to
+    /// last; empty unless a ticket change fired it (TRG-041).
+    #[serde(default)]
+    pub chain: Vec<Id>,
     pub outcome: FiringOutcome,
     /// When it ended, in Unix seconds; `None` while it runs.
     #[serde(default)]

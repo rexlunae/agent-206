@@ -10,7 +10,7 @@
 use super::{Gateway, GatewayError, Result, check};
 use crate::{
     provider::now,
-    store::{Store, StoredTicket, TicketWrite, TriggerWrite},
+    store::{Store, StoredTicket, TicketWrite},
 };
 use a206_core::tickets::Verdict;
 use a206_core::{
@@ -201,7 +201,9 @@ impl Gateway {
     ) -> Result<TicketView> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
-        self.open_ticket_locked(&mut store, &agents, by, draft, asking, |_| vec![])
+        self.open_ticket_locked(&mut store, &agents, by, draft, asking, |_| {
+            crate::store::Fired::default()
+        })
     }
 
     /// [`Gateway::open_ticket_as`] under the state lock, saving the
@@ -214,7 +216,7 @@ impl Gateway {
         by: &Changer,
         draft: TicketDraft,
         asking: Option<Id>,
-        with: impl FnOnce(&Ticket) -> Vec<TriggerWrite>,
+        with: impl FnOnce(&Ticket) -> crate::store::Fired,
     ) -> Result<TicketView> {
         validate_draft(&draft)?;
         let project = store
@@ -360,8 +362,8 @@ impl Gateway {
             closure: None,
             asked_from: asking,
         };
-        let triggers = with(&write.ticket);
-        store.persist_triggers(&triggers, &[], std::slice::from_ref(&write), &[])?;
+        let fired = with(&write.ticket);
+        store.persist_triggers(&fired, &[], std::slice::from_ref(&write), &[])?;
         // Counted under the state lock it was checked under.
         if let Some((root, origin, opened)) = run {
             self.opened_in_run
