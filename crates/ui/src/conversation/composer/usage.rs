@@ -61,11 +61,13 @@ pub(super) fn UsageWidgets(thread: Thread) -> Element {
         Button { class: "a206-context-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
             onclick: move |_| details.set(Some(id)),
             aria_label: "Context, usage and tool permissions", title: "Context, usage and tool permissions",
-            ProgressRing {
-                label: name!("Context used"),
-                percent: Percent::new(context.unwrap_or(0.0)),
-                size: RingSize::Sm,
-                error: context.is_some_and(|pct| pct >= 85.0),
+            if let Some(pct) = context {
+                ProgressRing {
+                    label: name!("Context used"),
+                    percent: Percent::new(pct),
+                    size: RingSize::Sm,
+                    error: pct >= 85.0,
+                }
             }
             "{context_label}"
             span { class: "a206-tools-count", "· {tool_count} tools" }
