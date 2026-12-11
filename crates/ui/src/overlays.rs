@@ -45,10 +45,6 @@ impl SettingsSection {
         }
     }
 
-    pub(crate) fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|section| section.id() == id)
-    }
-
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
@@ -574,7 +570,6 @@ mod tests {
         for section in SettingsSection::ALL {
             let id = section.id();
             assert!(!id.is_empty(), "{section:?} has empty id");
-            assert_eq!(SettingsSection::from_id(id), Some(section));
             assert!(ids.insert(id), "duplicate id {id}");
             assert!(labels.insert(section.label()), "duplicate label");
             assert!(
@@ -582,7 +577,6 @@ mod tests {
                 "duplicate icon for {section:?}"
             );
         }
-        assert_eq!(SettingsSection::from_id("unknown"), None);
         for (route, expected) in [
             (Route::Settings {}, SettingsSection::General),
             (Route::Providers {}, SettingsSection::Connections),
