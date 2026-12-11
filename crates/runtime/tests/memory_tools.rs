@@ -23,8 +23,8 @@ const API: ProviderApi = ProviderApi::OpenAi;
 
 type Test = fn() -> BoxFuture<'static, ()>;
 const TESTS: &[(&str, Test)] = &[
-    ("memory_tools_are_inert_until_the_user_grants_them", || {
-        Box::pin(memory_tools_are_inert_until_the_user_grants_them())
+    ("memory_tools_are_inert_once_the_user_revokes_them", || {
+        Box::pin(memory_tools_are_inert_once_the_user_revokes_them())
     }),
     ("search_and_get_reach_only_memory_files", || {
         Box::pin(search_and_get_reach_only_memory_files())
@@ -241,22 +241,32 @@ fn read(path: &Path) -> Option<String> {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 
-async fn memory_tools_are_inert_until_the_user_grants_them() {
+async fn memory_tools_are_inert_once_the_user_revokes_them() {
     let mut rig = rig().await;
     rig.grant_thread(&[Capability::ReadWorkspace, Capability::WriteWorkspace])
         .await;
-    // The conversation allows the tools, but the user granted the
-    // extension nothing, so none is offered or callable.
     rig.permit(&[search(), get(), save()]).await;
+    let summary = |rig: &Rig| {
+        rig.gateway
+            .snapshot()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.id == EXTENSION)
+            .expect("the memory extension is bundled")
+    };
+    // A bundled extension starts with what its manifest requests, so the
+    // memory tools are offered on a fresh profile.
+    assert_eq!(
+        summary(&rig).granted,
+        [Capability::ReadWorkspace, Capability::WriteWorkspace].into()
+    );
+    assert_eq!(rig.offers().await.len(), 3);
+    // The conversation still allows the tools, but once the user takes the
+    // extension's grant away none is offered or callable.
+    rig.grant_extension(&[]).await;
     assert!(rig.offers().await.is_empty());
-    let summary = rig
-        .gateway
-        .snapshot()
-        .unwrap()
-        .plugins
-        .into_iter()
-        .find(|p| p.id == EXTENSION)
-        .expect("the memory extension is bundled");
+    let summary = summary(&rig);
     assert!(summary.granted.is_empty());
     assert_eq!(
         summary.capabilities,
