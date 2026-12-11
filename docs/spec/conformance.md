@@ -24,7 +24,7 @@ structure:
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 12 | 14 | 15 | 2 |
 | Tickets | 19 | 15 | 11 | 0 |
-| Triggers | 19 | 7 | 5 | 2 |
+| Triggers | 22 | 6 | 3 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
@@ -169,12 +169,13 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TRG-013 | Missing | "Not yet: jitter" in schedules.md |
 | TRG-020 – TRG-022 | Conforms | Heartbeat behavior ([schedules.md](../schedules.md#heartbeat-checks)) |
 | TRG-030 – TRG-033 | Conforms | Extension trigger checks |
-| TRG-040, TRG-041 | Missing | |
+| TRG-040 | Conforms | `TriggerSource::TicketEvent` names the changes it fires on (opened, status changed to a named status, closed, commented) and filters by assignee, owner, kind, priority, parent or link target. Every ticket write queues its change (`ticket_changes`) in its own transaction; the ticket supervisor fires each matching trigger once per change, noted in the firing's transaction (triggers test) |
+| TRG-041 | Conforms | A trigger never fires on a ticket it opened or on a change its own firing made; each firing carries the chain of ticket-event firings before it (`Firing::chain`), and the fifth step is recorded `Refused` with the chain (triggers test) |
 | TRG-050, TRG-051 | Missing | |
 | TRG-060 | Partial | `schedule_add` needs per-call approval; clock only, per conversation |
 | TRG-061 | Partial | 16 per conversation, not per agent |
 | TRG-062 | Conforms | Tools cannot set delivery, triggers or other targets |
-| TRG-070 | Partial | An open-ticket action carries a template (kind, title, brief, acceptance, priority, parent, links), checked against ticket bounds when saved; no source carries firing text yet, so none is appended |
+| TRG-070 | Conforms | An open-ticket action carries a template (kind, title, brief, acceptance, priority, parent, links), checked against ticket bounds when saved; a ticket change's description is appended to the brief under "From a ticket change", or to a coalescing comment |
 | TRG-071 | Conforms | The opened ticket's requester is `Requester::Trigger`, its owner and assignee the target agent, Ready (triggers test) |
 | TRG-072 | Conforms | With `coalesce` (the default), a firing while the ticket it opened last is open adds a gateway comment beginning `FIRED_AGAIN` and wakes the agent working it; that comment is never read as a run's outcome (`outcome_recorded`); once the ticket closes the next firing opens another |
 | TRG-073 | Conforms | Firings record `Opened { ticket }` or `Updated { ticket }`, saved in the same transaction as the ticket |

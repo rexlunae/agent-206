@@ -292,7 +292,15 @@ The first source is a clock, with the same schedules as a job. The first
 action opens a ticket from a template, owned by the agent and Ready, so the
 agent starts it. While that ticket is open, a later firing comments on it and
 wakes the agent instead of opening another, unless the trigger was added with
-`--no-coalesce`. Each firing is checked against the agent's staffing as it is
+`--no-coalesce`. A trigger can instead fire when a ticket of its project
+opens, closes, is commented on or moves to a named status, filtered by
+assignee, owner, priority, parent or link; what changed is appended to the
+ticket it opens, so its brief is at most 15 KiB. It answers only changes made
+while it was enabled as it is now, never a new ticket's first status, and
+never a ticket it opened itself. A ticket such a trigger opened keeps the
+chain of firings behind it, so its later start, handoff or close carries the
+chain on, and a chain of triggers answering each other is refused at its
+fifth step. Each firing is checked against the agent's staffing as it is
 then; one it no longer allows is recorded `Refused` and opens nothing. A
 trigger keeps its latest 50 firings, each saved with the ticket it opened or
 commented on. `agent206 trigger` manages them; there is no Triggers page yet.
