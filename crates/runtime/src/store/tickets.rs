@@ -20,7 +20,8 @@ pub(super) const SCHEMA: &str = "
     CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);
     CREATE TABLE IF NOT EXISTS ticket_requesters(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);
-    CREATE TABLE IF NOT EXISTS ticket_reviews(ticket TEXT PRIMARY KEY, sent INTEGER NOT NULL);";
+    CREATE TABLE IF NOT EXISTS ticket_reviews(ticket TEXT PRIMARY KEY, sent INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_asking(ticket TEXT PRIMARY KEY, asking TEXT NOT NULL);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -41,6 +42,9 @@ pub struct TicketWrite {
     /// It is recorded in the same transaction, unconfirmed; writing the
     /// ticket open ends any closure it had.
     pub closure: Option<Id>,
+    /// For a new ticket an agent opened while working another: that
+    /// ticket, which is woken when this one closes (TKT-054).
+    pub asked_from: Option<Id>,
 }
 
 /// News for the agent working a ticket, about something someone else did,
@@ -185,6 +189,16 @@ impl Store {
     }
 
     /// A ticket's children.
+    /// The newest tickets, at most 64, an agent opened while working
+    /// `asking` (TKT-054).
+    pub fn tickets_asked_from(&self, asking: Id) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self.db.prepare(
+            "SELECT t.summary FROM ticket_asking a JOIN tickets t ON t.id=a.ticket \
+             WHERE a.asking=?1 ORDER BY a.rowid DESC LIMIT 64",
+        )?;
+        summaries(&mut stmt, [asking.to_string()])
+    }
+
     pub fn ticket_children(&self, parent: Id) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
@@ -288,6 +302,20 @@ impl Store {
             [agent],
             |row| row.get(0),
         )?)
+    }
+
+    /// The ticket whose work asked for `ticket`, if an agent opened it
+    /// while working one (TKT-054).
+    pub fn ticket_asking(&self, ticket: Id) -> Result<Option<Ticket>> {
+        let payload: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT t.payload FROM ticket_asking a JOIN tickets t ON t.id=a.asking WHERE a.ticket=?1",
+                [ticket.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| rmp_serde::from_slice(&p)).transpose()?)
     }
 
     pub fn open_ticket_count(&self, project: Id) -> Result<usize> {
@@ -541,6 +569,14 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
                 params![id, agent],
             )?;
         }
+        if write.new
+            && let Some(asking) = write.asked_from
+        {
+            tx.execute(
+                "INSERT INTO ticket_asking(ticket, asking) VALUES(?1, ?2)",
+                params![id, asking.to_string()],
+            )?;
+        }
         match write.closure {
             Some(closure) => {
                 tx.execute(
@@ -638,6 +674,7 @@ mod tests {
             new: true,
             entries: vec![],
             closure: None,
+            asked_from: None,
         };
         store
             .persist_tickets(&[write(&held, 1), write(&handed_on, 2)])
@@ -676,6 +713,7 @@ mod tests {
         let mut closed = open.clone();
         closed.status = TicketStatus::Cancelled;
         let write = |ticket: &Ticket, new, closure| TicketWrite {
+            asked_from: None,
             ticket: ticket.clone(),
             number: 1,
             new,

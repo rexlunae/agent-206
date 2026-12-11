@@ -2222,6 +2222,117 @@ async fn without_a_reviewer_the_requester_reviews() {
 }
 
 #[tokio::test]
+async fn the_agent_that_asked_for_a_ticket_hears_it_closed() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let lead = desk.add_agent(vec![], Some(model), 8).await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(lead.clone());
+    let worked = desk.ticket(draft).await.ticket;
+    let run = desk.work().await.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    let draft = || a206_runtime::gateway::DeskTicket {
+        title: nonce(),
+        brief: String::new(),
+        acceptance: vec![],
+        priority: TicketPriority::Low,
+        owner: Party::User,
+        child: false,
+        links: vec![],
+    };
+    let tickets_desk = desk.gateway.ticket_desk();
+    let asked = tickets_desk
+        .create(conversation, &lead, Some(worked.id), draft())
+        .unwrap()
+        .ticket;
+    let dropped = tickets_desk
+        .create(conversation, &lead, Some(worked.id), draft())
+        .unwrap()
+        .ticket;
+
+    // Cancelled by the agent itself: nothing to tell it (AGT-043).
+    tickets_desk
+        .change(
+            conversation,
+            &lead,
+            &dropped.key,
+            Some(desk.get(dropped.id).await.ticket.revision),
+            vec![TicketChange::Status(StatusChange::Cancel {
+                reason: nonce(),
+            })],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(desk.deliver().is_empty());
+
+    // Closed by the user: the agent is woken on the ticket it asked from
+    // (TKT-054).
+    let reason = nonce();
+    desk.status(
+        asked.id,
+        StatusChange::Cancel {
+            reason: reason.clone(),
+        },
+    )
+    .await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
+    assert_eq!(run.conversation, conversation);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    let sent = &body[body.rfind("News on ticket").expect("news")..];
+    assert!(sent.contains(&worked.key), "{sent}");
+    assert!(
+        sent.contains(&format!("ticket {}, which you asked for", asked.key)),
+        "{sent}"
+    );
+    assert!(sent.contains(&reason), "{sent}");
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+    assert!(desk.deliver().is_empty());
+
+    // Closed while the asking ticket waits: no news then, but its next
+    // brief says how the ticket it asked for ended.
+    let later = tickets_desk
+        .create(conversation, &lead, Some(worked.id), draft())
+        .unwrap()
+        .ticket;
+    desk.status(worked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    let why = nonce();
+    desk.status(
+        later.id,
+        StatusChange::Cancel {
+            reason: why.clone(),
+        },
+    )
+    .await;
+    assert!(desk.deliver().is_empty());
+    desk.status(worked.id, StatusChange::Ready).await;
+    let run = desk.work().await.remove(0);
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    let brief = &body[body.rfind("You are assigned ticket").expect("brief")..];
+    assert!(
+        brief.contains(&format!("asked for {} ", later.key)),
+        "{brief}"
+    );
+    assert!(brief.contains(&why), "{brief}");
+    opened.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+}
+
+#[tokio::test]
 async fn work_in_review_is_set_aside_or_reassigned() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();
