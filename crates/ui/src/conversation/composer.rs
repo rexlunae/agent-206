@@ -181,6 +181,7 @@ pub(super) fn Composer(
     })()
     .flatten();
     rsx! { div { class: "a206-composer",
+        div { class: "a206-composer-inner",
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
             SlashSuggestions { draft: typed_text }
             if let Some(report) = command_error() { crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| command_error.set(None) } }
@@ -242,6 +243,7 @@ pub(super) fn Composer(
                         stop: move |()| dispatch(state, Command::CancelRun { thread: id }) }
                 }
             }
+        }
         }
     } }
 }

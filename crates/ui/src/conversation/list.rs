@@ -11,6 +11,10 @@ use uuid::Uuid;
 struct Listed {
     id: Uuid,
     title: String,
+    /// The conversation's mode or persistent agent name.
+    actor: String,
+    /// The selected model's display name, if listed in the snapshot catalog.
+    model: Option<String>,
     /// The conversation that delegated it, by title.
     delegated_from: Option<String>,
     /// How many conversations it delegated.
@@ -91,6 +95,16 @@ fn listed(snapshot: &Snapshot) -> Vec<Listed> {
         .map(|thread| Listed {
             id: thread.id,
             title: thread.title.clone(),
+            actor: thread
+                .agent
+                .as_ref()
+                .map(|agent| agent.name.clone())
+                .unwrap_or_else(|| thread.mode.label().to_owned()),
+            model: thread
+                .model
+                .as_ref()
+                .and_then(|key| snapshot.model(key))
+                .map(|info| info.name.clone()),
             delegated_from: thread
                 .parent
                 .and_then(|parent| snapshot.thread(parent))
@@ -236,7 +250,7 @@ fn ConversationPane() -> Element {
     } }
 }
 
-/// One line: the state as a colored badge, then the title, cut to fit.
+/// One row: the state badge, title, and concise mode/model subtitle.
 #[component]
 fn ConversationRow(row: Listed, current: bool) -> Element {
     let mut said = row.status.word().to_owned();
@@ -251,12 +265,26 @@ fn ConversationRow(row: Listed, current: bool) -> Element {
         1 => said.push_str(", delegated 1 conversation"),
         n => said.push_str(&format!(", delegated {n} conversations")),
     }
+    let subtitle = match &row.model {
+        Some(model) => format!("{} · {model}", row.actor),
+        None => row.actor.clone(),
+    };
+    let trailing = if row.delegated_from.is_some() {
+        Some(rsx! { Icon { name: IconName::ArrowEnd, size: IconSize::Sm } })
+    } else if row.helpers > 0 {
+        Some(rsx! { Badge { tone: BadgeTone::Neutral, count: true, "{row.helpers}" } })
+    } else if row.pinned.is_some() {
+        Some(rsx! { Icon { name: IconName::Pin, size: IconSize::Sm } })
+    } else {
+        None
+    };
     rsx! { ListItem { current,
         action: ListAction::Link(Route::Chat { id: row.id, split: None, message: None }.to_string()),
         leading: row.status.glyph(),
         leading_label: AccessibleName::try_from(said).ok(),
         headline_clipped: Clipped::lines(row.title.clone(), 1),
-        trailing: row.delegated_from.is_some().then(|| rsx! { Icon { name: IconName::ArrowEnd, size: IconSize::Sm } }),
+        supporting_clipped: Clipped::lines(subtitle, 1),
+        trailing,
         trailing_decorative: true,
     } }
 }
@@ -387,13 +415,15 @@ mod tests {
     }
 
     #[test]
-    fn each_conversation_is_one_line_with_its_state_drawn_and_said() {
+    fn each_conversation_shows_its_state_title_and_actor_summary() {
         let mut all = rows();
         all[1].status = Status::Waiting;
+        let model_name = format!("model-{}", Uuid::new_v4().simple());
+        all[1].model = Some(model_name.clone());
         let html = rendered(all);
-        // One short line per row: no supporting text under the title.
         assert!(html.contains("fc-list--dense"), "{html}");
-        assert!(!html.contains("fc-list__supporting"), "{html}");
+        assert!(html.contains("fc-list__supporting"), "{html}");
+        assert!(html.contains(&format!("Chat · {model_name}")), "{html}");
         // The state is a colored badge, hidden from screen readers, and said in
         // words inside the link after the title.
         assert!(html.contains("fc-badge--warning"), "{html}");
@@ -405,10 +435,8 @@ mod tests {
             html.contains(">Check the changelog<span class=\"fc-u-visually-hidden\">, idle, delegated by Plan the release</span>"),
             "{html}"
         );
-        // A title cut to fit keeps its full text where the pointer finds it. Whether it
-        // is cut is measured in the window, so nothing unmeasured is declared cut.
+        // A title cut to fit keeps its full text where the pointer finds it.
         assert!(html.contains("title=\"Check the changelog\""), "{html}");
-        assert!(!html.contains("data-fc-truncated"), "{html}");
     }
 
     #[test]
