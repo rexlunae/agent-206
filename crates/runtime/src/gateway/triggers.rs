@@ -17,6 +17,7 @@ use crate::{
 };
 use a206_core::{
     Capability, Command, Id, Reply, RunState,
+    extension::Args,
     schedule::{Delivery, MAX_TRIGGER_TEXT},
     tickets::Requester,
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
@@ -89,6 +90,55 @@ struct Sending {
     /// Whether it is a heartbeat's, so a reply of exactly `HEARTBEAT_OK`
     /// ends it quiet (TRG-022).
     heartbeat: bool,
+    /// For an extension check, the cursor it keeps once the run is not
+    /// refused, with the check it was read for (TRG-032).
+    kept: Option<Kept>,
+}
+
+/// A cursor an extension check returned, kept once the firing acts, for
+/// the trigger as it was when the check read it.
+#[derive(Debug, Clone)]
+struct Kept {
+    cursor: Option<ByteBuf>,
+    check: CheckIdentity,
+}
+
+/// What an extension check's cursor belongs to: the extension, the check
+/// and its arguments, for the project and agent the trigger targets. A
+/// schedule-only edit keeps the cursor; any other change starts afresh.
+#[derive(Debug, Clone, PartialEq)]
+struct CheckIdentity {
+    project: Id,
+    agent: String,
+    extension: String,
+    check: String,
+    args: Args,
+}
+
+impl CheckIdentity {
+    fn of(project: Id, agent: &str, source: &TriggerSource) -> Option<Self> {
+        match source {
+            TriggerSource::ExtensionCheck {
+                extension,
+                check,
+                args,
+                ..
+            } => Some(Self {
+                project,
+                agent: agent.to_owned(),
+                extension: extension.clone(),
+                check: check.clone(),
+                args: args.clone(),
+            }),
+            TriggerSource::Clock { .. }
+            | TriggerSource::Heartbeat { .. }
+            | TriggerSource::TicketEvent { .. } => None,
+        }
+    }
+
+    fn of_trigger(trigger: &Trigger) -> Option<Self> {
+        Self::of(trigger.project, &trigger.agent, &trigger.source)
+    }
 }
 
 /// What fired a trigger.
@@ -227,7 +277,12 @@ impl Gateway {
             if trigger.enabled {
                 trigger.next = next;
             }
-            // What an extension kept was for the check as it was.
+        }
+        // What an extension kept was for the check as it was; a new
+        // schedule alone does not change what it reads (TRG-032).
+        if CheckIdentity::of(draft.project, &draft.agent, &draft.source)
+            != CheckIdentity::of_trigger(&trigger)
+        {
             trigger.cursor = None;
         }
         // A ticket of another project or agent is no longer this trigger's
@@ -479,7 +534,8 @@ impl Gateway {
 
     /// Perform `trigger`'s action for `firing`, which its source fired with
     /// `spark`, at `at`. `kept`, for an extension check, is the cursor it
-    /// keeps once the action is not refused (TRG-032).
+    /// keeps once the action is not refused (TRG-032): with the ticket it
+    /// opens or comments on, or once the run it sends is not refused.
     #[allow(clippy::too_many_arguments)]
     fn act(
         &self,
@@ -489,7 +545,7 @@ impl Gateway {
         firing: Firing,
         spark: &Spark,
         work: Option<super::BackgroundWork>,
-        kept: Option<Option<ByteBuf>>,
+        kept: Option<Kept>,
         at: u64,
     ) -> Result<Trigger> {
         let refuse = |store: &mut Store, trigger: Trigger, error: GatewayError| {
@@ -503,10 +559,9 @@ impl Gateway {
                 FiringOutcome::Refused(report),
             )
         };
-        let unkept = trigger.cursor.clone();
-        if let Some(cursor) = kept {
-            trigger.cursor = cursor;
-        }
+        // Only for the check the trigger still runs.
+        let kept =
+            kept.filter(|kept| Some(&kept.check) == CheckIdentity::of_trigger(&trigger).as_ref());
         // The changes this firing makes carry the chain on, when a ticket
         // change fired it.
         let chain = match trigger.source {
@@ -566,10 +621,7 @@ impl Gateway {
                 });
                 let work = match ready {
                     Ok(work) => work,
-                    Err(error) => {
-                        trigger.cursor = unkept;
-                        return refuse(store, trigger, error);
-                    }
+                    Err(error) => return refuse(store, trigger, error),
                 };
                 trigger.last = Some(firing.clone());
                 let fired = Fired {
@@ -601,12 +653,19 @@ impl Gateway {
                         conversation,
                         message,
                         heartbeat,
+                        kept,
                     },
                     work,
                 )));
                 return Ok(trigger);
             }
         };
+        // Kept in the same transaction as the ticket it opens or comments
+        // on; a refusal saves the trigger as it was.
+        let unkept = trigger.cursor.clone();
+        if let Some(kept) = kept {
+            trigger.cursor = kept.cursor;
+        }
         // While the ticket it opened last is open, a coalescing trigger
         // comments on it; once it closed or is gone, it opens another.
         if let Some(ticket) = trigger.opened.filter(|_| coalesce)
@@ -697,10 +756,15 @@ impl Gateway {
                 .read_heartbeat(&trigger)
                 .await
                 .map(|checklist| (checklist.map(|c| (HEARTBEAT_HEADING, c)), None)),
-            TriggerSource::ExtensionCheck { .. } => self
-                .run_extension_check(&trigger)
-                .await
-                .map(|(report, cursor)| (report.map(|r| (EXTENSION_HEADING, r)), Some(cursor))),
+            TriggerSource::ExtensionCheck { .. } => {
+                self.run_extension_check(&trigger)
+                    .await
+                    .map(|(report, cursor)| {
+                        let kept =
+                            CheckIdentity::of_trigger(&trigger).map(|check| Kept { cursor, check });
+                        (report.map(|r| (EXTENSION_HEADING, r)), kept)
+                    })
+            }
             TriggerSource::Clock { .. } | TriggerSource::TicketEvent { .. } => Err(
                 GatewayError::Invalid("only a heartbeat or extension check reads before acting"),
             ),
@@ -743,7 +807,7 @@ impl Gateway {
         firing: Firing,
         spark: &Spark,
         work: super::BackgroundWork,
-        kept: Option<Option<ByteBuf>>,
+        kept: Option<Kept>,
         at: u64,
     ) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
@@ -790,7 +854,7 @@ impl Gateway {
         trigger: &Trigger,
         firing: &Firing,
         outcome: FiringOutcome,
-        kept: Option<Option<ByteBuf>>,
+        kept: Option<Kept>,
         at: u64,
     ) -> Result<()> {
         let mut store = self.lock()?;
@@ -801,13 +865,9 @@ impl Gateway {
             Some(last) if last.id == firing.id => {
                 last.outcome = outcome;
                 last.ended = Some(at);
-                // A cursor kept for a source that has since changed is not
-                // the new source's.
-                if let Some(cursor) = kept
-                    && current.source == trigger.source
-                {
-                    current.cursor = cursor;
-                }
+                // A cursor kept for a check that has since changed is not
+                // the new check's.
+                keep(&mut current, kept);
                 save(&mut store, &current)
             }
             _ => {
@@ -965,6 +1025,7 @@ impl Gateway {
             conversation,
             message,
             heartbeat,
+            kept,
         } = sending;
         // A conversation's messages are only ever added to, so the message
         // is the first with its text from here on.
@@ -1003,8 +1064,10 @@ impl Gateway {
             ),
         };
         let posts = reply.is_some() && outcome == FiringOutcome::Complete;
+        // A refused run never saw the report: the next check reads it again.
+        let kept = kept.filter(|_| !matches!(outcome, FiringOutcome::Refused(_)));
         let ended = now();
-        let to = self.update_firing(trigger, firing, |to, last| {
+        let to = self.update_firing(trigger, firing, kept, |to, last| {
             let to = to.filter(|_| posts);
             last.outcome = outcome;
             last.ended = Some(ended);
@@ -1023,9 +1086,9 @@ impl Gateway {
             return;
         };
         let delivery = self.deliver(&to, &reply).await;
-        if let Err(error) =
-            self.update_firing(trigger, firing, |_, last| last.delivery = Some(delivery))
-        {
+        if let Err(error) = self.update_firing(trigger, firing, None, |_, last| {
+            last.delivery = Some(delivery)
+        }) {
             crate::error::handle("trigger_delivery", &error);
         }
         drop(work);
@@ -1033,11 +1096,13 @@ impl Gateway {
 
     /// Apply `change` to firing `firing` of `trigger`, given the trigger's
     /// messenger destination: to its latest firing while it is that one,
-    /// else to its row in the history. `None` when either is gone.
+    /// else to its row in the history. `None` when either is gone. `kept`
+    /// becomes the trigger's cursor while the firing is its latest.
     fn update_firing<T>(
         &self,
         trigger: Id,
         firing: Id,
+        kept: Option<Kept>,
         change: impl FnOnce(Option<String>, &mut Firing) -> T,
     ) -> Result<Option<T>> {
         let mut store = self.lock()?;
@@ -1051,6 +1116,7 @@ impl Gateway {
         let write = match &mut current.last {
             Some(last) if last.id == firing => {
                 let result = change(to, last);
+                keep(&mut current, kept);
                 (result, TriggerWrite::Save(Box::new(current.clone())))
             }
             _ => {
@@ -1464,6 +1530,16 @@ fn still_checking(trigger: &Trigger) -> bool {
             .last
             .as_ref()
             .is_some_and(|last| last.outcome == FiringOutcome::Running)
+}
+
+/// Keep `kept` as `trigger`'s cursor if it was read for the check the
+/// trigger runs now (TRG-032).
+fn keep(trigger: &mut Trigger, kept: Option<Kept>) {
+    if let Some(kept) = kept
+        && Some(&kept.check) == CheckIdentity::of_trigger(trigger).as_ref()
+    {
+        trigger.cursor = kept.cursor;
+    }
 }
 
 /// `text`, cut at a character boundary to fit `room` bytes with a note
