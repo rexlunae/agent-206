@@ -156,13 +156,15 @@ pub(crate) fn control_gateway_with(
                 Some(error)
             }
         };
-        let shell_error = match failure {
-            Some(report) if on_failure(report.clone()) => None,
-            other => other,
-        };
-        state.error.set(shell_error);
         state.gateway_busy.set(None);
         refresh(state).await;
+        if generation == *state.gateway_generation.peek() {
+            let shell_error = match failure {
+                Some(report) if on_failure(report.clone()) => None,
+                other => other,
+            };
+            state.error.set(shell_error);
+        }
     });
 }
 /// How a save that a form sent went. The form stays open, with what was

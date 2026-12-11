@@ -143,6 +143,10 @@ pub(crate) fn VaultPairingDialog() -> Element {
     let mut step_up = use_signal(|| false);
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<super::Failure>);
+    // Restart/drain refusal scoped to the gateway PID that initiated it, kept
+    // separate from transient probe resets so a brief Offline report during
+    // `control` -> `refresh` does not wipe the refusal before the dialog reopens.
+    let mut restart_error = use_signal(|| None::<(u32, super::Failure)>);
     // When set to the old gateway PID, automatically pair once the restarted
     // (new PID, current build) gateway comes back up.
     let mut pair_after_restart = use_signal(|| None::<u32>);
@@ -279,12 +283,22 @@ pub(crate) fn VaultPairingDialog() -> Element {
             if error.peek().is_some() {
                 error.set(None);
             }
+            if gateway_busy.peek().is_none() && restart_error.peek().is_some() {
+                restart_error.set(None);
+            }
             take(code);
             take(password);
             return;
         };
 
         let pid = gw.pid;
+        if restart_error
+            .peek()
+            .as_ref()
+            .is_some_and(|(err_pid, _)| *err_pid != pid)
+        {
+            restart_error.set(None);
+        }
         if *dismissed_pid.peek() == Some(pid)
             || *checked_pid.peek() == Some(pid)
             || *probing_pid.peek() == Some(pid)
@@ -422,7 +436,9 @@ pub(crate) fn VaultPairingDialog() -> Element {
             }
         } else if gw.pid == old_pid
             && !gw.pending_restart
-            && (error.read().is_some() || state.error.read().is_some())
+            && (error.read().is_some()
+                || restart_error.read().is_some()
+                || state.error.read().is_some())
         {
             // Restart failed without replacing the gateway: stop waiting.
             pair_after_restart.set(None);
@@ -452,9 +468,16 @@ pub(crate) fn VaultPairingDialog() -> Element {
         let next_req = restart_request.peek().wrapping_add(1);
         restart_request.set(next_req);
         error.set(None);
+        restart_error.set(None);
         dismissed_pid.set(unpaired.peek().as_ref().map(|g| g.pid));
         kind.set(PromptKind::Hidden);
     };
+
+    let displayed_error = error().or_else(|| {
+        restart_error()
+            .filter(|(err_pid, _)| *err_pid == gw.pid)
+            .map(|(_, failure)| failure)
+    });
 
     let mut do_pair = start_pair;
     rsx! {
@@ -464,7 +487,7 @@ pub(crate) fn VaultPairingDialog() -> Element {
             step_up: step_up(),
             busy: busy() || restarting,
             restarting,
-            error: error(),
+            error: displayed_error,
             code,
             password,
             on_pair: move |(with_step_up, enrolled)| do_pair(with_step_up, enrolled),
@@ -477,26 +500,32 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 let req_id = restart_request.peek().wrapping_add(1);
                 restart_request.set(req_id);
                 error.set(None);
+                restart_error.set(None);
                 crate::control_gateway_with(state, action, move |report| {
-                    let same_request = restart_request.try_read().is_ok_and(|id| *id == req_id);
-                    let visible = same_request
-                        && kind.try_read().is_ok_and(|k| *k != PromptKind::Hidden)
-                        && !other_modal_open.try_read().is_ok_and(|open| *open)
-                        && unpaired.try_read().ok().and_then(|g| g.as_ref().map(|gw| gw.pid))
-                            .is_some_and(|pid| {
-                                dismissed_pid.try_read().is_ok_and(|d| *d != Some(pid))
-                            });
-                    if !visible {
+                    let current_req = restart_request.try_read().ok().map(|id| *id);
+                    let modal_blocked = other_modal_open.try_read().is_ok_and(|open| *open);
+                    let dismissed = dismissed_pid.try_read().ok().and_then(|d| *d);
+                    let current_gw = state
+                        .gateway
+                        .try_read()
+                        .ok()
+                        .and_then(|g| unpaired_gateway(g.as_ref()));
+                    let Some(target_pid) =
+                        should_absorb_restart_failure(req_id, current_req, modal_blocked, dismissed, current_gw.as_ref())
+                    else {
                         return false;
-                    }
+                    };
                     if let Ok(mut pending) = pair_after_restart.try_write() {
                         *pending = None;
                     }
-                    if let Ok(mut slot) = error.try_write() {
-                        *slot = Some(super::Failure {
-                            title: gateway_action_error_title(action).into(),
-                            report,
-                        });
+                    if let Ok(mut slot) = restart_error.try_write() {
+                        *slot = Some((
+                            target_pid,
+                            super::Failure {
+                                title: gateway_action_error_title(action).into(),
+                                report,
+                            },
+                        ));
                         true
                     } else {
                         false
@@ -510,7 +539,10 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 }
             },
             on_dismiss: move |()| dismiss(),
-            on_dismiss_error: move |()| error.set(None),
+            on_dismiss_error: move |()| {
+                error.set(None);
+                restart_error.set(None);
+            },
         }
     }
 }
@@ -536,6 +568,29 @@ fn gateway_action_error_title(action: GatewayAction) -> &'static str {
         GatewayAction::CancelRestart => "Could not cancel gateway restart",
         _ => "Could not restart gateway",
     }
+}
+
+/// Returns `Some(pid)` when the pairing dialog should absorb a gateway action
+/// failure directly instead of letting it fall back to the shell error banner.
+///
+/// Evaluated after `refresh(state)` restores the authoritative gateway report,
+/// so a transient `Offline` report during a refused `RestartWhenIdle` still
+/// routes the refusal to the pairing dialog without waiting for vault re-probe.
+fn should_absorb_restart_failure(
+    req_id: u64,
+    current_req: Option<u64>,
+    other_modal_open: bool,
+    dismissed_pid: Option<u32>,
+    current_gw: Option<&UnpairedGateway>,
+) -> Option<u32> {
+    if current_req != Some(req_id) || other_modal_open {
+        return None;
+    }
+    let gw = current_gw?;
+    if dismissed_pid == Some(gw.pid) {
+        return None;
+    }
+    Some(gw.pid)
 }
 
 #[component]
@@ -1414,5 +1469,41 @@ mod tests {
         );
         assert!(html_err.contains("Could not schedule gateway restart"));
         assert!(html_err.contains("gateway does not support draining while work is active"));
+    }
+
+    #[test]
+    fn restart_failure_routes_to_pairing_dialog_only_when_request_is_active_and_gateway_unpaired() {
+        let gw = UnpairedGateway {
+            pid: 77,
+            outdated: true,
+            active_work: 1,
+            build: Some("old-build".into()),
+            ..current_gw()
+        };
+
+        // Active request on a still-running unpaired gateway -> dialog absorbs it.
+        assert_eq!(
+            should_absorb_restart_failure(3, Some(3), false, None, Some(&gw)),
+            Some(77)
+        );
+        // Gateway is no longer running/unpaired after refresh -> shell banner keeps it.
+        assert_eq!(
+            should_absorb_restart_failure(3, Some(3), false, None, None),
+            None
+        );
+        // Dialog was dismissed or superseded -> shell banner keeps it.
+        assert_eq!(
+            should_absorb_restart_failure(3, Some(4), false, None, Some(&gw)),
+            None
+        );
+        assert_eq!(
+            should_absorb_restart_failure(3, Some(3), false, Some(77), Some(&gw)),
+            None
+        );
+        // Another modal (e.g. Settings) is open over the workspace -> shell/Settings shows it.
+        assert_eq!(
+            should_absorb_restart_failure(3, Some(3), true, None, Some(&gw)),
+            None
+        );
     }
 }
