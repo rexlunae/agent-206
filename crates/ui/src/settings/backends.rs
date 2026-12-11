@@ -6,17 +6,12 @@ use fc_dioxus::prelude::*;
 /// The Codex and Claude Agent runtimes, each with its editor.
 #[component]
 pub(super) fn BackendRuntimes() -> Element {
-    let state = use_context::<State>();
-    let snapshot = state.data.read();
+    let backends = crate::use_snapshot(|snapshot| snapshot.settings.backends.clone());
+    let backends = backends.read();
     let editors: Vec<_> = [CodingBackend::Codex, CodingBackend::ClaudeAgent]
         .into_iter()
         .map(|kind| {
-            let initial = snapshot
-                .settings
-                .backends
-                .iter()
-                .find(|b| b.kind == kind)
-                .cloned();
+            let initial = backends.iter().find(|b| b.kind == kind).cloned();
             let key = backend_editor_key(kind, initial.as_ref());
             (kind, initial, key)
         })

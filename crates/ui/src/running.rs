@@ -103,29 +103,45 @@ fn chat(id: Uuid) -> String {
     .to_string()
 }
 
+fn strip_node_messages(mut node: Node) -> Node {
+    node.thread = crate::without_messages(&node.thread);
+    node.below = node.below.into_iter().map(strip_node_messages).collect();
+    node
+}
+
 #[component]
 pub(crate) fn Running() -> Element {
     let state = use_context::<State>();
     let connected = (state.connected)();
-    let snapshot = state.data.read();
-    let trees = running(&snapshot);
-    let waiting: Vec<Thread> = crate::inbox::waiting(&snapshot)
-        .into_iter()
-        .cloned()
-        .collect();
-    let scheduled: Vec<Job> = snapshot
-        .jobs
-        .iter()
-        .filter(|job| {
-            job.last
-                .as_ref()
-                .is_some_and(|run| run.outcome == JobOutcome::Running)
-        })
-        .cloned()
-        .collect();
+    // Strip message bodies inside `use_snapshot` so streamed reply deltas do
+    // not re-render the Running overview.
+    let view = crate::use_snapshot(|snapshot| {
+        let trees: Vec<Node> = running(snapshot)
+            .into_iter()
+            .map(strip_node_messages)
+            .collect();
+        let waiting: Vec<Thread> = crate::inbox::waiting(snapshot)
+            .into_iter()
+            .map(crate::without_messages)
+            .collect();
+        let scheduled: Vec<(Job, Option<String>)> = snapshot
+            .jobs
+            .iter()
+            .filter(|job| {
+                job.last
+                    .as_ref()
+                    .is_some_and(|run| run.outcome == JobOutcome::Running)
+            })
+            .map(|job| {
+                let title = snapshot.thread(job.thread).map(|t| t.title.clone());
+                (job.clone(), title)
+            })
+            .collect();
+        let paused = snapshot.threads.iter().filter(|t| resumable(t)).count();
+        (trees, waiting, scheduled, paused)
+    });
+    let (trees, waiting, scheduled, paused) = view.read().clone();
     let responses: usize = trees.iter().map(count).sum();
-    let paused = snapshot.threads.iter().filter(|t| resumable(t)).count();
-    let title = |id: Uuid| snapshot.thread(id).map(|t| t.title.clone());
     rsx! { PageFrame { icon: IconName::Play, title: "Running", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
         GridAuto {
             Metric { label: name!("Running responses"), title: rsx! { "Running" }, value: Some(responses as f64), display: responses.to_string(), meta: rsx! { "Including subagents" } }
@@ -158,12 +174,12 @@ pub(crate) fn Running() -> Element {
             Card {
                 CardHeader { CardTitle { "Scheduled messages being answered" } }
                 CardBody { List {
-                    for job in scheduled {
+                    for (job, thread_title) in scheduled {
                         // The destination goes under the job's name and wraps there whole:
                         // the word that tells two conversations apart may come last.
                         ListItem { key: "{job.id}", headline: rsx! { "{job.name}" },
                             action: ListAction::Link(chat(job.thread)),
-                            supporting: match title(job.thread) {
+                            supporting: match thread_title {
                                 Some(title) => rsx! { "In {title}" },
                                 None => rsx! { "In a conversation that no longer exists" },
                             } }
