@@ -201,7 +201,17 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     ];
     ok(&gateway, Command::SaveSettings(Box::new(settings))).await;
 
-    // A service alone is not enough: the conversation has no network grant.
+    // A service alone is not enough: Research grants the network by
+    // default, and once the user takes that grant away nothing is offered.
+    ok(
+        &gateway,
+        Command::SetBackend {
+            thread,
+            backend: CodingBackend::Native,
+            capabilities: Default::default(),
+        },
+    )
+    .await;
     let task = send(&gateway, thread);
     let next = next_request(&mut requests).await;
     assert!(!offered(api, &next.body).contains(&tool.to_owned()));
