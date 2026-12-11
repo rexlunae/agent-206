@@ -15,11 +15,9 @@ pub(super) fn PresetLibrary() -> Element {
     // The library is in a dialog, which covers the shell's notices: what the
     // gateway refuses is shown here, and the editor keeps its draft.
     let saving = Saving::use_new();
-    let builtins = use_memo(move || {
-        CheckState::from(state.data.read().settings.provider_presets.include_builtins)
-    });
-    let snapshot = state.data.read();
-    let library = &snapshot.settings.provider_presets;
+    let library_memo = crate::use_snapshot(|snapshot| snapshot.settings.provider_presets.clone());
+    let builtins = use_memo(move || CheckState::from(library_memo.read().include_builtins));
+    let library = library_memo.read();
     let entries = library.all();
     let initial = entries
         .iter()

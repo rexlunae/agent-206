@@ -28,9 +28,7 @@ async fn load_agents() -> Result<(AgentProfiles, AgentTeams), ErrorReport> {
 /// The work board of `project`, or of the first project when it is gone.
 #[component]
 pub(crate) fn Work(project: Option<Uuid>) -> Element {
-    let state = use_context::<State>();
-    let effective = {
-        let snapshot = state.data.read();
+    let effective = crate::use_snapshot(move |snapshot| {
         project
             .filter(|id| {
                 snapshot
@@ -39,7 +37,8 @@ pub(crate) fn Work(project: Option<Uuid>) -> Element {
                     .any(|candidate| candidate.id == *id)
             })
             .or_else(|| snapshot.projects.first().map(|candidate| candidate.id))
-    };
+    });
+    let effective = effective();
     rsx! { WorkBoard { key: "{effective:?}", project: effective } }
 }
 
@@ -80,12 +79,41 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
     let state = use_context::<State>();
     let agents = use_agents();
     let mut failure = use_signal(|| None::<ErrorReport>);
-    let snapshot = state.data.read();
-    let projects = snapshot.projects.clone();
-    let selected = project
-        .and_then(|id| projects.iter().find(|candidate| candidate.id == id))
-        .or_else(|| projects.first())
-        .cloned();
+    let board_data = crate::use_snapshot(move |snapshot| {
+        let projects = snapshot.projects.clone();
+        let selected = project
+            .and_then(|id| projects.iter().find(|candidate| candidate.id == id))
+            .or_else(|| projects.first())
+            .cloned();
+        let Some(selected) = selected else {
+            return (projects, None);
+        };
+        let goals: Vec<_> = snapshot
+            .goals
+            .iter()
+            .filter(|goal| goal.project == selected.id)
+            .cloned()
+            .collect();
+        let items: Vec<_> = snapshot
+            .work_items
+            .iter()
+            .filter(|item| item.project == selected.id)
+            .cloned()
+            .collect();
+        let manager_grants = snapshot
+            .thread(selected.manager)
+            .map(|thread| thread.grant.capabilities.clone())
+            .unwrap_or_default();
+        let roster: Vec<_> = project_roster(snapshot, &selected)
+            .into_iter()
+            .map(|thread| crate::without_messages(&thread))
+            .collect();
+        (
+            projects,
+            Some((selected, goals, items, manager_grants, roster)),
+        )
+    });
+    let (projects, selected_data) = board_data.read().clone();
     let page = |body: Element| {
         rsx! { PageFrame {
             icon: IconName::Check,
@@ -94,7 +122,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             {body}
         } }
     };
-    let Some(selected) = selected else {
+    let Some((selected, goals, items, manager_grants, roster)) = selected_data else {
         return page(rsx! {
             EmptyState {
                 title: rsx! { "Create a project to organize work" },
@@ -104,23 +132,6 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             }
         });
     };
-    let goals: Vec<_> = snapshot
-        .goals
-        .iter()
-        .filter(|goal| goal.project == selected.id)
-        .cloned()
-        .collect();
-    let items: Vec<_> = snapshot
-        .work_items
-        .iter()
-        .filter(|item| item.project == selected.id)
-        .cloned()
-        .collect();
-    let manager_grants = snapshot
-        .thread(selected.manager)
-        .map(|thread| thread.grant.capabilities.clone())
-        .unwrap_or_default();
-    let roster = project_roster(&snapshot, &selected);
     let active_goals = goals
         .iter()
         .filter(|goal| goal.status == GoalStatus::Active)

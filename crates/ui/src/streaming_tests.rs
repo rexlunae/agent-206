@@ -302,3 +302,30 @@ fn what_the_parts_around_a_transcript_show_still_follows_the_snapshot() {
         "{html}"
     );
 }
+
+#[test]
+fn a_reply_streaming_while_viewing_inbox_or_running_renders_nothing() {
+    let mut app = running();
+    let open = app.open;
+    for route in [Route::Inbox {}, Route::Running {}] {
+        app.dom.in_scope(ScopeId::ROOT, || {
+            app.state.navigator.push(route.clone());
+        });
+        let settled = (0..20)
+            .any(|_| renders_during(|| app.dom.render_immediate(&mut NoOpMutations)).is_empty());
+        assert!(settled, "app did not settle on {route:?}");
+
+        let rendered = app.poll(|snapshot| {
+            let thread = snapshot
+                .threads
+                .iter_mut()
+                .find(|t| t.id == open)
+                .expect("running thread");
+            thread.messages.last_mut().unwrap().text.push_str(" token");
+        });
+        assert!(
+            rendered.is_empty(),
+            "a streamed token re-rendered {rendered:?} while viewing {route:?}"
+        );
+    }
+}
