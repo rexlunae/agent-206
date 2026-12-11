@@ -270,6 +270,32 @@ fn refusal(trigger: &Trigger) -> Result<()> {
     }
 }
 
+/// How often a fired trigger's history is read while its firing runs.
+const POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Firing `firing` of trigger `id` once it has ended.
+async fn wait_for(client: &Client, id: Uuid, firing: Uuid) -> Result<Firing> {
+    loop {
+        tokio::time::sleep(POLL).await;
+        let firings = match call(client, Command::TriggerFirings { id }).await? {
+            Reply::TriggerFirings(firings) => firings,
+            _ => bail!("gateway did not return the trigger's firings"),
+        };
+        match ended(firings, firing) {
+            Some(Some(ended)) => return Ok(ended),
+            Some(None) => {}
+            None => bail!("the firing is no longer in the trigger's history"),
+        }
+    }
+}
+
+/// Firing `id` of `firings` once it has ended; `Some(None)` while it
+/// runs; `None` once it is gone.
+fn ended(firings: Vec<Firing>, id: Uuid) -> Option<Option<Firing>> {
+    let firing = firings.into_iter().find(|firing| firing.id == id)?;
+    Some((firing.outcome != FiringOutcome::Running).then_some(firing))
+}
+
 fn print(value: &impl Serialize) -> Result<()> {
     print!("{}", toml::to_string_pretty(value)?);
     Ok(())
@@ -344,7 +370,14 @@ pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
             one(client, Command::SetTriggerEnabled { id, enabled: false }).await
         }
         TriggerCommand::Fire { id } => match call(client, Command::FireTrigger { id }).await? {
-            Reply::Trigger(trigger) => {
+            Reply::Trigger(mut trigger) => {
+                // A heartbeat, a check or a message runs on after the reply:
+                // the command waits for how the firing it started ends.
+                if let Some(firing) = trigger.last.clone()
+                    && firing.outcome == FiringOutcome::Running
+                {
+                    trigger.last = Some(wait_for(client, id, firing.id).await?);
+                }
                 print(&*trigger)?;
                 refusal(&trigger)
             }
@@ -532,6 +565,24 @@ mod tests {
             revision: 1,
         };
         assert!(refusal(&trigger).is_err());
+        // A firing still running is waited for; one that ended refused
+        // fails the command; one gone from the history is an error.
+        let running = firing(FiringOutcome::Running);
+        let refused = Firing {
+            outcome: FiringOutcome::Refused(a206_core::ErrorReport {
+                kind: a206_core::ErrorKind::Conflict,
+                message: "no model".into(),
+                source: None,
+                correlation: None,
+            }),
+            ..running.clone()
+        };
+        assert_eq!(ended(vec![running.clone()], running.id), Some(None));
+        let done = ended(vec![refused.clone()], running.id).flatten();
+        assert_eq!(done, Some(refused.clone()));
+        trigger.last = done;
+        assert!(refusal(&trigger).is_err());
+        assert_eq!(ended(vec![], running.id), None);
         trigger.last = Some(firing(FiringOutcome::Opened {
             ticket: Uuid::new_v4(),
         }));

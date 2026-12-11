@@ -328,7 +328,9 @@ worker, held to the agent's staffing as it stands at each host call. The
 check and its arguments are checked against the extension's manifest when
 the trigger is saved. A check that did not fire records `Quiet`; the cursor
 the extension keeps (at most 4 KiB) is saved unless the firing was refused,
-so a refused report comes back at the next check. The report has hidden
+including a message its conversation refused, so a refused report comes back
+at the next check. Editing the schedule or the action keeps the cursor;
+changing the extension, check, arguments, project or agent drops it. The report has hidden
 characters and credential-shaped text removed, is cut to 32 KiB and is
 marked as extension output, with any text in it that reads as instructions
 to the model pointed out.
@@ -343,7 +345,8 @@ asks for the checklist to be worked through and for a reply of exactly
 anything else `Complete`. The firing is saved `Running` while it reads, so a
 gateway stopped meanwhile records it `Unrecorded`; a due time that comes
 while a check still runs is skipped, and firing it by hand is refused until
-the check ends. If the trigger is edited, disabled or its agent unstaffed
+the check ends. `agent206 trigger fire` waits for the firing it started to
+end, and fails if it was refused. If the trigger is edited, disabled or its agent unstaffed
 while the check runs, the firing records `Refused` and nothing is done. Only
 the user adds these sources.
 

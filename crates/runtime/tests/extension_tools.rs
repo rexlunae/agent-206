@@ -1763,10 +1763,11 @@ async fn an_extension_check_trigger_acts_on_its_report_under_the_staffing() {
     assert_eq!(trigger.cursor, recorded);
 
     assert_eq!(staff(vec![Capability::ReadWorkspace]).await, Reply::Ok);
-    let (firing, trigger) = fire_check(&rig, id).await;
+    let (firing, opened) = fire_check(&rig, id).await;
     let triggers::FiringOutcome::Opened { ticket } = firing.outcome else {
         panic!("no ticket opened: {:?}", firing.outcome);
     };
+    let trigger = opened.clone();
     assert_ne!(trigger.cursor, recorded);
     let Reply::Ticket(view) = rig.run(Command::Ticket { id: ticket }).await else {
         panic!("no ticket");
@@ -1782,4 +1783,66 @@ async fn an_extension_check_trigger_acts_on_its_report_under_the_staffing() {
         "{brief_text}"
     );
     assert_eq!(view.ticket.owner, tickets::Party::Agent(agent.clone()));
+
+    // A new schedule or action keeps what the check recorded; a message
+    // the conversation refuses never passed the report on, so the next
+    // check reports it again.
+    let Reply::Thread(conversation) = rig
+        .run(Command::StartAgentConversation {
+            project,
+            agent: agent.clone(),
+            title: nonce(),
+        })
+        .await
+    else {
+        panic!("agent conversation refused");
+    };
+    let mut edit = draft(
+        EXTENSION,
+        vec![("path", extension::Value::Str(path.clone()))],
+    );
+    if let triggers::TriggerSource::ExtensionCheck { schedule, .. } = &mut edit.source {
+        *schedule = Schedule::In { seconds: 7_200 };
+    }
+    edit.action = triggers::TriggerAction::SendMessage {
+        conversation: conversation.id,
+        text: String::new(),
+        deliver_to: None,
+    };
+    let Reply::Trigger(edited) = rig
+        .run(Command::EditTrigger {
+            id,
+            expected_revision: opened.revision,
+            draft: edit.clone(),
+        })
+        .await
+    else {
+        panic!("the trigger was not edited");
+    };
+    let recorded = opened.cursor.clone();
+    assert_eq!(edited.cursor, recorded);
+    std::fs::write(rig.workspace.path().join(&path), nonce()).unwrap();
+    let (firing, trigger) = fire_check(&rig, id).await;
+    let triggers::FiringOutcome::Refused(_) = firing.outcome else {
+        panic!("a conversation with no model ran: {:?}", firing.outcome);
+    };
+    assert_eq!(trigger.cursor, recorded);
+
+    // Another file is another check: what was recorded is dropped.
+    let other = format!("{}.txt", nonce());
+    std::fs::write(rig.workspace.path().join(&other), nonce()).unwrap();
+    if let triggers::TriggerSource::ExtensionCheck { args, .. } = &mut edit.source {
+        args.insert("path".to_owned(), extension::Value::Str(other));
+    }
+    let Reply::Trigger(edited) = rig
+        .run(Command::EditTrigger {
+            id,
+            expected_revision: trigger.revision,
+            draft: edit,
+        })
+        .await
+    else {
+        panic!("the trigger was not edited");
+    };
+    assert_eq!(edited.cursor, None);
 }
