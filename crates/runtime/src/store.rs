@@ -685,6 +685,7 @@ mod tests {
             next: Some(2),
             last: None,
             opened: None,
+            cursor: None,
             revision: 1,
         };
         let fired = Fired {
@@ -738,6 +739,7 @@ mod tests {
             next: None,
             last: Some(firing(FiringOutcome::Running, None)),
             opened: None,
+            cursor: None,
             revision: 1,
         };
         let earlier = trigger.last.clone().unwrap();

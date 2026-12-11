@@ -78,7 +78,7 @@ pub struct AddJob {
 }
 
 /// `EXTENSION/TRIGGER`; extension ids hold no `/`.
-fn trigger(text: &str) -> Result<(String, String), String> {
+pub(crate) fn trigger(text: &str) -> Result<(String, String), String> {
     match text.split_once('/') {
         Some((extension, trigger)) if !extension.is_empty() && !trigger.is_empty() => {
             Ok((extension.to_owned(), trigger.to_owned()))

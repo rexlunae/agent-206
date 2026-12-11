@@ -16,18 +16,23 @@ use crate::{
     store::{Fired, QueuedChange, Store, StoredTicket, TicketWrite, TriggerWrite},
 };
 use a206_core::{
-    Command, Id, Reply, RunState,
-    schedule::Delivery,
+    Capability, Command, Id, Reply, RunState,
+    extension::Args,
+    schedule::{Delivery, MAX_TRIGGER_TEXT},
     tickets::Requester,
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
     triggers::{
-        FIRED_AGAIN, Firing, FiringOutcome, MAX_AGENT_TRIGGERS, MAX_CHAIN, MAX_MESSAGE,
-        MAX_TRIGGERS, MESSAGE_HEADER, TicketChangeKind, Trigger, TriggerAction, TriggerAuthor,
-        TriggerCursor, TriggerDraft, TriggerPage, TriggerSource, trigger_message,
+        FIRED_AGAIN, Firing, FiringOutcome, HEARTBEAT_ASK, MAX_AGENT_TRIGGERS, MAX_CHAIN,
+        MAX_MESSAGE, MAX_TRIGGERS, MESSAGE_HEADER, TicketChangeKind, Trigger, TriggerAction,
+        TriggerAuthor, TriggerCursor, TriggerDraft, TriggerPage, TriggerSource, trigger_message,
     },
 };
 use a206_protocol::Request;
-use std::path::Path;
+use serde_bytes::ByteBuf;
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 /// Room a ticket-event trigger's brief leaves for the change it reports,
 /// so the ticket it opens always fits [`a206_core::tickets::MAX_BRIEF`].
@@ -38,11 +43,24 @@ const MAX_DESCRIPTION: usize = EVENT_ROOM - 64;
 /// Room a send-message action's text leaves in a conversation's 128 KiB
 /// message for the line naming the trigger and what a ticket change reports.
 const MESSAGE_ROOM: usize = 2048;
+/// Room an open-ticket action's brief leaves for what a heartbeat or
+/// extension check reports; the report is cut to what is left.
+const CHECK_ROOM: usize = 4 * 1024;
+/// Heading over what a heartbeat reports (TRG-070).
+const HEARTBEAT_HEADING: &str = "From HEARTBEAT.md";
+/// Heading over what an extension check reports (TRG-070).
+const EXTENSION_HEADING: &str = "From the extension check";
+/// How soon a due trigger whose check is still running, and whose schedule
+/// stopped resolving, is looked at again.
+const CHECK_RECHECK: u64 = 60;
+
 /// Encoded bytes a page of triggers stops before: well inside one reply
 /// frame, with room for the reply around it.
 const TRIGGER_PAGE: usize = 3 * 1024 * 1024;
 
 const MAX_NAME: usize = 200;
+/// Longest extension or extension trigger ID an extension check names.
+const MAX_EXTENSION_ID: usize = 64;
 const MAX_AGENT_ID: usize = 64;
 /// Longest link target a ticket filter matches, as a ticket's links are.
 const MAX_LINK: usize = 2048;
@@ -69,6 +87,60 @@ struct Sending {
     firing: Id,
     conversation: Id,
     message: String,
+    /// Whether it is a heartbeat's, so a reply of exactly `HEARTBEAT_OK`
+    /// ends it quiet (TRG-022).
+    heartbeat: bool,
+    /// For an extension check, the cursor it keeps once the run is not
+    /// refused, with the check it was read for (TRG-032).
+    kept: Option<Kept>,
+}
+
+/// A cursor an extension check returned, kept once the firing acts, for
+/// the trigger as it was when the check read it.
+#[derive(Debug, Clone)]
+struct Kept {
+    cursor: Option<ByteBuf>,
+    check: CheckIdentity,
+}
+
+/// What an extension check's cursor belongs to: the extension, the check
+/// and its arguments, for the project and agent the trigger targets. A
+/// schedule-only edit keeps the cursor; any other change starts afresh.
+#[derive(Debug, Clone, PartialEq)]
+struct CheckIdentity {
+    project: Id,
+    agent: String,
+    extension: String,
+    check: String,
+    /// The arguments as encoded, so a float compares by its bits and an
+    /// unchanged NaN argument is the same check.
+    args: Vec<u8>,
+}
+
+impl CheckIdentity {
+    fn of(project: Id, agent: &str, source: &TriggerSource) -> Option<Self> {
+        match source {
+            TriggerSource::ExtensionCheck {
+                extension,
+                check,
+                args,
+                ..
+            } => Some(Self {
+                project,
+                agent: agent.to_owned(),
+                extension: extension.clone(),
+                check: check.clone(),
+                args: encoded(args),
+            }),
+            TriggerSource::Clock { .. }
+            | TriggerSource::Heartbeat { .. }
+            | TriggerSource::TicketEvent { .. } => None,
+        }
+    }
+
+    fn of_trigger(trigger: &Trigger) -> Option<Self> {
+        Self::of(trigger.project, &trigger.agent, &trigger.source)
+    }
 }
 
 /// What fired a trigger.
@@ -78,7 +150,7 @@ struct Spark {
     due: Option<u64>,
     /// What the source reports, appended to the ticket it opens or the
     /// comment it adds (TRG-070).
-    text: Option<(&'static str, String)>,
+    text: Option<(String, String)>,
     /// The ticket-event firings that led to this one (TRG-041).
     chain: Vec<Id>,
     /// The queued ticket change it answers, with its number.
@@ -101,6 +173,22 @@ impl Gateway {
     ) -> Result<TriggerPage> {
         let all = self.lock()?.triggers(project)?;
         Ok(page_of(all, after, TRIGGER_PAGE))
+    }
+
+    /// `draft`, refused when its extension check does not name an
+    /// installed extension's declared trigger with arguments matching its
+    /// parameters exactly (TRG-030).
+    fn checked_source(&self, draft: TriggerDraft) -> Result<TriggerDraft> {
+        if let TriggerSource::ExtensionCheck {
+            extension,
+            check: name,
+            args,
+            ..
+        } = &draft.source
+        {
+            self.extensions.trigger_args(extension, name, args)?;
+        }
+        Ok(draft)
     }
 
     /// See [`a206_core::Command::TriggerFirings`].
@@ -129,7 +217,7 @@ impl Gateway {
         caller: Option<Id>,
     ) -> Result<Trigger> {
         let created = now();
-        let draft = checked(draft, created)?;
+        let draft = self.checked_source(checked(draft, created)?)?;
         let next = first_due(&draft.source, created)?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
@@ -157,6 +245,7 @@ impl Gateway {
             next,
             last: None,
             opened: None,
+            cursor: None,
             revision: 1,
         };
         save(&mut store, &trigger)?;
@@ -174,7 +263,7 @@ impl Gateway {
         draft: TriggerDraft,
     ) -> Result<Trigger> {
         let at = now();
-        let draft = checked(draft, at)?;
+        let draft = self.checked_source(checked(draft, at)?)?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let mut trigger = found(&store, id)?;
@@ -190,6 +279,13 @@ impl Gateway {
             if trigger.enabled {
                 trigger.next = next;
             }
+        }
+        // What an extension kept was for the check as it was; a new
+        // schedule alone does not change what it reads (TRG-032).
+        if CheckIdentity::of(draft.project, &draft.agent, &draft.source)
+            != CheckIdentity::of_trigger(&trigger)
+        {
+            trigger.cursor = None;
         }
         // A ticket of another project or agent is no longer this trigger's
         // to comment on.
@@ -302,7 +398,7 @@ impl Gateway {
                 }
                 let spark = Spark {
                     due: None,
-                    text: Some(("From a ticket change", describe(&change))),
+                    text: Some(("From a ticket change".to_owned(), describe(&change))),
                     chain: change.chain.clone(),
                     answers: Some((n, change.clone())),
                 };
@@ -318,7 +414,8 @@ impl Gateway {
     }
 
     /// Fire `id` at `at` for `spark`. The firing and what it changed are
-    /// saved together.
+    /// saved together. A heartbeat or extension check is saved running,
+    /// then read in the background, and acts once it has read something.
     fn fire_trigger(&self, id: Id, at: u64, spark: Spark) -> Result<Trigger> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         // Taken before the store: a message's run outlives this call, and
@@ -340,26 +437,25 @@ impl Gateway {
             if !trigger.enabled || trigger.next != Some(due) {
                 return Ok(trigger);
             }
-            match schedule_after(&trigger.source, at) {
-                Ok(next) => {
-                    trigger.next = next;
-                    trigger.enabled = next.is_some();
-                }
-                // A schedule that stopped resolving (a time zone removed from
-                // the system) is paused with the reason, never retried blindly.
-                Err(error) => {
-                    trigger.next = None;
-                    trigger.enabled = false;
-                    let report = crate::error::handle("fire_trigger", &error);
-                    return finish(
-                        &mut store,
-                        trigger,
-                        at,
-                        &spark,
-                        FiringOutcome::Refused(report),
-                    );
-                }
-            }
+        }
+        // A check still running covers this time too: two checks of one
+        // trigger would each judge from the same cursor.
+        if still_checking(&trigger) {
+            check(
+                due.is_some(),
+                GatewayError::Conflict(
+                    "this trigger's check is still running; fire it again once it ends",
+                ),
+            )?;
+            // A schedule that stopped resolving is looked at again shortly,
+            // and paused once the check has ended.
+            trigger.next = match schedule_after(&trigger.source, at) {
+                Ok(next) => next,
+                Err(_) => Some(at.saturating_add(CHECK_RECHECK)),
+            };
+            trigger.enabled = trigger.next.is_some();
+            save(&mut store, &trigger)?;
+            return Ok(trigger);
         }
         let firing = Firing {
             id: Id::new_v4(),
@@ -371,20 +467,40 @@ impl Gateway {
             ended: None,
             delivery: None,
         };
+        let refuse = |store: &mut Store, trigger: Trigger, error: GatewayError| {
+            let report = crate::error::handle("fire_trigger", &error);
+            finish(
+                store,
+                trigger,
+                &spark,
+                &firing,
+                at,
+                FiringOutcome::Refused(report),
+            )
+        };
+        if due.is_some() {
+            match schedule_after(&trigger.source, at) {
+                Ok(next) => {
+                    trigger.next = next;
+                    trigger.enabled = next.is_some();
+                }
+                // A schedule that stopped resolving (a time zone removed from
+                // the system) is paused with the reason, never retried blindly.
+                Err(error) => {
+                    trigger.next = None;
+                    trigger.enabled = false;
+                    return refuse(&mut store, trigger, error);
+                }
+            }
+        }
         // A chain of ticket-event firings stops here (TRG-041).
         if spark.chain.len() >= MAX_CHAIN {
-            let report = crate::error::handle(
-                "fire_trigger",
-                &GatewayError::Conflict(
-                    "a chain of ticket-event triggers stops after 4 firings; the firing records the chain",
-                ),
-            );
-            return finish(
+            return refuse(
                 &mut store,
                 trigger,
-                at,
-                &spark,
-                FiringOutcome::Refused(report),
+                GatewayError::Conflict(
+                    "a chain of ticket-event triggers stops after 4 firings; the firing records the chain",
+                ),
             );
         }
         // The target agent's staffing decides, as it is now (TRG-002).
@@ -395,15 +511,59 @@ impl Gateway {
             &Party::Agent(trigger.agent.clone()),
         );
         if let Err(error) = allowed {
-            let report = crate::error::handle("fire_trigger", &error);
-            return finish(
-                &mut store,
-                trigger,
-                at,
-                &spark,
-                FiringOutcome::Refused(report),
-            );
+            return refuse(&mut store, trigger, error);
         }
+        if trigger.source.checks() {
+            let Some(work) = work else {
+                return refuse(&mut store, trigger, GatewayError::Draining);
+            };
+            trigger.last = Some(firing.clone());
+            save(&mut store, &trigger)?;
+            drop(store);
+            // Detached: `work` keeps a graceful stop waiting for the check
+            // and what it starts; a stop before it ends leaves the firing
+            // `Unrecorded` (TRG-091).
+            drop(tokio::spawn(self.clone().check_then_act(
+                trigger.clone(),
+                firing,
+                spark,
+                work,
+            )));
+            return Ok(trigger);
+        }
+        self.act(&mut store, &agents, trigger, firing, &spark, work, None, at)
+    }
+
+    /// Perform `trigger`'s action for `firing`, which its source fired with
+    /// `spark`, at `at`. `kept`, for an extension check, is the cursor it
+    /// keeps once the action is not refused (TRG-032): with the ticket it
+    /// opens or comments on, or once the run it sends is not refused.
+    #[allow(clippy::too_many_arguments)]
+    fn act(
+        &self,
+        store: &mut Store,
+        agents: &Path,
+        mut trigger: Trigger,
+        firing: Firing,
+        spark: &Spark,
+        work: Option<super::BackgroundWork>,
+        kept: Option<Kept>,
+        at: u64,
+    ) -> Result<Trigger> {
+        let refuse = |store: &mut Store, trigger: Trigger, error: GatewayError| {
+            let report = crate::error::handle("fire_trigger", &error);
+            finish(
+                store,
+                trigger,
+                spark,
+                &firing,
+                at,
+                FiringOutcome::Refused(report),
+            )
+        };
+        // Only for the check the trigger still runs.
+        let kept =
+            kept.filter(|kept| Some(&kept.check) == CheckIdentity::of_trigger(&trigger).as_ref());
         // The changes this firing makes carry the chain on, when a ticket
         // change fired it.
         let chain = match trigger.source {
@@ -412,9 +572,15 @@ impl Gateway {
                 chain.push(trigger.id);
                 chain
             }
-            TriggerSource::Clock { .. } => vec![],
+            TriggerSource::Clock { .. }
+            | TriggerSource::Heartbeat { .. }
+            | TriggerSource::ExtensionCheck { .. } => vec![],
         };
         let answers = spark.answers.as_ref().map(|(n, _)| (*n, trigger.id));
+        let report = spark
+            .text
+            .as_ref()
+            .map(|(heading, text)| (heading.as_str(), text.as_str()));
         let (template, coalesce) = match trigger.action.clone() {
             TriggerAction::OpenTicket { template, coalesce } => (template, coalesce),
             TriggerAction::SendMessage {
@@ -424,7 +590,7 @@ impl Gateway {
                 // idle: a busy one refuses the firing, never queues it
                 // (TRG-080, TRG-081).
                 let ready =
-                    agent_conversation(&store, trigger.project, &trigger.agent, conversation)
+                    agent_conversation(store, trigger.project, &trigger.agent, conversation)
                         .and_then(|thread| {
                             check(
                                 thread.state != RunState::Running,
@@ -457,16 +623,7 @@ impl Gateway {
                 });
                 let work = match ready {
                     Ok(work) => work,
-                    Err(error) => {
-                        let report = crate::error::handle("fire_trigger", &error);
-                        return finish(
-                            &mut store,
-                            trigger,
-                            at,
-                            &spark,
-                            FiringOutcome::Refused(report),
-                        );
-                    }
+                    Err(error) => return refuse(store, trigger, error),
                 };
                 trigger.last = Some(firing.clone());
                 let fired = Fired {
@@ -478,12 +635,15 @@ impl Gateway {
                     self.release_conversation(conversation, firing.id);
                     return Err(error.into());
                 }
-                drop(store);
-                let report = spark
-                    .text
-                    .as_ref()
-                    .map(|(heading, text)| (*heading, text.as_str()));
-                let message = trigger_message(&trigger, firing.id, &text, report);
+                // A heartbeat's own message asks for the checklist to be
+                // worked through, unless the trigger says what to do.
+                let heartbeat = matches!(trigger.source, TriggerSource::Heartbeat { .. });
+                let text = if heartbeat && text.trim().is_empty() {
+                    HEARTBEAT_ASK
+                } else {
+                    text.as_str()
+                };
+                let message = trigger_message(&trigger, firing.id, text, report);
                 let gateway = self.clone();
                 // Detached: the run belongs to the conversation, where the
                 // user sees and can cancel it; `work` keeps a graceful stop
@@ -494,37 +654,54 @@ impl Gateway {
                         firing: firing.id,
                         conversation,
                         message,
+                        heartbeat,
+                        kept,
                     },
                     work,
                 )));
                 return Ok(trigger);
             }
         };
+        // Kept in the same transaction as the ticket it opens or comments
+        // on; a refusal saves the trigger as it was.
+        let unkept = trigger.cursor.clone();
+        if let Some(kept) = kept {
+            trigger.cursor = kept.cursor;
+        }
         // While the ticket it opened last is open, a coalescing trigger
         // comments on it; once it closed or is gone, it opens another.
         if let Some(ticket) = trigger.opened.filter(|_| coalesce)
-            && let Ok(StoredTicket { ticket, number }) = stored(&store, ticket)
+            && let Ok(StoredTicket { ticket, number }) = stored(store, ticket)
             && ticket.status.is_open()
         {
-            let text = match &spark.text {
-                Some((_, text)) => format!("{FIRED_AGAIN}{}\n\n{text}", trigger.name),
-                None => format!("{FIRED_AGAIN}{}", trigger.name),
+            let line = format!("{FIRED_AGAIN}{}", trigger.name);
+            let text = match report {
+                Some((_, text)) => {
+                    let room = a206_core::tickets::MAX_COMMENT.saturating_sub(line.len() + 2);
+                    format!("{line}\n\n{}", fit(text, room))
+                }
+                None => line,
             };
             let fired = Fired {
                 chain,
                 answers,
                 ..Fired::default()
             };
-            return comment(&mut store, trigger, firing, ticket, number, text, fired);
+            return comment(store, trigger, firing, at, ticket, number, text, fired);
         }
+        let brief = match report {
+            Some((heading, text)) => {
+                let head = format!("{}\n\n## {heading}\n\n", template.brief);
+                let room = a206_core::tickets::MAX_BRIEF.saturating_sub(head.len());
+                format!("{head}{}", fit(text, room))
+            }
+            None => template.brief,
+        };
         let draft = TicketDraft {
             project: trigger.project,
             kind: template.kind,
             title: template.title,
-            brief: match &spark.text {
-                Some((heading, text)) => format!("{}\n\n## {heading}\n\n{text}", template.brief),
-                None => template.brief,
-            },
+            brief,
             acceptance: template.acceptance,
             priority: template.priority,
             owner: Party::Agent(trigger.agent.clone()),
@@ -535,8 +712,8 @@ impl Gateway {
         };
         let mut saved = None;
         let opened = self.open_ticket_locked(
-            &mut store,
-            &agents,
+            store,
+            agents,
             &Changer::Trigger(trigger.id),
             draft,
             None,
@@ -560,16 +737,271 @@ impl Gateway {
             (Ok(_), Some(saved)) => Ok(saved),
             (Ok(_), None) => Err(GatewayError::Invalid("the trigger's ticket was not saved")),
             (Err(error), _) => {
-                let report = crate::error::handle("fire_trigger", &error);
-                finish(
-                    &mut store,
-                    trigger,
-                    at,
-                    &spark,
-                    FiringOutcome::Refused(report),
-                )
+                trigger.cursor = unkept;
+                refuse(store, trigger, error)
             }
         }
+    }
+
+    /// Read what `trigger`'s heartbeat or extension check reports for
+    /// `firing`, then act on it, or record it `Quiet` when there is nothing
+    /// to act on, or `Refused` with the reason (TRG-021, TRG-032).
+    async fn check_then_act(
+        self,
+        trigger: Trigger,
+        firing: Firing,
+        spark: Spark,
+        work: super::BackgroundWork,
+    ) {
+        let read = match &trigger.source {
+            TriggerSource::Heartbeat { .. } => self
+                .read_heartbeat(&trigger)
+                .await
+                .map(|checklist| (checklist.map(|c| (HEARTBEAT_HEADING, c)), None)),
+            TriggerSource::ExtensionCheck { .. } => {
+                self.run_extension_check(&trigger)
+                    .await
+                    .map(|(report, cursor)| {
+                        let kept =
+                            CheckIdentity::of_trigger(&trigger).map(|check| Kept { cursor, check });
+                        (report.map(|r| (EXTENSION_HEADING, r)), kept)
+                    })
+            }
+            TriggerSource::Clock { .. } | TriggerSource::TicketEvent { .. } => Err(
+                GatewayError::Invalid("only a heartbeat or extension check reads before acting"),
+            ),
+        };
+        let at = now();
+        let acted = match read {
+            Ok((Some((heading, text)), kept)) => {
+                let spark = Spark {
+                    text: Some((heading.to_owned(), text)),
+                    ..spark
+                };
+                self.act_after_check(&trigger, firing.clone(), &spark, work, kept, at)
+            }
+            Ok((None, kept)) => {
+                self.settle_check(&trigger, &firing, FiringOutcome::Quiet, kept, at)
+            }
+            Err(error) => {
+                let report = crate::error::handle("fire_trigger", &error);
+                self.settle_check(&trigger, &firing, FiringOutcome::Refused(report), None, at)
+            }
+        };
+        if let Err(error) = acted {
+            crate::error::handle("fire_trigger", &error);
+            // Recorded as refused rather than left running.
+            let report = crate::error::report(&error);
+            if let Err(error) =
+                self.settle_check(&trigger, &firing, FiringOutcome::Refused(report), None, at)
+            {
+                crate::error::handle("fire_trigger", &error);
+            }
+        }
+        self.tickets_changed();
+    }
+
+    /// Act on a check's report, if `trigger` is still as it was when
+    /// `firing` started and its agent's staffing still allows it (TRG-002).
+    fn act_after_check(
+        &self,
+        fired: &Trigger,
+        firing: Firing,
+        spark: &Spark,
+        work: super::BackgroundWork,
+        kept: Option<Kept>,
+        at: u64,
+    ) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        // Removed meanwhile: its history went with it.
+        let Some(trigger) = store.trigger(fired.id)? else {
+            return Ok(());
+        };
+        let refusal = if trigger.revision != fired.revision {
+            Some(GatewayError::Conflict(
+                "the trigger changed while its check ran; the next firing acts on it as it is now",
+            ))
+        } else {
+            check_party(
+                &store,
+                &agents,
+                trigger.project,
+                &Party::Agent(trigger.agent.clone()),
+            )
+            .err()
+        };
+        if let Some(error) = refusal {
+            drop(store);
+            let report = crate::error::handle("fire_trigger", &error);
+            return self.settle_check(fired, &firing, FiringOutcome::Refused(report), None, at);
+        }
+        self.act(
+            &mut store,
+            &agents,
+            trigger,
+            firing,
+            spark,
+            Some(work),
+            kept,
+            at,
+        )?;
+        Ok(())
+    }
+
+    /// End a check's `firing` with `outcome` at `at`, keeping `kept` as the
+    /// trigger's cursor while the firing is its latest.
+    fn settle_check(
+        &self,
+        trigger: &Trigger,
+        firing: &Firing,
+        outcome: FiringOutcome,
+        kept: Option<Kept>,
+        at: u64,
+    ) -> Result<()> {
+        let mut store = self.lock()?;
+        let Some(mut current) = store.trigger(trigger.id)? else {
+            return Ok(());
+        };
+        match &mut current.last {
+            Some(last) if last.id == firing.id => {
+                last.outcome = outcome;
+                last.ended = Some(at);
+                // A cursor kept for a check that has since changed is not
+                // the new check's.
+                keep(&mut current, kept);
+                save(&mut store, &current)
+            }
+            _ => {
+                let Some(mut earlier) = store
+                    .trigger_firings(trigger.id)?
+                    .into_iter()
+                    .find(|earlier| earlier.id == firing.id)
+                else {
+                    return Ok(());
+                };
+                earlier.outcome = outcome;
+                earlier.ended = Some(at);
+                let fired = Fired {
+                    writes: vec![TriggerWrite::Firing {
+                        trigger: trigger.id,
+                        firing: Box::new(earlier),
+                    }],
+                    ..Fired::default()
+                };
+                store.persist_triggers(&fired, &[current.project], &[], &[])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// The project root and capabilities `agent`'s staffing grants it on
+    /// `project` now, within its ceiling; refused once it is no longer
+    /// staffed there, or disabled.
+    fn staffed_scope(&self, project: Id, agent: &str) -> Result<(PathBuf, BTreeSet<Capability>)> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.lock()?;
+        check_party(&store, &agents, project, &Party::Agent(agent.to_owned()))?;
+        let staffing = store
+            .state
+            .staffing
+            .iter()
+            .find(|s| s.project == project && s.agent == agent)
+            .ok_or(GatewayError::Conflict(
+                "the agent is not staffed on the trigger's project",
+            ))?;
+        let ceiling = crate::agents::find(&agents, agent)?.ceiling();
+        let root = store
+            .state
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map(|p| PathBuf::from(&p.root))
+            .ok_or(GatewayError::NotFound("project: no such project"))?;
+        Ok((
+            root,
+            staffing
+                .capabilities
+                .intersection(&ceiling)
+                .copied()
+                .collect(),
+        ))
+    }
+
+    /// The checklist in `HEARTBEAT.md` at the trigger's project root, read
+    /// as its agent's staffing allows now, or `None` when it is blank
+    /// (TRG-020, TRG-021).
+    async fn read_heartbeat(&self, trigger: &Trigger) -> Result<Option<String>> {
+        let readable = |capabilities: &BTreeSet<Capability>| {
+            check(
+                crate::instructions::permitted(capabilities),
+                GatewayError::Denied(
+                    "the agent's staffing does not let it read the project, so not HEARTBEAT.md",
+                ),
+            )
+        };
+        let (root, capabilities) = self.staffed_scope(trigger.project, &trigger.agent)?;
+        readable(&capabilities)?;
+        let checklist =
+            tokio::task::spawn_blocking(move || crate::instructions::heartbeat(root)).await?;
+        // The grant may have been withdrawn while the file was read.
+        readable(&self.staffed_scope(trigger.project, &trigger.agent)?.1)?;
+        match checklist.map_err(GatewayError::Heartbeat)? {
+            None => Err(GatewayError::NotFound("the project has no HEARTBEAT.md")),
+            Some(checklist) if checklist.trim().is_empty() => Ok(None),
+            Some(checklist) => Ok(Some(checklist)),
+        }
+    }
+
+    /// Ask the trigger's extension whether its check fired, in the confined
+    /// worker under the agent's staffing (TRG-031): its report, made safe to
+    /// pass on (TRG-033), and what the extension keeps for the next check.
+    async fn run_extension_check(
+        &self,
+        trigger: &Trigger,
+    ) -> Result<(Option<String>, Option<ByteBuf>)> {
+        let TriggerSource::ExtensionCheck {
+            extension,
+            check: name,
+            args,
+            ..
+        } = &trigger.source
+        else {
+            return Err(GatewayError::Invalid(
+                "this trigger runs no extension check",
+            ));
+        };
+        let (root, capabilities) = self.staffed_scope(trigger.project, &trigger.agent)?;
+        let gateway = self.clone();
+        let (project, agent) = (trigger.project, trigger.agent.clone());
+        let scope = crate::extension_host::Scope {
+            workspace: Some(root),
+            ceiling: Some(capabilities),
+            // Nobody watches the check, so each of its host calls is held
+            // to the staffing as it stands at that moment.
+            current: Some(crate::extension_host::CurrentCeiling::new(move || {
+                gateway
+                    .staffed_scope(project, &agent)
+                    .ok()
+                    .map(|(_, capabilities)| capabilities)
+            })),
+            project_skills: None,
+        };
+        let output = self
+            .extensions
+            .check_trigger(
+                extension,
+                name,
+                trigger.id,
+                args.clone(),
+                trigger.cursor.clone(),
+                scope,
+            )
+            .await?;
+        let report = output
+            .fired
+            .map(|report| super::schedules::extension_report(extension, name, report));
+        Ok((report, output.cursor))
     }
 }
 
@@ -594,6 +1026,8 @@ impl Gateway {
             firing,
             conversation,
             message,
+            heartbeat,
+            kept,
         } = sending;
         // A conversation's messages are only ever added to, so the message
         // is the first with its text from here on.
@@ -619,7 +1053,7 @@ impl Gateway {
         self.release_conversation(conversation, firing);
         let (outcome, reply) = match reply.body {
             Reply::Thread(thread) => (
-                ran(&thread),
+                ran(&thread, heartbeat),
                 super::schedules::run_reply(&thread, &message, from),
             ),
             Reply::Error(report) => (FiringOutcome::Refused(report), None),
@@ -632,8 +1066,10 @@ impl Gateway {
             ),
         };
         let posts = reply.is_some() && outcome == FiringOutcome::Complete;
+        // A refused run never saw the report: the next check reads it again.
+        let kept = kept.filter(|_| !matches!(outcome, FiringOutcome::Refused(_)));
         let ended = now();
-        let to = self.update_firing(trigger, firing, |to, last| {
+        let to = self.update_firing(trigger, firing, kept, |to, last| {
             let to = to.filter(|_| posts);
             last.outcome = outcome;
             last.ended = Some(ended);
@@ -652,9 +1088,9 @@ impl Gateway {
             return;
         };
         let delivery = self.deliver(&to, &reply).await;
-        if let Err(error) =
-            self.update_firing(trigger, firing, |_, last| last.delivery = Some(delivery))
-        {
+        if let Err(error) = self.update_firing(trigger, firing, None, |_, last| {
+            last.delivery = Some(delivery)
+        }) {
             crate::error::handle("trigger_delivery", &error);
         }
         drop(work);
@@ -662,11 +1098,13 @@ impl Gateway {
 
     /// Apply `change` to firing `firing` of `trigger`, given the trigger's
     /// messenger destination: to its latest firing while it is that one,
-    /// else to its row in the history. `None` when either is gone.
+    /// else to its row in the history. `None` when either is gone. `kept`
+    /// becomes the trigger's cursor while the firing is its latest.
     fn update_firing<T>(
         &self,
         trigger: Id,
         firing: Id,
+        kept: Option<Kept>,
         change: impl FnOnce(Option<String>, &mut Firing) -> T,
     ) -> Result<Option<T>> {
         let mut store = self.lock()?;
@@ -680,6 +1118,7 @@ impl Gateway {
         let write = match &mut current.last {
             Some(last) if last.id == firing => {
                 let result = change(to, last);
+                keep(&mut current, kept);
                 (result, TriggerWrite::Save(Box::new(current.clone())))
             }
             _ => {
@@ -711,8 +1150,20 @@ impl Gateway {
 }
 
 /// How a send-message firing's run ended, from its conversation.
-fn ran(thread: &a206_core::Thread) -> FiringOutcome {
+fn ran(thread: &a206_core::Thread, heartbeat: bool) -> FiringOutcome {
     match thread.state {
+        // Messages steered too late for the run follow its reply.
+        RunState::Complete
+            if heartbeat
+                && thread
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == a206_core::Role::Assistant)
+                    .is_some_and(|m| a206_core::schedule::is_heartbeat_ok(&m.text)) =>
+        {
+            FiringOutcome::Quiet
+        }
         RunState::Complete => FiringOutcome::Complete,
         RunState::Cancelled => FiringOutcome::Cancelled,
         _ => FiringOutcome::Failed(thread.error.clone().unwrap_or_else(|| {
@@ -748,23 +1199,19 @@ fn agent_conversation<'a>(
     Ok(thread)
 }
 
-/// Save a firing that ended without changing a ticket.
+/// Save `firing`, ended at `at` without changing a ticket.
 fn finish(
     store: &mut Store,
     mut trigger: Trigger,
-    at: u64,
     spark: &Spark,
+    firing: &Firing,
+    at: u64,
     outcome: FiringOutcome,
 ) -> Result<Trigger> {
     trigger.last = Some(Firing {
-        id: Id::new_v4(),
-        at,
-        due: spark.due,
-        by_hand: spark.by_hand(),
-        chain: spark.chain.clone(),
         outcome,
         ended: Some(at),
-        delivery: None,
+        ..firing.clone()
     });
     let fired = Fired {
         writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
@@ -828,10 +1275,12 @@ fn describe(change: &QueuedChange) -> String {
 
 /// Comment on `ticket`, the open ticket `trigger` opened last, and wake the
 /// agent working it (TRG-072), saving the firing with it.
+#[allow(clippy::too_many_arguments)]
 fn comment(
     store: &mut Store,
     mut trigger: Trigger,
     firing: Firing,
+    at: u64,
     ticket: Ticket,
     number: u64,
     text: String,
@@ -843,19 +1292,14 @@ fn comment(
         .checked_add(1)
         .ok_or(GatewayError::Conflict("the ticket's revision is exhausted"))?;
     let first = store.last_ticket_entry(ticket.id)? + 1;
-    let written = entries(
-        first,
-        firing.at,
-        &Actor::Gateway,
-        vec![TicketEvent::Comment(text)],
-    );
+    let written = entries(first, at, &Actor::Gateway, vec![TicketEvent::Comment(text)]);
     let wakes: Vec<_> =
         super::ticket_work::wake_for(&next, &Actor::Gateway, &written, &|id| id.to_string())
             .into_iter()
             .collect();
     trigger.last = Some(Firing {
         outcome: FiringOutcome::Updated { ticket: ticket.id },
-        ended: Some(firing.at),
+        ended: Some(at),
         ..firing
     });
     let write = TicketWrite {
@@ -929,16 +1373,60 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
         // The message also carries a line naming the trigger and firing,
         // and what a ticket change reports, within what a conversation
         // takes.
+        // A check's report follows its text, so the text is shorter and
+        // may be left out.
+        TriggerAction::SendMessage { text, .. } if draft.source.checks() => check(
+            text.len() <= MAX_TRIGGER_TEXT,
+            GatewayError::Invalid(
+                "text: a heartbeat or extension check's message is at most 64 KiB before what it reports",
+            ),
+        )?,
         TriggerAction::SendMessage { text, .. } => check(
             !text.trim().is_empty() && text.len() <= MAX_MESSAGE - MESSAGE_ROOM,
             GatewayError::Invalid("text: a trigger's message is 1–126 KiB"),
         )?,
+    }
+    if let TriggerAction::OpenTicket { template, .. } = &draft.action
+        && draft.source.checks()
+    {
+        check(
+            template.brief.len() <= a206_core::tickets::MAX_BRIEF - CHECK_ROOM,
+            GatewayError::Invalid(
+                "brief: a heartbeat or extension check's brief is at most 12 KiB, leaving room for what it reports",
+            ),
+        )?;
     }
     // Relative schedules count from now by this clock, not the client's.
     draft.source = match draft.source {
         TriggerSource::Clock { schedule } => TriggerSource::Clock {
             schedule: schedule::resolve(schedule, now)?,
         },
+        TriggerSource::Heartbeat { schedule } => TriggerSource::Heartbeat {
+            schedule: schedule::resolve(schedule, now)?,
+        },
+        TriggerSource::ExtensionCheck {
+            schedule,
+            extension,
+            check: name,
+            mut args,
+        } => {
+            check(
+                [&extension, &name]
+                    .iter()
+                    .all(|id| !id.is_empty() && id.len() <= MAX_EXTENSION_ID),
+                GatewayError::Invalid(
+                    "source: an extension check names an extension and one of its triggers, each 1–64 bytes",
+                ),
+            )?;
+            // An empty value is no value, as a call reads it.
+            args.retain(|_, value| *value != a206_core::extension::Value::Nil);
+            TriggerSource::ExtensionCheck {
+                schedule: schedule::resolve(schedule, now)?,
+                extension,
+                check: name,
+                args,
+            }
+        }
         TriggerSource::TicketEvent { on, filter } => {
             check(
                 !on.is_empty(),
@@ -1021,19 +1509,59 @@ fn target(store: &Store, agents: &Path, draft: &TriggerDraft) -> Result<()> {
     Ok(())
 }
 
-/// When a clock source is first due; other sources are not timed.
+/// When a timed source is first due; a ticket-event source is not timed.
 fn first_due(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
-    match source {
-        TriggerSource::Clock { schedule } => Ok(Some(schedule::first(schedule, now)?)),
-        TriggerSource::TicketEvent { .. } => Ok(None),
+    match source.schedule() {
+        Some(schedule) => Ok(Some(schedule::first(schedule, now)?)),
+        None => Ok(None),
     }
 }
 
 fn schedule_after(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
-    match source {
-        TriggerSource::Clock { schedule } => Ok(schedule::next_after(schedule, now)?),
-        TriggerSource::TicketEvent { .. } => Ok(None),
+    match source.schedule() {
+        Some(schedule) => Ok(schedule::next_after(schedule, now)?),
+        None => Ok(None),
     }
+}
+
+/// Whether `trigger` is a heartbeat or extension check whose latest firing
+/// has not ended.
+fn still_checking(trigger: &Trigger) -> bool {
+    trigger.source.checks()
+        && trigger
+            .last
+            .as_ref()
+            .is_some_and(|last| last.outcome == FiringOutcome::Running)
+}
+
+/// `args` as MessagePack: an ordered map of plain values, which always
+/// encodes (were it ever to fail, it would read as no arguments).
+fn encoded(args: &Args) -> Vec<u8> {
+    rmp_serde::to_vec_named(args).unwrap_or_default()
+}
+
+/// Keep `kept` as `trigger`'s cursor if it was read for the check the
+/// trigger runs now (TRG-032).
+fn keep(trigger: &mut Trigger, kept: Option<Kept>) {
+    if let Some(kept) = kept
+        && Some(&kept.check) == CheckIdentity::of_trigger(trigger).as_ref()
+    {
+        trigger.cursor = kept.cursor;
+    }
+}
+
+/// `text`, cut at a character boundary to fit `room` bytes with a note
+/// saying so.
+fn fit(text: &str, room: usize) -> String {
+    const CUT: &str = "\n[cut to fit; the rest was left out]";
+    if text.len() <= room {
+        return text.to_owned();
+    }
+    let mut end = room.saturating_sub(CUT.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{CUT}", &text[..end])
 }
 
 /// The triggers of `all` (in listing order) after `after`, up to `budget`
@@ -1288,6 +1816,29 @@ fn release_claim(claims: &mut Claims, conversation: Id, firing: Id) {
 mod tests {
     use super::*;
     use a206_core::{Message, Role};
+
+    #[test]
+    fn a_check_is_itself_even_with_a_nan_argument() {
+        let source = |threshold: f64| TriggerSource::ExtensionCheck {
+            schedule: a206_core::Schedule::In { seconds: 60 },
+            extension: "test.watch".into(),
+            check: "changed".into(),
+            args: [(
+                "threshold".to_owned(),
+                a206_core::extension::Value::Float(threshold),
+            )]
+            .into(),
+        };
+        let (project, agent) = (Id::new_v4(), "a");
+        let of = |threshold| CheckIdentity::of(project, agent, &source(threshold));
+        assert!(of(f64::NAN).is_some());
+        assert_eq!(of(f64::NAN), of(f64::NAN));
+        assert_ne!(of(f64::NAN), of(1.0));
+        assert_ne!(
+            of(1.0),
+            CheckIdentity::of(Id::new_v4(), agent, &source(1.0))
+        );
+    }
 
     fn claim(messages: usize) -> RunClaim {
         RunClaim {

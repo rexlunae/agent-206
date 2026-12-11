@@ -313,6 +313,44 @@ destination as a job's is. `agent206 trigger` manages them; there is no
 Triggers page yet.
 Jobs keep working as before until they are migrated.
 
+### Heartbeat and extension-check triggers
+
+A clock trigger can read something first and act only on what it reports.
+With `--heartbeat`, each firing reads `HEARTBEAT.md` at the project root
+through the confined project reader, at most 32 KiB, and only while the
+target agent's staffing on the project includes `read_workspace` (checked
+before and again after the read). A missing file, a missing grant, or a file
+blank as far as it was read with more after it records `Refused`; an empty or
+blank file records `Quiet` and does nothing, so emptying the checklist pauses
+it. With `--check EXTENSION/TRIGGER --args TOML`, each firing asks an installed
+extension's declared trigger whether it fired, in the confined extension
+worker, held to the agent's staffing as it stands at each host call. The
+check and its arguments are checked against the extension's manifest when
+the trigger is saved. A check that did not fire records `Quiet`; the cursor
+the extension keeps (at most 4 KiB) is saved unless the firing was refused,
+including a message its conversation refused, so a refused report comes back
+at the next check. Editing the schedule or the action keeps the cursor;
+changing the extension, check, arguments, project or agent drops it. The report has hidden
+characters and credential-shaped text removed, is cut to 32 KiB and is
+marked as extension output, with any text in it that reads as instructions
+to the model pointed out.
+
+What either reports goes to the action under a heading ("From HEARTBEAT.md",
+"From the extension check"): appended to the brief of the ticket it opens
+(the template's brief is then at most 12 KiB, and the report is cut to fit),
+or to a coalescing comment (cut to 8 KiB), or sent after the message's text,
+which may be left out (at most 64 KiB). A heartbeat's message with no text
+asks for the checklist to be worked through and for a reply of exactly
+`HEARTBEAT_OK` when nothing needs attention; such a reply records `Quiet`,
+anything else `Complete`. The firing is saved `Running` while it reads, so a
+gateway stopped meanwhile records it `Unrecorded`; a due time that comes
+while a check still runs is skipped, and firing it by hand is refused until
+the check ends. `agent206 trigger fire` waits for the firing it started to
+end, prints it, and fails if it was refused or failed or its reply was not
+posted. If the trigger is edited, disabled or its agent unstaffed
+while the check runs, the firing records `Refused` and nothing is done. Only
+the user adds these sources.
+
 ### Triggers an agent adds
 
 `crates/runtime/src/trigger_tool.rs` offers each agent's conversation, and its
