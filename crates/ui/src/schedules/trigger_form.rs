@@ -246,8 +246,19 @@ pub(super) fn still_offered(conversation: Option<Uuid>, offered: &[SelectChoice]
 pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
-    let mut project = use_signal(|| None::<Uuid>);
-    let mut agent = use_signal(|| None::<String>);
+    let (default_project, default_agent, default_conversation) = {
+        let data = state.data.peek();
+        let proj = (data.projects.len() == 1).then(|| data.projects[0].id);
+        let agents_for_proj = staffed(&data, proj);
+        let ag = (agents_for_proj.len() == 1).then(|| agents_for_proj[0].clone());
+        let convs = agent_conversations(&data, proj, ag.as_deref());
+        let conv = (convs.len() == 1)
+            .then(|| convs[0].value.parse::<Uuid>().ok())
+            .flatten();
+        (proj, ag, conv)
+    };
+    let mut project = use_signal(|| default_project);
+    let mut agent = use_signal(|| default_agent);
     let fires = use_signal(|| Fires::Clock);
     let inputs = use_signal(BTreeMap::<String, String>::new);
     let changes = use_signal(|| vec![TicketChangeKind::Opened]);
@@ -256,7 +267,7 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
     let brief = use_signal(String::new);
     let priority = use_signal(|| TicketPriority::Normal);
     let coalesce = use_signal(|| true);
-    let mut conversation = use_signal(|| None::<Uuid>);
+    let mut conversation = use_signal(|| default_conversation);
     let text = use_signal(String::new);
     let deliver_to = use_signal(|| None::<String>);
     let when = When::use_when();

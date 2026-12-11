@@ -30,13 +30,17 @@ pub(crate) struct MainSync {
 /// Cross-window lifecycle and navigation events sent from a secondary window
 /// back to the main [`crate::Shell`].
 #[cfg(feature = "desktop")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WindowEvent {
     Closed(WindowKind),
     OpenAppearance,
     OpenModePrompts,
     OpenTask(crate::tasks::Task),
     OpenSetup,
+    StartChat {
+        provider: uuid::Uuid,
+        model: Option<String>,
+    },
 }
 
 #[cfg(feature = "desktop")]
@@ -145,6 +149,26 @@ mod imp {
         {
             ctx.close();
         }
+    }
+
+    /// When invoked from a native secondary window (such as Settings), forwards
+    /// a chat-creation request for `provider` to the main shell, closes Settings,
+    /// and returns `true`. Returns `false` in the main window.
+    pub(crate) fn request_start_chat(provider: uuid::Uuid, model: Option<String>) -> bool {
+        if try_consume_context::<WindowKind>().is_none() {
+            return false;
+        }
+        if let Err(error) = bridge()
+            .event_tx
+            .send(WindowEvent::StartChat { provider, model })
+        {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "main window event channel closed before StartChat could be delivered"
+            );
+        }
+        close(WindowKind::Settings);
+        true
     }
 
     fn open_or_focus(kind: WindowKind, title: &str, (width, height): (f64, f64)) {
@@ -685,8 +709,13 @@ mod imp {
     pub(crate) fn open_appearance() {}
     pub(crate) fn open_mode_prompts() {}
     pub(crate) fn close(_kind: WindowKind) {}
+    pub(crate) fn request_start_chat(_provider: uuid::Uuid, _model: Option<String>) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "desktop")]
 pub(crate) use imp::take_events_rx;
-pub(crate) use imp::{active, close, open_appearance, open_mode_prompts, open_settings, sync_main};
+pub(crate) use imp::{
+    active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat, sync_main,
+};

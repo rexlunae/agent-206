@@ -190,13 +190,21 @@ pub(crate) fn AgentDialog(
     let digest = use_hook(|| initial.as_ref().map(|agent| agent.digest.clone()));
     let kept = use_hook(|| start.clone());
     let mut id = use_signal(|| start.id.clone());
+    let mut id_edited = use_signal(|| !creating);
     let mut name = use_signal(|| start.name.clone());
     let mut avatar = use_signal(|| start.avatar.clone().unwrap_or_default());
     let mut role = use_signal(|| start.role.clone());
     let mut personality = use_signal(|| start.personality.clone().unwrap_or_default());
     let mut instructions = use_signal(|| start.instructions.clone());
     let mut function = use_signal(|| start.function);
-    let mut model = use_signal(|| start.model.clone());
+    let state = use_context::<crate::State>();
+    let models = crate::use_snapshot(model_choices);
+    let initial_model = if creating {
+        default_agent_model(&state.data.peek(), &models.peek())
+    } else {
+        start.model.clone()
+    };
+    let mut model = use_signal(|| initial_model);
     let mut own = use_signal(|| start.capabilities.clone());
     let mut routes = use_signal(|| start.routes.clone());
     let mut reviewers = use_signal(|| start.reviewers.clone());
@@ -206,8 +214,6 @@ pub(crate) fn AgentDialog(
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let others = super::use_agents();
-    let state = use_context::<crate::State>();
-    let models = crate::use_snapshot(model_choices);
 
     let fields = Fields {
         id: id(),
@@ -312,11 +318,11 @@ pub(crate) fn AgentDialog(
                 Button { variant: ButtonVariant::Secondary, onclick: move |_| at.set(previous), "Back" }
             }
             if let Some(next) = shown.next() {
-                Button { variant: if creating { ButtonVariant::Primary } else { ButtonVariant::Secondary },
+                Button { variant: if creating && !complete { ButtonVariant::Primary } else { ButtonVariant::Secondary },
                     availability: Availability::enabled_when(problem.is_none()),
                     onclick: move |_| at.set(next), "Next" }
             }
-            if !creating || shown.next().is_none() {
+            if !creating || shown.next().is_none() || complete {
                 Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(complete && !busy()), onclick: save,
                     if busy() { "Saving…" } else if creating { "Create agent" } else { "Save agent" } }
             }
@@ -334,14 +340,22 @@ pub(crate) fn AgentDialog(
             }
             match shown {
                 Part::Who => rsx! {
+                    Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value: String| {
+                        if creating && !*id_edited.peek() {
+                            id.set(slugify_agent_id(&value));
+                        }
+                        name.set(value);
+                    }, placeholder: "What you call it" } }
                     if creating {
-                        Field { label: rsx! { "ID" }, hint: rsx! { "Its file name: lowercase letters, digits, - and _. It cannot be changed later." },
-                            Input { value: ReadSignal::from(id), oninput: move |value| id.set(value), placeholder: "release-manager" }
+                        Field { label: rsx! { "ID" }, hint: rsx! { "Auto-filled from name. Lowercase letters, digits, - and _. Cannot be changed later." },
+                            Input { value: ReadSignal::from(id), oninput: move |value| {
+                                id_edited.set(true);
+                                id.set(value);
+                            }, placeholder: "release-manager" }
                         }
                     } else {
                         Field { label: rsx! { "ID" }, code { "{kept.id}" } }
                     }
-                    Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |value| name.set(value), placeholder: "What you call it" } }
                     Field { label: rsx! { "Avatar" }, hint: rsx! { "An emoji or a short glyph shown beside its name. Leave empty for its initials." },
                         Input { value: ReadSignal::from(avatar), oninput: move |value| avatar.set(value) }
                     }
@@ -452,6 +466,56 @@ fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> V
         }
     }
     options
+}
+
+/// Chooses a safe initial model for a newly created agent: validates the global
+/// `default_model` against its exact provider UUID's catalog and confirms its
+/// `(connection, model)` pair resolves uniquely among `choices` (matching the
+/// gateway's label-based resolution). Falls back only when a single model exists.
+fn default_agent_model(
+    snapshot: &Snapshot,
+    choices: &[(AgentModel, String)],
+) -> Option<AgentModel> {
+    if let Some(key) = snapshot.settings.default_model.as_ref()
+        && let Some(provider) = snapshot
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == key.provider)
+        && snapshot
+            .catalog(key.provider)
+            .is_some_and(|cat| cat.models.iter().any(|m| m.key == *key))
+    {
+        let candidate = AgentModel {
+            model: key.model.clone(),
+            connection: Some(provider.label.clone()),
+        };
+        if choices.iter().filter(|(c, _)| c == &candidate).count() == 1 {
+            return Some(candidate);
+        }
+    }
+    if choices.len() == 1 {
+        return Some(choices[0].0.clone());
+    }
+    None
+}
+
+fn slugify_agent_id(name: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if (ch == '_' || ch == '-' || ch.is_whitespace()) && !slug.is_empty() && !prev_dash {
+            slug.push(if ch == '_' { '_' } else { '-' });
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with(['-', '_']) {
+        slug.pop();
+    }
+    slug
 }
 
 #[cfg(test)]
@@ -642,6 +706,81 @@ mod typing_tests {
     #[test]
     fn fast_typing_in_the_middle_of_the_name_keeps_every_key_and_the_caret() {
         types_into(Part::Who, "Rae Lindqvist", 3, "-Ann");
+    }
+
+    #[test]
+    fn slugify_agent_id_produces_valid_file_identifiers() {
+        assert_eq!(
+            super::slugify_agent_id("Release Manager"),
+            "release-manager"
+        );
+        assert_eq!(super::slugify_agent_id("  QA_Bot 2! "), "qa_bot-2");
+        assert_eq!(super::slugify_agent_id("---"), "");
+    }
+
+    #[test]
+    fn default_agent_model_rejects_ambiguous_labels_and_wrong_provider_catalog() {
+        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
+        use uuid::Uuid;
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let m = format!("m-{}", Uuid::new_v4().simple());
+        let info = |provider: Uuid, model: &str| ModelInfo {
+            key: ModelKey {
+                provider,
+                model: model.to_owned(),
+            },
+            name: model.to_owned(),
+            context_limit: None,
+            output_limit: None,
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            image_input: None,
+            reasoning: None,
+            reasoning_efforts: vec![],
+        };
+
+        // Case 1: Two connections share the label "Work" and both list model `m`.
+        let mut ambiguous = crate::empty_snapshot();
+        for id in [p1, p2] {
+            ambiguous.settings.providers.push(ProviderConfig {
+                id,
+                label: "Work".into(),
+                base_url: "https://work.test/v1".into(),
+                credential: None,
+                api: ProviderApi::default(),
+            });
+            ambiguous.catalogs.push(Catalog {
+                provider: id,
+                source: "api".into(),
+                fetched_at: 1,
+                expires_at: u64::MAX,
+                models: vec![info(id, &m)],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+        }
+        ambiguous.settings.default_model = Some(ModelKey {
+            provider: p1,
+            model: m.clone(),
+        });
+        let choices = super::model_choices(&ambiguous);
+        assert_eq!(super::default_agent_model(&ambiguous, &choices), None);
+
+        // Case 2: Default points to p1, but p1 no longer lists `m` while same-named p2 does.
+        let mut wrong_provider = ambiguous.clone();
+        wrong_provider.catalogs.retain(|c| c.provider != p1);
+        let choices_wp = super::model_choices(&wrong_provider);
+        // `p1`'s catalog does not contain `m`, so default_model must not resolve to p2,
+        // even though p2 happens to share the label "Work".
+        let mut two_models = wrong_provider;
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        two_models.catalogs[0].models.push(info(p2, &other));
+        let choices_two = super::model_choices(&two_models);
+        assert_eq!(super::default_agent_model(&two_models, &choices_two), None);
+        let _ = choices_wp;
     }
 
     #[test]

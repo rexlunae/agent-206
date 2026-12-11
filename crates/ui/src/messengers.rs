@@ -26,15 +26,18 @@ pub(crate) fn MessengersContent() -> Element {
     let snapshot = state.data.read();
     let mut adding = use_signal(|| false);
     crate::overlays::DialogBusy::use_guard(adding());
+    let empty = snapshot.settings.messengers.is_empty();
     rsx! { Stack {
         crate::forms::PageSection {
             title: "Messengers",
             note: "Each allowed chat gets its own conversation, which runs with that conversation's permissions and model. Bot tokens stay in the vault.",
-            actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
-                Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } },
-            if snapshot.settings.messengers.is_empty() {
+            actions: (!empty).then(|| rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } }),
+            if empty {
                 EmptyState { title: rsx! { "No messengers yet" }, icon: rsx! { Icon { name: IconName::Send } },
-                    body: rsx! { "Add Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper or a webhook. A new messenger stays off until you turn it on." } }
+                    body: rsx! { "Add Telegram, Matrix, Discord, Slack, IRC, Signal, Beeper or a webhook. A new messenger stays off until you turn it on." },
+                    actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                        Icon { name: IconName::Plus, size: IconSize::Sm } "Add messenger" } } }
             }
             for messenger in &snapshot.settings.messengers {
                 MessengerCard { key: "{messenger.name}", now, config: messenger.clone(), status: snapshot.messengers.iter().find(|s| s.name == messenger.name).cloned().unwrap_or_default() }

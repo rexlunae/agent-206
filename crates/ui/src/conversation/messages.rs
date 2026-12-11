@@ -15,15 +15,56 @@ use uuid::Uuid;
 pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) -> Element {
     let id = thread.id;
     let follow = use_follow(&thread, target, running);
+    let overlays = crate::overlays::Overlays::listener();
+    let tasks = try_consume_context::<crate::tasks::Tasks>();
+    let navigator = use_navigator();
+    let has_providers = crate::use_snapshot(|s| !s.settings.providers.is_empty());
+    let needs_provider = thread.model.is_none()
+        && thread.backend != a206_core::CodingBackend::Acp
+        && !has_providers();
     rsx! { div { class: "a206-messages",
         onmounted: move |event: MountedEvent| follow.mounted(event.data()),
         onscroll: move |event: ScrollEvent| follow.scrolled(&event),
         if thread.messages.is_empty() {
             Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
                 EmptyState { compact: true, title: rsx! { "New conversation" },
-                    body: rsx! { if thread.model.is_some() || thread.backend == a206_core::CodingBackend::Acp { "Write a message to begin." } else { "Choose a provider and a model below. The settings button beside them opens your connections." } },
+                    body: rsx! {
+                        if thread.model.is_some() || thread.backend == a206_core::CodingBackend::Acp {
+                            "Write a message to begin."
+                        } else if needs_provider {
+                            "Connect a model provider first to choose a model and start chatting."
+                        } else {
+                            "Choose a provider and a model below to start chatting."
+                        }
+                    },
+                    actions: needs_provider.then(|| rsx! {
+                        Cluster {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                size: ButtonSize::Sm,
+                                onclick: move |_| {
+                                    if let Some(overlays) = overlays {
+                                        overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                                    } else {
+                                        navigator.push(crate::route::Route::Providers {});
+                                    }
+                                },
+                                "Add a connection"
+                            }
+                            if let Some(tasks) = tasks {
+                                Button {
+                                    variant: ButtonVariant::Secondary,
+                                    size: ButtonSize::Sm,
+                                    onclick: move |_| crate::tasks::open(Some(tasks), crate::tasks::Task::GetStarted),
+                                    "Get started"
+                                }
+                            }
+                        }
+                    }),
                 }
-                StartingCommands { thread: id }
+                if !needs_provider {
+                    StartingCommands { thread: id }
+                }
             }
         } else {
             Chat { label: name!("Messages"), ChatGroup {

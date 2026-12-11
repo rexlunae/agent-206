@@ -65,16 +65,28 @@ pub(super) fn Staffed(agent: Agent) -> Element {
     let disabled = agent.definition.disabled;
     let can_converse = agent.definition.function.mode().is_some();
     let name = agent.definition.name.clone();
+    let has_any_projects = crate::use_snapshot(|s| !s.projects.is_empty());
     rsx! {
         PageSection { title: "Projects",
             note: "Where it works. On each project you grant what it may do there, within the most it may hold.",
             actions: rsx! {
-                Button { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, availability: Availability::enabled_when(!unstaffed.read().is_empty()),
-                    onclick: move |_| open.set(Some(Open::New)),
-                    Icon { name: IconName::Plus, size: IconSize::Sm } "Add project" }
+                if has_any_projects() {
+                    Button { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, availability: Availability::enabled_when(!unstaffed.read().is_empty()),
+                        onclick: move |_| open.set(Some(Open::New)),
+                        Icon { name: IconName::Plus, size: IconSize::Sm } "Add project" }
+                } else {
+                    LinkButton { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, href: crate::route::Route::Projects {}.to_string(),
+                        Icon { name: IconName::Folder, size: IconSize::Sm } "Create a project" }
+                }
             },
             if records.read().is_empty() {
-                Text { tone: TextTone::Muted, "Not staffed on any project yet, so it takes no tickets and cannot be talked to." }
+                Text { tone: TextTone::Muted,
+                    if has_any_projects() {
+                        "Not staffed on any project yet, so it takes no tickets and cannot be talked to."
+                    } else {
+                        "No projects exist yet. Create a project first, then staff this agent on it."
+                    }
+                }
             }
             List { divided: true,
                 for (project, staffing) in records.read().iter().cloned() {

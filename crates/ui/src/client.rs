@@ -347,6 +347,90 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
         }
     });
 }
+/// Selects the best validated [`a206_core::ModelKey`] from `provider`'s current
+/// catalog: prefers `preferred_model`, then the global `default_model` if it
+/// belongs to `provider`, then the first catalog entry.
+pub(crate) fn choose_provider_model(
+    snapshot: &a206_core::Snapshot,
+    provider: uuid::Uuid,
+    preferred_model: Option<&str>,
+) -> Option<a206_core::ModelKey> {
+    let catalog = snapshot.catalog(provider)?;
+    if let Some(preferred) = preferred_model
+        && let Some(found) = catalog.models.iter().find(|m| m.key.model == preferred)
+    {
+        return Some(found.key.clone());
+    }
+    if let Some(default_key) = snapshot.settings.default_model.as_ref()
+        && default_key.provider == provider
+        && catalog.models.iter().any(|m| m.key == *default_key)
+    {
+        return Some(default_key.clone());
+    }
+    catalog.models.first().map(|m| m.key.clone())
+}
+
+/// Creates a new conversation, binds it to a validated model from `provider`'s
+/// catalog when available, and navigates to it on `state.navigator`.
+pub(crate) fn start_chat_with_provider(
+    mut state: State,
+    provider: uuid::Uuid,
+    preferred_model: Option<String>,
+) {
+    let chosen_model =
+        choose_provider_model(&state.data.peek(), provider, preferred_model.as_deref());
+    // Detached at root scope so closing the initiating Settings modal cannot
+    // cancel thread creation or navigation.
+    dioxus::core::spawn_forever(async move {
+        let unreachable = |report: &ErrorReport| report.kind == ErrorKind::Unavailable;
+        match call(Command::CreateThread {
+            title: "New conversation".into(),
+            mode: a206_core::Mode::Chat,
+        })
+        .await
+        {
+            Ok(Reply::Thread(thread)) => {
+                let id = thread.id;
+                state.status.set(String::new());
+                state.error.set(None);
+                if let Some(model) = chosen_model
+                    && let Err(error) = call(Command::ConfigureThread {
+                        id,
+                        mode: a206_core::Mode::Chat,
+                        model: Some(model),
+                        subagent_models: std::collections::BTreeSet::new(),
+                    })
+                    .await
+                {
+                    if unreachable(&error) {
+                        state.connected.set(false);
+                    }
+                    state.error.set(Some(error));
+                }
+                refresh(state).await;
+                state.navigator.push(Route::Chat {
+                    id,
+                    split: None,
+                    message: None,
+                });
+            }
+            Ok(_) => {
+                state.status.set(String::new());
+                state.error.set(None);
+                refresh(state).await;
+            }
+            Err(error) => {
+                if unreachable(&error) {
+                    state.connected.set(false);
+                }
+                state.status.set(String::new());
+                state.error.set(Some(error));
+                refresh(state).await;
+            }
+        }
+    });
+}
+
 pub(crate) async fn refresh(mut state: State) {
     if state.gateway_busy.peek().is_some() {
         return;
@@ -421,5 +505,95 @@ mod unseen_tests {
         assert_eq!(told.message, "Deleting did not finish.");
         assert_eq!(told.kind, ErrorKind::Conflict);
         assert_eq!(told.source.as_deref(), Some(&report));
+    }
+
+    #[test]
+    fn choose_provider_model_prefers_explicit_then_provider_default_then_first() {
+        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
+        use uuid::Uuid;
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let m1a = format!("m-{}", Uuid::new_v4().simple());
+        let m1b = format!("m-{}", Uuid::new_v4().simple());
+        let m2 = format!("m-{}", Uuid::new_v4().simple());
+        let info = |provider: Uuid, model: &str| ModelInfo {
+            key: ModelKey {
+                provider,
+                model: model.to_owned(),
+            },
+            name: model.to_owned(),
+            context_limit: None,
+            output_limit: None,
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            image_input: None,
+            reasoning: None,
+            reasoning_efforts: vec![],
+        };
+        let mut snap = crate::empty_snapshot();
+        snap.settings.providers.push(ProviderConfig {
+            id: p1,
+            label: "One".into(),
+            base_url: "https://one.test/v1".into(),
+            credential: None,
+            api: ProviderApi::default(),
+        });
+        snap.settings.providers.push(ProviderConfig {
+            id: p2,
+            label: "Two".into(),
+            base_url: "https://two.test/v1".into(),
+            credential: None,
+            api: ProviderApi::default(),
+        });
+        snap.catalogs.push(Catalog {
+            provider: p1,
+            source: "api".into(),
+            fetched_at: 1,
+            expires_at: u64::MAX,
+            models: vec![info(p1, &m1a), info(p1, &m1b)],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        });
+        snap.catalogs.push(Catalog {
+            provider: p2,
+            source: "api".into(),
+            fetched_at: 1,
+            expires_at: u64::MAX,
+            models: vec![info(p2, &m2)],
+            balance: None,
+            balance_currency: None,
+            token_balance: None,
+        });
+        snap.settings.default_model = Some(ModelKey {
+            provider: p1,
+            model: m1b.clone(),
+        });
+
+        // Clicking p2 ignores p1's global default and picks p2's model.
+        assert_eq!(
+            choose_provider_model(&snap, p2, None),
+            Some(ModelKey {
+                provider: p2,
+                model: m2,
+            })
+        );
+        // Clicking p1 with no preferred model uses p1's default_model (m1b).
+        assert_eq!(
+            choose_provider_model(&snap, p1, None),
+            Some(ModelKey {
+                provider: p1,
+                model: m1b,
+            })
+        );
+        // Explicit preferred model on p1 (e.g. Joshua loaded model) wins over default.
+        assert_eq!(
+            choose_provider_model(&snap, p1, Some(&m1a)),
+            Some(ModelKey {
+                provider: p1,
+                model: m1a,
+            })
+        );
     }
 }

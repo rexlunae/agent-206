@@ -46,7 +46,7 @@ pub(crate) fn McpServers() -> Element {
         PageSection {
             title: "MCP servers",
             note: "Tool servers you install yourself. Each runs isolated with only the authority you give it, and a conversation can use it only when its own permissions include all of that authority.",
-            actions: rsx! {
+            actions: (!server_list.is_empty()).then(|| rsx! {
                 Button {
                     size: ButtonSize::Sm,
                     variant: ButtonVariant::Secondary,
@@ -54,12 +54,21 @@ pub(crate) fn McpServers() -> Element {
                     onclick: move |_| adding.set(true),
                     Icon { name: IconName::Plus, size: IconSize::Sm } "Add MCP server"
                 }
-            },
+            }),
             if server_list.is_empty() {
                 EmptyState {
                     compact: true,
                     title: rsx! { "No MCP servers configured" },
                     body: rsx! { "Add a local stdio MCP server to expose its tools under gateway isolation and per-tool approval policies." },
+                    actions: rsx! {
+                        Button {
+                            size: ButtonSize::Sm,
+                            variant: ButtonVariant::Secondary,
+                            aria_haspopup: "dialog",
+                            onclick: move |_| adding.set(true),
+                            Icon { name: IconName::Plus, size: IconSize::Sm } "Add MCP server"
+                        }
+                    },
                 }
             } else {
                 Stack { gap: StackGap::S3,

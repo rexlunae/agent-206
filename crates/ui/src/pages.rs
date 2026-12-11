@@ -197,12 +197,15 @@ fn Glance(
 pub(crate) fn Projects() -> Element {
     let projects = crate::use_snapshot(|snapshot| snapshot.projects.clone());
     let mut adding = use_signal(|| false);
+    let empty = projects.read().is_empty();
     rsx! { PageFrame { icon: IconName::Folder, title: "Projects", description: "Each project has a workspace directory, a coordinator conversation, a work board and memory.",
-        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
-            Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } },
-        if projects.read().is_empty() {
+        actions: (!empty).then(|| rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } }),
+        if empty {
             EmptyState { title: rsx! { "No projects yet" }, icon: rsx! { Icon { name: IconName::Folder } },
-                body: rsx! { "A project points at a folder on the gateway host and gets a coordinator conversation of its own." } }
+                body: rsx! { "A project points at a folder on the gateway host and gets a coordinator conversation of its own." },
+                actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                    Icon { name: IconName::Plus, size: IconSize::Sm } "New project" } } }
         }
         GridAuto { for project in projects.read().iter() {
             { let manager = project.manager; let project_id = project.id; rsx! { Card { key: "{project_id}",
@@ -223,14 +226,26 @@ pub(crate) fn Projects() -> Element {
 fn NewProject(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
+    let mut name_edited = use_signal(|| false);
     let mut root = use_signal(String::new);
     let ready = !name().trim().is_empty() && !root().trim().is_empty();
     rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
         description: "The coordinator conversation starts in the workspace directory.",
         onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root().trim().to_owned() }, saving),
-        Field { label: rsx! { "Project name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
         Field { label: rsx! { "Workspace directory" }, hint: rsx! { "An absolute path on the gateway host." },
-            Input { value: ReadSignal::from(root), oninput: move |v| root.set(v), placeholder: "/home/me/project" } }
+            Input { value: ReadSignal::from(root), oninput: move |v: String| {
+                if !*name_edited.peek()
+                    && let Some(suggested) = infer_basename(&v)
+                {
+                    name.set(suggested);
+                }
+                root.set(v);
+            }, placeholder: "/home/me/project" } }
+        Field { label: rsx! { "Project name" }, hint: rsx! { "Auto-filled from the folder name until edited." },
+            Input { value: ReadSignal::from(name), oninput: move |v| {
+                name_edited.set(true);
+                name.set(v);
+            } } }
     } }
 }
 
@@ -239,12 +254,15 @@ pub(crate) fn Downloads() -> Element {
     let state = use_context::<State>();
     let downloads = crate::use_snapshot(|snapshot| snapshot.downloads.clone());
     let mut adding = use_signal(|| false);
+    let empty = downloads.read().is_empty();
     rsx! { PageFrame { icon: IconName::Download, title: "Downloads", description: "Files the gateway downloads, such as models for Joshua, with their progress.",
-        actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
-            Icon { name: IconName::Plus, size: IconSize::Sm } "New download" } },
-        if downloads.read().is_empty() {
+        actions: (!empty).then(|| rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+            Icon { name: IconName::Plus, size: IconSize::Sm } "New download" } }),
+        if empty {
             EmptyState { title: rsx! { "No downloads" }, icon: rsx! { Icon { name: IconName::Download } },
-                body: rsx! { "Downloads you start appear here with their progress." } }
+                body: rsx! { "Downloads you start appear here with their progress." },
+                actions: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| adding.set(true),
+                    Icon { name: IconName::Plus, size: IconSize::Sm } "New download" } } }
         }
         for download in downloads.read().iter() {
             { let id = download.id; let running = matches!(download.state, DownloadState::Queued | DownloadState::Running);
@@ -274,6 +292,7 @@ fn NewDownload(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut url = use_signal(String::new);
     let mut name = use_signal(String::new);
+    let mut name_edited = use_signal(|| false);
     let mut hash = use_signal(String::new);
     let mut models_directory = use_signal(|| false);
     let ready = !url().trim().is_empty() && !name().trim().is_empty();
@@ -282,8 +301,19 @@ fn NewDownload(onclose: EventHandler<()>) -> Element {
             let hash = hash().trim().to_owned();
             crate::submit(state, Command::Download { url: url().trim().to_owned(), name: name().trim().to_owned(), sha256: (!hash.is_empty()).then_some(hash), models_directory: models_directory() }, saving)
         },
-        Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), r#type: InputType::Url } }
-        Field { label: rsx! { "Filename" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v) } }
+        Field { label: rsx! { "Download URL" }, Input { value: ReadSignal::from(url), oninput: move |v: String| {
+            if !*name_edited.peek()
+                && let Some(suggested) = infer_url_filename(&v)
+            {
+                name.set(suggested);
+            }
+            url.set(v);
+        }, r#type: InputType::Url } }
+        Field { label: rsx! { "Filename" }, hint: rsx! { "Auto-filled from the URL until edited." },
+            Input { value: ReadSignal::from(name), oninput: move |v| {
+                name_edited.set(true);
+                name.set(v);
+            } } }
         Field { label: rsx! { "Expected SHA-256" }, hint: rsx! { "Optional. The file is checked against it once downloaded." },
             Input { value: ReadSignal::from(hash), oninput: move |v| hash.set(v) } }
         Checkbox { label: rsx! { "Save in ~/models for Joshua" }, onchange: move |v| models_directory.set(v) }
@@ -291,8 +321,16 @@ fn NewDownload(onclose: EventHandler<()>) -> Element {
 }
 #[component]
 pub(crate) fn Documents() -> Element {
-    let state = use_context::<State>();
-    let mut project = use_signal(String::new);
+    let projects = crate::use_snapshot(|snapshot| snapshot.projects.clone());
+    let default_project = {
+        let list = projects.peek();
+        if list.len() == 1 {
+            list[0].id.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let mut project = use_signal(|| default_project);
     let mut path = use_signal(String::new);
     let mut output = use_signal(String::new);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -311,18 +349,53 @@ pub(crate) fn Documents() -> Element {
             }
         });
     };
+    let selected_project = Uuid::parse_str(&project()).ok();
+    let can_read = selected_project.is_some() && !path().trim().is_empty();
+    let can_git = selected_project.is_some();
     rsx! { PageFrame { icon: IconName::File, title: "Files & git", description: "Read a project file or inspect its Git status.",
         GridAuto {
-            Field { label: rsx! { "Project" }, NativeSelect { value: project(), onchange: move |v| project.set(v), option { value: "", "Select a project…" } for p in &state.data.read().projects { option { value: "{p.id}", "{p.name}" } } } }
+            Field { label: rsx! { "Project" }, NativeSelect { value: project(), onchange: move |v| project.set(v), option { value: "", "Select a project…" } for p in projects.read().iter() { option { value: "{p.id}", "{p.name}" } } } }
             Field { label: rsx! { "Document path" }, Input { value: ReadSignal::from(path), oninput: move |v| path.set(v), placeholder: "Path relative to your project" } }
         }
         Cluster {
-            Button { variant: ButtonVariant::Primary, onclick: move |_| if let Ok(project) = Uuid::parse_str(&project()) { read(Command::ReadDocument { project, path: path() }); }, "Read document" }
-            Button { variant: ButtonVariant::Secondary, onclick: move |_| if let Ok(project) = Uuid::parse_str(&project()) { read(Command::GitStatus { project }); }, "Git status" }
+            Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(can_read), onclick: move |_| if let Some(project) = selected_project { read(Command::ReadDocument { project, path: path().trim().to_owned() }); }, "Read document" }
+            Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(can_git), onclick: move |_| if let Some(project) = selected_project { read(Command::GitStatus { project }); }, "Git status" }
         }
         if let Some(report) = failure() { ErrorNotice { report } }
         Card { CardBody { if output().is_empty() { EmptyState { compact: true, title: rsx! { "No text to display" }, body: rsx! { "Select a project to read a document or inspect Git status. Empty files return no text." } } } else { pre { class: "a206-document", "{output}" } } } }
     } }
+}
+
+fn infer_basename(path: &str) -> Option<String> {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\']).next()?;
+    (!last.is_empty()).then(|| last.to_owned())
+}
+
+fn infer_url_filename(raw: &str) -> Option<String> {
+    let without_query = raw.trim().split(['?', '#']).next()?;
+    let trimmed = without_query.trim_end_matches('/');
+    let last = trimmed.rsplit('/').next()?;
+    (!last.is_empty() && !last.contains(':')).then(|| last.to_owned())
+}
+
+#[cfg(test)]
+mod infer_tests {
+    use super::{infer_basename, infer_url_filename};
+
+    #[test]
+    fn infer_basename_and_url_filename_extract_clean_defaults() {
+        assert_eq!(
+            infer_basename("/home/me/agent-206/"),
+            Some("agent-206".into())
+        );
+        assert_eq!(infer_basename("   "), None);
+        assert_eq!(
+            infer_url_filename("https://example.org/models/qwen.gguf?download=true"),
+            Some("qwen.gguf".into())
+        );
+        assert_eq!(infer_url_filename("https://"), None);
+    }
 }
 #[component]
 #[allow(dead_code)]
