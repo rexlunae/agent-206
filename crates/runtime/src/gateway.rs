@@ -1016,17 +1016,7 @@ impl Gateway {
         }
     }
 
-    fn clear_joshua_instance_provider(&self, instance_id: Id) -> Result<()> {
-        let mut store = self.lock()?;
-        let provider = store
-            .state
-            .joshua_instances
-            .iter()
-            .find(|i| i.config.id == instance_id)
-            .and_then(|i| i.provider_id);
-        let Some(provider) = provider else {
-            return Ok(());
-        };
+    fn cancel_runs_for_provider(&self, store: &Store, provider: Id) -> Result<()> {
         let running = self.running.lock().map_err(poisoned("run"))?;
         for thread in &store.state.threads {
             if thread
@@ -1038,7 +1028,21 @@ impl Gateway {
                 token.cancel();
             }
         }
-        drop(running);
+        Ok(())
+    }
+
+    fn clear_joshua_instance_provider(&self, instance_id: Id) -> Result<()> {
+        let mut store = self.lock()?;
+        let provider = store
+            .state
+            .joshua_instances
+            .iter()
+            .find(|i| i.config.id == instance_id)
+            .and_then(|i| i.provider_id);
+        let Some(provider) = provider else {
+            return Ok(());
+        };
+        self.cancel_runs_for_provider(&store, provider)?;
         store.state.clear_managed_joshua_provider(provider);
         store.persist(Some(EventKind::SettingsChanged))?;
         Ok(())
@@ -1179,7 +1183,7 @@ impl Gateway {
             }
             .into());
         }
-        let (state, provider_sync) = if let Some(existing) = store
+        let (mut state, provider_sync, was_auto_registered) = if let Some(existing) = store
             .state
             .joshua_instances
             .iter_mut()
@@ -1196,9 +1200,10 @@ impl Gateway {
             {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
+            let prev_auto = existing.config.auto_register_provider;
             existing.config = config.clone();
             let linked = existing.provider_id;
-            (existing.clone(), linked)
+            (existing.clone(), linked, prev_auto)
         } else {
             let mut created = JoshuaInstanceState::new(config.clone());
             if matches!(created.config.host, JoshuaHost::Local)
@@ -1207,11 +1212,23 @@ impl Gateway {
                 created.models = crate::joshua::scan_local_ggufs(&dir);
             }
             store.state.joshua_instances.push(created.clone());
-            (created, None)
+            (created, None, false)
         };
-        // Keep the linked auto-registered chat provider synchronized immediately
-        // when allowed edits (e.g. rotating an external engine's vault credential) are saved.
-        if let Some(provider_id) = provider_sync
+        // Keep the linked chat provider synchronized immediately on save:
+        // - Turning `auto_register_provider` off retires the auto-created link.
+        // - Endpoint/credential edits invalidate cached models in the same transaction
+        //   while label-only edits retain the cached catalog.
+        // - Enabling `auto_register_provider` registers a provider right away.
+        let mut refresh_provider = None;
+        let mut linked_synced = false;
+        if was_auto_registered && !config.auto_register_provider {
+            if let Some(provider_id) = provider_sync {
+                self.cancel_runs_for_provider(&store, provider_id)?;
+                store.state.clear_managed_joshua_provider(provider_id);
+                state.provider_id = None;
+                store.persist(Some(EventKind::SettingsChanged))?;
+            }
+        } else if let Some(provider_id) = provider_sync
             && let Some(provider) = store
                 .state
                 .settings
@@ -1219,13 +1236,46 @@ impl Gateway {
                 .iter_mut()
                 .find(|p| p.id == provider_id)
         {
+            linked_synced = true;
+            let new_base_url = config.api_base_url();
+            let endpoint_or_cred_changed =
+                provider.base_url != new_base_url || provider.credential != config.credential;
             provider.label = config.name.clone();
-            provider.base_url = config.api_base_url();
+            provider.base_url = new_base_url;
             provider.credential = config.credential.clone();
+            if endpoint_or_cred_changed {
+                self.cancel_runs_for_provider(&store, provider_id)?;
+                store.state.catalogs.retain(|c| c.provider != provider_id);
+            }
             store.state.settings.revision += 1;
             store.persist(Some(EventKind::SettingsChanged))?;
+            if endpoint_or_cred_changed
+                || !store
+                    .state
+                    .catalogs
+                    .iter()
+                    .any(|c| c.provider == provider_id)
+            {
+                refresh_provider = Some(provider_id);
+            }
         }
         store.persist(Some(EventKind::JoshuaChanged { id: config.id }))?;
+        drop(store);
+        if config.auto_register_provider
+            && !linked_synced
+            && let Some(provider_id) = self.ensure_joshua_provider(config.id)?
+        {
+            state.provider_id = Some(provider_id);
+            refresh_provider = Some(provider_id);
+        }
+        if let Some(provider_id) = refresh_provider {
+            // Detached best-effort catalog refresh so saving an offline or
+            // not-yet-started Joshua instance returns immediately.
+            let gw = self.clone();
+            drop(tokio::spawn(async move {
+                gw.refresh_provider_catalog_best_effort(provider_id).await;
+            }));
+        }
         Ok(Reply::JoshuaInstance(Box::new(state)))
     }
 
@@ -1325,7 +1375,9 @@ impl Gateway {
 
         // Distinguish exited process vs. readiness timeout vs. genuinely ready.
         if !run_state.is_running() {
-            self.clear_joshua_instance_provider(id)?;
+            if !config.auto_register_provider {
+                self.clear_joshua_instance_provider(id)?;
+            }
             let failure_state = if managed_pid.is_none() {
                 let detail = Self::read_log_tail(&root.join(format!("joshua-{}.log", id.simple())))
                     .unwrap_or_else(|| "process exited without log output".to_owned());
@@ -1418,7 +1470,14 @@ impl Gateway {
             }
         }
 
-        self.clear_joshua_instance_provider(id)?;
+        if config.auto_register_provider {
+            let store = self.lock()?;
+            if let Some(provider) = store.state.joshua_instance(id).and_then(|i| i.provider_id) {
+                self.cancel_runs_for_provider(&store, provider)?;
+            }
+        } else {
+            self.clear_joshua_instance_provider(id)?;
+        }
         let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await?;
         let updated = {
             let mut store = self.lock()?;
@@ -1465,7 +1524,9 @@ impl Gateway {
         let provider_id = if run_state.is_running() {
             self.ensure_joshua_provider(id)?
         } else {
-            self.clear_joshua_instance_provider(id)?;
+            if !config.auto_register_provider {
+                self.clear_joshua_instance_provider(id)?;
+            }
             None
         };
 
@@ -5013,6 +5074,270 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn joshua_auto_registered_provider_survives_offline_refresh_and_gateway_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let unused_port = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cfg = JoshuaInstanceConfig {
+            id,
+            name: "Persistent External".into(),
+            host: JoshuaHost::Local,
+            local_port: unused_port,
+            models_dir: root.path().to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let provider_id = saved.provider_id.expect("auto-registered provider id");
+
+        // Attach a thread model selection + grant referencing the Joshua provider.
+        let model_key = ModelKey {
+            provider: provider_id,
+            model: format!("m-{}", Id::new_v4().simple()),
+        };
+        let thread_id = {
+            let mut store = g.lock().unwrap();
+            let mut thread = Thread::new("Joshua chat".into(), Mode::Chat);
+            thread.model = Some(model_key.clone());
+            thread.grant.models.insert(model_key.clone());
+            let tid = thread.id;
+            store.state.threads.push(thread);
+            store.persist(None).unwrap();
+            tid
+        };
+
+        // Probing an offline instance must NOT wipe its configuration-owned provider or thread selection.
+        let Reply::JoshuaInstance(refreshed) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::RefreshJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        assert_eq!(refreshed.provider_id, Some(provider_id));
+        let snap = g.snapshot().unwrap();
+        assert!(snap.settings.providers.iter().any(|p| p.id == provider_id));
+        assert_eq!(
+            snap.threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .unwrap()
+                .model,
+            Some(model_key.clone())
+        );
+
+        // Reopening the gateway (running reset_runtime_joshua) must preserve the provider & selections.
+        drop(g);
+        let reopened = Gateway::open(root.path()).unwrap();
+        let snap2 = reopened.snapshot().unwrap();
+        let inst2 = snap2
+            .joshua_instances
+            .iter()
+            .find(|i| i.config.id == id)
+            .expect("reopened instance");
+        assert_eq!(inst2.provider_id, Some(provider_id));
+        assert!(snap2.settings.providers.iter().any(|p| p.id == provider_id));
+        let thread2 = snap2.threads.iter().find(|t| t.id == thread_id).unwrap();
+        assert_eq!(thread2.model, Some(model_key.clone()));
+        assert!(thread2.grant.models.contains(&model_key));
+    }
+
+    #[tokio::test]
+    async fn joshua_disabling_auto_register_retires_auto_created_provider_and_leaves_others() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        // Add an unrelated manual provider that must remain untouched.
+        let manual_id = Id::new_v4();
+        {
+            let mut store = g.lock().unwrap();
+            store.state.settings.providers.push(ProviderConfig {
+                id: manual_id,
+                label: "Manual".into(),
+                base_url: "http://127.0.0.1:9999/v1".into(),
+                credential: None,
+                api: ProviderApi::default(),
+            });
+            store.persist(None).unwrap();
+        }
+
+        let id = Id::new_v4();
+        let mut cfg = JoshuaInstanceConfig {
+            id,
+            name: "Opt Out Engine".into(),
+            host: JoshuaHost::Local,
+            local_port: 18345,
+            models_dir: root.path().to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance {
+                    config: cfg.clone(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let auto_provider = saved.provider_id.expect("auto-created provider");
+        assert!(
+            g.snapshot()
+                .unwrap()
+                .settings
+                .providers
+                .iter()
+                .any(|p| p.id == auto_provider)
+        );
+
+        // Turn off auto_register_provider before first start -> retires the auto-created provider.
+        cfg.auto_register_provider = false;
+        let Reply::JoshuaInstance(updated) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        assert_eq!(updated.provider_id, None);
+        let snap = g.snapshot().unwrap();
+        assert!(
+            !snap
+                .settings
+                .providers
+                .iter()
+                .any(|p| p.id == auto_provider)
+        );
+        assert!(snap.settings.providers.iter().any(|p| p.id == manual_id));
+    }
+
+    #[tokio::test]
+    async fn joshua_port_change_invalidates_catalog_while_label_edit_retains_it() {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let model_id = format!("port-model-{}", Id::new_v4().simple());
+        let model_for_list = model_id.clone();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let id = model_for_list.clone();
+                async move { Json(json!({ "data": [{ "id": id, "context_length": 4096 }] })) }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let mut cfg = JoshuaInstanceConfig {
+            id,
+            name: "Port A".into(),
+            host: JoshuaHost::Local,
+            local_port: live_port,
+            models_dir: root.path().to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance {
+                    config: cfg.clone(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let provider_id = saved.provider_id.expect("linked provider");
+
+        // Wait for the detached catalog refresh to populate models from live_port.
+        let mut populated = false;
+        for _ in 0..40 {
+            let snap = g.snapshot().unwrap();
+            if snap.catalogs.iter().any(|c| {
+                c.provider == provider_id && c.models.iter().any(|m| m.key.model == model_id)
+            }) {
+                populated = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(populated, "expected catalog to populate from live_port");
+
+        // Label-only edit must retain the cached catalog immediately.
+        cfg.name = "Port A Renamed".into();
+        g.request(Request {
+            id: Id::new_v4(),
+            body: Command::SaveJoshuaInstance {
+                config: cfg.clone(),
+            },
+        })
+        .await;
+        let snap_renamed = g.snapshot().unwrap();
+        assert!(
+            snap_renamed
+                .catalogs
+                .iter()
+                .any(|c| c.provider == provider_id
+                    && c.models.iter().any(|m| m.key.model == model_id)),
+            "label-only edit should retain cached catalog"
+        );
+
+        // Changing the port to an offline port must invalidate the old catalog immediately.
+        cfg.local_port = dead_port;
+        g.request(Request {
+            id: Id::new_v4(),
+            body: Command::SaveJoshuaInstance { config: cfg },
+        })
+        .await;
+        let snap_repointed = g.snapshot().unwrap();
+        assert!(
+            !snap_repointed
+                .catalogs
+                .iter()
+                .any(|c| c.provider == provider_id),
+            "port change must invalidate stale catalog in the same transaction"
+        );
+    }
+
+    #[tokio::test]
     async fn joshua_refuses_to_stop_or_install_over_external_server() {
         use axum::{Json, Router, routing::get};
         use serde_json::json;
@@ -5548,5 +5873,64 @@ mod tests {
             Some(&key_b),
             "should fall back past invalid default & T3 and select T1's most-recently-used model"
         );
+    }
+
+    #[tokio::test]
+    async fn save_joshua_instance_registers_provider_immediately_when_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        // Saving with auto_register_provider = false does not create a provider.
+        let id = Id::new_v4();
+        let mut cfg = JoshuaInstanceConfig {
+            id,
+            name: "Local Joshua".into(),
+            host: JoshuaHost::Local,
+            local_port: 18440,
+            models_dir: "~/models".into(),
+            options: Default::default(),
+            credential: Some("joshua-token".into()),
+            auto_register_provider: false,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance {
+                    config: cfg.clone(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        assert_eq!(saved.provider_id, None);
+        assert!(g.snapshot().unwrap().settings.providers.is_empty());
+
+        // Enabling auto_register_provider on save immediately creates the linked provider.
+        cfg.auto_register_provider = true;
+        let Reply::JoshuaInstance(updated) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let provider_id = updated
+            .provider_id
+            .expect("provider_id should be populated immediately on save");
+        let snap = g.snapshot().unwrap();
+        let provider = snap
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .expect("linked provider should exist in settings.providers");
+        assert_eq!(provider.label, "Local Joshua");
+        assert_eq!(provider.base_url, "http://127.0.0.1:18440/v1");
+        assert_eq!(provider.credential.as_deref(), Some("joshua-token"));
     }
 }

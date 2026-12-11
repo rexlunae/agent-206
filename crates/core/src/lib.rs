@@ -1329,18 +1329,25 @@ impl Snapshot {
         }
         had
     }
-    /// Reset all runtime-only Joshua state on gateway startup and retire any stale managed providers.
+    /// Reset all runtime-only Joshua state on gateway startup and retire any transient managed providers.
+    ///
+    /// Configuration-owned provider links (`auto_register_provider == true`) are preserved across
+    /// gateway restarts so conversation model selections, grants, and external Joshua servers survive
+    /// a restart intact.
     pub fn reset_runtime_joshua(&mut self) {
         self.clear_managed_joshua();
         let stale_providers: Vec<Id> = self
             .joshua_instances
             .iter()
+            .filter(|instance| !instance.config.auto_register_provider)
             .filter_map(|instance| instance.provider_id)
             .collect();
         for instance in &mut self.joshua_instances {
             instance.run_state = JoshuaRunState::Stopped;
             instance.deploy_running = false;
-            instance.provider_id = None;
+            if !instance.config.auto_register_provider {
+                instance.provider_id = None;
+            }
             for model in &mut instance.models {
                 model.loaded = false;
                 model.in_flight = None;
