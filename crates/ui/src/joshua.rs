@@ -477,17 +477,34 @@ fn InstanceWorkspace(
                             },
                             "Edit"
                         }
-                        if running && instance.provider_id.is_some() {
-                            Button {
-                                variant: ButtonVariant::Primary,
-                                onclick: move |_| {
-                                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: a206_core::Mode::Chat });
-                                    if let Some(overlays) = overlays {
-                                        overlays.close_all();
+                        if running && let Some(provider_id) = instance.provider_id {
+                            {
+                                let loaded_model = instance
+                                    .models
+                                    .iter()
+                                    .find(|m| m.loaded)
+                                    .map(|m| m.id.clone());
+                                rsx! {
+                                    Button {
+                                        variant: ButtonVariant::Primary,
+                                        onclick: move |_| {
+                                            if !crate::desktop_windows::request_start_chat(
+                                                provider_id,
+                                                loaded_model.clone(),
+                                            ) {
+                                                if let Some(overlays) = overlays {
+                                                    overlays.close_all();
+                                                }
+                                                crate::client::start_chat_with_provider(
+                                                    state,
+                                                    provider_id,
+                                                    loaded_model.clone(),
+                                                );
+                                            }
+                                        },
+                                        Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat"
                                     }
-                                    navigator.push(Route::Workspace {});
-                                },
-                                Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat"
+                                }
                             }
                         }
                         if instance.provider_id.is_some() {

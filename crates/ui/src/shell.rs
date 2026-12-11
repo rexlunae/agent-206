@@ -178,6 +178,10 @@ pub(crate) fn Shell() -> Element {
                     let mut slot = state.setup;
                     slot.set(true);
                 }
+                crate::desktop_windows::WindowEvent::StartChat { provider, model } => {
+                    overlays.close_settings();
+                    crate::client::start_chat_with_provider(state, provider, model);
+                }
             }
         }
     });

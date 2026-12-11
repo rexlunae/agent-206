@@ -177,7 +177,6 @@ fn use_snapshot_presets() -> Memo<Vec<a206_core::ProviderPreset>> {
 fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Element {
     let state = use_context::<State>();
     let overlays = crate::overlays::Overlays::listener();
-    let navigator = use_navigator();
     let provider_id = provider.id;
     let snapshot = state.data.read();
     let catalog = snapshot.catalog(provider_id).cloned();
@@ -206,11 +205,12 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
         CardFooter {
             if has_models {
                 Button { variant: ButtonVariant::Primary, onclick: move |_| {
-                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: a206_core::Mode::Chat });
-                    if let Some(overlays) = overlays {
-                        overlays.close_all();
+                    if !crate::desktop_windows::request_start_chat(provider_id, None) {
+                        if let Some(overlays) = overlays {
+                            overlays.close_all();
+                        }
+                        crate::client::start_chat_with_provider(state, provider_id, None);
                     }
-                    navigator.push(crate::route::Route::Workspace {});
                 }, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat" }
             }
             Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }

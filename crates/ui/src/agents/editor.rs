@@ -200,24 +200,7 @@ pub(crate) fn AgentDialog(
     let state = use_context::<crate::State>();
     let models = crate::use_snapshot(model_choices);
     let initial_model = if creating {
-        let data = state.data.peek();
-        let default_agent_model = data.settings.default_model.as_ref().and_then(|key| {
-            let label = data
-                .settings
-                .providers
-                .iter()
-                .find(|p| p.id == key.provider)?
-                .label
-                .clone();
-            Some(AgentModel {
-                model: key.model.clone(),
-                connection: Some(label),
-            })
-        });
-        let choices = models.peek();
-        default_agent_model
-            .filter(|m| choices.iter().any(|(c, _)| c == m))
-            .or_else(|| (choices.len() == 1).then(|| choices[0].0.clone()))
+        default_agent_model(&state.data.peek(), &models.peek())
     } else {
         start.model.clone()
     };
@@ -485,6 +468,38 @@ fn with_missing(teammates: &[MultiOption], chosen: &[String], listed: bool) -> V
     options
 }
 
+/// Chooses a safe initial model for a newly created agent: validates the global
+/// `default_model` against its exact provider UUID's catalog and confirms its
+/// `(connection, model)` pair resolves uniquely among `choices` (matching the
+/// gateway's label-based resolution). Falls back only when a single model exists.
+fn default_agent_model(
+    snapshot: &Snapshot,
+    choices: &[(AgentModel, String)],
+) -> Option<AgentModel> {
+    if let Some(key) = snapshot.settings.default_model.as_ref()
+        && let Some(provider) = snapshot
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == key.provider)
+        && snapshot
+            .catalog(key.provider)
+            .is_some_and(|cat| cat.models.iter().any(|m| m.key == *key))
+    {
+        let candidate = AgentModel {
+            model: key.model.clone(),
+            connection: Some(provider.label.clone()),
+        };
+        if choices.iter().filter(|(c, _)| c == &candidate).count() == 1 {
+            return Some(candidate);
+        }
+    }
+    if choices.len() == 1 {
+        return Some(choices[0].0.clone());
+    }
+    None
+}
+
 fn slugify_agent_id(name: &str) -> String {
     let mut slug = String::new();
     let mut prev_dash = false;
@@ -701,6 +716,71 @@ mod typing_tests {
         );
         assert_eq!(super::slugify_agent_id("  QA_Bot 2! "), "qa_bot-2");
         assert_eq!(super::slugify_agent_id("---"), "");
+    }
+
+    #[test]
+    fn default_agent_model_rejects_ambiguous_labels_and_wrong_provider_catalog() {
+        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
+        use uuid::Uuid;
+
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+        let m = format!("m-{}", Uuid::new_v4().simple());
+        let info = |provider: Uuid, model: &str| ModelInfo {
+            key: ModelKey {
+                provider,
+                model: model.to_owned(),
+            },
+            name: model.to_owned(),
+            context_limit: None,
+            output_limit: None,
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            image_input: None,
+            reasoning: None,
+            reasoning_efforts: vec![],
+        };
+
+        // Case 1: Two connections share the label "Work" and both list model `m`.
+        let mut ambiguous = crate::empty_snapshot();
+        for id in [p1, p2] {
+            ambiguous.settings.providers.push(ProviderConfig {
+                id,
+                label: "Work".into(),
+                base_url: "https://work.test/v1".into(),
+                credential: None,
+                api: ProviderApi::default(),
+            });
+            ambiguous.catalogs.push(Catalog {
+                provider: id,
+                source: "api".into(),
+                fetched_at: 1,
+                expires_at: u64::MAX,
+                models: vec![info(id, &m)],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+        }
+        ambiguous.settings.default_model = Some(ModelKey {
+            provider: p1,
+            model: m.clone(),
+        });
+        let choices = super::model_choices(&ambiguous);
+        assert_eq!(super::default_agent_model(&ambiguous, &choices), None);
+
+        // Case 2: Default points to p1, but p1 no longer lists `m` while same-named p2 does.
+        let mut wrong_provider = ambiguous.clone();
+        wrong_provider.catalogs.retain(|c| c.provider != p1);
+        let choices_wp = super::model_choices(&wrong_provider);
+        // `p1`'s catalog does not contain `m`, so default_model must not resolve to p2,
+        // even though p2 happens to share the label "Work".
+        let mut two_models = wrong_provider;
+        let other = format!("other-{}", Uuid::new_v4().simple());
+        two_models.catalogs[0].models.push(info(p2, &other));
+        let choices_two = super::model_choices(&two_models);
+        assert_eq!(super::default_agent_model(&two_models, &choices_two), None);
+        let _ = choices_wp;
     }
 
     #[test]
