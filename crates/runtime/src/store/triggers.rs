@@ -10,11 +10,12 @@ use a206_core::{
 use rusqlite::{OptionalExtension, Transaction, params};
 
 pub(super) const SCHEMA: &str = "
-    CREATE TABLE IF NOT EXISTS triggers(id TEXT PRIMARY KEY, project TEXT NOT NULL, payload BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS triggers(id TEXT PRIMARY KEY, project TEXT NOT NULL, payload BLOB NOT NULL, after INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS triggers_by_project ON triggers(project);
     CREATE TABLE IF NOT EXISTS trigger_firings(seq INTEGER PRIMARY KEY AUTOINCREMENT, trigger TEXT NOT NULL, firing TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS trigger_firings_by_trigger ON trigger_firings(trigger, seq);
-    CREATE TABLE IF NOT EXISTS ticket_changes(n INTEGER PRIMARY KEY, payload BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_changes(n INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_chains(ticket TEXT PRIMARY KEY, chain BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_changes_fired(n INTEGER NOT NULL, trigger TEXT NOT NULL, PRIMARY KEY(n, trigger));";
 
 /// A ticket change waiting for ticket-event triggers to look at it
@@ -42,12 +43,15 @@ pub struct Fired {
     pub answers: Option<(i64, Id)>,
 }
 
-/// How `entries` change a ticket, as ticket-event triggers see it.
-fn change_kinds(entries: &[a206_core::tickets::TicketEntry]) -> Vec<TicketChangeKind> {
+/// How `entries` change a ticket, as ticket-event triggers see it. A new
+/// ticket only opens: the status entry that records where it starts is no
+/// move.
+fn change_kinds(entries: &[a206_core::tickets::TicketEntry], new: bool) -> Vec<TicketChangeKind> {
     let mut kinds = vec![];
     for entry in entries {
         match &entry.event {
             TicketEvent::Opened => kinds.push(TicketChangeKind::Opened),
+            TicketEvent::Status { .. } if new => {}
             TicketEvent::Status { to, .. } => {
                 kinds.push(TicketChangeKind::StatusChanged(*to));
                 if !to.is_open() {
@@ -64,25 +68,49 @@ fn change_kinds(entries: &[a206_core::tickets::TicketEntry]) -> Vec<TicketChange
 }
 
 /// Queue the changes `writes` make for ticket-event triggers, carrying
-/// `chain`.
+/// `chain`. A ticket a chain opened keeps that chain, so every later change
+/// to it (its start, handoff or close, by whoever) carries it on and a
+/// loop through it still ends (TRG-041).
 pub(super) fn queue_changes(
     tx: &Transaction<'_>,
     writes: &[super::tickets::TicketWrite],
     chain: &[Id],
 ) -> Result<()> {
     for write in writes {
-        let changes = change_kinds(&write.entries);
+        let id = write.ticket.id.to_string();
+        if write.new && !chain.is_empty() {
+            tx.execute(
+                "INSERT OR REPLACE INTO ticket_chains(ticket, chain) VALUES(?1, ?2)",
+                params![id, rmp_serde::to_vec_named(chain)?],
+            )?;
+        }
+        let changes = change_kinds(&write.entries, write.new);
         let Some(by) = write.entries.first().map(|entry| entry.by.clone()) else {
             continue;
         };
         if changes.is_empty() {
             continue;
         }
+        let chain = if chain.is_empty() {
+            let kept: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT chain FROM ticket_chains WHERE ticket=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match kept {
+                Some(kept) => rmp_serde::from_slice(&kept)?,
+                None => vec![],
+            }
+        } else {
+            chain.to_vec()
+        };
         let queued = QueuedChange {
             ticket: write.ticket.clone(),
             changes,
             by,
-            chain: chain.to_vec(),
+            chain,
         };
         tx.execute(
             "INSERT INTO ticket_changes(payload) VALUES(?1)",
@@ -116,9 +144,40 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TriggerWrite]) -> Result<()>
         match write {
             TriggerWrite::Save(trigger) => {
                 let id = trigger.id.to_string();
+                let before: Option<(Vec<u8>, i64)> = tx
+                    .query_row(
+                        "SELECT payload, after FROM triggers WHERE id=?1",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                // A trigger answers only ticket changes made while it was
+                // enabled as it is now: one that is new, enabled again or
+                // given another source or project skips those queued before.
+                let after = match before {
+                    Some((old, after)) => {
+                        let old: Trigger = rmp_serde::from_slice(&old)?;
+                        let renewed = (!old.enabled && trigger.enabled)
+                            || old.source != trigger.source
+                            || old.project != trigger.project;
+                        (!renewed).then_some(after)
+                    }
+                    None => None,
+                };
+                let after = match after {
+                    Some(after) => after,
+                    None => tx
+                        .query_row(
+                            "SELECT seq FROM sqlite_sequence WHERE name='ticket_changes'",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0),
+                };
                 tx.execute(
-                    "INSERT INTO triggers(id, project, payload) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET project=excluded.project, payload=excluded.payload",
-                    params![id, trigger.project.to_string(), rmp_serde::to_vec_named(trigger)?],
+                    "INSERT INTO triggers(id, project, payload, after) VALUES(?1, ?2, ?3, ?4) ON CONFLICT(id) DO UPDATE SET project=excluded.project, payload=excluded.payload, after=excluded.after",
+                    params![id, trigger.project.to_string(), rmp_serde::to_vec_named(trigger)?, after],
                 )?;
                 if let Some(firing) = &trigger.last {
                     tx.execute(
@@ -212,6 +271,20 @@ impl Store {
             )
             .optional()?;
         Ok(payload.map(|p| rmp_serde::from_slice(&p)).transpose()?)
+    }
+
+    /// The last queued ticket change a trigger does not answer, because it
+    /// was queued before the trigger was enabled as it is now.
+    pub fn trigger_cutoff(&self, id: Id) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT after FROM triggers WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(i64::MAX))
     }
 
     pub fn trigger_count(&self) -> Result<usize> {

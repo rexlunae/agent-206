@@ -696,3 +696,203 @@ async fn ticket_event_triggers_cannot_loop() {
         assert_eq!(refused.chain.len(), MAX_CHAIN);
     }
 }
+
+/// TRG-041: a ticket a chain of firings opened keeps that chain, so a later
+/// change to it by anyone carries the chain on and a loop through ticket
+/// starts, handoffs or closes still ends.
+#[tokio::test]
+async fn a_triggered_tickets_later_changes_carry_its_chain() {
+    use a206_core::triggers::{TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    let urgent = TicketFilter {
+        priority: Some(TicketPriority::Urgent),
+        ..TicketFilter::default()
+    };
+    let on_open = setup
+        .add(setup.on(&[TicketChangeKind::Opened], urgent, false))
+        .await;
+    setup.open_ticket(TicketPriority::Urgent).await;
+    setup.settle(4);
+    let FiringOutcome::Opened { ticket } = outcome(&setup.triggers().await[0]) else {
+        panic!("no ticket opened");
+    };
+    // The templates open High tickets, so only this one answers the close.
+    let high = TicketFilter {
+        priority: Some(TicketPriority::High),
+        ..TicketFilter::default()
+    };
+    let on_close = setup
+        .add(setup.on(&[TicketChangeKind::Closed], high, false))
+        .await;
+    let current = setup.ticket(ticket).await;
+    let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+    let closed = send(
+        &setup.gateway,
+        Command::ChangeTicket {
+            id: ticket,
+            expected_revision: Some(current.ticket.revision),
+            change: cancel,
+        },
+    )
+    .await;
+    assert!(matches!(closed, Reply::Ticket(_)));
+    setup.settle(4);
+    let Reply::TriggerFirings(firings) =
+        send(&setup.gateway, Command::TriggerFirings { id: on_close.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    // The user closed it, but the firing it caused still counts the one
+    // that opened it.
+    assert_eq!(firings[0].chain, [on_open.id]);
+}
+
+/// TRG-040: a new ticket only opens; where it starts is no status move.
+#[tokio::test]
+async fn a_new_tickets_first_status_is_no_move() {
+    use a206_core::triggers::{TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    setup
+        .add(setup.on(
+            &[TicketChangeKind::StatusChanged(
+                a206_core::tickets::TicketStatus::Backlog,
+            )],
+            TicketFilter::default(),
+            false,
+        ))
+        .await;
+    let opened = send(
+        &setup.gateway,
+        Command::OpenTicket {
+            draft: a206_core::tickets::TicketDraft {
+                project: setup.project,
+                kind: TicketKind::Task,
+                title: nonce(),
+                brief: nonce(),
+                acceptance: vec![],
+                priority: TicketPriority::Normal,
+                owner: Party::Agent(setup.agent.clone()),
+                parent: None,
+                depends_on: BTreeSet::new(),
+                links: vec![],
+                backlog: true,
+            },
+        },
+    )
+    .await;
+    assert!(matches!(opened, Reply::Ticket(_)));
+    setup.settle(4);
+    assert_eq!(setup.triggers().await[0].last, None);
+    assert_eq!(setup.open_count().await, 1);
+}
+
+/// TRG-040: a trigger answers only changes made after it was added or
+/// enabled as it is.
+#[tokio::test]
+async fn a_trigger_answers_only_changes_made_while_it_was_on() {
+    use a206_core::triggers::{TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    let shown = setup.open_ticket(TicketPriority::Normal).await;
+    let comment = || async {
+        let commented = send(
+            &setup.gateway,
+            Command::ChangeTicket {
+                id: shown.ticket.id,
+                expected_revision: None,
+                change: TicketChange::Comment(nonce()),
+            },
+        )
+        .await;
+        assert!(matches!(commented, Reply::Ticket(_)));
+    };
+    // Only the user's Normal ticket: the triggers' own tickets are High.
+    let normal = TicketFilter {
+        priority: Some(TicketPriority::Normal),
+        ..TicketFilter::default()
+    };
+    let on_comment = || setup.on(&[TicketChangeKind::Commented], normal.clone(), true);
+    // Queued before it was added.
+    comment().await;
+    let added = setup.add(on_comment()).await;
+    // Queued while it was disabled.
+    let disabled = setup.add(on_comment()).await;
+    let off = send(
+        &setup.gateway,
+        Command::SetTriggerEnabled {
+            id: disabled.id,
+            enabled: false,
+        },
+    )
+    .await;
+    assert!(matches!(off, Reply::Trigger(_)));
+    comment().await;
+    let on = send(
+        &setup.gateway,
+        Command::SetTriggerEnabled {
+            id: disabled.id,
+            enabled: true,
+        },
+    )
+    .await;
+    assert!(matches!(on, Reply::Trigger(_)));
+    setup.settle(4);
+    let last = |id| {
+        let setup = &setup;
+        async move {
+            setup
+                .triggers()
+                .await
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap()
+                .last
+        }
+    };
+    assert_eq!(last(disabled.id).await, None);
+    // The added trigger answers the second comment only.
+    let Reply::TriggerFirings(firings) =
+        send(&setup.gateway, Command::TriggerFirings { id: added.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    // Both answer what comes after.
+    comment().await;
+    setup.settle(4);
+    assert!(last(disabled.id).await.is_some());
+}
+
+/// A ticket-event trigger's brief leaves room for the change it reports, so
+/// a brief at its limit still opens a ticket.
+#[tokio::test]
+async fn a_ticket_event_brief_at_its_limit_still_opens_a_ticket() {
+    use a206_core::triggers::{TicketChangeKind, TicketFilter};
+    let setup = setup().await;
+    let with_brief = |len: usize| {
+        let mut draft = setup.on(&[TicketChangeKind::Opened], TicketFilter::default(), false);
+        let TriggerAction::OpenTicket { template, .. } = &mut draft.action;
+        template.brief = "b".repeat(len);
+        draft
+    };
+    let refused = send(
+        &setup.gateway,
+        Command::AddTrigger {
+            draft: with_brief(a206_core::tickets::MAX_BRIEF),
+        },
+    )
+    .await;
+    assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
+    let added = setup
+        .add(with_brief(a206_core::tickets::MAX_BRIEF - 1024))
+        .await;
+    setup.open_ticket(TicketPriority::Normal).await;
+    setup.settle(4);
+    let fired = setup.triggers().await;
+    let fired = fired.iter().find(|t| t.id == added.id).unwrap();
+    assert!(
+        matches!(outcome(fired), FiringOutcome::Opened { .. }),
+        "{:?}",
+        fired.last
+    );
+}

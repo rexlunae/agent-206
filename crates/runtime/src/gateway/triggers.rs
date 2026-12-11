@@ -26,6 +26,12 @@ use a206_core::{
 };
 use std::path::Path;
 
+/// Room a ticket-event trigger's brief leaves for the change it reports,
+/// so the ticket it opens always fits [`a206_core::tickets::MAX_BRIEF`].
+const EVENT_ROOM: usize = 1024;
+/// The most a change's description takes, leaving room for its heading.
+const MAX_DESCRIPTION: usize = EVENT_ROOM - 64;
+
 const MAX_NAME: usize = 200;
 const MAX_AGENT_ID: usize = 64;
 /// Longest link target a ticket filter matches, as a ticket's links are.
@@ -43,8 +49,8 @@ struct Spark {
     text: Option<(&'static str, String)>,
     /// The ticket-event firings that led to this one (TRG-041).
     chain: Vec<Id>,
-    /// The queued ticket change it answers.
-    answers: Option<i64>,
+    /// The queued ticket change it answers, with its number.
+    answers: Option<(i64, QueuedChange)>,
 }
 impl Spark {
     fn by_hand(&self) -> bool {
@@ -242,7 +248,7 @@ impl Gateway {
                     due: None,
                     text: Some(("From a ticket change", describe(&change))),
                     chain: change.chain.clone(),
-                    answers: Some(n),
+                    answers: Some((n, change.clone())),
                 };
                 self.fire_trigger(trigger.id, now(), spark)?;
                 fired = true;
@@ -261,6 +267,14 @@ impl Gateway {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let mut trigger = found(&store, id)?;
+        // A ticket change is answered only by the trigger as it is now:
+        // still enabled, in the ticket's project, matching it, and enabled
+        // as it is since before the change was queued.
+        if let Some((n, change)) = &spark.answers
+            && (!fires_on(&trigger, change) || *n <= store.trigger_cutoff(id)?)
+        {
+            return Ok(trigger);
+        }
         let due = spark.due;
         if let Some(due) = due {
             // Fired already, or changed since it was found due.
@@ -340,7 +354,7 @@ impl Gateway {
             }
             TriggerSource::Clock { .. } => vec![],
         };
-        let answers = spark.answers.map(|n| (n, trigger.id));
+        let answers = spark.answers.as_ref().map(|(n, _)| (*n, trigger.id));
         let TriggerAction::OpenTicket { template, coalesce } = trigger.action.clone();
         // While the ticket it opened last is open, a coalescing trigger
         // comments on it; once it closed or is gone, it opens another.
@@ -435,7 +449,7 @@ fn finish(
     let fired = Fired {
         writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
         chain: vec![],
-        answers: spark.answers.map(|n| (n, trigger.id)),
+        answers: spark.answers.as_ref().map(|(n, _)| (*n, trigger.id)),
     };
     store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
     Ok(trigger)
@@ -473,14 +487,23 @@ fn describe(change: &QueuedChange) -> String {
         Actor::Agent(agent) => format!("agent {agent}"),
         Actor::Gateway => "the gateway".to_owned(),
     };
-    format!(
+    let mut text = format!(
         "Ticket {} ({}), \"{}\", {}, by {by}. Its status is now {}.",
         change.ticket.key,
         change.ticket.id,
         change.ticket.title,
         what.join(", "),
         change.ticket.status.label(),
-    )
+    );
+    if text.len() > MAX_DESCRIPTION {
+        let mut end = MAX_DESCRIPTION - '…'.len_utf8();
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push('…');
+    }
+    text
 }
 
 /// Comment on `ticket`, the open ticket `trigger` opened last, and wake the
@@ -592,6 +615,13 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
             check(
                 !on.is_empty(),
                 GatewayError::Invalid("on: a ticket-event trigger names the changes it fires on"),
+            )?;
+            let TriggerAction::OpenTicket { template, .. } = &draft.action;
+            check(
+                template.brief.len() <= a206_core::tickets::MAX_BRIEF - EVENT_ROOM,
+                GatewayError::Invalid(
+                    "brief: a ticket-event trigger's brief is at most 15 KiB, leaving room for the change it reports",
+                ),
             )?;
             check(
                 filter
