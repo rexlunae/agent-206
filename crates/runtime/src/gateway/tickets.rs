@@ -12,6 +12,7 @@ use crate::{
     provider::now,
     store::{Store, StoredTicket, TicketWrite},
 };
+use a206_core::tickets::Verdict;
 use a206_core::{
     Id,
     tickets::{
@@ -181,14 +182,21 @@ impl Gateway {
     }
 
     pub(super) fn open_ticket(&self, draft: TicketDraft) -> Result<TicketView> {
-        self.open_ticket_as(&Changer::User, draft)
+        self.open_ticket_as(&Changer::User, draft, None)
     }
 
     /// Open a ticket as `by`. An agent opens one only in the project of
     /// the conversation it works in, for an owner its routes allow
     /// (AGT-050), within the open tickets it may have opened and those
     /// its run may open (TKT-061); it is the ticket's requester.
-    pub(super) fn open_ticket_as(&self, by: &Changer, draft: TicketDraft) -> Result<TicketView> {
+    /// `asking` is the ticket the agent opening it works, told when this
+    /// one closes (TKT-054).
+    pub(super) fn open_ticket_as(
+        &self,
+        by: &Changer,
+        draft: TicketDraft,
+        asking: Option<Id>,
+    ) -> Result<TicketView> {
         validate_text("title", &draft.title, MAX_TITLE, true)?;
         validate_text("brief", &draft.brief, MAX_BRIEF, false)?;
         validate_links(&draft.links)?;
@@ -341,6 +349,7 @@ impl Gateway {
             number,
             new: true,
             closure: None,
+            asked_from: asking,
         };
         store.persist_tickets(std::slice::from_ref(&write))?;
         // Counted under the state lock it was checked under.
@@ -573,12 +582,30 @@ impl Gateway {
                         next.owner = to.clone();
                     }
                     hold(&mut next, to, Arrival::Assigned, None, at, &mut events);
-                    // The user answered by reassigning: it no longer waits on them.
-                    if next.waiting == Some(WaitingOn::User) {
+                    // The user answered by reassigning: it no longer waits on
+                    // them. A ticket in review goes back to work for its new
+                    // owner, its review set aside.
+                    if next.waiting == Some(WaitingOn::User) || next.status == TicketStatus::Review
+                    {
                         ready(&tickets, &mut next, at, &mut events);
                     }
                 }
                 TicketChange::Status(status) => {
+                    if agent.is_some()
+                        && status == StatusChange::Done
+                        && next.kind == TicketKind::Task
+                    {
+                        // Work its owner's definition sends for review is
+                        // not closed by an agent's own say-so (TKT-051),
+                        // whether or not a listed reviewer can take it now:
+                        // submitted, it goes to the requester or the user.
+                        check(
+                            !lists_reviewers(&agents, &next.owner)?,
+                            GatewayError::Denied(
+                                "the ticket's owner has reviewers: send it for review with ticket_submit",
+                            ),
+                        )?;
+                    }
                     move_status(&tickets, &mut next, status, at, &mut events)?
                 }
                 TicketChange::HandOff { to, note } => {
@@ -641,6 +668,68 @@ impl Gateway {
                         // from Ready (TKT-050).
                         if next.status == TicketStatus::Active {
                             ready(&tickets, &mut next, at, &mut events);
+                        }
+                    }
+                }
+                TicketChange::Submit => {
+                    open(&next)?;
+                    check(
+                        matches!(next.status, TicketStatus::Ready | TicketStatus::Active)
+                            && next.assignee == next.owner,
+                        GatewayError::Conflict(
+                            "only a Ready or Active ticket its owner holds is sent for review",
+                        ),
+                    )?;
+                    let reviewer = reviewer_for(&store, &agents, &next)?;
+                    set_status(&mut next, TicketStatus::Review, None, None, at, &mut events);
+                    hold(
+                        &mut next,
+                        reviewer,
+                        Arrival::SentForReview,
+                        None,
+                        at,
+                        &mut events,
+                    );
+                }
+                TicketChange::Review(verdict) => {
+                    check(
+                        next.status == TicketStatus::Review,
+                        GatewayError::Conflict("only a ticket in review is reviewed"),
+                    )?;
+                    match verdict {
+                        Verdict::Approve => {
+                            move_status(&tickets, &mut next, StatusChange::Done, at, &mut events)?
+                        }
+                        Verdict::RequestChanges(comment) => {
+                            validate_text("comment", &comment, MAX_COMMENT, true)?;
+                            events.push(TicketEvent::Comment(comment));
+                            let earlier = recent_handoffs(&store, id, &by, &events)?;
+                            if earlier.len() >= MAX_HANDOFFS {
+                                let owner = next.owner.clone();
+                                let note = loop_note(&next.assignee, &owner, &earlier);
+                                set_status(
+                                    &mut next,
+                                    TicketStatus::Waiting,
+                                    Some(WaitingOn::User),
+                                    None,
+                                    at,
+                                    &mut events,
+                                );
+                                hold(
+                                    &mut next,
+                                    Party::User,
+                                    Arrival::AskedUser,
+                                    Some(note),
+                                    at,
+                                    &mut events,
+                                );
+                            } else {
+                                // Back to its owner, who works it again
+                                // from Ready in its own conversation.
+                                let owner = next.owner.clone();
+                                hold(&mut next, owner, Arrival::Returned, None, at, &mut events);
+                                ready(&tickets, &mut next, at, &mut events);
+                            }
                         }
                     }
                 }
@@ -740,6 +829,7 @@ impl Gateway {
             number,
             new: false,
             closure,
+            asked_from: None,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
         // to Ready when it closes, and Ready tickets that depend on it wait
@@ -787,6 +877,18 @@ impl Gateway {
                 }
                 let held = stored(&store, t.id)?.ticket;
                 wakes.extend(super::ticket_work::wake_with(&held, &by, vec![line]));
+            }
+            // The agent that asked for it is told on the ticket it asked
+            // from, unless it already heard as its parent or dependent
+            // (TKT-054).
+            if let Requester::Agent(requester) = &next.requester
+                && let Some(asking) = store.ticket_asking(next.id)?
+                && asking.assignee == Party::Agent(requester.clone())
+                && next.parent != Some(asking.id)
+                && !asking.depends_on.contains(&next.id)
+            {
+                let line = format!("ticket {}, which you asked for, {closed}", next.key);
+                wakes.extend(super::ticket_work::wake_with(&asking, &by, vec![line]));
             }
         }
         store.persist_tickets_waking(&writes, &wakes)?;
@@ -945,6 +1047,68 @@ fn check_party(store: &Store, agents: &std::path::Path, project: Id, party: &Par
         )?;
     }
     Ok(())
+}
+
+/// Who reviews `ticket` (TKT-051): the first of its owner's reviewers who
+/// is staffed on the project and enabled, else its requester if that is
+/// another such agent, else the user.
+fn reviewer_for(store: &Store, agents: &std::path::Path, ticket: &Ticket) -> Result<Party> {
+    if let Some(reviewer) = owner_reviewer(store, agents, ticket)? {
+        return Ok(Party::Agent(reviewer));
+    }
+    match &ticket.requester {
+        Requester::Agent(requester) if reviews(store, agents, ticket, requester)? => {
+            Ok(Party::Agent(requester.clone()))
+        }
+        _ => Ok(Party::User),
+    }
+}
+
+/// Whether `owner`'s definition lists any reviewer. One deleted since
+/// lists none.
+fn lists_reviewers(agents: &std::path::Path, owner: &Party) -> Result<bool> {
+    let Party::Agent(owner) = owner else {
+        return Ok(false);
+    };
+    match crate::agents::find(agents, owner) {
+        Ok(found) => Ok(!found.definition.reviewers.is_empty()),
+        Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The first reviewer listed by the owner's definition that can review
+/// the ticket now, if any.
+fn owner_reviewer(
+    store: &Store,
+    agents: &std::path::Path,
+    ticket: &Ticket,
+) -> Result<Option<String>> {
+    let Party::Agent(owner) = &ticket.owner else {
+        return Ok(None);
+    };
+    for reviewer in &crate::agents::find(agents, owner)?.definition.reviewers {
+        if reviews(store, agents, ticket, reviewer)? {
+            return Ok(Some(reviewer.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `agent` can review the ticket: not its owner, staffed on its
+/// project and enabled.
+fn reviews(store: &Store, agents: &std::path::Path, ticket: &Ticket, agent: &str) -> Result<bool> {
+    if Party::Agent(agent.to_owned()) == ticket.owner || !staffed(store, ticket.project, agent) {
+        return Ok(false);
+    }
+    match crate::agents::find(agents, agent) {
+        // One whose function starts no conversation (Operate, Manage)
+        // would hold the review with no run to do it.
+        Ok(found) => Ok(!found.definition.disabled && found.definition.function.mode().is_some()),
+        // Listed but deleted since: it reviews nothing.
+        Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Whether `agent` may make `to` a ticket's owner: an agent in its
@@ -1224,8 +1388,10 @@ fn move_status(
     match change {
         StatusChange::Backlog => {
             check(
-                matches!(from, Ready | Waiting),
-                GatewayError::Conflict("only a Ready or Waiting ticket moves to the Backlog"),
+                matches!(from, Ready | Waiting | Review),
+                GatewayError::Conflict(
+                    "only a Ready, Waiting or Review ticket moves to the Backlog",
+                ),
             )?;
             resume_owner(next, at, events);
             set_status(next, Backlog, None, None, at, events);
@@ -1243,9 +1409,13 @@ fn move_status(
         }
         StatusChange::Wait(on) => {
             check(
-                matches!(from, Ready | Active),
-                GatewayError::Conflict("only a Ready or Active ticket can wait"),
+                matches!(from, Ready | Active | Review),
+                GatewayError::Conflict("only a Ready, Active or Review ticket can wait"),
             )?;
+            // Its review is set aside: the work is its owner's again.
+            if from == Review {
+                resume_owner(next, at, events);
+            }
             match &on {
                 WaitingOn::User => {}
                 WaitingOn::Outside(reason) => validate_text("reason", reason, MAX_REASON, true)?,
@@ -1404,6 +1574,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             number: stored.number,
             new: false,
             closure: None,
+            asked_from: None,
         });
     }
     Ok(writes)

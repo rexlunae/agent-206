@@ -151,6 +151,7 @@ impl TicketDesk {
                 links: ticket.links,
                 backlog: false,
             },
+            current,
         )?;
         // Its owner may start it now.
         self.base.tickets_changed();
@@ -539,6 +540,20 @@ fn actor(by: &Actor) -> String {
     }
 }
 
+/// `text` without hidden text and with any credential redacted, and how
+/// much hidden text there was. Credentials are looked for both before and
+/// after hidden text goes: a tag character inside one hides it until it
+/// is removed, and one beside it may be all that set it apart from the
+/// text before it.
+pub(super) fn scrub(text: &str) -> (String, u64) {
+    let text = a206_leak_scan::redact(text).map_or_else(|| text.to_owned(), |r| r.text);
+    let (text, hidden) = a206_injection_scan::remove_hidden(text);
+    (
+        a206_leak_scan::redact(&text).map_or(text, |r| r.text),
+        hidden,
+    )
+}
+
 /// `text` with hidden characters and credentials removed. Each piece of
 /// a read is cleaned on its own before the read is put together, so a
 /// credential the scanner reads to the end of its input (a private key
@@ -550,8 +565,7 @@ fn actor(by: &Actor) -> String {
 /// its start: the run removes it again and counts it, so the model is
 /// still told the result holds text addressed to it, once per such piece.
 pub(super) fn clean(text: &str) -> String {
-    let (text, hidden) = a206_injection_scan::remove_hidden(text.to_owned());
-    let text = a206_leak_scan::redact(&text).map_or(text, |r| r.text);
+    let (text, hidden) = scrub(text);
     if hidden == 0 {
         return text;
     }
@@ -760,6 +774,14 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
             owner || requester,
             "only the ticket's owner or requester cancels it",
         ),
+        TicketChange::Submit => (
+            owner && assignee && ticket.status == TicketStatus::Active,
+            "only the ticket's owner, while it works the ticket, sends it for review",
+        ),
+        TicketChange::Review(_) => (
+            assignee && ticket.status == TicketStatus::Review,
+            "only the ticket's reviewer, while it is in review, reviews it",
+        ),
         TicketChange::HandOff { .. } => (
             owner
                 && assignee
@@ -862,6 +884,14 @@ mod tests {
         assert!(agent_may(&active, "lead", &handoff).is_err());
         assert!(agent_may(&review, "coder", &handoff).is_err());
         assert!(agent_may(&review, "reviewer", &handoff).is_err());
+        // The owner working it sends it for review; its reviewer decides.
+        let verdict = TicketChange::Review(a206_core::tickets::Verdict::Approve);
+        assert!(agent_may(&active, "coder", &TicketChange::Submit).is_ok());
+        assert!(agent_may(&active, "lead", &TicketChange::Submit).is_err());
+        assert!(agent_may(&review, "coder", &TicketChange::Submit).is_err());
+        assert!(agent_may(&review, "reviewer", &verdict).is_ok());
+        assert!(agent_may(&review, "coder", &verdict).is_err());
+        assert!(agent_may(&active, "coder", &verdict).is_err());
         // The user's own moves are never an agent's.
         for change in [
             TicketChange::Status(StatusChange::Reopen),

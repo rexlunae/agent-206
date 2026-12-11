@@ -917,7 +917,15 @@ impl Gateway {
     /// the message that started it.
     fn end_run(&self, id: Id) -> Result<()> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
-        self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        let origin = self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+        // A run that moved its ticket and went on is no longer stopped by
+        // a later move once it has ended: forget it.
+        if let Some(origin) = origin {
+            self.moved_by_run
+                .lock()
+                .map_err(poisoned("ticket runs"))?
+                .retain(|_, run| run.conversation != id || run.origin != origin);
+        }
         Ok(())
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
@@ -2290,14 +2298,17 @@ impl Gateway {
                 GatewayError::HistoryFull,
             )?;
             // A ticket's brief is admitted only while the ticket is still
-            // Active for its agent in this conversation, checked under the
-            // lock a move away from Active is written under.
+            // Active, or in review, for its agent in this conversation,
+            // checked under the lock a move away is written under.
             if let Some(turn) = &ticket {
                 let agent = turn.agent;
                 let current = tickets::stored(&store, turn.ticket)?.ticket;
                 check(
-                    current.status == a206_core::tickets::TicketStatus::Active
-                        && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
+                    matches!(
+                        current.status,
+                        a206_core::tickets::TicketStatus::Active
+                            | a206_core::tickets::TicketStatus::Review
+                    ) && current.assignee == a206_core::tickets::Party::Agent(agent.to_owned())
                         && current.conversations.get(agent) == Some(&id),
                     GatewayError::TicketMoved("the ticket moved before its run began"),
                 )?;

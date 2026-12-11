@@ -19,7 +19,9 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ticket_wakes(n INTEGER PRIMARY KEY, ticket TEXT NOT NULL, payload BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);
     CREATE TABLE IF NOT EXISTS ticket_requesters(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);";
+    CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);
+    CREATE TABLE IF NOT EXISTS ticket_reviews(ticket TEXT PRIMARY KEY, sent INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_asking(ticket TEXT PRIMARY KEY, asking TEXT NOT NULL);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -40,6 +42,9 @@ pub struct TicketWrite {
     /// It is recorded in the same transaction, unconfirmed; writing the
     /// ticket open ends any closure it had.
     pub closure: Option<Id>,
+    /// For a new ticket an agent opened while working another: that
+    /// ticket, which is woken when this one closes (TKT-054).
+    pub asked_from: Option<Id>,
 }
 
 /// News for the agent working a ticket, about something someone else did,
@@ -62,6 +67,9 @@ pub struct Batch<'a> {
     pub writes: &'a [TicketWrite],
     pub queue: &'a [Wake],
     pub sent: &'a [i64],
+    /// Reviews started: each ticket, with the history entry that sent it
+    /// for the review its reviewer's run now works.
+    pub reviews: &'a [(Id, u64)],
 }
 
 /// How an owner or assignee is indexed.
@@ -181,6 +189,16 @@ impl Store {
     }
 
     /// A ticket's children.
+    /// The newest tickets, at most 64, an agent opened while working
+    /// `asking` (TKT-054).
+    pub fn tickets_asked_from(&self, asking: Id) -> Result<Vec<TicketSummary>> {
+        let mut stmt = self.db.prepare(
+            "SELECT t.summary FROM ticket_asking a JOIN tickets t ON t.id=a.ticket \
+             WHERE a.asking=?1 ORDER BY a.rowid DESC LIMIT 64",
+        )?;
+        summaries(&mut stmt, [asking.to_string()])
+    }
+
     pub fn ticket_children(&self, parent: Id) -> Result<Vec<TicketSummary>> {
         let mut stmt = self
             .db
@@ -231,27 +249,30 @@ impl Store {
         Ok(None)
     }
 
-    /// Open tickets that are Active and assigned to an agent.
-    pub fn active_agent_tickets(&self) -> Result<Vec<Id>> {
+    /// Open tickets that are `status` and assigned to an agent.
+    pub fn agent_tickets_in(&self, status: a206_core::tickets::TicketStatus) -> Result<Vec<Id>> {
         let mut stmt = self
             .db
             .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
         Ok(summaries(&mut stmt, [])?
             .into_iter()
-            .filter(|s| s.status == a206_core::tickets::TicketStatus::Active)
+            .filter(|s| s.status == status)
             .map(|s| s.id)
             .collect())
     }
 
-    /// The agents assigned an open ticket that is Ready (AGT-041).
+    /// The agents assigned an open ticket that is Ready (AGT-041), or that
+    /// they review (TKT-051).
     pub fn agents_holding_ready_tickets(&self) -> Result<Vec<String>> {
         let mut stmt = self
             .db
             .prepare("SELECT summary FROM tickets WHERE open=1 AND assignee LIKE 'agent:%'")?;
         let mut agents = std::collections::BTreeSet::new();
         for summary in summaries(&mut stmt, [])? {
-            if summary.status == a206_core::tickets::TicketStatus::Ready
-                && let Party::Agent(agent) = summary.assignee
+            if matches!(
+                summary.status,
+                a206_core::tickets::TicketStatus::Ready | a206_core::tickets::TicketStatus::Review
+            ) && let Party::Agent(agent) = summary.assignee
             {
                 agents.insert(agent);
             }
@@ -281,6 +302,20 @@ impl Store {
             [agent],
             |row| row.get(0),
         )?)
+    }
+
+    /// The ticket whose work asked for `ticket`, if an agent opened it
+    /// while working one (TKT-054).
+    pub fn ticket_asking(&self, ticket: Id) -> Result<Option<Ticket>> {
+        let payload: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT t.payload FROM ticket_asking a JOIN tickets t ON t.id=a.asking WHERE a.ticket=?1",
+                [ticket.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.map(|p| rmp_serde::from_slice(&p)).transpose()?)
     }
 
     pub fn open_ticket_count(&self, project: Id) -> Result<usize> {
@@ -378,7 +413,7 @@ impl Store {
             &Batch {
                 writes,
                 queue,
-                sent: &[],
+                ..Batch::default()
             },
         )
     }
@@ -394,6 +429,44 @@ impl Store {
                 ..Batch::default()
             },
         )
+    }
+
+    /// [`Store::persist_tickets_publishing`] for a review starting: `write`
+    /// records the reviewer's conversation, and the review is noted as
+    /// started for the history entry `sent` that asked for it.
+    pub fn persist_review_start(
+        &mut self,
+        first: Vec<EventKind>,
+        write: TicketWrite,
+        sent: u64,
+    ) -> Result<()> {
+        let mut kinds = first;
+        kinds.push(EventKind::ProjectChanged {
+            id: write.ticket.project,
+        });
+        let review = [(write.ticket.id, sent)];
+        self.persist_with(
+            kinds,
+            None,
+            &Batch {
+                writes: std::slice::from_ref(&write),
+                reviews: &review,
+                ..Batch::default()
+            },
+        )
+    }
+
+    /// The history entry that sent `ticket` for the review a run was last
+    /// started for.
+    pub fn review_started(&self, ticket: Id) -> Result<Option<u64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT sent FROM ticket_reviews WHERE ticket=?1",
+                [ticket.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The tickets with news queued, read from the oldest news of each.
@@ -455,6 +528,12 @@ impl Store {
 }
 
 pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
+    for (ticket, sent) in batch.reviews {
+        tx.execute(
+            "INSERT INTO ticket_reviews(ticket, sent) VALUES(?1, ?2) ON CONFLICT(ticket) DO UPDATE SET sent=excluded.sent",
+            params![ticket.to_string(), sent],
+        )?;
+    }
     for write in batch.writes {
         let ticket = &write.ticket;
         let id = ticket.id.to_string();
@@ -488,6 +567,14 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
             tx.execute(
                 "INSERT INTO ticket_requesters(ticket, agent) VALUES(?1, ?2)",
                 params![id, agent],
+            )?;
+        }
+        if write.new
+            && let Some(asking) = write.asked_from
+        {
+            tx.execute(
+                "INSERT INTO ticket_asking(ticket, asking) VALUES(?1, ?2)",
+                params![id, asking.to_string()],
             )?;
         }
         match write.closure {
@@ -587,6 +674,7 @@ mod tests {
             new: true,
             entries: vec![],
             closure: None,
+            asked_from: None,
         };
         store
             .persist_tickets(&[write(&held, 1), write(&handed_on, 2)])
@@ -625,6 +713,7 @@ mod tests {
         let mut closed = open.clone();
         closed.status = TicketStatus::Cancelled;
         let write = |ticket: &Ticket, new, closure| TicketWrite {
+            asked_from: None,
             ticket: ticket.clone(),
             number: 1,
             new,

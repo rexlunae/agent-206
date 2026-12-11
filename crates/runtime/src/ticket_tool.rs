@@ -1,7 +1,7 @@
 //! Ticket tools for agents (docs/spec/tickets.md, "Agent tools"):
 //! `ticket_list`, `ticket_get`, `ticket_create`, `ticket_comment`,
-//! `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff` and
-//! `ticket_close`. An agent opens tickets for, and hands them to, only the
+//! `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff`,
+//! `ticket_submit`, `ticket_review` and `ticket_close`. An agent opens tickets for, and hands them to, only the
 //! agents its definition routes work to, the ticket's requester and the
 //! user (AGT-050).
 //!
@@ -22,7 +22,7 @@ use a206_core::{
     ErrorKind, ErrorReport, Id, ToolPermission,
     tickets::{
         Link, MAX_PAGE, Party, StatusChange, TicketChange, TicketPriority, TicketStatus,
-        TicketView, WaitingOn,
+        TicketView, Verdict, WaitingOn,
     },
 };
 use futures_util::future::BoxFuture;
@@ -38,6 +38,8 @@ pub const WAIT: &str = "ticket_wait";
 pub const CLOSE: &str = "ticket_close";
 pub const CREATE: &str = "ticket_create";
 pub const HANDOFF: &str = "ticket_handoff";
+pub const SUBMIT: &str = "ticket_submit";
+pub const REVIEW: &str = "ticket_review";
 /// Tickets a list returns when the call names no limit.
 const DEFAULT_PAGE: u32 = 20;
 
@@ -251,8 +253,36 @@ impl TicketHost {
                 }),
             ),
             spec(
+                SUBMIT,
+                "Send the ticket you are working on for review, once its work is done and its criteria checked: it goes to your first reviewer staffed on the project, else to whoever requested it, else to the user, and comes back to you if they ask for changes.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ticket": ticket,
+                        "revision": revision
+                    },
+                    "required": ["ticket", "revision"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
+                REVIEW,
+                "Decide on a ticket you are reviewing: `approve` closes it as Done (every acceptance criterion needs its evidence), `request_changes` returns it to its owner with your comment.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ticket": ticket,
+                        "revision": revision,
+                        "verdict": {"enum": ["approve", "request_changes"]},
+                        "comment": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_COMMENT, "description": "For `request_changes`: what to change and why."}
+                    },
+                    "required": ["ticket", "revision", "verdict"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
                 CLOSE,
-                "Close a ticket: `done` once every acceptance criterion is checked (only its owner: a task while working it, a goal whenever it is open), or `cancelled` with a reason (its owner or requester).",
+                "Close a ticket: `done` once every acceptance criterion is checked (only its owner: a task while working it, unless your definition lists a reviewer, then use ticket_submit; a goal whenever it is open), or `cancelled` with a reason (its owner or requester).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -304,6 +334,8 @@ impl TicketHost {
                 "links",
             ],
             HANDOFF => &["ticket", "revision", "to", "note"],
+            SUBMIT => &["ticket", "revision"],
+            REVIEW => &["ticket", "revision", "verdict", "comment"],
             other => return Err(fail(TicketToolError::UnknownTool(other.to_owned()))),
         };
         let agent = scope
@@ -382,6 +414,41 @@ impl TicketHost {
                 let ticket = desk_ticket(args, agent)?;
                 let view = desk
                     .create(at, agent, scope.ticket, ticket)
+                    .map_err(report)?;
+                Ok(changed(&view))
+            }
+            SUBMIT | REVIEW => {
+                let change = if request.name == SUBMIT {
+                    TicketChange::Submit
+                } else {
+                    TicketChange::Review(match text(args, "verdict")? {
+                        "approve" => Verdict::Approve,
+                        "request_changes" => Verdict::RequestChanges(
+                            args.get("comment")
+                                .filter(|v| !v.is_null())
+                                .ok_or_else(|| {
+                                    fail(TicketToolError::Needs(
+                                        "verdict: request_changes",
+                                        "comment",
+                                    ))
+                                })?
+                                .as_str()
+                                .ok_or_else(|| fail(TicketToolError::Type("comment")))?
+                                .to_owned(),
+                        ),
+                        _ => return Err(fail(TicketToolError::Type("verdict"))),
+                    })
+                };
+                let view = desk
+                    .change(
+                        at,
+                        agent,
+                        text(args, "ticket")?,
+                        Some(revision(args)?),
+                        vec![change],
+                        None,
+                    )
+                    .await
                     .map_err(report)?;
                 Ok(changed(&view))
             }
@@ -912,7 +979,7 @@ mod tests {
         scope.agent = Some("coder".into());
         assert!(TicketHost::offered(&scope));
         let specs = TicketHost::specs();
-        assert_eq!(specs.len(), 9);
+        assert_eq!(specs.len(), 11);
         for spec in specs {
             assert!(spec.capabilities.is_empty(), "{}", spec.name);
             assert_eq!(spec.whole_output, spec.name != LIST && spec.name != GET);
