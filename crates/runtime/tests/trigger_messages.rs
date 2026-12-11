@@ -730,3 +730,63 @@ async fn an_agent_holds_a_bounded_number_and_removes_only_its_own() {
             .is_err()
     );
 }
+
+/// TRG-061: an agent with triggers targeting it cannot be deleted, so a
+/// later agent with its ID never inherits them, as their target or as the
+/// agent that may remove them.
+#[tokio::test]
+async fn an_agent_with_triggers_cannot_be_deleted() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    let added = desk
+        .gateway
+        .trigger_desk()
+        .add(
+            desk.conversation,
+            &desk.agent,
+            nonce(),
+            hourly(),
+            AgentAction::Message(nonce()),
+        )
+        .unwrap();
+    let staffing = desk
+        .gateway
+        .snapshot()
+        .unwrap()
+        .staffing
+        .into_iter()
+        .find(|s| s.agent == desk.agent)
+        .unwrap();
+    let removed = request(
+        &desk.gateway,
+        Command::RemoveStaffing { expected: staffing },
+    )
+    .await;
+    assert_eq!(removed, Reply::Ok);
+    let delete = || async {
+        let Reply::Agent(agent) = request(
+            &desk.gateway,
+            Command::Agent {
+                id: desk.agent.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("agent unavailable");
+        };
+        request(
+            &desk.gateway,
+            Command::DeleteAgent {
+                id: desk.agent.clone(),
+                expected_digest: agent.digest,
+            },
+        )
+        .await
+    };
+    assert_eq!(kind(delete().await), Some(ErrorKind::Conflict));
+    let removed = request(&desk.gateway, Command::RemoveTrigger { id: added.id }).await;
+    assert_eq!(removed, Reply::Ok);
+    assert_eq!(delete().await, Reply::Ok);
+}

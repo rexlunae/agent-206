@@ -485,6 +485,15 @@ impl Gateway {
                 "close or cancel the open tickets the agent opened before deleting it",
             ),
         )?;
+        // A trigger targeting it, or added by it, would pass to a later agent
+        // with its id: fire for it, or be its to remove (TRG-061).
+        check(
+            !store.triggers(None)?.iter().any(|trigger| {
+                trigger.agent == id
+                    || trigger.author == a206_core::triggers::TriggerAuthor::Agent(id.clone())
+            }),
+            GatewayError::Conflict("remove the triggers that target the agent before deleting it"),
+        )?;
         // Checked before anything changes, so a stale digest marks nothing.
         // The file's identity, not a successful parse: an unusable agent
         // file can still be deleted.

@@ -93,8 +93,10 @@ impl TriggerHost {
             capabilities: BTreeSet::new(),
             permission,
             // A listing is one JSON value bounded below the output cap, and
-            // useless cut; a change's short answer is useful only whole.
-            whole_output: true,
+            // useless cut. Adding and removing commit before they return, so
+            // their small results are never turned into a failure for lack
+            // of room.
+            whole_output: name == LIST,
             side_effects: name != LIST,
             waits_for_user: false,
         };

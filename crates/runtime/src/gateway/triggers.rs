@@ -117,6 +117,17 @@ impl Gateway {
         draft: TriggerDraft,
         author: TriggerAuthor,
     ) -> Result<Trigger> {
+        self.add_trigger_from(draft, author, None)
+    }
+
+    /// [`Self::add_trigger`]; for an agent's own add, `caller` is the
+    /// conversation it calls from, checked under the same lock as the save.
+    fn add_trigger_from(
+        &self,
+        draft: TriggerDraft,
+        author: TriggerAuthor,
+        caller: Option<Id>,
+    ) -> Result<Trigger> {
         let created = now();
         let draft = checked(draft, created)?;
         let next = first_due(&draft.source, created)?;
@@ -128,7 +139,10 @@ impl Gateway {
             GatewayError::Conflict("a gateway keeps at most 256 triggers; remove one first"),
         )?;
         if let TriggerAuthor::Agent(by) = &author {
-            agent_may_add(&store, by, &draft, &author)?;
+            let conversation = caller.ok_or(GatewayError::Denied(
+                "an agent adds triggers only from its own conversation",
+            ))?;
+            agent_may_add(&store, &agents, by, conversation, &draft, &author)?;
         }
         let trigger = Trigger {
             id: Id::new_v4(),
@@ -1054,13 +1068,21 @@ fn page_of(all: Vec<Trigger>, after: Option<TriggerCursor>, budget: usize) -> Tr
 /// lock, so two adds never both take the last place.
 fn agent_may_add(
     store: &Store,
+    agents: &Path,
     agent: &str,
+    conversation: Id,
     draft: &TriggerDraft,
     author: &TriggerAuthor,
 ) -> Result<()> {
     check(
         draft.agent == agent,
         GatewayError::Denied("an agent adds triggers only for itself"),
+    )?;
+    // Still the agent's conversation, enabled and staffed, as it is now.
+    let (project, holder) = super::ticket_desk::caller(store, agents, agent, conversation)?;
+    check(
+        draft.project == project,
+        GatewayError::Denied("an agent adds triggers only in its conversation's project"),
     )?;
     check(
         matches!(
@@ -1069,10 +1091,19 @@ fn agent_may_add(
         ),
         GatewayError::Denied("an agent's triggers fire on a clock or a ticket change only"),
     )?;
-    if let TriggerAction::SendMessage { deliver_to, .. } = &draft.action {
+    if let TriggerAction::SendMessage {
+        deliver_to,
+        conversation,
+        ..
+    } = &draft.action
+    {
         check(
             deliver_to.is_none(),
             GatewayError::Denied("only the user gives a trigger a messenger destination"),
+        )?;
+        check(
+            *conversation == holder,
+            GatewayError::Denied("an agent's trigger sends only into the conversation it holds"),
         )?;
     }
     let held = store
@@ -1169,17 +1200,20 @@ impl TriggerDesk {
             source,
             action,
         };
-        self.base
-            .add_trigger(draft, TriggerAuthor::Agent(agent.to_owned()))
+        self.base.add_trigger_from(
+            draft,
+            TriggerAuthor::Agent(agent.to_owned()),
+            Some(conversation),
+        )
     }
 
     /// The triggers of the caller's project that target it, whoever added
     /// them, in listing order.
     pub fn list(&self, conversation: Id, agent: &str) -> Result<Vec<Trigger>> {
-        let (project, _) = self.caller(conversation, agent)?;
-        Ok(self
-            .base
-            .lock()?
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.base.lock()?;
+        let (project, _) = super::ticket_desk::caller(&store, &agents, agent, conversation)?;
+        Ok(store
             .triggers(Some(project))?
             .into_iter()
             .filter(|trigger| trigger.agent == agent)
@@ -1188,8 +1222,10 @@ impl TriggerDesk {
 
     /// Remove a trigger the caller added in its project; the user's stay.
     pub fn remove(&self, conversation: Id, agent: &str, id: Id) -> Result<()> {
-        let (project, _) = self.caller(conversation, agent)?;
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.base.lock()?;
+        // Checked under the same lock as the removal.
+        let (project, _) = super::ticket_desk::caller(&store, &agents, agent, conversation)?;
         let trigger = found(&store, id)?;
         check(
             trigger.project == project && trigger.agent == agent,
