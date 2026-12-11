@@ -486,3 +486,89 @@ async fn long_triggers_are_listed_in_pages_that_fit_a_reply() {
     assert_eq!(seen, sorted);
     assert_eq!(listed.len(), added.len());
 }
+
+/// TRG-041, TRG-081: of two firings for one idle conversation, the second
+/// is refused before it is sent, and leaves the first run's chain alone.
+#[tokio::test]
+async fn a_second_firing_for_a_claimed_conversation_is_refused() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let source = || TriggerSource::TicketEvent {
+        on: [TicketChangeKind::Commented].into(),
+        filter: TicketFilter::default(),
+    };
+    let mut ids = vec![];
+    for _ in 0..2 {
+        let Reply::Trigger(added) = desk.add(desk.draft(source(), &nonce())).await else {
+            panic!("trigger refused");
+        };
+        ids.push(added.id);
+    }
+    let draft = TicketDraft {
+        project: desk.project,
+        kind: TicketKind::Task,
+        title: nonce(),
+        brief: nonce(),
+        acceptance: vec![],
+        priority: TicketPriority::Normal,
+        owner: Party::Agent(desk.agent.clone()),
+        parent: None,
+        depends_on: BTreeSet::new(),
+        links: vec![],
+        backlog: true,
+    };
+    let Reply::Ticket(ticket) = request(&desk.gateway, Command::OpenTicket { draft }).await else {
+        panic!("no ticket");
+    };
+    let commented = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: ticket.ticket.id,
+            expected_revision: None,
+            change: TicketChange::Comment(nonce()),
+        },
+    )
+    .await;
+    assert!(matches!(commented, Reply::Ticket(_)), "{commented:?}");
+    // Both answer the comment in one pass, before either run starts.
+    assert!(desk.gateway.answer_ticket_changes().unwrap());
+    let mut running = None;
+    let mut refused = 0;
+    for id in &ids {
+        let last = desk.latest(*id).await.last.unwrap();
+        match last.outcome {
+            FiringOutcome::Running => running = Some((*id, last.id)),
+            FiringOutcome::Refused(report) => {
+                assert_eq!(report.kind, ErrorKind::Conflict);
+                refused += 1;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(refused, 1);
+    let (first, firing) = running.expect("neither firing went on");
+    // The run that went on comments on the ticket, carrying its chain.
+    let opened = next_request(&mut requests).await;
+    let comment = Call::new(
+        "ticket_comment",
+        serde_json::json!({"ticket": ticket.ticket.key, "text": nonce()}),
+    );
+    opened
+        .respond(calls_response(api, std::slice::from_ref(&comment), ""))
+        .await;
+    let opened = next_request(&mut requests).await;
+    opened.respond(text_response(api, &nonce())).await;
+    let ended = desk.ended(first).await;
+    assert_eq!(ended.last.unwrap().outcome, FiringOutcome::Complete);
+    // The other trigger may answer that comment; the first never does.
+    if desk.gateway.answer_ticket_changes().unwrap() {
+        let opened = next_request(&mut requests).await;
+        opened.respond(text_response(api, &nonce())).await;
+        let other = ids.iter().find(|id| **id != first).unwrap();
+        desk.ended(*other).await;
+    }
+    assert_eq!(desk.latest(first).await.last.unwrap().id, firing);
+}

@@ -55,9 +55,6 @@ struct Sending {
     firing: Id,
     conversation: Id,
     message: String,
-    /// The ticket-event firings behind it, ending with this one; empty for
-    /// a clock firing.
-    chain: Vec<Id>,
 }
 
 /// What fired a trigger.
@@ -406,6 +403,22 @@ impl Gateway {
                             )
                         });
                 let ready = ready.and(work.ok_or(GatewayError::Draining));
+                // Claimed with the chain under the store lock, before the
+                // send is spawned: of two firings for one idle conversation
+                // only the first goes on, and the chain stays its run's
+                // until that run ends (TRG-041, TRG-081).
+                let ready = ready.and_then(|work| {
+                    let mut chains = self
+                        .run_chains
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    check(
+                        !chains.contains_key(&conversation),
+                        GatewayError::Conflict("the trigger's conversation is already running"),
+                    )?;
+                    chains.insert(conversation, chain.clone());
+                    Ok(work)
+                });
                 let work = match ready {
                     Ok(work) => work,
                     Err(error) => {
@@ -425,7 +438,10 @@ impl Gateway {
                     chain: vec![],
                     answers,
                 };
-                store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+                if let Err(error) = store.persist_triggers(&fired, &[trigger.project], &[], &[]) {
+                    self.release_conversation(conversation);
+                    return Err(error.into());
+                }
                 drop(store);
                 let report = spark
                     .text
@@ -442,7 +458,6 @@ impl Gateway {
                         firing: firing.id,
                         conversation,
                         message,
-                        chain,
                     },
                     work,
                 )));
@@ -523,6 +538,16 @@ impl Gateway {
 }
 
 impl Gateway {
+    /// Free `conversation` for the next send-message firing, ending the
+    /// chain its triggered run's ticket changes carried. The map changes one
+    /// whole entry at a time, so a poisoned lock is used as is.
+    fn release_conversation(&self, conversation: Id) {
+        self.run_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conversation);
+    }
+
     /// Send a send-message firing's `message` into `conversation` as if the
     /// user typed it, record how its run ended, and post its reply to the
     /// trigger's messenger destination, if it has one (TRG-081, TRG-083).
@@ -532,7 +557,6 @@ impl Gateway {
             firing,
             conversation,
             message,
-            chain,
         } = sending;
         // A conversation's messages are only ever added to, so the message
         // is the first with its text from here on.
@@ -541,13 +565,6 @@ impl Gateway {
             .and_then(|store| Ok(store.thread(conversation)?.messages.len()))
             .unwrap_or(0);
         // The ticket changes the run makes carry this firing's chain on, so
-        // runs answering each other's changes still stop (TRG-041). The
-        // map is changed one whole entry at a time, so a panic elsewhere
-        // never leaves it half written: a poisoned lock is used as is.
-        self.run_chains
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(conversation, chain);
         let reply = self
             .request_admitted(
                 Request {
@@ -562,10 +579,7 @@ impl Gateway {
                 &work,
             )
             .await;
-        self.run_chains
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&conversation);
+        self.release_conversation(conversation);
         let (outcome, reply) = match reply.body {
             Reply::Thread(thread) => (
                 ran(&thread),
