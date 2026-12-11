@@ -1179,7 +1179,7 @@ impl Gateway {
             }
             .into());
         }
-        let (state, provider_sync) = if let Some(existing) = store
+        let (mut state, provider_sync) = if let Some(existing) = store
             .state
             .joshua_instances
             .iter_mut()
@@ -1209,8 +1209,10 @@ impl Gateway {
             store.state.joshua_instances.push(created.clone());
             (created, None)
         };
-        // Keep the linked auto-registered chat provider synchronized immediately
-        // when allowed edits (e.g. rotating an external engine's vault credential) are saved.
+        // Keep the linked chat provider synchronized immediately on save when
+        // already linked, or register it right away when `auto_register_provider`
+        // is enabled (e.g. for an external or newly configured engine).
+        let mut refresh_provider = None;
         if let Some(provider_id) = provider_sync
             && let Some(provider) = store
                 .state
@@ -1224,8 +1226,25 @@ impl Gateway {
             provider.credential = config.credential.clone();
             store.state.settings.revision += 1;
             store.persist(Some(EventKind::SettingsChanged))?;
+            refresh_provider = Some(provider_id);
         }
         store.persist(Some(EventKind::JoshuaChanged { id: config.id }))?;
+        drop(store);
+        if config.auto_register_provider
+            && refresh_provider.is_none()
+            && let Some(provider_id) = self.ensure_joshua_provider(config.id)?
+        {
+            state.provider_id = Some(provider_id);
+            refresh_provider = Some(provider_id);
+        }
+        if let Some(provider_id) = refresh_provider {
+            // Detached best-effort catalog refresh so saving an offline or
+            // not-yet-started Joshua instance returns immediately.
+            let gw = self.clone();
+            drop(tokio::spawn(async move {
+                gw.refresh_provider_catalog_best_effort(provider_id).await;
+            }));
+        }
         Ok(Reply::JoshuaInstance(Box::new(state)))
     }
 
@@ -5548,5 +5567,64 @@ mod tests {
             Some(&key_b),
             "should fall back past invalid default & T3 and select T1's most-recently-used model"
         );
+    }
+
+    #[tokio::test]
+    async fn save_joshua_instance_registers_provider_immediately_when_enabled() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        // Saving with auto_register_provider = false does not create a provider.
+        let id = Id::new_v4();
+        let mut cfg = JoshuaInstanceConfig {
+            id,
+            name: "Local Joshua".into(),
+            host: JoshuaHost::Local,
+            local_port: 18440,
+            models_dir: "~/models".into(),
+            options: Default::default(),
+            credential: Some("joshua-token".into()),
+            auto_register_provider: false,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance {
+                    config: cfg.clone(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        assert_eq!(saved.provider_id, None);
+        assert!(g.snapshot().unwrap().settings.providers.is_empty());
+
+        // Enabling auto_register_provider on save immediately creates the linked provider.
+        cfg.auto_register_provider = true;
+        let Reply::JoshuaInstance(updated) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let provider_id = updated
+            .provider_id
+            .expect("provider_id should be populated immediately on save");
+        let snap = g.snapshot().unwrap();
+        let provider = snap
+            .settings
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .expect("linked provider should exist in settings.providers");
+        assert_eq!(provider.label, "Local Joshua");
+        assert_eq!(provider.base_url, "http://127.0.0.1:18440/v1");
+        assert_eq!(provider.credential.as_deref(), Some("joshua-token"));
     }
 }
