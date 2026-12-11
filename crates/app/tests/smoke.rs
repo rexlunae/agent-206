@@ -92,7 +92,7 @@ fn result(reply: Value) -> Result<Value> {
 }
 
 /// The bundled WASM extension through the gateway and its worker process:
-/// denied until granted, then file tools, a panel and persisted panel state.
+/// granted by default, denied once revoked, then file tools, a panel and persisted panel state.
 fn refs(args: &[String]) -> Vec<&str> {
     args.iter().map(String::as_str).collect()
 }
@@ -120,6 +120,13 @@ async fn extension_smoke(app: &App) -> Result<()> {
         "--args",
         "path = \"notes.txt\"",
     ];
+    // A bundled extension starts with what it requests, so it reads at
+    // once; once the user takes the grant away it is denied.
+    ensure!(
+        app.cli(&read).await?.trim() == body,
+        "the bundled extension's default grant did not read"
+    );
+    app.cli(&["extension", "grant", id]).await?;
     let denied = capture(app.command(&read)).await?;
     ensure!(
         !denied.status.success(),
@@ -257,6 +264,8 @@ async fn extension_smoke(app: &App) -> Result<()> {
         "--args",
         "url = \"https://127.0.0.1/\"",
     ];
+    // Bundled, it starts with the network grant; the user takes it away.
+    app.cli(&["extension", "grant", "agent206.web"]).await?;
     let ungranted = capture(app.command(&fetch)).await?;
     ensure!(
         !ungranted.status.success()
