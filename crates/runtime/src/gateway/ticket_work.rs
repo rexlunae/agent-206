@@ -2412,4 +2412,68 @@ mod tests {
         assert!(wakes[0].1.text.contains(&trigger.name));
         assert!(!outcome_recorded(&store, ticket).unwrap());
     }
+
+    /// A trigger whose one time has passed can still be edited while its
+    /// schedule stays as it is; only a changed schedule must come due.
+    #[tokio::test]
+    async fn a_finished_triggers_passed_time_does_not_block_an_edit() {
+        use a206_core::{
+            schedule::Schedule,
+            triggers::{TicketTemplate, TriggerAction, TriggerDraft, TriggerSource},
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let draft = |at: u64| TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+        };
+        let added = gateway
+            .add_trigger(draft(now() + 3600), Default::default())
+            .unwrap();
+        // As if its time came and went: it fired and is done.
+        let passed = now() - 60;
+        let mut done = added.clone();
+        done.source = TriggerSource::Clock {
+            schedule: Schedule::At { at: passed },
+        };
+        done.enabled = false;
+        done.next = None;
+        gateway
+            .lock()
+            .unwrap()
+            .persist_triggers(
+                &[crate::store::TriggerWrite::Save(Box::new(done.clone()))],
+                &[project],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let edited = gateway
+            .edit_trigger(done.id, done.revision, draft(passed))
+            .unwrap();
+        assert_eq!(edited.next, None);
+        assert!(!edited.enabled);
+        // A changed time that has passed is refused.
+        assert!(
+            gateway
+                .edit_trigger(done.id, edited.revision, draft(passed - 60))
+                .is_err()
+        );
+    }
 }
