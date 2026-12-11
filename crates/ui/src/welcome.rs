@@ -213,16 +213,16 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
         footer: rsx! { Button { variant: if all_done { ButtonVariant::Primary } else { ButtonVariant::Ghost }, onclick: move |_| onclose.call(()), if all_done { "Done" } else { "Not now" } } },
         Stack {
         SetupFlow { steps, shown, onchoose: move |index| chosen.set(Some(index)), no_conversations,
-            onrecheck: move |()| profiles.reload(), onfollow: follow }
+            onrecheck: move |()| profiles.reload(), onfollow: follow, onclose }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
         } else if let Some(Ok(list)) = profile_result {
             ProfileProblems { problems: list.problems }
         }
-        // One place for the vault card whichever step is shown, so typing in it survives
-        // moving between steps; it opens itself on the vault's steps.
-        Disclosure { summary: rsx! { "Vault" }, hint: rsx! { "Create, unlock, enroll and pair" }, open: on_vault,
-            crate::pages::VaultControls {}
+        if !on_vault {
+            Disclosure { summary: rsx! { "Vault" }, hint: rsx! { "Create, unlock, enroll and pair" },
+                crate::pages::VaultControls { flows_in_dialog: true }
+            }
         }
         Disclosure { summary: rsx! { "When you're ready" }, hint: rsx! { "Projects, messengers and skills" },
             Stack {
@@ -266,8 +266,10 @@ fn SetupFlow(
     onrecheck: EventHandler<()>,
     /// Go to a page or settings section: setup closes first.
     onfollow: EventHandler<steps::Target>,
+    onclose: EventHandler<()>,
 ) -> Element {
     let state = use_context::<State>();
+    let navigator = use_navigator();
     let done = steps
         .iter()
         .filter(|step| step.progress == Progress::Done)
@@ -292,6 +294,9 @@ fn SetupFlow(
                         } }
                     }
                     p { "{step.detail}" }
+                    if VAULT_STEPS.contains(&step.title) {
+                        crate::pages::VaultControls { flows_in_dialog: true }
+                    }
                     Cluster {
                         if let Some(page) = step.page {
                             Button { variant: ButtonVariant::Primary, onclick: {
@@ -299,12 +304,13 @@ fn SetupFlow(
                                     move |_| onfollow.call(page.clone())
                                 }, "Open {page.label()}" }
                         }
-                        if VAULT_STEPS.contains(&step.title) {
-                            Text { tone: TextTone::Muted, "Use the vault controls below." }
-                        }
                         if step.title == steps::CONVERSATION && no_conversations {
                             Button { variant: ButtonVariant::Primary,
-                                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
+                                onclick: move |_| {
+                                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat });
+                                    onclose.call(());
+                                    navigator.push(Route::Workspace {});
+                                },
                                 "Start a conversation" }
                         }
                         if step.title == steps::PROFILES {
@@ -828,7 +834,7 @@ mod tests {
     fn Flow(shown: usize) -> Element {
         let snapshot = crate::empty_snapshot();
         let steps = steps(None, None, &snapshot, 0, None);
-        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {}, onfollow: |_| {} } }
+        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {}, onfollow: |_| {}, onclose: |_| {} } }
     }
 
     #[test]
@@ -852,7 +858,8 @@ mod tests {
         let vault = crate::route::tests::render_page(crate::empty_snapshot(), || {
             rsx! { Flow { shown: 1 } }
         });
-        assert!(vault.contains("Use the vault controls below."), "{vault}");
+        assert!(vault.contains(">Vault</h3>"), "{vault}");
+        assert!(!vault.contains("Use the vault controls below."), "{vault}");
         let last = crate::route::tests::render_page(crate::empty_snapshot(), || {
             rsx! { Flow { shown: 6 } }
         });

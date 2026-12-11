@@ -454,19 +454,6 @@ pub(crate) fn run(command: Command) {
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
 
-/// Whether this runtime shows a native system menu bar (desktop windows only;
-/// false on web, TUI and unit tests without a desktop window).
-pub(crate) fn has_system_menu() -> bool {
-    #[cfg(feature = "desktop")]
-    {
-        desktop::in_window()
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        false
-    }
-}
-
 /// Runs the menu bar's items where the app has system menus: in a desktop
 /// window, not in a browser, a terminal or a test.
 #[component]

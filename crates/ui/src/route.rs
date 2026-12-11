@@ -961,8 +961,8 @@ pub(crate) mod tests {
                 .next()
                 .unwrap();
             assert!(!sidebar.contains("href=\"/conversations/"), "{path}");
-            let expected_items =
-                Route::pages().count() + 1 + usize::from(!crate::menu::has_system_menu());
+            // Nav links + Settings button + Gateway status in NavFooter.
+            let expected_items = Route::pages().count() + 2;
             assert_eq!(
                 sidebar.matches("<li").count(),
                 expected_items,

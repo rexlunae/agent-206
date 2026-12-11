@@ -347,17 +347,22 @@ fn SetupForm(current: SetupStatus) -> Element {
             at.set(part);
         }
     });
+    let pinned_endpoint = match (current.pinned, current.active.clone()) {
+        (true, Some(GatewayTarget::Ssh { endpoint })) => Some(endpoint),
+        _ => None,
+    };
+    let saved_problem = problem();
     rsx! { PageFrame { icon: IconName::Terminal, title: "Choose your gateway", description: "The gateway runs your agents and holds their policy. Pick where it lives before this client connects to anything.",
-        if let (true, Some(GatewayTarget::Ssh { endpoint })) = (current.pinned, current.active.clone()) {
-            Alert { title: rsx! { "Started with --remote" }, "This session uses {endpoint}. Saving here replaces it and sets the default for later sessions." }
-        }
-        if cfg!(target_arch = "wasm32") {
-            Alert { title: rsx! { "Set up through the web server" }, "The Agent 206 web server makes the SSH connection, with its own OpenSSH keys and known hosts. This browser never receives a key." }
-        }
-        if let Some(report) = problem() {
-            ErrorNotice { report, title: "The saved gateway could not be used".to_string() }
-        }
         if !dialog() {
+            if let Some(endpoint) = pinned_endpoint.clone() {
+                Alert { title: rsx! { "Started with --remote" }, "This session uses {endpoint}. Saving here replaces it and sets the default for later sessions." }
+            }
+            if cfg!(target_arch = "wasm32") {
+                Alert { title: rsx! { "Set up through the web server" }, "The Agent 206 web server makes the SSH connection, with its own OpenSSH keys and known hosts. This browser never receives a key." }
+            }
+            if let Some(report) = saved_problem.clone() {
+                ErrorNotice { report, title: "The saved gateway could not be used".to_string() }
+            }
             Cluster { Button { variant: ButtonVariant::Primary, aria_haspopup: "dialog", onclick: move |_| dialog.set(true), "Choose a gateway…" } }
         }
         Dialog { open: dialog(), title: rsx! { "Gateway setup" }, size: DialogSize::Lg, scrollable: true,
@@ -406,6 +411,15 @@ fn SetupForm(current: SetupStatus) -> Element {
                 }
             },
             Stack {
+                if let Some(endpoint) = pinned_endpoint {
+                    Alert { title: rsx! { "Started with --remote" }, "This session uses {endpoint}. Saving here replaces it and sets the default for later sessions." }
+                }
+                if cfg!(target_arch = "wasm32") {
+                    Alert { title: rsx! { "Set up through the web server" }, "The Agent 206 web server makes the SSH connection, with its own OpenSSH keys and known hosts. This browser never receives a key." }
+                }
+                if let Some(report) = saved_problem {
+                    ErrorNotice { report, title: "The saved gateway could not be used".to_string() }
+                }
                 Steps { label: name!("Gateway setup steps"),
                     for part in parts.iter().copied() {
                         PartStep { key: "{part:?}", part, current: part == shown, state: part.state(shown, &check()),

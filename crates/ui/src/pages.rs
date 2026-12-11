@@ -330,28 +330,30 @@ pub(crate) fn SecurityContent() -> Element {
     let overlays = crate::overlays::Overlays::listener();
     let navigator = use_navigator();
     rsx! { Stack {
-        GridAuto {
-            Card { CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
-            Card { CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
-            Card { CardHeader { CardTitle { "Verified SSH" } } CardBody { p { "Remote connections use your OpenSSH configuration and verified host keys. Gateway setup shows an unknown host's fingerprint and trusts it only after you confirm it." } } }
-        }
         VaultControls { flows_in_dialog: true }
-        Card { variant: CardVariant::Subtle,
-            CardHeader { CardTitle { "Gateway lifecycle" } }
-            CardBody { p { "Start, stop, restart or change the shared gateway from the Gateway tab." } }
-            CardFooter { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
+        Cluster {
+            Button { variant: ButtonVariant::Secondary, onclick: move |_| {
                 if let Some(overlays) = overlays {
                     overlays.open_settings(crate::overlays::SettingsSection::Gateway);
                 } else {
                     navigator.push(Route::Gateway {});
                 }
-            }, "Open Gateway" } }
+            }, "Open Gateway" }
         }
-        Alert { title: rsx! { "Other credential operations" },
-            if crate::terminal_mode() {
-                "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host for credential operations. Agent-requested credential use is unavailable."
-            } else {
-                "Security can list and delete credentials, edit their policies and destinations, enable or disable them, add API keys, and remove an enrolled authenticator after password and code verification. Use `agent206 vault` on the gateway host for other entry kinds. Agent-requested credential use is unavailable."
+        Disclosure { summary: rsx! { "How security and the vault work" }, hint: rsx! { "Vault encryption, tool permissions, SSH verification" },
+            Stack {
+                GridAuto {
+                    Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Tool access" } } CardBody { p { "New conversations have no tool permissions. Subagents cannot receive more access than their parent or mode allows. Extensions require explicit grants." } } }
+                    Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Encrypted vault" } } CardBody { p { "Credentials stay encrypted when locked. Unlock the vault and pair the gateway before using provider credentials." } } }
+                    Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Verified SSH" } } CardBody { p { "Remote connections use your OpenSSH configuration and verified host keys. Gateway setup shows an unknown host's fingerprint and trusts it only after you confirm it." } } }
+                }
+                Text { tone: TextTone::Muted,
+                    if crate::terminal_mode() {
+                        "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host for credential operations."
+                    } else {
+                        "Use Security to manage API keys, credential policies, destinations, and authenticator enrollment. Use `agent206 vault` on the gateway host for other entry kinds."
+                    }
+                }
             }
         }
     } }
@@ -370,6 +372,37 @@ pub(crate) fn Security() -> Element {
 pub(crate) fn VaultControls(#[props(default)] flows_in_dialog: bool) -> Element {
     rsx! { crate::vault::VaultSection { flows_in_dialog } }
 }
+
+fn format_uptime(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let secs = seconds % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod pages_tests {
+    use super::format_uptime;
+
+    #[test]
+    fn format_uptime_uses_compact_human_units() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(45), "45s");
+        assert_eq!(format_uptime(125), "2m 5s");
+        assert_eq!(format_uptime(3_661), "1h 1m");
+        assert_eq!(format_uptime(90_000), "1d 1h");
+    }
+}
+
 #[component]
 #[allow(dead_code)]
 pub(crate) fn GatewayContent() -> Element {
@@ -384,14 +417,13 @@ pub(crate) fn GatewayContent() -> Element {
         GatewayControls {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
-            CardBody {
+            CardBody { Stack {
                 Text { tone: TextTone::Muted, {report.as_ref().map(|report| report.target.clone()).unwrap_or_else(|| "Checking configured connection…".into())} }
                 if let Some(info) = info {
-                    dl { class: "a206-fact-grid",
-                        dt { "Process" } dd { "{info.pid}" }
-                        dt { "Version / protocol" } dd { "{info.version} / {info.protocol}" }
-                        dt { "Build" }
-                        dd {
+                    DescriptionList {
+                        DescriptionItem { term: rsx! { "Process" }, "{info.pid}" }
+                        DescriptionItem { term: rsx! { "Version / protocol" }, "{info.version} / {info.protocol}" }
+                        DescriptionItem { term: rsx! { "Build" },
                             Cluster { gap: ClusterGap::S2, inline: true,
                                 span { {info.build.as_deref().unwrap_or("Not reported (older build)")} }
                                 if outdated {
@@ -399,10 +431,10 @@ pub(crate) fn GatewayContent() -> Element {
                                 }
                             }
                         }
-                        dt { "Uptime" } dd { "{info.uptime_seconds} seconds" }
-                        dt { "Data directory" } dd { "{info.data_dir}" }
-                        dt { "Active work" } dd { "{info.active_runs} agent runs · {info.active_downloads} downloads" }
-                        dt { "Accepting work" } dd {
+                        DescriptionItem { term: rsx! { "Uptime" }, "{format_uptime(info.uptime_seconds)}" }
+                        DescriptionItem { term: rsx! { "Data directory" }, "{info.data_dir}" }
+                        DescriptionItem { term: rsx! { "Active work" }, "{info.active_runs} agent runs · {info.active_downloads} downloads" }
+                        DescriptionItem { term: rsx! { "Accepting work" },
                             if pending_restart {
                                 "No · draining for restart"
                             } else {
@@ -413,52 +445,62 @@ pub(crate) fn GatewayContent() -> Element {
                                 }
                             }
                         }
-                        dt { "Vault pairing" } dd { match info.vault_paired { Some(true) => "Holds a pairing (void once the vault locks)", Some(false) => "Not paired", None => "Not reported" } }
+                        DescriptionItem { term: rsx! { "Vault pairing" },
+                            match info.vault_paired {
+                                Some(true) => "Paired (void once the vault locks)",
+                                Some(false) => "Not paired",
+                                None => "Not reported",
+                            }
+                        }
                     }
                 }
                 if let Some(error) = report.as_ref().and_then(|report| report.failure_report()) {
                     ErrorNotice { report: error, title: "Connection needs attention".to_string() }
                 }
-            }
-            CardFooter { Button {
-                variant: ButtonVariant::Secondary,
-                availability: Availability::enabled_when(
-                    (state.gateway_busy)().is_none()
-                        && !overlays.is_some_and(|o| o.settings_busy()),
-                ),
-                onclick: move |_| {
-                    if state.gateway_busy.peek().is_some()
-                        || overlays.is_some_and(|o| o.settings_is_busy())
-                    {
-                        return;
-                    }
+            } }
+            CardFooter { Cluster {
+                Button {
+                    variant: ButtonVariant::Secondary,
+                    availability: Availability::enabled_when(
+                        (state.gateway_busy)().is_none()
+                            && !overlays.is_some_and(|o| o.settings_busy()),
+                    ),
+                    onclick: move |_| {
+                        if state.gateway_busy.peek().is_some()
+                            || overlays.is_some_and(|o| o.settings_is_busy())
+                        {
+                            return;
+                        }
+                        if let Some(overlays) = overlays {
+                            overlays.close_all();
+                        }
+                        let mut setup = state.setup;
+                        setup.set(true);
+                    },
+                    "Change gateway"
+                }
+                Button { id: "gateway-open-security", variant: ButtonVariant::Ghost, onclick: move |_| {
                     if let Some(overlays) = overlays {
-                        overlays.close_all();
+                        overlays.open_settings(crate::overlays::SettingsSection::Security);
+                    } else {
+                        navigator.push(Route::Security {});
                     }
-                    let mut setup = state.setup;
-                    setup.set(true);
-                },
-                "Change gateway"
+                }, "Open Security" }
             } }
         }
         HealthChecks {}
-        Card { variant: CardVariant::Subtle, CardHeader { CardTitle { "Security setup" } }
-            CardBody { p {
-                if crate::terminal_mode() {
-                    "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host to create, unlock and pair the vault, enroll two-factor authentication and add credentials. A running gateway is not proof that the vault is set up."
-                } else {
-                    "The separate vault broker holds API keys and performs authenticated provider requests, so the gateway never sees them. Create, unlock and pair it, and enroll two-factor authentication, from Security or with `agent206 vault`; add credentials with `agent206 vault add`. A running gateway is not proof that the vault is set up."
+        Disclosure { summary: rsx! { "About the shared gateway" }, hint: rsx! { "Lifecycle and vault isolation" },
+            Stack {
+                Text { tone: TextTone::Muted, "Stop and restart interrupt work for every connected client. Owned agent runs, downloads, and local Joshua children are cleaned up before stop is acknowledged. Start is always explicit after a stop; reconnect only attaches to an existing gateway." }
+                Text { tone: TextTone::Muted,
+                    if crate::terminal_mode() {
+                        "Vault controls are unavailable in the TUI. Use the desktop client or `agent206 vault` on the gateway host to create, unlock, and pair the vault."
+                    } else {
+                        "The separate vault broker holds API keys and performs authenticated provider requests so the gateway never sees secrets. A running gateway is not proof that the vault is unlocked or paired."
+                    }
                 }
-            } }
-            CardFooter { Button { id: "gateway-open-security", variant: ButtonVariant::Secondary, onclick: move |_| {
-                if let Some(overlays) = overlays {
-                    overlays.open_settings(crate::overlays::SettingsSection::Security);
-                } else {
-                    navigator.push(Route::Security {});
-                }
-            }, "Open Security" } }
+            }
         }
-        Alert { title: rsx! { "Shared service" }, "Stop and restart interrupt work for every connected client. Owned agent runs, downloads and the local Joshua child are cleaned up before stop is acknowledged. Start is always an explicit action after a stop; reconnect only attaches to an existing gateway." }
     } }
 }
 

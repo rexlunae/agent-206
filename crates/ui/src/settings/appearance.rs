@@ -22,7 +22,7 @@ pub(crate) fn AppearanceBody() -> Element {
             crate::error::ErrorNotice { report, title: "Could not complete request".to_string(), dismiss: move |_| state.error.set(None) }
         }
         if !ready { p { role: "status", "Connect to the gateway and wait for settings to load before changing appearance." } }
-        fieldset { disabled: !ready, aria_label: "Theme settings",
+        Fieldset { legend: rsx! { "Theme settings" }, disabled: !ready,
             ThemePicker { value: ReadSignal::from(state.theme), onchange: move |choice: ThemeChoice| {
                 // A disabled fieldset handles normal input; also check at activation
                 // so a stale event cannot save settings from an unloaded snapshot.
