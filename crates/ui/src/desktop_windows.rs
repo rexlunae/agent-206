@@ -289,8 +289,7 @@ mod imp {
         use_future(move || async move {
             let mut rx = bridge().sync_tx.subscribe();
             let mut mirrored_busy = initial.gateway_busy;
-            while rx.changed().await.is_ok() {
-                let latest = rx.borrow_and_update().clone();
+            let mut apply = |latest: MainSync| {
                 let next_theme = theme_from(&latest.snapshot.settings);
                 if *theme.peek() != next_theme {
                     theme.set(next_theme);
@@ -322,6 +321,12 @@ mod imp {
                 if latest.gateway_generation > *gateway_generation.peek() {
                     gateway_generation.set(latest.gateway_generation);
                 }
+            };
+            // Apply the latest mirrored state once right after subscribing so an
+            // update published between window setup and subscribe() is never missed.
+            apply(rx.borrow_and_update().clone());
+            while rx.changed().await.is_ok() {
+                apply(rx.borrow_and_update().clone());
             }
         });
 
