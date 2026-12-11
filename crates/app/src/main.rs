@@ -688,11 +688,17 @@ mod native {
         Restart { instance: String },
         /// Refresh and show status for one instance or the legacy process.
         Status { instance: Option<String> },
-        /// Install or update the joshua binary on an instance's host.
+        /// Install or reinstall the joshua binary on an instance's host.
+        /// Passes `--force` to `cargo install` by default; pass `--no-force` to
+        /// fail if `joshua` is already installed.
         Install {
             instance: String,
+            /// Kept for compatibility; `--force` is enabled by default.
             #[arg(long)]
             update: bool,
+            /// Do not pass `--force` to `cargo install`.
+            #[arg(long)]
+            no_force: bool,
         },
         /// List models available and loaded on a Joshua instance.
         Models { instance: String },
@@ -1687,9 +1693,16 @@ mod native {
                             }
                             None => Command::JoshuaStatus,
                         },
-                        JoshuaAction::Install { instance, update } => {
+                        JoshuaAction::Install {
+                            instance,
+                            update: _,
+                            no_force,
+                        } => {
                             let id = joshua_instance_id(&client, &instance).await?;
-                            Command::InstallJoshua { id, update }
+                            Command::InstallJoshua {
+                                id,
+                                update: !no_force,
+                            }
                         }
                         JoshuaAction::Models { instance } => {
                             let id = joshua_instance_id(&client, &instance).await?;

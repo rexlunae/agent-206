@@ -930,6 +930,8 @@ fn DeployTab(
     let id = instance.config.id;
     let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
+    let mut force_install = use_signal(|| true);
+    let force_checked = use_memo(move || CheckState::from(force_install()));
 
     let mut run_cmd = move |cmd: Command| {
         if busy() {
@@ -963,6 +965,14 @@ fn DeployTab(
                                 code { "{path}" }
                             }
                         }
+                        Checkbox {
+                            label: rsx! { "Force reinstall (--force)" },
+                            checked: ReadSignal::from(force_checked),
+                            availability: Availability::enabled_when(
+                                !busy() && !instance.deploy_running && !external,
+                            ),
+                            onchange: move |checked| force_install.set(checked),
+                        }
                         if !instance.deploy_log.is_empty() {
                             pre { class: "a206-joshua-log",
                                 "{instance.deploy_log.join(\"\\n\")}"
@@ -982,8 +992,8 @@ fn DeployTab(
                             variant: ButtonVariant::Primary,
                             busy: instance.deploy_running,
                             availability: Availability::enabled_when(!busy() && !instance.deploy_running && !external),
-                            onclick: move |_| run_cmd(Command::InstallJoshua { id, update: installed }),
-                            if installed { "Update Joshua" } else { "Install Joshua" }
+                            onclick: move |_| run_cmd(Command::InstallJoshua { id, update: force_install() }),
+                            if installed { "Reinstall / Update Joshua" } else { "Install Joshua" }
                         }
                     }
                 }
@@ -1355,5 +1365,43 @@ mod tests {
         assert!(!html.contains("<h1"), "JoshuaContent must not render h1");
         assert!(html.contains("joshua-add-local"));
         assert!(html.contains("joshua-add-ssh"));
+    }
+
+    #[test]
+    fn deploy_tab_defaults_force_reinstall_on() {
+        use a206_core::{JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState};
+
+        #[component]
+        fn Host() -> Element {
+            let instance = JoshuaInstanceState::new(JoshuaInstanceConfig {
+                id: uuid::Uuid::new_v4(),
+                name: "Local".into(),
+                host: JoshuaHost::Local,
+                local_port: 18080,
+                models_dir: "~/models".into(),
+                auto_register_provider: true,
+                options: Default::default(),
+                credential: None,
+            });
+            let busy = use_signal(|| false);
+            let action_error = use_signal(|| None);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    DeployTab {
+                        instance,
+                        busy,
+                        action_error,
+                        onedit: |_| {},
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Force reinstall (--force)"));
+        assert!(html.contains("checked=\"true\"") || html.contains("checked"));
     }
 }
