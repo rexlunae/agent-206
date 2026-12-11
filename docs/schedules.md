@@ -362,7 +362,8 @@ anything else `Complete`. The firing is saved `Running` while it reads, so a
 gateway stopped meanwhile records it `Unrecorded`; a due time that comes
 while a check still runs is skipped, and firing it by hand is refused until
 the check ends. `agent206 trigger fire` waits for the firing it started to
-end, and fails if it was refused. If the trigger is edited, disabled or its agent unstaffed
+end, prints it, and fails if it was refused or failed or its reply was not
+posted. If the trigger is edited, disabled or its agent unstaffed
 while the check runs, the firing records `Refused` and nothing is done. Only
 the user adds these sources.
 

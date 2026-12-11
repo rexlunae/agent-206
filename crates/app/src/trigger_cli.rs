@@ -4,6 +4,7 @@
 use crate::tickets_cli::PriorityArg;
 use a206_core::{
     Command, Reply,
+    schedule::Delivery,
     tickets::{Party, TicketStatus},
     tickets::{TicketKind, TicketPriority},
     triggers::{
@@ -263,9 +264,12 @@ fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
 
 /// A firing the gateway refused fails the command, with its report, after
 /// the trigger is printed.
-fn refusal(trigger: &Trigger) -> Result<()> {
-    match trigger.last.as_ref().map(|firing| &firing.outcome) {
-        Some(FiringOutcome::Refused(report)) => Err(report.clone().into()),
+/// The firing's refusal or failure, or its reply's failed posting, as the
+/// command's error.
+fn failure(firing: &Firing) -> Result<()> {
+    match (&firing.outcome, &firing.delivery) {
+        (FiringOutcome::Refused(report) | FiringOutcome::Failed(report), _)
+        | (_, Some(Delivery::Failed(report))) => Err(report.clone().into()),
         _ => Ok(()),
     }
 }
@@ -370,16 +374,30 @@ pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
             one(client, Command::SetTriggerEnabled { id, enabled: false }).await
         }
         TriggerCommand::Fire { id } => match call(client, Command::FireTrigger { id }).await? {
-            Reply::Trigger(mut trigger) => {
+            Reply::Trigger(trigger) => {
                 // A heartbeat, a check or a message runs on after the reply:
-                // the command waits for how the firing it started ends.
-                if let Some(firing) = trigger.last.clone()
-                    && firing.outcome == FiringOutcome::Running
-                {
-                    trigger.last = Some(wait_for(client, id, firing.id).await?);
+                // the command waits for the firing it started, then prints
+                // that firing as it ended.
+                match trigger.last.clone() {
+                    Some(firing) if firing.outcome == FiringOutcome::Running => {
+                        print(&*trigger)?;
+                        #[derive(Serialize)]
+                        struct Ended {
+                            ended: Firing,
+                        }
+                        let ended = wait_for(client, id, firing.id).await?;
+                        println!();
+                        print(&Ended {
+                            ended: ended.clone(),
+                        })?;
+                        failure(&ended)
+                    }
+                    Some(firing) => {
+                        print(&*trigger)?;
+                        failure(&firing)
+                    }
+                    None => print(&*trigger),
                 }
-                print(&*trigger)?;
-                refusal(&trigger)
             }
             _ => bail!("gateway did not return the trigger"),
         },
@@ -518,8 +536,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_firing_fails_the_command() {
-        let report = a206_core::ErrorReport {
+    fn a_refused_or_failed_firing_fails_the_command() {
+        let report = || a206_core::ErrorReport {
             kind: a206_core::ErrorKind::Conflict,
             message: "the agent is not staffed on the ticket's project".into(),
             source: None,
@@ -535,58 +553,31 @@ mod tests {
             delivery: None,
             chain: vec![],
         };
-        let mut trigger = Trigger {
-            id: Uuid::new_v4(),
-            name: "n".into(),
-            project: Uuid::new_v4(),
-            agent: "a".into(),
-            source: TriggerSource::Clock {
-                schedule: Schedule::At { at: 2 },
-            },
-            action: TriggerAction::OpenTicket {
-                template: TicketTemplate {
-                    kind: TicketKind::Task,
-                    title: "t".into(),
-                    brief: String::new(),
-                    acceptance: vec![],
-                    priority: TicketPriority::Normal,
-                    parent: None,
-                    links: vec![],
-                },
-                coalesce: true,
-            },
-            enabled: true,
-            author: Default::default(),
-            created: 1,
-            next: None,
-            last: Some(firing(FiringOutcome::Refused(report))),
-            opened: None,
-            cursor: None,
-            revision: 1,
+        assert!(failure(&firing(FiringOutcome::Refused(report()))).is_err());
+        assert!(failure(&firing(FiringOutcome::Failed(report()))).is_err());
+        let opened = firing(FiringOutcome::Opened {
+            ticket: Uuid::new_v4(),
+        });
+        assert!(failure(&opened).is_ok());
+        assert!(failure(&firing(FiringOutcome::Complete)).is_ok());
+        // A reply that was not posted fails it too.
+        let unposted = Firing {
+            delivery: Some(Delivery::Failed(report())),
+            ..firing(FiringOutcome::Complete)
         };
-        assert!(refusal(&trigger).is_err());
-        // A firing still running is waited for; one that ended refused
-        // fails the command; one gone from the history is an error.
+        assert!(failure(&unposted).is_err());
+        // A firing still running is waited for; one that ended is the
+        // one judged; one gone from the history is an error.
         let running = firing(FiringOutcome::Running);
         let refused = Firing {
-            outcome: FiringOutcome::Refused(a206_core::ErrorReport {
-                kind: a206_core::ErrorKind::Conflict,
-                message: "no model".into(),
-                source: None,
-                correlation: None,
-            }),
+            outcome: FiringOutcome::Refused(report()),
             ..running.clone()
         };
         assert_eq!(ended(vec![running.clone()], running.id), Some(None));
-        let done = ended(vec![refused.clone()], running.id).flatten();
-        assert_eq!(done, Some(refused.clone()));
-        trigger.last = done;
-        assert!(refusal(&trigger).is_err());
+        let done = ended(vec![opened, refused.clone()], running.id).flatten();
+        assert_eq!(done, Some(refused));
+        assert!(failure(&done.unwrap()).is_err());
         assert_eq!(ended(vec![], running.id), None);
-        trigger.last = Some(firing(FiringOutcome::Opened {
-            ticket: Uuid::new_v4(),
-        }));
-        assert!(refusal(&trigger).is_ok());
     }
 
     #[test]
