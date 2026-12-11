@@ -158,9 +158,15 @@ mod imp {
         if try_consume_context::<WindowKind>().is_none() {
             return false;
         }
-        let _ = bridge()
+        if let Err(error) = bridge()
             .event_tx
-            .send(WindowEvent::StartChat { provider, model });
+            .send(WindowEvent::StartChat { provider, model })
+        {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "main window event channel closed before StartChat could be delivered"
+            );
+        }
         close(WindowKind::Settings);
         true
     }
