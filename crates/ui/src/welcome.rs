@@ -189,9 +189,6 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
     let shown = chosen()
         .filter(|&index| index < steps.len())
         .unwrap_or(first_open);
-    let on_vault = steps
-        .get(shown)
-        .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     let no_conversations = snapshot.threads.is_empty();
     let all_done = steps.iter().all(|step| step.progress == Progress::Done);
     let navigator = use_navigator();
@@ -218,11 +215,6 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
         } else if let Some(Ok(list)) = profile_result {
             ProfileProblems { problems: list.problems }
-        }
-        if !on_vault {
-            Disclosure { summary: rsx! { "Vault" }, hint: rsx! { "Create, unlock, enroll and pair" },
-                crate::pages::VaultControls { flows_in_dialog: true }
-            }
         }
         Disclosure { summary: rsx! { "When you're ready" }, hint: rsx! { "Projects, messengers and skills" },
             Stack {
@@ -269,13 +261,15 @@ fn SetupFlow(
     onclose: EventHandler<()>,
 ) -> Element {
     let state = use_context::<State>();
-    let navigator = use_navigator();
     let done = steps
         .iter()
         .filter(|step| step.progress == Progress::Done)
         .count();
     let total = steps.len();
     let current = steps.get(shown).cloned();
+    let on_vault = current
+        .as_ref()
+        .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     rsx! { Stack {
         Cluster { Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" } }
         Sidebar {
@@ -284,38 +278,41 @@ fn SetupFlow(
                     SetupStep { key: "{step.title}", step: step.clone(), index, current: index == shown, onchoose }
                 }
             }
-            SidebarMain { if let Some(step) = current {
+            SidebarMain {
                 Stack {
-                    {
-                        let (label, tone, icon) = step.progress.badge();
-                        rsx! { Cluster {
-                            Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {shown + 1} of {total}: {step.title}" }
-                            Badge { tone, Icon { name: icon, size: IconSize::Sm } "{label}" }
-                        } }
+                    if let Some(step) = current {
+                        {
+                            let (label, tone, icon) = step.progress.badge();
+                            rsx! { Cluster {
+                                Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {shown + 1} of {total}: {step.title}" }
+                                Badge { tone, Icon { name: icon, size: IconSize::Sm } "{label}" }
+                            } }
+                        }
+                        p { "{step.detail}" }
+                        Cluster {
+                            if let Some(page) = step.page {
+                                Button { variant: ButtonVariant::Primary, onclick: {
+                                        let page = page.clone();
+                                        move |_| onfollow.call(page.clone())
+                                    }, "Open {page.label()}" }
+                            }
+                            if step.title == steps::CONVERSATION && no_conversations {
+                                Button { variant: ButtonVariant::Primary,
+                                    onclick: move |_| {
+                                        dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat });
+                                        onclose.call(());
+                                    },
+                                    "Start a conversation" }
+                            }
+                            if step.title == steps::PROFILES {
+                                Button { variant: ButtonVariant::Ghost, onclick: move |_| onrecheck.call(()), "Check agent profiles again" }
+                            }
+                        }
                     }
-                    p { "{step.detail}" }
-                    if VAULT_STEPS.contains(&step.title) {
+                    // Keep one VaultControls mounted across step switches so drafts
+                    // and browser broker-key verification survive leaving and returning.
+                    div { hidden: !on_vault,
                         crate::pages::VaultControls { flows_in_dialog: true }
-                    }
-                    Cluster {
-                        if let Some(page) = step.page {
-                            Button { variant: ButtonVariant::Primary, onclick: {
-                                    let page = page.clone();
-                                    move |_| onfollow.call(page.clone())
-                                }, "Open {page.label()}" }
-                        }
-                        if step.title == steps::CONVERSATION && no_conversations {
-                            Button { variant: ButtonVariant::Primary,
-                                onclick: move |_| {
-                                    dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat });
-                                    onclose.call(());
-                                    navigator.push(Route::Workspace {});
-                                },
-                                "Start a conversation" }
-                        }
-                        if step.title == steps::PROFILES {
-                            Button { variant: ButtonVariant::Ghost, onclick: move |_| onrecheck.call(()), "Check agent profiles again" }
-                        }
                     }
                     Cluster {
                         Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(shown > 0),
@@ -324,7 +321,7 @@ fn SetupFlow(
                             onclick: move |_| onchoose.call(shown + 1), "Next step" }
                     }
                 }
-            } }
+            }
         }
     } }
 }
