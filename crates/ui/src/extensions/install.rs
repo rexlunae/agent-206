@@ -60,38 +60,46 @@ fn InstallExtensionBody(mut reading: Signal<bool>) -> Element {
                     "Installed {name}. Review its permissions on the Extensions tab before enabling it."
                 }
             }
-            Field {
-                label: rsx! { "Extension files" },
+            Fieldset {
+                legend: rsx! { "Extension files" },
                 hint: rsx! { "Select one plugin.toml manifest and one .wasm module together." },
-                for key in [version()] {
-                    input {
-                        key: "{key}",
-                        r#type: "file",
-                        multiple: true,
-                        accept: ".toml,.wasm",
-                        aria_label: "Choose an extension's plugin.toml and .wasm module",
-                        disabled: reading(),
-                        onchange: move |event: FormEvent| {
-                            let files = event.files();
-                            if files.is_empty() { return; }
-                            reading.set(true);
-                            failure.set(None);
-                            installed.set(None);
-                            spawn(async move {
-                                let result = async {
-                                    let command = package_command(&files).await?;
-                                    match call(command).await? {
-                                        Reply::Extension(summary) => Ok(summary.name),
-                                        _ => Err(ErrorReport::new(ErrorKind::Protocol, "The gateway answered with the wrong kind of result")),
-                                    }
-                                }.await;
-                                match result {
-                                    Ok(name) => installed.set(Some(name)),
-                                    Err(report) => failure.set(Some(report)),
+                Cluster {
+                    for key in [version()] {
+                        FileButton {
+                            key: "{key}",
+                            multiple: true,
+                            accept: ".toml,.wasm",
+                            availability: Availability::enabled_when(!reading()),
+                            status: Some(rsx! {
+                                if reading() {
+                                    "Reading selected files…"
+                                } else {
+                                    "Choose plugin.toml + .wasm"
                                 }
-                                reading.set(false);
-                                version.set(version().wrapping_add(1));
-                            });
+                            }),
+                            onchange: move |event: FormEvent| {
+                                let files = event.files();
+                                if files.is_empty() { return; }
+                                reading.set(true);
+                                failure.set(None);
+                                installed.set(None);
+                                spawn(async move {
+                                    let result = async {
+                                        let command = package_command(&files).await?;
+                                        match call(command).await? {
+                                            Reply::Extension(summary) => Ok(summary.name),
+                                            _ => Err(ErrorReport::new(ErrorKind::Protocol, "The gateway answered with the wrong kind of result")),
+                                        }
+                                    }.await;
+                                    match result {
+                                        Ok(name) => installed.set(Some(name)),
+                                        Err(report) => failure.set(Some(report)),
+                                    }
+                                    reading.set(false);
+                                    version.set(version().wrapping_add(1));
+                                });
+                            },
+                            "Choose extension files"
                         }
                     }
                 }

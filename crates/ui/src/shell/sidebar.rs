@@ -77,7 +77,6 @@ pub(super) fn Sidebar() -> Element {
     let Counts { waiting, running } = *counts.read();
     let connected = (state.connected)();
     let mut expanded = use_context::<NavWidths>().on(&route);
-    let show_settings_button = !crate::menu::has_system_menu();
     rsx! { NavSidebar { label: name!("Workspace navigation"), toggle_label: name!("Navigation sidebar"), compact: true,
         expanded: ReadSignal::from(expanded), ontoggle: move |open| expanded.set(open),
         title: rsx! { Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S2, img { src: asset!("/assets/agent206.svg"), alt: "", width: "26", height: "26" } "Agent 206" } },
@@ -98,17 +97,14 @@ pub(super) fn Sidebar() -> Element {
             }
         }
         NavFooter {
-            if show_settings_button {
-                li { SettingsButton {} }
-            }
+            li { SettingsButton {} }
             li { GatewayStatus { connected } }
         }
         SignOut {}
     } }
 }
 
-/// Settings dialog trigger shown in the sidebar footer when no native system
-/// menu bar is present (web and TUI).
+/// Settings dialog trigger shown in the sidebar footer across all renderers.
 #[component]
 fn SettingsButton() -> Element {
     let dismiss = use_nav_dismiss();

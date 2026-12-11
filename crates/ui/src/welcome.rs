@@ -189,9 +189,6 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
     let shown = chosen()
         .filter(|&index| index < steps.len())
         .unwrap_or(first_open);
-    let on_vault = steps
-        .get(shown)
-        .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     let no_conversations = snapshot.threads.is_empty();
     let all_done = steps.iter().all(|step| step.progress == Progress::Done);
     let navigator = use_navigator();
@@ -213,16 +210,11 @@ pub(crate) fn GetStartedDialog(onclose: EventHandler<()>) -> Element {
         footer: rsx! { Button { variant: if all_done { ButtonVariant::Primary } else { ButtonVariant::Ghost }, onclick: move |_| onclose.call(()), if all_done { "Done" } else { "Not now" } } },
         Stack {
         SetupFlow { steps, shown, onchoose: move |index| chosen.set(Some(index)), no_conversations,
-            onrecheck: move |()| profiles.reload(), onfollow: follow }
+            onrecheck: move |()| profiles.reload(), onfollow: follow, onclose }
         if let Some(Err(report)) = profile_result {
             ErrorNotice { report, title: "Agent profiles could not be read".to_owned() }
         } else if let Some(Ok(list)) = profile_result {
             ProfileProblems { problems: list.problems }
-        }
-        // One place for the vault card whichever step is shown, so typing in it survives
-        // moving between steps; it opens itself on the vault's steps.
-        Disclosure { summary: rsx! { "Vault" }, hint: rsx! { "Create, unlock, enroll and pair" }, open: on_vault,
-            crate::pages::VaultControls {}
         }
         Disclosure { summary: rsx! { "When you're ready" }, hint: rsx! { "Projects, messengers and skills" },
             Stack {
@@ -266,6 +258,7 @@ fn SetupFlow(
     onrecheck: EventHandler<()>,
     /// Go to a page or settings section: setup closes first.
     onfollow: EventHandler<steps::Target>,
+    onclose: EventHandler<()>,
 ) -> Element {
     let state = use_context::<State>();
     let done = steps
@@ -274,6 +267,9 @@ fn SetupFlow(
         .count();
     let total = steps.len();
     let current = steps.get(shown).cloned();
+    let on_vault = current
+        .as_ref()
+        .is_some_and(|step| VAULT_STEPS.contains(&step.title));
     rsx! { Stack {
         Cluster { Badge { tone: if done == total { BadgeTone::Success } else { BadgeTone::Accent }, "{done} of {total} done" } }
         Sidebar {
@@ -282,34 +278,43 @@ fn SetupFlow(
                     SetupStep { key: "{step.title}", step: step.clone(), index, current: index == shown, onchoose }
                 }
             }
-            SidebarMain { if let Some(step) = current {
+            SidebarMain {
                 Stack {
-                    {
-                        let (label, tone, icon) = step.progress.badge();
-                        rsx! { Cluster {
-                            Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {shown + 1} of {total}: {step.title}" }
-                            Badge { tone, Icon { name: icon, size: IconSize::Sm } "{label}" }
-                        } }
+                    if let Some(step) = current {
+                        {
+                            let (label, tone, icon) = step.progress.badge();
+                            rsx! { Cluster {
+                                Text { tag: HtmlTag::H3, type_role: TypeRole::Title, "Step {shown + 1} of {total}: {step.title}" }
+                                Badge { tone, Icon { name: icon, size: IconSize::Sm } "{label}" }
+                            } }
+                        }
+                        p { "{step.detail}" }
+                        Cluster {
+                            if let Some(page) = step.page {
+                                Button { variant: ButtonVariant::Primary, onclick: {
+                                        let page = page.clone();
+                                        move |_| onfollow.call(page.clone())
+                                    }, "Open {page.label()}" }
+                            }
+                            if step.title == steps::CONVERSATION && no_conversations {
+                                Button { variant: ButtonVariant::Primary,
+                                    onclick: move |_| {
+                                        dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat });
+                                        onclose.call(());
+                                    },
+                                    "Start a conversation" }
+                            }
+                            if step.title == steps::PROFILES {
+                                Button { variant: ButtonVariant::Ghost, onclick: move |_| onrecheck.call(()), "Check agent profiles again" }
+                            }
+                        }
                     }
-                    p { "{step.detail}" }
-                    Cluster {
-                        if let Some(page) = step.page {
-                            Button { variant: ButtonVariant::Primary, onclick: {
-                                    let page = page.clone();
-                                    move |_| onfollow.call(page.clone())
-                                }, "Open {page.label()}" }
-                        }
-                        if VAULT_STEPS.contains(&step.title) {
-                            Text { tone: TextTone::Muted, "Use the vault controls below." }
-                        }
-                        if step.title == steps::CONVERSATION && no_conversations {
-                            Button { variant: ButtonVariant::Primary,
-                                onclick: move |_| dispatch(state, Command::CreateThread { title: "New conversation".into(), mode: Mode::Chat }),
-                                "Start a conversation" }
-                        }
-                        if step.title == steps::PROFILES {
-                            Button { variant: ButtonVariant::Ghost, onclick: move |_| onrecheck.call(()), "Check agent profiles again" }
-                        }
+                    // Keep one VaultControls mounted across step switches so drafts
+                    // and browser broker-key verification survive leaving and returning.
+                    // Run vault flows inline here (not in a nested modal dialog) so
+                    // auto-advancing to the next step never hides an open top-layer modal.
+                    div { hidden: !on_vault,
+                        crate::pages::VaultControls {}
                     }
                     Cluster {
                         Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(shown > 0),
@@ -318,7 +323,7 @@ fn SetupFlow(
                             onclick: move |_| onchoose.call(shown + 1), "Next step" }
                     }
                 }
-            } }
+            }
         }
     } }
 }
@@ -828,7 +833,7 @@ mod tests {
     fn Flow(shown: usize) -> Element {
         let snapshot = crate::empty_snapshot();
         let steps = steps(None, None, &snapshot, 0, None);
-        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {}, onfollow: |_| {} } }
+        rsx! { SetupFlow { steps, shown, onchoose: |_| {}, no_conversations: true, onrecheck: |()| {}, onfollow: |_| {}, onclose: |_| {} } }
     }
 
     #[test]
@@ -852,7 +857,8 @@ mod tests {
         let vault = crate::route::tests::render_page(crate::empty_snapshot(), || {
             rsx! { Flow { shown: 1 } }
         });
-        assert!(vault.contains("Use the vault controls below."), "{vault}");
+        assert!(vault.contains(">Vault</h3>"), "{vault}");
+        assert!(!vault.contains("Use the vault controls below."), "{vault}");
         let last = crate::route::tests::render_page(crate::empty_snapshot(), || {
             rsx! { Flow { shown: 6 } }
         });

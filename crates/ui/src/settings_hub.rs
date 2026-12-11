@@ -206,6 +206,36 @@ fn ConversationDefaultsCard() -> Element {
     });
     let mut rounds_draft = use_signal(|| default_budget().rounds.to_string());
     let mut calls_draft = use_signal(|| default_budget().tool_calls.to_string());
+    let mut synced_budget = use_signal(|| *default_budget.peek());
+    use_effect(move || {
+        let current = default_budget();
+        if *synced_budget.peek() != current {
+            synced_budget.set(current);
+            rounds_draft.set(current.rounds.to_string());
+            calls_draft.set(current.tool_calls.to_string());
+        }
+    });
+
+    let max_budget = a206_core::ToolBudget::MAX;
+    let parsed_rounds = rounds_draft()
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (1..=max_budget).contains(v));
+    let parsed_calls = calls_draft()
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| (1..=max_budget).contains(v));
+    let rounds_error = parsed_rounds
+        .is_none()
+        .then(|| rsx! { "Enter a whole number from 1 to {max_budget}." });
+    let calls_error = parsed_calls
+        .is_none()
+        .then(|| rsx! { "Enter a whole number from 1 to {max_budget}." });
+    let budget_changed = parsed_rounds
+        .zip(parsed_calls)
+        .is_some_and(|(r, c)| r != default_budget().rounds || c != default_budget().tool_calls);
 
     let mut options = vec![SelectChoice::new("", "Last used model (automatic)")];
     for (encoded, label, _) in catalog_models.read().iter() {
@@ -234,26 +264,31 @@ fn ConversationDefaultsCard() -> Element {
                 }
             }
             Cluster {
-                Field { label: rsx! { "Default rounds per reply" },
+                Field {
+                    label: rsx! { "Default rounds per reply" },
+                    error: rounds_error,
                     Input {
                         value: ReadSignal::from(rounds_draft),
                         r#type: InputType::Number,
+                        invalid: parsed_rounds.is_none(),
                         oninput: move |v| rounds_draft.set(v),
                     }
                 }
-                Field { label: rsx! { "Default tool calls per reply" },
+                Field {
+                    label: rsx! { "Default tool calls per reply" },
+                    error: calls_error,
                     Input {
                         value: ReadSignal::from(calls_draft),
                         r#type: InputType::Number,
+                        invalid: parsed_calls.is_none(),
                         oninput: move |v| calls_draft.set(v),
                     }
                 }
                 Button {
                     variant: ButtonVariant::Secondary,
+                    availability: Availability::enabled_when(budget_changed),
                     onclick: move |_| {
-                        let rounds = rounds_draft().trim().parse::<u32>().ok().filter(|v| (1..=a206_core::ToolBudget::MAX).contains(v));
-                        let calls = calls_draft().trim().parse::<u32>().ok().filter(|v| (1..=a206_core::ToolBudget::MAX).contains(v));
-                        if let (Some(rounds), Some(tool_calls)) = (rounds, calls) {
+                        if let (Some(rounds), Some(tool_calls)) = (parsed_rounds, parsed_calls) {
                             state.save_settings(|settings| {
                                 settings.default_tool_budget.rounds = rounds;
                                 settings.default_tool_budget.tool_calls = tool_calls;
