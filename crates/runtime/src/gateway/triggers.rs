@@ -112,7 +112,9 @@ struct CheckIdentity {
     agent: String,
     extension: String,
     check: String,
-    args: Args,
+    /// The arguments as encoded, so a float compares by its bits and an
+    /// unchanged NaN argument is the same check.
+    args: Vec<u8>,
 }
 
 impl CheckIdentity {
@@ -128,7 +130,7 @@ impl CheckIdentity {
                 agent: agent.to_owned(),
                 extension: extension.clone(),
                 check: check.clone(),
-                args: args.clone(),
+                args: encoded(args),
             }),
             TriggerSource::Clock { .. }
             | TriggerSource::Heartbeat { .. }
@@ -1532,6 +1534,12 @@ fn still_checking(trigger: &Trigger) -> bool {
             .is_some_and(|last| last.outcome == FiringOutcome::Running)
 }
 
+/// `args` as MessagePack: an ordered map of plain values, which always
+/// encodes (were it ever to fail, it would read as no arguments).
+fn encoded(args: &Args) -> Vec<u8> {
+    rmp_serde::to_vec_named(args).unwrap_or_default()
+}
+
 /// Keep `kept` as `trigger`'s cursor if it was read for the check the
 /// trigger runs now (TRG-032).
 fn keep(trigger: &mut Trigger, kept: Option<Kept>) {
@@ -1808,6 +1816,29 @@ fn release_claim(claims: &mut Claims, conversation: Id, firing: Id) {
 mod tests {
     use super::*;
     use a206_core::{Message, Role};
+
+    #[test]
+    fn a_check_is_itself_even_with_a_nan_argument() {
+        let source = |threshold: f64| TriggerSource::ExtensionCheck {
+            schedule: a206_core::Schedule::In { seconds: 60 },
+            extension: "test.watch".into(),
+            check: "changed".into(),
+            args: [(
+                "threshold".to_owned(),
+                a206_core::extension::Value::Float(threshold),
+            )]
+            .into(),
+        };
+        let (project, agent) = (Id::new_v4(), "a");
+        let of = |threshold| CheckIdentity::of(project, agent, &source(threshold));
+        assert!(of(f64::NAN).is_some());
+        assert_eq!(of(f64::NAN), of(f64::NAN));
+        assert_ne!(of(f64::NAN), of(1.0));
+        assert_ne!(
+            of(1.0),
+            CheckIdentity::of(Id::new_v4(), agent, &source(1.0))
+        );
+    }
 
     fn claim(messages: usize) -> RunClaim {
         RunClaim {
