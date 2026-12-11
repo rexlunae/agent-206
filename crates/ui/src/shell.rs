@@ -254,6 +254,7 @@ pub(crate) fn Shell() -> Element {
         }
     });
     rsx! {
+        Toaster { top: true,
         // Focusable so Ctrl+K reaches it wherever in the window focus is.
         AppFrame { class: "a206-shell", tabindex: "-1",
             onmounted: move |mounted: MountedEvent| {
@@ -292,6 +293,7 @@ pub(crate) fn Shell() -> Element {
             if navigable { settings::AppearanceDialog { open: (state.appearance)(), onclose: move |_| { let mut open = state.appearance; open.set(false); } } }
             if navigable { crate::vault::VaultPairingDialog {} }
         }
+        }
     }
 }
 
@@ -315,14 +317,25 @@ pub(crate) fn can_open_palette(appearance_page: bool, modal_open: bool) -> bool 
     !modal_open && !appearance_page
 }
 
-/// The last command's status, a gateway outage, build/drain notices, and a
-/// dismissible command failure, above every page.
+/// The last command's status (forwarded to `Toaster` so it never shifts the
+/// layout), a gateway outage, build/drain notices, and a dismissible command
+/// failure, above every page.
 #[component]
 fn Notices() -> Element {
-    let state = use_context::<State>();
-    let status = (state.status)();
+    let mut state = use_context::<State>();
+    let toasts = use_toasts();
+    use_effect(move || {
+        let status = (state.status)();
+        if !status.is_empty() {
+            toasts.show(ToastOptions {
+                tone: ToastTone::Success,
+                body: Some(status),
+                ..ToastOptions::default()
+            });
+            state.status.set(String::new());
+        }
+    });
     rsx! {
-        if !status.is_empty() { div { class: "a206-status", role: "status", "{status}" } }
         if let Some(report) = state.outage.read().clone() {
             div { class: "a206-status", ErrorNotice { report, title: "Gateway unreachable".to_string() } }
         }

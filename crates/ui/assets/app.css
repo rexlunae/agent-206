@@ -14,11 +14,13 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-plan { display: flex; flex-direction: column; gap: var(--fc-space-2); }
 .a206-plan-steps { display: flex; flex-direction: column; gap: var(--fc-space-2); margin: 0; padding-inline-start: 0; list-style: none; }
 .a206-number { font-family: var(--fc-font-family-mono, monospace); font-size: .7rem; color: var(--fc-content-muted, var(--fc-color-text-muted)); }
-.a206-messages { flex: 1; min-block-size: 100px; overflow: auto; padding: var(--fc-space-3) var(--fc-space-4); }
+.a206-messages { flex: 1; min-block-size: 100px; overflow: auto; padding: var(--fc-space-4) var(--fc-space-4) var(--fc-space-6); }
+.a206-messages-inner { max-inline-size: 56rem; margin-inline: auto; display: flex; flex-direction: column; gap: var(--fc-space-4); }
 .a206-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .a206-message-reasoning { overflow-wrap: anywhere; line-height: 1.55; color: var(--fc-color-text-muted); margin: 0; }
 .a206-messages .fc-msg__body { overflow-wrap: anywhere; line-height: 1.55; }
-.a206-composer { padding: var(--fc-space-2) var(--fc-space-3) var(--fc-space-3); flex: none; container-type: inline-size; }
+.a206-composer { padding: var(--fc-space-2) var(--fc-space-4) var(--fc-space-4); flex: none; container-type: inline-size; }
+.a206-composer-inner { max-inline-size: 56rem; margin-inline: auto; }
 .a206-compose-surface { border: 1px solid var(--fc-color-accent-border); padding: var(--fc-space-2); background: var(--fc-composer-bg, var(--fc-color-bg-raised)); overflow: visible; border-radius: min(var(--fc-radius-xl), 1rem); box-shadow: var(--fc-shadow-raised); }
 .a206-compose-surface:focus-within { border-color: var(--fc-color-border-interactive); }
 .a206-compose-input { display: block; inline-size: 100%; min-block-size: 2.25rem; max-block-size: 9rem; field-sizing: content; resize: none; padding: var(--fc-space-2); border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: .875rem; line-height: 1.5; }
@@ -35,7 +37,6 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-model-select { flex: 0 1 auto; }
 .a206-model-picker { display: flex; align-items: center; gap: var(--fc-space-0-5); min-inline-size: 0; }
 .a206-context-widget { white-space: nowrap; color: var(--fc-color-text-muted); gap: var(--fc-space-1); font-variant-numeric: tabular-nums; }
-.a206-context-dot { inline-size: .5rem; block-size: .5rem; border: 1.5px solid currentColor; border-radius: 50%; opacity: .7; }
 .a206-compose-toolbar .a206-compose-send { inline-size: 1.875rem; padding: 0; border-radius: 50%; }
 .a206-status { padding: var(--fc-space-2) var(--fc-space-4); background: var(--fc-color-bg-muted); font-size: .8rem; }
 .a206-error-causes { margin-block: var(--fc-space-1) 0; padding-inline-start: var(--fc-space-4); }

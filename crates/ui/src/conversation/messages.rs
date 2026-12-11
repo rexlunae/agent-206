@@ -25,6 +25,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
     rsx! { div { class: "a206-messages",
         onmounted: move |event: MountedEvent| follow.mounted(event.data()),
         onscroll: move |event: ScrollEvent| follow.scrolled(&event),
+        div { class: "a206-messages-inner",
         if thread.messages.is_empty() {
             Card { variant: CardVariant::Feature, class: "a206-chat-welcome",
                 EmptyState { compact: true, title: rsx! { "New conversation" },
@@ -80,6 +81,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
         if running { {let (state, label) = run_status(&thread); rsx! { AgentStatus { state, label: rsx! { "{label}" } } }} }
         if let Some(report) = thread.error.clone().filter(|_| !running && thread.state == RunState::Failed) {
             crate::error::ErrorNotice { report, title: "Run failed".to_string() }
+        }
         }
     } }
 }
