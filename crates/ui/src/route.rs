@@ -739,8 +739,15 @@ pub(crate) mod tests {
         let mut page = Live::page(snapshot, move || rsx! { Conversing { id } });
         page.click_named("Conversation details");
         page.click("fc-btn--ghost !fc-btn--sm");
-        // Compact earlier messages, which the stand-in gateway refuses.
-        page.click("fc-btn--secondary fc-btn--sm");
+        // Compact earlier messages, which the stand-in gateway refuses. The
+        // section also offers the mode's defaults, so the button is found by
+        // what it says it does.
+        let compact = page.found(|attributes| {
+            attributes
+                .get("title")
+                .is_some_and(|title| title.starts_with("Summarize"))
+        });
+        page.click_on(page.one("compact", compact));
         let html = page.html();
         let dialog = html.split("<dialog").nth(1).expect("the details are open");
         assert!(
@@ -1168,10 +1175,10 @@ pub(crate) mod tests {
                 section.label()
             );
         }
-        // Appearance, Mode prompts, Get started and Import open as dialogs from General.
+        // Appearance, Mode prompts & defaults, Get started and Import open as dialogs from General.
         assert!(!html.contains("href=\"/settings/appearance\""));
         assert!(html.contains("Change appearance"));
-        assert!(html.contains("Edit mode prompts"));
+        assert!(html.contains("Edit mode defaults"));
         app.go(Route::Security {});
         let sec = app.html();
         assert!(sec.contains("Encrypted vault") && !sec.contains(SETTINGS_PANE));
