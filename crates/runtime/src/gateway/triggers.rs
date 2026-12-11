@@ -73,7 +73,8 @@ impl Gateway {
         author: TriggerAuthor,
     ) -> Result<Trigger> {
         let created = now();
-        let (draft, next) = checked(draft, created)?;
+        let draft = checked(draft, created)?;
+        let next = first_due(&draft.source, created)?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         target(&store, &agents, &draft)?;
@@ -110,7 +111,8 @@ impl Gateway {
         expected_revision: u64,
         draft: TriggerDraft,
     ) -> Result<Trigger> {
-        let (draft, next) = checked(draft, now())?;
+        let at = now();
+        let draft = checked(draft, at)?;
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
         let mut trigger = found(&store, id)?;
@@ -119,8 +121,13 @@ impl Gateway {
             GatewayError::Conflict("the trigger changed since it was read"),
         )?;
         target(&store, &agents, &draft)?;
-        if draft.source != trigger.source && trigger.enabled {
-            trigger.next = next;
+        // Only a new schedule must still come due; an unchanged one keeps
+        // when it is next due, or that it is done.
+        if draft.source != trigger.source {
+            let next = first_due(&draft.source, at)?;
+            if trigger.enabled {
+                trigger.next = next;
+            }
         }
         // A ticket of another project or agent is no longer this trigger's
         // to comment on.
@@ -551,8 +558,8 @@ fn next_revision(trigger: &Trigger) -> Result<u64> {
 }
 
 /// The draft with its name trimmed and its schedule resolved against
-/// `now`, and when it is first due; refused when out of bounds.
-fn checked(mut draft: TriggerDraft, now: u64) -> Result<(TriggerDraft, Option<u64>)> {
+/// `now`; refused when out of bounds.
+fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
     draft.name = draft.name.trim().to_owned();
     check(
         !draft.name.is_empty() && draft.name.len() <= MAX_NAME,
@@ -607,8 +614,7 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<(TriggerDraft, Option<u6
             TriggerSource::TicketEvent { on, filter }
         }
     };
-    let next = first_due(&draft.source, now)?;
-    Ok((draft, next))
+    Ok(draft)
 }
 
 /// The project exists, and the target agent exists and is staffed on it.

@@ -7,8 +7,8 @@ use a206_core::{
     tickets::{Party, TicketStatus},
     tickets::{TicketKind, TicketPriority},
     triggers::{
-        Firing, TicketChangeKind, TicketFilter, TicketTemplate, Trigger, TriggerAction,
-        TriggerDraft, TriggerSource,
+        Firing, FiringOutcome, TicketChangeKind, TicketFilter, TicketTemplate, Trigger,
+        TriggerAction, TriggerDraft, TriggerSource,
     },
 };
 use a206_runtime::client::Client;
@@ -217,6 +217,15 @@ fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
     })
 }
 
+/// A firing the gateway refused fails the command, with its report, after
+/// the trigger is printed.
+fn refusal(trigger: &Trigger) -> Result<()> {
+    match trigger.last.as_ref().map(|firing| &firing.outcome) {
+        Some(FiringOutcome::Refused(report)) => Err(report.clone().into()),
+        _ => Ok(()),
+    }
+}
+
 fn print(value: &impl Serialize) -> Result<()> {
     print!("{}", toml::to_string_pretty(value)?);
     Ok(())
@@ -280,7 +289,13 @@ pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
         TriggerCommand::Disable { id } => {
             one(client, Command::SetTriggerEnabled { id, enabled: false }).await
         }
-        TriggerCommand::Fire { id } => one(client, Command::FireTrigger { id }).await,
+        TriggerCommand::Fire { id } => match call(client, Command::FireTrigger { id }).await? {
+            Reply::Trigger(trigger) => {
+                print(&*trigger)?;
+                refusal(&trigger)
+            }
+            _ => bail!("gateway did not return the trigger"),
+        },
         TriggerCommand::Firings { id } => {
             match call(client, Command::TriggerFirings { id }).await? {
                 Reply::TriggerFirings(firings) => {
@@ -411,6 +426,58 @@ mod tests {
             .is_err()
         );
         assert!(change_kind("status=nowhere").is_err());
+    }
+
+    #[test]
+    fn a_refused_firing_fails_the_command() {
+        let report = a206_core::ErrorReport {
+            kind: a206_core::ErrorKind::Conflict,
+            message: "the agent is not staffed on the ticket's project".into(),
+            source: None,
+            correlation: None,
+        };
+        let firing = |outcome| Firing {
+            id: Uuid::new_v4(),
+            at: 1,
+            due: None,
+            by_hand: true,
+            outcome,
+            ended: Some(1),
+            chain: vec![],
+        };
+        let mut trigger = Trigger {
+            id: Uuid::new_v4(),
+            name: "n".into(),
+            project: Uuid::new_v4(),
+            agent: "a".into(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at: 2 },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: "t".into(),
+                    brief: String::new(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+            enabled: true,
+            author: Default::default(),
+            created: 1,
+            next: None,
+            last: Some(firing(FiringOutcome::Refused(report))),
+            opened: None,
+            revision: 1,
+        };
+        assert!(refusal(&trigger).is_err());
+        trigger.last = Some(firing(FiringOutcome::Opened {
+            ticket: Uuid::new_v4(),
+        }));
+        assert!(refusal(&trigger).is_ok());
     }
 
     #[test]

@@ -357,6 +357,38 @@ async fn a_missed_time_fires_once_and_says_how_late() {
     assert!(!fired.enabled);
     assert_eq!(fired.next, None);
     assert_eq!(setup.open_count().await, 1);
+    // Done, it can still be renamed with its passed time unchanged.
+    let mut renamed = setup.draft(Schedule::At { at }, true);
+    renamed.name = nonce();
+    let edited = trigger(
+        send(
+            &setup.gateway,
+            Command::EditTrigger {
+                id: fired.id,
+                expected_revision: fired.revision,
+                draft: renamed.clone(),
+            },
+        )
+        .await,
+    );
+    assert_eq!(edited.name, renamed.name);
+    assert_eq!(edited.next, None);
+    // A new time that has passed is refused.
+    let refused = send(
+        &setup.gateway,
+        Command::EditTrigger {
+            id: fired.id,
+            expected_revision: edited.revision,
+            draft: setup.draft(
+                Schedule::At {
+                    at: a206_runtime::provider::now() - 60,
+                },
+                true,
+            ),
+        },
+    )
+    .await;
+    assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
 }
 
 /// An interval trigger fires once however many times passed, then waits
