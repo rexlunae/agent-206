@@ -1309,6 +1309,7 @@ fn comment(
         new: false,
         closure: None,
         asked_from: None,
+        failure: false,
     };
     fired.writes = vec![TriggerWrite::Save(Box::new(trigger.clone()))];
     store.persist_triggers(

@@ -947,3 +947,228 @@ async fn a_test_send_reaches_a_signal_group_through_the_running_session() {
     refused(request(&gateway, Command::SendTestMessage { destination }).await);
     assert_eq!(sends.lock().unwrap().len(), 1);
 }
+
+/// TKT-080 – TKT-081: a watcher posts the ticket events it names through
+/// the outbox, once, and its delivery is recorded on the history entry; a
+/// post the outbox refuses records the failure and leaves the ticket be; a
+/// watcher added afterwards posts nothing about what came before.
+#[tokio::test]
+async fn a_watcher_posts_ticket_events_and_records_each_delivery() {
+    let Setup {
+        gateway,
+        state: _state,
+        hooks,
+        hook,
+        key,
+        ..
+    } = setup(ProviderApi::OpenAi).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let Reply::Project(project) = request(
+        &gateway,
+        Command::CreateProject {
+            name: nonce(),
+            root: workspace.path().to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    else {
+        panic!("project creation failed");
+    };
+    let watch = |destination: &str, scope, events: &[watchers::WatchEvent]| {
+        let draft = watchers::WatcherDraft {
+            scope,
+            destination: destination.to_owned(),
+            events: events.iter().copied().collect(),
+        };
+        request(&gateway, Command::AddWatcher { draft })
+    };
+    let closed = [watchers::WatchEvent::Closed];
+    let scope = watchers::WatchScope::Project(project.id);
+    // Only a destination the outbox can post to, and at least one event.
+    let refused = |reply: Reply, kind| match reply {
+        Reply::Error(report) => assert_eq!(report.kind, kind, "{report:?}"),
+        reply => panic!("expected a refusal: {reply:?}"),
+    };
+    refused(
+        watch(&nonce(), scope.clone(), &closed).await,
+        ErrorKind::InvalidRequest,
+    );
+    refused(
+        watch(&hook, scope.clone(), &[]).await,
+        ErrorKind::InvalidRequest,
+    );
+    let Reply::Watcher(posts) = watch(&hook, scope.clone(), &closed).await else {
+        panic!("the watcher was not added");
+    };
+    // A second webhook, watched and then disconnected: its post is refused.
+    let gone = format!("h-{}", nonce());
+    let mut settings = gateway.snapshot().unwrap().settings;
+    let mut second = settings.messengers[0].clone();
+    second.name = gone.clone();
+    settings.messengers.push(second);
+    assert_eq!(
+        request(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let Reply::Watcher(fails) = watch(&gone, scope.clone(), &closed).await else {
+        panic!("the second watcher was not added");
+    };
+    assert_eq!(
+        request(&gateway, Command::DisconnectMessenger { name: gone }).await,
+        Reply::Ok
+    );
+    // A watcher of other events stays quiet.
+    let Reply::Watcher(_) = watch(&hook, scope.clone(), &[watchers::WatchEvent::Failed]).await
+    else {
+        panic!("the third watcher was not added");
+    };
+    let Reply::Watchers(listed) = request(&gateway, Command::Watchers).await else {
+        panic!("no watchers listed");
+    };
+    assert_eq!(listed.len(), 3);
+
+    let title = nonce();
+    let draft = tickets::TicketDraft {
+        project: project.id,
+        kind: tickets::TicketKind::Task,
+        title: title.clone(),
+        brief: nonce(),
+        acceptance: vec![],
+        priority: tickets::TicketPriority::Normal,
+        owner: tickets::Party::User,
+        parent: None,
+        depends_on: Default::default(),
+        links: vec![],
+        backlog: false,
+    };
+    let Reply::Ticket(opened) = request(&gateway, Command::OpenTicket { draft }).await else {
+        panic!("the ticket was not opened");
+    };
+    let Reply::Ticket(done) = request(
+        &gateway,
+        Command::ChangeTicket {
+            id: opened.ticket.id,
+            expected_revision: Some(opened.ticket.revision),
+            change: tickets::TicketChange::Status(tickets::StatusChange::Done),
+        },
+    )
+    .await
+    else {
+        panic!("the ticket was not closed");
+    };
+    // Added after the close: it posts nothing about it.
+    let Reply::Watcher(late) = watch(&hook, scope.clone(), &closed).await else {
+        panic!("the late watcher was not added");
+    };
+
+    gateway.post_to_watchers().unwrap();
+    let history = |gateway: &Gateway| {
+        let gateway = gateway.clone();
+        let id = opened.ticket.id;
+        async move {
+            match request(
+                &gateway,
+                Command::TicketHistory {
+                    id,
+                    before: None,
+                    limit: 50,
+                },
+            )
+            .await
+            {
+                Reply::TicketHistory(history) => history,
+                reply => panic!("no history: {reply:?}"),
+            }
+        }
+    };
+    let settled = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let page = history(&gateway).await;
+            if page.posts.len() == 2
+                && page
+                    .posts
+                    .iter()
+                    .all(|post| post.delivery != schedule::Delivery::Posting)
+            {
+                return page;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(wait("the watchers' posts"));
+    let close = settled
+        .entries
+        .iter()
+        .find(|entry| {
+            matches!(
+                entry.event,
+                tickets::TicketEvent::Status {
+                    to: tickets::TicketStatus::Done,
+                    ..
+                }
+            )
+        })
+        .unwrap()
+        .seq;
+    let post = |watcher: Id| {
+        settled
+            .posts
+            .iter()
+            .find(|post| post.watcher == watcher)
+            .unwrap_or_else(|| panic!("no post by {watcher}"))
+    };
+    assert_eq!(post(posts.id).seq, close);
+    assert_eq!(post(posts.id).events, closed.into_iter().collect());
+    assert!(matches!(
+        post(posts.id).delivery,
+        schedule::Delivery::Sent { .. }
+    ));
+    assert_eq!(post(fails.id).seq, close);
+    assert!(matches!(
+        post(fails.id).delivery,
+        schedule::Delivery::Failed(_)
+    ));
+    assert!(settled.posts.iter().all(|post| post.watcher != late.id));
+    let delivered = hooks.received.lock().unwrap().clone();
+    let [(at, body)] = delivered.as_slice() else {
+        panic!("one post: {delivered:?}");
+    };
+    assert_eq!(at, &key);
+    let content = body["content"].as_str().unwrap();
+    assert!(content.contains(&title), "{content}");
+    assert!(content.contains("closed as Done"), "{content}");
+    // The failed post changed nothing on the ticket.
+    let Reply::Ticket(after) = request(
+        &gateway,
+        Command::Ticket {
+            id: opened.ticket.id,
+        },
+    )
+    .await
+    else {
+        panic!("no ticket");
+    };
+    assert_eq!(after.ticket.revision, done.ticket.revision);
+    // Another pass posts nothing again.
+    gateway.post_to_watchers().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(hooks.received.lock().unwrap().len(), 1);
+
+    // Removed, a watcher is gone from the list; its post stays.
+    assert_eq!(
+        request(&gateway, Command::RemoveWatcher { id: posts.id }).await,
+        Reply::Ok
+    );
+    refused(
+        request(&gateway, Command::RemoveWatcher { id: posts.id }).await,
+        ErrorKind::NotFound,
+    );
+    assert!(
+        history(&gateway)
+            .await
+            .posts
+            .iter()
+            .any(|p| p.watcher == posts.id)
+    );
+}

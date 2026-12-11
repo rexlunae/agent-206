@@ -6,7 +6,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 mod tickets;
+/// A ticket for tests outside the store.
+#[cfg(test)]
+pub(crate) use tickets::tests::ticket as test_ticket;
 mod triggers;
+pub(crate) mod watchers;
 pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};
 pub use triggers::{Fired, QueuedChange, TriggerWrite};
 
@@ -134,6 +138,8 @@ impl Store {
         db.execute_batch(triggers::SCHEMA)?;
         triggers::migrate(&db)?;
         triggers::unrecorded(&db)?;
+        db.execute_batch(watchers::SCHEMA)?;
+        watchers::unrecorded(&db)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -329,6 +335,7 @@ impl Store {
             tickets.writes,
             tickets.fired.map(|fired| fired.chain.as_slice()),
         )?;
+        watchers::queue_watched(&tx, tickets.writes)?;
         for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),
