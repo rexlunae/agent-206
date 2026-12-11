@@ -463,8 +463,8 @@ fn trigger_checks_show_their_extension_arguments_and_whether_they_fired() {
 
 mod trigger_tests {
     use super::super::{
-        trigger_form::{Answers, Does, Fires, Incomplete, draft, fire_choices},
-        triggers::describe_source,
+        trigger_form::{Answers, Does, Fires, Incomplete, draft, fire_choices, still_offered},
+        triggers::{describe_source, ran_out},
     };
     use super::*;
     use crate::route::tests::Live;
@@ -676,6 +676,36 @@ mod trigger_tests {
             text: String::new(),
             deliver_to: None,
         }
+    }
+
+    #[test]
+    fn a_spent_one_time_trigger_is_done_and_not_offered_to_resume() {
+        let project = Uuid::new_v4();
+        let at = 1_000 + arbitrary(1_000_000);
+        let mut once = trigger(
+            project,
+            TriggerSource::Clock {
+                schedule: Schedule::At { at },
+            },
+            ticket_action(&unique("title")),
+        );
+        // Running, or paused before its time: it can still be resumed.
+        assert!(!ran_out(&once, at + 1));
+        once.enabled = false;
+        assert!(!ran_out(&once, at - 1));
+        assert!(ran_out(&once, at));
+        // A repeating schedule always has a next time.
+        once.source = TriggerSource::Clock { schedule: hourly() };
+        assert!(!ran_out(&once, at + 1));
+    }
+
+    #[test]
+    fn a_conversation_chosen_for_another_agent_is_no_choice() {
+        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let offered = vec![SelectChoice::new(mine.to_string(), unique("title"))];
+        assert_eq!(still_offered(Some(mine), &offered), Some(mine));
+        assert_eq!(still_offered(Some(theirs), &offered), None);
+        assert_eq!(still_offered(None, &offered), None);
     }
 
     #[test]

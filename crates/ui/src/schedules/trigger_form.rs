@@ -231,6 +231,15 @@ fn agent_conversations(
         .collect()
 }
 
+/// `conversation`, if it is still one of the `offered` choices: a choice
+/// made for another project or agent is no choice for this one.
+pub(super) fn still_offered(conversation: Option<Uuid>, offered: &[SelectChoice]) -> Option<Uuid> {
+    conversation.filter(|id| {
+        let id = id.to_string();
+        offered.iter().any(|choice| choice.value == id)
+    })
+}
+
 /// The form that adds a trigger, in a dialog. It closes once the gateway
 /// accepted it; a refusal stays inside it.
 #[component]
@@ -247,7 +256,7 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
     let brief = use_signal(String::new);
     let priority = use_signal(|| TicketPriority::Normal);
     let coalesce = use_signal(|| true);
-    let conversation = use_signal(|| None::<Uuid>);
+    let mut conversation = use_signal(|| None::<Uuid>);
     let text = use_signal(String::new);
     let deliver_to = use_signal(|| None::<String>);
     let when = When::use_when();
@@ -259,6 +268,8 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
             .collect::<Vec<_>>()
     });
     let agents = use_memo(move || staffed(&state.data.read(), project()));
+    let offered =
+        use_memo(move || agent_conversations(&state.data.read(), project(), agent().as_deref()));
     let project_shown = use_memo(move || project().map(|p| p.to_string()));
     let agent_shown = use_memo(move || agent.cloned());
     let answers = Answers {
@@ -273,7 +284,7 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
         brief: brief(),
         priority: priority(),
         coalesce: coalesce(),
-        conversation: conversation(),
+        conversation: still_offered(conversation(), &offered.read()),
         text: text(),
         deliver_to: deliver_to(),
     };
@@ -293,11 +304,11 @@ pub(super) fn AddTrigger(onclose: EventHandler<()>) -> Element {
         GridAuto {
             Field { label: rsx! { "Name" }, Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "Nightly triage" } }
             Field { label: rsx! { "Project" }, Select { label: name!("Project the trigger acts on"), value: ReadSignal::from(project_shown), placeholder: "Choose a project", options: projects(),
-                onchange: move |id: String| { project.set(id.parse().ok()); agent.set(None); } } }
+                onchange: move |id: String| { project.set(id.parse().ok()); agent.set(None); conversation.set(None); } } }
             Field { label: rsx! { "Agent" }, hint: rsx! { "Agents staffed on the project, from Agents." },
                 Select { label: name!("Agent the trigger acts for"), value: ReadSignal::from(agent_shown), placeholder: "Choose an agent",
                     options: agents().into_iter().map(|a| SelectChoice::new(a.clone(), a)).collect(),
-                    onchange: move |id: String| agent.set(Some(id)) } }
+                    onchange: move |id: String| { agent.set(Some(id)); conversation.set(None); } } }
             FireFields { fires, inputs, changes }
             if timed { RepeatFields { when, invalid } }
             DoFields { does, title, brief, priority, coalesce, conversation, text, deliver_to, project: project(), agent: agent(), checks: fires().checks() }

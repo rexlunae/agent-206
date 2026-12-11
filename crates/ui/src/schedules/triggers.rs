@@ -197,9 +197,17 @@ fn sorted(list: &[Trigger]) -> Vec<&Trigger> {
 
 /// One trigger: what fires it, what it does for whom, how its latest firing
 /// went, and its controls.
+/// Whether `trigger` ran out of times: a one-time schedule, paused, whose
+/// time has passed by `now`. Resuming it would only be refused.
+pub(super) fn ran_out(trigger: &Trigger, now: u64) -> bool {
+    !trigger.enabled
+        && matches!(trigger.source.schedule(), Some(a206_core::Schedule::At { at }) if *at <= now)
+}
+
 #[component]
 fn TriggerCard(trigger: Trigger, names: Names) -> Element {
     let id = trigger.id;
+    let done = ran_out(&trigger, crate::catalogs::now());
     let history = use_signal(|| false);
     let author = match &trigger.author {
         TriggerAuthor::User => "Added by you".to_owned(),
@@ -215,7 +223,7 @@ fn TriggerCard(trigger: Trigger, names: Names) -> Element {
         CardHeader { CardTitle { "{trigger.name}" } CardSubtitle { "{describe_source(&trigger.source, &names.plugins)}" } }
         CardBody {
             Cluster {
-                if trigger.enabled { Badge { tone: BadgeTone::Accent, "Active" } } else { Badge { "Paused" } }
+                if trigger.enabled { Badge { tone: BadgeTone::Accent, "Active" } } else if done { Badge { "Done" } } else { Badge { "Paused" } }
                 if let Some(kind) = kind { Badge { "{kind}" } }
                 Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{author}" }
             }
@@ -224,7 +232,7 @@ fn TriggerCard(trigger: Trigger, names: Names) -> Element {
             TriggerTiming { trigger: trigger.clone() }
             if history() { FiringHistory { trigger: trigger.clone() } }
         }
-        CardFooter { TriggerActions { id, enabled: trigger.enabled, history } }
+        CardFooter { TriggerActions { id, enabled: trigger.enabled, done, history } }
     } }
 }
 
@@ -288,13 +296,14 @@ fn FiringFailures(firing: Firing, refused: &'static str, failed: &'static str) -
     }
 }
 
-/// Pause or resume, fire now, show the history, remove.
+/// Pause or resume (unless its one time has passed), fire now, show the
+/// history, remove.
 #[component]
-fn TriggerActions(id: Uuid, enabled: bool, history: Signal<bool>) -> Element {
+fn TriggerActions(id: Uuid, enabled: bool, done: bool, history: Signal<bool>) -> Element {
     let state = use_context::<State>();
     let mut history = history;
     rsx! {
-        Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::SetTriggerEnabled { id, enabled: !enabled }), if enabled { "Pause" } else { "Resume" } }
+        if !done { Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::SetTriggerEnabled { id, enabled: !enabled }), if enabled { "Pause" } else { "Resume" } } }
         Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::FireTrigger { id }), "Fire now" }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| history.toggle(), if history() { "Hide firings" } else { "Firings" } }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| dispatch(state, Command::RemoveTrigger { id }), "Remove" }
