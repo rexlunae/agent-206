@@ -124,6 +124,8 @@ fn beside(ticket: &TicketSummary, agents: Option<&a206_core::Agents>) -> String 
 fn Board(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
     let mut creating = use_signal(|| false);
     let mut closed = use_signal(|| false);
+    let mut layout = use_signal(|| "board".to_owned());
+    let layout_group = Id::try_from(format!("ticket-board-layout-{project}")).ok();
     let (tickets, mut pages) = use_pages(move || query(project, *closed.peek()));
     let now = crate::catalogs::now();
     let page = tickets.value.read().clone();
@@ -131,9 +133,23 @@ fn Board(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
     rsx! { PageSection { title: "Tickets",
         note: "Work orders: who is doing what in this project, by status. Open one to see who has held it, its acceptance criteria and its history.",
         actions: rsx! {
-            Button { variant: ButtonVariant::Primary, size: ButtonSize::Sm, aria_haspopup: "dialog", aria_label: "New ticket",
-                onclick: move |_| creating.set(true),
-                Icon { name: IconName::Plus, size: IconSize::Sm } "New ticket" }
+            Cluster { gap: ClusterGap::S2,
+                if let Some(group_id) = layout_group {
+                    Segmented {
+                        legend: name!("Ticket view layout"),
+                        segments: Segments::Single {
+                            name: group_id,
+                            value: Some(layout()),
+                            onchange: Some(EventHandler::new(move |next: String| layout.set(next))),
+                        },
+                        Segment { value: "board", "Board" }
+                        Segment { value: "list", "List" }
+                    }
+                }
+                Button { variant: ButtonVariant::Primary, size: ButtonSize::Sm, aria_haspopup: "dialog", aria_label: "New ticket",
+                    onclick: move |_| creating.set(true),
+                    Icon { name: IconName::Plus, size: IconSize::Sm } "New ticket" }
+            }
         },
         Toggle { label: rsx! { "Show done and cancelled tickets" }, selected: closed(),
             onchange: move |show: bool| { closed.set(show); pages.set(1); tickets.reload(); } }
@@ -147,14 +163,55 @@ fn Board(project: Uuid, agents: Fresh<a206_core::Agents>) -> Element {
                     title: rsx! { "No tickets yet" },
                     body: rsx! { "A ticket assigns a piece of this project's work to an agent, or to you, and follows it until it is done." } }
             },
-            Some(page) => rsx! {
-                for status in TicketStatus::ALL {
-                    TicketGroup { key: "{status:?}", title: status.label(), now,
-                        rows: page.tickets.iter().filter(|t| t.status == status)
-                            .map(|t| (t.clone(), Some(beside(t, names.as_ref())))).collect::<Vec<_>>() }
+            Some(page) => {
+                let count_of = |status: TicketStatus| {
+                    page.tickets.iter().filter(|t| t.status == status).count()
+                };
+                let ready_count = count_of(TicketStatus::Ready);
+                let active_count = count_of(TicketStatus::Active);
+                let waiting_count = count_of(TicketStatus::Waiting);
+                let review_count = count_of(TicketStatus::Review);
+                let is_board = layout() == "board";
+                rsx! {
+                    GridAuto {
+                        Metric { label: name!("Ready tickets"), title: rsx! { "Ready" },
+                            value: Some(ready_count as f64), display: ready_count.to_string() }
+                        Metric { label: name!("Active tickets"), title: rsx! { "Active" },
+                            value: Some(active_count as f64), display: active_count.to_string() }
+                        Metric { label: name!("Waiting tickets"), title: rsx! { "Waiting" },
+                            status: (waiting_count > 0).then(|| rsx! { Badge { tone: BadgeTone::Warning, dot: true, "Blocked" } }),
+                            value: Some(waiting_count as f64), display: waiting_count.to_string() }
+                        Metric { label: name!("In review tickets"), title: rsx! { "In review" },
+                            value: Some(review_count as f64), display: review_count.to_string() }
+                    }
+                    if is_board {
+                        div { class: "a206-kanban-board",
+                            for status in TicketStatus::ALL {
+                                {
+                                    let rows: Vec<_> = page.tickets.iter()
+                                        .filter(|t| t.status == status)
+                                        .map(|t| (t.clone(), Some(beside(t, names.as_ref()))))
+                                        .collect();
+                                    (!rows.is_empty()).then(|| rsx! {
+                                        Card { key: "{status:?}", variant: CardVariant::Subtle, class: "a206-kanban-col",
+                                            CardBody {
+                                                TicketGroup { title: status.label(), now, rows }
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                        }
+                    } else {
+                        for status in TicketStatus::ALL {
+                            TicketGroup { key: "{status:?}", title: status.label(), now,
+                                rows: page.tickets.iter().filter(|t| t.status == status)
+                                    .map(|t| (t.clone(), Some(beside(t, names.as_ref())))).collect::<Vec<_>>() }
+                        }
+                    }
+                    Older { tickets, pages }
                 }
-                Older { tickets, pages }
-            },
+            }
         }
         if creating() {
             NewTicketDialog { project, onclose: move |_| creating.set(false) }
