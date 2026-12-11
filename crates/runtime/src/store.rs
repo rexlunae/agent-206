@@ -6,6 +6,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 mod tickets;
+/// A ticket for tests outside the store.
+#[cfg(test)]
+pub(crate) use tickets::tests::ticket as test_ticket;
 mod triggers;
 pub(crate) mod watchers;
 pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};

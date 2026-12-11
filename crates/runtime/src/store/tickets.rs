@@ -660,12 +660,12 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use a206_core::tickets::{Requester, TicketKind, TicketPriority, TicketStatus};
     use std::collections::{BTreeMap, BTreeSet};
 
-    pub(in crate::store) fn ticket(assignee: &str, conversations: BTreeMap<String, Id>) -> Ticket {
+    pub(crate) fn ticket(assignee: &str, conversations: BTreeMap<String, Id>) -> Ticket {
         Ticket {
             id: Id::new_v4(),
             key: "B-1".into(),

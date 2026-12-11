@@ -725,11 +725,27 @@ impl Gateway {
         if !start.news.is_empty() && matches!(error, GatewayError::AgentUnavailable(_)) {
             return Ok(());
         }
-        if ticket.status != TicketStatus::Active
-            || ticket.assignee != Party::Agent(start.agent.clone())
+        if ticket.assignee != Party::Agent(start.agent.clone())
             || ticket.conversations.get(&start.agent) != Some(&start.conversation)
             || running
         {
+            return Ok(());
+        }
+        // A review that could not start, while it is still the review sent
+        // last: the user decides it, told it failed (TKT-080), rather than
+        // later as a review that stopped with no known result.
+        if ticket.status == TicketStatus::Review {
+            let started = store.review_started(ticket.id)?;
+            let current = start.news.is_empty()
+                && started.is_some()
+                && started == sent_for_review(&store, ticket.id)?;
+            if !current {
+                return Ok(());
+            }
+            let text = format!("The review could not start: {}", report.message);
+            return ask_user(&mut store, ticket, number, text, true);
+        }
+        if ticket.status != TicketStatus::Active {
             return Ok(());
         }
         // Its model's listing expired since the start was prepared: the

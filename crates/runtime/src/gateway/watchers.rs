@@ -4,12 +4,15 @@
 //! be enabled and the chat allowed, and its delivery is recorded on the
 //! history entry it reports. A failed post never changes the ticket. Only
 //! the user's commands reach watchers; agents have no tool for them.
-use super::{Gateway, GatewayError, Result, check, tickets::stored};
-use crate::{provider::now, store::watchers::Claimed};
+use super::{Gateway, GatewayError, Result, check, ticket_desk::scrub, tickets::stored};
+use crate::{
+    provider::now,
+    store::watchers::{Claimed, cut},
+};
 use a206_core::{
     Id,
     tickets::Party,
-    watchers::{MAX_WATCHERS, WatchEvent, WatchScope, Watcher, WatcherDraft},
+    watchers::{MAX_QUOTE, MAX_WATCHERS, WatchEvent, WatchScope, Watcher, WatcherDraft},
 };
 
 /// Queued entries claimed in one pass; the next pass takes the rest.
@@ -126,12 +129,59 @@ pub(super) fn post_text(post: &Claimed) -> String {
             Party::User => "was sent to you for review".to_owned(),
         }
     };
-    let mut text = format!("{} {}: {what}", ticket.key, ticket.title);
+    // Each piece of ticket text is redacted on its own, as for a brief,
+    // and the quote before it is cut: a post leaves the gateway.
+    let (title, _) = scrub(&ticket.title);
+    let mut text = format!("{} {title}: {what}", ticket.key);
     if (has(WatchEvent::Failed) || has(WatchEvent::WaitingOnUser))
         && let Some(quote) = &post.watched.quote
     {
         text.push_str("\n\n");
-        text.push_str(quote);
+        text.push_str(&cut(&scrub(quote).0, MAX_QUOTE));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::watchers::Watched;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_post_redacts_the_title_and_the_quote_before_cutting_it() {
+        let token = || {
+            let random = format!("{}{}", Id::new_v4().simple(), Id::new_v4().simple());
+            format!("ghp_{}", &random[..36])
+        };
+        let (in_title, in_quote) = (token(), token());
+        let mut ticket = crate::store::test_ticket("rae", Default::default());
+        ticket.title = format!("Rotate {in_title}");
+        // The credential straddles the cut: cut first, its start would
+        // no longer look like one.
+        let pad = "x".repeat(MAX_QUOTE - 10);
+        let events = BTreeSet::from([WatchEvent::Failed, WatchEvent::WaitingOnUser]);
+        let post = Claimed {
+            watched: Watched {
+                ticket,
+                seq: 1,
+                events: events.clone(),
+                quote: Some(format!("{pad} {in_quote}")),
+                handed_from: None,
+            },
+            watcher: Watcher {
+                id: Id::new_v4(),
+                scope: WatchScope::Agent("rae".into()),
+                destination: "hook".into(),
+                events: events.clone(),
+                created: 1,
+            },
+            events,
+        };
+        let text = post_text(&post);
+        assert!(!text.contains(&in_title), "{text}");
+        assert!(!text.contains(&in_quote[..8]), "{text}");
+        assert!(text.contains("[redacted github_token]"), "{text}");
+        assert!(text.contains("failed and waits on you"), "{text}");
+    }
 }

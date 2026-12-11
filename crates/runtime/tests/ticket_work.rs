@@ -136,6 +136,80 @@ impl Desk {
     }
 }
 
+/// A watcher of the desk's project's failures, posting to a webhook that
+/// is disabled and has no credential, so each post fails and says so.
+async fn watch_failures(desk: &Desk) -> a206_core::Id {
+    let hook = format!("h-{}", nonce());
+    let mut settings = desk.gateway.snapshot().unwrap().settings;
+    settings
+        .messengers
+        .push(a206_core::messengers::MessengerConfig {
+            endpoint: Some("https://hooks.invalid".into()),
+            ..a206_core::messengers::MessengerConfig::new(
+                hook.clone(),
+                a206_core::messengers::MessengerKind::Webhook,
+            )
+        });
+    assert_eq!(
+        request(&desk.gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let draft = a206_core::watchers::WatcherDraft {
+        scope: a206_core::watchers::WatchScope::Project(desk.project),
+        destination: hook,
+        events: [a206_core::watchers::WatchEvent::Failed].into(),
+    };
+    let Reply::Watcher(watcher) = request(&desk.gateway, Command::AddWatcher { draft }).await
+    else {
+        panic!("the watcher was not added");
+    };
+    watcher.id
+}
+
+/// The ticket's one watcher post, once delivered: a failure, from the
+/// watcher, that failed to post.
+async fn failed_post(desk: &Desk, ticket: a206_core::Id, watcher: a206_core::Id) {
+    desk.gateway.post_to_watchers().unwrap();
+    let posts = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let Reply::TicketHistory(history) = request(
+                &desk.gateway,
+                Command::TicketHistory {
+                    id: ticket,
+                    before: None,
+                    limit: 50,
+                },
+            )
+            .await
+            else {
+                panic!("no history");
+            };
+            if history
+                .posts
+                .iter()
+                .any(|post| post.delivery != a206_core::schedule::Delivery::Posting)
+            {
+                return history.posts;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(wait("the watcher's post"));
+    let [post] = posts.as_slice() else {
+        panic!("one post: {posts:?}");
+    };
+    assert_eq!(post.watcher, watcher);
+    assert!(
+        matches!(post.delivery, a206_core::schedule::Delivery::Failed(_)),
+        "{post:?}"
+    );
+    assert_eq!(
+        post.events,
+        [a206_core::watchers::WatchEvent::Failed].into()
+    );
+}
+
 /// The newest comment the gateway wrote on the ticket.
 fn gateway_comment(view: &TicketView) -> String {
     view.recent
@@ -303,31 +377,7 @@ async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
     // An agent naming no model has nothing to run on.
     let desk = Desk::open(workspace.path(), gateway, None, 2).await;
     // A watcher of the project's failures hears of it (TKT-080).
-    let hook = format!("h-{}", nonce());
-    let mut settings = desk.gateway.snapshot().unwrap().settings;
-    // Disabled and with no credential: its post fails, and says so.
-    settings
-        .messengers
-        .push(a206_core::messengers::MessengerConfig {
-            endpoint: Some("https://hooks.invalid".into()),
-            ..a206_core::messengers::MessengerConfig::new(
-                hook.clone(),
-                a206_core::messengers::MessengerKind::Webhook,
-            )
-        });
-    assert_eq!(
-        request(&desk.gateway, Command::SaveSettings(Box::new(settings))).await,
-        Reply::Ok
-    );
-    let draft = a206_core::watchers::WatcherDraft {
-        scope: a206_core::watchers::WatchScope::Project(desk.project),
-        destination: hook,
-        events: [a206_core::watchers::WatchEvent::Failed].into(),
-    };
-    let Reply::Watcher(watcher) = request(&desk.gateway, Command::AddWatcher { draft }).await
-    else {
-        panic!("the watcher was not added");
-    };
+    let watcher = watch_failures(&desk).await;
     let ticket = desk
         .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
         .await;
@@ -338,45 +388,7 @@ async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
     assert_eq!(now.ticket.status, TicketStatus::Waiting);
     assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
     assert!(gateway_comment(&now).contains("could not start"));
-    desk.gateway.post_to_watchers().unwrap();
-    let posts = tokio::time::timeout(PATIENCE, async {
-        loop {
-            let Reply::TicketHistory(history) = request(
-                &desk.gateway,
-                Command::TicketHistory {
-                    id: ticket.ticket.id,
-                    before: None,
-                    limit: 50,
-                },
-            )
-            .await
-            else {
-                panic!("no history");
-            };
-            if history
-                .posts
-                .iter()
-                .any(|post| post.delivery != a206_core::schedule::Delivery::Posting)
-            {
-                return history.posts;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(wait("the watcher's post"));
-    let [post] = posts.as_slice() else {
-        panic!("one post: {posts:?}");
-    };
-    assert_eq!(post.watcher, watcher.id);
-    assert!(
-        matches!(post.delivery, a206_core::schedule::Delivery::Failed(_)),
-        "{post:?}"
-    );
-    assert_eq!(
-        post.events,
-        [a206_core::watchers::WatchEvent::Failed].into()
-    );
+    failed_post(&desk, ticket.ticket.id, watcher).await;
 
     // Nothing starts while the gateway drains.
     desk.status(ticket.ticket.id, StatusChange::Ready).await;
@@ -2461,6 +2473,44 @@ async fn work_in_review_is_set_aside_or_reassigned() {
     assert_eq!(view.ticket.status, TicketStatus::Ready);
     assert_eq!(view.ticket.owner, Party::Agent(other.clone()));
     assert_eq!(view.ticket.assignee, Party::Agent(other));
+}
+
+#[tokio::test]
+async fn a_review_that_cannot_start_goes_to_the_user_as_a_failure() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // Its reviewer names no model, so the review has nothing to run on.
+    let reviewer = desk.add_agent(vec![], None, 8).await;
+    let owner = desk
+        .add_reviewed_agent(vec![], vec![reviewer.clone()], None, 8)
+        .await;
+    let watcher = watch_failures(&desk).await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(owner);
+    draft.acceptance = vec![];
+    let ticket = desk.ticket(draft).await.ticket;
+    let reply = request(
+        &desk.gateway,
+        Command::ChangeTicket {
+            id: ticket.id,
+            expected_revision: Some(ticket.revision),
+            change: TicketChange::Submit,
+        },
+    )
+    .await;
+    let Reply::Ticket(view) = reply else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(view.ticket.assignee, Party::Agent(reviewer));
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    ended(started.remove(0)).await;
+    let now = desk.get(ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Waiting);
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert!(gateway_comment(&now).contains("review could not start"));
+    failed_post(&desk, ticket.id, watcher).await;
 }
 
 #[tokio::test]

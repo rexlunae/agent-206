@@ -6,8 +6,8 @@ use super::{Result, Store, tickets::TicketWrite};
 use a206_core::{
     Id,
     schedule::Delivery,
-    tickets::{Ticket, TicketEntry, TicketEvent, TicketStatus, WaitingOn},
-    watchers::{MAX_QUOTE, WatchEvent, Watcher, WatcherPost},
+    tickets::{Arrival, Party, Ticket, TicketEntry, TicketEvent, TicketStatus, WaitingOn},
+    watchers::{WatchEvent, WatchScope, Watcher, WatcherPost},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::BTreeSet;
@@ -24,9 +24,27 @@ pub struct Watched {
     pub ticket: Ticket,
     pub seq: u64,
     pub events: BTreeSet<WatchEvent>,
-    /// The comment the same write added, cut to [`MAX_QUOTE`]: why it
-    /// waits on the user or how its run failed.
+    /// What the user is asked, when the write sent them the ticket with a
+    /// note, else the comment the same write added: why it waits on the
+    /// user or how its run failed. Kept whole, as the ticket holds it: the
+    /// post redacts it before cutting it to
+    /// [`MAX_QUOTE`](a206_core::watchers::MAX_QUOTE), so a cut never
+    /// splits a credential into a shape redaction would miss.
     pub quote: Option<String>,
+    /// The agent the same write took the ticket from, such as a reviewer
+    /// whose review failed: its watchers hear of it too, though the
+    /// ticket no longer names it.
+    #[serde(default)]
+    pub handed_from: Option<String>,
+}
+
+impl Watched {
+    /// Whether `scope` covers this entry: the ticket as written, or for an
+    /// agent's watchers, the agent the write took it from.
+    pub fn covered_by(&self, scope: &WatchScope) -> bool {
+        scope.covers(&self.ticket)
+            || matches!(scope, WatchScope::Agent(agent) if self.handed_from.as_ref() == Some(agent))
+    }
 }
 
 /// A watcher's post, claimed and recorded `Posting`, still to be sent.
@@ -71,10 +89,32 @@ pub(super) fn queue_watched(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Res
         return Ok(());
     }
     for write in writes {
-        let quote = write.entries.iter().find_map(|entry| match &entry.event {
-            TicketEvent::Comment(text) => Some(cut(text, MAX_QUOTE)),
+        let asked = write.entries.iter().find_map(|entry| match &entry.event {
+            TicketEvent::Held {
+                how: Arrival::AskedUser,
+                note: Some(note),
+                ..
+            } => Some(note),
             _ => None,
         });
+        let comment = write.entries.iter().find_map(|entry| match &entry.event {
+            TicketEvent::Comment(text) => Some(text),
+            _ => None,
+        });
+        let quote = asked.or(comment).cloned();
+        let handed = write
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.event, TicketEvent::Held { .. }));
+        let handed_from = write
+            .ticket
+            .last_held
+            .as_ref()
+            .filter(|_| handed)
+            .and_then(|last| match &last.from {
+                Some(Party::Agent(agent)) => Some(agent.clone()),
+                _ => None,
+            });
         for entry in &write.entries {
             let events = watch_events(entry, write.failure);
             if events.is_empty() {
@@ -85,6 +125,7 @@ pub(super) fn queue_watched(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Res
                 seq: entry.seq,
                 events,
                 quote: quote.clone(),
+                handed_from: handed_from.clone(),
             };
             tx.execute(
                 "INSERT INTO watch_queue(payload) VALUES(?1)",
@@ -96,7 +137,7 @@ pub(super) fn queue_watched(tx: &Transaction<'_>, writes: &[TicketWrite]) -> Res
 }
 
 /// `text` cut to at most `max` bytes, on a character boundary.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }
@@ -206,7 +247,7 @@ impl Store {
                     .intersection(&watched.events)
                     .copied()
                     .collect();
-                if n <= *after || events.is_empty() || !watcher.scope.covers(&watched.ticket) {
+                if n <= *after || events.is_empty() || !watched.covered_by(&watcher.scope) {
                     continue;
                 }
                 let post = WatcherPost {
@@ -430,5 +471,55 @@ mod tests {
         assert!(store.remove_watcher(mine.id).unwrap());
         assert!(!store.remove_watcher(mine.id).unwrap());
         assert_eq!(store.watchers().unwrap(), vec![theirs]);
+    }
+
+    #[test]
+    fn the_agent_a_write_took_the_ticket_from_hears_of_it_with_the_question() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let reviewer = watcher(WatchScope::Agent("lee".into()), &[WatchEvent::Failed]);
+        store.add_watcher(&reviewer).unwrap();
+        // The owner's ticket, taken from its reviewer: failed, with a
+        // question for the user beside the gateway's comment.
+        let mut ticket = super::super::tickets::tests::ticket("rae", Default::default());
+        ticket.status = TicketStatus::Waiting;
+        ticket.waiting = Some(WaitingOn::User);
+        ticket.assignee = Party::User;
+        ticket.last_held = Some(a206_core::tickets::LastHeld {
+            from: Some(Party::Agent("lee".into())),
+            to: Party::User,
+            how: Arrival::AskedUser,
+            at: 1,
+        });
+        let question = "Which branch holds the fix?".to_owned();
+        let entries = vec![
+            entry(1, TicketEvent::Comment("The review failed".into())),
+            entry(2, status(TicketStatus::Waiting, Some(WaitingOn::User))),
+            entry(
+                3,
+                TicketEvent::Held {
+                    to: Party::User,
+                    how: Arrival::AskedUser,
+                    note: Some(question.clone()),
+                },
+            ),
+        ];
+        let write = TicketWrite {
+            ticket,
+            number: 1,
+            new: false,
+            entries,
+            closure: None,
+            asked_from: None,
+            failure: true,
+        };
+        store.persist_tickets(&[write]).unwrap();
+        let claimed = store.claim_watched(64).unwrap();
+        let [post] = claimed.as_slice() else {
+            panic!("one post: {claimed:?}");
+        };
+        assert_eq!(post.watcher.id, reviewer.id);
+        assert_eq!(post.watched.handed_from.as_deref(), Some("lee"));
+        assert_eq!(post.watched.quote.as_deref(), Some(question.as_str()));
     }
 }
