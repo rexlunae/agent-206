@@ -7,8 +7,8 @@ use a206_core::{
     schedule::Schedule,
     tickets::{Party, TicketChange, TicketDraft, TicketKind, TicketPriority},
     triggers::{
-        FiringOutcome, TicketChangeKind, TicketFilter, Trigger, TriggerAction, TriggerDraft,
-        TriggerSource,
+        FiringOutcome, MAX_MESSAGE, TicketChangeKind, TicketFilter, Trigger, TriggerAction,
+        TriggerDraft, TriggerSource,
     },
     *,
 };
@@ -138,34 +138,36 @@ impl Desk {
 
     /// The trigger as it is now.
     async fn latest(&self, id: Id) -> Trigger {
-        let Reply::Triggers(triggers) = request(
+        let Reply::Triggers(page) = request(
             &self.gateway,
             Command::Triggers {
                 project: Some(self.project),
+                after: None,
             },
         )
         .await
         else {
             panic!("no triggers");
         };
-        triggers.into_iter().find(|t| t.id == id).unwrap()
+        page.triggers.into_iter().find(|t| t.id == id).unwrap()
     }
 
     /// The trigger once its latest firing has ended.
     async fn ended(&self, id: Id) -> Trigger {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                let Reply::Triggers(triggers) = request(
+                let Reply::Triggers(page) = request(
                     &self.gateway,
                     Command::Triggers {
                         project: Some(self.project),
+                        after: None,
                     },
                 )
                 .await
                 else {
                     panic!("no triggers");
                 };
-                let trigger = triggers.into_iter().find(|t| t.id == id).unwrap();
+                let trigger = page.triggers.into_iter().find(|t| t.id == id).unwrap();
                 if trigger
                     .last
                     .as_ref()
@@ -428,4 +430,59 @@ async fn ticket_changes_from_a_triggered_run_carry_its_chain() {
     // That comment is the firing's own doing: the trigger does not answer it.
     assert!(!desk.gateway.answer_ticket_changes().unwrap());
     assert_eq!(desk.latest(added.id).await.last.unwrap().id, first.id);
+}
+
+/// TRG-092: triggers are listed in pages that each fit one reply, however
+/// long their messages are, and the pages together list every trigger once.
+#[tokio::test]
+async fn long_triggers_are_listed_in_pages_that_fit_a_reply() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    let longest = MAX_MESSAGE - 2048;
+    let mut added = vec![];
+    // More than one reply frame of messages in all.
+    let count = a206_protocol::MAX_FRAME / longest + 2;
+    for _ in 0..count {
+        let text: String = nonce().chars().cycle().take(longest).collect();
+        let Reply::Trigger(trigger) = desk.add(desk.draft(hourly(), &text)).await else {
+            panic!("trigger refused");
+        };
+        added.push(trigger.id);
+    }
+    let mut listed = vec![];
+    let mut pages = 0;
+    let mut after = None;
+    loop {
+        let Reply::Triggers(page) = request(
+            &desk.gateway,
+            Command::Triggers {
+                project: Some(desk.project),
+                after,
+            },
+        )
+        .await
+        else {
+            panic!("no triggers");
+        };
+        pages += 1;
+        assert!(!page.triggers.is_empty());
+        let bytes = rmp_serde::to_vec_named(&Reply::Triggers(page.clone())).unwrap();
+        assert!(bytes.len() < a206_protocol::MAX_FRAME, "{}", bytes.len());
+        listed.extend(page.triggers.iter().map(|t| t.id));
+        match page.next {
+            Some(next) => after = Some(next),
+            None => break,
+        }
+    }
+    assert!(pages > 1);
+    // Each once, in creation order (ties, within one second, by ID).
+    let mut sorted = added.clone();
+    sorted.sort();
+    let mut seen = listed.clone();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, sorted);
+    assert_eq!(listed.len(), added.len());
 }

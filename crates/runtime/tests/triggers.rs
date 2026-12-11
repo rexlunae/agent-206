@@ -346,11 +346,18 @@ async fn a_missed_time_fires_once_and_says_how_late() {
     let late = at + 7200;
     assert_eq!(setup.gateway.fire_due_triggers(late).unwrap(), None);
     assert_eq!(setup.gateway.fire_due_triggers(late + 1).unwrap(), None);
-    let Reply::Triggers(triggers) = send(&setup.gateway, Command::Triggers { project: None }).await
+    let Reply::Triggers(page) = send(
+        &setup.gateway,
+        Command::Triggers {
+            project: None,
+            after: None,
+        },
+    )
+    .await
     else {
         panic!("no triggers");
     };
-    let fired = &triggers[0];
+    let fired = &page.triggers[0];
     let firing = fired.last.as_ref().unwrap();
     assert_eq!(firing.due, Some(at));
     assert_eq!(firing.late_by(), Some(7200));
@@ -554,17 +561,18 @@ impl Setup {
     }
 
     async fn triggers(&self) -> Vec<Trigger> {
-        let Reply::Triggers(triggers) = send(
+        let Reply::Triggers(page) = send(
             &self.gateway,
             Command::Triggers {
                 project: Some(self.project),
+                after: None,
             },
         )
         .await
         else {
             panic!("no triggers");
         };
-        triggers
+        page.triggers
     }
 }
 

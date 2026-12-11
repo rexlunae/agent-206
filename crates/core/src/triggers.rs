@@ -234,6 +234,22 @@ pub struct TriggerDraft {
     pub action: TriggerAction,
 }
 
+/// Where a page of triggers ends: the last trigger's creation time and ID,
+/// the order triggers are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TriggerCursor {
+    pub created: u64,
+    pub id: Id,
+}
+
+/// A page of triggers, oldest first, sized to fit one reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerPage {
+    pub triggers: Vec<Trigger>,
+    /// Pass as `after` for the next page; absent on the last.
+    pub next: Option<TriggerCursor>,
+}
+
 /// A trigger (TRG-001).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trigger {

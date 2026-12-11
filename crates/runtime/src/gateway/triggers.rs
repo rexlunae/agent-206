@@ -22,7 +22,8 @@ use a206_core::{
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
     triggers::{
         FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_MESSAGE, MAX_TRIGGERS, TicketChangeKind,
-        Trigger, TriggerAction, TriggerAuthor, TriggerDraft, TriggerSource, trigger_message,
+        Trigger, TriggerAction, TriggerAuthor, TriggerCursor, TriggerDraft, TriggerPage,
+        TriggerSource, trigger_message,
     },
 };
 use a206_protocol::Request;
@@ -37,6 +38,9 @@ const MAX_DESCRIPTION: usize = EVENT_ROOM - 64;
 /// Room a send-message action's text leaves in a conversation's 128 KiB
 /// message for the line naming the trigger and what a ticket change reports.
 const MESSAGE_ROOM: usize = 2048;
+/// Encoded bytes a page of triggers stops before: well inside one reply
+/// frame, with room for the reply around it.
+const TRIGGER_PAGE: usize = 3 * 1024 * 1024;
 
 const MAX_NAME: usize = 200;
 const MAX_AGENT_ID: usize = 64;
@@ -76,9 +80,16 @@ impl Spark {
 }
 
 impl Gateway {
-    /// See [`a206_core::Command::Triggers`].
-    pub(super) fn list_triggers(&self, project: Option<Id>) -> Result<Vec<Trigger>> {
-        Ok(self.lock()?.triggers(project)?)
+    /// See [`a206_core::Command::Triggers`]. A page holds at least one
+    /// trigger and stops before [`TRIGGER_PAGE`] encoded bytes, so every
+    /// page fits one reply however long the triggers' texts are.
+    pub(super) fn list_triggers(
+        &self,
+        project: Option<Id>,
+        after: Option<TriggerCursor>,
+    ) -> Result<TriggerPage> {
+        let all = self.lock()?.triggers(project)?;
+        Ok(page_of(all, after, TRIGGER_PAGE))
     }
 
     /// See [`a206_core::Command::TriggerFirings`].
@@ -972,4 +983,30 @@ fn schedule_after(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
         TriggerSource::Clock { schedule } => Ok(schedule::next_after(schedule, now)?),
         TriggerSource::TicketEvent { .. } => Ok(None),
     }
+}
+
+/// The triggers of `all` (in listing order) after `after`, up to `budget`
+/// encoded bytes and at least one.
+fn page_of(all: Vec<Trigger>, after: Option<TriggerCursor>, budget: usize) -> TriggerPage {
+    let cursor = |trigger: &Trigger| TriggerCursor {
+        created: trigger.created,
+        id: trigger.id,
+    };
+    let mut triggers = vec![];
+    let mut used = 0;
+    let mut rest = all
+        .into_iter()
+        .filter(|trigger| after.is_none_or(|after| cursor(trigger) > after))
+        .peekable();
+    while let Some(trigger) = rest.peek() {
+        // A trigger that cannot be encoded is counted as filling the page.
+        let size = rmp_serde::to_vec_named(trigger).map_or(budget, |bytes| bytes.len());
+        if !triggers.is_empty() && used + size > budget {
+            break;
+        }
+        used += size;
+        triggers.extend(rest.next());
+    }
+    let next = rest.peek().and(triggers.last()).map(cursor);
+    TriggerPage { triggers, next }
 }

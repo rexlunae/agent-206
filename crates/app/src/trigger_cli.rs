@@ -269,16 +269,26 @@ async fn one(client: &Client, command: Command) -> Result<()> {
 pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
     match action {
         TriggerCommand::List { project } => {
-            match call(client, Command::Triggers { project }).await? {
-                Reply::Triggers(triggers) => {
-                    #[derive(Serialize)]
-                    struct Listing {
-                        triggers: Vec<Trigger>,
+            // Pages are sized to fit one reply; the listing is all of them.
+            let mut triggers: Vec<Trigger> = vec![];
+            let mut after = None;
+            loop {
+                match call(client, Command::Triggers { project, after }).await? {
+                    Reply::Triggers(page) => {
+                        triggers.extend(page.triggers);
+                        match page.next {
+                            Some(next) if Some(next) != after => after = Some(next),
+                            _ => break,
+                        }
                     }
-                    print(&Listing { triggers })
+                    _ => bail!("gateway did not return its triggers"),
                 }
-                _ => bail!("gateway did not return its triggers"),
             }
+            #[derive(Serialize)]
+            struct Listing {
+                triggers: Vec<Trigger>,
+            }
+            print(&Listing { triggers })
         }
         TriggerCommand::Add(args) => {
             one(

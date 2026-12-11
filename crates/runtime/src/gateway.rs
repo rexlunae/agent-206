@@ -3579,7 +3579,9 @@ impl Gateway {
                 let view = self.change_ticket(id, expected_revision, change).await?;
                 Ok(Reply::Ticket(Box::new(view)))
             }
-            Command::Triggers { project } => Ok(Reply::Triggers(self.list_triggers(project)?)),
+            Command::Triggers { project, after } => {
+                Ok(Reply::Triggers(self.list_triggers(project, after)?))
+            }
             Command::AddTrigger { draft } => Ok(Reply::Trigger(Box::new(
                 self.add_trigger(draft, a206_core::triggers::TriggerAuthor::User)?,
             ))),
