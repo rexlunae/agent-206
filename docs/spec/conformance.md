@@ -22,8 +22,8 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 8 | 16 | 17 | 2 |
-| Tickets | 13 | 13 | 19 | 0 |
+| Agents | 12 | 14 | 15 | 2 |
+| Tickets | 17 | 14 | 14 | 0 |
 | Triggers | 16 | 6 | 9 | 2 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
@@ -81,7 +81,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-007 | Conforms | A disabled agent starts no conversations and no runs: sending to or compacting its conversations, or a helper under one, is refused (`staffing::check_staffed` reads the definition at admission); it takes no new tickets and its open tickets stay assigned, shown as waiting on a disabled agent; deleting it is refused while it has open tickets |
 | AGT-010 | Partial | `Function` has the seven functions and their ceilings (`crates/core/src/agents.rs`), Manage's with ManageCredentials; Operate and Manage have no base prompts yet, and conversations still run by mode |
 | AGT-011 | Partial | Ceiling ∩ profile capabilities ∩ parent grant; no staffing |
-| AGT-012 | Missing | No ticket tools |
+| AGT-012 | Conforms | The ticket tools (`ticket_tool.rs`) declare no capability and are allowed unless the user sets them otherwise; they are offered in every agent's conversation, whatever the agent's function, and to a helper by default only when its delegator names them (INV-011), though the user may set one on a helper within its ancestors' permissions (RUN-056) (ticket_work test `an_agent_works_its_ticket_through_the_ticket_tools`) |
 | AGT-020 | Partial | An agent's conversation gets its mode's prompt, then "You are NAME" with the role, its personality and its instructions (`ThreadAgent::prompt`), then the project instruction files and the development process, then the skills the agent lists that the user approved and the conversation may read, under "Offered skills" (`run::offered_skills`, tool_loop `an_agents_listed_skills_are_offered_in_its_prompt`), each under its own heading; the ticket brief is not in the prompt |
 | AGT-021 | Partial | Project files are stated not to grant permissions; tool data is marked; an agent's conversation states that its role, personality and instructions grant nothing and that other agents' text is data (`ThreadAgent::prompt`); conversations without an agent have no such statement |
 | AGT-022 | Missing | |
@@ -96,10 +96,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-042 | Partial | When the user comments on, edits or changes the acceptance of an Active ticket an agent works, or a ticket it depends on or a child of it closes, the news is queued with the change (`ticket_wakes`) and sent into the ticket's conversation as one message that starts a run once no run works there, never steered into a run under way, whose last permitted round it could fail (`Gateway::deliver_wakes`, `gateway/ticket_work.rs`). News for a ticket that left Active is dropped, as its next brief carries its history and how the tickets it depends on and its children stand, with a closed one's reason; an answer from the user returns the ticket to Ready, and its next brief carries the answer. Hand-backs wait on the agent ticket tools (TKT-052), and a Waiting ticket is not woken by a comment |
 | AGT-043 | Conforms | Nothing a ticket's own agent does is news to it, and nothing the gateway records about a run is news (`ticket_work::wake_with`) |
 | AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
-| AGT-050 | Partial | A team coordinator may only spawn member profiles; nothing else routes |
+| AGT-050 | Conforms | `ticket_create` and `ticket_handoff` name as owner only an agent in the caller's `routes` or `reviewers`, the ticket's requester (the caller itself, for a ticket it opens) or the user, read from the agent's definition under the state lock (`tickets::routed`; ticket_work test `an_agent_passes_work_only_along_its_routes`); team coordinators still spawn only member profiles |
 | AGT-051 | Partial | Teams are shown with members in the Agents page |
-| AGT-052 | Missing | |
-| AGT-053 | Partial | The user assigns work items to any profile or team |
+| AGT-052 | Conforms | A refusal is `GatewayError::NotRouted`, a PermissionDenied naming the agent, the agent it named, and its routes and reviewers, telling the model the user may add the agent to its routes or assign the ticket (same test) |
+| AGT-053 | Conforms | The user's `Assign` makes any enabled agent staffed on the project the owner and assignee, whatever the routes (tickets test) |
 | AGT-060 | Missing | Memory is project-wide only |
 | AGT-061 | Partial | Memory read and write are separate extension grants; no per-agent areas |
 | AGT-062 | Conforms | Memory is reached only through tools |
@@ -133,9 +133,14 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TKT-024 | Missing | |
 | TKT-040 | Conforms | |
 | TKT-041 | Conforms | Cancelling needs a reason |
-| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; agents cannot until the ticket tools (step 6) |
-| TKT-050 – TKT-054 | Missing | |
-| TKT-060 – TKT-062 | Missing | Agents cannot read or change board records |
+| TKT-042 | Partial | The user adds and removes criteria, removal kept in the history; an agent that owns or requested the ticket adds them with `ticket_update`; a requesting agent cannot remove one |
+| TKT-050 | Conforms | `ticket_handoff` makes another agent the owner and assignee with a note, recorded as a handoff in the history; a ticket being worked returns to Ready, so the gateway starts it in the new owner's own conversation, whose brief carries the note (ticket_work test `an_agent_passes_work_only_along_its_routes`); the old owner's run goes on until it returns |
+| TKT-051 – TKT-052 | Missing | |
+| TKT-053 | Conforms | Handoffs and returns are counted back to the user's latest entry on the ticket; the 17th moves the ticket to Waiting on the user, held by them, with the latest handoffs in the note, and the tool says so (ticket_work test `work_passed_in_a_loop_goes_to_the_user`) |
+| TKT-054 | Missing | |
+| TKT-060 | Partial | `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff` and `ticket_close` check, under the state lock that writes the change, that the caller is still its conversation's agent, enabled and staffed on the conversation's project, that the ticket is of that project, and its place on the ticket (`gateway/ticket_desk.rs`, `agent_may`); one call's changes are written whole or not at all; reads stay within 48 KiB, cutting long criteria and links and paging history; a call from the ticket's own run, or a helper under it, does not stop that run, while one from another conversation does. `ticket_create` checks the caller and its routes under the same lock. `ticket_submit` and `ticket_review` are not built yet |
+| TKT-061 | Conforms | `ticket_create` is refused, with what to do instead, once the agent has 64 open tickets it opened in any project (counted from `ticket_requesters`) or its run, known by its first message, opened 32 (ticket_work test `an_agent_opens_a_bounded_number_of_tickets`) |
+| TKT-062 | Conforms | Ticket tool results go through the run's result cleaning like every tool result: hidden text removed, credentials redacted, text addressing the model marked (ticket_work test reads a ticket holding a pasted credential) |
 | TKT-070 | Partial | The Waiting page lists pending approvals and questions; no tickets |
 | TKT-071 | Conforms | Approvals and questions are bound to their run |
 | TKT-080 – TKT-082 | Missing | |

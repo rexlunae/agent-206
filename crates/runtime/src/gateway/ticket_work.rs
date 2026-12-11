@@ -72,11 +72,22 @@ pub struct StartedTicket {
     pub run: tokio::task::JoinHandle<()>,
 }
 
+/// The run a ticket's run task was admitted as: its conversation and the
+/// first message of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AdmittedRun {
+    pub conversation: Id,
+    pub origin: Id,
+}
+
+type TicketRuns =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<Id, Option<AdmittedRun>>>>;
+
 /// Counts a ticket's run task as under way until it is dropped, when the
 /// task ended, however it ended.
 struct TicketRun {
     ticket: Id,
-    runs: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+    runs: TicketRuns,
 }
 impl Drop for TicketRun {
     fn drop(&mut self) {
@@ -354,7 +365,7 @@ impl Gateway {
         self.ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
-            .insert(id);
+            .insert(id, None);
         let live = TicketRun {
             ticket: id,
             runs: self.ticket_runs.clone(),
@@ -457,7 +468,7 @@ impl Gateway {
             self.ticket_runs
                 .lock()
                 .map_err(super::poisoned("ticket runs"))?
-                .insert(id);
+                .insert(id, None);
             let start = Start {
                 ticket: id,
                 agent,
@@ -557,12 +568,87 @@ impl Gateway {
     }
 
     /// Whether a run task of `ticket` is under way.
-    fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
+    pub(super) fn ticket_run_live(&self, ticket: Id) -> Result<bool> {
         Ok(self
             .ticket_runs
             .lock()
             .map_err(super::poisoned("ticket runs"))?
-            .contains(&ticket))
+            .contains_key(&ticket))
+    }
+
+    /// Record the run a ticket's run task was admitted as.
+    pub(super) fn ticket_run_admitted(
+        &self,
+        ticket: Id,
+        conversation: Id,
+        origin: Id,
+    ) -> Result<()> {
+        if let Some(run) = self
+            .ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get_mut(&ticket)
+        {
+            *run = Some(AdmittedRun {
+                conversation,
+                origin,
+            });
+        }
+        Ok(())
+    }
+
+    /// The conversation of the ticket's own run, while that very run is
+    /// still under way there: not a later run in the same conversation.
+    pub(super) fn ticket_run_running(&self, ticket: Id) -> Result<Option<Id>> {
+        let started = self
+            .ticket_runs
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get(&ticket)
+            .copied()
+            .flatten();
+        let moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?
+            .get(&ticket)
+            .copied();
+        let origins = self.origins.lock().map_err(super::poisoned("run"))?;
+        Ok([started, moved]
+            .into_iter()
+            .flatten()
+            .find(|run| origins.get(&run.conversation) == Some(&run.origin))
+            .map(|run| run.conversation))
+    }
+
+    /// Remember that the run now under way in `conversation` moved
+    /// `ticket` and went on, so a later move from elsewhere stops it.
+    pub(super) fn ticket_moved_by_run(&self, ticket: Id, conversation: Id) -> Result<()> {
+        let origin = self
+            .origins
+            .lock()
+            .map_err(super::poisoned("run"))?
+            .get(&conversation)
+            .copied();
+        let mut moved = self
+            .moved_by_run
+            .lock()
+            .map_err(super::poisoned("ticket runs"))?;
+        match origin {
+            Some(origin) => {
+                moved.insert(
+                    ticket,
+                    AdmittedRun {
+                        conversation,
+                        origin,
+                    },
+                );
+            }
+            None => {
+                moved.remove(&ticket);
+            }
+        }
+        Ok(())
     }
 
     /// The brief, or news, was refused before a run began, other than for
@@ -952,6 +1038,10 @@ fn brief(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Stri
             content.push_str(&format!("- ({left} more links are not shown here.)\n"));
         }
     }
+    // The note it was handed over with, whatever history came after it.
+    if let Some(note) = handoff_note(store, ticket, pending)? {
+        content.push_str(&format!("\n## Handed to you\n\n{note}\n"));
+    }
     let history = recent_history(store, ticket.id, pending)?;
     if !history.is_empty() {
         content.push_str("\n## Latest history, oldest first\n");
@@ -1139,6 +1229,34 @@ pub(super) fn wake_with(ticket: &Ticket, by: &Actor, lines: Vec<String>) -> Opti
     })
 }
 
+/// The note `ticket` was last handed over with, when it was handed off to
+/// whoever holds it now: the latest change of holder, `pending` first,
+/// then the saved history read newest first in pages.
+fn handoff_note(store: &Store, ticket: &Ticket, pending: &[TicketEntry]) -> Result<Option<String>> {
+    const PAGE: u32 = 64;
+    let held = |entry: &TicketEntry| match &entry.event {
+        TicketEvent::Held { to, how, note } => Some(
+            (*to == ticket.assignee && *how == Arrival::HandedOff && note.is_some())
+                .then(|| describe(entry)),
+        ),
+        _ => None,
+    };
+    if let Some(found) = pending.iter().rev().find_map(held) {
+        return Ok(found);
+    }
+    let mut before = None;
+    loop {
+        let page = store.ticket_history(ticket.id, before, PAGE)?;
+        if let Some(found) = page.iter().find_map(held) {
+            return Ok(found);
+        }
+        match page.last() {
+            Some(oldest) if page.len() == PAGE as usize => before = Some(oldest.seq),
+            _ => return Ok(None),
+        }
+    }
+}
+
 /// The newest history entries whose lines fit in [`BRIEF_HISTORY`] bytes,
 /// oldest first, `pending` after the saved ones.
 fn recent_history(store: &Store, ticket: Id, pending: &[TicketEntry]) -> Result<Vec<String>> {
@@ -1225,6 +1343,7 @@ pub(super) fn describe(entry: &TicketEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::tickets::Changer;
     use a206_core::{
         AgentDraft, Command, Function, Mode, Reply, Staffing, ToolBudget,
         agents::ThreadAgent,
@@ -1307,6 +1426,60 @@ mod tests {
             panic!("no ticket");
         };
         (state, workspace, gateway, agent, view.ticket.id)
+    }
+
+    /// A ticket's run that moved its own ticket is stopped by a later move
+    /// from elsewhere only while that very run is under way: a later run in
+    /// the conversation, started while the old run task is still counted,
+    /// is left alone.
+    #[tokio::test]
+    async fn only_the_tickets_own_run_is_stopped_when_it_moves_again() {
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let start = gateway.start_ticket(id, &agent).unwrap().unwrap();
+        let conversation = start.conversation;
+        let (own, later) = (Id::new_v4(), Id::new_v4());
+        gateway.ticket_run_admitted(id, conversation, own).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let run = |origin: Id| {
+            gateway.origins.lock().unwrap().insert(conversation, origin);
+            gateway
+                .running
+                .lock()
+                .unwrap()
+                .insert(conversation, token.clone());
+        };
+        // Its own run moves the ticket and goes on.
+        run(own);
+        let revision = stored(&gateway.lock().unwrap(), id)
+            .unwrap()
+            .ticket
+            .revision;
+        let by = Changer::Agent {
+            agent: agent.clone(),
+            conversation,
+        };
+        let wait = TicketChange::Status(StatusChange::Wait(WaitingOn::User));
+        gateway
+            .change_ticket_as(&by, id, Some(revision), vec![wait], Some(nonce()))
+            .await
+            .unwrap();
+        assert!(!token.is_cancelled());
+        assert_eq!(gateway.ticket_run_running(id).unwrap(), Some(conversation));
+        // That run ended and a later one began, its task still counted.
+        run(later);
+        assert!(gateway.ticket_run_live(id).unwrap());
+        assert_eq!(gateway.ticket_run_running(id).unwrap(), None);
+        let revision = stored(&gateway.lock().unwrap(), id)
+            .unwrap()
+            .ticket
+            .revision;
+        let cancel = TicketChange::Status(StatusChange::Cancel { reason: nonce() });
+        gateway
+            .change_ticket_as(&Changer::User, id, Some(revision), vec![cancel], None)
+            .await
+            .unwrap();
+        assert!(!token.is_cancelled(), "a later run was stopped");
+        drop(start);
     }
 
     #[tokio::test]

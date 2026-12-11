@@ -3,7 +3,7 @@
 use super::{Result, Store};
 use a206_core::{
     EventKind, Id,
-    tickets::{Party, Ticket, TicketEntry, TicketEvent, TicketSummary},
+    tickets::{Party, Requester, Ticket, TicketEntry, TicketEvent, TicketSummary},
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -17,7 +17,9 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ticket_history(ticket TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(ticket, seq));
     CREATE TABLE IF NOT EXISTS ticket_closures(ticket TEXT PRIMARY KEY, closure TEXT NOT NULL, leases_ended INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_wakes(n INTEGER PRIMARY KEY, ticket TEXT NOT NULL, payload BLOB NOT NULL);
-    CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);";
+    CREATE INDEX IF NOT EXISTS ticket_wakes_by_ticket ON ticket_wakes(ticket);
+    CREATE TABLE IF NOT EXISTS ticket_requesters(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -96,6 +98,29 @@ impl Store {
             )
             .optional()?;
         row.map(|(payload, number)| {
+            Ok(Stored {
+                ticket: rmp_serde::from_slice(&payload)?,
+                number,
+            })
+        })
+        .transpose()
+    }
+
+    /// The ticket of `project` numbered `number`, the `<n>` of its key.
+    pub fn ticket_numbered(&self, project: Id, number: u64) -> Result<Option<Stored>> {
+        // No ticket is numbered past what SQLite stores.
+        let Ok(stored_as) = i64::try_from(number) else {
+            return Ok(None);
+        };
+        let row: Option<Vec<u8>> = self
+            .db
+            .query_row(
+                "SELECT payload FROM tickets WHERE project=?1 AND number=?2",
+                params![project.to_string(), stored_as],
+                |row| row.get(0),
+            )
+            .optional()?;
+        row.map(|payload| {
             Ok(Stored {
                 ticket: rmp_serde::from_slice(&payload)?,
                 number,
@@ -247,6 +272,15 @@ impl Store {
             "SELECT summary FROM tickets WHERE open=0 AND owner=?1 ORDER BY status_since DESC LIMIT ?2",
         )?;
         summaries(&mut stmt, params![party_column(party), limit])
+    }
+
+    /// Open tickets, in any project, that `agent` opened (TKT-061).
+    pub fn open_tickets_requested_by(&self, agent: &str) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM ticket_requesters r JOIN tickets t ON t.id=r.ticket WHERE r.agent=?1 AND t.open=1",
+            [agent],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn open_ticket_count(&self, project: Id) -> Result<usize> {
@@ -446,6 +480,16 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
                 rmp_serde::to_vec_named(ticket)?
             ],
         )?;
+        // A requester never changes: an agent's is recorded once, so the
+        // open tickets it asked for are counted (TKT-061).
+        if write.new
+            && let Requester::Agent(agent) = &ticket.requester
+        {
+            tx.execute(
+                "INSERT INTO ticket_requesters(ticket, agent) VALUES(?1, ?2)",
+                params![id, agent],
+            )?;
+        }
         match write.closure {
             Some(closure) => {
                 tx.execute(

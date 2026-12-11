@@ -47,6 +47,7 @@ pub mod sse;
 pub mod ssh_agent;
 pub mod status_tool;
 pub mod store;
+pub mod ticket_tool;
 pub mod tool_calls;
 pub mod tools;
 pub mod transport;
