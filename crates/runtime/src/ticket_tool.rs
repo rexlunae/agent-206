@@ -1,6 +1,9 @@
 //! Ticket tools for agents (docs/spec/tickets.md, "Agent tools"):
-//! `ticket_list`, `ticket_get`, `ticket_comment`, `ticket_update`,
-//! `ticket_check`, `ticket_wait` and `ticket_close`.
+//! `ticket_list`, `ticket_get`, `ticket_create`, `ticket_comment`,
+//! `ticket_update`, `ticket_check`, `ticket_wait`, `ticket_handoff` and
+//! `ticket_close`. An agent opens tickets for, and hands them to, only the
+//! agents its definition routes work to, the ticket's requester and the
+//! user (AGT-050).
 //!
 //! They are offered to every agent's conversation (to a helper, by
 //! default only when its delegator names them, INV-011, though the user
@@ -12,7 +15,7 @@
 //! injection marking as every tool result (TKT-062), since ticket text may
 //! come from triggers and other gateways.
 use crate::{
-    gateway::{DeskEdit, DeskPart, DeskQuery, GatewayError, TicketDesk},
+    gateway::{DeskEdit, DeskPart, DeskQuery, DeskTicket, GatewayError, TicketDesk},
     tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{
@@ -33,6 +36,8 @@ pub const UPDATE: &str = "ticket_update";
 pub const CHECK: &str = "ticket_check";
 pub const WAIT: &str = "ticket_wait";
 pub const CLOSE: &str = "ticket_close";
+pub const CREATE: &str = "ticket_create";
+pub const HANDOFF: &str = "ticket_handoff";
 /// Tickets a list returns when the call names no limit.
 const DEFAULT_PAGE: u32 = 20;
 
@@ -103,9 +108,18 @@ impl TicketHost {
         };
         let ticket = json!({"type": "string", "description": "The ticket's key, such as API-12, or its ID."});
         let revision = json!({"type": "integer", "minimum": 1, "description": "The ticket's revision as you last read it (from `ticket_get` or a previous change). A ticket changed since is refused: read it again."});
-        let party = json!({"type": "string", "description": "`me`, `user`, or an agent's ID."});
+        let party = json!({"type": "string", "description": "`me`, `user`, or an agent's ID (`agent:ID` for an agent whose ID is `me` or `user`)."});
         let statuses: Vec<&str> = TicketStatus::ALL.iter().map(|s| s.name()).collect();
         let priorities: Vec<&str> = TicketPriority::ALL.iter().map(|p| p.name()).collect();
+        let links_schema = json!({"type": "array", "maxItems": a206_core::tickets::MAX_LINKS, "items": {
+            "type": "object",
+            "properties": {
+                "kind": {"enum": ["work_item", "pull_request", "commit", "url"]},
+                "target": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_LINK}
+            },
+            "required": ["kind", "target"],
+            "additionalProperties": false
+        }});
         vec![
             spec(
                 LIST,
@@ -165,15 +179,7 @@ impl TicketHost {
                         "title": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_TITLE},
                         "brief": {"type": "string", "maxLength": a206_core::tickets::MAX_BRIEF},
                         "priority": {"enum": priorities},
-                        "links": {"type": "array", "maxItems": a206_core::tickets::MAX_LINKS, "items": {
-                            "type": "object",
-                            "properties": {
-                                "kind": {"enum": ["work_item", "pull_request", "commit", "url"]},
-                                "target": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_LINK}
-                            },
-                            "required": ["kind", "target"],
-                            "additionalProperties": false
-                        }},
+                        "links": links_schema.clone(),
                         "add_criteria": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_CRITERION}, "description": "Acceptance criteria to add, each checked later with evidence."}
                     },
                     "required": ["ticket", "revision"],
@@ -208,6 +214,39 @@ impl TicketHost {
                         "reason": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_REASON, "description": "For `user`, what you need from them; for `outside`, what it waits for."}
                     },
                     "required": ["ticket", "revision", "on"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
+                CREATE,
+                "Open a task ticket in this conversation's project, which you then request: for yourself, the user, or an agent your definition routes work to or names as a reviewer. It starts Ready for its owner. You may have 64 open tickets you opened, and open 32 in one run.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_TITLE},
+                        "brief": {"type": "string", "maxLength": a206_core::tickets::MAX_BRIEF, "description": "What the work is and why, for whoever takes it."},
+                        "acceptance": {"type": "array", "maxItems": a206_core::tickets::MAX_CRITERIA, "items": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_CRITERION}, "description": "Criteria its owner checks with evidence before it is Done."},
+                        "priority": {"enum": priorities},
+                        "owner": {"type": "string", "description": "`me` (the default), `user`, or an agent's ID (`agent:ID` for an agent whose ID is `me` or `user`)."},
+                        "child": {"type": "boolean", "description": "Make it a child of the ticket this conversation works."},
+                        "links": links_schema
+                    },
+                    "required": ["title"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
+                HANDOFF,
+                "Hand a ticket you own and hold, Ready or Active, to another agent with a note: it becomes the owner and starts the ticket in its own conversation, with the brief and your note. Only the agents your definition routes work to or names as reviewers, and the ticket's requester, may take it. After 16 handoffs and returns without the user, the next goes to the user instead.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ticket": ticket,
+                        "revision": revision,
+                        "to": {"type": "string", "minLength": 1, "description": "The agent's ID."},
+                        "note": {"type": "string", "minLength": 1, "maxLength": a206_core::tickets::MAX_REASON, "description": "What the new owner needs to know: what is done, what is left."}
+                    },
+                    "required": ["ticket", "revision", "to", "note"],
                     "additionalProperties": false
                 }),
             ),
@@ -255,6 +294,16 @@ impl TicketHost {
             CHECK => &["ticket", "revision", "criterion", "evidence"],
             WAIT => &["ticket", "revision", "on", "tickets", "reason"],
             CLOSE => &["ticket", "revision", "as", "reason"],
+            CREATE => &[
+                "title",
+                "brief",
+                "acceptance",
+                "priority",
+                "owner",
+                "child",
+                "links",
+            ],
+            HANDOFF => &["ticket", "revision", "to", "note"],
             other => return Err(fail(TicketToolError::UnknownTool(other.to_owned()))),
         };
         let agent = scope
@@ -328,6 +377,41 @@ impl TicketHost {
                     .await
                     .map_err(report)?;
                 Ok(changed(&view))
+            }
+            CREATE => {
+                let ticket = desk_ticket(args, agent)?;
+                let view = desk
+                    .create(at, agent, scope.ticket, ticket)
+                    .map_err(report)?;
+                Ok(changed(&view))
+            }
+            HANDOFF => {
+                let to = text(args, "to")?.trim();
+                let to = to.strip_prefix("agent:").unwrap_or(to);
+                let change = TicketChange::HandOff {
+                    to: Party::Agent(to.to_owned()),
+                    note: text(args, "note")?.to_owned(),
+                };
+                let view = desk
+                    .change(
+                        at,
+                        agent,
+                        text(args, "ticket")?,
+                        Some(revision(args)?),
+                        vec![change],
+                        None,
+                    )
+                    .await
+                    .map_err(report)?;
+                let mut answer = changed(&view);
+                // Stopped by the loop limit (TKT-053).
+                if view.ticket.assignee == Party::User {
+                    answer["handed_to_user"] = Value::String(format!(
+                        "the ticket was handed off or returned {} times without the user, so it went to the user instead of {to}",
+                        a206_core::tickets::MAX_HANDOFFS
+                    ));
+                }
+                Ok(answer)
             }
             WAIT => {
                 let ticket = text(args, "ticket")?;
@@ -449,10 +533,12 @@ fn party(
         .as_str()
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| fail(TicketToolError::Type(name)))?;
+    // `agent:ID` names an agent whatever its ID, even one called `me` or
+    // `user`.
     Ok(Some(match value {
         "me" => Party::Agent(me.to_owned()),
         "user" => Party::User,
-        agent => Party::Agent(agent.to_owned()),
+        agent => Party::Agent(agent.strip_prefix("agent:").unwrap_or(agent).to_owned()),
     }))
 }
 
@@ -531,6 +617,49 @@ fn desk_edit(args: &Map<String, Value>) -> Result<DeskEdit, ErrorReport> {
         title: optional("title")?,
         brief: optional("brief")?,
         priority,
+        links,
+    })
+}
+
+fn desk_ticket(args: &Map<String, Value>, me: &str) -> Result<DeskTicket, ErrorReport> {
+    let optional = |name: &'static str| -> Result<Option<&Value>, ErrorReport> {
+        Ok(args.get(name).filter(|v| !v.is_null()))
+    };
+    let brief = match optional("brief")? {
+        None => String::new(),
+        Some(brief) => brief
+            .as_str()
+            .ok_or_else(|| fail(TicketToolError::Type("brief")))?
+            .to_owned(),
+    };
+    let acceptance = match optional("acceptance")? {
+        None => vec![],
+        Some(list) => strings(list).ok_or_else(|| fail(TicketToolError::Type("acceptance")))?,
+    };
+    let priority = match optional("priority")? {
+        None => TicketPriority::Normal,
+        Some(name) => name
+            .as_str()
+            .and_then(|name| TicketPriority::ALL.into_iter().find(|p| p.name() == name))
+            .ok_or_else(|| fail(TicketToolError::Type("priority")))?,
+    };
+    let child = match optional("child")? {
+        None => false,
+        Some(child) => child
+            .as_bool()
+            .ok_or_else(|| fail(TicketToolError::Type("child")))?,
+    };
+    let links = match optional("links")? {
+        None => vec![],
+        Some(list) => links(list).ok_or_else(|| fail(TicketToolError::Type("links")))?,
+    };
+    Ok(DeskTicket {
+        title: text(args, "title")?.to_owned(),
+        brief,
+        acceptance,
+        priority,
+        owner: party(args, "owner", me)?.unwrap_or_else(|| Party::Agent(me.to_owned())),
+        child,
         links,
     })
 }
@@ -747,6 +876,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_ticket_is_the_callers_unless_it_names_an_owner() {
+        let args = |value: Value| value.as_object().unwrap().clone();
+        let mine = desk_ticket(&args(json!({"title": "t"})), "coder").unwrap();
+        assert_eq!(mine.owner, Party::Agent("coder".into()));
+        assert!(!mine.child);
+        assert_eq!(mine.priority, TicketPriority::Normal);
+        let theirs = desk_ticket(
+            &args(json!({"title": "t", "owner": "user", "child": true, "acceptance": ["a"]})),
+            "coder",
+        )
+        .unwrap();
+        assert_eq!(theirs.owner, Party::User);
+        assert!(theirs.child);
+        assert_eq!(theirs.acceptance, vec!["a".to_owned()]);
+        assert!(desk_ticket(&args(json!({"title": "t", "child": "yes"})), "coder").is_err());
+        // An agent whose ID is an alias is named with `agent:`.
+        let named =
+            desk_ticket(&args(json!({"title": "t", "owner": "agent:user"})), "coder").unwrap();
+        assert_eq!(named.owner, Party::Agent("user".into()));
+        assert!(desk_ticket(&args(json!({"brief": "b"})), "coder").is_err());
+    }
+
+    #[test]
     fn the_tools_need_no_capability_and_are_offered_to_agents_only() {
         let mut scope = ToolScope {
             thread: Id::new_v4(),
@@ -760,7 +912,7 @@ mod tests {
         scope.agent = Some("coder".into());
         assert!(TicketHost::offered(&scope));
         let specs = TicketHost::specs();
-        assert_eq!(specs.len(), 7);
+        assert_eq!(specs.len(), 9);
         for spec in specs {
             assert!(spec.capabilities.is_empty(), "{}", spec.name);
             assert_eq!(spec.whole_output, spec.name != LIST && spec.name != GET);

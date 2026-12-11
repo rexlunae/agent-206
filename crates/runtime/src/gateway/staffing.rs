@@ -478,6 +478,13 @@ impl Gateway {
                 .is_empty(),
             GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
         )?;
+        // So would the requester's place on the open tickets it opened.
+        check(
+            store.open_tickets_requested_by(&id)? == 0,
+            GatewayError::Conflict(
+                "close or cancel the open tickets the agent opened before deleting it",
+            ),
+        )?;
         // Checked before anything changes, so a stale digest marks nothing.
         // The file's identity, not a successful parse: an unusable agent
         // file can still be deleted.

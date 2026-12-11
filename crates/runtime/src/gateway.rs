@@ -46,7 +46,7 @@ mod steering;
 mod ticket_work;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
-pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, READ_BUDGET, TicketDesk};
+pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 mod tickets;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
@@ -189,6 +189,20 @@ pub enum GatewayError {
     /// no longer staffed on its project.
     #[error("{0}")]
     AgentUnavailable(&'static str),
+    /// An agent named, as a ticket's new owner, an agent its definition
+    /// does not route work to (AGT-050, AGT-052): `routes` and `reviewers`
+    /// are what it may name besides the ticket's requester and the user.
+    #[error(
+        "agent {agent} hands work only to its routes ({}), its reviewers ({}), the ticket's requester and the user, not to {to}; the user may add {to} to its routes, or assign the ticket",
+        list_or_none(routes),
+        list_or_none(reviewers)
+    )]
+    NotRouted {
+        agent: String,
+        to: String,
+        routes: Vec<String>,
+        reviewers: Vec<String>,
+    },
     #[error("gateway is stopping; start it again before submitting work")]
     Draining,
     #[error(
@@ -300,6 +314,15 @@ pub enum GatewayError {
     #[error("the web search services cannot be saved")]
     SearchServices(#[from] a206_core::web_search::SearchConfigError),
 }
+/// A list of agent ids as an error names them.
+fn list_or_none(ids: &[String]) -> String {
+    if ids.is_empty() {
+        "none".to_owned()
+    } else {
+        ids.join(", ")
+    }
+}
+
 impl crate::error::Classified for GatewayError {
     fn kind(&self) -> Option<ErrorKind> {
         use crate::error::classify;
@@ -316,7 +339,9 @@ impl crate::error::Classified for GatewayError {
             | Self::Busy
             | Self::Compacting
             | Self::TicketMoved(_) => ErrorKind::Conflict,
-            Self::Denied(_) | Self::AgentUnavailable(_) => ErrorKind::PermissionDenied,
+            Self::Denied(_) | Self::AgentUnavailable(_) | Self::NotRouted { .. } => {
+                ErrorKind::PermissionDenied
+            }
             Self::Draining | Self::ReplyChannel => ErrorKind::Unavailable,
             Self::HistoryFull
             | Self::WriteSettings(_)
@@ -548,6 +573,11 @@ pub struct Gateway {
     /// returned and anything it reported is recorded, with the run it was
     /// admitted as, once it was.
     ticket_runs: Arc<Mutex<BTreeMap<Id, Option<ticket_work::AdmittedRun>>>>,
+    /// Tickets an agent's latest run opened, by the agent's conversation:
+    /// the run, by its first message, and how many (TKT-061). Kept after
+    /// the run ends, so helpers it left running count against it. Changed
+    /// under the state lock.
+    opened_in_run: Arc<Mutex<BTreeMap<Id, (Id, u32)>>>,
     /// The run that last moved each ticket from its own conversation and
     /// went on, a run the gateway started or one the user did: a later
     /// move from elsewhere stops it, and no run after it. Changed under
@@ -796,6 +826,7 @@ impl Gateway {
             jobs_changed: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
+            opened_in_run: Arc::default(),
             moved_by_run: Arc::default(),
             #[cfg(test)]
             compaction_pause: Arc::default(),
