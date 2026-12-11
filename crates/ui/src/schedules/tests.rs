@@ -689,14 +689,34 @@ mod trigger_tests {
             },
             ticket_action(&unique("title")),
         );
-        // Running, or paused before its time: it can still be resumed.
-        assert!(!ran_out(&once, at + 1));
+        let fired = |due: Option<u64>| Firing {
+            id: Uuid::new_v4(),
+            at,
+            due,
+            by_hand: due.is_none(),
+            outcome: FiringOutcome::Opened {
+                ticket: Uuid::new_v4(),
+            },
+            ended: Some(at),
+            delivery: None,
+            chain: vec![],
+        };
+        // Paused before the gateway fired it at its time: it can be resumed,
+        // whatever this machine's clock says; the gateway decides.
         once.enabled = false;
-        assert!(!ran_out(&once, at - 1));
-        assert!(ran_out(&once, at));
+        once.last = None;
+        assert!(!ran_out(&once));
+        once.last = Some(fired(None));
+        assert!(!ran_out(&once));
+        // Fired at its one time and paused by the gateway: done.
+        once.last = Some(fired(Some(at)));
+        assert!(ran_out(&once));
+        once.enabled = true;
+        assert!(!ran_out(&once));
         // A repeating schedule always has a next time.
+        once.enabled = false;
         once.source = TriggerSource::Clock { schedule: hourly() };
-        assert!(!ran_out(&once, at + 1));
+        assert!(!ran_out(&once));
     }
 
     #[test]

@@ -197,17 +197,25 @@ fn sorted(list: &[Trigger]) -> Vec<&Trigger> {
 
 /// One trigger: what fires it, what it does for whom, how its latest firing
 /// went, and its controls.
-/// Whether `trigger` ran out of times: a one-time schedule, paused, whose
-/// time has passed by `now`. Resuming it would only be refused.
-pub(super) fn ran_out(trigger: &Trigger, now: u64) -> bool {
+/// Whether `trigger` ran out of times: a one-time schedule that the
+/// gateway fired at its time and then paused. Read from what the gateway
+/// recorded, never this machine's clock, so Resume is hidden only once the
+/// gateway would refuse it.
+pub(super) fn ran_out(trigger: &Trigger) -> bool {
+    let Some(a206_core::Schedule::At { at }) = trigger.source.schedule() else {
+        return false;
+    };
     !trigger.enabled
-        && matches!(trigger.source.schedule(), Some(a206_core::Schedule::At { at }) if *at <= now)
+        && trigger
+            .last
+            .as_ref()
+            .is_some_and(|last| last.due == Some(*at))
 }
 
 #[component]
 fn TriggerCard(trigger: Trigger, names: Names) -> Element {
     let id = trigger.id;
-    let done = ran_out(&trigger, crate::catalogs::now());
+    let done = ran_out(&trigger);
     let history = use_signal(|| false);
     let author = match &trigger.author {
         TriggerAuthor::User => "Added by you".to_owned(),
