@@ -28,17 +28,12 @@ async fn load_agents() -> Result<(AgentProfiles, AgentTeams), ErrorReport> {
 /// The work board of `project`, or of the first project when it is gone.
 #[component]
 pub(crate) fn Work(project: Option<Uuid>) -> Element {
-    let effective = crate::use_snapshot(move |snapshot| {
-        project
-            .filter(|id| {
-                snapshot
-                    .projects
-                    .iter()
-                    .any(|candidate| candidate.id == *id)
-            })
-            .or_else(|| snapshot.projects.first().map(|candidate| candidate.id))
-    });
-    let effective = effective();
+    let project_ids =
+        crate::use_snapshot(|snapshot| snapshot.projects.iter().map(|p| p.id).collect::<Vec<_>>());
+    let ids = project_ids.read();
+    let effective = project
+        .filter(|id| ids.contains(id))
+        .or_else(|| ids.first().copied());
     rsx! { WorkBoard { key: "{effective:?}", project: effective } }
 }
 
@@ -104,10 +99,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             .thread(selected.manager)
             .map(|thread| thread.grant.capabilities.clone())
             .unwrap_or_default();
-        let roster: Vec<_> = project_roster(snapshot, &selected)
-            .into_iter()
-            .map(|thread| crate::without_messages(&thread))
-            .collect();
+        let roster = project_roster(snapshot, &selected);
         (
             projects,
             Some((selected, goals, items, manager_grants, roster)),
