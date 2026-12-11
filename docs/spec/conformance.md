@@ -24,7 +24,7 @@ structure:
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 12 | 14 | 15 | 2 |
 | Tickets | 19 | 15 | 11 | 0 |
-| Triggers | 22 | 6 | 3 | 2 |
+| Triggers | 22 | 7 | 3 | 1 |
 | Runs | 26 | 8 | 1 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
@@ -179,12 +179,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TRG-071 | Conforms | The opened ticket's requester is `Requester::Trigger`, its owner and assignee the target agent, Ready (triggers test) |
 | TRG-072 | Conforms | With `coalesce` (the default), a firing while the ticket it opened last is open adds a gateway comment beginning `FIRED_AGAIN` and wakes the agent working it; that comment is never read as a run's outcome (`outcome_recorded`); once the ticket closes the next firing opens another |
 | TRG-073 | Conforms | Firings record `Opened { ticket }` or `Updated { ticket }`, saved in the same transaction as the ticket |
-| TRG-080 | Conflicts | Target is any conversation, not one of an agent's |
-| TRG-081 | Conforms | Refused when busy; run like a typed message |
-| TRG-082 | Partial | Heartbeat and trigger messages name the run; plain messages do not |
-| TRG-083 | Conforms | Job delivery ([schedules.md](../schedules.md#posting-replies-to-a-messenger)) |
-| TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart. 50 firings per trigger in `trigger_firings`, written with the trigger and any ticket it changed; open-ticket firings end within their transaction, so none is left running |
-| TRG-092 | Partial | Commands `Triggers`, `AddTrigger`, `EditTrigger` (by revision), `SetTriggerEnabled`, `FireTrigger`, `RemoveTrigger`, `TriggerFirings`, and the `agent206 trigger` CLI over them; no Triggers page yet (jobs keep the Schedules page and `schedule` command) |
+| TRG-080 | Partial | A trigger's send-message action names a conversation of its target agent in its project, checked when saved and at each firing, with 1–126 KiB of text (2 KiB is left for the line naming the trigger and what a ticket change reports); jobs still target any conversation until TRG-100 |
+| TRG-081 | Conforms | Jobs and send-message triggers run like a typed message; a busy conversation makes a trigger firing `Refused` with a conflict, never queued (trigger_messages test) |
+| TRG-082 | Partial | A send-message trigger's message names the trigger and the firing ID (`triggers::trigger_message`); heartbeat and extension-check jobs name the run; plain job messages do not |
+| TRG-083 | Conforms | Job delivery ([schedules.md](../schedules.md#posting-replies-to-a-messenger)); a send-message trigger's `deliver_to` posts its run's reply the same way, recording `Posting`, then `Sent` or `Failed` on the firing, and `Unrecorded` after a restart |
+| TRG-090, TRG-091 | Conforms | 50 runs in `job_runs`; Unrecorded on restart. 50 firings per trigger in `trigger_firings`, written with the trigger and any ticket it changed; open-ticket firings end within their transaction, and a send-message firing still running, or posting, when the gateway stops ends `Unrecorded` when it starts again |
+| TRG-092 | Partial | Commands `Triggers` (paged to fit one reply), `AddTrigger`, `EditTrigger` (by revision), `SetTriggerEnabled`, `FireTrigger`, `RemoveTrigger`, `TriggerFirings`, and the `agent206 trigger` CLI over them; no Triggers page yet (jobs keep the Schedules page and `schedule` command) |
 | TRG-100 | Conflicts | Migration not written; jobs are the live model |
 
 ## Runs

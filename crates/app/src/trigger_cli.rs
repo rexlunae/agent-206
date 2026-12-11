@@ -50,6 +50,7 @@ pub enum TriggerCommand {
 }
 
 #[derive(clap::Args)]
+#[command(group(clap::ArgGroup::new("what").required(true).multiple(false)))]
 pub struct TriggerArgs {
     /// The project whose agent the trigger serves.
     project: Uuid,
@@ -58,9 +59,20 @@ pub struct TriggerArgs {
     /// A short name for the trigger.
     #[arg(long)]
     name: String,
-    /// The title of each ticket it opens.
-    #[arg(long)]
-    title: String,
+    /// The title of each ticket it opens. Give this or --message.
+    #[arg(long, group = "what")]
+    title: Option<String>,
+    /// Instead of opening tickets, send this message into --conversation,
+    /// one of the agent's conversations in the project, as if typed there.
+    #[arg(long, group = "what", requires = "conversation")]
+    message: Option<String>,
+    /// With --message: the conversation it goes to.
+    #[arg(long, requires = "message")]
+    conversation: Option<Uuid>,
+    /// With --message: also post each run's reply to this messenger
+    /// destination (a webhook, or name/chat).
+    #[arg(long, requires = "message")]
+    deliver_to: Option<String>,
     #[arg(long, default_value = "")]
     brief: String,
     /// Open goal tickets, whose children carry the work.
@@ -194,25 +206,34 @@ fn draft(args: TriggerArgs) -> Result<TriggerDraft> {
         project: args.project,
         agent: args.agent,
         source,
-        action: TriggerAction::OpenTicket {
-            template: TicketTemplate {
-                kind: if args.goal {
-                    TicketKind::Goal
-                } else {
-                    TicketKind::Task
-                },
-                title: args.title,
-                brief: args.brief,
-                acceptance: args.criterion,
-                priority: TicketPriority::from(args.priority),
-                parent: args.parent,
-                links: args
-                    .link
-                    .iter()
-                    .map(|link| crate::tickets_cli::link(link))
-                    .collect::<Result<_>>()?,
+        action: match (args.message, args.conversation) {
+            (Some(text), Some(conversation)) => TriggerAction::SendMessage {
+                conversation,
+                text,
+                deliver_to: args.deliver_to,
             },
-            coalesce: !args.no_coalesce,
+            _ => TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: if args.goal {
+                        TicketKind::Goal
+                    } else {
+                        TicketKind::Task
+                    },
+                    title: args.title.ok_or_else(|| {
+                        anyhow::anyhow!("give --title, or --message with --conversation")
+                    })?,
+                    brief: args.brief,
+                    acceptance: args.criterion,
+                    priority: TicketPriority::from(args.priority),
+                    parent: args.parent,
+                    links: args
+                        .link
+                        .iter()
+                        .map(|link| crate::tickets_cli::link(link))
+                        .collect::<Result<_>>()?,
+                },
+                coalesce: !args.no_coalesce,
+            },
         },
     })
 }
@@ -248,16 +269,26 @@ async fn one(client: &Client, command: Command) -> Result<()> {
 pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
     match action {
         TriggerCommand::List { project } => {
-            match call(client, Command::Triggers { project }).await? {
-                Reply::Triggers(triggers) => {
-                    #[derive(Serialize)]
-                    struct Listing {
-                        triggers: Vec<Trigger>,
+            // Pages are sized to fit one reply; the listing is all of them.
+            let mut triggers: Vec<Trigger> = vec![];
+            let mut after = None;
+            loop {
+                match call(client, Command::Triggers { project, after }).await? {
+                    Reply::Triggers(page) => {
+                        triggers.extend(page.triggers);
+                        match page.next {
+                            Some(next) if Some(next) != after => after = Some(next),
+                            _ => break,
+                        }
                     }
-                    print(&Listing { triggers })
+                    _ => bail!("gateway did not return its triggers"),
                 }
-                _ => bail!("gateway did not return its triggers"),
             }
+            #[derive(Serialize)]
+            struct Listing {
+                triggers: Vec<Trigger>,
+            }
+            print(&Listing { triggers })
         }
         TriggerCommand::Add(args) => {
             one(
@@ -369,7 +400,9 @@ mod tests {
                 }
             }
         );
-        let TriggerAction::OpenTicket { template, coalesce } = draft.action;
+        let TriggerAction::OpenTicket { template, coalesce } = draft.action else {
+            panic!("not an open-ticket action");
+        };
         assert!(!coalesce);
         assert_eq!(template.title, title);
         assert_eq!(template.acceptance, ["one", "two"]);
@@ -443,6 +476,7 @@ mod tests {
             by_hand: true,
             outcome,
             ended: Some(1),
+            delivery: None,
             chain: vec![],
         };
         let mut trigger = Trigger {
@@ -478,6 +512,54 @@ mod tests {
             ticket: Uuid::new_v4(),
         }));
         assert!(refusal(&trigger).is_ok());
+    }
+
+    #[test]
+    fn a_message_trigger_names_its_conversation_and_destination() {
+        let project = Uuid::new_v4().to_string();
+        let conversation = Uuid::new_v4();
+        let text = format!("check {}", Uuid::new_v4());
+        let cli = Cli::try_parse_from([
+            "trigger",
+            "add",
+            &project,
+            "a",
+            "--name",
+            "n",
+            "--message",
+            &text,
+            "--conversation",
+            &conversation.to_string(),
+            "--deliver-to",
+            "hook",
+            "--every",
+            "1h",
+        ])
+        .unwrap();
+        let TriggerCommand::Add(args) = cli.action else {
+            panic!("not an add");
+        };
+        assert_eq!(
+            draft(*args).unwrap().action,
+            TriggerAction::SendMessage {
+                conversation,
+                text,
+                deliver_to: Some("hook".into()),
+            }
+        );
+        // A message needs its conversation, and a trigger does one thing.
+        let base = [
+            "trigger", "add", &project, "a", "--name", "n", "--every", "1h",
+        ];
+        assert!(Cli::try_parse_from([&base[..], &["--message", "m"]].concat()).is_err());
+        let id = conversation.to_string();
+        let both = [
+            &base[..],
+            &["--title", "t", "--message", "m", "--conversation", &id],
+        ]
+        .concat();
+        assert!(Cli::try_parse_from(both).is_err());
+        assert!(Cli::try_parse_from(base).is_err());
     }
 
     #[test]

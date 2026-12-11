@@ -2049,9 +2049,12 @@ pub enum Command {
         expected_revision: Option<u64>,
         change: TicketChange,
     },
-    /// The triggers of `project`, or every trigger when unset (TRG-092).
+    /// A page of the triggers of `project`, or of every trigger when unset
+    /// (TRG-092), oldest first, after `after` (a previous page's `next`).
     Triggers {
         project: Option<Id>,
+        #[serde(default)]
+        after: Option<triggers::TriggerCursor>,
     },
     /// Add a trigger as the user (TRG-001).
     AddTrigger {
@@ -2239,7 +2242,7 @@ pub enum Reply {
     WorkItem(Box<WorkItem>),
     Tickets(TicketPage),
     Ticket(Box<TicketView>),
-    Triggers(Vec<triggers::Trigger>),
+    Triggers(triggers::TriggerPage),
     Trigger(Box<triggers::Trigger>),
     TriggerFirings(Vec<triggers::Firing>),
     TicketHistory(TicketHistory),

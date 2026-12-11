@@ -21,6 +21,29 @@ pub const FIRED_AGAIN: &str = "Trigger fired again: ";
 /// Longest chain of ticket-event firings, each caused by a ticket change
 /// the one before made; the next is refused (TRG-041).
 pub const MAX_CHAIN: usize = 4;
+/// Longest text a send-message action sends (TRG-080).
+pub const MAX_MESSAGE: usize = 128 * 1024;
+/// How every send-message firing's message begins, followed by the
+/// trigger's name, its ID and the firing's ID (TRG-082).
+pub const MESSAGE_HEADER: &str = "Trigger ";
+
+/// The message a send-message firing `firing` of `trigger` sends: a line
+/// naming both, then `text`, then what the source reports under `heading`.
+pub fn trigger_message(
+    trigger: &Trigger,
+    firing: Id,
+    text: &str,
+    report: Option<(&str, &str)>,
+) -> String {
+    let mut message = format!(
+        "{MESSAGE_HEADER}\"{}\" ({}) fired, firing {firing}.\n\n{text}",
+        trigger.name, trigger.id
+    );
+    if let Some((heading, report)) = report {
+        message.push_str(&format!("\n\n## {heading}\n\n{report}"));
+    }
+    message
+}
 
 /// What makes a trigger fire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +138,16 @@ pub enum TriggerAction {
         #[serde(default = "coalesce_by_default")]
         coalesce: bool,
     },
+    /// Send `text` into `conversation`, one of the target agent's, as if
+    /// the user typed it (TRG-080, TRG-081). With `deliver_to`, the run's
+    /// reply is posted to that messenger destination (TRG-083).
+    SendMessage {
+        conversation: Id,
+        /// 1–128 KiB.
+        text: String,
+        #[serde(default)]
+        deliver_to: Option<String>,
+    },
 }
 
 /// Who added a trigger.
@@ -175,6 +208,10 @@ pub struct Firing {
     /// When it ended, in Unix seconds; `None` while it runs.
     #[serde(default)]
     pub ended: Option<u64>,
+    /// For a send-message firing whose trigger has a messenger destination:
+    /// how posting the run's reply went (TRG-083).
+    #[serde(default)]
+    pub delivery: Option<crate::schedule::Delivery>,
 }
 impl Firing {
     /// How late it fired, in seconds, when it was missed while the gateway
@@ -195,6 +232,22 @@ pub struct TriggerDraft {
     pub agent: String,
     pub source: TriggerSource,
     pub action: TriggerAction,
+}
+
+/// Where a page of triggers ends: the last trigger's creation time and ID,
+/// the order triggers are listed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TriggerCursor {
+    pub created: u64,
+    pub id: Id,
+}
+
+/// A page of triggers, oldest first, sized to fit one reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriggerPage {
+    pub triggers: Vec<Trigger>,
+    /// Pass as `after` for the next page; absent on the last.
+    pub next: Option<TriggerCursor>,
 }
 
 /// A trigger (TRG-001).

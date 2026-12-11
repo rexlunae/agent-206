@@ -16,14 +16,17 @@ use crate::{
     store::{Fired, QueuedChange, Store, StoredTicket, TicketWrite, TriggerWrite},
 };
 use a206_core::{
-    Id,
+    Command, Id, Reply, RunState,
+    schedule::Delivery,
     tickets::Requester,
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
     triggers::{
-        FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_TRIGGERS, TicketChangeKind, Trigger,
-        TriggerAction, TriggerAuthor, TriggerDraft, TriggerSource,
+        FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_MESSAGE, MAX_TRIGGERS, TicketChangeKind,
+        Trigger, TriggerAction, TriggerAuthor, TriggerCursor, TriggerDraft, TriggerPage,
+        TriggerSource, trigger_message,
     },
 };
+use a206_protocol::Request;
 use std::path::Path;
 
 /// Room a ticket-event trigger's brief leaves for the change it reports,
@@ -32,12 +35,27 @@ const EVENT_ROOM: usize = 1024;
 /// The most a change's description takes, leaving room for its heading.
 const MAX_DESCRIPTION: usize = EVENT_ROOM - 64;
 
+/// Room a send-message action's text leaves in a conversation's 128 KiB
+/// message for the line naming the trigger and what a ticket change reports.
+const MESSAGE_ROOM: usize = 2048;
+/// Encoded bytes a page of triggers stops before: well inside one reply
+/// frame, with room for the reply around it.
+const TRIGGER_PAGE: usize = 3 * 1024 * 1024;
+
 const MAX_NAME: usize = 200;
 const MAX_AGENT_ID: usize = 64;
 /// Longest link target a ticket filter matches, as a ticket's links are.
 const MAX_LINK: usize = 2048;
 /// Queued ticket changes looked at in one pass.
 const CHANGES_PER_PASS: u32 = 64;
+
+/// A send-message firing's run, sent in the background.
+struct Sending {
+    trigger: Id,
+    firing: Id,
+    conversation: Id,
+    message: String,
+}
 
 /// What fired a trigger.
 #[derive(Debug, Clone, Default)]
@@ -59,9 +77,16 @@ impl Spark {
 }
 
 impl Gateway {
-    /// See [`a206_core::Command::Triggers`].
-    pub(super) fn list_triggers(&self, project: Option<Id>) -> Result<Vec<Trigger>> {
-        Ok(self.lock()?.triggers(project)?)
+    /// See [`a206_core::Command::Triggers`]. A page holds at least one
+    /// trigger and stops before [`TRIGGER_PAGE`] encoded bytes, so every
+    /// page fits one reply however long the triggers' texts are.
+    pub(super) fn list_triggers(
+        &self,
+        project: Option<Id>,
+        after: Option<TriggerCursor>,
+    ) -> Result<TriggerPage> {
+        let all = self.lock()?.triggers(project)?;
+        Ok(page_of(all, after, TRIGGER_PAGE))
     }
 
     /// See [`a206_core::Command::TriggerFirings`].
@@ -265,6 +290,9 @@ impl Gateway {
     /// saved together.
     fn fire_trigger(&self, id: Id, at: u64, spark: Spark) -> Result<Trigger> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        // Taken before the store: a message's run outlives this call, and
+        // none starts once the gateway drains.
+        let work = self.begin_background_work()?;
         let mut store = self.lock()?;
         let mut trigger = found(&store, id)?;
         // A ticket change is answered only by the trigger as it is now:
@@ -310,6 +338,7 @@ impl Gateway {
             chain: spark.chain.clone(),
             outcome: FiringOutcome::Running,
             ended: None,
+            delivery: None,
         };
         // A chain of ticket-event firings stops here (TRG-041).
         if spark.chain.len() >= MAX_CHAIN {
@@ -355,7 +384,86 @@ impl Gateway {
             TriggerSource::Clock { .. } => vec![],
         };
         let answers = spark.answers.as_ref().map(|(n, _)| (*n, trigger.id));
-        let TriggerAction::OpenTicket { template, coalesce } = trigger.action.clone();
+        let (template, coalesce) = match trigger.action.clone() {
+            TriggerAction::OpenTicket { template, coalesce } => (template, coalesce),
+            TriggerAction::SendMessage {
+                conversation, text, ..
+            } => {
+                // The conversation is still the agent's in the project, and
+                // idle: a busy one refuses the firing, never queues it
+                // (TRG-080, TRG-081).
+                let ready =
+                    agent_conversation(&store, trigger.project, &trigger.agent, conversation)
+                        .and_then(|thread| {
+                            check(
+                                thread.state != RunState::Running,
+                                GatewayError::Conflict(
+                                    "the trigger's conversation is already running",
+                                ),
+                            )
+                        });
+                let ready = ready.and(work.ok_or(GatewayError::Draining));
+                // Claimed with the chain under the store lock, before the
+                // send is spawned: of two firings for one idle conversation
+                // only the first goes on, and the chain stays its run's
+                // until that run ends (TRG-041, TRG-081).
+                let ready = ready.and_then(|work| {
+                    let mut chains = self
+                        .run_chains
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    check(
+                        !chains.contains_key(&conversation),
+                        GatewayError::Conflict("the trigger's conversation is already running"),
+                    )?;
+                    chains.insert(conversation, chain.clone());
+                    Ok(work)
+                });
+                let work = match ready {
+                    Ok(work) => work,
+                    Err(error) => {
+                        let report = crate::error::handle("fire_trigger", &error);
+                        return finish(
+                            &mut store,
+                            trigger,
+                            at,
+                            &spark,
+                            FiringOutcome::Refused(report),
+                        );
+                    }
+                };
+                trigger.last = Some(firing.clone());
+                let fired = Fired {
+                    writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+                    chain: vec![],
+                    answers,
+                };
+                if let Err(error) = store.persist_triggers(&fired, &[trigger.project], &[], &[]) {
+                    self.release_conversation(conversation);
+                    return Err(error.into());
+                }
+                drop(store);
+                let report = spark
+                    .text
+                    .as_ref()
+                    .map(|(heading, text)| (*heading, text.as_str()));
+                let message = trigger_message(&trigger, firing.id, &text, report);
+                let gateway = self.clone();
+                // Detached: the run belongs to the conversation, where the
+                // user sees and can cancel it; `work` keeps a graceful stop
+                // waiting until its reply is posted.
+                drop(tokio::spawn(gateway.send_triggered(
+                    Sending {
+                        trigger: trigger.id,
+                        firing: firing.id,
+                        conversation,
+                        message,
+                    },
+                    work,
+                )));
+                return Ok(trigger);
+            }
+        };
         // While the ticket it opened last is open, a coalescing trigger
         // comments on it; once it closed or is gone, it opens another.
         if let Some(ticket) = trigger.opened.filter(|_| coalesce)
@@ -429,6 +537,180 @@ impl Gateway {
     }
 }
 
+impl Gateway {
+    /// Free `conversation` for the next send-message firing, ending the
+    /// chain its triggered run's ticket changes carried. The map changes one
+    /// whole entry at a time, so a poisoned lock is used as is.
+    fn release_conversation(&self, conversation: Id) {
+        self.run_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&conversation);
+    }
+
+    /// Send a send-message firing's `message` into `conversation` as if the
+    /// user typed it, record how its run ended, and post its reply to the
+    /// trigger's messenger destination, if it has one (TRG-081, TRG-083).
+    async fn send_triggered(self, sending: Sending, work: super::BackgroundWork) {
+        let Sending {
+            trigger,
+            firing,
+            conversation,
+            message,
+        } = sending;
+        // A conversation's messages are only ever added to, so the message
+        // is the first with its text from here on.
+        let from = self
+            .lock()
+            .and_then(|store| Ok(store.thread(conversation)?.messages.len()))
+            .unwrap_or(0);
+        // The ticket changes the run makes carry this firing's chain on, so
+        let reply = self
+            .request_admitted(
+                Request {
+                    id: Id::new_v4(),
+                    body: Command::Send {
+                        thread: conversation,
+                        text: message.clone(),
+                        attachments: vec![],
+                        images: vec![],
+                    },
+                },
+                &work,
+            )
+            .await;
+        self.release_conversation(conversation);
+        let (outcome, reply) = match reply.body {
+            Reply::Thread(thread) => (
+                ran(&thread),
+                super::schedules::run_reply(&thread, &message, from),
+            ),
+            Reply::Error(report) => (FiringOutcome::Refused(report), None),
+            _ => (
+                FiringOutcome::Failed(crate::error::handle(
+                    "fire_trigger",
+                    &GatewayError::Invalid("the conversation answered with something else"),
+                )),
+                None,
+            ),
+        };
+        let posts = reply.is_some() && outcome == FiringOutcome::Complete;
+        let ended = now();
+        let to = self.update_firing(trigger, firing, |to, last| {
+            let to = to.filter(|_| posts);
+            last.outcome = outcome;
+            last.ended = Some(ended);
+            last.delivery = to.as_ref().map(|_| Delivery::Posting);
+            to
+        });
+        self.tickets_changed();
+        let to = match to {
+            Ok(to) => to.flatten(),
+            Err(error) => {
+                crate::error::handle("fire_trigger", &error);
+                None
+            }
+        };
+        let (Some(to), Some(reply)) = (to, reply) else {
+            return;
+        };
+        let delivery = self.deliver(&to, &reply).await;
+        if let Err(error) =
+            self.update_firing(trigger, firing, |_, last| last.delivery = Some(delivery))
+        {
+            crate::error::handle("trigger_delivery", &error);
+        }
+        drop(work);
+    }
+
+    /// Apply `change` to firing `firing` of `trigger`, given the trigger's
+    /// messenger destination: to its latest firing while it is that one,
+    /// else to its row in the history. `None` when either is gone.
+    fn update_firing<T>(
+        &self,
+        trigger: Id,
+        firing: Id,
+        change: impl FnOnce(Option<String>, &mut Firing) -> T,
+    ) -> Result<Option<T>> {
+        let mut store = self.lock()?;
+        let Some(mut current) = store.trigger(trigger)? else {
+            return Ok(None);
+        };
+        let to = match &current.action {
+            TriggerAction::SendMessage { deliver_to, .. } => deliver_to.clone(),
+            TriggerAction::OpenTicket { .. } => None,
+        };
+        let write = match &mut current.last {
+            Some(last) if last.id == firing => {
+                let result = change(to, last);
+                (result, TriggerWrite::Save(Box::new(current.clone())))
+            }
+            _ => {
+                let Some(mut earlier) = store
+                    .trigger_firings(trigger)?
+                    .into_iter()
+                    .find(|earlier| earlier.id == firing)
+                else {
+                    return Ok(None);
+                };
+                let result = change(to, &mut earlier);
+                (
+                    result,
+                    TriggerWrite::Firing {
+                        trigger,
+                        firing: Box::new(earlier),
+                    },
+                )
+            }
+        };
+        let (result, write) = write;
+        let fired = Fired {
+            writes: vec![write],
+            ..Fired::default()
+        };
+        store.persist_triggers(&fired, &[current.project], &[], &[])?;
+        Ok(Some(result))
+    }
+}
+
+/// How a send-message firing's run ended, from its conversation.
+fn ran(thread: &a206_core::Thread) -> FiringOutcome {
+    match thread.state {
+        RunState::Complete => FiringOutcome::Complete,
+        RunState::Cancelled => FiringOutcome::Cancelled,
+        _ => FiringOutcome::Failed(thread.error.clone().unwrap_or_else(|| {
+            crate::error::handle(
+                "fire_trigger",
+                &GatewayError::Invalid("the trigger's run did not complete"),
+            )
+        })),
+    }
+}
+
+/// `conversation`, while it is one of `trigger`'s target agent's in the
+/// trigger's project (TRG-080).
+fn agent_conversation<'a>(
+    store: &'a Store,
+    trigger_project: Id,
+    agent: &str,
+    conversation: Id,
+) -> Result<&'a a206_core::Thread> {
+    let thread = store
+        .thread(conversation)
+        .map_err(|_| GatewayError::NotFound("conversation: no such conversation"))?;
+    check(
+        thread.project == Some(trigger_project)
+            && thread
+                .agent
+                .as_ref()
+                .is_some_and(|own| own.id == agent && !own.deleted),
+        GatewayError::Invalid(
+            "conversation: a trigger's message goes to a conversation of its agent in its project",
+        ),
+    )?;
+    Ok(thread)
+}
+
 /// Save a firing that ended without changing a ticket.
 fn finish(
     store: &mut Store,
@@ -445,6 +727,7 @@ fn finish(
         chain: spark.chain.clone(),
         outcome,
         ended: Some(at),
+        delivery: None,
     });
     let fired = Fired {
         writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
@@ -592,20 +875,28 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
         !draft.agent.is_empty() && draft.agent.len() <= MAX_AGENT_ID,
         GatewayError::Invalid("agent: an agent id is 1–64 bytes"),
     )?;
-    let TriggerAction::OpenTicket { template, .. } = &draft.action;
-    validate_draft(&TicketDraft {
-        project: draft.project,
-        kind: template.kind,
-        title: template.title.clone(),
-        brief: template.brief.clone(),
-        acceptance: template.acceptance.clone(),
-        priority: template.priority,
-        owner: Party::Agent(draft.agent.clone()),
-        parent: template.parent,
-        depends_on: Default::default(),
-        links: template.links.clone(),
-        backlog: false,
-    })?;
+    match &draft.action {
+        TriggerAction::OpenTicket { template, .. } => validate_draft(&TicketDraft {
+            project: draft.project,
+            kind: template.kind,
+            title: template.title.clone(),
+            brief: template.brief.clone(),
+            acceptance: template.acceptance.clone(),
+            priority: template.priority,
+            owner: Party::Agent(draft.agent.clone()),
+            parent: template.parent,
+            depends_on: Default::default(),
+            links: template.links.clone(),
+            backlog: false,
+        })?,
+        // The message also carries a line naming the trigger and firing,
+        // and what a ticket change reports, within what a conversation
+        // takes.
+        TriggerAction::SendMessage { text, .. } => check(
+            !text.trim().is_empty() && text.len() <= MAX_MESSAGE - MESSAGE_ROOM,
+            GatewayError::Invalid("text: a trigger's message is 1–126 KiB"),
+        )?,
+    }
     // Relative schedules count from now by this clock, not the client's.
     draft.source = match draft.source {
         TriggerSource::Clock { schedule } => TriggerSource::Clock {
@@ -616,9 +907,12 @@ fn checked(mut draft: TriggerDraft, now: u64) -> Result<TriggerDraft> {
                 !on.is_empty(),
                 GatewayError::Invalid("on: a ticket-event trigger names the changes it fires on"),
             )?;
-            let TriggerAction::OpenTicket { template, .. } = &draft.action;
+            let brief = match &draft.action {
+                TriggerAction::OpenTicket { template, .. } => template.brief.len(),
+                TriggerAction::SendMessage { .. } => 0,
+            };
             check(
-                template.brief.len() <= a206_core::tickets::MAX_BRIEF - EVENT_ROOM,
+                brief <= a206_core::tickets::MAX_BRIEF - EVENT_ROOM,
                 GatewayError::Invalid(
                     "brief: a ticket-event trigger's brief is at most 15 KiB, leaving room for the change it reports",
                 ),
@@ -658,13 +952,34 @@ fn target(store: &Store, agents: &Path, draft: &TriggerDraft) -> Result<()> {
         staffed(store, draft.project, &draft.agent),
         GatewayError::Conflict("the agent is not staffed on the trigger's project"),
     )?;
-    let TriggerAction::OpenTicket { template, .. } = &draft.action;
-    if let Some(parent) = template.parent {
-        let StoredTicket { ticket, .. } = stored(store, parent)?;
-        check(
-            ticket.project == draft.project,
-            GatewayError::Invalid("parent: the parent is a ticket of the trigger's project"),
-        )?;
+    match &draft.action {
+        TriggerAction::OpenTicket { template, .. } => {
+            if let Some(parent) = template.parent {
+                let StoredTicket { ticket, .. } = stored(store, parent)?;
+                check(
+                    ticket.project == draft.project,
+                    GatewayError::Invalid(
+                        "parent: the parent is a ticket of the trigger's project",
+                    ),
+                )?;
+            }
+        }
+        TriggerAction::SendMessage {
+            conversation,
+            deliver_to,
+            ..
+        } => {
+            agent_conversation(store, draft.project, &draft.agent, *conversation)?;
+            if let Some(to) = deliver_to {
+                check(
+                    a206_core::messengers::post_destinations(&store.state.settings.messengers)
+                        .contains(to),
+                    GatewayError::Invalid(
+                        "deliver_to: post to a webhook, or to an allowed chat of a messenger that can post, by its name or name/chat",
+                    ),
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -682,4 +997,30 @@ fn schedule_after(source: &TriggerSource, now: u64) -> Result<Option<u64>> {
         TriggerSource::Clock { schedule } => Ok(schedule::next_after(schedule, now)?),
         TriggerSource::TicketEvent { .. } => Ok(None),
     }
+}
+
+/// The triggers of `all` (in listing order) after `after`, up to `budget`
+/// encoded bytes and at least one.
+fn page_of(all: Vec<Trigger>, after: Option<TriggerCursor>, budget: usize) -> TriggerPage {
+    let cursor = |trigger: &Trigger| TriggerCursor {
+        created: trigger.created,
+        id: trigger.id,
+    };
+    let mut triggers = vec![];
+    let mut used = 0;
+    let mut rest = all
+        .into_iter()
+        .filter(|trigger| after.is_none_or(|after| cursor(trigger) > after))
+        .peekable();
+    while let Some(trigger) = rest.peek() {
+        // A trigger that cannot be encoded is counted as filling the page.
+        let size = rmp_serde::to_vec_named(trigger).map_or(budget, |bytes| bytes.len());
+        if !triggers.is_empty() && used + size > budget {
+            break;
+        }
+        used += size;
+        triggers.extend(rest.next());
+    }
+    let next = rest.peek().and(triggers.last()).map(cursor);
+    TriggerPage { triggers, next }
 }

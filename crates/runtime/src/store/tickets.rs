@@ -390,6 +390,40 @@ impl Store {
         self.persist_tickets_publishing(vec![], writes, queue)
     }
 
+    /// [`Store::persist_tickets_waking`] for changes a trigger-sent run made:
+    /// they carry `chain`, the firings behind that run (TRG-041), or, with
+    /// none, fall back as any other write does.
+    pub fn persist_tickets_chained(
+        &mut self,
+        writes: &[TicketWrite],
+        queue: &[Wake],
+        chain: Option<Vec<Id>>,
+    ) -> Result<()> {
+        let Some(chain) = chain else {
+            return self.persist_tickets_waking(writes, queue);
+        };
+        let kinds = writes
+            .iter()
+            .map(|write| EventKind::ProjectChanged {
+                id: write.ticket.project,
+            })
+            .collect();
+        let fired = super::triggers::Fired {
+            chain,
+            ..Default::default()
+        };
+        self.persist_with(
+            kinds,
+            None,
+            &Batch {
+                writes,
+                queue,
+                fired: Some(&fired),
+                ..Batch::default()
+            },
+        )
+    }
+
     /// [`Store::persist_tickets_waking`], also publishing `first`, the
     /// events of snapshot changes saved in the same transaction.
     pub fn persist_tickets_publishing(
