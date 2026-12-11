@@ -456,10 +456,15 @@ async fn gateway_needs_a_verified_pairing_and_never_persists_it() {
         panic!("paired refresh failed");
     };
     assert_eq!(catalog.models[0].key.model, api.id);
-    // A retry that cannot reach the broker is reported but keeps the pairing.
+    // A retry or GatewayStatus poll that cannot reach the broker must not
+    // drop the live pairing anchor.
     let socket = a206_broker::socket_path(dir.path());
     let aside = socket.with_extension("aside");
     std::fs::rename(&socket, &aside).unwrap();
+    let Reply::Gateway(during_outage) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus during broker outage");
+    };
+    assert_eq!(during_outage.vault_paired, None);
     assert!(matches!(
         run(Command::PairBroker {
             pairing: pairing.clone()
@@ -469,11 +474,20 @@ async fn gateway_needs_a_verified_pairing_and_never_persists_it() {
     ));
     std::fs::rename(&aside, &socket).unwrap();
     assert!(matches!(run(refresh()).await, Reply::Catalog(_)));
-    // Once the broker voids the pairing, a retry is no longer acknowledged.
+    let Reply::Gateway(info) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus while paired");
+    };
+    assert_eq!(info.vault_paired, Some(true));
+    // Once the broker voids the pairing, a retry is no longer acknowledged
+    // and GatewayStatus reflects that the gateway is no longer paired.
     let mut user = a206_broker::Client::connect(dir.path(), a206_broker::Role::User)
         .await
         .unwrap();
     user.call(a206_broker::Request::Lock).await.unwrap();
+    let Reply::Gateway(info) = run(Command::GatewayStatus).await else {
+        panic!("expected GatewayStatus after vault lock");
+    };
+    assert_eq!(info.vault_paired, Some(false));
     assert!(matches!(
         run(Command::PairBroker {
             pairing: pairing.clone()
