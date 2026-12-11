@@ -302,6 +302,32 @@ async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
     let gateway = Gateway::open(state.path()).unwrap();
     // An agent naming no model has nothing to run on.
     let desk = Desk::open(workspace.path(), gateway, None, 2).await;
+    // A watcher of the project's failures hears of it (TKT-080).
+    let hook = format!("h-{}", nonce());
+    let mut settings = desk.gateway.snapshot().unwrap().settings;
+    // Disabled and with no credential: its post fails, and says so.
+    settings
+        .messengers
+        .push(a206_core::messengers::MessengerConfig {
+            endpoint: Some("https://hooks.invalid".into()),
+            ..a206_core::messengers::MessengerConfig::new(
+                hook.clone(),
+                a206_core::messengers::MessengerKind::Webhook,
+            )
+        });
+    assert_eq!(
+        request(&desk.gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let draft = a206_core::watchers::WatcherDraft {
+        scope: a206_core::watchers::WatchScope::Project(desk.project),
+        destination: hook,
+        events: [a206_core::watchers::WatchEvent::Failed].into(),
+    };
+    let Reply::Watcher(watcher) = request(&desk.gateway, Command::AddWatcher { draft }).await
+    else {
+        panic!("the watcher was not added");
+    };
     let ticket = desk
         .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
         .await;
@@ -312,6 +338,45 @@ async fn a_ticket_its_agent_cannot_run_goes_to_the_user() {
     assert_eq!(now.ticket.status, TicketStatus::Waiting);
     assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
     assert!(gateway_comment(&now).contains("could not start"));
+    desk.gateway.post_to_watchers().unwrap();
+    let posts = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let Reply::TicketHistory(history) = request(
+                &desk.gateway,
+                Command::TicketHistory {
+                    id: ticket.ticket.id,
+                    before: None,
+                    limit: 50,
+                },
+            )
+            .await
+            else {
+                panic!("no history");
+            };
+            if history
+                .posts
+                .iter()
+                .any(|post| post.delivery != a206_core::schedule::Delivery::Posting)
+            {
+                return history.posts;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(wait("the watcher's post"));
+    let [post] = posts.as_slice() else {
+        panic!("one post: {posts:?}");
+    };
+    assert_eq!(post.watcher, watcher.id);
+    assert!(
+        matches!(post.delivery, a206_core::schedule::Delivery::Failed(_)),
+        "{post:?}"
+    );
+    assert_eq!(
+        post.events,
+        [a206_core::watchers::WatchEvent::Failed].into()
+    );
 
     // Nothing starts while the gateway drains.
     desk.status(ticket.ticket.id, StatusChange::Ready).await;

@@ -50,6 +50,7 @@ pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, Ti
 pub use triggers::{AgentAction, TriggerDesk};
 mod tickets;
 mod triggers;
+mod watchers;
 pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
 pub use messengers::Outbox;
@@ -3610,6 +3611,12 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::TriggerFirings { id } => Ok(Reply::TriggerFirings(self.trigger_firings(id)?)),
+            Command::Watchers => Ok(Reply::Watchers(self.list_watchers()?)),
+            Command::AddWatcher { draft } => Ok(Reply::Watcher(Box::new(self.add_watcher(draft)?))),
+            Command::RemoveWatcher { id } => {
+                self.remove_watcher(id)?;
+                Ok(Reply::Ok)
+            }
             Command::Agent { id } => Ok(Reply::Agent(Box::new(self.agent(id).await?))),
             Command::SaveAgent {
                 draft,

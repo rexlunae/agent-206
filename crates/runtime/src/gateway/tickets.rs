@@ -114,7 +114,16 @@ impl Gateway {
         } else {
             None
         };
-        Ok(TicketHistory { entries, next })
+        // Newest first: the page runs from its last entry to its first.
+        let posts = match (entries.last(), entries.first()) {
+            (Some(oldest), Some(newest)) => store.ticket_posts(id, oldest.seq, newest.seq)?,
+            _ => vec![],
+        };
+        Ok(TicketHistory {
+            entries,
+            next,
+            posts,
+        })
     }
 
     pub(super) fn ticket_trail(&self, id: Id) -> Result<TicketTrail> {
@@ -389,6 +398,7 @@ impl Gateway {
             new: true,
             closure: None,
             asked_from: asking,
+            failure: false,
         };
         let fired = with(&write.ticket);
         store.persist_triggers(&fired, &[], std::slice::from_ref(&write), &[])?;
@@ -871,6 +881,7 @@ impl Gateway {
             new: false,
             closure,
             asked_from: None,
+            failure: false,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
         // to Ready when it closes, and Ready tickets that depend on it wait
@@ -1637,6 +1648,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             new: false,
             closure: None,
             asked_from: None,
+            failure: false,
         });
     }
     Ok(writes)

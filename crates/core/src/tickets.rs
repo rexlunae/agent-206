@@ -570,12 +570,16 @@ pub struct TicketView {
     pub recent: Vec<TicketEntry>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TicketHistory {
     /// Newest first.
     pub entries: Vec<TicketEntry>,
     /// Pass as `before` for the next page; absent on the last.
     pub next: Option<u64>,
+    /// What watchers posted about these entries, and how each post went
+    /// (TKT-081), by entry.
+    #[serde(default)]
+    pub posts: Vec<crate::watchers::WatcherPost>,
 }
 
 /// One holder on a ticket's trail (TKT-093).

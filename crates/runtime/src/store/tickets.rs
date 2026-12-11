@@ -45,6 +45,9 @@ pub struct TicketWrite {
     /// For a new ticket an agent opened while working another: that
     /// ticket, which is woken when this one closes (TKT-054).
     pub asked_from: Option<Id>,
+    /// The write sends the ticket to the user because a run working it
+    /// failed, for watchers of failures (TKT-080).
+    pub failure: bool,
 }
 
 /// News for the agent working a ticket, about something someone else did,
@@ -657,12 +660,12 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use a206_core::tickets::{Requester, TicketKind, TicketPriority, TicketStatus};
     use std::collections::{BTreeMap, BTreeSet};
 
-    fn ticket(assignee: &str, conversations: BTreeMap<String, Id>) -> Ticket {
+    pub(in crate::store) fn ticket(assignee: &str, conversations: BTreeMap<String, Id>) -> Ticket {
         Ticket {
             id: Id::new_v4(),
             key: "B-1".into(),
@@ -712,6 +715,7 @@ mod tests {
             entries: vec![],
             closure: None,
             asked_from: None,
+            failure: false,
         };
         store
             .persist_tickets(&[write(&held, 1), write(&handed_on, 2)])
@@ -751,6 +755,7 @@ mod tests {
         closed.status = TicketStatus::Cancelled;
         let write = |ticket: &Ticket, new, closure| TicketWrite {
             asked_from: None,
+            failure: false,
             ticket: ticket.clone(),
             number: 1,
             new,

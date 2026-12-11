@@ -21,6 +21,7 @@ pub mod teams;
 pub mod tickets;
 pub mod tools;
 pub mod triggers;
+pub mod watchers;
 pub mod web_search;
 pub use agents::{
     Agent, AgentDraft, AgentModel, AgentSummary, Agents, Function, PersonalityProposal, Staffing,
@@ -2084,6 +2085,16 @@ pub enum Command {
     TriggerFirings {
         id: Id,
     },
+    /// Every ticket watcher (TKT-080).
+    Watchers,
+    /// Add a ticket watcher. Only the user does (TKT-082).
+    AddWatcher {
+        draft: watchers::WatcherDraft,
+    },
+    /// Remove a ticket watcher; what it posted stays in ticket history.
+    RemoveWatcher {
+        id: Id,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -2204,6 +2215,9 @@ impl Command {
             Self::FireTrigger { .. } => "fire_trigger",
             Self::RemoveTrigger { .. } => "remove_trigger",
             Self::TriggerFirings { .. } => "trigger_firings",
+            Self::Watchers => "watchers",
+            Self::AddWatcher { .. } => "add_watcher",
+            Self::RemoveWatcher { .. } => "remove_watcher",
         }
     }
 }
@@ -2245,6 +2259,8 @@ pub enum Reply {
     Triggers(triggers::TriggerPage),
     Trigger(Box<triggers::Trigger>),
     TriggerFirings(Vec<triggers::Firing>),
+    Watchers(Vec<watchers::Watcher>),
+    Watcher(Box<watchers::Watcher>),
     TicketHistory(TicketHistory),
     TicketTrail(TicketTrail),
     AgentQueue(Box<AgentQueue>),

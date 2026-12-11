@@ -140,6 +140,9 @@ impl Gateway {
             if let Err(error) = self.answer_ticket_changes() {
                 crate::error::handle("answer_ticket_changes", &error);
             }
+            if let Err(error) = self.post_to_watchers() {
+                crate::error::handle("post_to_watchers", &error);
+            }
             if let Err(error) = self.deliver_wakes() {
                 crate::error::handle("deliver_wakes", &error);
             }
@@ -315,6 +318,7 @@ impl Gateway {
                 new: false,
                 closure: None,
                 asked_from: None,
+                failure: false,
             }],
             &[],
         )?;
@@ -412,6 +416,7 @@ impl Gateway {
                 new: false,
                 closure: None,
                 asked_from: None,
+                failure: false,
             },
             sent,
         )?;
@@ -749,7 +754,7 @@ impl Gateway {
             return write(&mut store, next, number, events);
         }
         let text = format!("The run could not start: {}", report.message);
-        ask_user(&mut store, ticket, number, text)
+        ask_user(&mut store, ticket, number, text, true)
     }
 
     /// Record how a run in a ticket conversation ended (TKT-022), whatever
@@ -818,7 +823,7 @@ impl Gateway {
             } else {
                 "Work on this ticket stopped before how its run ended was recorded.".to_owned()
             };
-            ask_user(&mut store, ticket, number, text)?;
+            ask_user(&mut store, ticket, number, text, recorded)?;
             changed = true;
         }
         // A review whose run was started and is no longer under way ended
@@ -843,7 +848,7 @@ impl Gateway {
                 continue;
             }
             let text = "The review stopped before its verdict was recorded.".to_owned();
-            ask_user(&mut store, ticket, number, text)?;
+            ask_user(&mut store, ticket, number, text, false)?;
             changed = true;
         }
         if changed {
@@ -910,7 +915,7 @@ fn ticket_conversation(
                         "The gateway could not start work on this ticket: {}",
                         report.message
                     );
-                    ask_user(store, ticket.clone(), number, text)?;
+                    ask_user(store, ticket.clone(), number, text, true)?;
                     return Ok(None);
                 }
             }
@@ -1008,7 +1013,8 @@ fn settle_run(store: &mut Store, thread: &Thread) -> Result<bool> {
             RunState::Cancelled => "The review was stopped before its verdict.".to_owned(),
             _ => "The review ended without a verdict.".to_owned(),
         };
-        ask_user(store, ticket, number, text)?;
+        let failed = thread.state == RunState::Failed;
+        ask_user(store, ticket, number, text, failed)?;
         return Ok(true);
     }
     if ticket.status != TicketStatus::Active {
@@ -1023,7 +1029,7 @@ fn settle_run(store: &mut Store, thread: &Thread) -> Result<bool> {
                     .as_ref()
                     .map_or("no report", |e| e.message.as_str())
             );
-            ask_user(store, ticket, number, text)?;
+            ask_user(store, ticket, number, text, true)?;
         }
         RunState::Cancelled => {
             let text = "The run was stopped before it changed the ticket.".to_owned();
@@ -1038,7 +1044,15 @@ fn settle_run(store: &mut Store, thread: &Thread) -> Result<bool> {
 }
 
 /// Send `ticket` to the user, waiting on them, with `text` as the reason.
-fn ask_user(store: &mut Store, ticket: Ticket, number: u64, text: String) -> Result<()> {
+/// `failure` when a run working it failed (or could not start), for
+/// watchers of failures (TKT-080).
+fn ask_user(
+    store: &mut Store,
+    ticket: Ticket,
+    number: u64,
+    text: String,
+    failure: bool,
+) -> Result<()> {
     let at = now();
     let mut next = ticket;
     let mut events = vec![TicketEvent::Comment(clip(text))];
@@ -1058,11 +1072,23 @@ fn ask_user(store: &mut Store, ticket: Ticket, number: u64, text: String) -> Res
         at,
         &mut events,
     );
-    write(store, next, number, events)
+    write_as(store, next, number, events, failure)
 }
 
 /// Write `next` with `events` as the gateway's change.
-fn write(store: &mut Store, mut next: Ticket, number: u64, events: Vec<TicketEvent>) -> Result<()> {
+fn write(store: &mut Store, next: Ticket, number: u64, events: Vec<TicketEvent>) -> Result<()> {
+    write_as(store, next, number, events, false)
+}
+
+/// [`write`], saying whether it sends the ticket to the user because a run
+/// failed.
+fn write_as(
+    store: &mut Store,
+    mut next: Ticket,
+    number: u64,
+    events: Vec<TicketEvent>,
+    failure: bool,
+) -> Result<()> {
     next.revision = next
         .revision
         .checked_add(1)
@@ -1075,6 +1101,7 @@ fn write(store: &mut Store, mut next: Ticket, number: u64, events: Vec<TicketEve
         new: false,
         closure: None,
         asked_from: None,
+        failure,
     }])?;
     Ok(())
 }

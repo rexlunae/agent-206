@@ -6,6 +6,7 @@ use a206_core::{
         Link, Party, StatusChange, TicketChange, TicketDraft, TicketKind, TicketPriority,
         TicketQuery, TicketStatus, TicketView, WaitingOn,
     },
+    watchers::{WatchEvent, WatchScope, Watcher, WatcherDraft},
 };
 use a206_runtime::client::Client;
 use anyhow::{Result, bail};
@@ -115,6 +116,74 @@ pub enum TicketAction {
         #[command(subcommand)]
         command: CriterionAction,
     },
+    /// Post ticket events to a messenger: list, add or remove watchers.
+    Watch {
+        #[command(subcommand)]
+        command: WatchAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WatchAction {
+    /// List every watcher.
+    List,
+    /// Add a watcher on one ticket, an agent's tickets or a project's.
+    Add {
+        #[command(flatten)]
+        scope: WatchScopeArgs,
+        /// A webhook, or an allowed chat of a messenger that can post, by
+        /// its name or `name/chat`.
+        #[arg(long = "to")]
+        destination: String,
+        /// What to post; repeat for more.
+        #[arg(long = "on", value_enum, required = true)]
+        events: Vec<WatchEventArg>,
+    },
+    /// Remove a watcher. What it posted stays in ticket history.
+    Remove { id: Uuid },
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+pub struct WatchScopeArgs {
+    #[arg(long)]
+    ticket: Option<Uuid>,
+    /// Every ticket the agent owns or is assigned.
+    #[arg(long)]
+    agent: Option<String>,
+    #[arg(long)]
+    project: Option<Uuid>,
+}
+impl WatchScopeArgs {
+    fn scope(self) -> Result<WatchScope> {
+        Ok(match (self.ticket, self.agent, self.project) {
+            (Some(ticket), None, None) => WatchScope::Ticket(ticket),
+            (None, Some(agent), None) => WatchScope::Agent(agent),
+            (None, None, Some(project)) => WatchScope::Project(project),
+            _ => bail!("name exactly one of --ticket, --agent or --project"),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum WatchEventArg {
+    Closed,
+    /// Waiting on you, for any reason.
+    Waiting,
+    /// A run working it failed.
+    Failed,
+    /// Sent for review.
+    Review,
+}
+impl From<WatchEventArg> for WatchEvent {
+    fn from(arg: WatchEventArg) -> Self {
+        match arg {
+            WatchEventArg::Closed => Self::Closed,
+            WatchEventArg::Waiting => Self::WaitingOnUser,
+            WatchEventArg::Failed => Self::Failed,
+            WatchEventArg::Review => Self::ReviewRequested,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -416,6 +485,41 @@ pub async fn run(client: &Client, action: TicketAction) -> Result<()> {
                 change(client, ticket, TicketChange::RemoveCriterion(criterion)).await
             }
         },
+        TicketAction::Watch { command } => watch(client, command).await,
+    }
+}
+
+async fn watch(client: &Client, action: WatchAction) -> Result<()> {
+    match action {
+        WatchAction::List => match call(client, Command::Watchers).await? {
+            Reply::Watchers(watchers) => {
+                #[derive(Serialize)]
+                struct Listing {
+                    watchers: Vec<Watcher>,
+                }
+                print(&Listing { watchers })
+            }
+            _ => bail!("gateway did not list its watchers"),
+        },
+        WatchAction::Add {
+            scope,
+            destination,
+            events,
+        } => {
+            let draft = WatcherDraft {
+                scope: scope.scope()?,
+                destination,
+                events: events.into_iter().map(Into::into).collect(),
+            };
+            match call(client, Command::AddWatcher { draft }).await? {
+                Reply::Watcher(watcher) => print(&*watcher),
+                _ => bail!("gateway did not return the watcher"),
+            }
+        }
+        WatchAction::Remove { id } => match call(client, Command::RemoveWatcher { id }).await? {
+            Reply::Ok => Ok(()),
+            _ => bail!("gateway did not remove the watcher"),
+        },
     }
 }
 
@@ -447,6 +551,109 @@ mod tests {
         assert_eq!(party("user".into()), Party::User);
         assert_eq!(party("writer".into()), Party::Agent("writer".into()));
         assert_eq!(party("agent:user".into()), Party::Agent("user".into()));
+    }
+
+    #[test]
+    fn a_watcher_names_one_scope_its_destination_and_events_and_prints_as_toml() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: TicketAction,
+        }
+        let parse = |args: &[&str]| {
+            <Cli as clap::Parser>::try_parse_from(
+                ["ticket"].into_iter().chain(args.iter().copied()),
+            )
+            .map(|cli| cli.action)
+        };
+        let project = Uuid::new_v4();
+        let Ok(TicketAction::Watch {
+            command:
+                WatchAction::Add {
+                    scope,
+                    destination,
+                    events,
+                },
+        }) = parse(&[
+            "watch",
+            "add",
+            "--project",
+            &project.to_string(),
+            "--to",
+            "team/ops",
+            "--on",
+            "closed",
+            "--on",
+            "failed",
+        ])
+        else {
+            panic!("not a watcher");
+        };
+        assert_eq!(scope.scope().unwrap(), WatchScope::Project(project));
+        assert_eq!(destination, "team/ops");
+        let events: BTreeSet<WatchEvent> = events.into_iter().map(Into::into).collect();
+        assert_eq!(events, [WatchEvent::Closed, WatchEvent::Failed].into());
+        // Exactly one scope, and at least one event.
+        assert!(parse(&["watch", "add", "--to", "h", "--on", "closed"]).is_err());
+        assert!(
+            parse(&[
+                "watch",
+                "add",
+                "--agent",
+                "rae",
+                "--project",
+                &project.to_string(),
+                "--to",
+                "h",
+                "--on",
+                "closed",
+            ])
+            .is_err()
+        );
+        assert!(parse(&["watch", "add", "--agent", "rae", "--to", "h"]).is_err());
+
+        let watcher = Watcher {
+            id: Uuid::new_v4(),
+            scope: WatchScope::Agent("rae".into()),
+            destination,
+            events: events.clone(),
+            created: 1,
+        };
+        #[derive(Serialize)]
+        struct Listing {
+            watchers: Vec<Watcher>,
+        }
+        let listed = toml::to_string_pretty(&Listing {
+            watchers: vec![watcher.clone()],
+        })
+        .unwrap();
+        assert!(listed.contains("rae"), "{listed}");
+        let failed = a206_core::ErrorReport {
+            kind: a206_core::ErrorKind::NotFound,
+            message: "no such messenger".into(),
+            source: None,
+            correlation: None,
+        };
+        let history = a206_core::TicketHistory {
+            entries: vec![],
+            next: None,
+            posts: [
+                a206_core::schedule::Delivery::Posting,
+                a206_core::schedule::Delivery::Sent { parts: 1 },
+                a206_core::schedule::Delivery::Failed(failed),
+            ]
+            .into_iter()
+            .map(|delivery| a206_core::watchers::WatcherPost {
+                seq: 2,
+                watcher: watcher.id,
+                destination: watcher.destination.clone(),
+                events: events.clone(),
+                delivery,
+            })
+            .collect(),
+        };
+        let printed = toml::to_string_pretty(&history).unwrap();
+        assert!(printed.contains("no such messenger"), "{printed}");
     }
 
     /// Every shape a ticket, its history and trail take prints as TOML.
