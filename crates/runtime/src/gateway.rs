@@ -2017,10 +2017,21 @@ impl Gateway {
             )?;
         }
         let thread = store.thread_mut(id)?;
+        let preserved: BTreeSet<Capability> = if thread.backend == backend {
+            thread
+                .grant
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|c| !backend.grantable().contains(c) && thread.mode.ceiling().contains(c))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         thread.backend = backend;
         thread.acp_agent = agent;
         thread.backend_activity = None;
-        thread.grant.capabilities = capabilities;
+        thread.grant.capabilities = capabilities.union(&preserved).copied().collect();
         store.persist(Some(EventKind::ThreadChanged { id }))?;
         drop(store);
         self.policy_changed();
@@ -2060,6 +2071,35 @@ impl Gateway {
                 settings.prompts.iter().filter(|p| p.mode == mode).count() == 1,
                 GatewayError::Invalid("each mode needs exactly one prompt"),
             )?;
+        }
+        for prompt in &mut settings.prompts {
+            if let Some(custom) = &mut prompt.default_capabilities {
+                let ceiling = prompt.mode.ceiling();
+                custom.retain(|c| ceiling.contains(c));
+                check(
+                    !custom.contains(&Capability::WriteWorkspace)
+                        || custom.contains(&Capability::ReadWorkspace),
+                    GatewayError::Invalid("write access also requires read access"),
+                )?;
+                check(
+                    !custom.contains(&Capability::GitWrite)
+                        || custom.contains(&Capability::GitRead),
+                    GatewayError::Invalid("staging and committing in git also require reading it"),
+                )?;
+            }
+        }
+        check(
+            (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.rounds)
+                && (1..=ToolBudget::MAX).contains(&settings.default_tool_budget.tool_calls)
+                && settings.default_tool_budget.tokens != Some(0),
+            GatewayError::Invalid(
+                "default tool budget rounds and tool calls must be 1..=256 and tokens nonzero",
+            ),
+        )?;
+        if let Some(ref model) = settings.default_model
+            && !settings.providers.iter().any(|p| p.id == model.provider)
+        {
+            settings.default_model = None;
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let mut store = self.lock()?;
@@ -2888,8 +2928,55 @@ impl Gateway {
                     !title.trim().is_empty() && title.len() <= 512,
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
-                let thread = Thread::new(title, mode);
+                let mut thread = Thread::new(title, mode);
                 let mut store = self.lock()?;
+                // Standalone conversations have no attached project, so grant
+                // only project-independent capabilities from the mode defaults.
+                thread.grant.capabilities = store
+                    .state
+                    .settings
+                    .default_capabilities_for(mode)
+                    .into_iter()
+                    .filter(|c| matches!(c, Capability::ReadHarness | Capability::Network))
+                    .collect();
+                let budget = store.state.settings.default_tool_budget;
+                thread.tool_budget = if (1..=ToolBudget::MAX).contains(&budget.rounds)
+                    && (1..=ToolBudget::MAX).contains(&budget.tool_calls)
+                    && budget.tokens != Some(0)
+                {
+                    budget
+                } else {
+                    ToolBudget::default()
+                };
+                let preferred_model = store
+                    .state
+                    .settings
+                    .default_model
+                    .clone()
+                    .filter(|model| validate_model(&store.state, model).is_ok())
+                    .or_else(|| {
+                        let mut candidates: Vec<(u64, usize, &ModelKey)> = store
+                            .state
+                            .threads
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, t)| {
+                                let model = t.model.as_ref()?;
+                                let recency = t.messages.last().map_or(0, |m| m.at);
+                                Some((recency, idx, model))
+                            })
+                            .collect();
+                        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                        candidates.into_iter().find_map(|(_, _, model)| {
+                            validate_model(&store.state, model)
+                                .ok()
+                                .map(|()| model.clone())
+                        })
+                    });
+                if let Some(model) = preferred_model {
+                    thread.grant.models.insert(model.clone());
+                    thread.model = Some(model);
+                }
                 store.state.threads.push(thread.clone());
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
                 Ok(Reply::Thread(Box::new(thread)))
@@ -5111,6 +5198,344 @@ mod tests {
         assert!(
             g.refreshed.lock().unwrap().contains_key(&provider_id),
             "catalog within REFRESH_LEAD must be refreshed proactively before expiry"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_thread_applies_mode_defaults_budget_model_and_sole_project() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        // Create a single project so CreateThread auto-attaches it.
+        let Reply::Project(project) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateProject {
+                    name: "Solo".into(),
+                    root: workspace.path().to_string_lossy().into_owned(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Project");
+        };
+
+        // Add a provider + fresh catalog with a runtime-generated model id and set it as default.
+        let provider_id = Id::new_v4();
+        let model_id = format!("m-{}", Id::new_v4().simple());
+        let key = ModelKey {
+            provider: provider_id,
+            model: model_id.clone(),
+        };
+        {
+            let mut store = g.lock().unwrap();
+            store.state.settings.providers.push(ProviderConfig {
+                id: provider_id,
+                label: "Local".into(),
+                base_url: "http://127.0.0.1:18331/v1".into(),
+                credential: None,
+                api: Default::default(),
+            });
+            let now = now();
+            store.state.catalogs.push(Catalog {
+                provider: provider_id,
+                source: "http://127.0.0.1:18331/v1/models".into(),
+                fetched_at: now,
+                expires_at: now + 3600,
+                models: vec![ModelInfo {
+                    key: key.clone(),
+                    name: model_id,
+                    context_limit: Some(8192),
+                    output_limit: None,
+                    input_cost_per_token: None,
+                    output_cost_per_token: None,
+                    reasoning: None,
+                    reasoning_efforts: vec![],
+                    image_input: None,
+                }],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+            store.state.settings.default_model = Some(key.clone());
+            store.state.settings.default_tool_budget = ToolBudget {
+                rounds: 12,
+                tool_calls: 40,
+                tokens: None,
+            };
+        }
+
+        let Reply::Thread(thread) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Defaulted".into(),
+                    mode: Mode::Research,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Thread");
+        };
+
+        assert_eq!(
+            thread.grant.capabilities,
+            [Capability::ReadHarness, Capability::Network]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(thread.tool_budget.rounds, 12);
+        assert_eq!(thread.tool_budget.tool_calls, 40);
+        assert_eq!(thread.model.as_ref(), Some(&key));
+        assert!(thread.grant.models.contains(&key));
+        assert_eq!(thread.project, None);
+        let _ = project;
+    }
+
+    #[tokio::test]
+    async fn new_chat_switched_to_code_allows_backend_grant_edits_and_retains_read_harness() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        let Reply::Project(project) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateProject {
+                    name: "Solo".into(),
+                    root: workspace.path().to_string_lossy().into_owned(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Project");
+        };
+
+        let Reply::Thread(chat) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Chat".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Thread");
+        };
+        assert!(chat.grant.capabilities.contains(&Capability::ReadHarness));
+        {
+            let mut store = g.lock().unwrap();
+            store.thread_mut(chat.id).unwrap().project = Some(project.id);
+        }
+
+        // Switch mode to Code (retains ReadHarness).
+        let Reply::Thread(code) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::ConfigureThread {
+                    id: chat.id,
+                    mode: Mode::Code,
+                    model: None,
+                    subagent_models: BTreeSet::new(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Thread");
+        };
+        assert!(code.grant.capabilities.contains(&Capability::ReadHarness));
+
+        // Granting ReadWorkspace via SetBackend (editable set only) succeeds
+        // and preserves ReadHarness server-side.
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SetBackend {
+                    thread: chat.id,
+                    backend: CodingBackend::Native,
+                    capabilities: [Capability::ReadWorkspace].into_iter().collect(),
+                },
+            })
+            .await
+            .body;
+        assert_eq!(reply, Reply::Ok);
+
+        let snap = g.snapshot().unwrap();
+        let updated = snap.thread(chat.id).unwrap();
+        assert!(
+            updated
+                .grant
+                .capabilities
+                .contains(&Capability::ReadWorkspace)
+        );
+        assert!(
+            updated
+                .grant
+                .capabilities
+                .contains(&Capability::ReadHarness)
+        );
+    }
+
+    #[tokio::test]
+    async fn save_settings_rejects_write_default_without_read() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        let mut settings = g.snapshot().unwrap().settings;
+        if let Some(code) = settings.prompts.iter_mut().find(|p| p.mode == Mode::Code) {
+            code.default_capabilities = Some([Capability::WriteWorkspace].into_iter().collect());
+        }
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveSettings(Box::new(settings)),
+            })
+            .await
+            .body;
+        assert!(
+            matches!(reply, Reply::Error(ref e) if e.kind == ErrorKind::InvalidRequest),
+            "expected InvalidRequest error for WriteWorkspace without ReadWorkspace, got {reply:?}"
+        );
+
+        let mut settings = g.snapshot().unwrap().settings;
+        if let Some(code) = settings.prompts.iter_mut().find(|p| p.mode == Mode::Code) {
+            code.default_capabilities = Some([Capability::GitWrite].into_iter().collect());
+        }
+        let reply = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveSettings(Box::new(settings)),
+            })
+            .await
+            .body;
+        assert!(
+            matches!(reply, Reply::Error(ref e) if e.kind == ErrorKind::InvalidRequest),
+            "expected InvalidRequest error for GitWrite without GitRead, got {reply:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_thread_falls_back_past_invalid_default_and_picks_last_used_model_by_recency() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+
+        let provider_id = Id::new_v4();
+        let gone_key = ModelKey {
+            provider: provider_id,
+            model: format!("gone-{}", Id::new_v4().simple()),
+        };
+        let key_a = ModelKey {
+            provider: provider_id,
+            model: format!("a-{}", Id::new_v4().simple()),
+        };
+        let key_b = ModelKey {
+            provider: provider_id,
+            model: format!("b-{}", Id::new_v4().simple()),
+        };
+        {
+            let mut store = g.lock().unwrap();
+            store.state.settings.providers.push(ProviderConfig {
+                id: provider_id,
+                label: "Local".into(),
+                base_url: "http://127.0.0.1:18332/v1".into(),
+                credential: None,
+                api: Default::default(),
+            });
+            let ts = now();
+            store.state.catalogs.push(Catalog {
+                provider: provider_id,
+                source: "http://127.0.0.1:18332/v1/models".into(),
+                fetched_at: ts,
+                expires_at: ts + 3600,
+                models: vec![
+                    ModelInfo {
+                        key: key_a.clone(),
+                        name: key_a.model.clone(),
+                        context_limit: Some(8192),
+                        output_limit: None,
+                        input_cost_per_token: None,
+                        output_cost_per_token: None,
+                        reasoning: None,
+                        reasoning_efforts: vec![],
+                        image_input: None,
+                    },
+                    ModelInfo {
+                        key: key_b.clone(),
+                        name: key_b.model.clone(),
+                        context_limit: Some(8192),
+                        output_limit: None,
+                        input_cost_per_token: None,
+                        output_cost_per_token: None,
+                        reasoning: None,
+                        reasoning_efforts: vec![],
+                        image_input: None,
+                    },
+                ],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+            // Configured default is gone from the catalog.
+            store.state.settings.default_model = Some(gone_key.clone());
+
+            // Older thread T1 has key_b and a newer message timestamp (at = 200).
+            let mut t1 = Thread::new("T1".into(), Mode::Chat);
+            t1.model = Some(key_b.clone());
+            t1.messages.push(Message::new(
+                Role::User,
+                "recent".into(),
+                200,
+                CodingBackend::Native,
+            ));
+            store.state.threads.push(t1);
+
+            // Newer thread T2 has key_a and an older message timestamp (at = 100).
+            let mut t2 = Thread::new("T2".into(), Mode::Chat);
+            t2.model = Some(key_a.clone());
+            t2.messages.push(Message::new(
+                Role::User,
+                "older".into(),
+                100,
+                CodingBackend::Native,
+            ));
+            store.state.threads.push(t2);
+
+            // Newest thread T3 has a removed model (even with at = 300) and must be skipped.
+            let mut t3 = Thread::new("T3".into(), Mode::Chat);
+            t3.model = Some(gone_key);
+            t3.messages.push(Message::new(
+                Role::User,
+                "stale".into(),
+                300,
+                CodingBackend::Native,
+            ));
+            store.state.threads.push(t3);
+        }
+
+        let Reply::Thread(created) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateThread {
+                    title: "Auto".into(),
+                    mode: Mode::Chat,
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Thread");
+        };
+        assert_eq!(
+            created.model.as_ref(),
+            Some(&key_b),
+            "should fall back past invalid default & T3 and select T1's most-recently-used model"
         );
     }
 }

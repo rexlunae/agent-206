@@ -91,6 +91,20 @@ async fn rig(api: ProviderApi, context_limit: Option<u64>, host: Option<EchoHost
     let mut gateway = Gateway::open(state.path()).unwrap();
     let tool = host.as_ref().map(|h| h.name.clone());
     if let Some(host) = host {
+        // When EchoHost stands in for the bundled memory extension's save tool,
+        // disable the bundled extension so tools::catalog does not reject both
+        // as duplicate tool names.
+        if host.name == tool_name("agent206.memory", "memory_save") {
+            let disabled = request(
+                &gateway,
+                Command::EnableExtension {
+                    extension: "agent206.memory".into(),
+                    enabled: false,
+                },
+            )
+            .await;
+            assert_eq!(disabled, Reply::Ok);
+        }
         gateway = gateway.with_tool_host(Arc::new(host));
     }
     let (model, requests) = connect_reporting(&gateway, api, context_limit).await;

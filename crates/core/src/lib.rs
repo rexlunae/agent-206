@@ -91,6 +91,35 @@ impl Capability {
             Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
         }
     }
+    /// Grant or withdraw `self` in `capabilities`, preserving read/write
+    /// dependency invariants: enabling write adds its required read, and
+    /// disabling read removes what depends on it.
+    pub fn toggle_in(self, capabilities: &mut BTreeSet<Self>, allowed: bool) {
+        if allowed {
+            capabilities.insert(self);
+            match self {
+                Self::WriteWorkspace => {
+                    capabilities.insert(Self::ReadWorkspace);
+                }
+                Self::GitWrite => {
+                    capabilities.insert(Self::GitRead);
+                }
+                _ => {}
+            }
+        } else {
+            capabilities.remove(&self);
+            match self {
+                Self::ReadWorkspace => {
+                    capabilities.remove(&Self::WriteWorkspace);
+                    capabilities.remove(&Self::Execute);
+                }
+                Self::GitRead => {
+                    capabilities.remove(&Self::GitWrite);
+                }
+                _ => {}
+            }
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadWorkspace => "Read project files",
@@ -155,6 +184,29 @@ impl Mode {
             ],
             Self::Review => &[ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests],
             Self::Research => &[ReadHarness, ReadWorkspace, Network, Download, Browser],
+        };
+        grants.iter().copied().collect()
+    }
+    /// Reasonable out-of-the-box capabilities granted to new user conversations in this mode.
+    ///
+    /// Always a subset of [`Self::ceiling`]. Mutating/execution tools still default to
+    /// [`ToolPermission::Ask`] so the user approves each change or command unless they
+    /// configure otherwise. Never includes secret or credential-management capabilities.
+    pub fn default_capabilities(self) -> BTreeSet<Capability> {
+        use Capability::*;
+        let grants: &[Capability] = match self {
+            Self::Chat => &[ReadHarness],
+            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead],
+            Self::Code => &[
+                ReadHarness,
+                ReadWorkspace,
+                WriteWorkspace,
+                Execute,
+                GitRead,
+                GitWrite,
+            ],
+            Self::Review => &[ReadHarness, ReadWorkspace, GitRead],
+            Self::Research => &[ReadHarness, ReadWorkspace, Network],
         };
         grants.iter().copied().collect()
     }
@@ -361,6 +413,25 @@ impl Catalog {
 pub struct ModePrompt {
     pub mode: Mode,
     pub prompt: String,
+    /// Optional user override for capabilities granted to new conversations in this mode.
+    /// `None` uses [`Mode::default_capabilities`]; any set is clamped to [`Mode::ceiling`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_capabilities: Option<BTreeSet<Capability>>,
+}
+impl ModePrompt {
+    /// Effective default capabilities for new conversations in this mode, clamped to its ceiling.
+    pub fn effective_capabilities(&self) -> BTreeSet<Capability> {
+        let ceiling = self.mode.ceiling();
+        match &self.default_capabilities {
+            Some(custom) => custom.intersection(&ceiling).copied().collect(),
+            None => self
+                .mode
+                .default_capabilities()
+                .intersection(&ceiling)
+                .copied()
+                .collect(),
+        }
+    }
 }
 /// How `git_push` signs in to one forge. Pushes to repositories on `origin`
 /// send the vault credential named `credential`, a token, as the password of
@@ -457,6 +528,12 @@ pub struct Settings {
     #[serde(default)]
     pub pinned_threads: Vec<Id>,
     pub prompts: Vec<ModePrompt>,
+    /// Optional user-selected default model for new conversations (API-discovered, never hardcoded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ModelKey>,
+    /// Default per-reply tool budget applied to new conversations.
+    #[serde(default)]
+    pub default_tool_budget: ToolBudget,
     pub theme_design: String,
     pub theme_palette: Option<String>,
     pub theme_scheme: String,
@@ -482,12 +559,25 @@ impl Default for Settings {
                 .map(|mode| ModePrompt {
                     mode,
                     prompt: mode.default_prompt().into(),
+                    default_capabilities: None,
                 })
                 .collect(),
+            default_model: None,
+            default_tool_budget: ToolBudget::default(),
             theme_design: "helix".into(),
             theme_palette: None,
             theme_scheme: "system".into(),
             theme_contrast: "system".into(),
+        }
+    }
+}
+impl Settings {
+    /// Default capabilities for a new conversation in `mode`, clamped to `mode.ceiling()`.
+    pub fn default_capabilities_for(&self, mode: Mode) -> BTreeSet<Capability> {
+        if let Some(entry) = self.prompts.iter().find(|p| p.mode == mode) {
+            entry.effective_capabilities()
+        } else {
+            mode.default_capabilities()
         }
     }
 }
@@ -2746,6 +2836,36 @@ mod tests {
         assert_eq!(recovered.message, report.detail());
         assert_eq!(rmp_serde::from_slice::<Download>(&bytes).unwrap(), download);
         assert_eq!(download.failure_report(), Some(report));
+    }
+    #[test]
+    fn mode_default_capabilities_stay_within_ceiling_and_exclude_secrets() {
+        for mode in Mode::ALL {
+            let defaults = mode.default_capabilities();
+            let ceiling = mode.ceiling();
+            assert!(
+                defaults.is_subset(&ceiling),
+                "{mode:?} defaults must be a subset of its ceiling"
+            );
+            assert!(!defaults.contains(&Capability::UseSecret));
+            assert!(!defaults.contains(&Capability::ManageCredentials));
+        }
+        let mut settings = Settings::default();
+        assert_eq!(
+            settings.default_capabilities_for(Mode::Code),
+            Mode::Code.default_capabilities()
+        );
+        // Custom override can narrow to empty and clamps out-of-ceiling entries.
+        if let Some(code) = settings.prompts.iter_mut().find(|p| p.mode == Mode::Code) {
+            code.default_capabilities = Some(
+                [Capability::ReadWorkspace, Capability::UseSecret]
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        assert_eq!(
+            settings.default_capabilities_for(Mode::Code),
+            [Capability::ReadWorkspace].into_iter().collect()
+        );
     }
     #[test]
     fn startup_has_no_provider_facts_or_implicit_grants() {

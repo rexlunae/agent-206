@@ -233,7 +233,11 @@ A call runs only when the effective grant holds every capability the tool,
 panel or trigger declares. The effective grant is the intersection of:
 
 1. what the user granted this extension (`GrantExtension`, the Extensions page
-   or `agent206 extension grant`); nothing is granted by default,
+   or `agent206 extension grant`). User- and agent-installed extensions start
+   with nothing granted by default. On a fresh profile, bundled extensions
+   receive their declared manifest capabilities except `UseSecret` and
+   `ManageCredentials`; any later user revocation is persisted and preserved
+   across restarts and upgrades,
 2. the caller's ceiling: a thread's effective grant when an agent calls a tool
    or a scheduled job checks a trigger, none for a user acting directly,
 3. what the tool, panel or trigger declares.
