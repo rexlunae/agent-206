@@ -1,8 +1,9 @@
 //! The Agents page: the agents, then agent profiles, teams and the prompt
 //! of each mode, a tab each.
 use crate::{PageFrame, State};
-use a206_core::Mode;
+use a206_core::{Capability, Mode};
 use fc_dioxus::prelude::*;
+use std::collections::BTreeSet;
 
 #[component]
 pub(crate) fn Prompts() -> Element {
@@ -31,8 +32,26 @@ pub(crate) fn ModePromptsEditor() -> Element {
     let prompts = crate::use_snapshot(|snapshot| snapshot.settings.prompts.clone());
     rsx! { Stack {
         for mode in Mode::ALL {
-            PromptEditor { key: "{mode.label()}", mode,
-                initial: prompts.read().iter().find(|p| p.mode == mode).map(|p| p.prompt.clone()).unwrap_or_default() }
+            {
+                let entry = prompts.read().iter().find(|p| p.mode == mode).cloned();
+                let initial = entry.as_ref().map(|p| p.prompt.clone()).unwrap_or_default();
+                let default_caps = entry
+                    .as_ref()
+                    .map(|p| p.effective_capabilities())
+                    .unwrap_or_else(|| mode.default_capabilities());
+                let customized = entry
+                    .as_ref()
+                    .is_some_and(|p| p.default_capabilities.is_some());
+                rsx! {
+                    PromptEditor {
+                        key: "{mode.label()}",
+                        mode,
+                        initial,
+                        default_caps,
+                        customized,
+                    }
+                }
+            }
         }
     } }
 }
@@ -99,11 +118,18 @@ pub(crate) fn ModePromptsDialog() -> Element {
 
 /// One mode's system prompt, closed until it is the one being edited.
 #[component]
-fn PromptEditor(mode: Mode, initial: String) -> Element {
+fn PromptEditor(
+    mode: Mode,
+    initial: String,
+    default_caps: BTreeSet<Capability>,
+    customized: bool,
+) -> Element {
     let state = use_context::<State>();
     let mut base = use_signal(|| initial.clone());
     let mut prompt = use_signal(|| initial.clone());
     let mut conflict = use_signal(|| None::<String>);
+    let mut caps_base = use_signal(|| default_caps.clone());
+    let mut caps_draft = use_signal(|| default_caps.clone());
     if initial != *base.peek() {
         let current = prompt.peek().clone();
         if current == *base.peek() {
@@ -116,16 +142,81 @@ fn PromptEditor(mode: Mode, initial: String) -> Element {
         }
         base.set(initial);
     }
-    let surface = mode
-        .ceiling()
+    if default_caps != *caps_base.peek() {
+        if *caps_draft.peek() == *caps_base.peek() {
+            caps_draft.set(default_caps.clone());
+        }
+        caps_base.set(default_caps);
+    }
+    let ceiling: Vec<Capability> = mode.ceiling().into_iter().collect();
+    let surface = ceiling
         .iter()
         .map(|capability| capability.label())
         .collect::<Vec<_>>()
         .join(", ");
+    let current_caps = caps_draft();
+    let caps_dirty = current_caps != caps_base();
     rsx! { Disclosure { boxed: true,
-        summary: rsx! { Cluster { strong { "{mode.label()}" } if prompt.read().trim().is_empty() { Badge { "No prompt" } } else { Badge { tone: BadgeTone::Success, "Prompt set" } } } },
+        summary: rsx! { Cluster { strong { "{mode.label()}" } if prompt.read().trim().is_empty() { Badge { "No prompt" } } else { Badge { tone: BadgeTone::Success, "Prompt set" } } Badge { tone: BadgeTone::Neutral, "{current_caps.len()} default grants" } if caps_dirty { Badge { tone: BadgeTone::Warning, "Unsaved defaults" } } } },
         Stack {
             Text { tone: TextTone::Muted, "May be granted at most: {surface}." }
+            Stack { gap: StackGap::S1,
+                Cluster { justify: ClusterJustify::Between,
+                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Default capabilities for new {mode.label()} conversations" }
+                    Cluster {
+                        if caps_dirty {
+                            Button {
+                                size: ButtonSize::Sm,
+                                variant: ButtonVariant::Secondary,
+                                onclick: move |_| {
+                                    let next = caps_draft();
+                                    state.save_settings(|settings| {
+                                        if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
+                                            entry.default_capabilities = Some(next.clone());
+                                        }
+                                    });
+                                },
+                                "Save defaults"
+                            }
+                        }
+                        if customized {
+                            Button {
+                                size: ButtonSize::Sm,
+                                variant: ButtonVariant::Ghost,
+                                onclick: move |_| {
+                                    caps_draft.set(mode.default_capabilities());
+                                    state.save_settings(|settings| {
+                                        if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
+                                            entry.default_capabilities = None;
+                                        }
+                                    });
+                                },
+                                "Reset defaults"
+                            }
+                        }
+                    }
+                }
+                Cluster {
+                    for cap in ceiling {
+                        {
+                            let is_on = current_caps.contains(&cap);
+                            let checked = ReadSignal::new(Signal::new(CheckState::from(is_on)));
+                            rsx! {
+                                Checkbox {
+                                    key: "{cap:?}",
+                                    label: rsx! { "{cap.label()}" },
+                                    checked,
+                                    onchange: move |allowed: bool| {
+                                        let mut next = caps_draft.peek().clone();
+                                        cap.toggle_in(&mut next, allowed);
+                                        caps_draft.set(next);
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if conflict().is_some() {
                 Alert { tone: AlertTone::Warning, title: rsx! { "Prompt changed elsewhere" },
                     p { "Another view saved a different prompt for {mode.label()}. Save to keep your edits, or load the saved prompt." }

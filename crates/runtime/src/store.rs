@@ -550,10 +550,19 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
             let earlier = previous.iter().find(|p| {
                 p.id == builtin.manifest.id && p.source == a206_core::PluginSource::Bundled
             });
-            builtin.manifest.summary(
-                earlier.is_none_or(|p| p.enabled),
-                &earlier.map(|p| p.granted.clone()).unwrap_or_default(),
-            )
+            let granted = match earlier {
+                Some(prev) => prev.granted.clone(),
+                None => builtin
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .copied()
+                    .filter(|c| !matches!(c, Capability::UseSecret | Capability::ManageCredentials))
+                    .collect(),
+            };
+            builtin
+                .manifest
+                .summary(earlier.is_none_or(|p| p.enabled), &granted)
         })
         .collect();
     let installed: Vec<PluginSummary> = previous
@@ -906,9 +915,12 @@ mod tests {
                 .iter_mut()
                 .find(|p| p.id == builtin.manifest.id)
                 .unwrap();
-            assert!(plugin.granted.is_empty(), "nothing is granted by default");
+            assert_eq!(
+                plugin.granted, requested,
+                "bundled extensions start with their safe declared capabilities granted"
+            );
             plugin.enabled = false;
-            plugin.granted = requested.iter().copied().chain([outside]).collect();
+            plugin.granted = [outside].into_iter().collect();
             store.persist(None).unwrap();
         }
         let store = Store::open(dir.path()).unwrap();
@@ -919,7 +931,10 @@ mod tests {
             .find(|p| p.id == builtin.manifest.id)
             .unwrap();
         assert!(!plugin.enabled);
-        assert_eq!(plugin.granted, requested);
+        assert!(
+            plugin.granted.is_empty(),
+            "revoked grants stay revoked and out-of-manifest grants are clamped"
+        );
     }
     #[test]
     fn extension_state_is_scoped_and_bounded() {

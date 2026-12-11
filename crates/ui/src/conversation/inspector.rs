@@ -205,6 +205,17 @@ fn BackendControls(thread: Thread) -> Element {
     let availability =
         Availability::enabled_when(!(thread.state == RunState::Running || thread.parent.is_some()));
     let grants = thread.grant.capabilities.clone();
+    let mode_defaults = use_snapshot(move |s| s.settings.default_capabilities_for(thread.mode))();
+    let grantable_defaults: BTreeSet<Capability> = mode_defaults
+        .into_iter()
+        .filter(|c| thread.backend.grantable().contains(c))
+        .collect();
+    let eligible_defaults: BTreeSet<Capability> = grantable_defaults
+        .iter()
+        .copied()
+        .filter(|c| thread.project.is_some() || *c == Capability::Network)
+        .collect();
+    let defaults_need_project = !grantable_defaults.is_empty() && eligible_defaults.is_empty();
     rsx! { Stack {
         Select { label: name!("Coding-agent backend"), value: ReadSignal::from(selected), options, availability,
             // A grant the new backend cannot be held to is dropped, not refused.
@@ -233,6 +244,39 @@ fn BackendControls(thread: Thread) -> Element {
             Text { tone: TextTone::Muted, "Project tools are off until you grant them. External subagents and direct network access are disabled." }
         }
         if thread.project.is_none() { Text { tone: TextTone::Muted, "Open a project coordinator to grant workspace and git tools." } }
+        Cluster {
+            Button {
+                id: "inspector-apply-mode-defaults",
+                variant: ButtonVariant::Secondary,
+                size: ButtonSize::Sm,
+                availability: Availability::enabled_when(
+                    !(thread.state == RunState::Running
+                        || thread.parent.is_some()
+                        || defaults_need_project),
+                ),
+                onclick: move |_| {
+                    let info = {
+                        let snap = state.data.read();
+                        snap.thread(id).map(|t| {
+                            let defaults = snap.settings.default_capabilities_for(t.mode);
+                            let allowed: BTreeSet<Capability> = defaults
+                                .into_iter()
+                                .filter(|c| t.backend.grantable().contains(c))
+                                .filter(|c| t.project.is_some() || *c == Capability::Network)
+                                .collect();
+                            (t.backend, t.acp_agent.clone(), allowed)
+                        })
+                    };
+                    if let Some((backend, agent, capabilities)) = info {
+                        match (backend, agent) {
+                            (CodingBackend::Acp, Some(agent)) => dispatch(state, Command::SetAcpAgent { thread: id, agent, capabilities }),
+                            (backend, _) => dispatch(state, Command::SetBackend { thread: id, backend, capabilities }),
+                        }
+                    }
+                },
+                "Apply {thread.mode.label()} defaults"
+            }
+        }
         for capability in thread.backend.grantable().iter().copied() {
             BackendGrant { key: "{capability:?}", thread: id, capability }
         }
@@ -247,30 +291,7 @@ fn regranted(
     capability: Capability,
     allowed: bool,
 ) -> BTreeSet<Capability> {
-    if allowed {
-        capabilities.insert(capability);
-        match capability {
-            Capability::WriteWorkspace => {
-                capabilities.insert(Capability::ReadWorkspace);
-            }
-            Capability::GitWrite => {
-                capabilities.insert(Capability::GitRead);
-            }
-            _ => {}
-        }
-    } else {
-        capabilities.remove(&capability);
-        match capability {
-            Capability::ReadWorkspace => {
-                capabilities.remove(&Capability::WriteWorkspace);
-                capabilities.remove(&Capability::Execute);
-            }
-            Capability::GitRead => {
-                capabilities.remove(&Capability::GitWrite);
-            }
-            _ => {}
-        }
-    }
+    capability.toggle_in(&mut capabilities, allowed);
     capabilities
 }
 
@@ -289,7 +310,17 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     .unwrap_or(false);
     let label = capability.label();
     rsx! { Checkbox { label: rsx! { "{label}" }, checked: ReadSignal::from(checked), availability: Availability::enabled_when(enabled), onchange: move |allowed| {
-        let current = state.data.read().thread(thread).map(|t| (t.backend, t.acp_agent.clone(), t.grant.capabilities.clone()));
+        let current = state.data.read().thread(thread).map(|t| {
+            let editable: BTreeSet<Capability> = t
+                .grant
+                .capabilities
+                .iter()
+                .copied()
+                .filter(|c| t.backend.grantable().contains(c))
+                .filter(|c| t.project.is_some() || *c == Capability::Network)
+                .collect();
+            (t.backend, t.acp_agent.clone(), editable)
+        });
         if let Some((backend, agent, capabilities)) = current {
             let capabilities = regranted(capabilities, capability, allowed);
             match (backend, agent) {

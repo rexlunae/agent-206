@@ -5,6 +5,8 @@
 //! overlays instead. On Desktop, Settings, Appearance, and Mode Prompts open as
 //! real OS-managed secondary windows sharing live gateway state.
 
+use a206_core::{ErrorReport, GatewayAction, GatewayReport, Snapshot};
+
 /// Which top-level dialog a native desktop secondary window hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WindowKind {
@@ -13,15 +15,38 @@ pub(crate) enum WindowKind {
     ModePrompts,
 }
 
+/// Authoritative gateway state synchronized from the main window to open
+/// native secondary windows.
+#[derive(Clone, PartialEq)]
+pub(crate) struct MainSync {
+    pub(crate) snapshot: Snapshot,
+    pub(crate) gateway: Option<GatewayReport>,
+    pub(crate) connected: bool,
+    pub(crate) outage: Option<ErrorReport>,
+    pub(crate) gateway_busy: Option<GatewayAction>,
+    pub(crate) gateway_generation: u64,
+}
+
+/// Cross-window lifecycle and navigation events sent from a secondary window
+/// back to the main [`crate::Shell`].
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowEvent {
+    Closed(WindowKind),
+    OpenAppearance,
+    OpenModePrompts,
+    OpenTask(crate::tasks::Task),
+    OpenSetup,
+}
+
 #[cfg(feature = "desktop")]
 mod imp {
-    use super::WindowKind;
+    use super::{MainSync, WindowEvent, WindowKind};
     use crate::{
         State,
         overlays::{DialogBusy, Open, Overlays, SettingsSection},
         state::{empty_snapshot, theme_from},
     };
-    use a206_core::Snapshot;
     use dioxus::desktop::{Config, LogicalSize, WeakDesktopContext, WindowBuilder};
     use dioxus::history::{History, MemoryHistory, provide_history_context};
     use dioxus::prelude::*;
@@ -40,23 +65,30 @@ mod imp {
     }
 
     struct Bridge {
-        snapshot_tx: watch::Sender<Snapshot>,
+        sync_tx: watch::Sender<MainSync>,
         section_tx: watch::Sender<SettingsSection>,
-        closed_tx: mpsc::UnboundedSender<WindowKind>,
-        closed_rx: Mutex<Option<mpsc::UnboundedReceiver<WindowKind>>>,
+        event_tx: mpsc::UnboundedSender<WindowEvent>,
+        event_rx: Mutex<Option<mpsc::UnboundedReceiver<WindowEvent>>>,
     }
 
     fn bridge() -> &'static Bridge {
         static BRIDGE: OnceLock<Bridge> = OnceLock::new();
         BRIDGE.get_or_init(|| {
-            let (snapshot_tx, _) = watch::channel(empty_snapshot());
+            let (sync_tx, _) = watch::channel(MainSync {
+                snapshot: empty_snapshot(),
+                gateway: None,
+                connected: true,
+                outage: None,
+                gateway_busy: None,
+                gateway_generation: 0,
+            });
             let (section_tx, _) = watch::channel(SettingsSection::General);
-            let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
             Bridge {
-                snapshot_tx,
+                sync_tx,
                 section_tx,
-                closed_tx,
-                closed_rx: Mutex::new(Some(closed_rx)),
+                event_tx,
+                event_rx: Mutex::new(Some(event_rx)),
             }
         })
     }
@@ -66,15 +98,16 @@ mod imp {
         try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
     }
 
-    /// Broadcast the main window's latest gateway snapshot to open secondary windows.
-    pub(crate) fn sync_snapshot(snapshot: &Snapshot) {
-        bridge().snapshot_tx.send_replace(snapshot.clone());
+    /// Broadcast the main window's latest gateway state to open secondary windows.
+    pub(crate) fn sync_main(sync: MainSync) {
+        bridge().sync_tx.send_replace(sync);
     }
 
-    /// Take the receiver notified whenever a secondary OS window closes.
-    pub(crate) fn take_closed_rx() -> Option<mpsc::UnboundedReceiver<WindowKind>> {
+    /// Take the receiver notified whenever a secondary OS window closes or
+    /// requests a destination hosted by the main shell.
+    pub(crate) fn take_events_rx() -> Option<mpsc::UnboundedReceiver<WindowEvent>> {
         bridge()
-            .closed_rx
+            .event_rx
             .lock()
             .ok()
             .and_then(|mut slot| slot.take())
@@ -195,19 +228,25 @@ mod imp {
     fn SecondaryWindowContent() -> Element {
         let kind = use_context::<WindowKind>();
 
-        let initial_snapshot = bridge().snapshot_tx.borrow().clone();
-        let initial_theme = theme_from(&initial_snapshot.settings);
+        let initial = bridge().sync_tx.borrow().clone();
+        let initial_theme = theme_from(&initial.snapshot.settings);
         let initial_section = *bridge().section_tx.borrow();
 
-        let mut data = use_signal(|| initial_snapshot);
+        let mut data = use_signal(|| initial.snapshot);
+        let mut gateway = use_signal(|| initial.gateway);
+        let mut connected = use_signal(|| initial.connected);
+        let mut outage = use_signal(|| initial.outage);
+        let mut gateway_busy = use_signal(|| initial.gateway_busy);
+        let mut gateway_generation = use_signal(|| initial.gateway_generation);
         let mut theme = use_signal(|| initial_theme);
         use_context_provider(|| theme);
 
         let busy = DialogBusy::new();
         use_context_provider(|| busy);
         let mut section_sig = use_signal(|| Some(initial_section));
+        let mut appearance_sig = use_signal(|| kind == WindowKind::Appearance);
         let open = Open {
-            appearance: use_signal(|| kind == WindowKind::Appearance),
+            appearance: appearance_sig,
             settings: section_sig,
             pending: use_signal(|| None),
             busy,
@@ -219,43 +258,75 @@ mod imp {
         let tasks = use_context_provider(crate::tasks::Tasks::new);
         let details = crate::conversation::Details::use_new();
         use_context_provider(|| details);
-        let mode_prompts = use_signal(|| kind == WindowKind::ModePrompts);
+        let mut mode_prompts = use_signal(|| kind == WindowKind::ModePrompts);
         let opened = crate::tickets::Opened::use_new();
         use_context_provider(|| opened);
         let overlays = use_context_provider(|| {
             Overlays::new(open, mode_prompts, busy, palette, tasks, details).with_ticket(opened.0)
         });
 
+        let mut setup = use_signal(|| false);
+        let error = use_signal(|| None);
         let state = State {
             data,
             status: use_signal(String::new),
-            error: use_signal(|| None),
-            outage: use_signal(|| None),
-            connected: use_signal(|| true),
-            gateway: use_signal(|| None),
-            gateway_busy: use_signal(|| None),
-            gateway_generation: use_signal(|| 0),
+            error,
+            outage,
+            connected,
+            gateway,
+            gateway_busy,
+            gateway_generation,
             loaded: use_signal(|| true),
             theme,
             appearance: open.appearance,
-            setup: use_signal(|| false),
+            setup,
             navigator: navigator(),
         };
         use_context_provider(|| state);
         use_context_provider(crate::conversation::Drafts::new);
 
-        // Keep snapshot and theme synced from the main window.
+        // Keep snapshot, gateway lifecycle report, and theme synced from the main window.
         use_future(move || async move {
-            let mut rx = bridge().snapshot_tx.subscribe();
-            while rx.changed().await.is_ok() {
-                let latest = rx.borrow_and_update().clone();
-                let next_theme = theme_from(&latest.settings);
+            let mut rx = bridge().sync_tx.subscribe();
+            let mut mirrored_busy = initial.gateway_busy;
+            let mut apply = |latest: MainSync| {
+                let next_theme = theme_from(&latest.snapshot.settings);
                 if *theme.peek() != next_theme {
                     theme.set(next_theme);
                 }
-                if *data.peek() != latest {
-                    data.set(latest);
+                if *data.peek() != latest.snapshot {
+                    data.set(latest.snapshot);
                 }
+                if *gateway.peek() != latest.gateway {
+                    gateway.set(latest.gateway);
+                }
+                if *connected.peek() != latest.connected {
+                    connected.set(latest.connected);
+                }
+                if *outage.peek() != latest.outage {
+                    outage.set(latest.outage);
+                }
+                // Never let a mirrored `None` clear a gateway action started in
+                // this secondary window; only clear when the current busy state
+                // came from the main window mirror.
+                let current_busy = *gateway_busy.peek();
+                let can_update_busy =
+                    latest.gateway_busy.is_some() || current_busy == mirrored_busy;
+                if can_update_busy && current_busy != latest.gateway_busy {
+                    gateway_busy.set(latest.gateway_busy);
+                }
+                mirrored_busy = latest.gateway_busy;
+                // Keep the local generation guard monotonic so mirrored updates
+                // cannot roll back an in-flight secondary-window action.
+                if latest.gateway_generation > *gateway_generation.peek() {
+                    gateway_generation.set(latest.gateway_generation);
+                }
+            };
+            // Apply the latest mirrored state once right after subscribing so an
+            // update published between window setup and subscribe() is never missed.
+            apply(rx.borrow_and_update().clone());
+            while rx.changed().await.is_ok() {
+                apply(rx.borrow_and_update().clone());
             }
         });
 
@@ -279,7 +350,7 @@ mod imp {
                 map.borrow_mut().remove(&kind);
             });
             // The main window may already have shut down; a dropped receiver is harmless.
-            a206_core::Ignore::ignore(bridge().closed_tx.send(kind));
+            a206_core::Ignore::ignore(bridge().event_tx.send(WindowEvent::Closed(kind)));
         });
 
         let close_window = move || {
@@ -291,11 +362,29 @@ mod imp {
             }
         };
 
-        // Close this OS window if an inner control calls overlays.close_settings() etc.
+        // Forward cross-window destination requests (Appearance, Mode Prompts,
+        // Task dialogs, Setup) from Settings to the main shell, and close this
+        // OS window when its local overlay closes.
         use_effect(move || {
+            if kind != WindowKind::Appearance && appearance_sig() {
+                appearance_sig.set(false);
+                a206_core::Ignore::ignore(bridge().event_tx.send(WindowEvent::OpenAppearance));
+            }
+            if kind != WindowKind::ModePrompts && mode_prompts() {
+                mode_prompts.set(false);
+                a206_core::Ignore::ignore(bridge().event_tx.send(WindowEvent::OpenModePrompts));
+            }
+            if let Some(task) = (tasks.open)() {
+                tasks.close();
+                a206_core::Ignore::ignore(bridge().event_tx.send(WindowEvent::OpenTask(task)));
+            }
+            if setup() {
+                setup.set(false);
+                a206_core::Ignore::ignore(bridge().event_tx.send(WindowEvent::OpenSetup));
+            }
             let should_close = match kind {
                 WindowKind::Settings => overlays.settings().is_none(),
-                WindowKind::Appearance => !(open.appearance)(),
+                WindowKind::Appearance => !appearance_sig(),
                 WindowKind::ModePrompts => !mode_prompts(),
             };
             if should_close
@@ -307,6 +396,11 @@ mod imp {
 
         let picked = theme();
         let active_section = overlays.settings().unwrap_or(SettingsSection::General);
+        let active_error = if kind == WindowKind::ModePrompts {
+            error()
+        } else {
+            None
+        };
 
         rsx! {
             document::Stylesheet { href: asset!("/assets/app.css") }
@@ -326,6 +420,16 @@ mod imp {
                         }
                     },
                     div { class: "a206-native-window__body",
+                        if let Some(report) = active_error {
+                            crate::error::ErrorNotice {
+                                report,
+                                title: "Could not save prompt".to_string(),
+                                dismiss: move |()| {
+                                    let mut slot = state.error;
+                                    slot.set(None);
+                                },
+                            }
+                        }
                         match kind {
                             WindowKind::Settings => rsx! {
                                 crate::settings_hub::SettingsBody { section: active_section }
@@ -367,6 +471,20 @@ mod imp {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use a206_core::{ErrorKind, ErrorReport, GatewayInfo, GatewayPhase, GatewayReport};
+
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        fn default_sync() -> MainSync {
+            MainSync {
+                snapshot: empty_snapshot(),
+                gateway: None,
+                connected: true,
+                outage: None,
+                gateway_busy: None,
+                gateway_generation: 0,
+            }
+        }
 
         fn render_window(kind: WindowKind) -> String {
             let mut dom =
@@ -377,7 +495,8 @@ mod imp {
 
         #[test]
         fn secondary_settings_window_renders_every_section_without_panicking() {
-            sync_snapshot(&empty_snapshot());
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            sync_main(default_sync());
             for section in SettingsSection::ALL {
                 bridge().section_tx.send_replace(section);
                 let html = render_window(WindowKind::Settings);
@@ -394,7 +513,8 @@ mod imp {
 
         #[test]
         fn secondary_appearance_window_renders_without_panicking() {
-            sync_snapshot(&empty_snapshot());
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            sync_main(default_sync());
             let html = render_window(WindowKind::Appearance);
             assert!(html.contains("a206-native-window"));
             assert!(html.contains("Appearance"));
@@ -402,24 +522,165 @@ mod imp {
 
         #[test]
         fn secondary_mode_prompts_window_renders_without_panicking() {
-            sync_snapshot(&empty_snapshot());
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            sync_main(default_sync());
             let html = render_window(WindowKind::ModePrompts);
             assert!(html.contains("a206-native-window"));
             assert!(html.contains("Mode prompts"));
+        }
+
+        #[test]
+        fn gateway_tab_reflects_running_work_and_draining_controls() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut info = GatewayInfo {
+                pid: 4242,
+                version: "0.1.0".to_string(),
+                protocol: 1,
+                uptime_seconds: 120,
+                data_dir: "/tmp/a206-test".to_string(),
+                active_runs: 1,
+                active_downloads: 0,
+                accepting_work: Some(true),
+                vault_paired: Some(true),
+                tool_defaults: true,
+                build: Some("test-build".to_string()),
+                active_background: 0,
+            };
+            let report = GatewayReport::new(
+                "local".to_string(),
+                GatewayPhase::Running,
+                Some(info.clone()),
+                None,
+            );
+            sync_main(MainSync {
+                gateway: Some(report),
+                ..default_sync()
+            });
+            bridge().section_tx.send_replace(SettingsSection::Gateway);
+            let html = render_window(WindowKind::Settings);
+            assert!(
+                html.contains("Restart when idle"),
+                "expected Restart when idle button in Gateway tab: {html}"
+            );
+
+            info.accepting_work = Some(false);
+            let draining =
+                GatewayReport::new("local".to_string(), GatewayPhase::Running, Some(info), None)
+                    .with_pending_restart(true);
+            sync_main(MainSync {
+                gateway: Some(draining),
+                ..default_sync()
+            });
+            let html_draining = render_window(WindowKind::Settings);
+            assert!(
+                html_draining.contains("Cancel restart"),
+                "expected Cancel restart button when draining: {html_draining}"
+            );
+        }
+
+        #[test]
+        fn mode_prompts_window_displays_rejected_save_error() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            sync_main(default_sync());
+            let mut dom = VirtualDom::new_with_props(
+                SecondaryWindowRoot,
+                SecondaryWindowRootProps {
+                    kind: WindowKind::ModePrompts,
+                },
+            );
+            dom.rebuild_in_place();
+            // Locate the State provided by SecondaryWindowContent and inject a save error.
+            let mut found = false;
+            for raw in 0..64 {
+                let id = ScopeId(raw);
+                if let Some(mut state) = dom.in_scope(id, try_consume_context::<State>) {
+                    state.error.set(Some(ErrorReport::new(
+                        ErrorKind::Unavailable,
+                        "gateway is stopped",
+                    )));
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found, "SecondaryWindowContent did not provide State");
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+            let html = dioxus_ssr::render(&dom);
+            assert!(
+                html.contains("Could not save prompt"),
+                "missing error notice heading: {html}"
+            );
+            assert!(
+                html.contains("gateway is stopped"),
+                "missing error message body: {html}"
+            );
+        }
+
+        #[test]
+        fn settings_shortcuts_forward_destination_events_to_main_window() {
+            let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            sync_main(default_sync());
+            bridge().section_tx.send_replace(SettingsSection::General);
+            let mut rx = take_events_rx().expect("events rx available");
+            // Drain any stale events from previous tests.
+            while rx.try_recv().is_ok() {}
+
+            let mut dom = VirtualDom::new_with_props(
+                SecondaryWindowRoot,
+                SecondaryWindowRootProps {
+                    kind: WindowKind::Settings,
+                },
+            );
+            dom.rebuild_in_place();
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+
+            let mut overlays = None;
+            for raw in 0..64 {
+                let id = ScopeId(raw);
+                if let Some(found) = dom.in_scope(id, try_consume_context::<Overlays>) {
+                    overlays = Some(found);
+                    break;
+                }
+            }
+            let overlays = overlays.expect("SecondaryWindowContent provided Overlays");
+
+            dom.in_scope(ScopeId::ROOT, || overlays.open_mode_prompts());
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+            let mut events = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                events.contains(&WindowEvent::OpenModePrompts),
+                "expected OpenModePrompts event, got {events:?}"
+            );
+
+            dom.in_scope(ScopeId::ROOT, || {
+                overlays.open_task(crate::tasks::Task::Import);
+            });
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+            dom.render_immediate(&mut dioxus_core::NoOpMutations);
+            events.clear();
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+            assert!(
+                events.contains(&WindowEvent::OpenTask(crate::tasks::Task::Import)),
+                "expected OpenTask(Import) event, got {events:?}"
+            );
         }
     }
 }
 
 #[cfg(not(feature = "desktop"))]
 mod imp {
-    use super::WindowKind;
+    use super::{MainSync, WindowKind};
     use crate::overlays::SettingsSection;
-    use a206_core::Snapshot;
 
     pub(crate) fn active() -> bool {
         false
     }
-    pub(crate) fn sync_snapshot(_snapshot: &Snapshot) {}
+    pub(crate) fn sync_main(_sync: MainSync) {}
     pub(crate) fn open_settings(_section: SettingsSection) {}
     pub(crate) fn open_appearance() {}
     pub(crate) fn open_mode_prompts() {}
@@ -427,7 +688,5 @@ mod imp {
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) use imp::take_closed_rx;
-pub(crate) use imp::{
-    active, close, open_appearance, open_mode_prompts, open_settings, sync_snapshot,
-};
+pub(crate) use imp::take_events_rx;
+pub(crate) use imp::{active, close, open_appearance, open_mode_prompts, open_settings, sync_main};

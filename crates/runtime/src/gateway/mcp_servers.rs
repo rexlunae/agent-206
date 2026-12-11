@@ -1102,6 +1102,14 @@ mod tests {
         else {
             panic!("thread created");
         };
+        // Revoke default Network grant first to verify MCP calls obey thread grants.
+        g.lock()
+            .unwrap()
+            .thread_mut(thread.id)
+            .unwrap()
+            .grant
+            .capabilities
+            .clear();
         let call =
             |approval| g.call_mcp_tool(thread.id, "tools", &tool, Default::default(), approval);
         assert!(matches!(
@@ -1220,6 +1228,14 @@ mod tests {
         else {
             panic!("thread created");
         };
+        // Revoke default Network grant first to verify MCP calls obey thread grants.
+        g.lock()
+            .unwrap()
+            .thread_mut(thread.id)
+            .unwrap()
+            .grant
+            .capabilities
+            .clear();
         g.lock()
             .unwrap()
             .thread_mut(thread.id)

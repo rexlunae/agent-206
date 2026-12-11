@@ -129,47 +129,141 @@ pub(crate) fn SettingsDialog() -> Element {
 #[component]
 fn GeneralContent() -> Element {
     let overlays = Overlays::listener();
-    rsx! { GridAuto {
-        Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
-            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                onclick: move |_| {
-                    if let Some(overlays) = overlays {
-                        overlays.open_appearance();
-                    }
-                },
-                "Change appearance"
+    rsx! { Stack {
+        ConversationDefaultsCard {}
+        GridAuto {
+            Shortcut { icon: IconName::Sun, title: "Appearance", note: "Design, palette, color scheme and contrast.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| {
+                        if let Some(overlays) = overlays {
+                            overlays.open_appearance();
+                        }
+                    },
+                    "Change appearance"
+                }
+            }
+            Shortcut { icon: IconName::Edit, title: "Mode prompts & defaults", note: "System prompts and default capabilities each mode starts from.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| {
+                        if let Some(overlays) = overlays {
+                            overlays.open_mode_prompts();
+                        }
+                    },
+                    "Edit mode defaults"
+                }
+            }
+            Shortcut { icon: IconName::Star, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| {
+                        if let Some(overlays) = overlays {
+                            overlays.open_task(Task::GetStarted);
+                        }
+                    },
+                    "Open setup"
+                }
+            }
+            Shortcut { icon: IconName::Upload, title: "Import", note: "Connections and messengers from RustyClaw, Claude Code or Codex.",
+                Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
+                    onclick: move |_| {
+                        if let Some(overlays) = overlays {
+                            overlays.open_task(Task::Import);
+                        }
+                    },
+                    "Import settings"
+                }
             }
         }
-        Shortcut { icon: IconName::Edit, title: "Mode prompts", note: "The system prompt each conversation mode starts from.",
-            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                onclick: move |_| {
-                    if let Some(overlays) = overlays {
-                        overlays.open_mode_prompts();
-                    }
-                },
-                "Edit mode prompts"
+    } }
+}
+
+/// App-wide defaults applied to newly created conversations: default model and tool budget.
+#[component]
+fn ConversationDefaultsCard() -> Element {
+    let state = use_context::<State>();
+    let default_model = crate::use_snapshot(|s| s.settings.default_model.clone());
+    let default_budget = crate::use_snapshot(|s| s.settings.default_tool_budget);
+    let catalog_models = crate::use_snapshot(|s| {
+        let mut items: Vec<(String, String, a206_core::ModelKey)> = Vec::new();
+        for catalog in &s.catalogs {
+            let provider_label = s
+                .provider(catalog.provider)
+                .map_or("Connection", |p| p.label.as_str());
+            for model in &catalog.models {
+                let encoded = format!("{}::{}", model.key.provider, model.key.model);
+                let label = format!("{provider_label} · {}", model.name);
+                items.push((encoded, label, model.key.clone()));
             }
         }
-        Shortcut { icon: IconName::Star, title: "Get started", note: "The vault, an authenticator, pairing and a model provider, one step at a time.",
-            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                onclick: move |_| {
-                    if let Some(overlays) = overlays {
-                        overlays.open_task(Task::GetStarted);
-                    }
-                },
-                "Open setup"
+        items
+    });
+
+    let selected_model = use_memo(move || {
+        Some(
+            default_model()
+                .map(|k| format!("{}::{}", k.provider, k.model))
+                .unwrap_or_default(),
+        )
+    });
+    let mut rounds_draft = use_signal(|| default_budget().rounds.to_string());
+    let mut calls_draft = use_signal(|| default_budget().tool_calls.to_string());
+
+    let mut options = vec![SelectChoice::new("", "Last used model (automatic)")];
+    for (encoded, label, _) in catalog_models.read().iter() {
+        options.push(SelectChoice::new(encoded.clone(), label.clone()));
+    }
+
+    rsx! { Card {
+        CardHeader { CardTitle { "Conversation defaults" } }
+        CardBody { Stack {
+            Text { tone: TextTone::Muted, "Applied when you start a new conversation. Existing conversations keep their own settings." }
+            Field { label: rsx! { "Default model" },
+                Select {
+                    label: name!("Default model for new conversations"),
+                    value: ReadSignal::from(selected_model),
+                    options,
+                    onchange: move |value: String| {
+                        let chosen = catalog_models
+                            .read()
+                            .iter()
+                            .find(|(encoded, _, _)| *encoded == value)
+                            .map(|(_, _, key)| key.clone());
+                        state.save_settings(|settings| {
+                            settings.default_model = chosen.clone();
+                        });
+                    },
+                }
             }
-        }
-        Shortcut { icon: IconName::Upload, title: "Import", note: "Connections and messengers from RustyClaw, Claude Code or Codex.",
-            Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog",
-                onclick: move |_| {
-                    if let Some(overlays) = overlays {
-                        overlays.open_task(Task::Import);
+            Cluster {
+                Field { label: rsx! { "Default rounds per reply" },
+                    Input {
+                        value: ReadSignal::from(rounds_draft),
+                        r#type: InputType::Number,
+                        oninput: move |v| rounds_draft.set(v),
                     }
-                },
-                "Import settings"
+                }
+                Field { label: rsx! { "Default tool calls per reply" },
+                    Input {
+                        value: ReadSignal::from(calls_draft),
+                        r#type: InputType::Number,
+                        oninput: move |v| calls_draft.set(v),
+                    }
+                }
+                Button {
+                    variant: ButtonVariant::Secondary,
+                    onclick: move |_| {
+                        let rounds = rounds_draft().trim().parse::<u32>().ok().filter(|v| (1..=a206_core::ToolBudget::MAX).contains(v));
+                        let calls = calls_draft().trim().parse::<u32>().ok().filter(|v| (1..=a206_core::ToolBudget::MAX).contains(v));
+                        if let (Some(rounds), Some(tool_calls)) = (rounds, calls) {
+                            state.save_settings(|settings| {
+                                settings.default_tool_budget.rounds = rounds;
+                                settings.default_tool_budget.tool_calls = tool_calls;
+                            });
+                        }
+                    },
+                    "Save budget"
+                }
             }
-        }
+        } }
     } }
 }
 
