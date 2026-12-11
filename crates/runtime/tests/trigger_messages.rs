@@ -1,18 +1,19 @@
 //! Send-message triggers (TRG-080 – TRG-082) run their message in one of
 //! the target agent's conversations against a scripted provider. Every
-//! identifier, text and model is generated at runtime.
+//! identifier, text and model is generated at runtime. Agents add their
+//! own triggers here too (TRG-060, TRG-061).
 mod support;
 
 use a206_core::{
     schedule::Schedule,
     tickets::{Party, TicketChange, TicketDraft, TicketKind, TicketPriority},
     triggers::{
-        FiringOutcome, MAX_MESSAGE, TicketChangeKind, TicketFilter, Trigger, TriggerAction,
-        TriggerDraft, TriggerSource,
+        FiringOutcome, MAX_AGENT_TRIGGERS, MAX_MESSAGE, TicketChangeKind, TicketFilter, Trigger,
+        TriggerAction, TriggerAuthor, TriggerDraft, TriggerSource,
     },
     *,
 };
-use a206_runtime::gateway::Gateway;
+use a206_runtime::gateway::{AgentAction, Gateway};
 use std::collections::BTreeSet;
 use std::time::Duration;
 use support::*;
@@ -76,7 +77,8 @@ impl Desk {
             agent: agent.clone(),
             project: project.id,
             capabilities: BTreeSet::new(),
-            tool_permissions: Default::default(),
+            // Allowed by the user, yet each add still asks (TRG-060).
+            tool_permissions: [("trigger_add".to_owned(), ToolPermission::Allow)].into(),
             budget: ToolBudget::default(),
             daily_tokens: None,
             default: false,
@@ -150,6 +152,22 @@ impl Desk {
             panic!("no triggers");
         };
         page.triggers.into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    /// Every trigger of the project.
+    async fn listed(&self) -> Vec<Trigger> {
+        let Reply::Triggers(page) = request(
+            &self.gateway,
+            Command::Triggers {
+                project: Some(self.project),
+                after: None,
+            },
+        )
+        .await
+        else {
+            panic!("no triggers");
+        };
+        page.triggers
     }
 
     /// The trigger once its latest firing has ended.
@@ -571,4 +589,204 @@ async fn a_second_firing_for_a_claimed_conversation_is_refused() {
         desk.ended(*other).await;
     }
     assert_eq!(desk.latest(first).await.last.unwrap().id, firing);
+}
+
+/// TRG-060: an agent adds a trigger for itself only once the user approves
+/// that exact call; its message goes into the conversation it holds.
+#[tokio::test]
+async fn an_agent_adds_a_trigger_only_with_the_users_approval() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let task = send(&desk.gateway, desk.conversation);
+    let first = next_request(&mut requests).await;
+    let tools = offered(api, &first.body);
+    for tool in ["trigger_add", "trigger_list", "trigger_remove"] {
+        assert!(tools.iter().any(|t| t == tool), "{tool} is not offered");
+    }
+    let name = nonce();
+    let message = nonce();
+    let add = Call::new(
+        "trigger_add",
+        serde_json::json!({"name": name, "every_seconds": 3600, "message": message}),
+    );
+    first
+        .respond(calls_response(api, std::slice::from_ref(&add), ""))
+        .await;
+    let thread = || {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == desk.conversation)
+            .unwrap()
+    };
+    let approval = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(request) = thread().approvals.first() {
+                return request.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(wait("an approval request"));
+    assert_eq!(approval.tool, "trigger_add");
+    // Nothing is added before the user says yes.
+    assert!(desk.listed().await.is_empty());
+    let resolved = request(
+        &desk.gateway,
+        Command::ResolveApproval {
+            thread: desk.conversation,
+            approval: approval.id,
+            digest: approval.digest.clone(),
+            decision: ApprovalDecision::Approve,
+        },
+    )
+    .await;
+    assert_eq!(resolved, Reply::Ok);
+    let second = next_request(&mut requests).await;
+    let result = result_for(api, &second.body, &add.id).unwrap();
+    assert!(result.contains("\"added_by\":\"you\""), "{result}");
+    second.respond(text_response(api, &nonce())).await;
+    finished(task).await;
+    let listed = desk.listed().await;
+    assert_eq!(listed.len(), 1);
+    let trigger = &listed[0];
+    assert_eq!(trigger.name, name);
+    assert_eq!(trigger.agent, desk.agent);
+    assert_eq!(trigger.author, TriggerAuthor::Agent(desk.agent.clone()));
+    assert_eq!(
+        trigger.action,
+        TriggerAction::SendMessage {
+            conversation: desk.conversation,
+            text: message,
+            deliver_to: None,
+        }
+    );
+}
+
+/// TRG-061: an agent holds at most 16 triggers it added, lists the user's
+/// triggers that target it, and removes only its own.
+#[tokio::test]
+async fn an_agent_holds_a_bounded_number_and_removes_only_its_own() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    let Reply::Trigger(users) = desk.add(desk.draft(hourly(), &nonce())).await else {
+        panic!("trigger refused");
+    };
+    let tools = desk.gateway.trigger_desk();
+    let add = || {
+        tools.add(
+            desk.conversation,
+            &desk.agent,
+            nonce(),
+            hourly(),
+            AgentAction::Message(nonce()),
+        )
+    };
+    let mut mine = vec![];
+    for _ in 0..MAX_AGENT_TRIGGERS {
+        mine.push(add().unwrap().id);
+    }
+    let refused = add().unwrap_err();
+    assert_eq!(
+        a206_runtime::error::report(&refused).kind,
+        ErrorKind::Conflict
+    );
+    // The user's trigger is listed with the agent's.
+    let listed = tools.list(desk.conversation, &desk.agent).unwrap();
+    assert_eq!(listed.len(), MAX_AGENT_TRIGGERS + 1);
+    assert!(listed.iter().any(|t| t.id == users.id));
+    // But stays.
+    let denied = tools
+        .remove(desk.conversation, &desk.agent, users.id)
+        .unwrap_err();
+    assert_eq!(
+        a206_runtime::error::report(&denied).kind,
+        ErrorKind::PermissionDenied
+    );
+    tools
+        .remove(desk.conversation, &desk.agent, mine[0])
+        .unwrap();
+    // One place is free again.
+    add().unwrap();
+    // Another agent's name is refused: the conversation is not its.
+    let other = format!("a{}", &nonce()[..12]);
+    assert!(
+        tools
+            .add(
+                desk.conversation,
+                &other,
+                nonce(),
+                hourly(),
+                AgentAction::Message(nonce()),
+            )
+            .is_err()
+    );
+}
+
+/// TRG-061: an agent with triggers targeting it cannot be deleted, so a
+/// later agent with its ID never inherits them, as their target or as the
+/// agent that may remove them.
+#[tokio::test]
+async fn an_agent_with_triggers_cannot_be_deleted() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    let added = desk
+        .gateway
+        .trigger_desk()
+        .add(
+            desk.conversation,
+            &desk.agent,
+            nonce(),
+            hourly(),
+            AgentAction::Message(nonce()),
+        )
+        .unwrap();
+    let staffing = desk
+        .gateway
+        .snapshot()
+        .unwrap()
+        .staffing
+        .into_iter()
+        .find(|s| s.agent == desk.agent)
+        .unwrap();
+    let removed = request(
+        &desk.gateway,
+        Command::RemoveStaffing { expected: staffing },
+    )
+    .await;
+    assert_eq!(removed, Reply::Ok);
+    let delete = || async {
+        let Reply::Agent(agent) = request(
+            &desk.gateway,
+            Command::Agent {
+                id: desk.agent.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("agent unavailable");
+        };
+        request(
+            &desk.gateway,
+            Command::DeleteAgent {
+                id: desk.agent.clone(),
+                expected_digest: agent.digest,
+            },
+        )
+        .await
+    };
+    assert_eq!(kind(delete().await), Some(ErrorKind::Conflict));
+    let removed = request(&desk.gateway, Command::RemoveTrigger { id: added.id }).await;
+    assert_eq!(removed, Reply::Ok);
+    assert_eq!(delete().await, Reply::Ok);
 }

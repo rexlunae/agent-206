@@ -21,9 +21,9 @@ use a206_core::{
     tickets::Requester,
     tickets::{Actor, Party, Ticket, TicketDraft, TicketEvent},
     triggers::{
-        FIRED_AGAIN, Firing, FiringOutcome, MAX_CHAIN, MAX_MESSAGE, MAX_TRIGGERS, MESSAGE_HEADER,
-        TicketChangeKind, Trigger, TriggerAction, TriggerAuthor, TriggerCursor, TriggerDraft,
-        TriggerPage, TriggerSource, trigger_message,
+        FIRED_AGAIN, Firing, FiringOutcome, MAX_AGENT_TRIGGERS, MAX_CHAIN, MAX_MESSAGE,
+        MAX_TRIGGERS, MESSAGE_HEADER, TicketChangeKind, Trigger, TriggerAction, TriggerAuthor,
+        TriggerCursor, TriggerDraft, TriggerPage, TriggerSource, trigger_message,
     },
 };
 use a206_protocol::Request;
@@ -117,6 +117,17 @@ impl Gateway {
         draft: TriggerDraft,
         author: TriggerAuthor,
     ) -> Result<Trigger> {
+        self.add_trigger_from(draft, author, None)
+    }
+
+    /// [`Self::add_trigger`]; for an agent's own add, `caller` is the
+    /// conversation it calls from, checked under the same lock as the save.
+    fn add_trigger_from(
+        &self,
+        draft: TriggerDraft,
+        author: TriggerAuthor,
+        caller: Option<Id>,
+    ) -> Result<Trigger> {
         let created = now();
         let draft = checked(draft, created)?;
         let next = first_due(&draft.source, created)?;
@@ -127,6 +138,12 @@ impl Gateway {
             store.trigger_count()? < MAX_TRIGGERS,
             GatewayError::Conflict("a gateway keeps at most 256 triggers; remove one first"),
         )?;
+        if let TriggerAuthor::Agent(by) = &author {
+            let conversation = caller.ok_or(GatewayError::Denied(
+                "an agent adds triggers only from its own conversation",
+            ))?;
+            agent_may_add(&store, &agents, by, conversation, &draft, &author)?;
+        }
         let trigger = Trigger {
             id: Id::new_v4(),
             name: draft.name,
@@ -1043,6 +1060,188 @@ fn page_of(all: Vec<Trigger>, after: Option<TriggerCursor>, budget: usize) -> Tr
     }
     let next = rest.peek().and(triggers.last()).map(cursor);
     TriggerPage { triggers, next }
+}
+
+/// What an agent may add for itself (TRG-060 – TRG-062): a trigger that
+/// targets it, with a clock or ticket-event source, no messenger
+/// destination, within the triggers it may hold. Checked under the state
+/// lock, so two adds never both take the last place.
+fn agent_may_add(
+    store: &Store,
+    agents: &Path,
+    agent: &str,
+    conversation: Id,
+    draft: &TriggerDraft,
+    author: &TriggerAuthor,
+) -> Result<()> {
+    check(
+        draft.agent == agent,
+        GatewayError::Denied("an agent adds triggers only for itself"),
+    )?;
+    // Still the agent's conversation, enabled and staffed, as it is now.
+    let (project, holder) = super::ticket_desk::caller(store, agents, agent, conversation)?;
+    check(
+        draft.project == project,
+        GatewayError::Denied("an agent adds triggers only in its conversation's project"),
+    )?;
+    check(
+        matches!(
+            draft.source,
+            TriggerSource::Clock { .. } | TriggerSource::TicketEvent { .. }
+        ),
+        GatewayError::Denied("an agent's triggers fire on a clock or a ticket change only"),
+    )?;
+    if let TriggerAction::SendMessage {
+        deliver_to,
+        conversation,
+        ..
+    } = &draft.action
+    {
+        check(
+            deliver_to.is_none(),
+            GatewayError::Denied("only the user gives a trigger a messenger destination"),
+        )?;
+        check(
+            *conversation == holder,
+            GatewayError::Denied("an agent's trigger sends only into the conversation it holds"),
+        )?;
+    }
+    let held = store
+        .triggers(None)?
+        .iter()
+        .filter(|trigger| trigger.author == *author)
+        .count();
+    check(
+        held < MAX_AGENT_TRIGGERS,
+        GatewayError::Conflict("an agent holds at most 16 triggers it added; remove one first"),
+    )
+}
+
+/// The gateway, as an agent's trigger tools reach it (TRG-060 – TRG-062).
+/// Each call is checked against the gateway's state when it is made: the
+/// calling agent must still hold its conversation, enabled and staffed on
+/// the conversation's project.
+#[derive(Clone)]
+pub struct TriggerDesk {
+    /// The gateway without its tool hosts, so holding it forms no cycle.
+    base: Gateway,
+}
+
+/// What an agent's trigger does when it fires.
+#[derive(Debug, Clone)]
+pub enum AgentAction {
+    /// Send this text into the conversation the agent holds.
+    Message(String),
+    /// Open a ticket for the agent, or comment on the one it opened last
+    /// while that is open.
+    Ticket {
+        title: String,
+        brief: String,
+        priority: a206_core::tickets::TicketPriority,
+    },
+}
+
+impl Gateway {
+    /// The trigger tools' view of this gateway.
+    pub fn trigger_desk(&self) -> TriggerDesk {
+        let mut base = self.clone();
+        base.tool_hosts = Default::default();
+        base.delegation = Default::default();
+        TriggerDesk { base }
+    }
+}
+
+impl TriggerDesk {
+    /// The caller's project and the conversation it holds.
+    fn caller(&self, conversation: Id, agent: &str) -> Result<(Id, Id)> {
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.base.lock()?;
+        super::ticket_desk::caller(&store, &agents, agent, conversation)
+    }
+
+    /// Add a trigger for `agent` in its conversation's project; a message
+    /// goes into the conversation the agent holds.
+    pub fn add(
+        &self,
+        conversation: Id,
+        agent: &str,
+        name: String,
+        source: TriggerSource,
+        action: AgentAction,
+    ) -> Result<Trigger> {
+        let (project, holder) = self.caller(conversation, agent)?;
+        let action = match action {
+            AgentAction::Message(text) => TriggerAction::SendMessage {
+                conversation: holder,
+                text,
+                deliver_to: None,
+            },
+            AgentAction::Ticket {
+                title,
+                brief,
+                priority,
+            } => TriggerAction::OpenTicket {
+                template: a206_core::triggers::TicketTemplate {
+                    kind: a206_core::tickets::TicketKind::Task,
+                    title,
+                    brief,
+                    acceptance: vec![],
+                    priority,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+        };
+        let draft = TriggerDraft {
+            name,
+            project,
+            agent: agent.to_owned(),
+            source,
+            action,
+        };
+        self.base.add_trigger_from(
+            draft,
+            TriggerAuthor::Agent(agent.to_owned()),
+            Some(conversation),
+        )
+    }
+
+    /// The triggers of the caller's project that target it, whoever added
+    /// them, in listing order.
+    pub fn list(&self, conversation: Id, agent: &str) -> Result<Vec<Trigger>> {
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.base.lock()?;
+        let (project, _) = super::ticket_desk::caller(&store, &agents, agent, conversation)?;
+        Ok(store
+            .triggers(Some(project))?
+            .into_iter()
+            .filter(|trigger| trigger.agent == agent)
+            .collect())
+    }
+
+    /// Remove a trigger the caller added in its project; the user's stay.
+    pub fn remove(&self, conversation: Id, agent: &str, id: Id) -> Result<()> {
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.base.lock()?;
+        // Checked under the same lock as the removal.
+        let (project, _) = super::ticket_desk::caller(&store, &agents, agent, conversation)?;
+        let trigger = found(&store, id)?;
+        check(
+            trigger.project == project && trigger.agent == agent,
+            GatewayError::NotFound("no such trigger of yours in this project"),
+        )?;
+        check(
+            trigger.author == TriggerAuthor::Agent(agent.to_owned()),
+            GatewayError::Denied("an agent removes only triggers it added"),
+        )?;
+        let fired = Fired {
+            writes: vec![TriggerWrite::Remove(id)],
+            ..Fired::default()
+        };
+        store.persist_triggers(&fired, &[trigger.project], &[], &[])?;
+        Ok(())
+    }
 }
 
 type Claims = std::collections::HashMap<Id, RunClaim>;

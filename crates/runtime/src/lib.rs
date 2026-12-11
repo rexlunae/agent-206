@@ -51,5 +51,6 @@ pub mod ticket_tool;
 pub mod tool_calls;
 pub mod tools;
 pub mod transport;
+pub mod trigger_tool;
 pub mod vault;
 pub mod web;

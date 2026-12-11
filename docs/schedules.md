@@ -312,3 +312,30 @@ queueing it. With `--deliver-to`, the run's reply is posted to a messenger
 destination as a job's is. `agent206 trigger` manages them; there is no
 Triggers page yet.
 Jobs keep working as before until they are migrated.
+
+### Triggers an agent adds
+
+`crates/runtime/src/trigger_tool.rs` offers each agent's conversation, and its
+helpers, three tools over triggers that target that agent in the
+conversation's project:
+
+- `trigger_add { name, at | every_seconds | cron [, zone] | on [, only_mine],
+  message | ticket_title [, ticket_brief, priority] }` adds a trigger that
+  fires on a clock or when a ticket of the project changes (`opened`,
+  `closed`, `commented`, `status:NAME`; `only_mine` keeps tickets assigned to
+  the agent). It sends `message` into the conversation the agent holds, or
+  opens a ticket for the agent (commenting on it instead while it is open).
+  Every call waits for the user's approval of that exact call, even where the
+  agent's staffing allows the tool. An agent holds at most 16 triggers it
+  added (`TriggerAuthor::Agent`), counted under the state lock.
+- `trigger_list { after }` lists the triggers that target the agent in the
+  project, the user's included, marked `added_by: user` or `you`, oldest
+  first, at most 48 KiB a page with `next_after`.
+- `trigger_remove { id }` removes a trigger the agent added; the user's are
+  refused.
+
+The gateway checks each call when it is made: the agent still holds the
+conversation, enabled and staffed on its project; it adds only for itself,
+with a clock or ticket-event source and no messenger destination
+(`agent_may_add`). Tests: `trigger_tool` unit tests and
+`crates/runtime/tests/trigger_messages.rs`.
