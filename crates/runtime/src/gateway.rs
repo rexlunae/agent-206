@@ -2930,8 +2930,24 @@ impl Gateway {
                 )?;
                 let mut thread = Thread::new(title, mode);
                 let mut store = self.lock()?;
-                thread.grant.capabilities = store.state.settings.default_capabilities_for(mode);
-                thread.tool_budget = store.state.settings.default_tool_budget;
+                // Standalone conversations have no attached project, so grant
+                // only project-independent capabilities from the mode defaults.
+                thread.grant.capabilities = store
+                    .state
+                    .settings
+                    .default_capabilities_for(mode)
+                    .into_iter()
+                    .filter(|c| matches!(c, Capability::ReadHarness | Capability::Network))
+                    .collect();
+                let budget = store.state.settings.default_tool_budget;
+                thread.tool_budget = if (1..=ToolBudget::MAX).contains(&budget.rounds)
+                    && (1..=ToolBudget::MAX).contains(&budget.tool_calls)
+                    && budget.tokens != Some(0)
+                {
+                    budget
+                } else {
+                    ToolBudget::default()
+                };
                 let preferred_model = store
                     .state
                     .settings
@@ -2960,9 +2976,6 @@ impl Gateway {
                 if let Some(model) = preferred_model {
                     thread.grant.models.insert(model.clone());
                     thread.model = Some(model);
-                }
-                if store.state.projects.len() == 1 {
-                    thread.project = Some(store.state.projects[0].id);
                 }
                 store.state.threads.push(thread.clone());
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
@@ -5259,7 +5272,7 @@ mod tests {
                 id: Id::new_v4(),
                 body: Command::CreateThread {
                     title: "Defaulted".into(),
-                    mode: Mode::Code,
+                    mode: Mode::Research,
                 },
             })
             .await
@@ -5268,12 +5281,18 @@ mod tests {
             panic!("expected Thread");
         };
 
-        assert_eq!(thread.grant.capabilities, Mode::Code.default_capabilities());
+        assert_eq!(
+            thread.grant.capabilities,
+            [Capability::ReadHarness, Capability::Network]
+                .into_iter()
+                .collect()
+        );
         assert_eq!(thread.tool_budget.rounds, 12);
         assert_eq!(thread.tool_budget.tool_calls, 40);
         assert_eq!(thread.model.as_ref(), Some(&key));
         assert!(thread.grant.models.contains(&key));
-        assert_eq!(thread.project, Some(project.id));
+        assert_eq!(thread.project, None);
+        let _ = project;
     }
 
     #[tokio::test]
@@ -5282,7 +5301,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let g = Gateway::open(root.path()).unwrap();
 
-        let Reply::Project(_project) = g
+        let Reply::Project(project) = g
             .request(Request {
                 id: Id::new_v4(),
                 body: Command::CreateProject {
@@ -5310,6 +5329,10 @@ mod tests {
             panic!("expected Thread");
         };
         assert!(chat.grant.capabilities.contains(&Capability::ReadHarness));
+        {
+            let mut store = g.lock().unwrap();
+            store.thread_mut(chat.id).unwrap().project = Some(project.id);
+        }
 
         // Switch mode to Code (retains ReadHarness).
         let Reply::Thread(code) = g

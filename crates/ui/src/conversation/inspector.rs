@@ -317,6 +317,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
                 .iter()
                 .copied()
                 .filter(|c| t.backend.grantable().contains(c))
+                .filter(|c| t.project.is_some() || *c == Capability::Network)
                 .collect();
             (t.backend, t.acp_agent.clone(), editable)
         });

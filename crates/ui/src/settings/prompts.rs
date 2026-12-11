@@ -237,13 +237,9 @@ fn PromptEditor(
             }, rows: "6" } }
             Cluster { Button { variant: ButtonVariant::Secondary, onclick: move |_| {
                 conflict.set(None);
-                let next_caps = if caps_dirty { Some(caps_draft()) } else { None };
                 state.save_settings(|settings| {
                     if let Some(entry) = settings.prompts.iter_mut().find(|p| p.mode == mode) {
                         entry.prompt = prompt();
-                        if let Some(ref caps) = next_caps {
-                            entry.default_capabilities = Some(caps.clone());
-                        }
                     }
                 });
             }, if conflict().is_some() { "Overwrite saved prompt" } else { "Save prompt" } } }
