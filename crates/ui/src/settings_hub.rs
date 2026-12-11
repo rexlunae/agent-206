@@ -35,7 +35,6 @@ pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
             }
             Tabs {
                 label: name!("Settings sections"),
-                orientation: Orientation::Vertical,
                 value: ReadSignal::from(active_id),
                 onchange: move |id: String| {
                     if let Some(next) = SettingsSection::from_id(&id)

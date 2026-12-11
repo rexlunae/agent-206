@@ -311,8 +311,10 @@ fn SetupFlow(
                     }
                     // Keep one VaultControls mounted across step switches so drafts
                     // and browser broker-key verification survive leaving and returning.
+                    // Run vault flows inline here (not in a nested modal dialog) so
+                    // auto-advancing to the next step never hides an open top-layer modal.
                     div { hidden: !on_vault,
-                        crate::pages::VaultControls { flows_in_dialog: true }
+                        crate::pages::VaultControls {}
                     }
                     Cluster {
                         Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(shown > 0),
