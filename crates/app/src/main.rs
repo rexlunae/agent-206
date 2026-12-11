@@ -1695,13 +1695,13 @@ mod native {
                         },
                         JoshuaAction::Install {
                             instance,
-                            update,
+                            update: _,
                             no_force,
                         } => {
                             let id = joshua_instance_id(&client, &instance).await?;
                             Command::InstallJoshua {
                                 id,
-                                update: update || !no_force,
+                                update: !no_force,
                             }
                         }
                         JoshuaAction::Models { instance } => {
