@@ -323,7 +323,11 @@ impl Store {
         let fired = tickets.fired.cloned().unwrap_or_default();
         triggers::write(&tx, &fired.writes)?;
         triggers::note_answered(&tx, fired.answers)?;
-        triggers::queue_changes(&tx, tickets.writes, &fired.chain)?;
+        triggers::queue_changes(
+            &tx,
+            tickets.writes,
+            tickets.fired.map(|fired| fired.chain.as_slice()),
+        )?;
         for kind in kinds {
             let job = match kind {
                 EventKind::JobChanged { id } => Some(id),

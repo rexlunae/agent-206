@@ -2592,5 +2592,28 @@ mod tests {
         // The gateway's own comment, as a run's outcome is recorded.
         assert_eq!(queued(Changer::Trigger(Id::new_v4())).await, [a.id, b.id]);
         assert_eq!(queued(Changer::User).await, Vec::<Id>::new());
+        // Moved to a clock, `b` comments on the same ticket with a chain of
+        // its own: none, whatever the ticket keeps.
+        let current = gateway.lock().unwrap().trigger(b.id).unwrap().unwrap();
+        let mut draft = trigger(TicketPriority::High, TicketPriority::Low, true);
+        draft.name = current.name.clone();
+        draft.source = TriggerSource::Clock {
+            schedule: a206_core::schedule::Schedule::Every {
+                seconds: 3600,
+                anchor: None,
+            },
+        };
+        let edited = gateway.handle(Command::EditTrigger {
+            id: b.id,
+            expected_revision: current.revision,
+            draft,
+        });
+        assert!(matches!(edited.await.unwrap(), Reply::Trigger(_)));
+        let fired = gateway.handle(Command::FireTrigger { id: b.id });
+        assert!(matches!(fired.await.unwrap(), Reply::Trigger(_)));
+        let queued = gateway.lock().unwrap().queued_ticket_changes(50).unwrap();
+        let (_, change, _) = queued.last().unwrap();
+        assert_eq!(change.ticket.id, low);
+        assert!(change.chain.is_empty(), "{:?}", change.chain);
     }
 }

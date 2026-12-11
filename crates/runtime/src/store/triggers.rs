@@ -85,13 +85,16 @@ fn change_kinds(entries: &[a206_core::tickets::TicketEntry], new: bool) -> Vec<T
 /// `chain`. A ticket a chain of firings opened or commented on keeps the
 /// longest such chain, so a change the gateway or an agent makes to it
 /// later (its start, a run's outcome comment, a handoff, a close) carries
-/// the chain on and a loop through it still ends (TRG-041). The user's own
-/// change starts afresh.
+/// the chain on and a loop through it still ends (TRG-041). A firing's
+/// writes carry its own `chain`, empty for one no ticket change caused, and
+/// the user's own change starts afresh.
 pub(super) fn queue_changes(
     tx: &Transaction<'_>,
     writes: &[super::tickets::TicketWrite],
-    chain: &[Id],
+    chain: Option<&[Id]>,
 ) -> Result<()> {
+    let fired = chain;
+    let chain = chain.unwrap_or_default();
     for write in writes {
         let id = write.ticket.id.to_string();
         let kept: Vec<Id> = match tx
@@ -118,7 +121,7 @@ pub(super) fn queue_changes(
         if changes.is_empty() {
             continue;
         }
-        let chain = if !chain.is_empty() {
+        let chain = if let Some(chain) = fired {
             chain.to_vec()
         } else if by == Actor::User {
             vec![]
