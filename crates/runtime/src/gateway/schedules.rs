@@ -374,7 +374,7 @@ impl Gateway {
         }
     }
     /// Post a run's `reply` to the messenger destination `to`.
-    async fn deliver(&self, to: &str, reply: &str) -> Delivery {
+    pub(super) async fn deliver(&self, to: &str, reply: &str) -> Delivery {
         match self.outbox().send(to, reply).await {
             Ok(parts) => Delivery::Sent {
                 parts: u64::try_from(parts).unwrap_or(u64::MAX),
@@ -686,7 +686,7 @@ fn ended(kind: &JobKind, thread: &Thread) -> JobOutcome {
 /// conversation ended before it was sent. Messages steered into the run, even
 /// with the same text, follow it; the reply to those it took in comes after
 /// them, and those steered too late come after the reply and are skipped.
-fn run_reply(thread: &Thread, sent: &str, from: usize) -> Option<String> {
+pub(super) fn run_reply(thread: &Thread, sent: &str, from: usize) -> Option<String> {
     let start = from
         + thread
             .messages

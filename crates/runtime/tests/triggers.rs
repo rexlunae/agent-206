@@ -203,7 +203,9 @@ impl Setup {
 async fn a_firing_opens_its_ticket_for_the_target_agent() {
     let setup = setup().await;
     let draft = setup.hourly();
-    let TriggerAction::OpenTicket { template, .. } = draft.action.clone();
+    let TriggerAction::OpenTicket { template, .. } = draft.action.clone() else {
+        unreachable!()
+    };
     let added = setup.add(draft).await;
     assert!(added.enabled);
     assert!(added.next.is_some());
@@ -475,7 +477,9 @@ async fn triggers_are_bounded() {
     let refused = send(&setup.gateway, Command::AddTrigger { draft: unnamed }).await;
     assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
     let mut untitled = setup.hourly();
-    let TriggerAction::OpenTicket { template, .. } = &mut untitled.action;
+    let TriggerAction::OpenTicket { template, .. } = &mut untitled.action else {
+        unreachable!()
+    };
     template.title = String::new();
     let refused = send(&setup.gateway, Command::AddTrigger { draft: untitled }).await;
     assert_eq!(kind(refused), Some(ErrorKind::InvalidRequest));
@@ -508,7 +512,9 @@ impl Setup {
             on: on.iter().copied().collect(),
             filter,
         };
-        let TriggerAction::OpenTicket { coalesce: c, .. } = &mut draft.action;
+        let TriggerAction::OpenTicket { coalesce: c, .. } = &mut draft.action else {
+            unreachable!()
+        };
         *c = coalesce;
         draft
     }
@@ -870,7 +876,9 @@ async fn a_ticket_event_brief_at_its_limit_still_opens_a_ticket() {
     let setup = setup().await;
     let with_brief = |len: usize| {
         let mut draft = setup.on(&[TicketChangeKind::Opened], TicketFilter::default(), false);
-        let TriggerAction::OpenTicket { template, .. } = &mut draft.action;
+        let TriggerAction::OpenTicket { template, .. } = &mut draft.action else {
+            unreachable!()
+        };
         template.brief = "b".repeat(len);
         draft
     };

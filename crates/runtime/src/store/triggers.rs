@@ -32,6 +32,56 @@ pub(super) fn migrate(db: &rusqlite::Connection) -> Result<()> {
     Ok(())
 }
 
+/// Settle what a restart interrupted (TRG-091): a firing still running, or
+/// a reply still being posted, ends `Unrecorded`, both as a trigger's latest
+/// firing and in its history. Nothing is sent again.
+pub(super) fn unrecorded(db: &rusqlite::Connection) -> Result<()> {
+    use a206_core::{schedule::Delivery, triggers::FiringOutcome};
+    let settle = |firing: &mut Firing| {
+        let mut changed = false;
+        if firing.outcome == FiringOutcome::Running {
+            firing.outcome = FiringOutcome::Unrecorded;
+            changed = true;
+        }
+        if firing.delivery == Some(Delivery::Posting) {
+            firing.delivery = Some(Delivery::Unrecorded);
+            changed = true;
+        }
+        changed
+    };
+    let rows = db
+        .prepare("SELECT id, payload FROM triggers")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, payload) in rows {
+        let mut trigger: Trigger = rmp_serde::from_slice(&payload)?;
+        if trigger.last.as_mut().is_some_and(settle) {
+            db.execute(
+                "UPDATE triggers SET payload=?1 WHERE id=?2",
+                params![rmp_serde::to_vec_named(&trigger)?, id],
+            )?;
+        }
+    }
+    let rows = db
+        .prepare("SELECT seq, payload FROM trigger_firings")?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (seq, payload) in rows {
+        let mut firing: Firing = rmp_serde::from_slice(&payload)?;
+        if settle(&mut firing) {
+            db.execute(
+                "UPDATE trigger_firings SET payload=?1 WHERE seq=?2",
+                params![rmp_serde::to_vec_named(&firing)?, seq],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A ticket change waiting for ticket-event triggers to look at it
 /// (TRG-040), queued in the transaction that made it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -159,6 +209,9 @@ pub enum TriggerWrite {
     Save(Box<Trigger>),
     /// Remove the trigger and its history.
     Remove(Id),
+    /// Save a firing of `trigger` into its history alone: one that ended
+    /// after a newer firing became the trigger's latest.
+    Firing { trigger: Id, firing: Box<Firing> },
 }
 
 pub(super) fn write(tx: &Transaction<'_>, writes: &[TriggerWrite]) -> Result<()> {
@@ -211,6 +264,16 @@ pub(super) fn write(tx: &Transaction<'_>, writes: &[TriggerWrite]) -> Result<()>
                         params![id, MAX_FIRINGS],
                     )?;
                 }
+            }
+            TriggerWrite::Firing { trigger, firing } => {
+                tx.execute(
+                    "UPDATE trigger_firings SET payload=?1 WHERE trigger=?2 AND firing=?3",
+                    params![
+                        rmp_serde::to_vec_named(firing)?,
+                        trigger.to_string(),
+                        firing.id.to_string()
+                    ],
+                )?;
             }
             TriggerWrite::Remove(id) => {
                 let id = id.to_string();

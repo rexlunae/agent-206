@@ -304,5 +304,11 @@ run outcome, handoff or close by the gateway or an agent carries the chain on
 fifth step. Each firing is checked against the agent's staffing as it is
 then; one it no longer allows is recorded `Refused` and opens nothing. A
 trigger keeps its latest 50 firings, each saved with the ticket it opened or
-commented on. `agent206 trigger` manages them; there is no Triggers page yet.
+commented on. Instead of opening tickets, a trigger can send a message
+into one of its agent's conversations in the project (`--message` with
+`--conversation`), run as if typed there and naming the trigger and the
+firing; a conversation already running refuses the firing rather than
+queueing it. With `--deliver-to`, the run's reply is posted to a messenger
+destination as a job's is. `agent206 trigger` manages them; there is no
+Triggers page yet.
 Jobs keep working as before until they are migrated.

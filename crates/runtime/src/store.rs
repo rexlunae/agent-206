@@ -133,6 +133,7 @@ impl Store {
         db.execute_batch(tickets::SCHEMA)?;
         db.execute_batch(triggers::SCHEMA)?;
         triggers::migrate(&db)?;
+        triggers::unrecorded(&db)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -698,6 +699,69 @@ mod tests {
         drop(store);
         // Opening it again changes nothing.
         Store::open(directory.path()).unwrap();
+    }
+
+    #[test]
+    fn a_restart_leaves_running_firings_and_posts_unrecorded() {
+        use a206_core::{
+            schedule::{Delivery, Schedule},
+            triggers::{Firing, FiringOutcome, Trigger, TriggerAction, TriggerSource},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let firing = |outcome, delivery| Firing {
+            id: Id::new_v4(),
+            at: 1,
+            due: None,
+            by_hand: true,
+            chain: vec![],
+            outcome,
+            ended: None,
+            delivery,
+        };
+        let mut trigger = Trigger {
+            id: Id::new_v4(),
+            name: "n".into(),
+            project: Id::new_v4(),
+            agent: "a".into(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at: 2 },
+            },
+            action: TriggerAction::SendMessage {
+                conversation: Id::new_v4(),
+                text: "t".into(),
+                deliver_to: Some("hook".into()),
+            },
+            enabled: true,
+            author: Default::default(),
+            created: 1,
+            next: None,
+            last: Some(firing(FiringOutcome::Running, None)),
+            opened: None,
+            revision: 1,
+        };
+        let earlier = trigger.last.clone().unwrap();
+        let save = |store: &mut Store, trigger: &Trigger| {
+            let fired = Fired {
+                writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+                ..Fired::default()
+            };
+            store
+                .persist_triggers(&fired, &[trigger.project], &[], &[])
+                .unwrap();
+        };
+        save(&mut store, &trigger);
+        trigger.last = Some(firing(FiringOutcome::Complete, Some(Delivery::Posting)));
+        save(&mut store, &trigger);
+        drop(store);
+        let store = Store::open(directory.path()).unwrap();
+        let last = store.trigger(trigger.id).unwrap().unwrap().last.unwrap();
+        assert_eq!(last.outcome, FiringOutcome::Complete);
+        assert_eq!(last.delivery, Some(Delivery::Unrecorded));
+        let history = store.trigger_firings(trigger.id).unwrap();
+        let older = history.iter().find(|f| f.id == earlier.id).unwrap();
+        assert_eq!(older.outcome, FiringOutcome::Unrecorded);
+        assert_eq!(history[0].delivery, Some(Delivery::Unrecorded));
     }
     #[test]
     fn a_closed_store_is_free_while_a_starting_child_holds_a_copy_of_its_lock() {

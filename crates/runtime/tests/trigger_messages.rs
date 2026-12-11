@@ -1,0 +1,338 @@
+//! Send-message triggers (TRG-080 – TRG-082) run their message in one of
+//! the target agent's conversations against a scripted provider. Every
+//! identifier, text and model is generated at runtime.
+mod support;
+
+use a206_core::{
+    schedule::Schedule,
+    tickets::{Party, TicketDraft, TicketKind, TicketPriority},
+    triggers::{
+        FiringOutcome, TicketChangeKind, TicketFilter, Trigger, TriggerAction, TriggerDraft,
+        TriggerSource,
+    },
+    *,
+};
+use a206_runtime::gateway::Gateway;
+use std::collections::BTreeSet;
+use std::time::Duration;
+use support::*;
+
+struct Desk {
+    gateway: Gateway,
+    project: Id,
+    agent: String,
+    conversation: Id,
+    _workspace: tempfile::TempDir,
+}
+
+impl Desk {
+    /// A project with an agent staffed on it, running on `model`, and one
+    /// conversation of that agent.
+    async fn open(gateway: Gateway, model: ModelKey) -> Self {
+        let workspace = tempfile::tempdir().unwrap();
+        let Reply::Project(project) = request(
+            &gateway,
+            Command::CreateProject {
+                name: nonce(),
+                root: workspace.path().to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        else {
+            panic!("project creation failed");
+        };
+        let agent = format!("a{}", &nonce()[..12]);
+        let draft = AgentDraft {
+            id: agent.clone(),
+            name: nonce(),
+            role: nonce(),
+            personality: None,
+            function: Function::Code,
+            instructions: String::new(),
+            model: Some(AgentModel {
+                model: model.model,
+                connection: None,
+            }),
+            helper_models: vec![],
+            capabilities: None,
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = request(
+            &gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: None,
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+        let staffing = Staffing {
+            agent: agent.clone(),
+            project: project.id,
+            capabilities: BTreeSet::new(),
+            tool_permissions: Default::default(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: false,
+        };
+        let staffed = request(
+            &gateway,
+            Command::SetStaffing {
+                staffing,
+                expected: None,
+            },
+        )
+        .await;
+        assert_eq!(staffed, Reply::Ok);
+        let Reply::Thread(conversation) = request(
+            &gateway,
+            Command::StartAgentConversation {
+                project: project.id,
+                agent: agent.clone(),
+                title: nonce(),
+            },
+        )
+        .await
+        else {
+            panic!("agent conversation refused");
+        };
+        Self {
+            gateway,
+            project: project.id,
+            agent,
+            conversation: conversation.id,
+            _workspace: workspace,
+        }
+    }
+
+    fn draft(&self, source: TriggerSource, text: &str) -> TriggerDraft {
+        TriggerDraft {
+            name: nonce(),
+            project: self.project,
+            agent: self.agent.clone(),
+            source,
+            action: TriggerAction::SendMessage {
+                conversation: self.conversation,
+                text: text.to_owned(),
+                deliver_to: None,
+            },
+        }
+    }
+
+    async fn add(&self, draft: TriggerDraft) -> Reply {
+        request(&self.gateway, Command::AddTrigger { draft }).await
+    }
+
+    async fn fire(&self, id: Id) -> Trigger {
+        match request(&self.gateway, Command::FireTrigger { id }).await {
+            Reply::Trigger(trigger) => *trigger,
+            other => panic!("not fired: {other:?}"),
+        }
+    }
+
+    /// The trigger once its latest firing has ended.
+    async fn ended(&self, id: Id) -> Trigger {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let Reply::Triggers(triggers) = request(
+                    &self.gateway,
+                    Command::Triggers {
+                        project: Some(self.project),
+                    },
+                )
+                .await
+                else {
+                    panic!("no triggers");
+                };
+                let trigger = triggers.into_iter().find(|t| t.id == id).unwrap();
+                if trigger
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.ended.is_some())
+                {
+                    return trigger;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(wait("the firing to end"))
+    }
+}
+
+fn hourly() -> TriggerSource {
+    TriggerSource::Clock {
+        schedule: Schedule::Every {
+            seconds: 3600,
+            anchor: None,
+        },
+    }
+}
+
+fn kind(reply: Reply) -> Option<ErrorKind> {
+    match reply {
+        Reply::Error(report) => Some(report.kind),
+        _ => None,
+    }
+}
+
+/// TRG-080 – TRG-082: the message runs in the agent's conversation like a
+/// typed one, names the trigger and the firing, and the firing records how
+/// the run ended.
+#[tokio::test]
+async fn a_message_trigger_runs_its_message_in_the_agents_conversation() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let text = nonce();
+    let Reply::Trigger(added) = desk.add(desk.draft(hourly(), &text)).await else {
+        panic!("trigger refused");
+    };
+    let fired = desk.fire(added.id).await;
+    let firing = fired.last.clone().unwrap();
+    assert_eq!(firing.outcome, FiringOutcome::Running);
+
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    assert!(body.contains(&text), "{body}");
+    assert!(body.contains(&added.id.to_string()), "{body}");
+    assert!(body.contains(&firing.id.to_string()), "{body}");
+    opened.respond(text_response(api, &nonce())).await;
+
+    let ended = desk.ended(added.id).await;
+    let last = ended.last.unwrap();
+    assert_eq!(last.id, firing.id);
+    assert_eq!(last.outcome, FiringOutcome::Complete);
+    assert_eq!(last.delivery, None);
+    let Reply::TriggerFirings(firings) =
+        request(&desk.gateway, Command::TriggerFirings { id: added.id }).await
+    else {
+        panic!("no firings");
+    };
+    assert_eq!(firings.len(), 1);
+    assert_eq!(firings[0].outcome, FiringOutcome::Complete);
+}
+
+/// TRG-081: a conversation already running refuses the firing with a
+/// conflict; nothing is queued.
+#[tokio::test]
+async fn a_busy_conversation_refuses_the_firing() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let Reply::Trigger(added) = desk.add(desk.draft(hourly(), &nonce())).await else {
+        panic!("trigger refused");
+    };
+    let typed = send(&desk.gateway, desk.conversation);
+    let held = next_request(&mut requests).await;
+    let fired = desk.fire(added.id).await;
+    let Some(FiringOutcome::Refused(report)) = fired.last.map(|last| last.outcome) else {
+        panic!("not refused");
+    };
+    assert_eq!(report.kind, ErrorKind::Conflict);
+    held.respond(text_response(api, &nonce())).await;
+    finished(typed).await;
+    // Nothing waited for the conversation to be free.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), requests.recv())
+            .await
+            .is_err()
+    );
+}
+
+/// TRG-080: the conversation must be one of the target agent's in the
+/// trigger's project, and a destination one the messengers can post to.
+#[tokio::test]
+async fn a_message_trigger_names_its_agents_conversation() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(gateway, model).await;
+    let Reply::Thread(plain) = request(
+        &desk.gateway,
+        Command::CreateThread {
+            title: nonce(),
+            mode: Mode::Chat,
+        },
+    )
+    .await
+    else {
+        panic!("no conversation");
+    };
+    let mut elsewhere = desk.draft(hourly(), &nonce());
+    let TriggerAction::SendMessage { conversation, .. } = &mut elsewhere.action else {
+        unreachable!()
+    };
+    *conversation = plain.id;
+    assert_eq!(
+        kind(desk.add(elsewhere).await),
+        Some(ErrorKind::InvalidRequest)
+    );
+    let mut nowhere = desk.draft(hourly(), &nonce());
+    let TriggerAction::SendMessage { deliver_to, .. } = &mut nowhere.action else {
+        unreachable!()
+    };
+    *deliver_to = Some(nonce());
+    assert_eq!(
+        kind(desk.add(nowhere).await),
+        Some(ErrorKind::InvalidRequest)
+    );
+    assert_eq!(
+        kind(desk.add(desk.draft(hourly(), " ")).await),
+        Some(ErrorKind::InvalidRequest)
+    );
+}
+
+/// TRG-040, TRG-082: a ticket change sends the agent the message with what
+/// changed under its heading.
+#[tokio::test]
+async fn a_ticket_change_sends_the_message_with_what_changed() {
+    let state = tempfile::tempdir().unwrap();
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(gateway, model).await;
+    let source = TriggerSource::TicketEvent {
+        on: [TicketChangeKind::Opened].into(),
+        filter: TicketFilter::default(),
+    };
+    let text = nonce();
+    let Reply::Trigger(added) = desk.add(desk.draft(source, &text)).await else {
+        panic!("trigger refused");
+    };
+    let draft = TicketDraft {
+        project: desk.project,
+        kind: TicketKind::Task,
+        title: nonce(),
+        brief: nonce(),
+        acceptance: vec![],
+        priority: TicketPriority::Normal,
+        owner: Party::User,
+        parent: None,
+        depends_on: BTreeSet::new(),
+        links: vec![],
+        backlog: false,
+    };
+    let Reply::Ticket(ticket) = request(&desk.gateway, Command::OpenTicket { draft }).await else {
+        panic!("no ticket");
+    };
+    assert!(desk.gateway.answer_ticket_changes().unwrap());
+    let opened = next_request(&mut requests).await;
+    let body = opened.body.to_string();
+    assert!(body.contains(&text), "{body}");
+    assert!(body.contains("From a ticket change"), "{body}");
+    assert!(body.contains(&ticket.ticket.key), "{body}");
+    opened.respond(text_response(api, &nonce())).await;
+    let ended = desk.ended(added.id).await;
+    assert_eq!(ended.last.unwrap().outcome, FiringOutcome::Complete);
+}
