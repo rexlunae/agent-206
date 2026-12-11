@@ -35,6 +35,42 @@ impl ToolPermission {
     }
 }
 
+/// Tools that were renamed, old name to new (RUN-054): a permission the
+/// user saved under an old name keeps applying under the new one.
+pub const RENAMED_TOOLS: [(&str, &str); 6] = [
+    ("subagent_spawn", "helper_spawn"),
+    ("subagent_send", "helper_send"),
+    ("subagent_list", "helper_list"),
+    ("subagent_status", "helper_status"),
+    ("subagent_wait", "helper_wait"),
+    ("subagent_cancel", "helper_cancel"),
+];
+
+/// Per-tool permissions read with every [renamed](RENAMED_TOOLS) tool under
+/// its new name. Where both names are saved, the new name's setting wins.
+pub fn renamed_tool_permissions<'de, D>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, ToolPermission>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let saved = std::collections::BTreeMap::<String, ToolPermission>::deserialize(deserializer)?;
+    let mut current = std::collections::BTreeMap::new();
+    let mut old = vec![];
+    for (name, permission) in saved {
+        match RENAMED_TOOLS.iter().find(|(from, _)| *from == name) {
+            Some((_, to)) => old.push((*to, permission)),
+            None => {
+                current.insert(name, permission);
+            }
+        }
+    }
+    for (name, permission) in old {
+        current.entry(name.to_owned()).or_insert(permission);
+    }
+    Ok(current)
+}
+
 /// How much tool work one run (one user message) may do before it stops.
 /// These are the user's limits on this conversation, not model facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,4 +287,31 @@ pub struct UnavailableTools {
     /// The host or server that failed, as it names itself.
     pub source: String,
     pub error: ErrorReport,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_permission_saved_under_a_renamed_tool_applies_under_its_new_name() {
+        #[derive(Deserialize)]
+        struct Saved {
+            #[serde(deserialize_with = "renamed_tool_permissions")]
+            tools: std::collections::BTreeMap<String, ToolPermission>,
+        }
+        let saved: Saved = toml::from_str(
+            "[tools]\nsubagent_spawn = \"allow\"\nsubagent_wait = \"allow\"\nhelper_wait = \"ask\"\nread_file = \"allow\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            saved.tools,
+            [
+                ("helper_spawn".to_owned(), ToolPermission::Allow),
+                ("helper_wait".to_owned(), ToolPermission::Ask),
+                ("read_file".to_owned(), ToolPermission::Allow),
+            ]
+            .into()
+        );
+    }
 }

@@ -927,7 +927,7 @@ pub struct Thread {
     #[serde(default)]
     pub error: Option<ErrorReport>,
     /// The user's per-tool permissions; a tool not listed is denied.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "tools::renamed_tool_permissions")]
     pub tool_permissions: BTreeMap<String, ToolPermission>,
     #[serde(default)]
     pub tool_budget: ToolBudget,

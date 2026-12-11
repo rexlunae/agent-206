@@ -112,7 +112,7 @@ impl ThreadTeam {
         match self.role {
             TeamRole::Coordinator => {
                 text.push_str(
-                    "You coordinate this team. Split the work into tasks and give each to a member with subagent_spawn, naming the member's profile; each member sees only the task you give it. Follow members with subagent_wait or subagent_status, and combine their results.\n\nMembers:\n",
+                    "You coordinate this team. Split the work into tasks and give each to a member with helper_spawn, naming the member's profile; each member sees only the task you give it. Follow members with helper_wait or helper_status, and combine their results.\n\nMembers:\n",
                 );
                 for member in &self.members {
                     text.push_str(&format!("- {}: {}", member.profile, member.name));
