@@ -82,9 +82,11 @@ fn change_kinds(entries: &[a206_core::tickets::TicketEntry], new: bool) -> Vec<T
 }
 
 /// Queue the changes `writes` make for ticket-event triggers, carrying
-/// `chain`. A ticket a chain opened keeps that chain, so every later change
-/// to it (its start, handoff or close, by whoever) carries it on and a
-/// loop through it still ends (TRG-041).
+/// `chain`. A ticket a chain of firings opened or commented on keeps the
+/// longest such chain, so a change the gateway or an agent makes to it
+/// later (its start, a run's outcome comment, a handoff, a close) carries
+/// the chain on and a loop through it still ends (TRG-041). The user's own
+/// change starts afresh.
 pub(super) fn queue_changes(
     tx: &Transaction<'_>,
     writes: &[super::tickets::TicketWrite],
@@ -92,7 +94,18 @@ pub(super) fn queue_changes(
 ) -> Result<()> {
     for write in writes {
         let id = write.ticket.id.to_string();
-        if write.new && !chain.is_empty() {
+        let kept: Vec<Id> = match tx
+            .query_row(
+                "SELECT chain FROM ticket_chains WHERE ticket=?1",
+                [&id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        {
+            Some(kept) => rmp_serde::from_slice(&kept)?,
+            None => vec![],
+        };
+        if chain.len() > kept.len() {
             tx.execute(
                 "INSERT OR REPLACE INTO ticket_chains(ticket, chain) VALUES(?1, ?2)",
                 params![id, rmp_serde::to_vec_named(chain)?],
@@ -105,20 +118,12 @@ pub(super) fn queue_changes(
         if changes.is_empty() {
             continue;
         }
-        let chain = if chain.is_empty() {
-            let kept: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT chain FROM ticket_chains WHERE ticket=?1",
-                    [&id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match kept {
-                Some(kept) => rmp_serde::from_slice(&kept)?,
-                None => vec![],
-            }
-        } else {
+        let chain = if !chain.is_empty() {
             chain.to_vec()
+        } else if by == Actor::User {
+            vec![]
+        } else {
+            kept
         };
         let queued = QueuedChange {
             ticket: write.ticket.clone(),

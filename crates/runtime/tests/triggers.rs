@@ -697,11 +697,11 @@ async fn ticket_event_triggers_cannot_loop() {
     }
 }
 
-/// TRG-041: a ticket a chain of firings opened keeps that chain, so a later
-/// change to it by anyone carries the chain on and a loop through ticket
-/// starts, handoffs or closes still ends.
+/// TRG-041: the user's own change to a ticket a chain of firings opened
+/// starts a new chain (the gateway's and agents' changes carry it on; see
+/// the ticket_work unit test).
 #[tokio::test]
-async fn a_triggered_tickets_later_changes_carry_its_chain() {
+async fn a_users_change_to_a_triggered_ticket_starts_a_new_chain() {
     use a206_core::triggers::{TicketChangeKind, TicketFilter};
     let setup = setup().await;
     let urgent = TicketFilter {
@@ -743,9 +743,8 @@ async fn a_triggered_tickets_later_changes_carry_its_chain() {
         panic!("no firings");
     };
     assert_eq!(firings.len(), 1);
-    // The user closed it, but the firing it caused still counts the one
-    // that opened it.
-    assert_eq!(firings[0].chain, [on_open.id]);
+    assert!(firings[0].chain.is_empty());
+    let _ = on_open;
 }
 
 /// TRG-040: a new ticket only opens; where it starts is no status move.

@@ -2484,4 +2484,113 @@ mod tests {
                 .is_err()
         );
     }
+
+    /// TRG-041: a ticket a chain of firings opened or commented on keeps
+    /// the longest such chain, so the gateway's or an agent's later change
+    /// to it carries the chain on (two coalescing triggers waking each
+    /// other's agents still stop); the user's own change starts afresh.
+    #[tokio::test]
+    async fn a_tickets_chain_grows_with_coalescing_and_ends_at_the_user() {
+        use a206_core::triggers::{
+            TicketChangeKind, TicketFilter, TicketTemplate, TriggerAction, TriggerDraft,
+            TriggerSource,
+        };
+        let (_state, _workspace, gateway, agent, id) = desk().await;
+        let project = stored(&gateway.lock().unwrap(), id).unwrap().ticket.project;
+        let trigger = |when: TicketPriority, makes: TicketPriority, coalesce: bool| TriggerDraft {
+            name: nonce(),
+            project,
+            agent: agent.clone(),
+            source: TriggerSource::TicketEvent {
+                on: [TicketChangeKind::Opened].into(),
+                filter: TicketFilter {
+                    priority: Some(when),
+                    ..TicketFilter::default()
+                },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: nonce(),
+                    brief: nonce(),
+                    acceptance: vec![],
+                    priority: makes,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce,
+            },
+        };
+        let add = |draft| async {
+            let Reply::Trigger(added) =
+                gateway.handle(Command::AddTrigger { draft }).await.unwrap()
+            else {
+                panic!("no trigger");
+            };
+            added
+        };
+        let a = add(trigger(TicketPriority::Urgent, TicketPriority::High, false)).await;
+        let b = add(trigger(TicketPriority::High, TicketPriority::Low, true)).await;
+        let open = |priority| {
+            let draft = TicketDraft {
+                project,
+                kind: TicketKind::Task,
+                title: nonce(),
+                brief: nonce(),
+                acceptance: vec![],
+                priority,
+                owner: Party::Agent(agent.clone()),
+                parent: None,
+                depends_on: BTreeSet::new(),
+                links: vec![],
+                backlog: false,
+            };
+            let gateway = &gateway;
+            async move {
+                let reply = gateway.handle(Command::OpenTicket { draft }).await.unwrap();
+                assert!(matches!(reply, Reply::Ticket(_)));
+            }
+        };
+        let settle = || {
+            for _ in 0..8 {
+                if !gateway.answer_ticket_changes().unwrap() {
+                    return;
+                }
+            }
+            panic!("triggers kept firing");
+        };
+        // The user's High ticket: `b` opens its Low ticket, chain [b].
+        open(TicketPriority::High).await;
+        settle();
+        let low = gateway
+            .lock()
+            .unwrap()
+            .trigger(b.id)
+            .unwrap()
+            .unwrap()
+            .opened
+            .unwrap();
+        // The user's Urgent ticket: `a` opens a High one, which `b` answers
+        // by commenting on its Low ticket with the chain [a, b].
+        open(TicketPriority::Urgent).await;
+        settle();
+        let comment = TicketChange::Comment(nonce());
+        let queued = |by: Changer| {
+            let gateway = &gateway;
+            let comment = comment.clone();
+            async move {
+                gateway
+                    .change_ticket_as(&by, low, None, vec![comment], None)
+                    .await
+                    .unwrap();
+                let queued = gateway.lock().unwrap().queued_ticket_changes(50).unwrap();
+                let (n, change, _) = queued.last().unwrap().clone();
+                gateway.lock().unwrap().forget_ticket_change(n).unwrap();
+                change.chain
+            }
+        };
+        // The gateway's own comment, as a run's outcome is recorded.
+        assert_eq!(queued(Changer::Trigger(Id::new_v4())).await, [a.id, b.id]);
+        assert_eq!(queued(Changer::User).await, Vec::<Id>::new());
+    }
 }
