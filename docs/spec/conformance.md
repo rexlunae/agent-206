@@ -206,7 +206,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-052 | Conforms | Depth 3, 8 concurrent, no further delegation unless configured |
 | RUN-053 | Partial | Any profile may be borrowed; not limited to routes |
 | RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`list` address only the caller's direct helpers; spawn, send and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
-| RUN-055 | Conforms | Helpers are not offered `ticket_create`, and the gateway refuses one from a helper (`TicketDesk::create`) |
+| RUN-055 | Conforms | Helpers are not offered `ticket_create`, and the gateway refuses one from a helper (`TicketDesk::create`), as it refuses a helper's `trigger_add` that would open tickets |
 | RUN-056 | Conforms | `helper_spawn` gives no capabilities or tools unless named; a named tool keeps the caller's setting, any other tool is denied unless the user sets it on the subagent (`Thread::named_tools`, `tools::decide`) |
 | RUN-057 | Partial | `helper_spawn` tells the model to request the least the task needs; the subagent tree shows each child's mode, model and profile, not its grant beside the parent's |
 | RUN-060 | Conforms | `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md` (`instructions::FILES`) |

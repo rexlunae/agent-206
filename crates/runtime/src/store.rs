@@ -185,6 +185,14 @@ impl Store {
         crate::provider::validate_presets(&store.state.settings.provider_presets)
             .map_err(StoreError::Presets)?;
         store.state.plugins = bundled_plugins(&store.state.plugins)?;
+        // Settings saved under a tool's old name apply under its new one
+        // (RUN-054); the next save stores them so.
+        for thread in &mut store.state.threads {
+            a206_core::tools::rename_tools(&mut thread.tool_permissions);
+        }
+        for staffing in &mut store.state.staffing {
+            a206_core::tools::rename_tools(&mut staffing.tool_permissions);
+        }
         // A fresh gateway has no owned child. Retire persisted managed connections
         // and reset runtime-only Joshua state without touching user-configured providers.
         store.state.reset_runtime_joshua();
@@ -890,6 +898,26 @@ mod tests {
         assert_eq!(restored.state.settings.providers, vec![user]);
         assert!(restored.state.managed_joshua_provider.is_none());
         assert_eq!(restored.state.settings.revision, 1);
+    }
+    #[test]
+    fn a_reopened_store_reads_a_renamed_tools_setting_under_its_new_name() {
+        use a206_core::{Mode, Thread, ToolPermission};
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Chat);
+        thread
+            .tool_permissions
+            .insert("subagent_spawn".into(), ToolPermission::Allow);
+        let id = thread.id;
+        store.state.threads.push(thread);
+        store.persist(None).unwrap();
+        drop(store);
+        let restored = Store::open(directory.path()).unwrap();
+        let permissions = &restored.thread(id).unwrap().tool_permissions;
+        assert_eq!(
+            permissions,
+            &[("helper_spawn".to_owned(), ToolPermission::Allow)].into()
+        );
     }
     #[test]
     fn restart_keeps_messages_steered_to_an_interrupted_run_after_it_and_lifts_its_pause() {

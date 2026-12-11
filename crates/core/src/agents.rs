@@ -300,7 +300,6 @@ pub struct Staffing {
     /// The grant on this project; within the agent's ceiling (AGT-011).
     pub capabilities: BTreeSet<Capability>,
     /// Per-tool settings on this project; an unset tool takes its default.
-    #[serde(deserialize_with = "crate::tools::renamed_tool_permissions")]
     pub tool_permissions: BTreeMap<String, ToolPermission>,
     /// Rounds, tool calls and tokens per run.
     pub budget: ToolBudget,

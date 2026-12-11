@@ -1921,7 +1921,98 @@ async fn a_helper_reports_to_its_agent_and_opens_no_tickets() {
         refused.contains("a helper cannot open tickets"),
         "{refused}"
     );
-    // Its agent can, and the helper is not offered the tool (RUN-055).
+    // Nor by a trigger later; a message to its agent is fine.
+    let triggers = desk.gateway.trigger_desk();
+    let hourly = || a206_core::triggers::TriggerSource::Clock {
+        schedule: a206_core::schedule::Schedule::Every {
+            seconds: 3600,
+            anchor: None,
+        },
+    };
+    let ticket_trigger = triggers
+        .add(
+            helper.id,
+            &agent,
+            nonce(),
+            hourly(),
+            a206_runtime::gateway::AgentAction::Ticket {
+                title: nonce(),
+                brief: String::new(),
+                priority: TicketPriority::Low,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        ticket_trigger.contains("a helper cannot open tickets"),
+        "{ticket_trigger}"
+    );
+    triggers
+        .add(
+            helper.id,
+            &agent,
+            nonce(),
+            hourly(),
+            a206_runtime::gateway::AgentAction::Message(nonce()),
+        )
+        .unwrap();
+    // It still reads its project's tickets.
+    tickets_desk
+        .list(helper.id, &agent, Default::default())
+        .unwrap();
+    // A permission set under a tool's old name is set under its new one.
+    let set = request(
+        &desk.gateway,
+        Command::SetToolPermission {
+            thread: helper.id,
+            tool: "subagent_spawn".into(),
+            permission: Some(ToolPermission::Ask),
+        },
+    )
+    .await;
+    assert_eq!(set, Reply::Ok);
+    let stored = desk
+        .gateway
+        .snapshot()
+        .unwrap()
+        .threads
+        .into_iter()
+        .find(|t| t.id == helper.id)
+        .unwrap()
+        .tool_permissions;
+    assert_eq!(stored.get("helper_spawn"), Some(&ToolPermission::Ask));
+    assert!(!stored.contains_key("subagent_spawn"), "{stored:?}");
+    // So is one on staffing: a client from before the rename means its old
+    // name, whatever new name it passed back unread.
+    let staffed = || {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .staffing
+            .into_iter()
+            .find(|s| s.agent == agent)
+            .unwrap()
+    };
+    let before = staffed();
+    let mut sent = before.clone();
+    sent.tool_permissions
+        .insert("helper_spawn".into(), ToolPermission::Allow);
+    sent.tool_permissions
+        .insert("subagent_spawn".into(), ToolPermission::Deny);
+    let set = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing: sent,
+            expected: Some(before),
+        },
+    )
+    .await;
+    assert_eq!(set, Reply::Ok);
+    let after = staffed().tool_permissions;
+    assert_eq!(after.get("helper_spawn"), Some(&ToolPermission::Deny));
+    assert!(!after.contains_key("subagent_spawn"), "{after:?}");
+    // Its agent can open tickets, and the helper is not offered the tool
+    // (RUN-055).
     tickets_desk
         .create(conversation, &agent, None, draft())
         .unwrap();

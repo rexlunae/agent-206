@@ -1699,6 +1699,13 @@ impl TriggerDesk {
         action: AgentAction,
     ) -> Result<Trigger> {
         let (project, holder) = self.caller(conversation, agent)?;
+        // A helper opens no tickets, now or by a trigger later (RUN-055).
+        check(
+            holder == conversation || !matches!(action, AgentAction::Ticket { .. }),
+            GatewayError::Denied(
+                "a helper cannot open tickets; tell the agent that started it what needs an owner",
+            ),
+        )?;
         let action = match action {
             AgentAction::Message(text) => TriggerAction::SendMessage {
                 conversation: holder,

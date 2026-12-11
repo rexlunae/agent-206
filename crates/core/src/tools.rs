@@ -46,29 +46,36 @@ pub const RENAMED_TOOLS: [(&str, &str); 6] = [
     ("subagent_cancel", "helper_cancel"),
 ];
 
-/// Per-tool permissions read with every [renamed](RENAMED_TOOLS) tool under
-/// its new name. Where both names are saved, the new name's setting wins.
-pub fn renamed_tool_permissions<'de, D>(
-    deserializer: D,
-) -> Result<std::collections::BTreeMap<String, ToolPermission>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let saved = std::collections::BTreeMap::<String, ToolPermission>::deserialize(deserializer)?;
-    let mut current = std::collections::BTreeMap::new();
-    let mut old = vec![];
-    for (name, permission) in saved {
-        match RENAMED_TOOLS.iter().find(|(from, _)| *from == name) {
-            Some((_, to)) => old.push((*to, permission)),
-            None => {
-                current.insert(name, permission);
-            }
+/// The tool's current name: the new name of a [renamed](RENAMED_TOOLS)
+/// tool, else `name` itself.
+pub fn current_tool_name(name: &str) -> &str {
+    RENAMED_TOOLS
+        .iter()
+        .find(|(from, _)| *from == name)
+        .map_or(name, |(_, to)| to)
+}
+
+/// Move each [renamed](RENAMED_TOOLS) tool's setting to its new name. Where
+/// both names are saved, the new name's setting wins. The gateway applies
+/// this to what it stores, never to what travels between it and clients,
+/// so a record sent back as `expected` stays as the gateway sent it.
+pub fn rename_tools(permissions: &mut std::collections::BTreeMap<String, ToolPermission>) {
+    for (from, to) in RENAMED_TOOLS {
+        if let Some(permission) = permissions.remove(from) {
+            permissions.entry(to.to_owned()).or_insert(permission);
         }
     }
-    for (name, permission) in old {
-        current.entry(name.to_owned()).or_insert(permission);
+}
+
+/// [`rename_tools`] for settings a client sends: only a client from before
+/// the rename names a tool by its old name, and means it, so the old name's
+/// setting wins over a new one it passed back unread.
+pub fn rename_sent_tools(permissions: &mut std::collections::BTreeMap<String, ToolPermission>) {
+    for (from, to) in RENAMED_TOOLS {
+        if let Some(permission) = permissions.remove(from) {
+            permissions.insert(to.to_owned(), permission);
+        }
     }
-    Ok(current)
 }
 
 /// How much tool work one run (one user message) may do before it stops.
@@ -295,17 +302,16 @@ mod tests {
 
     #[test]
     fn a_permission_saved_under_a_renamed_tool_applies_under_its_new_name() {
-        #[derive(Deserialize)]
-        struct Saved {
-            #[serde(deserialize_with = "renamed_tool_permissions")]
-            tools: std::collections::BTreeMap<String, ToolPermission>,
-        }
-        let saved: Saved = toml::from_str(
-            "[tools]\nsubagent_spawn = \"allow\"\nsubagent_wait = \"allow\"\nhelper_wait = \"ask\"\nread_file = \"allow\"\n",
-        )
-        .unwrap();
+        let mut saved: std::collections::BTreeMap<String, ToolPermission> = [
+            ("subagent_spawn".to_owned(), ToolPermission::Allow),
+            ("subagent_wait".to_owned(), ToolPermission::Allow),
+            ("helper_wait".to_owned(), ToolPermission::Ask),
+            ("read_file".to_owned(), ToolPermission::Allow),
+        ]
+        .into();
+        rename_tools(&mut saved);
         assert_eq!(
-            saved.tools,
+            saved,
             [
                 ("helper_spawn".to_owned(), ToolPermission::Allow),
                 ("helper_wait".to_owned(), ToolPermission::Ask),
@@ -313,5 +319,17 @@ mod tests {
             ]
             .into()
         );
+        let mut sent: std::collections::BTreeMap<String, ToolPermission> = [
+            ("subagent_spawn".to_owned(), ToolPermission::Deny),
+            ("helper_spawn".to_owned(), ToolPermission::Allow),
+        ]
+        .into();
+        rename_sent_tools(&mut sent);
+        assert_eq!(
+            sent,
+            [("helper_spawn".to_owned(), ToolPermission::Deny)].into()
+        );
+        assert_eq!(current_tool_name("subagent_cancel"), "helper_cancel");
+        assert_eq!(current_tool_name("read_file"), "read_file");
     }
 }

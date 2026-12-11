@@ -3235,12 +3235,16 @@ impl Gateway {
                 permission,
             } => self.set_tool_permission(
                 thread,
-                tool,
+                // A tool named by its old name is set under its new one, so
+                // the setting takes effect (RUN-054).
+                a206_core::tools::current_tool_name(&tool).to_owned(),
                 Some(permission.unwrap_or(ToolPermission::Deny)),
             ),
-            Command::ResetToolPermission { thread, tool } => {
-                self.set_tool_permission(thread, tool, None)
-            }
+            Command::ResetToolPermission { thread, tool } => self.set_tool_permission(
+                thread,
+                a206_core::tools::current_tool_name(&tool).to_owned(),
+                None,
+            ),
             Command::SetToolBudget { thread, budget } => self.set_tool_budget(thread, budget, None),
             Command::UpdateToolBudget {
                 thread,

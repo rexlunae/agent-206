@@ -219,14 +219,7 @@ impl TicketDesk {
         let project = {
             let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
             let store = self.base.lock()?;
-            let (project, holder) = caller(&store, &agents, agent, conversation)?;
-            check(
-                holder == conversation,
-                GatewayError::Denied(
-                    "a helper cannot open tickets; tell the agent that started it what needs an owner",
-                ),
-            )?;
-            project
+            caller_project(&store, &agents, agent, conversation)?
         };
         let parent = query
             .parent
