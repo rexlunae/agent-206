@@ -49,6 +49,20 @@ const MAX_LINK: usize = 2048;
 /// Queued ticket changes looked at in one pass.
 const CHANGES_PER_PASS: u32 = 64;
 
+/// A send-message firing's claim on its conversation, from when it fires
+/// until its run's reply is back.
+#[derive(Debug, Clone)]
+pub(super) struct RunClaim {
+    firing: Id,
+    /// The ticket-event firings behind it, ending with its own; empty for
+    /// a clock firing.
+    pub(super) chain: Vec<Id>,
+    /// The conversation's message count when it was claimed: once the
+    /// conversation is idle with more, the claimed run has ended, though
+    /// its reply may not be back yet.
+    messages: usize,
+}
+
 /// A send-message firing's run, sent in the background.
 struct Sending {
     trigger: Id,
@@ -400,23 +414,28 @@ impl Gateway {
                                 GatewayError::Conflict(
                                     "the trigger's conversation is already running",
                                 ),
-                            )
+                            )?;
+                            Ok(thread.messages.len())
                         });
-                let ready = ready.and(work.ok_or(GatewayError::Draining));
+                let ready =
+                    ready.and_then(|messages| Ok((messages, work.ok_or(GatewayError::Draining)?)));
                 // Claimed with the chain under the store lock, before the
                 // send is spawned: of two firings for one idle conversation
                 // only the first goes on, and the chain stays its run's
-                // until that run ends (TRG-041, TRG-081).
-                let ready = ready.and_then(|work| {
-                    let mut chains = self
+                // until that run ends (TRG-041, TRG-081). A claim whose run
+                // has ended while its reply is still on its way back gives
+                // way: the conversation is idle again.
+                let ready = ready.and_then(|(messages, work)| {
+                    let mut claims = self
                         .run_chains
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    check(
-                        !chains.contains_key(&conversation),
-                        GatewayError::Conflict("the trigger's conversation is already running"),
-                    )?;
-                    chains.insert(conversation, chain.clone());
+                    let claim = RunClaim {
+                        firing: firing.id,
+                        chain: chain.clone(),
+                        messages,
+                    };
+                    claim_conversation(&mut claims, conversation, claim)?;
                     Ok(work)
                 });
                 let work = match ready {
@@ -439,7 +458,7 @@ impl Gateway {
                     answers,
                 };
                 if let Err(error) = store.persist_triggers(&fired, &[trigger.project], &[], &[]) {
-                    self.release_conversation(conversation);
+                    self.release_conversation(conversation, firing.id);
                     return Err(error.into());
                 }
                 drop(store);
@@ -538,14 +557,15 @@ impl Gateway {
 }
 
 impl Gateway {
-    /// Free `conversation` for the next send-message firing, ending the
-    /// chain its triggered run's ticket changes carried. The map changes one
-    /// whole entry at a time, so a poisoned lock is used as is.
-    fn release_conversation(&self, conversation: Id) {
-        self.run_chains
+    /// End `firing`'s claim on `conversation`, and with it the chain its
+    /// run's ticket changes carried; a later firing's claim stays. The map
+    /// changes one whole entry at a time, so a poisoned lock is used as is.
+    fn release_conversation(&self, conversation: Id, firing: Id) {
+        let mut claims = self
+            .run_chains
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&conversation);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        release_claim(&mut claims, conversation, firing);
     }
 
     /// Send a send-message firing's `message` into `conversation` as if the
@@ -579,7 +599,7 @@ impl Gateway {
                 &work,
             )
             .await;
-        self.release_conversation(conversation);
+        self.release_conversation(conversation, firing);
         let (outcome, reply) = match reply.body {
             Reply::Thread(thread) => (
                 ran(&thread),
@@ -1023,4 +1043,65 @@ fn page_of(all: Vec<Trigger>, after: Option<TriggerCursor>, budget: usize) -> Tr
     }
     let next = rest.peek().and(triggers.last()).map(cursor);
     TriggerPage { triggers, next }
+}
+
+type Claims = std::collections::HashMap<Id, RunClaim>;
+
+/// Claim `conversation` for `claim`'s firing, unless another firing holds
+/// it and that firing's run has not ended: the conversation has no more
+/// messages than when that claim was made.
+fn claim_conversation(claims: &mut Claims, conversation: Id, claim: RunClaim) -> Result<()> {
+    check(
+        claims
+            .get(&conversation)
+            .is_none_or(|held| claim.messages > held.messages),
+        GatewayError::Conflict("the trigger's conversation is already running"),
+    )?;
+    claims.insert(conversation, claim);
+    Ok(())
+}
+
+/// End `firing`'s claim on `conversation`; another firing's stays.
+fn release_claim(claims: &mut Claims, conversation: Id, firing: Id) {
+    if claims
+        .get(&conversation)
+        .is_some_and(|claim| claim.firing == firing)
+    {
+        claims.remove(&conversation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(messages: usize) -> RunClaim {
+        RunClaim {
+            firing: Id::new_v4(),
+            chain: vec![Id::new_v4()],
+            messages,
+        }
+    }
+
+    /// TRG-081: a claim holds the conversation until its run has added to
+    /// it; then the next firing takes it over, and the first firing's late
+    /// release leaves the new claim and its chain alone (TRG-041).
+    #[test]
+    fn a_claim_gives_way_once_its_run_has_ended() {
+        let mut claims = Claims::new();
+        let conversation = Id::new_v4();
+        let first = claim(3);
+        claim_conversation(&mut claims, conversation, first.clone()).unwrap();
+        // Not run yet: the conversation has no more messages.
+        assert!(claim_conversation(&mut claims, conversation, claim(3)).is_err());
+        assert_eq!(claims[&conversation].firing, first.firing);
+        // Its run ended (idle, with its messages added); its reply is not back.
+        let next = claim(5);
+        claim_conversation(&mut claims, conversation, next.clone()).unwrap();
+        release_claim(&mut claims, conversation, first.firing);
+        assert_eq!(claims[&conversation].firing, next.firing);
+        assert_eq!(claims[&conversation].chain, next.chain);
+        release_claim(&mut claims, conversation, next.firing);
+        assert!(claims.is_empty());
+    }
 }

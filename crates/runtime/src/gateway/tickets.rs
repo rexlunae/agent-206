@@ -226,8 +226,8 @@ impl Gateway {
         // against a malformed parent loop.
         for _ in 0..64 {
             let id = at?;
-            if let Some(chain) = chains.get(&id) {
-                return Some(chain.clone());
+            if let Some(claim) = chains.get(&id) {
+                return Some(claim.chain.clone());
             }
             at = store.thread(id).ok().and_then(|thread| thread.parent);
         }
