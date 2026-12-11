@@ -293,11 +293,16 @@ async fn wait_for(client: &Client, id: Uuid, firing: Uuid) -> Result<Firing> {
     }
 }
 
-/// Firing `id` of `firings` once it has ended; `Some(None)` while it
-/// runs; `None` once it is gone.
+/// Whether `firing` is still running, or still posting its reply.
+fn pending(firing: &Firing) -> bool {
+    firing.outcome == FiringOutcome::Running || firing.delivery == Some(Delivery::Posting)
+}
+
+/// Firing `id` of `firings` once it has ended and its reply is posted or
+/// not; `Some(None)` while it is pending; `None` once it is gone.
 fn ended(firings: Vec<Firing>, id: Uuid) -> Option<Option<Firing>> {
     let firing = firings.into_iter().find(|firing| firing.id == id)?;
-    Some((firing.outcome != FiringOutcome::Running).then_some(firing))
+    Some((!pending(&firing)).then_some(firing))
 }
 
 fn print(value: &impl Serialize) -> Result<()> {
@@ -379,7 +384,7 @@ pub async fn run(client: &Client, action: TriggerCommand) -> Result<()> {
                 // the command waits for the firing it started, then prints
                 // that firing as it ended.
                 match trigger.last.clone() {
-                    Some(firing) if firing.outcome == FiringOutcome::Running => {
+                    Some(firing) if pending(&firing) => {
                         print(&*trigger)?;
                         #[derive(Serialize)]
                         struct Ended {
@@ -578,6 +583,20 @@ mod tests {
         assert_eq!(done, Some(refused));
         assert!(failure(&done.unwrap()).is_err());
         assert_eq!(ended(vec![], running.id), None);
+        // A run that completed is still waited for while its reply posts;
+        // a post that then failed fails the command.
+        let posting = Firing {
+            outcome: FiringOutcome::Complete,
+            delivery: Some(Delivery::Posting),
+            ..running.clone()
+        };
+        assert_eq!(ended(vec![posting.clone()], running.id), Some(None));
+        let unposted = Firing {
+            delivery: Some(Delivery::Failed(report())),
+            ..posting
+        };
+        let done = ended(vec![unposted], running.id).flatten().unwrap();
+        assert!(failure(&done).is_err());
     }
 
     #[test]
