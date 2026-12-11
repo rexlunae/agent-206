@@ -18,6 +18,20 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ticket_chains(ticket TEXT PRIMARY KEY, chain BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS ticket_changes_fired(n INTEGER NOT NULL, trigger TEXT NOT NULL, PRIMARY KEY(n, trigger));";
 
+/// Bring a database made before triggers kept a cutoff up to date: the
+/// column starts at 0, so such a trigger answers every change still queued.
+pub(super) fn migrate(db: &rusqlite::Connection) -> Result<()> {
+    let has_after: bool = db.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('triggers') WHERE name='after'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_after {
+        db.execute_batch("ALTER TABLE triggers ADD COLUMN after INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    Ok(())
+}
+
 /// A ticket change waiting for ticket-event triggers to look at it
 /// (TRG-040), queued in the transaction that made it.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

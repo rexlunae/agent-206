@@ -132,6 +132,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
         db.execute_batch(tickets::SCHEMA)?;
         db.execute_batch(triggers::SCHEMA)?;
+        triggers::migrate(&db)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -638,6 +639,62 @@ fn record_run(tx: &rusqlite::Transaction<'_>, state: &Snapshot, job: Id) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_trigger_table_made_before_cutoffs_is_brought_up_to_date() {
+        use a206_core::{
+            schedule::Schedule,
+            tickets::{TicketKind, TicketPriority},
+            triggers::{TicketTemplate, Trigger, TriggerAction, TriggerSource},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let old = Connection::open(directory.path().join("state.sqlite3")).unwrap();
+        old.execute_batch(
+            "CREATE TABLE triggers(id TEXT PRIMARY KEY, project TEXT NOT NULL, payload BLOB NOT NULL);",
+        )
+        .unwrap();
+        drop(old);
+        let mut store = Store::open(directory.path()).unwrap();
+        let trigger = Trigger {
+            id: Id::new_v4(),
+            name: "n".into(),
+            project: Id::new_v4(),
+            agent: "a".into(),
+            source: TriggerSource::Clock {
+                schedule: Schedule::At { at: 2 },
+            },
+            action: TriggerAction::OpenTicket {
+                template: TicketTemplate {
+                    kind: TicketKind::Task,
+                    title: "t".into(),
+                    brief: String::new(),
+                    acceptance: vec![],
+                    priority: TicketPriority::Normal,
+                    parent: None,
+                    links: vec![],
+                },
+                coalesce: true,
+            },
+            enabled: true,
+            author: Default::default(),
+            created: 1,
+            next: Some(2),
+            last: None,
+            opened: None,
+            revision: 1,
+        };
+        let fired = Fired {
+            writes: vec![TriggerWrite::Save(Box::new(trigger.clone()))],
+            ..Fired::default()
+        };
+        store
+            .persist_triggers(&fired, &[trigger.project], &[], &[])
+            .unwrap();
+        assert_eq!(store.trigger(trigger.id).unwrap(), Some(trigger.clone()));
+        assert_eq!(store.trigger_cutoff(trigger.id).unwrap(), 0);
+        drop(store);
+        // Opening it again changes nothing.
+        Store::open(directory.path()).unwrap();
+    }
     #[test]
     fn a_closed_store_is_free_while_a_starting_child_holds_a_copy_of_its_lock() {
         let directory = tempfile::tempdir().unwrap();
