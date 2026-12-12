@@ -639,15 +639,8 @@ pub(super) fn agent_thread(
         !definition.definition.disabled,
         GatewayError::Denied("this agent is disabled"),
     )?;
-    // Operate and Manage have no mode yet; conversations still run by
-    // mode until functions replace modes (AGT-080).
-    let mode = definition
-        .definition
-        .function
-        .mode()
-        .ok_or(GatewayError::Invalid(
-            "conversations with Operate and Manage agents are not available yet",
-        ))?;
+    // The conversation runs in its agent's function (AGT-010).
+    let mode = definition.definition.function.mode();
     // The models the definition names, each listed by exactly one fresh
     // catalog; one that is not is refused rather than replaced.
     let model = definition

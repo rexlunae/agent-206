@@ -250,11 +250,7 @@ impl Gateway {
         // and the Active count are of the same moment.
         let found = crate::agents::find(&agents, agent)?;
         let (definition, digest) = (found.definition, found.digest);
-        // Operate and Manage agents have no conversations yet (AGT-080); a
-        // goal is carried by its children, never by a run (TKT-014).
-        if definition.function.mode().is_none() {
-            return Ok(None);
-        }
+        // A goal is carried by its children, never by a run (TKT-014).
         let StoredTicket { ticket, number } = stored(&store, id)?;
         let party = Party::Agent(agent.to_owned());
         let active = store
@@ -378,9 +374,6 @@ impl Gateway {
         }
         let found = crate::agents::find(&agents, agent)?;
         let (definition, digest) = (found.definition, found.digest);
-        if definition.function.mode().is_none() {
-            return Ok(None);
-        }
         let StoredTicket { ticket, number } = stored(&store, id)?;
         let party = Party::Agent(agent.to_owned());
         if ticket.status != TicketStatus::Review

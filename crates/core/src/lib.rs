@@ -152,8 +152,16 @@ pub enum Mode {
     Code,
     Review,
     Research,
+    /// Business work outside code (D-10); only an agent's conversation runs
+    /// in it.
+    Operate,
+    /// Following work through a team (AGT-010); only an agent's
+    /// conversation runs in it.
+    Manage,
 }
 impl Mode {
+    /// The modes a conversation without an agent may choose. Operate and
+    /// Manage are agent functions only ([`Self::agent_only`]).
     pub const ALL: [Self; 5] = [
         Self::Chat,
         Self::Plan,
@@ -168,7 +176,14 @@ impl Mode {
             Self::Code => "Code",
             Self::Review => "Review",
             Self::Research => "Research",
+            Self::Operate => "Operate",
+            Self::Manage => "Manage",
         }
+    }
+    /// Whether only an agent's conversation (or a helper under one) may run
+    /// in this mode: it is an agent function no plain conversation chooses.
+    pub fn agent_only(self) -> bool {
+        matches!(self, Self::Operate | Self::Manage)
     }
     pub fn ceiling(self) -> BTreeSet<Capability> {
         use Capability::*;
@@ -186,6 +201,23 @@ impl Mode {
             ],
             Self::Review => &[ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests],
             Self::Research => &[ReadHarness, ReadWorkspace, Network, Download, Browser],
+            Self::Operate => &[
+                ReadHarness,
+                ReadWorkspace,
+                WriteWorkspace,
+                Network,
+                Download,
+                Browser,
+                UseSecret,
+                SpawnAgent,
+            ],
+            Self::Manage => &[
+                ReadHarness,
+                ReadWorkspace,
+                GitRead,
+                SpawnAgent,
+                ManageCredentials,
+            ],
         };
         grants.iter().copied().collect()
     }
@@ -209,6 +241,8 @@ impl Mode {
             ],
             Self::Review => &[ReadHarness, ReadWorkspace, GitRead],
             Self::Research => &[ReadHarness, ReadWorkspace, Network],
+            // An agent's conversation takes its grant from its staffing.
+            Self::Operate | Self::Manage => &[ReadHarness],
         };
         grants.iter().copied().collect()
     }
@@ -228,6 +262,12 @@ impl Mode {
             }
             Self::Research => {
                 "Research the assigned question, cite primary sources, and distinguish evidence from inference."
+            }
+            Self::Operate => {
+                "Carry out the assigned business work with the documents, services and credentials you are given. Ask before anything that cannot be undone."
+            }
+            Self::Manage => {
+                "Follow the assigned work through your team: split it into tickets, hand them to the agents you route to, review what comes back and report progress."
             }
         }
     }

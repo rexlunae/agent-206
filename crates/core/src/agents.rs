@@ -66,51 +66,25 @@ impl Function {
         Self::Manage,
     ];
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Operate => "Operate",
-            Self::Manage => "Manage",
-            function => function.mode().map_or("", Mode::label),
-        }
+        self.mode().label()
     }
-    /// The mode a function shares its name, prompt and ceiling with; `None`
-    /// for the functions modes do not have.
-    pub fn mode(self) -> Option<Mode> {
+    /// The mode a function's conversations run in: it shares the function's
+    /// name, prompt and ceiling.
+    pub fn mode(self) -> Mode {
         match self {
-            Self::Chat => Some(Mode::Chat),
-            Self::Plan => Some(Mode::Plan),
-            Self::Code => Some(Mode::Code),
-            Self::Review => Some(Mode::Review),
-            Self::Research => Some(Mode::Research),
-            Self::Operate | Self::Manage => None,
+            Self::Chat => Mode::Chat,
+            Self::Plan => Mode::Plan,
+            Self::Code => Mode::Code,
+            Self::Review => Mode::Review,
+            Self::Research => Mode::Research,
+            Self::Operate => Mode::Operate,
+            Self::Manage => Mode::Manage,
         }
     }
     /// The most an agent of this function may ever hold (AGT-010), fixed by
     /// the application.
     pub fn ceiling(self) -> BTreeSet<Capability> {
-        use Capability::*;
-        let grants: &[Capability] = match self {
-            Self::Operate => &[
-                ReadHarness,
-                ReadWorkspace,
-                WriteWorkspace,
-                Network,
-                Download,
-                Browser,
-                UseSecret,
-                SpawnAgent,
-            ],
-            Self::Manage => &[
-                ReadHarness,
-                ReadWorkspace,
-                GitRead,
-                SpawnAgent,
-                ManageCredentials,
-            ],
-            function => {
-                return function.mode().map(Mode::ceiling).unwrap_or_default();
-            }
-        };
-        grants.iter().copied().collect()
+        self.mode().ceiling()
     }
 }
 
@@ -318,10 +292,14 @@ mod tests {
     #[test]
     fn functions_keep_their_modes_ceilings_and_add_operate_and_manage() {
         for function in Function::ALL {
-            if let Some(mode) = function.mode() {
-                assert_eq!(function.ceiling(), mode.ceiling());
-                assert_eq!(function.label(), mode.label());
-            }
+            let mode = function.mode();
+            assert_eq!(function.ceiling(), mode.ceiling());
+            assert_eq!(function.label(), mode.label());
+            // Only Operate and Manage are agent-only.
+            assert_eq!(
+                mode.agent_only(),
+                matches!(function, Function::Operate | Function::Manage)
+            );
         }
         // Operate runs no commands and has no git; Manage edits nothing.
         let operate = Function::Operate.ceiling();

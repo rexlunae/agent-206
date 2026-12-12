@@ -155,7 +155,7 @@ pub fn process(mode: Mode, adoption: Adoption) -> Option<String> {
         Mode::Code => &texts.code,
         Mode::Plan => &texts.plan,
         Mode::Review => &texts.review,
-        Mode::Chat | Mode::Research => return None,
+        Mode::Chat | Mode::Research | Mode::Operate | Mode::Manage => return None,
     };
     let mut section = format!("\n\n# Development process\n\n{}", text.trim());
     if adoption == Adoption::Literate {

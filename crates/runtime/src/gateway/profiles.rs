@@ -136,13 +136,7 @@ impl Gateway {
                 crate::agents::find(&agents, &other)?
             }
         };
-        let mode = works_as
-            .definition
-            .function
-            .mode()
-            .ok_or(GatewayError::Invalid(
-                "helpers working as Operate and Manage agents are not available yet",
-            ))?;
+        let mode = works_as.definition.function.mode();
         let mut thread = Thread::new(title, mode);
         thread.project = parent_thread.project;
         thread.parent = Some(parent);
