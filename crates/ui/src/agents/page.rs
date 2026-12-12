@@ -99,6 +99,10 @@ fn AgentPage(id: String) -> Element {
             }
         },
         PageColumn {
+            Breadcrumb { label: name!("Agent navigation"),
+                Crumb { href: Route::Prompts {}.to_string(), "Agents" }
+                Crumb { "{definition.name}" }
+            }
             PageLead { "{definition.role}" }
             if let Some(report) = failure() {
                 ErrorNotice { report, title: "Not changed".to_string(), dismiss: move |()| failure.set(None) }

@@ -140,8 +140,13 @@ fn AgentRow(agent: AgentSummary, projects: usize) -> Element {
     rsx! { ListItem {
         leading: rsx! { AgentAvatar { name: agent.name.clone(), avatar: agent.avatar.clone() } },
         headline: rsx! { "{agent.name}" },
-        supporting: rsx! { "{agent.function.label()} · {staffed}" },
-        trailing: rsx! { if agent.disabled { Badge { tone: BadgeTone::Warning, "Disabled" } } },
+        supporting: rsx! { "{purpose(agent.function)} · {staffed}" },
+        trailing: rsx! {
+            Cluster { gap: ClusterGap::S1,
+                Badge { tone: BadgeTone::Accent, "{agent.function.label()}" }
+                if agent.disabled { Badge { tone: BadgeTone::Warning, "Disabled" } }
+            }
+        },
         action: ListAction::Link(Route::Agent { id: agent.id.clone() }.to_string()),
     } }
 }

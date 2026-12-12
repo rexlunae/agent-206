@@ -181,8 +181,23 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
     let snapshot = state.data.read();
     let catalog = snapshot.catalog(provider_id).cloned();
     let has_models = catalog.as_ref().is_some_and(|c| !c.models.is_empty());
+    let default_model = snapshot
+        .settings
+        .default_model
+        .as_ref()
+        .filter(|key| key.provider == provider_id)
+        .map(|key| key.model.clone());
     rsx! { Card {
-        CardHeader { CardHeading { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } } }
+        CardHeader {
+            CardHeading { CardTitle { "{provider.label}" } CardSubtitle { "{provider.base_url}" } }
+            Cluster { gap: ClusterGap::S1,
+                if default_model.is_some() {
+                    Badge { tone: BadgeTone::Accent, "Default" }
+                }
+                Badge { "{provider.api.label()}" }
+                if provider.credential.is_some() { Badge { tone: BadgeTone::Success, "Vault broker" } }
+            }
+        }
         CardBody {
             if editing() == Some(provider_id) {
                 div {
@@ -195,11 +210,10 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
                     crate::connections::ConnectionEditor { key: "{provider_id}:{state.gateway_generation}", initial: snapshot.settings.clone(), provider: provider_id, onclose: move |_| editing.set(None) }
                 }
             }
-            Cluster { Badge { "{provider.api.label()}" } if provider.credential.is_some() { Badge { "Vault broker required" } } }
             if let Some(catalog) = catalog {
-                CatalogDetails { catalog }
+                CatalogDetails { catalog, default_model }
             } else {
-                Text { tone: TextTone::Muted, "No catalog fetched yet." }
+                Text { tone: TextTone::Muted, "No catalog fetched yet. Refresh models to discover available models." }
             }
         }
         CardFooter {
@@ -220,21 +234,103 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
     } }
 }
 
+fn format_span(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3_600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    }
+}
+
+fn format_freshness(fetched_at: u64, expires_at: u64, now: u64) -> String {
+    let refreshed = if now >= fetched_at {
+        format!("{} ago", format_span(now - fetched_at))
+    } else {
+        "just now".to_owned()
+    };
+    if expires_at == u64::MAX {
+        format!("Refreshed {refreshed}")
+    } else if now >= expires_at {
+        format!("Expired {} ago", format_span(now - expires_at))
+    } else {
+        format!(
+            "Refreshed {refreshed} · expires in {}",
+            format_span(expires_at - now)
+        )
+    }
+}
+
+fn format_price_per_million(cost: Option<f64>) -> String {
+    match cost {
+        Some(v) => format!("{:.2} / 1M", v * 1_000_000.0),
+        None => "not reported".to_owned(),
+    }
+}
+
 /// What a provider's API reported: its models, their limits and prices,
 /// and the account balance.
 #[component]
-fn CatalogDetails(catalog: Catalog) -> Element {
-    let per_token = |cost: Option<f64>| {
-        cost.map(|v| format!("{v} / token"))
-            .unwrap_or_else(|| "not reported".into())
-    };
-    rsx! {
-        Text { tone: TextTone::Muted, "Refreshed {catalog.fetched_at} · expires {catalog.expires_at} · account balance: {catalog.balance.map(|v| v.to_string()).unwrap_or_else(|| \"not reported by this API\".into())}" }
+fn CatalogDetails(catalog: Catalog, default_model: Option<String>) -> Element {
+    let now = crate::catalogs::now();
+    let freshness = format_freshness(catalog.fetched_at, catalog.expires_at, now);
+    let balance = catalog
+        .balance
+        .map(|v| {
+            format!(
+                "{v:.2} {}",
+                catalog.balance_currency.as_deref().unwrap_or("units")
+            )
+        })
+        .or_else(|| catalog.token_balance.map(|v| format!("{v} tokens")))
+        .unwrap_or_else(|| "Not reported by API".to_owned());
+    rsx! { Stack { gap: StackGap::S2,
+        DescriptionList { divided: true,
+            DescriptionItem { term: rsx! { "Catalog" }, "{freshness}" }
+            if let Some(model) = &default_model {
+                DescriptionItem { term: rsx! { "Default model" }, code { "{model}" } }
+            }
+            DescriptionItem { term: rsx! { "Account balance" }, "{balance}" }
+        }
         Disclosure { summary: rsx! { "{catalog.models.len()} models" },
-            for model in &catalog.models {
-                Cluster { justify: ClusterJustify::Between, span { "{model.name}" } Text { tag: HtmlTag::Span, tone: TextTone::Muted, mono: true, {model.context_limit.map(|v| format!("{v} context")).unwrap_or_else(|| "Context not reported".into())} } }
-                Text { tone: TextTone::Muted, mono: true, {format!("Input: {} · Output: {}", per_token(model.input_cost_per_token), per_token(model.output_cost_per_token))} }
+            List { divided: true, dense: true,
+                for model in &catalog.models {
+                    ListItem { key: "{model.key.model}",
+                        headline: rsx! { "{model.name}" },
+                        supporting: rsx! {
+                            {format!(
+                                "In: {} · Out: {}",
+                                format_price_per_million(model.input_cost_per_token),
+                                format_price_per_million(model.output_cost_per_token),
+                            )}
+                        },
+                        trailing: rsx! {
+                            if let Some(ctx) = model.context_limit {
+                                Badge { tone: BadgeTone::Neutral, "{ctx / 1000}k ctx" }
+                            }
+                        },
+                    }
+                }
             }
         }
+    } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_freshness, format_price_per_million};
+
+    #[test]
+    fn catalog_freshness_and_prices_format_for_humans() {
+        assert_eq!(
+            format_freshness(1_000, 4_600, 1_300),
+            "Refreshed 5m ago · expires in 55m"
+        );
+        assert_eq!(format_freshness(1_000, 1_600, 2_200), "Expired 10m ago");
+        assert_eq!(format_price_per_million(Some(0.000_003)), "3.00 / 1M");
+        assert_eq!(format_price_per_million(None), "not reported");
     }
 }

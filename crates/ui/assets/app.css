@@ -7,7 +7,16 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-page .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-settings-body .fc-card--feature { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); --fc-content-fg: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
 .a206-settings-body .fc-card--feature h2 { color: var(--fc-theme-feature-fg, var(--fc-color-text-default)); }
-.a206-settings-body .fc-tabs__list { overflow-y: hidden; }
+.a206-settings-layout { display: grid; grid-template-columns: minmax(11.5rem, 13.5rem) minmax(0, 1fr); gap: var(--fc-space-5); align-items: start; }
+.a206-settings-nav { display: flex; flex-direction: column; gap: var(--fc-space-1); padding-inline-end: var(--fc-space-3); border-inline-end: var(--fc-border-width-thin) solid var(--fc-color-border-subtle); }
+.a206-settings-nav-item { justify-content: flex-start; inline-size: 100%; white-space: nowrap; }
+.a206-settings-nav-item--active { font-weight: var(--fc-font-weight-semibold); }
+.a206-settings-panel { min-inline-size: 0; }
+@media (max-width: 720px) {
+  .a206-settings-layout { grid-template-columns: minmax(0, 1fr); gap: var(--fc-space-3); }
+  .a206-settings-nav { flex-direction: row; overflow-x: auto; padding-inline-end: 0; padding-block-end: var(--fc-space-2); border-inline-end: 0; border-block-end: var(--fc-border-width-thin) solid var(--fc-color-border-subtle); }
+  .a206-settings-nav-item { inline-size: auto; flex-shrink: 0; }
+}
 .a206-field-controls { display: flex; gap: var(--fc-space-3); align-items: center; flex-wrap: wrap; }
 .a206-field-controls > .fc-input { flex: 1 1 14rem; inline-size: auto; min-inline-size: 0; }
 .a206-field-controls > .fc-btn { flex: none; }
@@ -82,6 +91,8 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-extension-id { overflow-wrap: anywhere; }
 .a206-section-header { flex-wrap: wrap; }
 .a206-section-header > .fc-card__heading { flex: 1 1 12rem; min-inline-size: 0; }
+.a206-kanban-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: var(--fc-space-3); align-items: start; }
+.a206-kanban-col { min-inline-size: 0; }
 
 .a206-joshua-layout { display: grid; grid-template-columns: minmax(13.5rem, 16rem) minmax(0, 1fr); gap: var(--fc-space-4); align-items: start; }
 @media (max-width: 720px) { .a206-joshua-layout { grid-template-columns: minmax(0, 1fr); } }

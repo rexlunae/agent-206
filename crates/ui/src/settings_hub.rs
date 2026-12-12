@@ -15,11 +15,7 @@ pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
     let state = use_context::<State>();
     let overlays = Overlays::listener();
     let busy = overlays.is_some_and(|o| o.settings_busy());
-    let active_id = use_memo(move || {
-        overlays
-            .and_then(|o| o.settings())
-            .map(|s| s.id().to_owned())
-    });
+    let active = overlays.and_then(|o| o.settings()).unwrap_or(section);
     let error = (state.error)();
     rsx! {
         Stack { class: "a206-settings-body",
@@ -33,36 +29,38 @@ pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
                     },
                 }
             }
-            Tabs {
-                label: name!("Settings sections"),
-                value: ReadSignal::from(active_id),
-                onchange: move |id: String| {
-                    if let Some(next) = SettingsSection::from_id(&id)
-                        && let Some(overlays) = overlays
-                    {
-                        overlays.open_settings(next);
-                    }
-                },
-                tabs: rsx! {
+            div { class: "a206-settings-layout",
+                nav { class: "a206-settings-nav", aria_label: "Settings sections",
                     for s in SettingsSection::ALL {
-                        Tab {
+                        Button {
                             key: "{s.id()}",
-                            value: s.id(),
-                            availability: Availability::enabled_when(!busy || s == section),
-                            Cluster { tag: HtmlTag::Span, inline: true, gap: ClusterGap::S1,
-                                Icon { name: s.icon(), size: IconSize::Sm }
-                                "{s.label()}"
-                            }
+                            id: s.id(),
+                            class: if s == active { "a206-settings-nav-item a206-settings-nav-item--active" } else { "a206-settings-nav-item" },
+                            variant: if s == active { ButtonVariant::Secondary } else { ButtonVariant::Ghost },
+                            size: ButtonSize::Sm,
+                            aria_current: (s == active).then_some("page"),
+                            availability: Availability::enabled_when(!busy || s == active),
+                            onclick: move |_| {
+                                if let Some(overlays) = overlays {
+                                    overlays.open_settings(s);
+                                }
+                            },
+                            Icon { name: s.icon(), size: IconSize::Sm }
+                            "{s.label()}"
                         }
                     }
-                },
-                TabPanel { value: SettingsSection::General.id(), GeneralContent {} }
-                TabPanel { value: SettingsSection::Connections.id(), crate::settings::ProvidersContent {} }
-                TabPanel { value: SettingsSection::Messengers.id(), crate::messengers::MessengersContent {} }
-                TabPanel { value: SettingsSection::Joshua.id(), crate::joshua::JoshuaContent {} }
-                TabPanel { value: SettingsSection::Tools.id(), crate::settings::ToolsContent {} }
-                TabPanel { value: SettingsSection::Security.id(), crate::pages::SecurityContent {} }
-                TabPanel { value: SettingsSection::Gateway.id(), crate::pages::GatewayContent {} }
+                }
+                div { class: "a206-settings-panel",
+                    match active {
+                        SettingsSection::General => rsx! { GeneralContent {} },
+                        SettingsSection::Connections => rsx! { crate::settings::ProvidersContent {} },
+                        SettingsSection::Messengers => rsx! { crate::messengers::MessengersContent {} },
+                        SettingsSection::Joshua => rsx! { crate::joshua::JoshuaContent {} },
+                        SettingsSection::Tools => rsx! { crate::settings::ToolsContent {} },
+                        SettingsSection::Security => rsx! { crate::pages::SecurityContent {} },
+                        SettingsSection::Gateway => rsx! { crate::pages::GatewayContent {} },
+                    }
+                }
             }
         }
     }
