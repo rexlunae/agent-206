@@ -24,7 +24,7 @@ structure:
 | Invariants, concepts | 11 | 3 | 0 | 0 |
 | Agents | 12 | 14 | 15 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
-| Triggers | 24 | 5 | 3 | 1 |
+| Triggers | 25 | 5 | 2 | 1 |
 | Runs | 31 | 4 | 0 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
@@ -166,7 +166,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | TRG-003 | Conforms | 256 jobs; 256 triggers, the 257th refused with a conflict naming the limit (triggers test) |
 | TRG-010, TRG-011 | Conforms | `schedule.rs`, `parse_local` |
 | TRG-012 | Partial | A missed trigger time fires once, its firing recording when it was due (`Firing::due`, `late_by`); a missed job runs once on start but its lateness is not recorded |
-| TRG-013 | Missing | "Not yet: jitter" in schedules.md |
+| TRG-013 | Conforms | One scheduler pass fires at most `FIRE_BURST` (4) due clock triggers, earliest due first; while more wait, no pass fires before `FIRE_SPREAD` (2) seconds later, even one woken early. Their firings record when they were due, so the delay shows as lateness. Jobs are not spread |
 | TRG-020 – TRG-022 | Conforms | `TriggerSource::Heartbeat` reads `HEARTBEAT.md` (32 KiB, confined reader) only while the target agent's staffing holds ReadWorkspace, checked before and after the read; missing file, missing grant or blank-then-unread records `Refused`, blank `Quiet`; a send-message reply of exactly `HEARTBEAT_OK` is `Quiet` (trigger_messages test). Jobs behave the same ([schedules.md](../schedules.md#heartbeat-checks)) |
 | TRG-030 – TRG-033 | Conforms | `TriggerSource::ExtensionCheck` names an extension, a declared trigger and arguments, checked against the manifest when saved; it runs in the confined worker held to the agent's staffing at each host call; not fired is `Quiet`; the 4 KiB cursor is saved unless the firing was refused, including a message its conversation refused, and kept across schedule or action edits but dropped when the extension, check, arguments, project or agent change; the report is scrubbed, cut to 32 KiB and marked as extension output (extension_tools test). Jobs behave the same |
 | TRG-040 | Conforms | `TriggerSource::TicketEvent` names the changes it fires on (opened, status changed to a named status, closed, commented) and filters by assignee, owner, kind, priority, parent or link target. Every ticket write queues its change (`ticket_changes`) in its own transaction; the ticket supervisor fires each matching trigger once per change, noted in the firing's transaction (triggers test) |

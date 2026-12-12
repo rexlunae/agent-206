@@ -50,6 +50,11 @@ const CHECK_ROOM: usize = 4 * 1024;
 const HEARTBEAT_HEADING: &str = "From HEARTBEAT.md";
 /// Heading over what an extension check reports (TRG-070).
 const EXTENSION_HEADING: &str = "From the extension check";
+/// Most clock triggers fired in one pass (TRG-013).
+pub const FIRE_BURST: usize = 4;
+/// Seconds between passes while more clock triggers are due than one pass
+/// fires (TRG-013).
+pub const FIRE_SPREAD: u64 = 2;
 /// How soon a due trigger whose check is still running, and whose schedule
 /// stopped resolving, is looked at again.
 const CHECK_RECHECK: u64 = 60;
@@ -343,21 +348,34 @@ impl Gateway {
 
     /// Fire every enabled trigger due at `now` once, however many of its
     /// times passed since it last fired (TRG-012), and schedule its next
-    /// time. Returns when the next trigger is due. Nothing fires while the
+    /// time. At most [`FIRE_BURST`] fire in one pass, earliest due first;
+    /// the rest come due [`FIRE_SPREAD`] seconds later, so many triggers
+    /// due at one moment do not start all their runs at once (TRG-013).
+    /// Returns when the next trigger is due. Nothing fires while the
     /// gateway drains or stops.
     pub fn fire_due_triggers(&self, now: u64) -> Result<Option<u64>> {
         let Some(_work) = self.begin_background_work()? else {
             return Ok(None);
         };
-        let due: Vec<(Id, u64)> = self
+        // A pass woken early (by a change elsewhere) keeps the spread.
+        let resume = self
+            .triggers_resume
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if now < resume {
+            return Ok(Some(resume));
+        }
+        let mut due: Vec<(u64, Id)> = self
             .lock()?
             .triggers(None)?
             .into_iter()
             .filter(|trigger| trigger.enabled)
-            .filter_map(|trigger| Some((trigger.id, trigger.next.filter(|at| *at <= now)?)))
+            .filter_map(|trigger| Some((trigger.next.filter(|at| *at <= now)?, trigger.id)))
             .collect();
+        due.sort_unstable();
+        let waiting = due.len() > FIRE_BURST;
+        due.truncate(FIRE_BURST);
         let fired = !due.is_empty();
-        for (id, at) in due {
+        for (at, id) in due {
             let spark = Spark {
                 due: Some(at),
                 ..Spark::default()
@@ -368,6 +386,16 @@ impl Gateway {
         }
         if fired {
             self.tickets_changed();
+        }
+        let resume = if waiting {
+            now.saturating_add(FIRE_SPREAD)
+        } else {
+            0
+        };
+        self.triggers_resume
+            .store(resume, std::sync::atomic::Ordering::Relaxed);
+        if waiting {
+            return Ok(Some(resume));
         }
         Ok(self
             .lock()?

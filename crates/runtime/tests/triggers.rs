@@ -911,3 +911,27 @@ async fn a_ticket_event_brief_at_its_limit_still_opens_a_ticket() {
         fired.last
     );
 }
+
+/// TRG-013: many triggers due at one moment fire a few at a time, the rest
+/// a moment later, so their runs do not all start at once.
+#[tokio::test]
+async fn many_triggers_due_at_once_are_spread_over_passes() {
+    use a206_runtime::gateway::{FIRE_BURST, FIRE_SPREAD};
+    let setup = setup().await;
+    let at = a206_runtime::provider::now() + 3600;
+    let extra = 2;
+    for _ in 0..FIRE_BURST + extra {
+        setup.add(setup.draft(Schedule::At { at }, false)).await;
+    }
+    let again = at + FIRE_SPREAD;
+    assert_eq!(setup.gateway.fire_due_triggers(at).unwrap(), Some(again));
+    assert_eq!(setup.open_count().await, FIRE_BURST);
+    // Nothing more fires before the spread has passed.
+    assert_eq!(
+        setup.gateway.fire_due_triggers(again - 1).unwrap(),
+        Some(again)
+    );
+    assert_eq!(setup.open_count().await, FIRE_BURST);
+    assert_eq!(setup.gateway.fire_due_triggers(again).unwrap(), None);
+    assert_eq!(setup.open_count().await, FIRE_BURST + extra);
+}
