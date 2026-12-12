@@ -1851,17 +1851,17 @@ pub(crate) mod tests {
         let html = render_thread(fixture.clone());
         let dialog = |html: &str| html.split("<dialog").nth(1).map(str::to_owned);
         let details = dialog(&html).expect("the parent's details are open");
-        assert_eq!(details.matches(">Subagents<").count(), 1);
-        assert!(details.contains(&child.title), "its subagent is listed");
-        assert!(!details.contains("No subagents yet"));
+        assert_eq!(details.matches(">Helpers<").count(), 1);
+        assert!(details.contains(&child.title), "its helper is listed");
+        assert!(!details.contains("No helpers yet"));
         let html = render_thread(ThreadFixture {
             details: Some(child.id),
             ..fixture
         });
         let details = dialog(&html).expect("the child's details are open");
-        assert_eq!(details.matches(">Subagents<").count(), 1);
+        assert_eq!(details.matches(">Helpers<").count(), 1);
         assert!(details.contains("Delegated from"));
-        assert!(details.contains("No subagents yet"));
+        assert!(details.contains("No helpers yet"));
     }
 
     #[test]

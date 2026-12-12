@@ -134,16 +134,19 @@ pub fn App() -> Element {
     let theme = use_signal(|| ThemeChoice::from_design(Design::Helix));
     use_context_provider(|| theme);
     let picked = theme();
+    // Inline stylesheets on live native hosts (Desktop WebKit and TUI) so styles
+    // apply synchronously in the first DOM commit with zero flash of unstyled
+    // content, while keeping linked stylesheets on wasm32 and SSR tests.
+    let inline_css = terminal_mode() || desktop_windows::active();
     rsx! {
         document::Title { "Agent 206" }
-        if terminal_mode() {
-            // The terminal host has no resource or HTML parser provider.
+        if inline_css {
             style { {include_str!("../assets/app.css")} }
         } else {
             document::Stylesheet { href: asset!("/assets/app.css") }
         }
         FutureCss { theme: picked.theme(false), design: picked.design, palette: picked.palette,
-            stylesheets: if terminal_mode() { Stylesheets::Inline } else { Stylesheets::Automatic },
+            stylesheets: if inline_css { Stylesheets::Inline } else { Stylesheets::Automatic },
             // The terminal paints a field from its value attribute alone.
             field_text: if terminal_mode() { FieldText::Echoed } else { FieldText::Host },
             Router::<Route> {}

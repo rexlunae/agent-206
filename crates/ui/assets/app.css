@@ -10,7 +10,7 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-settings-layout { display: grid; grid-template-columns: minmax(11.5rem, 13.5rem) minmax(0, 1fr); gap: var(--fc-space-5); align-items: start; }
 .a206-settings-nav { display: flex; flex-direction: column; gap: var(--fc-space-1); padding-inline-end: var(--fc-space-3); border-inline-end: var(--fc-border-width-thin) solid var(--fc-color-border-subtle); }
 .a206-settings-nav-item { justify-content: flex-start; inline-size: 100%; white-space: nowrap; }
-.a206-settings-nav-item--active { font-weight: var(--fc-font-weight-semibold); }
+.a206-settings-nav-item--active { font-weight: var(--fc-font-weight-semibold); background-color: var(--fc-nav-selected-bg, var(--fc-color-accent-bg-subtle)); color: var(--fc-nav-selected-fg, var(--fc-color-accent-text)); border-color: color-mix(in srgb, var(--fc-color-accent-border) 45%, transparent); }
 .a206-settings-panel { min-inline-size: 0; }
 @media (max-width: 720px) {
   .a206-settings-layout { grid-template-columns: minmax(0, 1fr); gap: var(--fc-space-3); }
@@ -28,10 +28,12 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-message-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .a206-message-reasoning { overflow-wrap: anywhere; line-height: 1.55; color: var(--fc-color-text-muted); margin: 0; }
 .a206-messages .fc-msg__body { overflow-wrap: anywhere; line-height: 1.55; }
+.a206-messages .fc-msg[data-fc-role="user"] { background-color: color-mix(in srgb, var(--fc-color-accent-bg-subtle) 65%, var(--fc-color-bg-subtle)); border: var(--fc-border-width-thin) solid color-mix(in srgb, var(--fc-color-accent-border) 35%, var(--fc-color-border-subtle)); }
+.a206-messages .fc-msg[data-fc-role="assistant"] { border-inline-start-color: color-mix(in srgb, var(--fc-color-accent-border) 55%, var(--fc-color-border-default)); }
 .a206-composer { padding: var(--fc-space-2) var(--fc-space-4) var(--fc-space-4); flex: none; container-type: inline-size; }
 .a206-composer-inner { max-inline-size: 56rem; margin-inline: auto; }
-.a206-compose-surface { border: 1px solid var(--fc-color-accent-border); padding: var(--fc-space-2); background: var(--fc-composer-bg, var(--fc-color-bg-raised)); overflow: visible; border-radius: min(var(--fc-radius-xl), 1rem); box-shadow: var(--fc-shadow-raised); }
-.a206-compose-surface:focus-within { border-color: var(--fc-color-border-interactive); }
+.a206-compose-surface { border: 1px solid color-mix(in srgb, var(--fc-color-accent-border) 55%, var(--fc-color-border-subtle)); padding: var(--fc-space-2); background: var(--fc-composer-bg, var(--fc-color-bg-raised)); overflow: visible; border-radius: min(var(--fc-radius-xl), 1rem); box-shadow: var(--fc-shadow-raised); }
+.a206-compose-surface:focus-within { border-color: var(--fc-color-accent-border); box-shadow: var(--fc-shadow-raised), 0 0 0 3px color-mix(in srgb, var(--fc-color-accent-border) 18%, transparent); }
 .a206-compose-input { display: block; inline-size: 100%; min-block-size: 2.25rem; max-block-size: 9rem; field-sizing: content; resize: none; padding: var(--fc-space-2); border: 0; border-radius: 0; background: transparent; box-shadow: none; font-size: .875rem; line-height: 1.5; }
 .a206-compose-input:focus-visible { outline-offset: -2px; }
 .a206-compose-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fc-space-1); padding-block-start: var(--fc-space-1); }
@@ -85,6 +87,13 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-quote { margin: 0; padding-inline-start: var(--fc-space-3); border-inline-start: 2px solid var(--fc-color-border-subtle); white-space: pre-wrap; }
 /* The shell takes focus only so Ctrl+K reaches it; it is not a control. */
 .a206-shell:focus { outline: none; }
+/* Subtle theme presence across the persistent workspace chrome: a 3px design ribbon
+   at the top edge and gentle palette-tinted navigation/pane surfaces and top wash. */
+.a206-shell::before, .a206-native-window::before { content: ""; position: fixed; inset-block-start: 0; inset-inline: 0; block-size: 3px; z-index: var(--fc-z-overlay, 300); pointer-events: none; background-color: var(--fc-theme-feature-bg, var(--fc-color-accent-bg)); background-image: var(--fc-theme-feature-image, none); }
+.a206-shell .fc-nav { background-color: color-mix(in srgb, var(--fc-color-accent-bg-subtle) 45%, var(--fc-color-bg-subtle)); border-inline-end-color: color-mix(in srgb, var(--fc-color-accent-border) 28%, var(--fc-color-border-subtle)); }
+.a206-shell .fc-pane { background-color: color-mix(in srgb, var(--fc-color-accent-bg-subtle) 30%, var(--fc-color-bg-subtle)); border-inline-end-color: color-mix(in srgb, var(--fc-color-accent-border) 28%, var(--fc-color-border-subtle)); }
+.a206-shell .fc-pane__header { background-color: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); border-block-end-color: color-mix(in srgb, var(--fc-color-accent-border) 40%, var(--fc-color-border-subtle)); }
+.a206-shell .fc-page__body { background-image: radial-gradient(ellipse 80% 35% at 50% 0%, color-mix(in srgb, var(--fc-color-accent-bg-subtle) 50%, transparent), transparent 70%); }
 .a206-palette-results { max-block-size: min(60vh, 28rem); overflow-y: auto; }
 .a206-palette-current { background: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); border-radius: var(--fc-radius-md); }
 .a206-slash-commands { max-block-size: 14rem; overflow-y: auto; }
@@ -92,7 +101,7 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-section-header { flex-wrap: wrap; }
 .a206-section-header > .fc-card__heading { flex: 1 1 12rem; min-inline-size: 0; }
 .a206-kanban-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: var(--fc-space-3); align-items: start; }
-.a206-kanban-col { min-inline-size: 0; }
+.a206-kanban-col { min-inline-size: 0; border-block-start: 2px solid color-mix(in srgb, var(--fc-color-accent-border) 45%, var(--fc-color-border-subtle)); }
 
 .a206-joshua-layout { display: grid; grid-template-columns: minmax(13.5rem, 16rem) minmax(0, 1fr); gap: var(--fc-space-4); align-items: start; }
 @media (max-width: 720px) { .a206-joshua-layout { grid-template-columns: minmax(0, 1fr); } }
@@ -103,9 +112,9 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-joshua-row:last-child { border-block-end: none; }
 .a206-joshua-log { margin: 0; padding: var(--fc-space-3); max-block-size: 14rem; overflow: auto; border-radius: var(--fc-radius-md); border: 1px solid var(--fc-color-border-subtle); background: var(--fc-color-bg-muted); font-size: .78rem; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-.a206-native-window { display: flex; flex-direction: column; block-size: 100dvh; background: var(--fc-color-bg-canvas); color: var(--fc-color-text-default); }
+.a206-native-window { display: flex; flex-direction: column; block-size: 100dvh; background-color: var(--fc-color-bg-canvas); background-image: var(--fc-theme-canvas-image, none); color: var(--fc-color-text-default); }
 .a206-native-window:focus { outline: none; }
 .a206-native-window__body { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; padding: var(--fc-space-5) var(--fc-space-6); }
-.a206-native-window__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--fc-space-2); padding: var(--fc-space-3) var(--fc-space-6); background: var(--fc-color-bg-subtle); border-block-start: var(--fc-border-width-thin) solid var(--fc-color-border-subtle); }
+.a206-native-window__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--fc-space-2); padding: var(--fc-space-3) var(--fc-space-6); background: color-mix(in srgb, var(--fc-color-accent-bg-subtle) 35%, var(--fc-color-bg-subtle)); border-block-start: var(--fc-border-width-thin) solid color-mix(in srgb, var(--fc-color-accent-border) 28%, var(--fc-color-border-subtle)); }
 
-@media (forced-colors: active) { .a206-compose-surface { border-color: ButtonText; } .a206-joshua-item--active { border-color: Highlight; } }
+@media (forced-colors: active) { .a206-shell::before, .a206-native-window::before { display: none; } .a206-shell .fc-page__body { background-image: none; } .a206-compose-surface { border-color: ButtonText; } .a206-joshua-item--active { border-color: Highlight; } }
