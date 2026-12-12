@@ -6,7 +6,10 @@
 //! file and, on stderr, its digest; `edit` sends the change guarded by the
 //! digest of the version the user opened, so an agent changed elsewhere in
 //! between is refused with a conflict rather than overwritten.
-use a206_core::{Agent, AgentDraft, Agents, Command, Reply};
+use a206_core::{
+    Agent, AgentDraft, Agents, Command, Reply,
+    migration::{AgentSource, KeptBecause, MigrationNote, MigrationPlan, OldFileKind},
+};
 use a206_runtime::{agents, client::Client};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -70,6 +73,18 @@ pub enum AgentsAction {
         project: String,
         #[arg(long, default_value = "New conversation")]
         title: String,
+    },
+    /// Move agent profiles, teams and conversations started before agents
+    /// over to agents. Without options, print what would change and the
+    /// plan's digest; nothing changes until you apply that digest.
+    Migrate {
+        /// Apply the plan with this digest, as printed.
+        #[arg(long, conflicts_with = "remove_old")]
+        apply: Option<String>,
+        /// Remove the migrated profile and team files the plan with this
+        /// digest lists.
+        #[arg(long)]
+        remove_old: Option<String>,
     },
 }
 
@@ -171,6 +186,21 @@ pub async fn run(client: &Client, action: Option<AgentsAction>) -> Result<()> {
                 None => Ok(()),
             }
         }
+        AgentsAction::Migrate { apply, remove_old } => {
+            let command = match (apply, remove_old) {
+                (Some(digest), _) => Command::ApplyMigration { digest },
+                (None, Some(digest)) => Command::ConfirmMigration { digest },
+                (None, None) => Command::MigrationPlan,
+            };
+            match client.call(command).await? {
+                Reply::Migration(plan) => {
+                    print!("{}", render_plan(&plan));
+                    Ok(())
+                }
+                Reply::Error(report) => Err(report.into()),
+                _ => bail!("gateway did not send the migration plan"),
+            }
+        }
         AgentsAction::Start { id, project, title } => {
             let project = crate::native::project_id(client, &project).await?;
             match client
@@ -234,6 +264,160 @@ fn ok(reply: Reply) -> Result<()> {
         Reply::Error(report) => Err(report.into()),
         _ => bail!("unexpected gateway reply"),
     }
+}
+
+/// The migration plan as the user reviews it: what each step changes,
+/// what stays and why, and the command that applies exactly this plan.
+fn render_plan(plan: &MigrationPlan) -> String {
+    let mut out = String::new();
+    let mut line = |text: String| {
+        out.push_str(&text);
+        out.push('\n');
+    };
+    for planned in &plan.agents {
+        let draft = &planned.draft;
+        let from = match &planned.source {
+            AgentSource::Profile {
+                profile,
+                coordinates,
+                member_of,
+            } => {
+                let mut from = format!("profile {profile}");
+                if !coordinates.is_empty() {
+                    from.push_str(&format!(", coordinating team {}", coordinates.join(", ")));
+                }
+                if !member_of.is_empty() {
+                    from.push_str(&format!(", member of team {}", member_of.join(", ")));
+                }
+                from
+            }
+            AgentSource::Conversations { project, mode } => {
+                format!("{} conversations of project {project}", mode.label())
+            }
+        };
+        line(format!(
+            "create agent {} ({}, {}) from {from}",
+            draft.id,
+            draft.name,
+            draft.function.label()
+        ));
+        if !draft.routes.is_empty() {
+            line(format!("  hands tickets to {}", draft.routes.join(", ")));
+        }
+    }
+    for staffing in &plan.staffing {
+        let capabilities: Vec<String> = staffing
+            .capabilities
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        line(format!(
+            "staff {} on project {}{} with {}",
+            staffing.agent,
+            staffing.project,
+            if staffing.default {
+                " as its default"
+            } else {
+                ""
+            },
+            if capabilities.is_empty() {
+                "no capabilities".to_owned()
+            } else {
+                capabilities.join(", ")
+            }
+        ));
+    }
+    for conversation in &plan.conversations {
+        line(format!(
+            "attach conversation {} \"{}\" to {}",
+            conversation.conversation, conversation.title, conversation.agent
+        ));
+    }
+    for note in &plan.notes {
+        line(match note {
+            MigrationNote::NoProject {
+                conversation,
+                title,
+            } => format!(
+                "keep conversation {conversation} \"{title}\" without an agent: it is outside any project"
+            ),
+            MigrationNote::IdTaken { profile } => format!(
+                "skip profile {profile}: an agent already has its ID, or it changed after it was migrated"
+            ),
+            MigrationNote::Unreadable { file, reason } => {
+                format!("skip {file}: it could not be read ({reason})")
+            }
+            MigrationNote::NoMode { profile } => {
+                format!("profile {profile} names no mode; its agent takes Chat's function")
+            }
+            MigrationNote::MissingMember { team, member } => {
+                format!("team {team} names {member}, which is not migrated, so it is left out")
+            }
+            MigrationNote::ProjectFull {
+                project,
+                conversations,
+            } => format!(
+                "keep {conversations} conversations of project {project} without an agent: it staffs the most agents it may"
+            ),
+            MigrationNote::Narrowed { agent, dropped } => {
+                let dropped: Vec<String> = dropped.iter().map(|c| format!("{c:?}")).collect();
+                format!(
+                    "agent {agent} is created without {}: its function does not allow them",
+                    dropped.join(", ")
+                )
+            }
+            MigrationNote::Invalid { agent, reason } => {
+                format!("skip agent {agent}: it would not be a valid agent ({reason})")
+            }
+            MigrationNote::NoRoom { agent } => {
+                format!("skip agent {agent}: the gateway holds the most agents it may")
+            }
+            MigrationNote::TeamIncomplete { team, agent } => format!(
+                "skip agent {agent}: another agent of team {team} is skipped, and a team moves whole"
+            ),
+            MigrationNote::Kept { kind, id, why } => {
+                let kind = match kind {
+                    OldFileKind::Profile => "profile",
+                    OldFileKind::Team => "team",
+                };
+                match why {
+                    KeptBecause::AgentMissing => format!(
+                        "keep {kind} file {id}: the agent it became no longer exists, so it is the only copy"
+                    ),
+                    KeptBecause::WorkItems { count } => format!(
+                        "keep {kind} file {id}: {count} work items not yet started are assigned to it"
+                    ),
+                    KeptBecause::Team { team } => {
+                        format!("keep {kind} file {id}: team {team} stays and reads it")
+                    }
+                }
+            }
+        });
+    }
+    for file in &plan.old_files {
+        let kind = match file.kind {
+            OldFileKind::Profile => "profile",
+            OldFileKind::Team => "team",
+        };
+        line(format!(
+            "migrated {kind} file {} waits for removal",
+            file.id
+        ));
+    }
+    if !plan.is_empty() {
+        line(format!(
+            "apply with: agent206 agents migrate --apply {}",
+            plan.digest
+        ));
+    } else if !plan.old_files.is_empty() {
+        line(format!(
+            "remove the migrated files with: agent206 agents migrate --remove-old {}",
+            plan.digest
+        ));
+    } else {
+        line("nothing to migrate".to_owned());
+    }
+    out
 }
 
 fn render(agents: &Agents) -> Result<String> {
@@ -420,6 +604,65 @@ mod tests {
         assert_eq!(
             parsed["problems"][0]["error"]["message"].as_str(),
             Some(message.as_str())
+        );
+    }
+
+    #[test]
+    fn a_migration_plan_reads_as_its_changes_and_the_command_that_applies_it() {
+        let project = uuid::Uuid::new_v4();
+        let digest = "d".repeat(64);
+        let plan = MigrationPlan {
+            digest: digest.clone(),
+            agents: vec![a206_core::migration::PlannedAgent {
+                draft: agents::from_toml(
+                    "lead",
+                    "name = \"Lead\"\nrole = \"Leads.\"\nfunction = \"manage\"\nroutes = [\"reviewer\"]\n",
+                )
+                .unwrap(),
+                source: AgentSource::Profile {
+                    profile: "lead".into(),
+                    coordinates: vec!["crew".into()],
+                    member_of: vec![],
+                },
+            }],
+            staffing: vec![],
+            conversations: vec![],
+            notes: vec![MigrationNote::NoProject {
+                conversation: project,
+                title: "Loose".into(),
+            }],
+            old_files: vec![],
+        };
+        let shown = render_plan(&plan);
+        assert!(
+            shown.contains(
+                "create agent lead (Lead, Manage) from profile lead, coordinating team crew"
+            ),
+            "{shown}"
+        );
+        assert!(shown.contains("hands tickets to reviewer"), "{shown}");
+        assert!(shown.contains("outside any project"), "{shown}");
+        assert!(
+            shown.ends_with(&format!("agent206 agents migrate --apply {digest}\n")),
+            "{shown}"
+        );
+        let done = MigrationPlan {
+            digest: digest.clone(),
+            old_files: vec![a206_core::migration::OldFile {
+                kind: OldFileKind::Team,
+                id: "crew".into(),
+                digest: String::new(),
+            }],
+            ..MigrationPlan::default()
+        };
+        let shown = render_plan(&done);
+        assert!(
+            shown.contains("migrated team file crew waits for removal"),
+            "{shown}"
+        );
+        assert!(
+            shown.ends_with(&format!("--remove-old {digest}\n")),
+            "{shown}"
         );
     }
 

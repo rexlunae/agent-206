@@ -12,6 +12,7 @@ pub mod extension;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
+pub mod migration;
 pub mod operations;
 pub mod profiles;
 pub mod prompts;
@@ -1975,6 +1976,19 @@ pub enum Command {
         draft: AgentTeamDraft,
         expected_digest: Option<String>,
     },
+    /// What moving profiles, teams and conversations without an agent over
+    /// to agents would do now (AGT-080 – AGT-083), for the user to review.
+    MigrationPlan,
+    /// Apply the migration plan the user reviewed, named by its digest; a
+    /// plan changed since fails with a conflict. Profile and team files stay.
+    ApplyMigration {
+        digest: String,
+    },
+    /// Remove the migrated profile and team files a reviewed plan lists,
+    /// named by its digest (AGT-083).
+    ConfirmMigration {
+        digest: String,
+    },
     /// The full `SKILL.md` of one skill, for review.
     ReadSkill {
         name: String,
@@ -2245,6 +2259,9 @@ impl Command {
             Self::RemoveStaffing { .. } => "remove_staffing",
             Self::SaveAgentProfile { .. } => "save_agent_profile",
             Self::SaveAgentTeam { .. } => "save_agent_team",
+            Self::MigrationPlan => "migration_plan",
+            Self::ApplyMigration { .. } => "apply_migration",
+            Self::ConfirmMigration { .. } => "confirm_migration",
             Self::ReadSkill { .. } => "read_skill",
             Self::SetSkillEnabled { .. } => "set_skill_enabled",
             Self::ProjectSkills { .. } => "project_skills",
@@ -2302,6 +2319,7 @@ pub enum Reply {
     Agents(Agents),
     Agent(Box<Agent>),
     PersonalityProposal(Box<PersonalityProposal>),
+    Migration(Box<migration::MigrationPlan>),
     ImportPreview(Box<imports::Review>),
     ImportApplied(Box<imports::Applied>),
     Skill(SkillText),

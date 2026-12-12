@@ -169,13 +169,7 @@ pub fn save(
     expected_digest: Option<&str>,
 ) -> Result<Agent, AgentError> {
     let id = draft.id.clone();
-    let text = to_toml(draft)?;
-    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
-    let agent = parse(Source {
-        id: id.clone(),
-        text: text.clone(),
-        digest,
-    })?;
+    let (agent, text) = checked(draft)?;
     agent_profiles::write_file(
         dir,
         &id,
@@ -185,6 +179,20 @@ pub fn save(
         MAX_AGENTS,
     )?;
     Ok(agent)
+}
+
+/// `draft` as the agent `save` would write, and its file text, checked
+/// without writing anything.
+pub fn checked(draft: AgentDraft) -> Result<(Agent, String), AgentError> {
+    let id = draft.id.clone();
+    let text = to_toml(draft)?;
+    let digest = crate::instructions::hex(&Sha256::digest(text.as_bytes()));
+    let agent = parse(Source {
+        id,
+        text: text.clone(),
+        digest,
+    })?;
+    Ok((agent, text))
 }
 
 /// The agent file text for `draft`, as the gateway writes it: what

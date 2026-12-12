@@ -37,6 +37,7 @@ pub use lending::{LendTerms, Lending};
 pub use plans::Plans;
 pub use pushes::Pushes;
 mod imports;
+mod migration;
 mod operations;
 mod pause;
 mod profiles;
@@ -2108,6 +2109,7 @@ impl Gateway {
                 | Command::Agents
                 | Command::Agent { .. }
                 | Command::PersonalityProposal { .. }
+                | Command::MigrationPlan
                 | Command::PreviewImport { .. }
                 | Command::PreviewSourceImport { .. }
                 | Command::ReadSkill { .. }
@@ -3767,6 +3769,15 @@ impl Gateway {
                 agent,
                 title,
             } => self.start_agent_conversation(project, agent, title),
+            Command::MigrationPlan => Ok(Reply::Migration(Box::new(self.migration_plan()?))),
+            Command::ApplyMigration { digest } => {
+                let plan = self.apply_migration(&digest)?;
+                self.tickets_changed();
+                Ok(Reply::Migration(Box::new(plan)))
+            }
+            Command::ConfirmMigration { digest } => {
+                Ok(Reply::Migration(Box::new(self.confirm_migration(&digest)?)))
+            }
             Command::PersonalityProposal { project } => Ok(Reply::PersonalityProposal(Box::new(
                 self.personality_proposal(project).await?,
             ))),

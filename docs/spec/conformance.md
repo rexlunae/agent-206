@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 14 | 13 | 14 | 2 |
+| Agents | 18 | 16 | 5 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
@@ -37,7 +37,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 | Change | State today |
 | --- | --- |
-| Modes become agent functions | Partial: `Mode` has Operate and Manage, which only an agent's conversation (or its helpers) runs in (`Mode::agent_only`; plain conversations, subagents and messenger chats are refused them), and each function runs in its own mode (`Function::mode`). Plain conversations still choose a mode in the composer instead of an agent |
+| Modes become agent functions | Partial: `Mode` has Operate and Manage, which only an agent's conversation (or its helpers) runs in (`Mode::agent_only`; plain conversations, subagents and messenger chats are refused them), and each function runs in its own mode (`Function::mode`). Profiles, teams and conversations without an agent move over through a reviewed migration (AGT-080..083). Plain conversations still choose a mode in the composer instead of an agent |
 | Agent profiles become agents | Partial: profiles exist as protected TOML with mode, model, capabilities and instructions (`agent_profiles.rs`), but have no identity, personality, inbox, memory or staffing |
 | Teams become routes | Partial: a team restricts a coordinator to member profiles (`agent_teams.rs`); no per-agent routes |
 | Goals and work items become tickets | Partial: `operations.rs` has goals and work items with status, priority, assignee and revision, started as a delegated conversation; no history, acceptance, handoff, review or agent tools |
@@ -92,7 +92,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
 | AGT-040 | Partial | `AgentQueue` (and `agent206 agent queue`) lists an agent's Ready tickets by priority, then by when they became ready, and the gateway starts them in that order (`gateway/ticket_work.rs`); clients do not show an agent inbox yet |
-| AGT-041 | Partial | The gateway starts a Ready ticket assigned to an enabled agent staffed on its project, with its dependencies closed, while the agent has fewer than `max_active` Active tickets (`Gateway::work_ready_tickets`, run by `supervise_tickets` when a ticket, staffing record, agent or ticket run changes, and every minute). Nothing starts while the gateway drains. Operate and Manage agents are skipped until they have conversations (AGT-080). Work items still start on an explicit user "Start" |
+| AGT-041 | Partial | The gateway starts a Ready ticket assigned to an enabled agent staffed on its project, with its dependencies closed, while the agent has fewer than `max_active` Active tickets (`Gateway::work_ready_tickets`, run by `supervise_tickets` when a ticket, staffing record, agent or ticket run changes, and every minute). Nothing starts while the gateway drains. Work items still start on an explicit user "Start" |
 | AGT-042 | Partial | When the user comments on, edits or changes the acceptance of an Active ticket an agent works, or a ticket it depends on or a child of it closes, the news is queued with the change (`ticket_wakes`) and sent into the ticket's conversation as one message that starts a run once no run works there, never steered into a run under way, whose last permitted round it could fail (`Gateway::deliver_wakes`, `gateway/ticket_work.rs`). News for a ticket that left Active is dropped, as its next brief carries its history and how the tickets it depends on and its children stand, with a closed one's reason; an answer from the user returns the ticket to Ready, and its next brief carries the answer. Hand-backs wait on the agent ticket tools (TKT-052), and a Waiting ticket is not woken by a comment |
 | AGT-043 | Conforms | Nothing a ticket's own agent does is news to it, and nothing the gateway records about a run is news (`ticket_work::wake_with`) |
 | AGT-044 | Conforms | Runs start only from a user message, a job or a parent's tool |
@@ -105,10 +105,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-062 | Conforms | Memory is reached only through tools |
 | AGT-070 | Conflicts | A new project gets a manager conversation, not an agent |
 | AGT-071 | Missing | No starter set; teams doc says no built-in templates |
-| AGT-080 | Missing | |
-| AGT-081 | Missing | |
-| AGT-082 | Missing | |
-| AGT-083 | Missing | |
+| AGT-080 | Conforms | `Command::MigrationPlan` plans each profile as an agent with its ID and name, description as role (its name when there is none), mode as function (Chat, with a note, when it names none), model, connection, capabilities and instructions (`crates/runtime/src/gateway/migration.rs`). A profile whose ID an agent already has, or had before it was deleted, is left as it is, with a note. Each planned agent is checked as a whole before anything is written: capabilities its final function does not allow are dropped (noted), and an agent that would be invalid or does not fit is not created (noted) |
+| AGT-081 | Conforms | A team makes its coordinator's agent Manage, routing to the members, and appends the team's instructions under `# Team <name>` to the coordinator's and each member's; a member with no profile is left out, with a note |
+| AGT-082 | Partial | Top-level conversations without an agent are attached to a migration agent named after their mode (`code-<project>`, "Code") with that function. Conversations of one project and mode that held different authority (capabilities, tool settings, run budget) get one agent each, staffed with exactly what they held, instead of one staffed with the union, so nothing becomes possible that was not before. Conversations outside any project, and those of a project already staffing its most agents, stay without an agent and the plan says so |
+| AGT-083 | Conforms | The plan is reviewed before anything changes (`agent206 agents migrate`); `ApplyMigration` applies only the plan named by its digest. Profile and team files stay, marked with the digest they had when migrated (`<id>.migrated`), until `ConfirmMigration` removes exactly those, again by the reviewed plan's digest; a file changed since, one whose agent no longer exists, or one that unstarted work items still read is kept, and the plan says why. The app has no review dialog yet |
 | AGT-090 | Partial | A team's coordinator is shown with its members |
 | AGT-091 | Conforms | No agent tool creates profiles or teams |
 | AGT-092 – AGT-094 | Missing | |
