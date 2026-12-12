@@ -828,6 +828,9 @@ impl Gateway {
             partial.update(update);
         }
         let mut store = self.lock()?;
+        if let Some(Ok(turn)) = &result {
+            super::staffing::count_day_tokens(&store, run.thread, &turn.usage);
+        }
         let thread = store.thread_mut(run.thread)?;
         if noticed {
             thread.backend_activity = None;

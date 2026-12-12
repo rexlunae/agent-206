@@ -2957,3 +2957,105 @@ async fn listed_reviewers_keep_the_owner_from_closing_its_own_work() {
     assert_eq!(sent.status, TicketStatus::Review);
     assert_eq!(sent.assignee, Party::User);
 }
+
+#[tokio::test]
+async fn an_agent_out_of_todays_tokens_starts_nothing_more_on_the_project() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 3).await;
+    let budget = |tokens: u64, before: Option<u64>| {
+        let staffing = Staffing {
+            daily_tokens: Some(tokens),
+            default: true,
+            ..staffing(&desk.agent, desk.project)
+        };
+        let expected = Staffing {
+            daily_tokens: before,
+            ..staffing.clone()
+        };
+        request(
+            &desk.gateway,
+            Command::SetStaffing {
+                staffing,
+                expected: Some(expected),
+            },
+        )
+    };
+    assert_eq!(budget(10, None).await, Reply::Ok);
+
+    // One run reports 9 input and 1 output token: the day's 10 are used.
+    let first = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::High))
+        .await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert_eq!(run.ticket, first.ticket.id);
+    next_request(&mut requests)
+        .await
+        .respond(text_response_reporting(api, &nonce(), 9))
+        .await;
+    let conversation = run.conversation;
+    ended(run).await;
+
+    // The next ticket goes to the user with the reason (AUTH-052)...
+    let second = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    assert!(desk.work().await.is_empty());
+    let now = desk.get(second.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Waiting);
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert!(gateway_comment(&now).contains("used its tokens for today"));
+    // ...and no message starts a run in the agent's conversation.
+    let refused = send(&desk.gateway, conversation).await.unwrap();
+    assert!(
+        matches!(&refused, Reply::Error(report) if report.message.contains("used its tokens for today")),
+        "{refused:?}"
+    );
+
+    // A larger budget lets it work again.
+    assert_eq!(budget(100, Some(10)).await, Reply::Ok);
+    desk.status(second.ticket.id, StatusChange::Ready).await;
+    let mut started = desk.work().await;
+    let run = started.remove(0);
+    assert_eq!(run.ticket, second.ticket.id);
+    // A response that reports no usage cannot be measured: the day is
+    // treated as used up, however much budget is left.
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    let third = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    assert!(desk.work().await.is_empty());
+    assert_eq!(
+        desk.get(third.ticket.id).await.ticket.waiting,
+        Some(WaitingOn::User)
+    );
+
+    // Without a daily budget nothing is held back.
+    let unbounded = Staffing {
+        default: true,
+        ..staffing(&desk.agent, desk.project)
+    };
+    let reply = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing: unbounded,
+            expected: Some(Staffing {
+                daily_tokens: Some(100),
+                default: true,
+                ..staffing(&desk.agent, desk.project)
+            }),
+        },
+    )
+    .await;
+    assert_eq!(reply, Reply::Ok);
+    desk.status(third.ticket.id, StatusChange::Ready).await;
+    let mut started = desk.work().await;
+    assert_eq!(started.remove(0).ticket, third.ticket.id);
+}

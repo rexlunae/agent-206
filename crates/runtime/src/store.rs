@@ -5,6 +5,7 @@ use a206_core::{schedule::MAX_JOB_RUNS, *};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod day_tokens;
 mod tickets;
 /// A ticket for tests outside the store.
 #[cfg(test)]
@@ -135,6 +136,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS job_runs(seq INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, run TEXT NOT NULL UNIQUE, payload BLOB NOT NULL);
             CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
         db.execute_batch(tickets::SCHEMA)?;
+        db.execute_batch(day_tokens::SCHEMA)?;
         db.execute_batch(triggers::SCHEMA)?;
         triggers::migrate(&db)?;
         triggers::unrecorded(&db)?;

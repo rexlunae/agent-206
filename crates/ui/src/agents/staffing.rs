@@ -161,7 +161,7 @@ fn grant_summary(staffing: &Staffing) -> String {
         staffing.budget.rounds, staffing.budget.tool_calls
     );
     match staffing.daily_tokens {
-        Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day, not yet enforced"),
+        Some(tokens) => format!("{grants} · {budget} · {tokens} tokens a day"),
         None => format!("{grants} · {budget}"),
     }
 }

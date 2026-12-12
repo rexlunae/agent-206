@@ -452,6 +452,7 @@ impl Gateway {
                 current,
                 &store.root.join(a206_core::agents::DIRECTORY),
             )?;
+            super::staffing::check_day_budget(&store, current)?;
             let (config, info) = super::native_model(&store.state, current)?;
             // Refuse before any request when there is nothing to summarize.
             plan(current, KEEP_BETWEEN_RUNS)?;
