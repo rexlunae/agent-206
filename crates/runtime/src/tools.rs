@@ -632,6 +632,16 @@ mod tests {
         }));
         // The network tool acts beyond the project: the agent's setting.
         assert_eq!(decide(&net, &thread, &[]).0, Deny);
+        // An older staffing's setting of it only narrows the agent's.
+        thread.agent_tool_permissions.insert("net".into(), Allow);
+        assert_eq!(decide(&net, &thread, &[]).0, Allow);
+        thread.tool_permissions.insert("net".into(), Ask);
+        assert_eq!(decide(&net, &thread, &[]).0, Ask);
+        thread.agent_tool_permissions.remove("net");
+        assert_eq!(decide(&net, &thread, &[]).0, Ask);
+        thread.tool_permissions.insert("net".into(), Deny);
+        assert_eq!(decide(&net, &thread, &[]).0, Deny);
+        thread.agent_tool_permissions.insert("net".into(), Deny);
         // Reading the project: the project's staffing.
         assert_eq!(decide(&read, &thread, &[]).0, Deny);
         thread.tool_permissions.insert("read".into(), Allow);

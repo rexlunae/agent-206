@@ -1105,16 +1105,24 @@ impl Thread {
     /// The user's setting of tool `name`, which uses `capabilities`: in an
     /// agent's conversation, its staffing's for a tool that acts on the
     /// project and the agent's own for any other (AGT-034); elsewhere the
-    /// conversation's.
+    /// conversation's. A staffing saved before D-14 may still deny or ask
+    /// for a tool beyond the project: that only narrows the agent's
+    /// setting, never widens it, so an upgrade loses no denial.
     pub fn tool_setting(
         &self,
         name: &str,
         capabilities: &BTreeSet<Capability>,
     ) -> Option<ToolPermission> {
-        if self.agent.is_some() && !capabilities.iter().any(|c| c.toward_project()) {
-            self.agent_tool_permissions.get(name).copied()
-        } else {
-            self.tool_permissions.get(name).copied()
+        let staffing = self.tool_permissions.get(name).copied();
+        if self.agent.is_none() || capabilities.iter().any(|c| c.toward_project()) {
+            return staffing;
+        }
+        let agent = self.agent_tool_permissions.get(name).copied();
+        match staffing {
+            Some(narrower @ (ToolPermission::Deny | ToolPermission::Ask)) => {
+                Some(agent.map_or(narrower, |a| a.min(narrower)))
+            }
+            _ => agent,
         }
     }
     /// Every tool either source sets, each at its strictest setting: what a

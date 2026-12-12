@@ -140,9 +140,11 @@ to that project: what acts beyond it is granted on the agent (D-14).
   unstaffed agent.
 - **AGT-034** In an agent's conversation, a tool that uses no capability
   toward a project MUST take its setting from the agent's `tools`, the same on
-  every project, and a project's staffing setting of such a tool MUST count for
-  nothing; a tool that uses a capability toward the project MUST take its
-  setting from that project's staffing (D-14).
+  every project, and a project's staffing setting of such a tool (one saved
+  before D-14) MUST only narrow it, never widen it; a tool that uses a
+  capability toward the project MUST take its setting from that project's
+  staffing (D-14). A change to the agent's `tools` MUST tighten its
+  conversations at once and MAY loosen them only from their next run.
 
 ## Inbox and how an agent is woken
 

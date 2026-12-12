@@ -674,6 +674,12 @@ impl Gateway {
             let thread = store.thread_mut(planned.conversation)?;
             // Its authority is its staffing's, which is what it held.
             thread.agent = Some(Box::new(ThreadAgent::from(&agent)));
+            // The agent's tool settings beyond the project bind it at once,
+            // as far as they tighten; the rest wait for its next run.
+            thread.agent_tool_permissions = super::staffing::tighten(
+                &thread.agent_tool_permissions,
+                &agent.definition.tool_permissions,
+            );
             events.push(EventKind::ThreadChanged {
                 id: planned.conversation,
             });
