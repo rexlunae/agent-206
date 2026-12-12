@@ -427,12 +427,14 @@ mod imp {
         };
 
         rsx! {
-            document::Stylesheet { href: asset!("/assets/app.css") }
+            // Inline stylesheets in native secondary windows so the first paint
+            // is styled immediately without waiting on async `dioxus://` fetches.
+            style { {include_str!("../assets/app.css")} }
             FutureCss {
                 theme: picked.theme(false),
                 design: picked.design,
                 palette: picked.palette,
-                stylesheets: Stylesheets::Automatic,
+                stylesheets: Stylesheets::Inline,
                 field_text: FieldText::Host,
                 div {
                     class: "a206-native-window",
