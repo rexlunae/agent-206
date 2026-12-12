@@ -7,6 +7,7 @@
 //! overwrite each other's edits. Each staffed project has exactly one
 //! default agent (AGT-032).
 use super::{Gateway, GatewayError, Result, check, poisoned};
+use crate::store::Store;
 use a206_core::{
     Agent, EventKind, Id, Reply, Snapshot, Staffing, Thread, ToolBudget,
     agents::{MAX_STAFFED_TOOLS, ThreadAgent},
@@ -55,6 +56,89 @@ pub(super) fn check_staffed(
         current = t.parent.and_then(|p| state.thread(p));
     }
     Ok(())
+}
+
+/// The agent whose day a run of `thread` counts against, and the project:
+/// the conversation's own agent, or for a helper, the nearest ancestor's.
+fn counted_agent<'a>(state: &'a Snapshot, thread: &'a Thread) -> Option<(&'a str, Id)> {
+    let mut current = Some(thread);
+    // Bounded as admission bounds delegation.
+    for _ in 0..=64 {
+        let t = current?;
+        if let Some(agent) = &t.agent {
+            return Some((agent.id.as_str(), t.project?));
+        }
+        current = t.parent.and_then(|p| state.thread(p));
+    }
+    None
+}
+
+/// The day Unix second `at` falls on in `zone`, as `2026-12-12`.
+pub(super) fn day_of(at: u64, zone: &jiff::tz::TimeZone) -> String {
+    let at = i64::try_from(at)
+        .ok()
+        .and_then(|at| jiff::Timestamp::from_second(at).ok())
+        .unwrap_or(jiff::Timestamp::MAX);
+    at.to_zoned(zone.clone()).date().to_string()
+}
+
+/// Today in the user's zone, which is the zone of the computer the gateway
+/// runs on, as for schedules without a zone of their own.
+fn today() -> String {
+    day_of(crate::provider::now(), &jiff::tz::TimeZone::system())
+}
+
+/// Count one model response's `usage` against the day of the agent that
+/// `thread` runs for (AUTH-052). Other conversations count nothing.
+pub(super) fn count_day_tokens(store: &Store, thread: Id, usage: &a206_core::Usage) -> Result<()> {
+    let Some(thread) = store.state.thread(thread) else {
+        return Ok(());
+    };
+    let Some((agent, project)) = counted_agent(&store.state, thread) else {
+        return Ok(());
+    };
+    store.add_day_tokens(agent, project, &today(), usage)?;
+    Ok(())
+}
+
+/// The daily token budget of the agent `thread` runs for, if it has one.
+pub(super) fn day_budget_of(store: &Store, thread: Id) -> Option<u64> {
+    let thread = store.state.thread(thread)?;
+    let (agent, project) = counted_agent(&store.state, thread)?;
+    day_budget(&store.state, agent, project)
+}
+
+/// Refuse starting a run of `thread` when the agent it runs for has used
+/// its day's token budget on the conversation's project (AUTH-052), or a
+/// response that day could not be measured.
+pub(super) fn check_day_budget(store: &Store, thread: &Thread) -> Result<()> {
+    let Some((agent, project)) = counted_agent(&store.state, thread) else {
+        return Ok(());
+    };
+    check(
+        !day_budget_reached(store, agent, project)?,
+        GatewayError::AgentUnavailable(DAY_BUDGET_REACHED),
+    )
+}
+
+/// Why a run of an agent out of today's tokens does not start.
+pub(super) const DAY_BUDGET_REACHED: &str =
+    "this agent has used its tokens for today on this project; it starts runs here again tomorrow";
+
+/// Whether `agent` has used its day's token budget on `project`.
+pub(super) fn day_budget_reached(store: &Store, agent: &str, project: Id) -> Result<bool> {
+    Ok(match day_budget(&store.state, agent, project) {
+        Some(budget) => store.day_tokens(agent, project, &today())?.reached(budget),
+        None => false,
+    })
+}
+
+fn day_budget(state: &Snapshot, agent: &str, project: Id) -> Option<u64> {
+    state
+        .staffing
+        .iter()
+        .find(|s| s.project == project && s.agent == agent)
+        .and_then(|s| s.daily_tokens)
 }
 
 /// Refuse changing a grant, tool setting, budget or mode on an agent's
@@ -607,6 +691,18 @@ pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
 mod tests {
     use super::*;
     use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
+
+    #[test]
+    fn a_day_is_the_date_in_the_users_zone() {
+        // 2026-12-12 23:30 UTC is still the 12th in New York and already
+        // the 13th in Tokyo.
+        let at = 1_797_118_200;
+        let zone = |name| jiff::tz::TimeZone::get(name).unwrap();
+        assert_eq!(day_of(at, &jiff::tz::TimeZone::UTC), "2026-12-12");
+        assert_eq!(day_of(at, &zone("America/New_York")), "2026-12-12");
+        assert_eq!(day_of(at, &zone("Asia/Tokyo")), "2026-12-13");
+        assert_eq!(day_of(at + 1800, &jiff::tz::TimeZone::UTC), "2026-12-13");
+    }
 
     fn provider(label: &str) -> ProviderConfig {
         ProviderConfig {

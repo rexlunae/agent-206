@@ -2535,6 +2535,8 @@ impl Gateway {
                 current,
                 &store.root.join(a206_core::agents::DIRECTORY),
             )?;
+            // Nor once it has used its day's tokens there (AUTH-052).
+            staffing::check_day_budget(&store, current)?;
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {
@@ -2829,6 +2831,10 @@ impl Gateway {
         }
         self.end_run(id)?;
         let mut store = self.lock()?;
+        // Tokens are counted against the agent's day whoever bills them.
+        if let Some(Ok((_, usage))) = &result {
+            staffing::count_day_tokens(&store, id, usage)?;
+        }
         let thread = store.thread_mut(id)?;
         // A backend reports one total for its whole run; a run that
         // ended without one counts once if it reached the provider.

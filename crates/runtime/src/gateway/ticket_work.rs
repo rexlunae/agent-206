@@ -273,6 +273,18 @@ impl Gateway {
         {
             return Ok(None);
         }
+        // An agent out of today's tokens on the project starts nothing
+        // there: the user decides about the ticket, told why (AUTH-052).
+        if super::staffing::day_budget_reached(&store, agent, ticket.project)? {
+            ask_user(
+                &mut store,
+                ticket,
+                number,
+                super::staffing::DAY_BUDGET_REACHED.to_owned(),
+                false,
+            )?;
+            return Ok(None);
+        }
         // Work resumes in the conversation the agent had for the ticket, if
         // it still has it (TKT-020); while a run still works there, the
         // ticket waits for it rather than starting a second. If the agent
@@ -487,6 +499,7 @@ impl Gateway {
             // the news waits, and the ticket stays its (AGT-033).
             if thread.state == RunState::Running
                 || super::staffing::check_staffed(&store.state, thread, &agents).is_err()
+                || super::staffing::check_day_budget(&store, thread).is_err()
             {
                 continue;
             }

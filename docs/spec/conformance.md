@@ -22,11 +22,11 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 12 | 15 | 14 | 2 |
+| Agents | 13 | 14 | 14 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
-| Authority | 17 | 15 | 7 | 0 |
+| Authority | 19 | 14 | 6 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 31 | 6 | 4 | 0 |
@@ -87,7 +87,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-022 | Missing | |
 | AGT-023 | Missing | |
 | AGT-024 | Partial | `SOUL.md` and `IDENTITY.md` are never read as instructions; a run lists them as not read, naming the offer (`instructions::PERSONALITY`, runtime context test); `PersonalityProposal` reads them through the confined reader and `agent206 agents personality` shows them beside the default agent's personality and saves them only on the user's yes, guarded by its digest (`crates/app/tests/agents.rs`); RustyClaw import lists them as personality and `import rustyclaw --apply --personality-project P` offers them the same way (`a_rustyclaw_soul_is_offered_to_a_projects_default_agent_on_import`); the app's import review and agent pages do not offer them yet |
-| AGT-030 | Partial | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) and from each agent's page in the desktop and web app, with grants chosen within the agent's ceiling (UI tests); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget is not enforced |
+| AGT-030 | Conforms | Staffing records (`Snapshot::staffing`, `gateway/staffing.rs`) hold the agent, project, grant within the agent's ceiling, tool settings, run budget and daily token budget, changed only by the user's `SetStaffing`/`RemoveStaffing` with stale-record conflicts (gateway test), from `agent206 staffing` (list, `set` changing only the options given, `remove`; CLI test) and from each agent's page in the desktop and web app, with grants chosen within the agent's ceiling (UI tests); an agent's conversations take their grant, tool settings and run budget from it and cannot change them themselves (gateway test); the daily budget holds back the agent's runs on the project once used up (AUTH-052) |
 | AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
@@ -225,9 +225,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-003, AUTH-004 | Conforms | |
 | AUTH-030 – AUTH-032 | Conforms | Defaults since #214; withdrawal stops calls |
 | AUTH-040, AUTH-041 | Conforms | |
-| AUTH-050 | Partial | Per-conversation rounds, calls and tokens per run; no per-day budget |
+| AUTH-050 | Conforms | A staffing bounds rounds, calls and tokens per run and tokens per day (`Staffing::daily_tokens`); a helper's run budget is the smallest of its own and its ancestors', and its tokens count against its agent's day |
 | AUTH-051 | Conforms | |
-| AUTH-052 | Missing | |
+| AUTH-052 | Conforms | Each model response's tokens are added to the agent's count on the conversation's project for the day (`store/day_tokens.rs`), in the zone of the computer the gateway runs on, which stands for the user's. Once the count reaches `daily_tokens`, a message, compaction or ticket news to that agent there is refused (news waits), and a Ready ticket it would start goes to Waiting on the user with the reason. Summaries count like replies. A response that reports no token figures fails the run under way and leaves the day unmeasured, which counts as used up (as AUTH-051 fails an unmeasured run); a request that ended without a response is not counted. A count that cannot be saved fails the run rather than leave the day short |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
 | AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081). Deleting an agent leaves the vault alone and marks its id retired; creating an agent with a retired id first asks the broker whether any list still names it or any open lease is given by or to it (`AgentNamed`, gateway role, v26) and is refused until the user takes it off with `agent206 vault forget-agent` (`ForgetAgent`, user role with step-up, which also ends those leases) |
@@ -326,7 +326,7 @@ replacement works. Each step is one or more pull requests.
    in routes, combined inbox and Running page.
 11. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the
     peer role, the outbox, remote tickets.
-12. **Remaining gaps**: per-day budgets (AUTH-052), trigger jitter (TRG-013),
+12. **Remaining gaps**: per-day budgets (AUTH-052, done), trigger jitter (TRG-013, done),
     pushed events (GW-008), HTTP MCP (INT-031), PDF and audio (RUN-071),
     backend ticket tools (INT-013), RustyClaw agent import (INT-102), business
     services, email and office documents (INT-120–INT-122).
