@@ -29,7 +29,7 @@ structure:
 | Authority | 20 | 13 | 6 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
-| Integrations | 31 | 7 | 3 | 0 |
+| Integrations | 32 | 6 | 3 | 0 |
 
 ## Restructuring
 
@@ -276,7 +276,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-017 | Conforms | Streams replies, thoughts and tool calls; approvals become permission requests bound to the call's digest; images and text resources accepted; agents' questions are answered in the app |
 | INT-020 – INT-023 | Conforms | |
 | INT-030 | Conforms | |
-| INT-031 | Partial | Remote servers are `[mcp_servers.http]` entries (URL and an optional vault credential sent by the broker as a bearer token for the URL's exact origin, broker v31 `McpStream`), started and called like stdio servers with network authority only; added through settings files, not yet through the Extensions page; the server's standing event stream is not opened, so server-initiated messages are not received |
+| INT-031 | Conforms | Remote servers are `[mcp_servers.http]` entries (URL and an optional vault credential sent by the broker as a bearer token for the URL's exact origin, broker v31 `McpStream`), started and called like stdio servers with network authority only, added from the Extensions page or settings files; the server's standing event stream is not opened, so server-initiated messages are not received |
 | INT-032 | Conforms | |
 | INT-040 – INT-042 | Conforms | An agent's `skills` are offered in its prompt on every run, as the definition listed them when the conversation started, each only while its approval holds (AGT-020); other approved skills stay reachable through `skill_list` and `skill_info` |
 | INT-050 | Partial | No per-agent areas |
@@ -327,6 +327,6 @@ replacement works. Each step is one or more pull requests.
 11. **Events between gateways** (FED-001–FED-033, TRG-050–TRG-051): pairing, the
     peer role, the outbox, remote tickets.
 12. **Remaining gaps**: per-day budgets (AUTH-052, done), trigger jitter (TRG-013, done),
-    pushed events (GW-008), HTTP MCP (INT-031, partly done), PDF and audio (RUN-071),
+    pushed events (GW-008), HTTP MCP (INT-031, done), PDF and audio (RUN-071),
     backend ticket tools (INT-013), RustyClaw agent import (INT-102), business
     services, email and office documents (INT-120–INT-122).

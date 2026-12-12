@@ -1452,6 +1452,18 @@ pub(crate) mod tests {
             dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
             Self::mounted(dom)
         }
+        /// [`Live::page`], with commands answered by `answer` in place of
+        /// the gateway.
+        pub(crate) fn page_answering(
+            snapshot: a206_core::Snapshot,
+            page: impl Fn() -> Element + 'static,
+            answer: impl Fn(&a206_core::Command) -> Option<a206_core::Reply> + 'static,
+        ) -> Self {
+            let live = Self::page(snapshot, page);
+            live.dom
+                .provide_root_context(crate::state::Answers(std::rc::Rc::new(answer)));
+            live
+        }
         /// The whole app at `path`, showing `snapshot` as if the gateway had
         /// sent it.
         pub(crate) fn app(path: &str, snapshot: a206_core::Snapshot) -> Self {
@@ -1752,6 +1764,12 @@ pub(crate) mod tests {
         /// Type `text` into the one field with `classes`.
         pub(crate) fn type_into(&mut self, classes: &str, text: &str) {
             self.type_on(self.one(classes, self.classed(classes)), text);
+        }
+        /// Type `text` into the field made `nth` (from 0) with `classes`.
+        pub(crate) fn type_nth(&mut self, classes: &str, nth: usize, text: &str) {
+            let found = self.classed(classes);
+            assert!(found.len() > nth, "{} fields with {classes}", found.len());
+            self.type_on(found[nth], text);
         }
         /// Type `text` into the first field made with `classes`.
         pub(crate) fn type_into_first(&mut self, classes: &str, text: &str) {

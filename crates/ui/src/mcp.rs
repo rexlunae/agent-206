@@ -1,7 +1,7 @@
 //! MCP servers: user-configured tool servers the gateway runs in isolation.
 use crate::{Saving, State, dispatch, error::ErrorNotice, forms::PageSection, use_snapshot};
 use a206_core::{
-    Capability, Command, McpServerConfig, McpServerState, McpServerStatus, ToolPolicy,
+    Capability, Command, McpHttp, McpServerConfig, McpServerState, McpServerStatus, ToolPolicy,
 };
 use fc_dioxus::prelude::*;
 
@@ -59,7 +59,7 @@ pub(crate) fn McpServers() -> Element {
                 EmptyState {
                     compact: true,
                     title: rsx! { "No MCP servers configured" },
-                    body: rsx! { "Add a local stdio MCP server to expose its tools under gateway isolation and per-tool approval policies." },
+                    body: rsx! { "Add a local stdio MCP server, or a remote one reached over HTTP, to expose its tools under gateway isolation and per-tool approval policies." },
                     actions: rsx! {
                         Button {
                             size: ButtonSize::Sm,
@@ -243,7 +243,13 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
     let mut args = use_signal(String::new);
     let mut project = use_signal(|| None::<String>);
     let mut authority = use_signal(std::collections::BTreeSet::<Capability>::new);
+    let mut place = use_signal(|| LOCAL.to_owned());
+    let mut url = use_signal(String::new);
+    let mut credential = use_signal(String::new);
     let mut reset = move || {
+        place.set(LOCAL.to_owned());
+        url.set(String::new());
+        credential.set(String::new());
         name.set(String::new());
         executable.set(String::new());
         root.set(String::new());
@@ -265,18 +271,22 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
         }
     };
     let sending = saving.sending();
-    let workspace = authority.read().contains(&Capability::ReadWorkspace);
+    let remote = place() == REMOTE;
+    let workspace = !remote && authority.read().contains(&Capability::ReadWorkspace);
     let ready = open
         && !name().trim().is_empty()
-        && !executable().trim().is_empty()
-        && !root().trim().is_empty()
+        && if remote {
+            !url().trim().is_empty()
+        } else {
+            !executable().trim().is_empty() && !root().trim().is_empty()
+        }
         && (!workspace || project().is_some());
     rsx! {
         Dialog {
             open,
             onclose: move |_| close(),
             title: rsx! { "Add an MCP server" },
-            description: open.then(|| rsx! { "A local program that speaks MCP over stdio. It stays off until you enable it." }),
+            description: open.then(|| rsx! { "A local program that speaks MCP over stdio, or a remote server reached over HTTP. It stays off until you enable it." }),
             size: DialogSize::Lg,
             scrollable: true,
             close_label: name!("Close add MCP server"),
@@ -286,8 +296,11 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     variant: ButtonVariant::Primary,
                     availability: Availability::enabled_when(ready && !sending),
                     onclick: move |_| {
-                        let capabilities = authority();
-                        let entry = McpServerConfig {
+                        let entry = if remote {
+                            remote_entry(name(), url(), credential())
+                        } else {
+                            let capabilities = authority();
+                            McpServerConfig {
                             name: name().trim().to_owned(),
                             enabled: false,
                             executable: executable().trim().to_owned(),
@@ -309,6 +322,7 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                             tools: Default::default(),
                             timeout_seconds: None,
                             program_directories: false,
+                        }
                         };
                         state.save_settings_for(saving, |settings| settings.mcp_servers.push(entry));
                     },
@@ -320,6 +334,38 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     if let Some(report) = saving.rejected() {
                         ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| saving.dismiss() }
                     }
+                    Field {
+                        label: rsx! { "Where it runs" },
+                        Select {
+                            label: name!("Where the MCP server runs"),
+                            value: ReadSignal::from(use_memo(move || Some(place()))),
+                            options: vec![
+                                SelectChoice::new(LOCAL, "A program on this computer"),
+                                SelectChoice::new(REMOTE, "A remote server over HTTP"),
+                            ],
+                            onchange: move |choice: String| place.set(choice),
+                        }
+                    }
+                    if remote {
+                        GridAuto {
+                            Field {
+                                label: rsx! { "Name" },
+                                hint: rsx! { "Lowercase letters, digits and hyphens." },
+                                Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "tracker" }
+                            }
+                            Field {
+                                label: rsx! { "Server address" },
+                                hint: rsx! { "The server's MCP endpoint: HTTPS, or HTTP only to this computer." },
+                                Input { value: ReadSignal::from(url), oninput: move |v| url.set(v), placeholder: "https://mcp.example.com/mcp" }
+                            }
+                            Field {
+                                label: rsx! { "Vault credential" },
+                                hint: rsx! { "Optional. The name of a vault entry bound to this server's address; the vault sends it as a bearer token, and the gateway never sees it." },
+                                Input { value: ReadSignal::from(credential), oninput: move |v| credential.set(v), placeholder: "Vault entry name" }
+                            }
+                        }
+                        Text { tone: TextTone::Muted, "A remote server holds network access only: a conversation can use it only when it may reach the network, and each call sends what the tool is given to that server." }
+                    } else {
                     GridAuto {
                         Field {
                             label: rsx! { "Name" },
@@ -367,9 +413,38 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     if workspace {
                         McpProjectSelect { project }
                     }
+                    }
                 }
             }
         }
+    }
+}
+
+/// The add dialog's choices of where a server runs.
+const LOCAL: &str = "local";
+const REMOTE: &str = "remote";
+
+/// A remote server entry as the add dialog saves it: off, asking for every
+/// tool, with network authority only.
+fn remote_entry(name: String, url: String, credential: String) -> McpServerConfig {
+    let credential = credential.trim();
+    McpServerConfig {
+        name: name.trim().to_owned(),
+        enabled: false,
+        executable: String::new(),
+        runtime_root: String::new(),
+        http: Some(McpHttp {
+            url: url.trim().to_owned(),
+            credential: (!credential.is_empty()).then(|| credential.to_owned()),
+        }),
+        args: vec![],
+        env: Default::default(),
+        capabilities: [Capability::Network].into(),
+        project: None,
+        default_policy: ToolPolicy::Ask,
+        tools: Default::default(),
+        timeout_seconds: None,
+        program_directories: false,
     }
 }
 
@@ -421,5 +496,51 @@ mod tests {
         let html = page.html();
         assert!(!html.contains("Server executable"), "{html}");
         assert!(html.contains("Add an MCP server</h2>"), "{html}");
+    }
+
+    #[test]
+    fn a_remote_server_is_added_with_its_address_and_credential_and_network_only() {
+        use std::{cell::RefCell, rc::Rc};
+        let saved = Rc::new(RefCell::new(Vec::<McpServerConfig>::new()));
+        let answered = saved.clone();
+        let mut page = Live::page_answering(
+            crate::empty_snapshot(),
+            || rsx! { McpServers {} },
+            move |command| match command {
+                Command::SaveSettings(settings) => {
+                    *answered.borrow_mut() = settings.mcp_servers.clone();
+                    Some(a206_core::Reply::Ok)
+                }
+                _ => None,
+            },
+        );
+        page.click("fc-btn--secondary fc-btn--sm");
+        page.choose("Where the MCP server runs", REMOTE);
+        let html = page.html();
+        assert!(html.contains("Server address"), "{html}");
+        assert!(!html.contains("Server executable"), "{html}");
+        let name = format!("r{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let url = format!("https://{}.example/mcp", uuid::Uuid::new_v4().simple());
+        let credential = uuid::Uuid::new_v4().to_string();
+        // The remote fields, in order: name, address, credential.
+        page.type_nth("fc-input", 0, &name);
+        page.type_nth("fc-input", 1, &url);
+        page.type_nth("fc-input", 2, &format!(" {credential} "));
+        page.click("fc-btn--primary");
+        page.work();
+        assert_eq!(
+            *saved.borrow(),
+            [remote_entry(name.clone(), url.clone(), credential.clone())]
+        );
+        let entry = saved.borrow()[0].clone();
+        assert_eq!(entry.capabilities, [Capability::Network].into());
+        assert_eq!(
+            entry.http,
+            Some(McpHttp {
+                url,
+                credential: Some(credential)
+            })
+        );
+        assert!(entry.executable.is_empty() && !entry.enabled);
     }
 }
