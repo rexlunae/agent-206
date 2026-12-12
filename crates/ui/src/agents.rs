@@ -11,6 +11,7 @@ use a206_core::{AgentSummary, Agents, Command, ErrorReport, Function, Reply};
 use fc_dioxus::prelude::*;
 
 mod editor;
+mod migration;
 mod page;
 mod queue;
 mod staffing;
@@ -117,6 +118,7 @@ pub(crate) fn AgentsCard() -> Element {
                     crate::agent_files::Problems { problems: listed.problems }
                 },
             }
+            migration::MigrationOffer { moved: move |_| agents.reload() }
         }
         if creating() {
             AgentDialog { initial: None, onclose: move |_| creating.set(false),
