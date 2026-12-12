@@ -153,6 +153,11 @@ impl CheckIdentity {
 struct Spark {
     /// The time a clock source was due; none for any other firing.
     due: Option<u64>,
+    /// For a clock firing, the time its next one is counted after: when
+    /// its pass found it due, which may be earlier than when it fires if
+    /// the pass was spread (TRG-013). Times it missed before then are
+    /// fired once (TRG-012); later ones still fire.
+    advance_from: Option<u64>,
     /// What the source reports, appended to the ticket it opens or the
     /// comment it adds (TRG-070).
     text: Option<(String, String)>,
@@ -358,9 +363,10 @@ impl Gateway {
             return Ok(None);
         };
         // A pass woken early (by a change elsewhere) keeps the spread.
-        let resume = self
-            .triggers_resume
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let (resume, found) = *self
+            .triggers_spread
+            .lock()
+            .map_err(super::poisoned("triggers_spread"))?;
         if now < resume {
             return Ok(Some(resume));
         }
@@ -374,10 +380,23 @@ impl Gateway {
         due.sort_unstable();
         let waiting = due.len() > FIRE_BURST;
         due.truncate(FIRE_BURST);
+        // While a spread runs, schedules advance from when its first pass
+        // looked, so a time that came due while a trigger waited its turn
+        // is fired later rather than skipped.
+        let found = if resume == 0 { now } else { found.min(now) };
+        *self
+            .triggers_spread
+            .lock()
+            .map_err(super::poisoned("triggers_spread"))? = if waiting {
+            (now.saturating_add(FIRE_SPREAD), found)
+        } else {
+            (0, 0)
+        };
         let fired = !due.is_empty();
         for (at, id) in due {
             let spark = Spark {
                 due: Some(at),
+                advance_from: Some(found.max(at)),
                 ..Spark::default()
             };
             if let Err(error) = self.fire_trigger(id, now, spark) {
@@ -387,15 +406,8 @@ impl Gateway {
         if fired {
             self.tickets_changed();
         }
-        let resume = if waiting {
-            now.saturating_add(FIRE_SPREAD)
-        } else {
-            0
-        };
-        self.triggers_resume
-            .store(resume, std::sync::atomic::Ordering::Relaxed);
         if waiting {
-            return Ok(Some(resume));
+            return Ok(Some(now.saturating_add(FIRE_SPREAD)));
         }
         Ok(self
             .lock()?
@@ -426,6 +438,7 @@ impl Gateway {
                 }
                 let spark = Spark {
                     due: None,
+                    advance_from: None,
                     text: Some(("From a ticket change".to_owned(), describe(&change))),
                     chain: change.chain.clone(),
                     answers: Some((n, change.clone())),
@@ -507,7 +520,7 @@ impl Gateway {
             )
         };
         if due.is_some() {
-            match schedule_after(&trigger.source, at) {
+            match schedule_after(&trigger.source, spark.advance_from.unwrap_or(at)) {
                 Ok(next) => {
                     trigger.next = next;
                     trigger.enabled = next.is_some();

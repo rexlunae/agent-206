@@ -569,9 +569,10 @@ pub struct Gateway {
     reserved: delegation::Reserved,
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
-    /// While more clock triggers were due than one pass fires, the time
-    /// before which no further pass fires any (TRG-013); 0 when none waits.
-    triggers_resume: Arc<std::sync::atomic::AtomicU64>,
+    /// While more clock triggers were due than one pass fires: the time
+    /// before which no further pass fires any, and when the spread's first
+    /// pass looked (TRG-013); zeros when none waits.
+    triggers_spread: Arc<Mutex<(u64, u64)>>,
     /// The send-message firing that has claimed each conversation, with the
     /// chain its run carries into the ticket changes it makes (TRG-041).
     run_chains: Arc<Mutex<std::collections::HashMap<Id, triggers::RunClaim>>>,
@@ -837,7 +838,7 @@ impl Gateway {
             delegation: Default::default(),
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
-            triggers_resume: Arc::default(),
+            triggers_spread: Arc::default(),
             run_chains: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
