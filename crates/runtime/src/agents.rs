@@ -6,17 +6,21 @@
 use crate::agent_profiles::{self, ProfileError, Source};
 use a206_core::{
     Agent, AgentDraft, AgentModel, AgentSummary, Agents, Capability, ErrorKind, Function,
+    ToolPermission,
     agents::{
         MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_FILE, MAX_HELPER_MODELS,
         MAX_INSTRUCTIONS, MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS, MAX_ROLE,
-        MAX_ROUTES, MAX_SKILLS,
+        MAX_ROUTES, MAX_SKILLS, MAX_STAFFED_TOOLS,
     },
     profiles::valid_id,
     providers::MAX_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 /// Why agents, or one agent, could not be read or saved.
 #[derive(Debug, thiserror::Error)]
@@ -61,6 +65,10 @@ pub enum AgentError {
     TowardProject(Capability),
     #[error("`everywhere` names {0:?}, which the agent's `capabilities` do not allow")]
     AboveOwn(Capability),
+    #[error(
+        "`tools` sets at most {MAX_STAFFED_TOOLS} tools, each named by 1–64 ASCII letters, digits, `_` or `-`"
+    )]
+    Tools,
     #[error("no agent is named `{0}`")]
     Unknown(String),
     #[error("agent `{0}` could not be read")]
@@ -87,6 +95,7 @@ impl crate::error::Classified for AgentError {
             | Self::Avatar
             | Self::AboveCeiling(_)
             | Self::TowardProject(_)
+            | Self::Tools
             | Self::AboveOwn(_)
             | Self::Unusable(..) => ErrorKind::InvalidRequest,
         })
@@ -131,6 +140,8 @@ struct File {
     capabilities: Option<BTreeSet<Capability>>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     everywhere: BTreeSet<Capability>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tools: BTreeMap<String, ToolPermission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -230,6 +241,7 @@ pub fn to_toml(draft: AgentDraft) -> Result<String, AgentError> {
             .collect(),
         capabilities: draft.capabilities,
         everywhere: draft.everywhere,
+        tools: draft.tool_permissions,
         routes: draft.routes,
         reviewers: draft.reviewers,
         skills: draft.skills,
@@ -382,6 +394,11 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             return Err(AgentError::AboveCeiling(*above));
         }
     }
+    if file.tools.len() > MAX_STAFFED_TOOLS
+        || !file.tools.keys().all(|t| crate::tools::valid_name(t))
+    {
+        return Err(AgentError::Tools);
+    }
     if let Some(project) = file.everywhere.iter().find(|c| c.toward_project()) {
         return Err(AgentError::TowardProject(*project));
     }
@@ -451,6 +468,7 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             helper_models,
             capabilities: file.capabilities,
             everywhere: file.everywhere,
+            tool_permissions: file.tools,
             routes,
             reviewers,
             skills,

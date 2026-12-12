@@ -123,6 +123,11 @@ pub struct AgentDraft {
     /// each project's staffing instead. Always sent, never defaulted: a
     /// client that does not know it cannot save an agent and so erase it.
     pub everywhere: BTreeSet<Capability>,
+    /// Its settings of tools that use no capability toward a project, the
+    /// same on every project (AGT-034). A setting of a tool that acts on a
+    /// project counts for nothing: each project's staffing sets those.
+    /// Always sent, like `everywhere`.
+    pub tool_permissions: BTreeMap<String, ToolPermission>,
     /// Agents it may hand tickets to, by ID.
     pub routes: Vec<String>,
     /// Agents that review its tickets before they close, by ID.
@@ -328,6 +333,7 @@ mod tests {
                 helper_models: vec![],
                 capabilities: own,
                 everywhere,
+                tool_permissions: BTreeMap::new(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

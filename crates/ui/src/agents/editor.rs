@@ -178,6 +178,7 @@ pub(crate) fn AgentDialog(
             helper_models: Vec::new(),
             capabilities: None,
             everywhere: Default::default(),
+            tool_permissions: Default::default(),
             routes: Vec::new(),
             reviewers: Vec::new(),
             skills: Vec::new(),
@@ -242,6 +243,7 @@ pub(crate) fn AgentDialog(
         capabilities: own.peek().clone(),
         // Only what its function and own set still allow is sent.
         everywhere: everywhere_within(&everywhere.peek(), *function.peek(), &own.peek()),
+        tool_permissions: kept.tool_permissions.clone(),
         routes: routes.peek().clone(),
         reviewers: reviewers.peek().clone(),
         skills: kept.skills.clone(),

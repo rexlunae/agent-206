@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 19 | 15 | 6 | 2 |
+| Agents | 20 | 15 | 5 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
@@ -91,7 +91,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-031 | Partial | An agent's conversation starts and runs only while the agent is staffed on its project, and never again once the agent is deleted, even if a new agent with its ID is staffed (`ThreadAgent::deleted`, gateway test); an agent is not deleted while it owns or holds an open ticket (tickets test); tickets do not exist |
 | AGT-032 | Conflicts | Each staffed project has exactly one default staffing record (first staffed, moved by `default`, removable only last), but the project manager is still a conversation in Chat mode, not an agent |
 | AGT-033 | Partial | Removing staffing cancels the agent's running conversations on the project and refuses further runs there; tickets do not exist |
-| AGT-034 | Missing | Staffing still sets every tool's setting on its project; the agent has no tool settings of its own |
+| AGT-034 | Conforms | Agent files' `tools` (`AgentDraft::tool_permissions`) reach its conversations as `Thread::agent_tool_permissions`; `Thread::tool_setting` takes a tool's setting from the agent unless the tool uses a capability toward the project, an older staffing's Deny or Ask of it only narrowing (`tools::tests::an_agents_tool_beyond_the_project_takes_the_agents_setting`); saving the agent, saving its staffing or migrating a conversation tightens the agent settings at once (`staffing::tighten`: a new Allow or a loosened setting waits, a removed Allow falls back to the tool's default) and the run's start installs them exactly (`agent_tool_settings_tighten_at_once_and_never_loosen_before_a_run`, staffing unit test, `project_permissions` test); a helper copying settings takes the strictest of both |
 | AGT-040 | Partial | `AgentQueue` (and `agent206 agent queue`) lists an agent's Ready tickets by priority, then by when they became ready, and the gateway starts them in that order (`gateway/ticket_work.rs`); clients do not show an agent inbox yet |
 | AGT-041 | Partial | The gateway starts a Ready ticket assigned to an enabled agent staffed on its project, with its dependencies closed, while the agent has fewer than `max_active` Active tickets (`Gateway::work_ready_tickets`, run by `supervise_tickets` when a ticket, staffing record, agent or ticket run changes, and every minute). Nothing starts while the gateway drains. Work items still start on an explicit user "Start" |
 | AGT-042 | Partial | When the user comments on, edits or changes the acceptance of an Active ticket an agent works, or a ticket it depends on or a child of it closes, the news is queued with the change (`ticket_wakes`) and sent into the ticket's conversation as one message that starts a run once no run works there, never steered into a run under way, whose last permitted round it could fail (`Gateway::deliver_wakes`, `gateway/ticket_work.rs`). News for a ticket that left Active is dropped, as its next brief carries its history and how the tickets it depends on and its children stand, with a closed one's reason; an answer from the user returns the ticket to Ready, and its next brief carries the answer. Hand-backs wait on the agent ticket tools (TKT-052), and a Waiting ticket is not woken by a comment |

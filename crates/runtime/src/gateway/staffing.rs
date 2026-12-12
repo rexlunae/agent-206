@@ -155,10 +155,15 @@ pub(super) fn check_not_staffed(thread: &Thread) -> Result<()> {
 /// Give `thread` the authority `staffing` grants `agent` there: what the
 /// agent holds on the project (its staffing's grant toward the project and
 /// its own grant beyond it, within its ceiling), the tool settings and the
-/// run budget.
+/// run budget. The agent's own tool settings only tighten here; any that
+/// loosen wait for the conversation's next run ([`grant_for_run`]).
 fn apply(thread: &mut Thread, staffing: &Staffing, agent: &Agent) {
     thread.grant.capabilities = agent.holds(&staffing.capabilities);
     thread.tool_permissions = staffing.tool_permissions.clone();
+    thread.agent_tool_permissions = tighten(
+        &thread.agent_tool_permissions,
+        &agent.definition.tool_permissions,
+    );
     thread.tool_budget = staffing.budget;
     // Staffed again after a removal: the staffing's tools apply once more.
     thread.named_tools = None;
@@ -172,17 +177,19 @@ fn held_now(
     state: &Snapshot,
     agents: &std::path::Path,
     thread: &Thread,
-) -> Option<std::collections::BTreeSet<a206_core::Capability>> {
+) -> Option<(
+    std::collections::BTreeSet<a206_core::Capability>,
+    std::collections::BTreeMap<String, a206_core::ToolPermission>,
+)> {
     let agent = thread.agent.as_ref().filter(|a| !a.deleted)?;
     let definition = crate::agents::find(agents, &agent.id).ok()?;
-    Some(
-        state
-            .staffing
-            .iter()
-            .find(|s| Some(s.project) == thread.project && s.agent == agent.id)
-            .map(|s| definition.holds(&s.capabilities))
-            .unwrap_or_default(),
-    )
+    let held = state
+        .staffing
+        .iter()
+        .find(|s| Some(s.project) == thread.project && s.agent == agent.id)
+        .map(|s| definition.holds(&s.capabilities))
+        .unwrap_or_default();
+    Some((held, definition.definition.tool_permissions))
 }
 
 /// Narrow each agent conversation to what its agent holds now, so one
@@ -197,7 +204,7 @@ pub(super) fn narrow_agent_conversations(
     let held: Vec<(Id, std::collections::BTreeSet<a206_core::Capability>)> = state
         .threads
         .iter()
-        .filter_map(|t| held_now(state, agents, t).map(|h| (t.id, h)))
+        .filter_map(|t| held_now(state, agents, t).map(|(h, _)| (t.id, h)))
         .collect();
     let mut changed = vec![];
     for (id, held) in held {
@@ -211,17 +218,59 @@ pub(super) fn narrow_agent_conversations(
     changed
 }
 
+/// What an agent conversation holds for a run: its capabilities and its
+/// agent's tool settings.
+pub(super) type RunGrant = (
+    std::collections::BTreeSet<a206_core::Capability>,
+    std::collections::BTreeMap<String, a206_core::ToolPermission>,
+);
+
 /// What agent conversation `thread`, about to run, is to hold: exactly what
 /// its agent holds now. An edit to the agent widens a conversation only
 /// from its next run (AGT-006), while narrowing applies at once. The caller
-/// installs it only once the run is admitted, so a refused send changes
-/// nothing. `None` when `thread` is no agent's conversation.
+/// installs it with [`swap_grant`] only once the run is admitted, so a
+/// refused send changes nothing. `None` when `thread` is no agent's
+/// conversation.
 pub(super) fn grant_for_run(
     state: &Snapshot,
     agents: &std::path::Path,
     thread: &Thread,
-) -> Option<std::collections::BTreeSet<a206_core::Capability>> {
+) -> Option<RunGrant> {
     held_now(state, agents, thread)
+}
+
+/// Give `thread` `grant`, returning what it held before.
+pub(super) fn swap_grant(thread: &mut Thread, (held, tools): RunGrant) -> RunGrant {
+    (
+        std::mem::replace(&mut thread.grant.capabilities, held),
+        std::mem::replace(&mut thread.agent_tool_permissions, tools),
+    )
+}
+
+/// The agent tool settings a conversation holding `current` keeps when its
+/// agent's become `next`, before its next run: each only where it is no
+/// looser. A tool `next` sets that `current` does not is taken only when it
+/// denies or asks, never at Allow, which may be looser than the tool's own
+/// default; one `current` allows that `next` leaves unset goes back to its
+/// default, no looser than Allow. Any other loosening waits for the run.
+pub(super) fn tighten(
+    current: &std::collections::BTreeMap<String, a206_core::ToolPermission>,
+    next: &std::collections::BTreeMap<String, a206_core::ToolPermission>,
+) -> std::collections::BTreeMap<String, a206_core::ToolPermission> {
+    use a206_core::ToolPermission::Allow;
+    let mut kept: std::collections::BTreeMap<_, _> = current
+        .iter()
+        .filter_map(|(tool, held)| match next.get(tool) {
+            Some(set) => Some((tool.clone(), (*held).min(*set))),
+            None => (*held != Allow).then(|| (tool.clone(), *held)),
+        })
+        .collect();
+    for (tool, set) in next {
+        if *set != Allow {
+            kept.entry(tool.clone()).or_insert(*set);
+        }
+    }
+    kept
 }
 
 /// Narrow each of `agent`'s conversations to what its new definition gives
@@ -240,8 +289,14 @@ fn regrant(state: &mut Snapshot, agent: &Agent) -> Vec<Id> {
             .find(|s| Some(s.project) == thread.project && s.agent == agent.id())
             .map(|s| agent.holds(&s.capabilities))
             .unwrap_or_default();
-        if !thread.grant.capabilities.is_subset(&held) {
+        // Tool settings tighten at once and loosen from the next run.
+        let tools = tighten(
+            &thread.agent_tool_permissions,
+            &agent.definition.tool_permissions,
+        );
+        if !thread.grant.capabilities.is_subset(&held) || thread.agent_tool_permissions != tools {
             thread.grant.capabilities.retain(|c| held.contains(c));
+            thread.agent_tool_permissions = tools;
             changed.push(thread.id);
         }
     }
@@ -450,7 +505,11 @@ impl Gateway {
             // Every tool is denied: settings it had become Deny, and an empty
             // task scope denies the rest, here and in every helper below.
             thread.grant.capabilities.clear();
-            for permission in thread.tool_permissions.values_mut() {
+            for permission in thread
+                .tool_permissions
+                .values_mut()
+                .chain(thread.agent_tool_permissions.values_mut())
+            {
                 *permission = a206_core::ToolPermission::Deny;
             }
             thread.named_tools = Some(Default::default());
@@ -782,6 +841,7 @@ pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.subagent_models = fresh.subagent_models;
     thread.grant = fresh.grant;
     thread.tool_permissions = fresh.tool_permissions;
+    thread.agent_tool_permissions = fresh.agent_tool_permissions;
     thread.tool_budget = fresh.tool_budget;
     thread.named_tools = fresh.named_tools;
 }
@@ -888,6 +948,7 @@ mod tests {
             helper_models: vec![],
             capabilities: None,
             everywhere: everywhere.iter().copied().collect(),
+            tool_permissions: Default::default(),
             routes: vec![],
             reviewers: vec![],
             skills: vec![],
@@ -936,18 +997,76 @@ mod tests {
             crate::agents::save(dir.path(), draft(&[Network]), Some(&saved.digest)).unwrap();
         assert!(regrant(&mut state, &saved).is_empty());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
-        let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap());
-        assert_eq!(held, Some([ReadWorkspace, Network].into()));
+        let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap()).unwrap();
+        assert_eq!(held.0, [ReadWorkspace, Network].into());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
-        state.threads[0].grant.capabilities = held.unwrap();
+        swap_grant(&mut state.threads[0], held);
+        assert_eq!(grant(&state, id), [ReadWorkspace, Network].into());
         // Withdrawn, it goes at once.
         let saved = crate::agents::save(dir.path(), draft(&[]), Some(&saved.digest)).unwrap();
         assert_eq!(regrant(&mut state, &saved), [id]);
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        // Its tool settings tighten at once and loosen from the next run.
+        let tools = |state: &Snapshot| state.thread(id).unwrap().agent_tool_permissions.clone();
+        let mut strict = draft(&[]);
+        strict.tool_permissions = [("t".to_owned(), a206_core::ToolPermission::Deny)].into();
+        let saved = crate::agents::save(dir.path(), strict, Some(&saved.digest)).unwrap();
+        assert_eq!(regrant(&mut state, &saved), [id]);
+        assert_eq!(tools(&state), saved.definition.tool_permissions);
+        let mut loose = draft(&[]);
+        loose.tool_permissions = [("t".to_owned(), a206_core::ToolPermission::Allow)].into();
+        let strict_tools = saved.definition.tool_permissions.clone();
+        let saved = crate::agents::save(dir.path(), loose, Some(&saved.digest)).unwrap();
+        assert!(regrant(&mut state, &saved).is_empty());
+        assert_eq!(tools(&state), strict_tools);
+        let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap()).unwrap();
+        assert_eq!(tools(&state), strict_tools);
+        swap_grant(&mut state.threads[0], held);
+        assert_eq!(tools(&state), saved.definition.tool_permissions);
         // Unstaffed, it holds nothing.
         state.staffing.clear();
         assert_eq!(narrow_agent_conversations(&mut state, dir.path()), [id]);
         assert!(grant(&state, id).is_empty());
+    }
+
+    #[test]
+    fn agent_tool_settings_tighten_at_once_and_never_loosen_before_a_run() {
+        use a206_core::ToolPermission::*;
+        let map = |pairs: &[(&str, a206_core::ToolPermission)]| {
+            pairs
+                .iter()
+                .map(|(t, p)| ((*t).to_owned(), *p))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let current = map(&[
+            ("allowed", Allow),
+            ("asked", Ask),
+            ("denied", Deny),
+            ("kept", Allow),
+            ("loosened", Ask),
+        ]);
+        let next = map(&[
+            ("kept", Allow),
+            ("loosened", Allow),
+            ("new_allow", Allow),
+            ("new_ask", Ask),
+            ("new_deny", Deny),
+        ]);
+        assert_eq!(
+            tighten(&current, &next),
+            map(&[
+                // Removed: an Allow falls back to the tool's default, no
+                // looser; an Ask or a Deny waits for the next run.
+                ("asked", Ask),
+                ("denied", Deny),
+                ("kept", Allow),
+                ("loosened", Ask),
+                // New: a denial or an ask binds at once, an Allow waits.
+                ("new_ask", Ask),
+                ("new_deny", Deny),
+            ])
+        );
+        assert_eq!(tighten(&next, &next), next);
     }
 
     #[test]

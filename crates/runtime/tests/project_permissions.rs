@@ -10,6 +10,14 @@ use support::*;
 type Gateway = a206_runtime::gateway::Gateway;
 
 fn draft(id: &str, everywhere: &[Capability]) -> AgentDraft {
+    draft_setting(id, everywhere, &[])
+}
+
+fn draft_setting(
+    id: &str,
+    everywhere: &[Capability],
+    tools: &[(&str, ToolPermission)],
+) -> AgentDraft {
     AgentDraft {
         id: id.to_owned(),
         name: nonce(),
@@ -21,6 +29,7 @@ fn draft(id: &str, everywhere: &[Capability]) -> AgentDraft {
         helper_models: vec![],
         capabilities: None,
         everywhere: everywhere.iter().copied().collect(),
+        tool_permissions: tools.iter().map(|(t, p)| ((*t).to_owned(), *p)).collect(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],

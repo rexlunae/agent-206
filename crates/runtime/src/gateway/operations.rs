@@ -470,7 +470,7 @@ impl Gateway {
         )?;
         if let Some(team) = team {
             thread.subagent_models = parent.subagent_models.clone();
-            thread.tool_permissions = parent.tool_permissions.clone();
+            thread.tool_permissions = parent.strictest_tool_settings();
             thread.team = Some(Box::new(team));
         }
         let updated = &mut store.state.work_items[item_index];

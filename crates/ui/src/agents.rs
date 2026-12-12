@@ -180,6 +180,7 @@ pub(crate) mod tests {
                 helper_models: Vec::new(),
                 capabilities: None,
                 everywhere: Default::default(),
+                tool_permissions: Default::default(),
                 routes: Vec::new(),
                 reviewers: Vec::new(),
                 skills: Vec::new(),

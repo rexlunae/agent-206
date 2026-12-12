@@ -2665,8 +2665,7 @@ impl Gateway {
             thread.error = None;
             // The previous run's cost is not this run's.
             thread.run_usage = None;
-            let replaced_grant =
-                granted.map(|held| std::mem::replace(&mut thread.grant.capabilities, held));
+            let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -2688,7 +2687,7 @@ impl Gateway {
                         *store.thread_mut(id)? = previous;
                     } else if let Some(grant) = replaced_grant {
                         // A refused run gains nothing a later save could keep.
-                        store.thread_mut(id)?.grant.capabilities = grant;
+                        staffing::swap_grant(store.thread_mut(id)?, grant);
                     }
                     return Err(error);
                 }
@@ -2744,7 +2743,7 @@ impl Gateway {
                 if let Some(previous) = previous {
                     *store.thread_mut(id)? = previous;
                 } else if let Some(grant) = replaced_grant {
-                    store.thread_mut(id)?.grant.capabilities = grant;
+                    staffing::swap_grant(store.thread_mut(id)?, grant);
                 }
                 // The thread stays as last saved: no run to cancel or steer.
                 self.withdraw(id);
@@ -4414,6 +4413,7 @@ mod tests {
                 helper_models: vec![],
                 capabilities: None,
                 everywhere: Default::default(),
+                tool_permissions: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

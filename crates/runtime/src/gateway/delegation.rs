@@ -426,12 +426,17 @@ impl Delegator {
     ) -> Result<Child> {
         named.retain(|tool| !withheld.contains(&tool.as_str()));
         let mut store = self.base.lock()?;
-        let mut permissions: BTreeMap<String, ToolPermission> = store
-            .thread(caller)?
-            .tool_permissions
+        // The caller's settings of the named tools, the strictest of its
+        // staffing's and its agent's where both set one: the caller's own
+        // setting still caps the helper's at every call.
+        let caller_thread = store.thread(caller)?;
+        let mut permissions: BTreeMap<String, ToolPermission> = named
             .iter()
-            .filter(|(tool, _)| named.contains(tool.as_str()))
-            .map(|(tool, permission)| (tool.clone(), *permission))
+            .filter_map(|tool| {
+                caller_thread
+                    .strictest_tool_setting(tool)
+                    .map(|permission| (tool.clone(), permission))
+            })
             .collect();
         // Withheld tools stay denied even if the user later widens the list.
         for tool in withheld {

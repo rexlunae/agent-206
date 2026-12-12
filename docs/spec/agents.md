@@ -33,6 +33,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
   | `model`, `connection` | no | The model it uses, by the name the provider's API lists, and the connection label when several list it | |
   | `helper_models` | no | Models its helpers may use | |
   | `capabilities` | no | The most this agent may hold anywhere; absent means its function's ceiling | |
+  | `tools` | no | Its settings (allow, ask, deny) of tools that use no capability toward a project, the same on every project (AGT-034) | 1,024 |
   | `everywhere` | no | What it may do on every project it is staffed on: capabilities that act beyond any one project (D-14), within its ceiling; empty by default | |
   | `routes` | no | Agents it may hand tickets to ([Routing](#routing)) | 32 |
   | `reviewers` | no | Agents that review its tickets before they close | 8 |
@@ -137,9 +138,13 @@ to that project: what acts beyond it is granted on the agent (D-14).
 - **AGT-033** Removing a staffing record MUST stop the agent's runs in that
   project and leave its open tickets there assigned and shown as waiting on an
   unstaffed agent.
-- **AGT-034** A tool that uses no capability toward a project MUST take its
-  setting from the agent, the same on every project, and a project's staffing
-  MUST set only tools that use a capability toward that project (D-14).
+- **AGT-034** In an agent's conversation, a tool that uses no capability
+  toward a project MUST take its setting from the agent's `tools`, the same on
+  every project, and a project's staffing setting of such a tool (one saved
+  before D-14) MUST only narrow it, never widen it; a tool that uses a
+  capability toward the project MUST take its setting from that project's
+  staffing (D-14). A change to the agent's `tools` MUST tighten its
+  conversations at once and MAY loosen them only from their next run.
 
 ## Inbox and how an agent is woken
 
