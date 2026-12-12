@@ -1,7 +1,7 @@
 //! Moving profiles, teams and conversations without an agent over to agents
 //! through the gateway's commands (AGT-080 – AGT-083).
 use a206_core::{
-    AgentProfileDraft, AgentTeamDraft, Command, ErrorKind, Function, Id, Mode, Reply,
+    AgentDraft, AgentProfileDraft, AgentTeamDraft, Command, ErrorKind, Function, Id, Mode, Reply,
     migration::{MigrationNote, MigrationPlan, OldFile, OldFileKind},
     profiles::DIRECTORY as PROFILES,
     teams::DIRECTORY as TEAMS,
@@ -62,6 +62,54 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
     else {
         panic!("project creation failed");
     };
+    // A deleted agent's ID is not reused: the vault may still name it.
+    let carrier = format!("plan-{}", &project.id.simple().to_string()[..8]);
+    let saved = send(
+        &gateway,
+        Command::SaveAgent {
+            draft: AgentDraft {
+                id: carrier.clone(),
+                name: "Old".into(),
+                role: "Old.".into(),
+                personality: None,
+                function: Function::Plan,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            expected_digest: None,
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let Reply::Agent(old) = send(
+        &gateway,
+        Command::Agent {
+            id: carrier.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("agent read failed");
+    };
+    let deleted = send(
+        &gateway,
+        Command::DeleteAgent {
+            id: carrier.clone(),
+            expected_digest: old.digest,
+        },
+    )
+    .await;
+    assert_eq!(deleted, Reply::Ok);
+    let carrier = format!("{carrier}-2");
     for draft in [
         profile("lead", Some(Mode::Plan), "Lead."),
         profile("reviewer", Some(Mode::Review), "Review."),
@@ -99,7 +147,6 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
         .iter()
         .map(|a| a.draft.id.as_str())
         .collect();
-    let carrier = format!("plan-{}", &project.id.simple().to_string()[..8]);
     assert_eq!(ids, ["lead", "reviewer", carrier.as_str()]);
     // The project's coordinator conversation is the one to attach.
     assert_eq!(reviewed.conversations.len(), 1);

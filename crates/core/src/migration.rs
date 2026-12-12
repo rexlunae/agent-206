@@ -94,4 +94,17 @@ pub enum MigrationNote {
     /// A project already staffs the most agents it may, so these
     /// conversations stay without an agent.
     ProjectFull { project: Id, conversations: usize },
+    /// An agent's function does not allow these capabilities its profile
+    /// listed, so its agent is created without them.
+    Narrowed {
+        agent: String,
+        dropped: Vec<crate::Capability>,
+    },
+    /// An agent would not be a valid agent (for example, its profile's and
+    /// team's instructions together are too long), so it is not created,
+    /// and nothing of it is migrated.
+    Invalid { agent: String, reason: String },
+    /// The gateway already holds the most agents it may, so this one is not
+    /// created, and nothing of it is migrated.
+    NoRoom { agent: String },
 }

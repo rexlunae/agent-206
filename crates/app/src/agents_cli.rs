@@ -359,6 +359,19 @@ fn render_plan(plan: &MigrationPlan) -> String {
             } => format!(
                 "keep {conversations} conversations of project {project} without an agent: it staffs the most agents it may"
             ),
+            MigrationNote::Narrowed { agent, dropped } => {
+                let dropped: Vec<String> = dropped.iter().map(|c| format!("{c:?}")).collect();
+                format!(
+                    "agent {agent} is created without {}: its function does not allow them",
+                    dropped.join(", ")
+                )
+            }
+            MigrationNote::Invalid { agent, reason } => {
+                format!("skip agent {agent}: it would not be a valid agent ({reason})")
+            }
+            MigrationNote::NoRoom { agent } => {
+                format!("skip agent {agent}: the gateway holds the most agents it may")
+            }
         });
     }
     for file in &plan.old_files {

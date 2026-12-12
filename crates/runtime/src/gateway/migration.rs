@@ -30,6 +30,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// holding the digest the file had when it was migrated.
 const MIGRATED: &str = "migrated";
 
+/// What the gateway can take: how many more agents, and whether a draft
+/// is a valid agent (the reason it is not, for the user).
+pub(super) struct Room<F> {
+    pub agents: usize,
+    pub check: F,
+}
+
 /// What a conversation could do: the authority its migration agent's
 /// staffing must give it exactly.
 #[derive(PartialEq)]
@@ -50,6 +57,7 @@ pub(super) fn plan(
     teams: &AgentTeams,
     taken: impl Fn(&str) -> bool,
     migrated: impl Fn(OldFileKind, &str, &str) -> bool,
+    gateway: Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>>,
 ) -> MigrationPlan {
     let mut notes = vec![];
     let mut old_files = vec![];
@@ -295,6 +303,51 @@ pub(super) fn plan(
             agent: id.clone(),
         }));
     }
+    // Every agent as it will be written: capabilities within its final
+    // function, valid as a whole, and room for it, so applying cannot fail
+    // half way on a draft.
+    let mut dropped = vec![];
+    let mut room = gateway.agents;
+    for planned in &mut agents {
+        let draft = &mut planned.draft;
+        if let Some(capabilities) = &mut draft.capabilities {
+            let ceiling = draft.function.ceiling();
+            let above: Vec<_> = capabilities.difference(&ceiling).copied().collect();
+            if !above.is_empty() {
+                capabilities.retain(|c| ceiling.contains(c));
+                notes.push(MigrationNote::Narrowed {
+                    agent: draft.id.clone(),
+                    dropped: above,
+                });
+            }
+        }
+        if let Err(reason) = (gateway.check)(draft) {
+            notes.push(MigrationNote::Invalid {
+                agent: draft.id.clone(),
+                reason,
+            });
+            dropped.push(draft.id.clone());
+        } else if room == 0 {
+            notes.push(MigrationNote::NoRoom {
+                agent: draft.id.clone(),
+            });
+            dropped.push(draft.id.clone());
+        } else {
+            room -= 1;
+        }
+    }
+    agents.retain(|a| !dropped.contains(&a.draft.id));
+    for planned in &mut agents {
+        planned.draft.routes.retain(|r| !dropped.contains(r));
+    }
+    staffing.retain(|s| !dropped.contains(&s.agent));
+    conversations.retain(|c| !dropped.contains(&c.agent));
+    // A project's first staffing is its default (AGT-032).
+    let mut seen = BTreeSet::new();
+    for record in &mut staffing {
+        record.default = seen.insert(record.project)
+            && !state.staffing.iter().any(|s| s.project == record.project);
+    }
     let mut plan = MigrationPlan {
         digest: String::new(),
         agents,
@@ -371,8 +424,12 @@ impl Gateway {
         let root = store.root.clone();
         let agents_dir = root.join(a206_core::agents::DIRECTORY);
         // Agents first: a conversation is attached only to one that exists.
+        // Each profile and team is marked as soon as its agent is written,
+        // so if a later step fails, a fresh plan lists it as migrated
+        // rather than as an ID collision.
         for planned in &plan.agents {
             crate::agents::save(&agents_dir, planned.draft.clone(), None)?;
+            mark(&root, &planned.source, &teams)?;
         }
         let mut events = vec![];
         for staffing in &plan.staffing {
@@ -391,38 +448,6 @@ impl Gateway {
             });
         }
         store.persist_all(events)?;
-        // Mark each migrated file with the digest it had, so a later plan
-        // skips it and confirming removes only that exact file.
-        for planned in &plan.agents {
-            let AgentSource::Profile {
-                profile,
-                coordinates,
-                ..
-            } = &planned.source
-            else {
-                continue;
-            };
-            if let Ok(file) =
-                crate::agent_profiles::find(&directory(&root, OldFileKind::Profile), profile)
-            {
-                crate::agent_profiles::set_mark(
-                    &directory(&root, OldFileKind::Profile),
-                    profile,
-                    MIGRATED,
-                    Some(&file.digest),
-                )?;
-            }
-            for team in coordinates {
-                if let Some(team) = teams.teams.iter().find(|t| &t.id == team) {
-                    crate::agent_profiles::set_mark(
-                        &directory(&root, OldFileKind::Team),
-                        &team.id,
-                        MIGRATED,
-                        Some(&team.digest),
-                    )?;
-                }
-            }
-        }
         let applied = plan_under(&store)?.0;
         drop(store);
         self.policy_changed();
@@ -459,6 +484,33 @@ impl Gateway {
     }
 }
 
+/// Mark the profile `source` names, and the teams it coordinates, as
+/// migrated with the digests they have.
+fn mark(root: &std::path::Path, source: &AgentSource, teams: &AgentTeams) -> Result<()> {
+    let AgentSource::Profile {
+        profile,
+        coordinates,
+        ..
+    } = source
+    else {
+        return Ok(());
+    };
+    let profiles = directory(root, OldFileKind::Profile);
+    let file = crate::agent_profiles::find(&profiles, profile)?;
+    crate::agent_profiles::set_mark(&profiles, profile, MIGRATED, Some(&file.digest))?;
+    for team in coordinates {
+        if let Some(team) = teams.teams.iter().find(|t| &t.id == team) {
+            crate::agent_profiles::set_mark(
+                &directory(root, OldFileKind::Team),
+                &team.id,
+                MIGRATED,
+                Some(&team.digest),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// The plan under the state lock `store`, with the teams it read.
 fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)> {
     let root = &store.root;
@@ -466,12 +518,8 @@ fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)
     let teams = crate::agent_teams::load(&directory(root, OldFileKind::Team))?;
     let agents_dir = root.join(a206_core::agents::DIRECTORY);
     let agents: Agents = crate::agents::load(&agents_dir)?;
-    let mut retired = BTreeSet::new();
     let mut marks = BTreeMap::new();
     for profile in &profiles.profiles {
-        if crate::agents::retired(&agents_dir, &profile.id)?.is_some() {
-            retired.insert(profile.id.clone());
-        }
         let dir = directory(root, OldFileKind::Profile);
         if let Some(mark) = crate::agent_profiles::mark(&dir, &profile.id, MIGRATED)? {
             marks.insert((OldFileKind::Profile, profile.id.clone()), mark);
@@ -489,14 +537,26 @@ fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)
                 .problems
                 .iter()
                 .any(|p| p.file.trim_end_matches(".toml") == id)
-            || retired.contains(id)
+            // A retired ID may still be named in the vault: reusing it
+            // needs the user's `vault forget-agent` first. An ID whose mark
+            // cannot be read counts as taken.
+            || !matches!(crate::agents::retired(&agents_dir, id), Ok(None))
     };
     let migrated = |kind, id: &str, digest: &str| {
         marks
             .get(&(kind, id.to_owned()))
             .is_some_and(|mark| mark == digest)
     };
-    let plan = plan(&store.state, &profiles, &teams, taken, migrated);
+    let gateway = Room {
+        agents: a206_core::agents::MAX_AGENTS
+            .saturating_sub(agents.agents.len() + agents.problems.len()),
+        check: |draft: &AgentDraft| {
+            crate::agents::checked(draft.clone())
+                .map(drop)
+                .map_err(|error| error.to_string())
+        },
+    };
+    let plan = plan(&store.state, &profiles, &teams, taken, migrated, gateway);
     Ok((plan, teams))
 }
 
@@ -543,6 +603,16 @@ mod tests {
         (dir, state, project)
     }
 
+    fn room(agents: usize) -> Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>> {
+        Room {
+            agents,
+            check: |draft: &AgentDraft| match draft.id.as_str() {
+                "broken" => Err("too long".to_owned()),
+                _ => Ok(()),
+            },
+        }
+    }
+
     fn none() -> AgentTeams {
         AgentTeams {
             teams: vec![],
@@ -584,7 +654,14 @@ mod tests {
         let loose_id = loose.id;
         state.threads.extend([owned, helper, loose]);
 
-        let plan = plan(&state, &no_profiles(), &none(), |_| false, |_, _, _| false);
+        let plan = plan(
+            &state,
+            &no_profiles(),
+            &none(),
+            |_| false,
+            |_, _, _| false,
+            room(128),
+        );
         let short = &project.simple().to_string()[..8];
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(
@@ -648,7 +725,14 @@ mod tests {
     }
 
     fn plan_of(state: &Snapshot, taken: impl Fn(&str) -> bool) -> MigrationPlan {
-        plan(state, &no_profiles(), &none(), taken, |_, _, _| false)
+        plan(
+            state,
+            &no_profiles(),
+            &none(),
+            taken,
+            |_, _, _| false,
+            room(128),
+        )
     }
 
     #[test]
@@ -694,6 +778,7 @@ mod tests {
             |kind, id, digest| {
                 kind == OldFileKind::Profile && id == "old" && digest == "old digest"
             },
+            room(128),
         );
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.as_str()).collect();
         assert_eq!(ids, ["lead", "reviewer"]);
@@ -742,6 +827,67 @@ mod tests {
                 id: "old".into(),
                 digest: "old digest".into(),
             }]
+        );
+        assert!(plan.staffing.is_empty() && plan.conversations.is_empty());
+    }
+
+    #[test]
+    fn every_agent_is_checked_before_anything_is_written() {
+        let read: &[Capability] = &[Capability::ReadWorkspace];
+        let (_dir, state, _) = state(&[(Mode::Code, read)]);
+        let mut lead = profile("lead", Some(Mode::Code));
+        lead.capabilities = Some([Capability::ReadWorkspace, Capability::WriteWorkspace].into());
+        let profiles = AgentProfiles {
+            profiles: vec![
+                profile("broken", Some(Mode::Review)),
+                lead,
+                profile("member", Some(Mode::Review)),
+            ],
+            problems: vec![],
+        };
+        let teams = AgentTeams {
+            teams: vec![AgentTeam {
+                id: "crew".into(),
+                name: "Crew".into(),
+                description: None,
+                coordinator: "lead".into(),
+                members: vec!["broken".into(), "member".into()],
+                instructions: String::new(),
+                digest: "crew digest".into(),
+            }],
+            problems: vec![],
+        };
+        // Room for two agents: the conversations' carrier does not fit.
+        let plan = plan(
+            &state,
+            &profiles,
+            &teams,
+            |_| false,
+            |_, _, _| false,
+            room(2),
+        );
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.as_str()).collect();
+        assert_eq!(ids, ["lead", "member"]);
+        let lead = &plan.agents[0].draft;
+        // A Manage coordinator cannot write the workspace its profile could.
+        assert_eq!(lead.function, Function::Manage);
+        assert_eq!(lead.capabilities, Some([Capability::ReadWorkspace].into()));
+        // An agent not created is not routed to.
+        assert_eq!(lead.routes, ["member"]);
+        let carrier = format!("code-{}", &state.projects[0].id.simple().to_string()[..8]);
+        assert_eq!(
+            plan.notes,
+            [
+                MigrationNote::Invalid {
+                    agent: "broken".into(),
+                    reason: "too long".into()
+                },
+                MigrationNote::Narrowed {
+                    agent: "lead".into(),
+                    dropped: vec![Capability::WriteWorkspace]
+                },
+                MigrationNote::NoRoom { agent: carrier },
+            ]
         );
         assert!(plan.staffing.is_empty() && plan.conversations.is_empty());
     }
