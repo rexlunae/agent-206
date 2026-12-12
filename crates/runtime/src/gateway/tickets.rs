@@ -1175,9 +1175,7 @@ fn reviews(store: &Store, agents: &std::path::Path, ticket: &Ticket, agent: &str
         return Ok(false);
     }
     match crate::agents::find(agents, agent) {
-        // One whose function starts no conversation (Operate, Manage)
-        // would hold the review with no run to do it.
-        Ok(found) => Ok(!found.definition.disabled && found.definition.function.mode().is_some()),
+        Ok(found) => Ok(!found.definition.disabled),
         // Listed but deleted since: it reviews nothing.
         Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
         Err(error) => Err(error.into()),

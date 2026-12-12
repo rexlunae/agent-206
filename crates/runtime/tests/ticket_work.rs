@@ -1530,6 +1530,25 @@ impl Desk {
     }
 
     /// [`Desk::add_reviewed_agent`], with `function`.
+    /// Disable `agent`: it keeps its staffing but starts nothing (AGT-007).
+    async fn disable(&self, agent: &str) {
+        let Reply::Agent(found) = request(&self.gateway, Command::Agent { id: agent.into() }).await
+        else {
+            panic!("agent unavailable");
+        };
+        let mut draft = found.definition.clone();
+        draft.disabled = true;
+        let saved = request(
+            &self.gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: Some(found.digest.clone()),
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+    }
+
     async fn add_agent_as(
         &self,
         routes: Vec<String>,
@@ -2409,11 +2428,10 @@ async fn a_reviewer_returns_or_approves_the_work() {
     let (model, mut requests) = connect(&gateway, api).await;
     let desk = Desk::open(workspace.path(), gateway, None, 1).await;
     let reviewer = desk.add_agent(vec![], Some(model.clone()), 8).await;
-    // Listed first, but its function starts no conversation: it is passed
-    // over, as it could never do the review.
-    let manager = desk
-        .add_agent_as(vec![], vec![], None, 8, Function::Manage)
-        .await;
+    // Listed first, but disabled: it is passed over, as it could never do
+    // the review.
+    let manager = desk.add_agent(vec![], None, 8).await;
+    desk.disable(&manager).await;
     let owner = desk
         .add_reviewed_agent(
             vec![],
@@ -2891,10 +2909,9 @@ async fn listed_reviewers_keep_the_owner_from_closing_its_own_work() {
     let api = ProviderApi::OpenAi;
     let (model, mut requests) = connect(&gateway, api).await;
     let desk = Desk::open(workspace.path(), gateway, None, 1).await;
-    // Its only reviewer starts no conversation, so it can review nothing.
-    let manager = desk
-        .add_agent_as(vec![], vec![], None, 8, Function::Manage)
-        .await;
+    // Its only reviewer is disabled, so it can review nothing.
+    let manager = desk.add_agent(vec![], None, 8).await;
+    desk.disable(&manager).await;
     let owner = desk
         .add_reviewed_agent(vec![], vec![manager], Some(model), 8)
         .await;

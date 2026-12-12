@@ -63,7 +63,6 @@ pub(super) fn Staffed(agent: Agent) -> Element {
     };
     let mut open = use_signal(|| None::<Open>);
     let disabled = agent.definition.disabled;
-    let can_converse = agent.definition.function.mode().is_some();
     let name = agent.definition.name.clone();
     let has_any_projects = crate::use_snapshot(|s| !s.projects.is_empty());
     rsx! {
@@ -98,7 +97,7 @@ pub(super) fn Staffed(agent: Agent) -> Element {
                             MenuButton { label: AccessibleName::try_from(format!("Staffing on {project}")).unwrap_or(name!("Staffing")),
                                 icon_label: AccessibleName::try_from(format!("Staffing on {project}")).unwrap_or(name!("Staffing")),
                                 size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                entries: row_entries(can_converse && !disabled && state.ready()),
+                                entries: row_entries(!disabled && state.ready()),
                                 onselect: {
                                     let (agent, title) = (id.clone(), name.clone());
                                     move |chosen: String| match chosen.as_str() {
@@ -113,9 +112,6 @@ pub(super) fn Staffed(agent: Agent) -> Element {
                         } },
                     }
                 }
-            }
-            if !can_converse {
-                Text { tone: TextTone::Muted, "Conversations with {agent.definition.function.label()} agents are not available yet; they work through tickets." }
             }
         }
         match open() {

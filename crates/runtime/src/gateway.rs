@@ -2235,6 +2235,11 @@ impl Gateway {
     fn save_settings(&self, mut settings: Box<Settings>) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         messengers::validate(&settings.messengers)?;
+        // A messenger chat starts a plain conversation (INT-070 binds it to
+        // an agent later), which never runs in an agent-only mode.
+        for messenger in &settings.messengers {
+            not_agent_only(messenger.mode)?;
+        }
         pushes::validate(&mut settings.git_credentials)?;
         a206_core::web_search::validate(&settings.search_services)?;
         let mut backend_kinds = BTreeSet::new();
@@ -2264,6 +2269,13 @@ impl Gateway {
             check(
                 settings.prompts.iter().filter(|p| p.mode == mode).count() == 1,
                 GatewayError::Invalid("each mode needs exactly one prompt"),
+            )?;
+        }
+        // Operate and Manage may have one; without it they take their default.
+        for mode in [Mode::Operate, Mode::Manage] {
+            check(
+                settings.prompts.iter().filter(|p| p.mode == mode).count() <= 1,
+                GatewayError::Invalid("each mode has at most one prompt"),
             )?;
         }
         for prompt in &mut settings.prompts {
@@ -2563,6 +2575,14 @@ impl Gateway {
                 .iter()
                 .find(|p| p.mode == current.mode)
                 .map(|p| p.prompt.clone())
+                // Operate and Manage have no prompt among settings saved
+                // before they existed; they take their default.
+                .or_else(|| {
+                    current
+                        .mode
+                        .agent_only()
+                        .then(|| current.mode.default_prompt().to_owned())
+                })
                 .ok_or(GatewayError::Invalid("mode prompt missing"))?;
             let prompt = with_profile(prompt, current);
             let backend = match (&selection, current.backend) {
@@ -3131,6 +3151,7 @@ impl Gateway {
                     !title.trim().is_empty() && title.len() <= 512,
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
+                not_agent_only(mode)?;
                 let mut thread = Thread::new(title, mode);
                 let mut store = self.lock()?;
                 // Standalone conversations have no attached project, so grant
@@ -3243,6 +3264,7 @@ impl Gateway {
                 // helper the mode of the agent it works as (RUN-050).
                 if thread.mode != mode {
                     staffing::check_not_staffed(thread)?;
+                    not_agent_only(mode)?;
                     check(
                         thread.works_as.is_none(),
                         GatewayError::Denied(
@@ -4186,6 +4208,17 @@ fn listing_expired(snapshot: &Snapshot, key: &ModelKey) -> bool {
     let mut catalogs = snapshot.catalogs.iter().filter(listed).peekable();
     catalogs.peek().is_some() && catalogs.all(|c| c.stale(now()))
 }
+/// Refuse a mode only an agent's conversation runs in (Operate, Manage)
+/// for a conversation the user or a delegating conversation configures.
+pub(super) fn not_agent_only(mode: Mode) -> Result<()> {
+    check(
+        !mode.agent_only(),
+        GatewayError::Invalid(
+            "Operate and Manage are agent functions: start a conversation with an agent of that function",
+        ),
+    )
+}
+
 /// Refuses a model no live catalog lists: with
 /// [`GatewayError::CatalogExpired`] when only expired catalogs list it, so a
 /// caller can tell a listing a refresh restores from a model that is gone.

@@ -87,6 +87,7 @@ impl Gateway {
 
 impl Gateway {
     pub(super) async fn create_subagent(&self, parent: Id, spawn: Spawn) -> Result<Reply> {
+        super::not_agent_only(spawn.mode)?;
         let profile = match spawn.profile.clone() {
             Some(id) => Some(self.agent_profile(id).await?),
             None => None,
@@ -136,13 +137,7 @@ impl Gateway {
                 crate::agents::find(&agents, &other)?
             }
         };
-        let mode = works_as
-            .definition
-            .function
-            .mode()
-            .ok_or(GatewayError::Invalid(
-                "helpers working as Operate and Manage agents are not available yet",
-            ))?;
+        let mode = works_as.definition.function.mode();
         let mut thread = Thread::new(title, mode);
         thread.project = parent_thread.project;
         thread.parent = Some(parent);
@@ -166,6 +161,7 @@ impl Gateway {
     /// the subagent models `parent` permits, with `parent`'s tool
     /// permissions, only from the team's member profiles.
     pub(super) async fn start_team(&self, parent: Id, team: String, spawn: Spawn) -> Result<Reply> {
+        super::not_agent_only(spawn.mode)?;
         let (_, coordinator, record) = self.agent_team(team).await?;
         let mut store = self.lock()?;
         let parent_thread = store.thread(parent)?;
@@ -217,6 +213,7 @@ pub(super) fn subagent(
         requested,
         ..
     } = spawn;
+    super::not_agent_only(mode)?;
     validate_model(&store.state, &model)?;
     let parent_thread = store.thread(parent)?;
     check(

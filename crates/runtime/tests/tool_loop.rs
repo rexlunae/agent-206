@@ -3566,13 +3566,102 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         Reply::Error(report) => Some(report.kind),
         _ => None,
     };
-    // Not staffed, disabled, or a function without a mode yet: refused.
+    // Not staffed or disabled: refused.
     assert_eq!(
         kind(start("unstaffed").await),
         Some(ErrorKind::PermissionDenied)
     );
     assert_eq!(kind(start("idle").await), Some(ErrorKind::PermissionDenied));
-    assert_eq!(kind(start("books").await), Some(ErrorKind::InvalidRequest));
+    // An Operate agent's conversation runs in its function (AGT-010).
+    let Reply::Thread(books) = start("books").await else {
+        panic!("Operate agent conversation refused");
+    };
+    assert_eq!(books.mode, Mode::Operate);
+    // Staffed with UseSecret, it is offered the credential listing
+    // (AUTH-084), which no other function's ceiling allows.
+    let mut secret = staffing("books");
+    secret.capabilities.insert(Capability::UseSecret);
+    let set = rig
+        .run(Command::SetStaffing {
+            staffing: secret,
+            expected: Some(staffing("books")),
+        })
+        .await;
+    assert_eq!(set, Reply::Ok);
+    let Reply::Thread(keeper) = start("books").await else {
+        panic!("Operate agent conversation refused");
+    };
+    assert!(keeper.grant.capabilities.contains(&Capability::UseSecret));
+    // The credential tools are offered only while the user has a vault;
+    // listing them reads nothing from it.
+    let vault = a206_broker::vault_path(rig._state.path());
+    std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
+    std::fs::write(&vault, b"").unwrap();
+    let Reply::Tools(list) = rig.run(Command::ListTools { thread: keeper.id }).await else {
+        panic!("tool listing failed");
+    };
+    let listing = list
+        .tools
+        .iter()
+        .find(|t| t.name == "credential_list")
+        .expect("credential_list is offered");
+    assert!(listing.missing.is_empty(), "{listing:?}");
+    std::fs::remove_file(&vault).unwrap();
+    // A conversation without an agent never runs in Operate or Manage.
+    for mode in [Mode::Operate, Mode::Manage] {
+        assert_eq!(
+            kind(
+                rig.run(Command::CreateThread {
+                    title: nonce(),
+                    mode
+                })
+                .await
+            ),
+            Some(ErrorKind::InvalidRequest)
+        );
+        assert_eq!(
+            kind(
+                rig.run(Command::ConfigureThread {
+                    id: rig.thread,
+                    mode,
+                    model: Some(rig.model.clone()),
+                    subagent_models: Default::default(),
+                })
+                .await
+            ),
+            Some(ErrorKind::InvalidRequest)
+        );
+        // Nor does a subagent, a profile's subagent or a team coordinator:
+        // only an agent's own definition gives these modes.
+        let spawns = [
+            Command::CreateSubagent {
+                parent: rig.thread,
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+            },
+            Command::CreateProfileSubagent {
+                parent: rig.thread,
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+                profile: "reviewer".into(),
+            },
+            Command::StartTeam {
+                parent: rig.thread,
+                team: "crew".into(),
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+            },
+        ];
+        for spawn in spawns {
+            assert_eq!(kind(rig.run(spawn).await), Some(ErrorKind::InvalidRequest));
+        }
+    }
 
     let Reply::Thread(thread) = start("coder").await else {
         panic!("agent conversation refused");
