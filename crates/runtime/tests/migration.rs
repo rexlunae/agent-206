@@ -63,7 +63,7 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
         panic!("project creation failed");
     };
     // A deleted agent's ID is not reused: the vault may still name it.
-    let carrier = format!("plan-{}", &project.id.simple().to_string()[..8]);
+    let carrier = "plan".to_owned();
     let saved = send(
         &gateway,
         Command::SaveAgent {

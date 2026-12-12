@@ -122,6 +122,27 @@ fn an_agent_file_refuses_what_it_cannot_use() {
         refused("capabilities = [\"execute\"]"),
         AgentError::AboveCeiling(Capability::Execute)
     ));
+    // `everywhere` grants only what acts beyond a project (D-14), within
+    // the function's ceiling and the agent's own capabilities.
+    assert!(matches!(
+        refused("everywhere = [\"read_workspace\"]"),
+        AgentError::TowardProject(Capability::ReadWorkspace)
+    ));
+    assert!(matches!(
+        refused("everywhere = [\"network\"]"),
+        AgentError::AboveCeiling(Capability::Network)
+    ));
+    let research = "name = \"a\"\nrole = \"b\"\nfunction = \"research\"\n";
+    assert!(matches!(
+        parse(source(
+            "me",
+            &format!("{research}capabilities = [\"read_workspace\"]\neverywhere = [\"network\"]")
+        ))
+        .unwrap_err(),
+        AgentError::AboveOwn(Capability::Network)
+    ));
+    let granted = parse(source("me", &format!("{research}everywhere = [\"network\"]"))).unwrap();
+    assert_eq!(granted.definition.everywhere, [Capability::Network].into());
     assert!(matches!(refused("routes = [\"me\"]"), AgentError::Itself));
     assert!(matches!(
         refused("reviewers = [\"Not An Id\"]"),

@@ -315,6 +315,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_agent_holds_its_projects_grant_toward_it_and_its_own_beyond_it() {
+        let agent = |own: Option<BTreeSet<Capability>>, everywhere: BTreeSet<Capability>| Agent {
+            definition: AgentDraft {
+                id: "r".into(),
+                name: "R".into(),
+                role: "r".into(),
+                personality: None,
+                function: Function::Research,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: own,
+                everywhere,
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            digest: String::new(),
+        };
+        let networked = agent(None, [Capability::Network].into());
+        // A project's grant of the network counts for nothing; reading the
+        // project comes only from the project's grant.
+        let project: BTreeSet<_> = [Capability::ReadWorkspace, Capability::Download].into();
+        assert_eq!(
+            networked.holds(&project),
+            [Capability::ReadWorkspace, Capability::Network].into()
+        );
+        assert_eq!(networked.holds(&BTreeSet::new()), [Capability::Network].into());
+        // Its own capabilities and its function's ceiling bound both.
+        let narrowed = agent(
+            Some([Capability::Network].into()),
+            [Capability::Network, Capability::Execute].into(),
+        );
+        assert_eq!(
+            narrowed.holds(&[Capability::ReadWorkspace, Capability::Execute].into()),
+            [Capability::Network].into()
+        );
+        for capability in [
+            Capability::ReadWorkspace,
+            Capability::WriteWorkspace,
+            Capability::Execute,
+            Capability::GitRead,
+            Capability::GitWrite,
+            Capability::ReviewPullRequests,
+        ] {
+            assert!(capability.toward_project());
+        }
+        for capability in [
+            Capability::Network,
+            Capability::Download,
+            Capability::Browser,
+            Capability::UseSecret,
+            Capability::ManageCredentials,
+            Capability::SpawnAgent,
+            Capability::ReadHarness,
+        ] {
+            assert!(!capability.toward_project());
+        }
+    }
+
+    #[test]
     fn functions_keep_their_modes_ceilings_and_add_operate_and_manage() {
         for function in Function::ALL {
             let mode = function.mode();

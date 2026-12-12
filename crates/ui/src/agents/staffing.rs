@@ -147,11 +147,24 @@ fn row_entries(can_talk: bool) -> Vec<MenuEntry> {
 
 /// What a staffing record grants, in a line.
 fn grant_summary(staffing: &Staffing) -> String {
-    let grants = match staffing.capabilities.len() {
+    let (here, beyond): (Vec<Capability>, Vec<Capability>) = staffing
+        .capabilities
+        .iter()
+        .partition(|c| c.toward_project());
+    let mut grants = match here.len() {
         0 => "No capabilities granted".to_owned(),
         1 => "1 capability granted".to_owned(),
         n => format!("{n} capabilities granted"),
     };
+    // An older record may grant what now goes on the agent: it no longer
+    // applies here, and the next change drops it.
+    if !beyond.is_empty() {
+        let names: Vec<&str> = beyond.iter().map(|c| c.label()).collect();
+        grants.push_str(&format!(
+            " · no longer granted here, grant on the agent instead: {}",
+            names.join(", ")
+        ));
+    }
     let budget = format!(
         "{} rounds and {} tool calls a run",
         staffing.budget.rounds, staffing.budget.tool_calls
@@ -326,5 +339,26 @@ mod tests {
         assert!(set.contains(&Capability::ReadWorkspace));
         grant(&mut set, Capability::ReadWorkspace, false);
         assert!(set.is_empty());
+    }
+
+    #[test]
+    fn a_grant_beyond_the_project_shows_as_no_longer_granted_here() {
+        let mut staffing = Staffing {
+            agent: "rae".into(),
+            project: Uuid::new_v4(),
+            capabilities: [Capability::ReadWorkspace].into(),
+            tool_permissions: BTreeMap::new(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: false,
+        };
+        let plain = grant_summary(&staffing);
+        assert!(plain.starts_with("1 capability granted"));
+        assert!(!plain.contains("no longer"));
+        staffing.capabilities.insert(Capability::Network);
+        let old = grant_summary(&staffing);
+        assert!(old.starts_with("1 capability granted"));
+        assert!(old.contains(Capability::Network.label()));
+        assert!(old.contains("no longer granted here"));
     }
 }

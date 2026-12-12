@@ -899,14 +899,13 @@ mod tests {
             |_, _, _| false,
             room(128),
         );
-        let short = &project.simple().to_string()[..8];
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(
             ids,
             [
-                format!("code-{short}"),
-                format!("code-{short}-2"),
-                format!("plan-{short}")
+                "code".to_owned(),
+                "code-2".to_owned(),
+                "plan".to_owned()
             ]
         );
         let names: Vec<_> = plan.agents.iter().map(|a| a.draft.name.as_str()).collect();
@@ -953,10 +952,10 @@ mod tests {
             daily_tokens: None,
             default: true,
         });
-        let first = format!("code-{short}");
+        let first = "code".to_owned();
         let again = plan_of(&state, |id| id == first);
-        assert_eq!(again.agents[0].draft.id, format!("code-{short}-2"));
-        assert_eq!(again.agents[1].draft.id, format!("code-{short}-3"));
+        assert_eq!(again.agents[0].draft.id, "code-2".to_owned());
+        assert_eq!(again.agents[1].draft.id, "code-3".to_owned());
         assert!(again.staffing.iter().all(|s| !s.default));
         assert_ne!(again.digest, plan.digest);
     }
@@ -970,6 +969,65 @@ mod tests {
             |_, _, _| false,
             room(128),
         )
+    }
+
+    #[test]
+    fn one_agent_carries_the_same_authority_on_every_project_and_holds_what_acts_beyond_them() {
+        // Research conversations that read the project and use the network,
+        // on two projects: one agent, granted the network on itself and
+        // staffed on each project with reading it.
+        let held: &[Capability] = &[Capability::ReadWorkspace, Capability::Network];
+        let (_dir, mut state, first) = state(&[(Mode::Research, held)]);
+        let second = Id::new_v4();
+        state.projects.push(Project {
+            id: second,
+            name: "Ledger".into(),
+            root: "/".into(),
+            manager: Id::new_v4(),
+        });
+        let mut elsewhere = Thread::new("t".into(), Mode::Research);
+        elsewhere.project = Some(second);
+        elsewhere.grant.capabilities = held.iter().copied().collect();
+        // The same mode with less beyond its project needs its own agent.
+        let mut narrower = elsewhere.clone();
+        narrower.id = Id::new_v4();
+        narrower.grant.capabilities = [Capability::ReadWorkspace].into();
+        state.threads.extend([elsewhere, narrower.clone()]);
+
+        let plan = plan_of(&state, |_| false);
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.as_str()).collect();
+        assert_eq!(ids, ["research", "research-2"]);
+        let carrier = &plan.agents[0];
+        assert_eq!(carrier.draft.everywhere, [Capability::Network].into());
+        assert_eq!(
+            carrier.source,
+            AgentSource::Conversations {
+                projects: vec![first, second],
+                mode: Mode::Research
+            }
+        );
+        assert!(plan.agents[1].draft.everywhere.is_empty());
+        let staffed: Vec<_> = plan
+            .staffing
+            .iter()
+            .map(|s| (s.agent.as_str(), s.project, s.capabilities.clone(), s.default))
+            .collect();
+        let read: BTreeSet<_> = [Capability::ReadWorkspace].into();
+        assert_eq!(
+            staffed,
+            [
+                ("research", first, read.clone(), true),
+                ("research", second, read.clone(), true),
+                ("research-2", second, read, false),
+            ]
+        );
+        assert_eq!(plan.conversations.len(), 4);
+        let narrower_agent = plan
+            .conversations
+            .iter()
+            .find(|c| c.conversation == narrower.id)
+            .map(|c| c.agent.as_str());
+        assert_eq!(narrower_agent, Some("research-2"));
     }
 
     #[test]
@@ -1118,7 +1176,7 @@ mod tests {
         assert_eq!(lead.function, Function::Manage);
         assert_eq!(lead.capabilities, Some([Capability::ReadWorkspace].into()));
         assert_eq!(lead.routes, ["member"]);
-        let carrier = format!("code-{}", &state.projects[0].id.simple().to_string()[..8]);
+        let carrier = "code".to_owned();
         assert_eq!(
             plan.notes,
             [
@@ -1147,14 +1205,13 @@ mod tests {
     #[test]
     fn a_group_with_no_free_id_stays_without_an_agent() {
         let read: &[Capability] = &[Capability::ReadWorkspace];
-        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let (_dir, state, _project) = state(&[(Mode::Code, read)]);
         let plan = plan_of(&state, |_| true);
-        let short = &project.simple().to_string()[..8];
         assert!(plan.agents.is_empty() && plan.conversations.is_empty());
         assert_eq!(
             plan.notes,
             [MigrationNote::NoRoom {
-                agent: format!("code-{short}")
+                agent: "code".to_owned()
             }]
         );
     }
@@ -1162,7 +1219,7 @@ mod tests {
     #[test]
     fn a_team_that_does_not_fit_leaves_its_room_to_later_agents() {
         let read: &[Capability] = &[Capability::ReadWorkspace];
-        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let (_dir, state, _project) = state(&[(Mode::Code, read)]);
         let profiles = AgentProfiles {
             profiles: vec![
                 profile("lead", Some(Mode::Code)),
@@ -1190,7 +1247,7 @@ mod tests {
             |_, _, _| false,
             room(1),
         );
-        let carrier = format!("code-{}", &project.simple().to_string()[..8]);
+        let carrier = "code".to_owned();
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(ids, std::slice::from_ref(&carrier));
         assert_eq!(plan.conversations.len(), 2);
