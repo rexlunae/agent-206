@@ -409,10 +409,14 @@ impl Lending {
             )?;
             // A route may outlive the agent it names: a deleted agent owns
             // nothing (its credentials went to the user), and one given a
-            // credential would keep its ID from being used again.
+            // credential would keep its ID from being used again. A disabled
+            // one keeps its credentials, disabled, which its manager may
+            // still maintain, but gets no new one.
+            let generating = matches!(change, a206_vault::OwnedChange::Generate { .. });
+            let owned_by = owned_by.map_err(|_| GatewayError::Denied("that agent was deleted"))?;
             check(
-                owned_by.is_ok_and(|owned_by| !owned_by.definition.disabled),
-                GatewayError::Denied("that agent was deleted or is disabled"),
+                !(generating && owned_by.definition.disabled),
+                GatewayError::Denied("that agent is disabled, so it gets no new credential"),
             )?;
         }
         let (root, pairing) = self.broker()?;
@@ -542,6 +546,37 @@ mod tests {
                 "{actor} for {owner}"
             );
         }
+        // A disabled teammate gets no new credential, but its manager still
+        // maintains the ones it has.
+        let Reply::Agent(coder) = send(&gateway, Command::Agent { id: "coder".into() }).await
+        else {
+            panic!("no agent");
+        };
+        let mut draft = coder.definition.clone();
+        draft.disabled = true;
+        let saved = send(
+            &gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: Some(coder.digest),
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+        let generate = a206_vault::OwnedChange::Generate {
+            name: word(),
+            label: word(),
+            secret: a206_vault::Generated::SshKey,
+            destinations: vec![],
+        };
+        assert!(matches!(
+            lending.change_owned("lead", "coder", generate).await,
+            Err(GatewayError::Denied(_))
+        ));
+        assert!(matches!(
+            lending.change_owned("lead", "coder", delete()).await,
+            Err(GatewayError::NotFound(_))
+        ));
     }
 
     /// A lend in flight keeps its ticket's closure from vouching for its
