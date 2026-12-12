@@ -1223,6 +1223,14 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             if !a206_vault::valid_agent_id(&owner) || !a206_vault::valid_agent_id(&actor) {
                 return Err(BrokerError::Invalid(InvalidRequest::AgentList));
             }
+            // The name becomes a generated SSH key's comment, which a line
+            // break would turn into a second `authorized_keys` line.
+            check_name(change.name())?;
+            if let a206_vault::OwnedChange::Generate { label, .. } = &change
+                && label.chars().any(char::is_control)
+            {
+                return Err(BrokerError::Invalid(InvalidRequest::CredentialLabel));
+            }
             match &mut change {
                 a206_vault::OwnedChange::Generate { destinations, .. }
                 | a206_vault::OwnedChange::Destinations { destinations, .. } => {

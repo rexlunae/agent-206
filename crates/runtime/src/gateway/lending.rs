@@ -393,14 +393,26 @@ impl Lending {
     ) -> Result<Option<String>> {
         if actor != owner {
             let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
-            let id = actor.to_owned();
-            let found =
-                tokio::task::spawn_blocking(move || crate::agents::find(&agents, &id)).await?;
+            let (id, target) = (actor.to_owned(), owner.to_owned());
+            let (found, owned_by) = tokio::task::spawn_blocking(move || {
+                (
+                    crate::agents::find(&agents, &id),
+                    crate::agents::find(&agents, &target),
+                )
+            })
+            .await?;
             check(
                 found.is_ok_and(|found| found.definition.routes.iter().any(|r| r == owner)),
                 GatewayError::Denied(
                     "you can change only your own credentials and those of agents you route tickets to",
                 ),
+            )?;
+            // A route may outlive the agent it names: a deleted agent owns
+            // nothing (its credentials went to the user), and one given a
+            // credential would keep its ID from being used again.
+            check(
+                owned_by.is_ok_and(|owned_by| !owned_by.definition.disabled),
+                GatewayError::Denied("that agent was deleted or is disabled"),
             )?;
         }
         let (root, pairing) = self.broker()?;
@@ -456,7 +468,11 @@ mod tests {
     async fn an_agent_changes_only_its_own_and_its_teams_credentials() {
         let profile = tempfile::tempdir().unwrap();
         let gateway = Gateway::open(profile.path()).unwrap();
-        for (id, routes) in [("coder", vec![]), ("lead", vec!["coder".to_owned()])] {
+        for (id, routes) in [
+            ("coder", vec![]),
+            ("gone", vec![]),
+            ("lead", vec!["coder".to_owned(), "gone".to_owned()]),
+        ] {
             let draft = AgentDraft {
                 id: id.to_owned(),
                 name: word(),
@@ -487,12 +503,26 @@ mod tests {
             .await;
             assert_eq!(saved, Reply::Ok);
         }
+        // A route left naming a deleted agent gives no access to it.
+        let Reply::Agent(gone) = send(&gateway, Command::Agent { id: "gone".into() }).await else {
+            panic!("no agent");
+        };
+        let deleted = send(
+            &gateway,
+            Command::DeleteAgent {
+                id: "gone".into(),
+                expected_digest: gone.digest,
+            },
+        )
+        .await;
+        assert_eq!(deleted, Reply::Ok);
         let lending = gateway.lending();
         let delete = || a206_vault::OwnedChange::Delete { name: word() };
         for (actor, owner) in [
             ("coder", "lead"),
             ("lead", "stranger"),
             ("stranger", "coder"),
+            ("lead", "gone"),
         ] {
             assert!(
                 matches!(

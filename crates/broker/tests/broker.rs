@@ -5797,6 +5797,22 @@ async fn the_gateway_changes_an_agents_own_credentials_without_seeing_a_value() 
         ),
         BrokerError::Invalid(InvalidRequest::Destination)
     );
+    // A line break in the name would reach an SSH key's comment.
+    assert_eq!(
+        denied(
+            gateway
+                .call(change(
+                    owner,
+                    generate(
+                        "k\nssh-ed25519 AAAA x",
+                        a206_vault::Generated::SshKey,
+                        vec![]
+                    )
+                ))
+                .await
+        ),
+        BrokerError::Invalid(InvalidRequest::Name)
+    );
     assert_eq!(
         changed(
             gateway

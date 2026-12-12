@@ -140,7 +140,11 @@ impl Vault {
         made: Generated,
         destinations: &[String],
     ) -> Result<Option<String>, Error> {
+        // A control character in the name would reach a generated SSH
+        // key's comment, where a line break adds an `authorized_keys` line.
         if reserved_credential_name(name)
+            || name.chars().any(char::is_control)
+            || label.chars().any(char::is_control)
             || label.trim().is_empty()
             || label.len() > MAX_OWNED_LABEL
             || !made.valid()
@@ -361,6 +365,7 @@ mod tests {
             generate_change(&random(), short),
             generate_change("__a206_owner:x", Generated::SshKey),
             generate_change("has:colon", Generated::SshKey),
+            generate_change("key\nssh-ed25519 AAAA extra", Generated::SshKey),
             OwnedChange::Generate {
                 name: random(),
                 label: " ".into(),
