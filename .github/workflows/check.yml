@@ -28,6 +28,7 @@ jobs:
       - run: cargo check -p agent206 --features tui --locked
       - run: cargo check -p agent206 --no-default-features --features web --target wasm32-unknown-unknown --locked
       - run: cargo test -p agent206 --no-default-features --test smoke --locked
+      - run: cargo test -p agent206 --no-default-features --test scenarios --locked
   linux-sandbox:
     # The desktop crate needs GTK; the Linux sandbox lives below it.
     runs-on: ubuntu-24.04
@@ -55,3 +56,4 @@ jobs:
       - run: cargo test -p a206-sandbox -p a206-mcp -p a206-runtime --locked
       # The bundled extension through the real, confined worker.
       - run: cargo test -p agent206 --no-default-features --test smoke --locked
+      - run: cargo test -p agent206 --no-default-features --test scenarios --locked

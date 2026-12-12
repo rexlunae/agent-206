@@ -1048,7 +1048,11 @@ pub(crate) mod tests {
         ] {
             assert!(html.contains(field), "{field}: {html}");
         }
-        assert!(html.contains("Add instance"), "{html}");
+        assert!(html.contains("Save and start"), "{html}");
+        assert!(
+            html.contains("Start engine immediately after saving"),
+            "{html}"
+        );
     }
 
     #[test]
