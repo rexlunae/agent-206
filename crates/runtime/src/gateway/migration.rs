@@ -1,0 +1,748 @@
+//! Moving agent profiles, teams and conversations without an agent over to
+//! agents (AGT-080 – AGT-083).
+//!
+//! [`plan`] computes, from the profiles, teams, agents and conversations as
+//! they are, what the migration would do; the user reviews that plan and
+//! applies it by its digest, so only what was reviewed is applied. Applying
+//! keeps the profile and team files; the user removes them by confirming
+//! afterwards (AGT-083).
+//!
+//! Conversations of one project and mode that held the same authority
+//! (capabilities, tool settings and run budget) share one migration agent
+//! staffed with exactly that authority, so no conversation can do anything
+//! after that it could not do before, and loses nothing (AGT-082).
+//! Conversations outside any project stay without an agent, and the plan
+//! says so.
+use super::{Gateway, GatewayError, Result, check, staffing::MAX_PER_PROJECT};
+use a206_core::{
+    AgentDraft, AgentModel, AgentProfiles, AgentTeams, Agents, EventKind, Function, Id, Mode,
+    Snapshot, Staffing, Thread, ToolBudget, ToolPermission,
+    agents::ThreadAgent,
+    migration::{
+        AgentSource, MigrationNote, MigrationPlan, OldFile, OldFileKind, PlannedAgent,
+        PlannedConversation,
+    },
+};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The suffix of the marker beside a migrated profile or team file,
+/// holding the digest the file had when it was migrated.
+const MIGRATED: &str = "migrated";
+
+/// What a conversation could do: the authority its migration agent's
+/// staffing must give it exactly.
+#[derive(PartialEq)]
+struct Authority<'a> {
+    project: Id,
+    mode: Mode,
+    capabilities: &'a BTreeSet<a206_core::Capability>,
+    tool_permissions: &'a BTreeMap<String, ToolPermission>,
+    budget: ToolBudget,
+}
+
+/// The plan for `state` as it stands, with the profiles, teams and agents
+/// read now. `taken` says whether an agent ID is in use or retired;
+/// `migrated` whether a file with that digest was migrated already.
+pub(super) fn plan(
+    state: &Snapshot,
+    profiles: &AgentProfiles,
+    teams: &AgentTeams,
+    taken: impl Fn(&str) -> bool,
+    migrated: impl Fn(OldFileKind, &str, &str) -> bool,
+) -> MigrationPlan {
+    let mut notes = vec![];
+    let mut old_files = vec![];
+    for problem in profiles.problems.iter().chain(&teams.problems) {
+        notes.push(MigrationNote::Unreadable {
+            file: problem.file.clone(),
+            reason: problem.error.message.clone(),
+        });
+    }
+    let mut agents: Vec<PlannedAgent> = vec![];
+    for profile in &profiles.profiles {
+        if migrated(OldFileKind::Profile, &profile.id, &profile.digest) {
+            old_files.push(OldFile {
+                kind: OldFileKind::Profile,
+                id: profile.id.clone(),
+                digest: profile.digest.clone(),
+            });
+            continue;
+        }
+        if taken(&profile.id) {
+            notes.push(MigrationNote::IdTaken {
+                profile: profile.id.clone(),
+            });
+            continue;
+        }
+        let function = match profile.mode {
+            Some(mode) => function_of(mode),
+            None => {
+                notes.push(MigrationNote::NoMode {
+                    profile: profile.id.clone(),
+                });
+                Function::Chat
+            }
+        };
+        agents.push(PlannedAgent {
+            draft: AgentDraft {
+                id: profile.id.clone(),
+                name: profile.name.clone(),
+                role: profile
+                    .description
+                    .clone()
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| profile.name.clone()),
+                personality: None,
+                function,
+                instructions: profile.instructions.clone(),
+                model: profile.model.clone().map(|model| AgentModel {
+                    model,
+                    connection: profile.connection.clone(),
+                }),
+                helper_models: vec![],
+                capabilities: profile.capabilities.clone(),
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            source: AgentSource::Profile {
+                profile: profile.id.clone(),
+                coordinates: vec![],
+                member_of: vec![],
+            },
+        });
+    }
+    // A team becomes its coordinator's agent, managing and routing to the
+    // members; the team's instructions go to each of them (AGT-081).
+    for team in &teams.teams {
+        if migrated(OldFileKind::Team, &team.id, &team.digest) {
+            old_files.push(OldFile {
+                kind: OldFileKind::Team,
+                id: team.id.clone(),
+                digest: team.digest.clone(),
+            });
+            continue;
+        }
+        let heading = (!team.instructions.trim().is_empty())
+            .then(|| format!("\n\n# Team {}\n\n{}", team.name, team.instructions.trim()));
+        let mut routes = vec![];
+        for member in &team.members {
+            match agents.iter_mut().find(|a| &a.draft.id == member) {
+                Some(agent) => {
+                    if let Some(heading) = &heading {
+                        agent.draft.instructions.push_str(heading);
+                    }
+                    if let AgentSource::Profile { member_of, .. } = &mut agent.source {
+                        member_of.push(team.id.clone());
+                    }
+                    routes.push(member.clone());
+                }
+                None => notes.push(MigrationNote::MissingMember {
+                    team: team.id.clone(),
+                    member: member.clone(),
+                }),
+            }
+        }
+        let Some(coordinator) = agents.iter_mut().find(|a| a.draft.id == team.coordinator) else {
+            notes.push(MigrationNote::MissingMember {
+                team: team.id.clone(),
+                member: team.coordinator.clone(),
+            });
+            continue;
+        };
+        coordinator.draft.function = Function::Manage;
+        for route in routes {
+            if route != coordinator.draft.id && !coordinator.draft.routes.contains(&route) {
+                coordinator.draft.routes.push(route);
+            }
+        }
+        if let Some(heading) = &heading {
+            coordinator.draft.instructions.push_str(heading);
+        }
+        if let AgentSource::Profile { coordinates, .. } = &mut coordinator.source {
+            coordinates.push(team.id.clone());
+        }
+    }
+    // Conversations: one migration agent for each project, mode and
+    // authority in use (AGT-082).
+    let mut groups: Vec<(Authority<'_>, Vec<&Thread>)> = vec![];
+    for thread in state
+        .threads
+        .iter()
+        .filter(|t| t.parent.is_none() && t.agent.is_none())
+    {
+        // A conversation of a project since removed counts as outside any.
+        let Some(project) = thread
+            .project
+            .filter(|p| state.projects.iter().any(|known| known.id == *p))
+        else {
+            notes.push(MigrationNote::NoProject {
+                conversation: thread.id,
+                title: thread.title.clone(),
+            });
+            continue;
+        };
+        let authority = Authority {
+            project,
+            mode: thread.mode,
+            capabilities: &thread.grant.capabilities,
+            tool_permissions: &thread.tool_permissions,
+            budget: thread.tool_budget,
+        };
+        match groups.iter_mut().find(|(a, _)| *a == authority) {
+            Some((_, threads)) => threads.push(thread),
+            None => groups.push((authority, vec![thread])),
+        }
+    }
+    let mut staffing: Vec<Staffing> = vec![];
+    let mut conversations = vec![];
+    let mut count: BTreeMap<(Id, &str), usize> = BTreeMap::new();
+    for (authority, threads) in groups {
+        let project = authority.project;
+        let staffed = state
+            .staffing
+            .iter()
+            .filter(|s| s.project == project)
+            .count()
+            + staffing.iter().filter(|s| s.project == project).count();
+        if staffed >= MAX_PER_PROJECT {
+            notes.push(MigrationNote::ProjectFull {
+                project,
+                conversations: threads.len(),
+            });
+            continue;
+        }
+        let n = count.entry((project, authority.mode.label())).or_default();
+        *n += 1;
+        let short = &project.simple().to_string()[..8];
+        let base = format!("{}-{short}", authority.mode.label().to_lowercase());
+        let mut nth = *n;
+        let id = loop {
+            let id = match nth {
+                1 => base.clone(),
+                n => format!("{base}-{n}"),
+            };
+            if !taken(&id) && !agents.iter().any(|a| a.draft.id == id) {
+                break id;
+            }
+            nth += 1;
+        };
+        let function = function_of(authority.mode);
+        let name = match *n {
+            1 => authority.mode.label().to_owned(),
+            n => format!("{} {n}", authority.mode.label()),
+        };
+        let project_name = state
+            .projects
+            .iter()
+            .find(|p| p.id == project)
+            .map_or_else(|| project.to_string(), |p| p.name.clone());
+        agents.push(PlannedAgent {
+            draft: AgentDraft {
+                id: id.clone(),
+                name,
+                role: format!(
+                    "Carries the {} conversations of {project_name} that were started before agents",
+                    authority.mode.label()
+                ),
+                personality: None,
+                function,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            source: AgentSource::Conversations {
+                project,
+                mode: authority.mode,
+            },
+        });
+        let ceiling = function.ceiling();
+        staffing.push(Staffing {
+            agent: id.clone(),
+            project,
+            capabilities: authority
+                .capabilities
+                .intersection(&ceiling)
+                .copied()
+                .collect(),
+            tool_permissions: {
+                // Tools set under an old name are staffed under the new one.
+                let mut permissions = authority.tool_permissions.clone();
+                a206_core::tools::rename_sent_tools(&mut permissions);
+                permissions
+            },
+            budget: authority.budget,
+            daily_tokens: None,
+            // A project's first staffing is its default (AGT-032).
+            default: staffed == 0,
+        });
+        conversations.extend(threads.into_iter().map(|t| PlannedConversation {
+            conversation: t.id,
+            title: t.title.clone(),
+            agent: id.clone(),
+        }));
+    }
+    let mut plan = MigrationPlan {
+        digest: String::new(),
+        agents,
+        staffing,
+        conversations,
+        notes,
+        old_files,
+    };
+    plan.digest = digest(&plan);
+    plan
+}
+
+/// The function a mode's conversations carry over to.
+fn function_of(mode: Mode) -> Function {
+    match mode {
+        Mode::Chat => Function::Chat,
+        Mode::Plan => Function::Plan,
+        Mode::Code => Function::Code,
+        Mode::Review => Function::Review,
+        Mode::Research => Function::Research,
+        Mode::Operate => Function::Operate,
+        Mode::Manage => Function::Manage,
+    }
+}
+
+/// SHA-256 of the plan without its digest.
+fn digest(plan: &MigrationPlan) -> String {
+    let mut hasher = Sha256::new();
+    let body = (
+        &plan.agents,
+        &plan.staffing,
+        &plan.conversations,
+        &plan.notes,
+        &plan.old_files,
+    );
+    // Encoding plain data into memory cannot fail.
+    if let Ok(bytes) = rmp_serde::to_vec(&body) {
+        hasher.update(bytes);
+    }
+    crate::instructions::hex(&hasher.finalize())
+}
+
+/// The directory of `kind`'s files under the state directory `root`.
+fn directory(root: &std::path::Path, kind: OldFileKind) -> std::path::PathBuf {
+    root.join(match kind {
+        OldFileKind::Profile => a206_core::profiles::DIRECTORY,
+        OldFileKind::Team => a206_core::teams::DIRECTORY,
+    })
+}
+
+impl Gateway {
+    /// The migration as it would be applied now.
+    pub(super) fn migration_plan(&self) -> Result<MigrationPlan> {
+        let store = self.lock()?;
+        Ok(plan_under(&store)?.0)
+    }
+
+    /// Apply the plan named by `digest`, if it is still the plan for the
+    /// state as it stands (AGT-083): create its agents, add its staffing and
+    /// attach its conversations, keeping the profile and team files.
+    pub(super) fn apply_migration(&self, digest: &str) -> Result<MigrationPlan> {
+        let mut store = self.lock()?;
+        let (plan, teams) = plan_under(&store)?;
+        check(
+            plan.digest == digest,
+            GatewayError::Conflict(
+                "the profiles, teams or conversations changed since this migration was reviewed; review it again",
+            ),
+        )?;
+        check(
+            !plan.is_empty(),
+            GatewayError::Invalid("there is nothing to migrate"),
+        )?;
+        let root = store.root.clone();
+        let agents_dir = root.join(a206_core::agents::DIRECTORY);
+        // Agents first: a conversation is attached only to one that exists.
+        for planned in &plan.agents {
+            crate::agents::save(&agents_dir, planned.draft.clone(), None)?;
+        }
+        let mut events = vec![];
+        for staffing in &plan.staffing {
+            store.state.staffing.push(staffing.clone());
+            events.push(EventKind::ProjectChanged {
+                id: staffing.project,
+            });
+        }
+        for planned in &plan.conversations {
+            let agent = crate::agents::find(&agents_dir, &planned.agent)?;
+            let thread = store.thread_mut(planned.conversation)?;
+            // Its authority is its staffing's, which is what it held.
+            thread.agent = Some(Box::new(ThreadAgent::from(&agent)));
+            events.push(EventKind::ThreadChanged {
+                id: planned.conversation,
+            });
+        }
+        store.persist_all(events)?;
+        // Mark each migrated file with the digest it had, so a later plan
+        // skips it and confirming removes only that exact file.
+        for planned in &plan.agents {
+            let AgentSource::Profile {
+                profile,
+                coordinates,
+                ..
+            } = &planned.source
+            else {
+                continue;
+            };
+            if let Ok(file) =
+                crate::agent_profiles::find(&directory(&root, OldFileKind::Profile), profile)
+            {
+                crate::agent_profiles::set_mark(
+                    &directory(&root, OldFileKind::Profile),
+                    profile,
+                    MIGRATED,
+                    Some(&file.digest),
+                )?;
+            }
+            for team in coordinates {
+                if let Some(team) = teams.teams.iter().find(|t| &t.id == team) {
+                    crate::agent_profiles::set_mark(
+                        &directory(&root, OldFileKind::Team),
+                        &team.id,
+                        MIGRATED,
+                        Some(&team.digest),
+                    )?;
+                }
+            }
+        }
+        let applied = plan_under(&store)?.0;
+        drop(store);
+        self.policy_changed();
+        Ok(applied)
+    }
+
+    /// Remove the migrated profile and team files once the user confirms
+    /// them, by the digest of the plan that listed them (AGT-083). A file
+    /// changed since it was migrated is not listed, so it stays.
+    pub(super) fn confirm_migration(&self, digest: &str) -> Result<MigrationPlan> {
+        let store = self.lock()?;
+        let (plan, _) = plan_under(&store)?;
+        check(
+            plan.digest == digest,
+            GatewayError::Conflict(
+                "the profiles, teams or conversations changed since this migration was reviewed; review it again",
+            ),
+        )?;
+        check(
+            !plan.old_files.is_empty(),
+            GatewayError::Invalid("no migrated profile or team files wait for removal"),
+        )?;
+        for file in &plan.old_files {
+            let dir = directory(&store.root, file.kind);
+            crate::agent_profiles::remove_file(
+                &dir,
+                &file.id,
+                &file.digest,
+                a206_core::profiles::MAX_FILE,
+            )?;
+            crate::agent_profiles::set_mark(&dir, &file.id, MIGRATED, None)?;
+        }
+        Ok(plan_under(&store)?.0)
+    }
+}
+
+/// The plan under the state lock `store`, with the teams it read.
+fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)> {
+    let root = &store.root;
+    let profiles = crate::agent_profiles::load(&directory(root, OldFileKind::Profile))?;
+    let teams = crate::agent_teams::load(&directory(root, OldFileKind::Team))?;
+    let agents_dir = root.join(a206_core::agents::DIRECTORY);
+    let agents: Agents = crate::agents::load(&agents_dir)?;
+    let mut retired = BTreeSet::new();
+    let mut marks = BTreeMap::new();
+    for profile in &profiles.profiles {
+        if crate::agents::retired(&agents_dir, &profile.id)?.is_some() {
+            retired.insert(profile.id.clone());
+        }
+        let dir = directory(root, OldFileKind::Profile);
+        if let Some(mark) = crate::agent_profiles::mark(&dir, &profile.id, MIGRATED)? {
+            marks.insert((OldFileKind::Profile, profile.id.clone()), mark);
+        }
+    }
+    for team in &teams.teams {
+        let dir = directory(root, OldFileKind::Team);
+        if let Some(mark) = crate::agent_profiles::mark(&dir, &team.id, MIGRATED)? {
+            marks.insert((OldFileKind::Team, team.id.clone()), mark);
+        }
+    }
+    let taken = |id: &str| {
+        agents.get(id).is_some()
+            || agents
+                .problems
+                .iter()
+                .any(|p| p.file.trim_end_matches(".toml") == id)
+            || retired.contains(id)
+    };
+    let migrated = |kind, id: &str, digest: &str| {
+        marks
+            .get(&(kind, id.to_owned()))
+            .is_some_and(|mark| mark == digest)
+    };
+    let plan = plan(&store.state, &profiles, &teams, taken, migrated);
+    Ok((plan, teams))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{AgentProfile, AgentTeam, Capability, Project};
+
+    fn profile(id: &str, mode: Option<Mode>) -> AgentProfile {
+        AgentProfile {
+            id: id.into(),
+            name: format!("{id} name"),
+            description: Some(format!("{id} role")),
+            mode,
+            model: None,
+            connection: None,
+            capabilities: Some([Capability::ReadWorkspace].into()),
+            instructions: format!("{id} instructions"),
+            digest: format!("{id} digest"),
+        }
+    }
+
+    /// A gateway's empty state with one project, and two of its
+    /// conversations of each listed grant.
+    fn state(grants: &[(Mode, &[Capability])]) -> (tempfile::TempDir, Snapshot, Id) {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        let mut state = gateway.snapshot().unwrap();
+        let project = Id::new_v4();
+        state.projects.push(Project {
+            id: project,
+            name: "Books".into(),
+            root: "/".into(),
+            manager: Id::new_v4(),
+        });
+        for (mode, capabilities) in grants {
+            for _ in 0..2 {
+                let mut thread = Thread::new("t".into(), *mode);
+                thread.project = Some(project);
+                thread.grant.capabilities = capabilities.iter().copied().collect();
+                state.threads.push(thread);
+            }
+        }
+        (dir, state, project)
+    }
+
+    fn none() -> AgentTeams {
+        AgentTeams {
+            teams: vec![],
+            problems: vec![],
+        }
+    }
+
+    fn no_profiles() -> AgentProfiles {
+        AgentProfiles {
+            profiles: vec![],
+            problems: vec![],
+        }
+    }
+
+    #[test]
+    fn conversations_that_held_the_same_authority_share_one_agent() {
+        let read: &[Capability] = &[Capability::ReadWorkspace];
+        let write: &[Capability] = &[Capability::ReadWorkspace, Capability::WriteWorkspace];
+        let (_dir, mut state, project) =
+            state(&[(Mode::Code, read), (Mode::Code, write), (Mode::Plan, read)]);
+        // Not migrated: an agent's own conversation and a helper.
+        let mut owned = Thread::new("owned".into(), Mode::Code);
+        owned.project = Some(project);
+        owned.agent = Some(Box::new(ThreadAgent {
+            id: "keeper".into(),
+            name: "Keeper".into(),
+            digest: String::new(),
+            role: String::new(),
+            personality: None,
+            instructions: String::new(),
+            skills: vec![],
+            deleted: false,
+        }));
+        let mut helper = Thread::new("helper".into(), Mode::Code);
+        helper.project = Some(project);
+        helper.parent = Some(owned.id);
+        // Outside any project: stays, and the plan says so.
+        let loose = Thread::new("loose".into(), Mode::Chat);
+        let loose_id = loose.id;
+        state.threads.extend([owned, helper, loose]);
+
+        let plan = plan(&state, &no_profiles(), &none(), |_| false, |_, _, _| false);
+        let short = &project.simple().to_string()[..8];
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
+        assert_eq!(
+            ids,
+            [
+                format!("code-{short}"),
+                format!("code-{short}-2"),
+                format!("plan-{short}")
+            ]
+        );
+        let names: Vec<_> = plan.agents.iter().map(|a| a.draft.name.as_str()).collect();
+        assert_eq!(names, ["Code", "Code 2", "Plan"]);
+        assert_eq!(plan.agents[2].draft.function, Function::Plan);
+        // Each agent's staffing is exactly what its conversations held.
+        assert_eq!(plan.staffing.len(), 3);
+        assert_eq!(
+            plan.staffing[1].capabilities,
+            write.iter().copied().collect()
+        );
+        assert_eq!(
+            plan.staffing[0].capabilities,
+            read.iter().copied().collect()
+        );
+        // The project's first staffing is its default, and only that one.
+        let defaults: Vec<_> = plan.staffing.iter().map(|s| s.default).collect();
+        assert_eq!(defaults, [true, false, false]);
+        assert_eq!(plan.conversations.len(), 6);
+        for (n, agent) in ids.iter().enumerate() {
+            let attached = plan
+                .conversations
+                .iter()
+                .filter(|c| &c.agent == agent)
+                .count();
+            assert_eq!(attached, 2, "agent {n}");
+        }
+        assert_eq!(
+            plan.notes,
+            [MigrationNote::NoProject {
+                conversation: loose_id,
+                title: "loose".into()
+            }]
+        );
+
+        // An ID in use moves the migration agent to the next free one; a
+        // project already staffed keeps its default.
+        state.staffing.push(Staffing {
+            agent: "keeper".into(),
+            project,
+            capabilities: BTreeSet::new(),
+            tool_permissions: BTreeMap::new(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: true,
+        });
+        let first = format!("code-{short}");
+        let again = plan_of(&state, |id| id == first);
+        assert_eq!(again.agents[0].draft.id, format!("code-{short}-2"));
+        assert_eq!(again.agents[1].draft.id, format!("code-{short}-3"));
+        assert!(again.staffing.iter().all(|s| !s.default));
+        assert_ne!(again.digest, plan.digest);
+    }
+
+    fn plan_of(state: &Snapshot, taken: impl Fn(&str) -> bool) -> MigrationPlan {
+        plan(state, &no_profiles(), &none(), taken, |_, _, _| false)
+    }
+
+    #[test]
+    fn the_digest_names_exactly_this_plan() {
+        let read: &[Capability] = &[Capability::ReadWorkspace];
+        let (_dir, mut state, _) = state(&[(Mode::Code, read)]);
+        let first = plan_of(&state, |_| false);
+        assert_eq!(plan_of(&state, |_| false), first);
+        assert_eq!(first.digest.len(), 64);
+        state.threads[0].title = "renamed".into();
+        assert_ne!(plan_of(&state, |_| false).digest, first.digest);
+    }
+
+    #[test]
+    fn profiles_and_teams_become_agents() {
+        let (_dir, state, _) = state(&[]);
+        let profiles = AgentProfiles {
+            profiles: vec![
+                profile("lead", None),
+                profile("old", Some(Mode::Code)),
+                profile("reviewer", Some(Mode::Review)),
+                profile("taken", Some(Mode::Code)),
+            ],
+            problems: vec![],
+        };
+        let teams = AgentTeams {
+            teams: vec![AgentTeam {
+                id: "crew".into(),
+                name: "Crew".into(),
+                description: None,
+                coordinator: "lead".into(),
+                members: vec!["reviewer".into(), "ghost".into()],
+                instructions: "Work together.".into(),
+                digest: "crew digest".into(),
+            }],
+            problems: vec![],
+        };
+        let plan = plan(
+            &state,
+            &profiles,
+            &teams,
+            |id| id == "taken",
+            |kind, id, digest| {
+                kind == OldFileKind::Profile && id == "old" && digest == "old digest"
+            },
+        );
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.as_str()).collect();
+        assert_eq!(ids, ["lead", "reviewer"]);
+        let lead = &plan.agents[0];
+        assert_eq!(lead.draft.function, Function::Manage);
+        assert_eq!(lead.draft.routes, ["reviewer"]);
+        assert_eq!(lead.draft.role, "lead role");
+        assert_eq!(
+            lead.draft.instructions,
+            "lead instructions\n\n# Team Crew\n\nWork together."
+        );
+        assert_eq!(
+            lead.source,
+            AgentSource::Profile {
+                profile: "lead".into(),
+                coordinates: vec!["crew".into()],
+                member_of: vec![],
+            }
+        );
+        let reviewer = &plan.agents[1];
+        assert_eq!(reviewer.draft.function, Function::Review);
+        assert_eq!(
+            reviewer.draft.capabilities,
+            Some([Capability::ReadWorkspace].into())
+        );
+        assert!(reviewer.draft.instructions.ends_with("Work together."));
+        assert_eq!(
+            plan.notes,
+            [
+                MigrationNote::NoMode {
+                    profile: "lead".into()
+                },
+                MigrationNote::IdTaken {
+                    profile: "taken".into()
+                },
+                MigrationNote::MissingMember {
+                    team: "crew".into(),
+                    member: "ghost".into()
+                },
+            ]
+        );
+        assert_eq!(
+            plan.old_files,
+            [OldFile {
+                kind: OldFileKind::Profile,
+                id: "old".into(),
+                digest: "old digest".into(),
+            }]
+        );
+        assert!(plan.staffing.is_empty() && plan.conversations.is_empty());
+    }
+}
