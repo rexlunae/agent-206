@@ -8,8 +8,10 @@ use serde::{Deserialize, Serialize};
 mod agent_view;
 mod leases;
 pub use agent_view::*;
+mod owned;
 mod switch;
 pub use leases::*;
+pub use owned::*;
 pub use switch::*;
 
 /// What kind of secret a credential holds.

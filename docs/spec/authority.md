@@ -144,7 +144,8 @@ replace it.
   UseSecret. Every tool that changes credentials needs ManageCredentials:
   `credential_lend`, `credential_leases` (given and received),
   `credential_revoke` (leases it gave), `credential_generate`,
-  `credential_store`, `credential_rotate`, `credential_delete` and
+  `credential_store`, `credential_rotate`, `credential_destinations`,
+  `credential_delete` and
   `credential_access` (a manager enabling or disabling its agents' entries).
   Agents without ManageCredentials, such as coders, MUST NOT be offered these
   tools or see them named (RUN-025), so their context carries none of them.

@@ -5756,3 +5756,137 @@ async fn the_user_gives_credentials_to_agents_and_the_gateway_disables_them_with
     a.call(give(None)).await.unwrap();
     assert!(owners(a.call(Request::Owners).await.unwrap()).is_empty());
 }
+
+#[tokio::test]
+async fn the_gateway_changes_an_agents_own_credentials_without_seeing_a_value() {
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let (owner, name, key) = ("keeper", random(), random());
+    let change = |owner: &str, change: a206_vault::OwnedChange| Request::ChangeOwned {
+        owner: owner.to_owned(),
+        actor: "boss".to_owned(),
+        change,
+    };
+    let changed = |reply: Reply| match reply {
+        Reply::OwnedChanged { public_key } => public_key,
+        other => panic!("unexpected {other:?}"),
+    };
+    let generate =
+        |name: &str, secret, destinations: Vec<&str>| a206_vault::OwnedChange::Generate {
+            name: name.to_owned(),
+            label: random(),
+            secret,
+            destinations: destinations.into_iter().map(str::to_owned).collect(),
+        };
+    let token = a206_vault::Generated::Random {
+        length: 32,
+        alphabet: a206_vault::Alphabet::Base64Url,
+    };
+    // Only the gateway asks, and destinations are checked like the user's.
+    assert_eq!(
+        denied(a.call(change(owner, generate(&name, token, vec![]))).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(
+            gateway
+                .call(change(owner, generate(&name, token, vec!["ftp://x.test"])))
+                .await
+        ),
+        BrokerError::Invalid(InvalidRequest::Destination)
+    );
+    // A line break in the name would reach an SSH key's comment.
+    assert_eq!(
+        denied(
+            gateway
+                .call(change(
+                    owner,
+                    generate(
+                        "k\nssh-ed25519 AAAA x",
+                        a206_vault::Generated::SshKey,
+                        vec![]
+                    )
+                ))
+                .await
+        ),
+        BrokerError::Invalid(InvalidRequest::Name)
+    );
+    assert_eq!(
+        changed(
+            gateway
+                .call(change(
+                    owner,
+                    generate(&name, token, vec!["https://API.example.test/path"])
+                ))
+                .await
+                .unwrap()
+        ),
+        None
+    );
+    let public = changed(
+        gateway
+            .call(change(
+                owner,
+                generate(&key, a206_vault::Generated::SshKey, vec![]),
+            ))
+            .await
+            .unwrap(),
+    )
+    .expect("a public key");
+    assert!(public.starts_with("ssh-ed25519 "));
+    // The user sees both as the agent's, bound where it said.
+    match a.call(Request::Owners).await.unwrap() {
+        Reply::Owners(owners) => assert_eq!(
+            owners,
+            [
+                (name.clone(), owner.to_owned()),
+                (key.clone(), owner.to_owned())
+            ]
+            .into()
+        ),
+        other => panic!("unexpected {other:?}"),
+    }
+    match a.call(Request::Credentials).await.unwrap() {
+        Reply::Credentials { typed, .. } => {
+            let meta = &typed.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert_eq!(meta.destinations, ["https://api.example.test"]);
+            assert_eq!(meta.policy, AccessPolicy::WithApproval);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        denied(
+            gateway
+                .call(change(owner, generate(&name, token, vec![])))
+                .await
+        ),
+        BrokerError::Invalid(InvalidRequest::NameTaken)
+    );
+    // Another agent's credential is not this owner's to change.
+    let rotate = |name: &str| a206_vault::OwnedChange::Rotate {
+        name: name.to_owned(),
+    };
+    assert_eq!(
+        denied(gateway.call(change("other", rotate(&name))).await),
+        BrokerError::Invalid(InvalidRequest::NotOwned)
+    );
+    assert_eq!(
+        changed(gateway.call(change(owner, rotate(&name))).await.unwrap()),
+        None
+    );
+    let rotated = changed(gateway.call(change(owner, rotate(&key))).await.unwrap());
+    assert!(rotated.is_some_and(|k| k != public));
+    gateway
+        .call(change(
+            owner,
+            a206_vault::OwnedChange::Delete { name: key.clone() },
+        ))
+        .await
+        .unwrap();
+    match a.call(Request::Owners).await.unwrap() {
+        Reply::Owners(owners) => assert_eq!(owners, [(name.clone(), owner.to_owned())].into()),
+        other => panic!("unexpected {other:?}"),
+    }
+}

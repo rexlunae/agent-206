@@ -1080,7 +1080,10 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
     use a206_core::Capability;
     use a206_runtime::{
-        credential_tool::{ACCESS, CredentialHost, LEASES, LEND, LIST, REVOKE},
+        credential_tool::{
+            ACCESS, CredentialHost, DELETE, DESTINATIONS, GENERATE, LEASES, LEND, LIST, REVOKE,
+            ROTATE,
+        },
         tools::{ToolHost, ToolRequest, ToolScope},
     };
     use a206_vault::{
@@ -1197,7 +1200,18 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
         .collect();
     assert_eq!(
         offered,
-        [LEND, LEASES, REVOKE, ACCESS].map(str::to_owned).into()
+        [
+            LEND,
+            LEASES,
+            REVOKE,
+            ACCESS,
+            GENERATE,
+            ROTATE,
+            DESTINATIONS,
+            DELETE
+        ]
+        .map(str::to_owned)
+        .into()
     );
     let coder = scope(&[Capability::UseSecret], Some(ticket.id));
     let offered: Vec<String> = host

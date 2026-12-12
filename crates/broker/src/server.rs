@@ -316,6 +316,9 @@ fn vault_error(error: VaultError) -> BrokerError {
         VaultError::InvalidName => BrokerError::Invalid(I::Name),
         VaultError::KindMismatch => BrokerError::Invalid(I::KindMismatch),
         VaultError::TooManyOwned => BrokerError::Invalid(I::TooManyOwned),
+        VaultError::NameTaken => BrokerError::Invalid(I::NameTaken),
+        VaultError::NotOwned => BrokerError::Invalid(I::NotOwned),
+        VaultError::NotGenerated => BrokerError::Invalid(I::NotGenerated),
         VaultError::AgentListFull => BrokerError::Invalid(I::AgentList),
         VaultError::TotpEnrolled => BrokerError::Invalid(I::TotpEnrolled),
         VaultError::TotpNotEnrolled => BrokerError::Invalid(I::TotpNotEnrolled),
@@ -564,6 +567,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
             | Request::DisableOwned { .. }
+            | Request::ChangeOwned { .. }
             | Request::AgentNamed { .. },
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
@@ -587,6 +591,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
             | Request::DisableOwned { .. }
+            | Request::ChangeOwned { .. }
             | Request::AgentNamed { .. },
         ) => {
             return Err(BrokerError::Forbidden);
@@ -1206,6 +1211,53 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 "an agent's own credentials were disabled with it"
             );
             Ok(Outcome::Reply(Reply::DisabledOwned(disabled)))
+        }
+        Request::ChangeOwned {
+            owner,
+            actor,
+            mut change,
+        } => {
+            if session.version < crate::proto::OWNED_CHANGE_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            if !a206_vault::valid_agent_id(&owner) || !a206_vault::valid_agent_id(&actor) {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            // The name becomes a generated SSH key's comment, which a line
+            // break would turn into a second `authorized_keys` line.
+            check_name(change.name())?;
+            if let a206_vault::OwnedChange::Generate { label, .. } = &change
+                && label.chars().any(char::is_control)
+            {
+                return Err(BrokerError::Invalid(InvalidRequest::CredentialLabel));
+            }
+            match &mut change {
+                a206_vault::OwnedChange::Generate { destinations, .. }
+                | a206_vault::OwnedChange::Destinations { destinations, .. } => {
+                    *destinations = origins(std::mem::take(destinations))?;
+                }
+                a206_vault::OwnedChange::Rotate { .. } | a206_vault::OwnedChange::Delete { .. } => {
+                }
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            let result = vault.change_owned(&owner, &change);
+            // Every change an agent asks for is recorded, refused or not
+            // (AUTH-094); values never are.
+            tracing::info!(
+                credential = change.name(),
+                change = change.label(),
+                owner = owner.as_str(),
+                actor = actor.as_str(),
+                destinations = ?match &change {
+                    a206_vault::OwnedChange::Generate { destinations, .. }
+                    | a206_vault::OwnedChange::Destinations { destinations, .. } => Some(destinations),
+                    _ => None,
+                },
+                done = result.is_ok(),
+                "agent changed an owned credential"
+            );
+            let public_key = result.map_err(vault_error)?;
+            Ok(Outcome::Reply(Reply::OwnedChanged { public_key }))
         }
         Request::Reveal { name } => {
             let vault = shared.vault();

@@ -380,6 +380,58 @@ impl Lending {
         .await?)
     }
 
+    /// `actor` changes a credential `owner` owns, or creates one for it
+    /// (AUTH-092, AUTH-093): its own, or those of an agent its definition
+    /// routes to (its team, AGT-090). The broker checks that `owner` owns
+    /// the credential and records the change (AUTH-094). Returns a
+    /// generated or rotated SSH key's public key.
+    pub async fn change_owned(
+        &self,
+        actor: &str,
+        owner: &str,
+        change: a206_vault::OwnedChange,
+    ) -> Result<Option<String>> {
+        if actor != owner {
+            let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+            let (id, target) = (actor.to_owned(), owner.to_owned());
+            let (found, owned_by) = tokio::task::spawn_blocking(move || {
+                (
+                    crate::agents::find(&agents, &id),
+                    crate::agents::find(&agents, &target),
+                )
+            })
+            .await?;
+            check(
+                found.is_ok_and(|found| found.definition.routes.iter().any(|r| r == owner)),
+                GatewayError::Denied(
+                    "you can change only your own credentials and those of agents you route tickets to",
+                ),
+            )?;
+            // A route may outlive the agent it names: a deleted agent owns
+            // nothing (its credentials went to the user), and one given a
+            // credential would keep its ID from being used again. A disabled
+            // one keeps its credentials, disabled, which its manager may
+            // still maintain, but gets no new one.
+            let generating = matches!(change, a206_vault::OwnedChange::Generate { .. });
+            let owned_by = owned_by.map_err(|_| GatewayError::Denied("that agent was deleted"))?;
+            check(
+                !(generating && owned_by.definition.disabled),
+                GatewayError::Denied("that agent is disabled, so it gets no new credential"),
+            )?;
+        }
+        let (root, pairing) = self.broker()?;
+        Ok(crate::provider::change_owned(
+            &root,
+            pairing.as_ref(),
+            a206_broker::Request::ChangeOwned {
+                owner: owner.to_owned(),
+                actor: actor.to_owned(),
+                change,
+            },
+        )
+        .await?)
+    }
+
     /// The leases `agent` gave or received.
     pub async fn leases(&self, agent: &str) -> Result<Vec<a206_vault::Lease>> {
         let (root, pairing) = self.broker()?;
@@ -412,6 +464,119 @@ mod tests {
             })
             .await
             .body
+    }
+
+    /// An agent changes only its own credentials and its team's: anything
+    /// else is refused before the vault is asked.
+    #[tokio::test]
+    async fn an_agent_changes_only_its_own_and_its_teams_credentials() {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(profile.path()).unwrap();
+        for (id, routes) in [
+            ("coder", vec![]),
+            ("gone", vec![]),
+            ("lead", vec!["coder".to_owned(), "gone".to_owned()]),
+        ] {
+            let draft = AgentDraft {
+                id: id.to_owned(),
+                name: word(),
+                role: word(),
+                personality: None,
+                function: Function::Code,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                everywhere: Default::default(),
+                tool_permissions: Default::default(),
+                routes,
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            };
+            let saved = send(
+                &gateway,
+                Command::SaveAgent {
+                    draft,
+                    expected_digest: None,
+                },
+            )
+            .await;
+            assert_eq!(saved, Reply::Ok);
+        }
+        // A route left naming a deleted agent gives no access to it.
+        let Reply::Agent(gone) = send(&gateway, Command::Agent { id: "gone".into() }).await else {
+            panic!("no agent");
+        };
+        let deleted = send(
+            &gateway,
+            Command::DeleteAgent {
+                id: "gone".into(),
+                expected_digest: gone.digest,
+            },
+        )
+        .await;
+        assert_eq!(deleted, Reply::Ok);
+        let lending = gateway.lending();
+        let delete = || a206_vault::OwnedChange::Delete { name: word() };
+        for (actor, owner) in [
+            ("coder", "lead"),
+            ("lead", "stranger"),
+            ("stranger", "coder"),
+            ("lead", "gone"),
+        ] {
+            assert!(
+                matches!(
+                    lending.change_owned(actor, owner, delete()).await,
+                    Err(GatewayError::Denied(_))
+                ),
+                "{actor} for {owner}"
+            );
+        }
+        // Its own and its team's reach the vault, which this user lacks.
+        for (actor, owner) in [("lead", "lead"), ("lead", "coder"), ("coder", "coder")] {
+            assert!(
+                matches!(
+                    lending.change_owned(actor, owner, delete()).await,
+                    Err(GatewayError::NotFound(_))
+                ),
+                "{actor} for {owner}"
+            );
+        }
+        // A disabled teammate gets no new credential, but its manager still
+        // maintains the ones it has.
+        let Reply::Agent(coder) = send(&gateway, Command::Agent { id: "coder".into() }).await
+        else {
+            panic!("no agent");
+        };
+        let mut draft = coder.definition.clone();
+        draft.disabled = true;
+        let saved = send(
+            &gateway,
+            Command::SaveAgent {
+                draft,
+                expected_digest: Some(coder.digest),
+            },
+        )
+        .await;
+        assert_eq!(saved, Reply::Ok);
+        let generate = a206_vault::OwnedChange::Generate {
+            name: word(),
+            label: word(),
+            secret: a206_vault::Generated::SshKey,
+            destinations: vec![],
+        };
+        assert!(matches!(
+            lending.change_owned("lead", "coder", generate).await,
+            Err(GatewayError::Denied(_))
+        ));
+        assert!(matches!(
+            lending.change_owned("lead", "coder", delete()).await,
+            Err(GatewayError::NotFound(_))
+        ));
     }
 
     /// A lend in flight keeps its ticket's closure from vouching for its

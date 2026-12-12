@@ -815,6 +815,31 @@ pub async fn switch_agent_entries(
 ) -> Result<(a206_vault::SwitchOutcome, u32), ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// Change a credential an agent owns, or create one for it (AUTH-092,
+/// AUTH-093): a generated or rotated SSH key's public key, if any.
+#[cfg(unix)]
+pub async fn change_owned(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    request: a206_broker::Request,
+) -> Result<Option<String>, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::OWNED_CHANGE_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client.call(request).await.map_err(ProviderError::Broker)? {
+        a206_broker::Reply::OwnedChanged { public_key } => Ok(public_key),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn change_owned(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: a206_broker::Request,
+) -> Result<Option<String>, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// `lender` revokes a lease it gave (AUTH-088).
 #[cfg(unix)]
 pub async fn revoke_lease(

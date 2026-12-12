@@ -1,10 +1,14 @@
 //! Credential tools for agents (AUTH-090): `credential_list`,
-//! `credential_lend`, `credential_leases`, `credential_revoke` and
-//! `credential_access`. An agent lists the credentials it may use or lend
-//! (AUTH-084); a manager lends a vault credential to another agent of this
-//! gateway for the ticket it works on, sees the leases it gave and received,
-//! revokes those it gave, and switches its team's access off and on
-//! (AUTH-097, AGT-095).
+//! `credential_lend`, `credential_leases`, `credential_revoke`,
+//! `credential_access`, `credential_generate`, `credential_rotate`,
+//! `credential_destinations` and `credential_delete`. An agent lists the
+//! credentials it may use or lend (AUTH-084); a manager lends a vault
+//! credential to another agent of this gateway for the ticket it works on,
+//! sees the leases it gave and received, revokes those it gave, and switches
+//! its team's access off and on (AUTH-097, AGT-095); and it has the vault
+//! generate credentials it or its team own, rotates those, binds them to
+//! destinations and deletes them (AUTH-092 – AUTH-094), never seeing a
+//! value.
 //!
 //! They are offered only to an agent's conversation, and only while the user
 //! has a vault: `credential_list` to one whose grant holds UseSecret, the
@@ -17,6 +21,7 @@ use crate::{
     tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{Capability, ErrorKind, ErrorReport, ToolPermission};
+use a206_vault::{Alphabet, Generated, OwnedChange};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
@@ -25,6 +30,10 @@ pub const LEND: &str = "credential_lend";
 pub const LEASES: &str = "credential_leases";
 pub const REVOKE: &str = "credential_revoke";
 pub const ACCESS: &str = "credential_access";
+pub const GENERATE: &str = "credential_generate";
+pub const ROTATE: &str = "credential_rotate";
+pub const DESTINATIONS: &str = "credential_destinations";
+pub const DELETE: &str = "credential_delete";
 /// The longest a lease may be asked for, in hours (AUTH-085).
 const MAX_HOURS: u64 = a206_vault::MAX_LEASE_SECS / 3600;
 
@@ -169,6 +178,72 @@ impl CredentialHost {
                 }),
                 true,
             ),
+            spec(
+                GENERATE,
+                format!(
+                    "Have the vault generate a new credential owned by you or by an agent you route tickets to: a random token or password of {}–{} characters, which nobody is shown, or an Ed25519 SSH key, of which you receive only the public key to register with a service. The owner may use and lend it; each use waits for the user's approval until the user decides otherwise. It may be used only at the destinations you give.",
+                    a206_vault::MIN_GENERATED_LENGTH,
+                    a206_vault::MAX_GENERATED_LENGTH
+                ),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "A new name for it in the vault."},
+                        "label": {"type": "string", "minLength": 1, "maxLength": a206_vault::MAX_OWNED_LABEL, "description": "What it is for. The user sees this."},
+                        "kind": {"type": "string", "enum": ["token", "ssh_key"]},
+                        "length": {"type": "integer", "minimum": a206_vault::MIN_GENERATED_LENGTH, "maximum": a206_vault::MAX_GENERATED_LENGTH, "description": "For a token: how many characters."},
+                        "alphabet": {"type": "string", "enum": ["alphanumeric", "hex", "base64_url", "printable"], "description": "For a token: the characters to draw from."},
+                        "destinations": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "The origins (https://host, ssh://host:port) where it may be used."},
+                        "owner": {"type": "string", "description": "The ID of the agent that owns it: yours when left out, or an agent you route tickets to."}
+                    },
+                    "required": ["name", "label", "kind", "destinations"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
+            spec(
+                ROTATE,
+                "Replace the value of a credential the vault generated for you or an agent you route tickets to with a new one of the same shape. Returns the new public key of an SSH key; register it before the old one stops working.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The credential's name in the vault."},
+                        "owner": {"type": "string", "description": "The ID of the agent that owns it: yours when left out, or an agent you route tickets to."}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
+            spec(
+                DESTINATIONS,
+                "Set where a credential you or an agent you route tickets to own may be used, replacing its destinations.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The credential's name in the vault."},
+                        "destinations": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "The origins (https://host, ssh://host:port) where it may be used."},
+                        "owner": {"type": "string", "description": "The ID of the agent that owns it: yours when left out, or an agent you route tickets to."}
+                    },
+                    "required": ["name", "destinations"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
+            spec(
+                DELETE,
+                "Delete a credential you or an agent you route tickets to own. It cannot be recovered.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The credential's name in the vault."},
+                        "owner": {"type": "string", "description": "The ID of the agent that owns it: yours when left out, or an agent you route tickets to."}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
         ]
     }
 
@@ -185,6 +260,17 @@ impl CredentialHost {
             LIST | LEASES => &[],
             REVOKE => &["lease"],
             ACCESS => &["agent", "enabled", "reason", "credential"],
+            GENERATE => &[
+                "name",
+                "label",
+                "kind",
+                "length",
+                "alphabet",
+                "destinations",
+                "owner",
+            ],
+            ROTATE | DELETE => &["name", "owner"],
+            DESTINATIONS => &["name", "destinations", "owner"],
             other => return Err(fail(CredentialToolError::UnknownTool(other.to_owned()))),
         };
         // The gateway denies the call without the grant; never act on one.
@@ -246,6 +332,23 @@ impl CredentialHost {
                     "leases_ended": ended,
                 }))
             }
+            GENERATE | ROTATE | DESTINATIONS | DELETE => {
+                let change = owned_change(&request.name, args)?;
+                let owner = match args.get("owner").filter(|value| !value.is_null()) {
+                    None => agent.to_owned(),
+                    Some(_) => text(args, "owner")?.to_owned(),
+                };
+                let name = change.name().to_owned();
+                let public_key = self
+                    .lending
+                    .change_owned(agent, &owner, change)
+                    .await
+                    .map_err(report)?;
+                Ok(match public_key {
+                    Some(key) => json!({ "name": name, "owner": owner, "public_key": key }),
+                    None => json!({ "name": name, "owner": owner }),
+                })
+            }
             _ => {
                 let id = text(args, "lease")?
                     .parse()
@@ -257,19 +360,72 @@ impl CredentialHost {
     }
 }
 
-/// The terms a `credential_lend` call asks for.
-fn lend_terms(args: &Map<String, Value>) -> Result<LendTerms, ErrorReport> {
-    let destinations = args
-        .get("destinations")
+/// The change a `credential_generate`, `credential_rotate`,
+/// `credential_destinations` or `credential_delete` call asks for.
+fn owned_change(tool: &str, args: &Map<String, Value>) -> Result<OwnedChange, ErrorReport> {
+    let name = text(args, "name")?.to_owned();
+    Ok(match tool {
+        GENERATE => {
+            let secret = match text(args, "kind")? {
+                "token" => {
+                    let length = whole(args, "length")?
+                        .ok_or_else(|| fail(CredentialToolError::Missing("length")))?;
+                    let length = u16::try_from(length)
+                        .map_err(|_| fail(CredentialToolError::Type("length")))?;
+                    let alphabet = match args.get("alphabet").filter(|value| !value.is_null()) {
+                        None => Alphabet::Alphanumeric,
+                        Some(value) => serde_json::from_value(value.clone())
+                            .map_err(|_| fail(CredentialToolError::Type("alphabet")))?,
+                    };
+                    Generated::Random { length, alphabet }
+                }
+                "ssh_key" => {
+                    if let Some(key) = ["length", "alphabet"]
+                        .into_iter()
+                        .find(|key| args.get(*key).is_some_and(|value| !value.is_null()))
+                    {
+                        return Err(fail(CredentialToolError::Unknown(key.to_owned())));
+                    }
+                    Generated::SshKey
+                }
+                _ => return Err(fail(CredentialToolError::Type("kind"))),
+            };
+            if !secret.valid() {
+                return Err(fail(CredentialToolError::Type("length")));
+            }
+            OwnedChange::Generate {
+                name,
+                label: text(args, "label")?.to_owned(),
+                secret,
+                destinations: strings(args, "destinations")?,
+            }
+        }
+        ROTATE => OwnedChange::Rotate { name },
+        DESTINATIONS => OwnedChange::Destinations {
+            name,
+            destinations: strings(args, "destinations")?,
+        },
+        _ => OwnedChange::Delete { name },
+    })
+}
+
+/// A required list of strings.
+fn strings(args: &Map<String, Value>, name: &'static str) -> Result<Vec<String>, ErrorReport> {
+    args.get(name)
         .filter(|value| !value.is_null())
-        .ok_or_else(|| fail(CredentialToolError::Missing("destinations")))?
+        .ok_or_else(|| fail(CredentialToolError::Missing(name)))?
         .as_array()
         .and_then(|list| {
             list.iter()
                 .map(|d| d.as_str().map(str::to_owned))
                 .collect::<Option<Vec<_>>>()
         })
-        .ok_or_else(|| fail(CredentialToolError::Type("destinations")))?;
+        .ok_or_else(|| fail(CredentialToolError::Type(name)))
+}
+
+/// The terms a `credential_lend` call asks for.
+fn lend_terms(args: &Map<String, Value>) -> Result<LendTerms, ErrorReport> {
+    let destinations = strings(args, "destinations")?;
     let hours = whole(args, "hours")?.ok_or_else(|| fail(CredentialToolError::Missing("hours")))?;
     if !(1..=MAX_HOURS).contains(&hours) {
         return Err(fail(CredentialToolError::Type("hours")));
@@ -386,6 +542,82 @@ mod tests {
     }
 
     #[test]
+    fn owned_changes_take_only_what_the_vault_can_generate() {
+        let name = uuid::Uuid::new_v4().to_string();
+        let generate = |extra: Value| {
+            let mut call = json!({
+                "name": name,
+                "label": "deploy key",
+                "destinations": ["ssh://git.example.invalid"],
+            });
+            call.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            owned_change(GENERATE, &args(call))
+        };
+        assert_eq!(
+            generate(json!({"kind": "token", "length": 24, "alphabet": "hex"})).unwrap(),
+            OwnedChange::Generate {
+                name: name.clone(),
+                label: "deploy key".into(),
+                secret: Generated::Random {
+                    length: 24,
+                    alphabet: Alphabet::Hex
+                },
+                destinations: vec!["ssh://git.example.invalid".into()],
+            }
+        );
+        assert!(matches!(
+            generate(json!({"kind": "token", "length": 24})).unwrap(),
+            OwnedChange::Generate {
+                secret: Generated::Random {
+                    alphabet: Alphabet::Alphanumeric,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            generate(json!({"kind": "ssh_key"})).unwrap(),
+            OwnedChange::Generate {
+                secret: Generated::SshKey,
+                ..
+            }
+        ));
+        for bad in [
+            json!({"kind": "token"}),
+            json!({"kind": "token", "length": a206_vault::MIN_GENERATED_LENGTH - 1}),
+            json!({"kind": "token", "length": a206_vault::MAX_GENERATED_LENGTH + 1}),
+            json!({"kind": "token", "length": 70000}),
+            json!({"kind": "token", "length": 24, "alphabet": "emoji"}),
+            json!({"kind": "ssh_key", "length": 24}),
+            json!({"kind": "password"}),
+        ] {
+            assert!(generate(bad.clone()).is_err(), "{bad}");
+        }
+        assert_eq!(
+            owned_change(ROTATE, &args(json!({"name": name}))).unwrap(),
+            OwnedChange::Rotate { name: name.clone() }
+        );
+        assert_eq!(
+            owned_change(DELETE, &args(json!({"name": name}))).unwrap(),
+            OwnedChange::Delete { name: name.clone() }
+        );
+        assert!(owned_change(DESTINATIONS, &args(json!({"name": name}))).is_err());
+        assert_eq!(
+            owned_change(
+                DESTINATIONS,
+                &args(json!({"name": name, "destinations": []}))
+            )
+            .unwrap(),
+            OwnedChange::Destinations {
+                name,
+                destinations: vec![]
+            }
+        );
+    }
+
+    #[test]
     fn specialists_are_not_offered_the_tools() {
         let mut scope = ToolScope {
             thread: uuid::Uuid::new_v4(),
@@ -404,9 +636,34 @@ mod tests {
         // A specialist using credentials sees only what it may use.
         assert_eq!(names(&scope), [LIST]);
         scope.capabilities.insert(Capability::ManageCredentials);
-        assert_eq!(names(&scope), [LIST, LEND, LEASES, REVOKE, ACCESS]);
+        assert_eq!(
+            names(&scope),
+            [
+                LIST,
+                LEND,
+                LEASES,
+                REVOKE,
+                ACCESS,
+                GENERATE,
+                ROTATE,
+                DESTINATIONS,
+                DELETE
+            ]
+        );
         scope.capabilities.remove(&Capability::UseSecret);
-        assert_eq!(names(&scope), [LEND, LEASES, REVOKE, ACCESS]);
+        assert_eq!(
+            names(&scope),
+            [
+                LEND,
+                LEASES,
+                REVOKE,
+                ACCESS,
+                GENERATE,
+                ROTATE,
+                DESTINATIONS,
+                DELETE
+            ]
+        );
         // Outside an agent's conversation there is no lender to name.
         scope.agent = None;
         assert!(names(&scope).is_empty());
