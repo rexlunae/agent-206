@@ -5,8 +5,12 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 
+mod agent_view;
 mod leases;
+pub use agent_view::*;
+mod switch;
 pub use leases::*;
+pub use switch::*;
 
 /// What kind of secret a credential holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

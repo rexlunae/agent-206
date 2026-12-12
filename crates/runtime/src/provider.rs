@@ -686,6 +686,60 @@ pub async fn agent_leases(
 ) -> Result<Vec<a206_vault::Lease>, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// The credentials `agent` may use or lend now (AUTH-084), and whether the
+/// vault left some out.
+#[cfg(unix)]
+pub async fn agent_credentials(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: String,
+) -> Result<(Vec<a206_vault::AgentCredential>, bool), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::AGENT_CREDENTIALS_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::AgentCredentials { agent })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::AgentCredentials { credentials, more } => Ok((credentials, more)),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn agent_credentials(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: String,
+) -> Result<(Vec<a206_vault::AgentCredential>, bool), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
+/// `manager` switches `agent`'s entries on `credential`, or on every list
+/// naming it (AUTH-097); what changed and how many leases ended.
+#[cfg(unix)]
+pub async fn switch_agent_entries(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    request: a206_broker::Request,
+) -> Result<(a206_vault::SwitchOutcome, u32), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::SWITCH_ENTRIES_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client.call(request).await.map_err(ProviderError::Broker)? {
+        a206_broker::Reply::EntriesSwitched { outcome, ended } => Ok((outcome, ended)),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn switch_agent_entries(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: a206_broker::Request,
+) -> Result<(a206_vault::SwitchOutcome, u32), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// `lender` revokes a lease it gave (AUTH-088).
 #[cfg(unix)]
 pub async fn revoke_lease(

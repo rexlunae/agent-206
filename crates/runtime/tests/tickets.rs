@@ -1078,12 +1078,12 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
     use a206_core::Capability;
     use a206_runtime::{
-        credential_tool::{CredentialHost, LEASES, LEND, REVOKE},
+        credential_tool::{ACCESS, CredentialHost, LEASES, LEND, LIST, REVOKE},
         tools::{ToolHost, ToolRequest, ToolScope},
     };
     use a206_vault::{
-        AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, Lease,
-        LeaseEnd, LeaseState,
+        AccessPolicy, AgentCredential, AgentEntry, AgentLevel, AgentList, CredentialKind,
+        CredentialMeta, Lease, LeaseEnd, LeaseState,
     };
     use serde_json::{Value, json};
     let (profile, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1193,9 +1193,19 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
         .into_iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(offered, [LEND, LEASES, REVOKE].map(str::to_owned).into());
+    assert_eq!(
+        offered,
+        [LEND, LEASES, REVOKE, ACCESS].map(str::to_owned).into()
+    );
     let coder = scope(&[Capability::UseSecret], Some(ticket.id));
-    assert!(host.list(&coder).await.tools.is_empty());
+    let offered: Vec<String> = host
+        .list(&coder)
+        .await
+        .tools
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(offered, [LIST]);
 
     let call = async |scope: &ToolScope, name: &str, arguments: Value| {
         host.call(
@@ -1222,6 +1232,24 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     // The grant is checked again on each call.
     let refused = call(&coder, LEND, lend(&recipient)).await.unwrap_err();
     assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let refused = call(&manager, LIST, json!({})).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    // Each agent sees what it may use now, never a value (AUTH-084): the
+    // coder, listed only `lease`, sees nothing until it holds a lease.
+    let mut coders = scope(&[Capability::UseSecret], Some(ticket.id));
+    coders.agent = Some(recipient.clone());
+    let sees = async |scope: &ToolScope| -> Vec<AgentCredential> {
+        let listed = call(scope, LIST, json!({})).await.unwrap();
+        assert_eq!(listed["more"], json!(false));
+        serde_json::from_value(listed["credentials"].clone()).unwrap()
+    };
+    assert!(sees(&coders).await.is_empty());
+    let lead = sees(&coder).await;
+    assert_eq!(lead.len(), 1);
+    assert_eq!(
+        (lead[0].name.as_str(), lead[0].level),
+        (name.as_str(), Some(AgentLevel::Lend))
+    );
     // A lease names one ticket, so a conversation working none lends nothing.
     let refused = call(
         &scope(&[Capability::ManageCredentials], None),
@@ -1240,6 +1268,11 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     assert_eq!(lease.lender, board.agent);
     assert_eq!(lease.terms.ticket, ticket.id);
     assert_eq!(lease.state, LeaseState::Live);
+    let held = sees(&coders).await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].level, None);
+    assert_eq!(held[0].destinations, std::slice::from_ref(&origin));
+    assert_eq!(held[0].leases[0].id, lease.id);
     let listed = call(&manager, LEASES, json!({})).await.unwrap();
     let listed: Vec<Lease> = serde_json::from_value(listed["leases"].clone()).unwrap();
     assert_eq!(listed, vec![lease.clone()]);
@@ -1259,6 +1292,55 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
             ..
         }
     ));
+
+    // A manager switches only its team's access (AUTH-097, AGT-095).
+    let access =
+        |enabled: bool| json!({"agent": recipient, "enabled": enabled, "reason": "ticket paused"});
+    let refused = call(&manager, ACCESS, access(false)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let Reply::Agent(writer) = send(
+        &board.gateway,
+        Command::Agent {
+            id: board.agent.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("agent unavailable");
+    };
+    let mut leading = writer.definition.clone();
+    leading.routes = vec![recipient.clone()];
+    let saved = send(
+        &board.gateway,
+        Command::SaveAgent {
+            draft: leading,
+            expected_digest: Some(writer.digest.clone()),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let refused = call(&coder, ACCESS, access(false)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let mut own = access(false);
+    own["agent"] = json!(board.agent);
+    let refused = call(&manager, ACCESS, own).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let off = call(&manager, ACCESS, access(false)).await.unwrap();
+    assert_eq!(off["changed"], json!([name]));
+    let list = async |user: &mut Client| -> AgentList {
+        let BrokerReply::AgentList { agents, .. } = user
+            .call(BrokerRequest::AgentList { name: name.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("no access list");
+        };
+        agents
+    };
+    assert!(list(&mut user).await[&recipient].disabled.is_some());
+    let on = call(&manager, ACCESS, access(true)).await.unwrap();
+    assert_eq!(on["changed"], json!([name]));
+    assert!(list(&mut user).await[&recipient].disabled.is_none());
 
     // Closing the ticket ends what was lent for it, and nothing more is.
     let again = call(&manager, LEND, lend(&recipient)).await.unwrap();

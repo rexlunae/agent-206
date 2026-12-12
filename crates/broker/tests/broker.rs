@@ -4996,6 +4996,95 @@ async fn only_the_user_takes_a_deleted_agent_off_every_list_and_the_gateway_can_
 }
 
 #[tokio::test]
+async fn the_gateway_switches_a_managed_agents_entries_but_not_the_users() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, EntryDisabler};
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let (mine, users) = (random(), random());
+    for (name, disabled) in [(&mine, None), (&users, Some(EntryDisabler::User))] {
+        a.call(Request::PutCredential {
+            name: name.clone(),
+            meta: CredentialMeta {
+                policy: AccessPolicy::Always,
+                ..meta(vec![])
+            },
+            value: WireValue::Single(WireSecret::new(random())),
+            replace: false,
+        })
+        .await
+        .unwrap();
+        let since = incarnation(&mut a, name).await;
+        a.call(Request::SetAgentList {
+            name: name.clone(),
+            incarnation: since,
+            expected: AgentList::new(),
+            agents: AgentList::from([(
+                "coder".to_owned(),
+                AgentEntry {
+                    level: AgentLevel::Use,
+                    disabled,
+                },
+            )]),
+        })
+        .await
+        .unwrap();
+    }
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let switch = |enabled: bool, reason: &str| Request::SwitchAgentEntries {
+        agent: "coder".into(),
+        credential: None,
+        manager: "lead".into(),
+        enabled,
+        reason: reason.into(),
+    };
+    // Only the gateway switches, and only with a reason.
+    assert_eq!(
+        denied(a.call(switch(false, "paused")).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(gateway.call(switch(false, " ")).await),
+        BrokerError::Invalid(InvalidRequest::AgentList)
+    );
+    let switched = |reply: Result<Reply, ClientError>| match reply {
+        Ok(Reply::EntriesSwitched { outcome, .. }) => outcome,
+        other => panic!("expected a switch, got {other:?}"),
+    };
+    let off = switched(gateway.call(switch(false, "ticket paused")).await);
+    assert_eq!(off.changed, std::slice::from_ref(&mine));
+    assert_eq!(off.kept_by_user, std::slice::from_ref(&users));
+    let entry = |list: Reply| match list {
+        Reply::AgentList { agents, .. } => agents["coder"].clone(),
+        other => panic!("expected a list, got {other:?}"),
+    };
+    let listed = a
+        .call(Request::AgentList { name: mine.clone() })
+        .await
+        .unwrap();
+    assert_eq!(
+        entry(listed).disabled,
+        Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "ticket paused".into()
+        })
+    );
+    let on = switched(gateway.call(switch(true, "resumed")).await);
+    assert_eq!(on.changed, std::slice::from_ref(&mine));
+    assert_eq!(on.kept_by_user, std::slice::from_ref(&users));
+    let listed = a
+        .call(Request::AgentList {
+            name: users.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(entry(listed).disabled, Some(EntryDisabler::User));
+}
+
+#[tokio::test]
 async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoked() {
     use a206_vault::{
         AgentEntry, AgentLevel, AgentList, Denial, LeaseEnd, LeaseRefusal, LeaseState, LeaseTerms,
@@ -5093,8 +5182,32 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         denied(gateway.call(call("coder", ticket)).await),
         BrokerError::Denied(Denial::LeaseRequired)
     );
+    // Each agent sees only what it may use or lend now (AUTH-084); only
+    // the gateway asks, for the agent whose work it runs.
+    let sees = |agent: &str| Request::AgentCredentials {
+        agent: agent.to_owned(),
+    };
+    let seen = |reply: Result<Reply, ClientError>| match reply {
+        Ok(Reply::AgentCredentials { credentials, more }) => {
+            assert!(!more);
+            credentials
+        }
+        other => panic!("expected credentials, got {other:?}"),
+    };
+    assert_eq!(denied(a.call(sees("lead")).await), BrokerError::Forbidden);
+    let lead = seen(gateway.call(sees("lead")).await);
+    assert_eq!(lead.len(), 1);
+    assert_eq!(lead[0].name, name);
+    assert_eq!(lead[0].level, Some(AgentLevel::Lend));
+    assert_eq!(lead[0].destinations, std::slice::from_ref(&origin));
+    assert!(seen(gateway.call(sees("coder")).await).is_empty());
     let live = lease(gateway.call(lend("lead", terms("coder"))).await);
     assert_eq!(live.state, LeaseState::Live);
+    let coder = seen(gateway.call(sees("coder")).await);
+    assert_eq!(coder.len(), 1);
+    assert_eq!(coder[0].level, None);
+    assert_eq!(coder[0].leases[0].id, live.id);
+    assert_eq!(coder[0].destinations, std::slice::from_ref(&origin));
     assert!(ok(gateway.call(call("coder", ticket)).await));
     // The lease is for its ticket only.
     assert_eq!(
@@ -5134,6 +5247,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         BrokerError::Forbidden
     );
     gateway.call(revoke(live.id, Some("lead"))).await.unwrap();
+    assert!(seen(gateway.call(sees("coder")).await).is_empty());
     assert_eq!(
         denied(gateway.call(call("coder", ticket)).await),
         BrokerError::Denied(Denial::LeaseRequired)

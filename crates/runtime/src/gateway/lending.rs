@@ -327,6 +327,59 @@ impl Lending {
         .await?
     }
 
+    /// The credentials `agent` may use or lend now (AUTH-084), and whether
+    /// the vault left some out.
+    pub async fn credentials(
+        &self,
+        agent: &str,
+    ) -> Result<(Vec<a206_vault::AgentCredential>, bool)> {
+        let (root, pairing) = self.broker()?;
+        Ok(crate::provider::agent_credentials(&root, pairing.as_ref(), agent.to_owned()).await?)
+    }
+
+    /// `manager` switches `agent`'s credential access on or off, on
+    /// `credential` or on every credential listing it, with `reason`
+    /// (AUTH-097, AGT-095). Only an agent the manager's definition routes
+    /// to (its team, AGT-090) can be switched, never the manager itself;
+    /// the broker keeps entries the user disabled (AUTH-098).
+    pub async fn switch(
+        &self,
+        manager: &str,
+        agent: &str,
+        credential: Option<String>,
+        enabled: bool,
+        reason: String,
+    ) -> Result<(a206_vault::SwitchOutcome, u32)> {
+        check(
+            a206_vault::valid_reason(&reason),
+            GatewayError::Invalid("a reason of 1 to 512 bytes is required"),
+        )?;
+        let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+        let id = manager.to_owned();
+        let found = tokio::task::spawn_blocking(move || crate::agents::find(&agents, &id)).await?;
+        let manages =
+            found.is_ok_and(|found| found.definition.routes.iter().any(|route| route == agent));
+        check(
+            manages && manager != agent,
+            GatewayError::Denied(
+                "you can switch only the credential access of agents you route tickets to",
+            ),
+        )?;
+        let (root, pairing) = self.broker()?;
+        Ok(crate::provider::switch_agent_entries(
+            &root,
+            pairing.as_ref(),
+            a206_broker::Request::SwitchAgentEntries {
+                agent: agent.to_owned(),
+                credential,
+                manager: manager.to_owned(),
+                enabled,
+                reason,
+            },
+        )
+        .await?)
+    }
+
     /// The leases `agent` gave or received.
     pub async fn leases(&self, agent: &str) -> Result<Vec<a206_vault::Lease>> {
         let (root, pairing) = self.broker()?;
