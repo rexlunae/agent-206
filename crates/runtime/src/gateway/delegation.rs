@@ -81,6 +81,12 @@ pub struct Caller {
     pub ancestors: usize,
     /// The team it coordinates or works for, if any.
     pub team: Option<Box<ThreadTeam>>,
+    /// The agent whose run it is part of, if any: its helpers work as that
+    /// agent, or borrow one of `routes` (RUN-050, RUN-053).
+    pub agent: Option<String>,
+    /// That agent's routes, as its definition lists them now; empty when it
+    /// cannot be read.
+    pub routes: Vec<String>,
 }
 impl Caller {
     /// Whether its subagents start only from its team's member profiles.
@@ -108,6 +114,8 @@ pub struct Child {
     pub profile: Option<String>,
     /// The tools its delegator named, when a model started it.
     pub tools: Option<BTreeSet<String>>,
+    /// The ID of the agent it works as, for an agent's helper.
+    pub works_as: Option<String>,
 }
 impl Child {
     fn of(thread: &Thread) -> Self {
@@ -128,6 +136,7 @@ impl Child {
             approvals: thread.approvals.len(),
             profile: thread.profile.as_ref().map(|p| p.id.clone()),
             tools: thread.named_tools.clone(),
+            works_as: thread.works_as.as_ref().map(|a| a.id.clone()),
         }
     }
 }
@@ -295,6 +304,22 @@ impl Delegator {
             )?;
             parent = store.thread(id)?.parent;
         }
+        let agent = super::profiles::carrier(&store, caller)?;
+        // Routes only shape what is offered; creating a helper checks them
+        // again from the definition then.
+        let routes = match &agent {
+            Some(id) => {
+                let agents = store.root.join(a206_core::agents::DIRECTORY);
+                match crate::agents::find(&agents, id) {
+                    Ok(found) => found.definition.routes,
+                    Err(error) => {
+                        crate::error::handle("read_helper_routes", &error);
+                        vec![]
+                    }
+                }
+            }
+            None => vec![],
+        };
         let children = store
             .state
             .threads
@@ -310,6 +335,8 @@ impl Delegator {
                 capabilities: thread.grant.capabilities.clone(),
                 ancestors,
                 team: thread.team.clone(),
+                agent,
+                routes,
             },
             children,
         ))
@@ -349,6 +376,37 @@ impl Delegator {
         let Reply::Thread(thread) = reply else {
             return Err(crate::error::report(&GatewayError::Invalid(
                 "unexpected reply to CreateSubagent",
+            )));
+        };
+        self.inherit(caller, thread.id, named, withheld)
+            .map_err(|e| crate::error::report(&DelegatorError::from(e)))
+    }
+    /// Create a helper of `caller`, an agent's run, as `CreateHelper` does,
+    /// then give it only the tools `caller` named, as [`Delegator::create`]
+    /// does.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_helper(
+        &self,
+        caller: Id,
+        title: String,
+        model: ModelKey,
+        requested: BTreeSet<Capability>,
+        borrow: Option<String>,
+        named: BTreeSet<String>,
+        withheld: &[&str],
+    ) -> Result<Child, ErrorReport> {
+        let reply = self
+            .request(Command::CreateHelper {
+                parent: caller,
+                title,
+                model,
+                requested,
+                borrow,
+            })
+            .await?;
+        let Reply::Thread(thread) = reply else {
+            return Err(crate::error::report(&GatewayError::Invalid(
+                "unexpected reply to CreateHelper",
             )));
         };
         self.inherit(caller, thread.id, named, withheld)

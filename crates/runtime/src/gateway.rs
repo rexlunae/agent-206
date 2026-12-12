@@ -414,7 +414,7 @@ fn with_profile(prompt: String, thread: &Thread) -> String {
     if let Some(team) = &thread.team {
         prompt = format!("{prompt}\n\n{}", team.prompt().trim_end());
     }
-    if let Some(agent) = &thread.agent {
+    if let Some(agent) = thread.agent.as_ref().or(thread.works_as.as_ref()) {
         prompt = format!("{prompt}\n\n{}", agent.prompt().trim_end());
     }
     prompt
@@ -3324,6 +3324,13 @@ impl Gateway {
                 )
                 .await
             }
+            Command::CreateHelper {
+                parent,
+                title,
+                model,
+                requested,
+                borrow,
+            } => self.create_helper(parent, title, model, requested, borrow),
             Command::CreateProfileSubagent {
                 parent,
                 title,
@@ -4198,6 +4205,25 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_helper_is_told_the_agent_it_works_as() {
+        let mut thread = Thread::new(Id::new_v4().to_string(), Mode::Code);
+        let role = Id::new_v4().to_string();
+        thread.works_as = Some(Box::new(a206_core::agents::ThreadAgent {
+            id: "rae".into(),
+            name: "Rae".into(),
+            digest: String::new(),
+            role: role.clone(),
+            personality: None,
+            instructions: String::new(),
+            skills: vec![],
+            deleted: false,
+        }));
+        let prompt = with_profile("base".into(), &thread);
+        assert!(prompt.starts_with("base\n\n## You are Rae"), "{prompt}");
+        assert!(prompt.contains(&role), "{prompt}");
+    }
 
     #[test]
     fn an_agents_free_text_is_hashed_before_command_journaling() {

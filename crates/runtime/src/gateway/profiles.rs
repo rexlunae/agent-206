@@ -98,6 +98,69 @@ impl Gateway {
         Ok(Reply::Thread(Box::new(thread)))
     }
 
+    /// See [`Command::CreateHelper`](a206_core::Command::CreateHelper). The
+    /// agent that carries `parent`'s run and the one the helper works as
+    /// are read as their definitions are now, under the state lock.
+    pub(super) fn create_helper(
+        &self,
+        parent: Id,
+        title: String,
+        model: a206_core::ModelKey,
+        requested: std::collections::BTreeSet<a206_core::Capability>,
+        borrow: Option<String>,
+    ) -> Result<Reply> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let mut store = self.lock()?;
+        validate_model(&store.state, &model)?;
+        let parent_thread = store.thread(parent)?;
+        check(
+            parent_thread.subagent_models.contains(&model),
+            GatewayError::Denied("model is not one of this agent's helper models"),
+        )?;
+        let carrier = carrier(&store, parent)?.ok_or(GatewayError::Denied(
+            "helpers that work as an agent start only in an agent's conversation",
+        ))?;
+        let carrying = crate::agents::find(&agents, &carrier)?;
+        let works_as = match borrow {
+            None => carrying,
+            Some(other) => {
+                let definition = &carrying.definition;
+                if !definition.routes.contains(&other) {
+                    return Err(GatewayError::NotRouted {
+                        agent: carrier,
+                        to: other,
+                        routes: definition.routes.clone(),
+                        reviewers: definition.reviewers.clone(),
+                    });
+                }
+                crate::agents::find(&agents, &other)?
+            }
+        };
+        let mode = works_as
+            .definition
+            .function
+            .mode()
+            .ok_or(GatewayError::Invalid(
+                "helpers working as Operate and Manage agents are not available yet",
+            ))?;
+        let mut thread = Thread::new(title, mode);
+        thread.project = parent_thread.project;
+        thread.parent = Some(parent);
+        thread.model = Some(model.clone());
+        thread.grant = parent_thread.grant.attenuate(
+            mode,
+            &Grant {
+                capabilities: requested,
+                models: [model].into(),
+            },
+            &works_as.ceiling(),
+        );
+        thread.works_as = Some(Box::new(a206_core::agents::ThreadAgent::from(&works_as)));
+        store.state.threads.push(thread.clone());
+        store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
+        Ok(Reply::Thread(Box::new(thread)))
+    }
+
     /// Start `team` on `parent`: a subagent from the coordinator profile,
     /// created as `CreateProfileSubagent` creates one, that may delegate to
     /// the subagent models `parent` permits, with `parent`'s tool
@@ -119,6 +182,24 @@ impl Gateway {
         store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
         Ok(Reply::Thread(Box::new(thread)))
     }
+}
+
+/// The agent whose run `conversation` is part of: its own, or its nearest
+/// ancestor's. `None` when no conversation of the chain belongs to a
+/// (living) agent.
+pub(super) fn carrier(store: &crate::store::Store, conversation: Id) -> Result<Option<String>> {
+    let mut current = Some(conversation);
+    for _ in 0..=store.state.threads.len() {
+        let Some(id) = current else {
+            return Ok(None);
+        };
+        let thread = store.thread(id)?;
+        if let Some(agent) = &thread.agent {
+            return Ok((!agent.deleted).then(|| agent.id.clone()));
+        }
+        current = thread.parent;
+    }
+    Err(GatewayError::Invalid("conversation delegation is circular"))
 }
 
 /// A subagent of `parent` as `spawn` asks for it, started from `profile`,

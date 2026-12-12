@@ -264,7 +264,25 @@ impl DelegationHost {
             "capabilities": {"type": "array", "items": {"type": "string", "enum": capabilities}, "description": "Only the capabilities the task needs. Omitted means none: it gets nothing of yours by default."},
             "tools": {"type": "array", "maxItems": MAX_TOOLS, "items": {"type": "string", "maxLength": TOOL_NAME}, "description": "Names of only the tools the task needs, from the ones you have. Omitted means none; each keeps at most your permission."}
         });
-        if !offered.is_empty() {
+        // An agent's helpers work as that agent, in its function's mode,
+        // or borrow an agent of its routes (RUN-050, RUN-053); profiles and
+        // modes are for conversations without an agent.
+        if caller.agent.is_some() {
+            let map = spawn.as_object_mut().expect("an object");
+            map.remove("mode");
+            map["model"]["description"] =
+                json!("Defaults to your model when it is one of your helper models.");
+            if !caller.routes.is_empty() {
+                map.insert(
+                    "agent".into(),
+                    json!({
+                        "type": "string",
+                        "enum": caller.routes,
+                        "description": "Have the helper work as this agent of your routes, with its role, instructions and function, limited by its capabilities. It is still your helper: it acts for you, not for that agent. Omitted, it works as you.",
+                    }),
+                );
+            }
+        } else if !offered.is_empty() {
             let ids: Vec<Value> = offered.iter().map(|(id, ..)| json!(id)).collect();
             let summaries: Vec<String> = offered
                 .iter()
@@ -367,6 +385,46 @@ impl DelegationHost {
         let arguments = &request.arguments;
         let (caller, children) = self.delegator.family(scope.thread)?;
         match request.name.as_str() {
+            SPAWN if caller.agent.is_some() => {
+                check_keys(
+                    arguments,
+                    &["task", "title", "model", "capabilities", "tools", "agent"],
+                )
+                .map_err(fail)?;
+                let task = text(arguments, "task")
+                    .and_then(|t| t.ok_or(DelegationToolError::Missing("task")))
+                    .map_err(fail)?;
+                let title = match text(arguments, "title").map_err(fail)? {
+                    Some(title) => title,
+                    None => title_of(&task),
+                };
+                let requested = requested(arguments).map_err(fail)?;
+                let tools = named_tools(arguments).map_err(fail)?;
+                let borrow = text(arguments, "agent").map_err(fail)?;
+                let model =
+                    choose_model(&caller, text(arguments, "model").map_err(fail)?).map_err(fail)?;
+                if caller.ancestors >= MAX_DEPTH {
+                    return Err(fail(DelegationToolError::TooDeep { limit: MAX_DEPTH }));
+                }
+                if self.running(&children) >= MAX_RUNNING {
+                    return Err(fail(DelegationToolError::TooMany { limit: MAX_RUNNING }));
+                }
+                let child = self
+                    .delegator
+                    .create_helper(scope.thread, title, model, requested, borrow, tools, &ALL)
+                    .await?;
+                self.start(scope.thread, child.id, task)?;
+                Ok(json!({
+                    "thread": child.id,
+                    "title": child.title,
+                    "mode": child.mode,
+                    "model": child.model.as_ref().map(|m| &m.model),
+                    "capabilities": child.capabilities,
+                    "tools": child.tools,
+                    "works_as": child.works_as,
+                    "state": "running",
+                }))
+            }
             SPAWN => {
                 check_keys(
                     arguments,
@@ -402,20 +460,7 @@ impl DelegationHost {
                     None => Ok(profile.as_ref().and_then(|p| p.mode).unwrap_or(caller.mode)),
                 }
                 .map_err(fail)?;
-                let requested = match arguments.get("capabilities") {
-                    // Least privilege: nothing unless named (RUN-056).
-                    None | Some(Value::Null) => Ok(BTreeSet::new()),
-                    Some(Value::Array(items)) => items
-                        .iter()
-                        .map(|item| match item {
-                            Value::String(name) => parse::<Capability>(name)
-                                .ok_or_else(|| DelegationToolError::Capability(name.clone())),
-                            _ => Err(DelegationToolError::Type("capabilities")),
-                        })
-                        .collect::<Result<BTreeSet<_>, _>>(),
-                    Some(_) => Err(DelegationToolError::Type("capabilities")),
-                }
-                .map_err(fail)?;
+                let requested = requested(arguments).map_err(fail)?;
                 let tools = named_tools(arguments).map_err(fail)?;
                 let named = text(arguments, "model").map_err(fail)?;
                 let from_profile = match (&named, &profile) {
@@ -491,6 +536,7 @@ impl DelegationHost {
                                 "title": child.title,
                                 "mode": child.mode,
                                 "profile": child.profile,
+                                "works_as": child.works_as,
                                 "state": self.state(child),
                             })
                         })
@@ -699,6 +745,22 @@ fn truncate(text: &str, limit: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+/// The capabilities a spawn names. Least privilege: nothing unless named
+/// (RUN-056).
+fn requested(arguments: &Map<String, Value>) -> Result<BTreeSet<Capability>, DelegationToolError> {
+    match arguments.get("capabilities") {
+        None | Some(Value::Null) => Ok(BTreeSet::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::String(name) => parse::<Capability>(name)
+                    .ok_or_else(|| DelegationToolError::Capability(name.clone())),
+                _ => Err(DelegationToolError::Type("capabilities")),
+            })
+            .collect(),
+        Some(_) => Err(DelegationToolError::Type("capabilities")),
+    }
 }
 /// The tools a spawn names: at most [`MAX_TOOLS`] names, none of them a
 /// subagent tool (those stay the user's to permit, RUN-052).

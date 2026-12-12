@@ -297,6 +297,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
         Command::CreateThread { .. }
             | Command::CreateSubagent { .. }
             | Command::CreateProfileSubagent { .. }
+            | Command::CreateHelper { .. }
             | Command::StartTeam { .. }
             | Command::StartAgentConversation { .. }
     );
