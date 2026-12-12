@@ -5662,3 +5662,97 @@ async fn mcp_exchanges_are_never_requested_from_an_older_broker() {
     .expect("an MCP request was sent to a broker that cannot answer it");
     assert!(matches!(refused, Err(ClientError::McpUnsupported)));
 }
+
+#[tokio::test]
+async fn the_user_gives_credentials_to_agents_and_the_gateway_disables_them_with_the_agent() {
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    a.call(Request::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let (name, kept) = (random(), random());
+    for name in [&name, &kept] {
+        a.call(Request::PutCredential {
+            name: name.clone(),
+            meta: CredentialMeta {
+                policy: AccessPolicy::Always,
+                ..meta(vec!["https://api.example.test".to_owned()])
+            },
+            value: WireValue::Single(WireSecret::new(random())),
+            replace: false,
+        })
+        .await
+        .unwrap();
+    }
+    let give = |owner: Option<&str>| Request::SetOwner {
+        name: name.clone(),
+        owner: owner.map(str::to_owned),
+    };
+    let owners = |reply: Reply| match reply {
+        Reply::Owners(owners) => owners,
+        other => panic!("unexpected {other:?}"),
+    };
+    // Giving a credential away needs the user's step-up; the gateway may
+    // neither give nor read owners.
+    let mut b = user(&root).await;
+    assert_eq!(
+        denied(b.call(give(Some("keeper"))).await),
+        BrokerError::StepUpRequired
+    );
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    assert_eq!(
+        denied(gateway.call(give(Some("keeper"))).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(gateway.call(Request::Owners).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(a.call(give(Some("Not An Id"))).await),
+        BrokerError::Invalid(InvalidRequest::AgentList)
+    );
+    a.call(give(Some("keeper"))).await.unwrap();
+    assert_eq!(
+        owners(a.call(Request::Owners).await.unwrap()),
+        [(name.clone(), "keeper".to_owned())].into()
+    );
+    // The owner sees it as its own and may use it.
+    let view = |reply: Reply| match reply {
+        Reply::AgentCredentials { credentials, .. } => credentials,
+        other => panic!("unexpected {other:?}"),
+    };
+    let seen = view(
+        gateway
+            .call(Request::AgentCredentials {
+                agent: "keeper".to_owned(),
+            })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].owned && seen[0].level == Some(a206_vault::AgentLevel::Lend));
+    // Only the gateway disables an agent's credentials with it; the user
+    // does that on the credential itself.
+    let disable = || Request::DisableOwned {
+        agent: "keeper".to_owned(),
+        to_user: false,
+    };
+    assert_eq!(denied(a.call(disable()).await), BrokerError::Forbidden);
+    match gateway.call(disable()).await.unwrap() {
+        Reply::DisabledOwned(names) => assert_eq!(names, std::slice::from_ref(&name)),
+        other => panic!("unexpected {other:?}"),
+    }
+    match a.call(Request::Credentials).await.unwrap() {
+        Reply::Credentials { typed, .. } => {
+            for (n, meta) in typed {
+                assert_eq!(meta.disabled, n == name, "{n}");
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Giving it back to the user leaves no agent-owned credential.
+    a.call(give(None)).await.unwrap();
+    assert!(owners(a.call(Request::Owners).await.unwrap()).is_empty());
+}

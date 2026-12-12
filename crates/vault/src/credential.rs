@@ -98,6 +98,11 @@ fn val_key(name: &str) -> String {
 fn agents_key(name: &str) -> String {
     format!("__a206_agents:{name}")
 }
+/// Which agent owns a credential (AUTH-091): a reserved key, absent for the
+/// user's own credentials, so RustyClaw metadata keeps its shape.
+fn owner_key(name: &str) -> String {
+    format!("__a206_owner:{name}")
+}
 /// A random id written when a credential is created and removed when it is
 /// deleted, so an edit made against one credential cannot land on another
 /// that later took its name.
@@ -133,6 +138,101 @@ impl Vault {
                 .expose(|j| serde_json::from_str(j))
                 .map_err(|_| Error::Corrupted),
         }
+    }
+
+    /// The agent that owns credential `name`, or `None` when the user does
+    /// (AUTH-091).
+    pub fn credential_owner(&self, name: &str) -> Result<Option<String>, Error> {
+        self.credential(name)?;
+        Ok(self
+            .raw(&owner_key(name))?
+            .map(|id| id.expose(str::to_owned)))
+    }
+
+    /// The credentials `agent` owns, by name.
+    pub fn owned_by(&self, agent: &str) -> Result<Vec<String>, Error> {
+        let mut owned = Vec::new();
+        for (name, _) in self.credentials()? {
+            if self.credential_owner(&name)?.as_deref() == Some(agent) {
+                owned.push(name);
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Give credential `name` to `owner`, an agent, or back to the user
+    /// (`None`) (AUTH-091). Only the broker calls this, for the user after
+    /// step-up. An agent may own at most [`crate::MAX_OWNED_CREDENTIALS`]
+    /// (AUTH-094), and its entry on the credential's access list becomes an
+    /// enabled `lend`, the use an owner has (AUTH-093), in the same write.
+    /// A previous owner's entry stays as it was: the user changes it on the
+    /// list.
+    pub fn set_credential_owner(&mut self, name: &str, owner: Option<&str>) -> Result<(), Error> {
+        let current = self.credential_owner(name)?;
+        let key = owner_key(name);
+        let Some(agent) = owner else {
+            if current.is_some() {
+                self.commit(|inner| crate::forget(inner, &key))?;
+            }
+            return Ok(());
+        };
+        if !crate::valid_agent_id(agent) {
+            return Err(Error::InvalidName);
+        }
+        if current.as_deref() != Some(agent)
+            && self.owned_by(agent)?.len() >= crate::MAX_OWNED_CREDENTIALS
+        {
+            return Err(Error::TooManyOwned);
+        }
+        let mut list = self.agent_list(name)?;
+        if !list.contains_key(agent) && list.len() >= a206_vault_types::MAX_AGENT_ENTRIES {
+            return Err(Error::AgentListFull);
+        }
+        list.insert(
+            agent.to_owned(),
+            crate::AgentEntry {
+                level: crate::AgentLevel::Lend,
+                disabled: None,
+            },
+        );
+        let list_json = serde_json::to_string(&list).map_err(|_| Error::Corrupted)?;
+        let agents = agents_key(name);
+        self.commit(|inner| {
+            inner.set(&key, agent);
+            inner.set(&agents, list_json.as_str());
+        })
+    }
+
+    /// Disable every credential `agent` owns, in one write, because the
+    /// agent is being disabled, or deleted (`to_user`), when they also pass
+    /// to the user, never deleted, so keys the agent registered with
+    /// outside services stay recoverable (AUTH-095). Returns the
+    /// credentials it owned; one already disabled stays as it is.
+    pub fn disable_owned(&mut self, agent: &str, to_user: bool) -> Result<Vec<String>, Error> {
+        let owned = self.owned_by(agent)?;
+        let mut writes: Vec<(String, String)> = Vec::new();
+        for name in &owned {
+            let mut meta = self.credential(name)?;
+            if meta.disabled {
+                continue;
+            }
+            meta.disabled = true;
+            let json = serde_json::to_string(&meta).map_err(|_| Error::Corrupted)?;
+            writes.push((meta_key(name), json));
+        }
+        if !writes.is_empty() || (to_user && !owned.is_empty()) {
+            self.commit(|inner| {
+                for (key, json) in &writes {
+                    inner.set(key, json.as_str());
+                }
+                if to_user {
+                    for name in &owned {
+                        crate::forget(inner, &owner_key(name));
+                    }
+                }
+            })?;
+        }
+        Ok(owned)
     }
 
     /// Which credential of this name this is: an id that changes when the
@@ -194,7 +294,9 @@ impl Vault {
 
     /// Take `agent` off every credential's access list, in one write, because
     /// the agent was deleted: an agent created later with the same id starts
-    /// with no access (AUTH-080). Returns how many lists named it, and the
+    /// with no access (AUTH-080). The credentials it owned pass to the user,
+    /// disabled, never deleted, so keys it registered with outside services
+    /// stay recoverable (AUTH-095). Returns how many lists named it, and the
     /// leases it gave or received, which end in the same write.
     pub fn forget_agent(
         &mut self,
@@ -202,6 +304,13 @@ impl Vault {
         now: u64,
     ) -> Result<(usize, Vec<crate::Lease>), Error> {
         let mut writes: Vec<(String, Option<Zeroizing<String>>)> = Vec::new();
+        for name in self.owned_by(agent)? {
+            let mut meta = self.credential(&name)?;
+            meta.disabled = true;
+            let json = serde_json::to_string(&meta).map_err(|_| Error::Corrupted)?;
+            writes.push((meta_key(&name), Some(Zeroizing::new(json))));
+            writes.push((owner_key(&name), None));
+        }
         for (name, _) in self.credentials()? {
             let mut list = self.agent_list(&name)?;
             if list.remove(agent).is_none() {
@@ -216,13 +325,16 @@ impl Vault {
             };
             writes.push((agents_key(&name), json));
         }
-        let count = writes.len();
+        let count = writes
+            .iter()
+            .filter(|(key, _)| key.starts_with("__a206_agents:"))
+            .count();
         let mut leases = self.leases()?;
         let ended = crate::end_where(&mut leases, crate::LeaseEnd::AgentDeleted, now, |l| {
             l.lender == agent || l.terms.recipient == agent
         });
         let leases_json = crate::leases::leases_json(&leases)?;
-        if count > 0 || !ended.is_empty() {
+        if !writes.is_empty() || !ended.is_empty() {
             self.commit(|inner| {
                 for (key, json) in &writes {
                     match json {
@@ -314,10 +426,12 @@ impl Vault {
     }
 
     /// Whether any credential's access list names `agent`, enabled or not,
-    /// or an open lease was given by or to it.
+    /// it owns a credential, or an open lease was given by or to it.
     pub fn agent_named(&self, agent: &str, now: u64) -> Result<bool, Error> {
         for (name, _) in self.credentials()? {
-            if self.agent_list(&name)?.contains_key(agent) {
+            if self.agent_list(&name)?.contains_key(agent)
+                || self.credential_owner(&name)?.as_deref() == Some(agent)
+            {
                 return Ok(true);
             }
         }
@@ -341,12 +455,15 @@ impl Vault {
         let mut credentials = Vec::new();
         for (name, meta) in self.credentials()? {
             let list = self.agent_list(&name)?;
-            credentials.push((name, meta, list));
+            let owner = self.credential_owner(&name)?;
+            credentials.push((name, meta, list, owner));
         }
         let leases = self.leases()?;
         Ok(a206_vault_types::agent_view(
             access,
-            credentials.iter().map(|(n, m, l)| (n.as_str(), m, l)),
+            credentials
+                .iter()
+                .map(|(n, m, l, o)| (n.as_str(), m, l, o.as_deref())),
             &leases,
             agent,
             now,
@@ -490,6 +607,7 @@ impl Vault {
         // Its access list goes with it, so a later credential of the same
         // name starts with none (AUTH-080).
         keys.push(agents_key(name));
+        keys.push(owner_key(name));
         keys.push(incarnation_key(name));
         // So do its leases, live or ended, in the same write.
         let mut leases = self.leases()?;
@@ -1021,6 +1139,130 @@ mod tests {
             let list = vault.agent_list(name).unwrap();
             assert_eq!(list.keys().collect::<Vec<_>>(), ["kept"]);
         }
+    }
+
+    #[test]
+    fn an_owning_agent_lends_its_credentials_until_it_goes_then_the_user_has_them() {
+        let (_dir, mut vault, password) = unlocked();
+        vault.set_agent_access(true).unwrap();
+        let owner = "keeper";
+        let put = |vault: &mut Vault| {
+            let name = random();
+            vault
+                .put_credential(
+                    &name,
+                    &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+            name
+        };
+        let name = put(&mut vault);
+        assert_eq!(vault.credential_owner(&name).unwrap(), None);
+        // A disabled entry the user set before is replaced: owning means
+        // using and lending (AUTH-093).
+        let off = crate::AgentList::from([(
+            owner.to_owned(),
+            crate::AgentEntry {
+                level: crate::AgentLevel::Use,
+                disabled: Some(crate::EntryDisabler::User),
+            },
+        )]);
+        vault.set_agent_list(&name, &off, 0).unwrap();
+        vault.set_credential_owner(&name, Some(owner)).unwrap();
+        assert_eq!(
+            vault.credential_owner(&name).unwrap().as_deref(),
+            Some(owner)
+        );
+        assert_eq!(
+            crate::agent_may_use(&vault.agent_list(&name).unwrap(), owner),
+            Ok(crate::AgentLevel::Lend)
+        );
+        assert_eq!(vault.owned_by(owner).unwrap(), std::slice::from_ref(&name));
+        assert!(vault.agent_named(owner, 0).unwrap());
+        let (view, _) = vault.agent_credentials(owner, 0).unwrap();
+        assert!(view.iter().any(|c| c.name == name && c.owned));
+        assert_eq!(
+            vault
+                .set_credential_owner(&name, Some("Not An Id"))
+                .unwrap_err()
+                .to_string(),
+            Error::InvalidName.to_string()
+        );
+
+        // At most 32 each (AUTH-094); giving one it already owns is fine.
+        let mut owned = vec![name.clone()];
+        while owned.len() < crate::MAX_OWNED_CREDENTIALS {
+            let next = put(&mut vault);
+            vault.set_credential_owner(&next, Some(owner)).unwrap();
+            owned.push(next);
+        }
+        let extra = put(&mut vault);
+        assert!(matches!(
+            vault.set_credential_owner(&extra, Some(owner)),
+            Err(Error::TooManyOwned)
+        ));
+        vault.set_credential_owner(&name, Some(owner)).unwrap();
+        assert_eq!(vault.credential_owner(&extra).unwrap(), None);
+
+        // Disabling the agent disables what it owns, and nothing else.
+        let mut changed = vault.disable_owned(owner, false).unwrap();
+        changed.sort();
+        owned.sort();
+        assert_eq!(changed, owned);
+        assert_eq!(
+            vault.credential_owner(&name).unwrap().as_deref(),
+            Some(owner)
+        );
+        assert!(!vault.credential(&extra).unwrap().disabled);
+        // Its owner still sees it, though it cannot use it.
+        let (view, _) = vault.agent_credentials(owner, 0).unwrap();
+        let seen = view.iter().find(|c| c.name == name).unwrap();
+        assert!(seen.owned && seen.level.is_none());
+
+        // Forgetting the deleted agent gives the user what it owned,
+        // disabled, never deleted (AUTH-095).
+        vault
+            .update_credential(&name, |m| m.disabled = false)
+            .unwrap();
+        vault.forget_agent(owner, 0).unwrap();
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        for name in &owned {
+            assert_eq!(vault.credential_owner(name).unwrap(), None);
+            assert!(vault.credential(name).unwrap().disabled);
+            assert!(vault.agent_list(name).unwrap().is_empty());
+        }
+        assert!(vault.owned_by(owner).unwrap().is_empty());
+        assert!(!vault.agent_named(owner, 0).unwrap());
+
+        // Deleting an agent gives the user what it owns, disabled.
+        let later = put(&mut vault);
+        vault.set_credential_owner(&later, Some("leaving")).unwrap();
+        assert_eq!(
+            vault.disable_owned("leaving", true).unwrap(),
+            std::slice::from_ref(&later)
+        );
+        assert_eq!(vault.credential_owner(&later).unwrap(), None);
+        assert!(vault.credential(&later).unwrap().disabled);
+        assert!(vault.disable_owned("leaving", true).unwrap().is_empty());
+
+        // A deleted credential's owner goes with it.
+        let gone = put(&mut vault);
+        vault.set_credential_owner(&gone, Some("other")).unwrap();
+        vault.delete_credential(&gone).unwrap();
+        let again = vault.put_credential(
+            &gone,
+            &meta(CredentialKind::ApiKey, AccessPolicy::Always),
+            CredentialValue::Single(Secret::new(random())),
+        );
+        again.unwrap();
+        assert_eq!(vault.credential_owner(&gone).unwrap(), None);
+        // Giving it back to the user keeps the list as the user left it.
+        vault.set_credential_owner(&gone, Some("other")).unwrap();
+        vault.set_credential_owner(&gone, None).unwrap();
+        assert_eq!(vault.credential_owner(&gone).unwrap(), None);
+        assert!(vault.agent_list(&gone).unwrap().contains_key("other"));
     }
 
     #[test]

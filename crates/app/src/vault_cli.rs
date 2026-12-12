@@ -140,8 +140,21 @@ pub enum VaultAction {
         decision: LeaseDecision,
         id: uuid::Uuid,
     },
+    /// Show who owns a credential, or give it to an agent or back to you
+    /// (needs step-up). An owning agent may use and lend it; deleting the
+    /// agent disables it, and forgetting the agent gives it back to you.
+    Owner {
+        name: String,
+        /// Give it to this agent.
+        #[arg(long, conflicts_with = "user")]
+        agent: Option<String>,
+        /// Take it back from its owning agent.
+        #[arg(long)]
+        user: bool,
+    },
     /// Take a deleted agent off every credential's access list (needs
     /// step-up), so an agent created with its ID starts without its access.
+    /// The credentials it owned become yours, disabled.
     ForgetAgent {
         agent: String,
     },
@@ -688,13 +701,18 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
             }
             VaultAction::List => match client.call(Request::Credentials).await? {
                 Reply::Credentials { typed, legacy } => {
+                    let owners = owners(&mut client).await?;
                     for name in legacy {
                         println!("{name}\tuntyped (convert with `agent206 vault adopt`)");
                     }
                     for (name, meta) in typed {
                         let state = if meta.disabled { "\tdisabled" } else { "" };
+                        let owner = owners
+                            .get(&name)
+                            .map(|agent| format!("\towned by {agent}"))
+                            .unwrap_or_default();
                         println!(
-                            "{name}\t{:?}\t{:?}\t{}{state}",
+                            "{name}\t{:?}\t{:?}\t{}{state}{owner}",
                             meta.kind,
                             meta.policy,
                             meta.destinations.join(",")
@@ -703,6 +721,40 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                 }
                 _ => bail!("unexpected broker reply"),
             },
+            VaultAction::Owner { name, agent, user } => {
+                if client.version() < a206_broker::OWNER_VERSION {
+                    bail!(
+                        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+                    );
+                }
+                // Owners name only agent-owned credentials: a name it does
+                // not list is the user's only if the credential exists.
+                if !credentials(&mut client)
+                    .await?
+                    .iter()
+                    .any(|(known, _)| *known == name)
+                {
+                    bail!("no credential is named {name}");
+                }
+                if agent.is_none() && !user {
+                    match owners(&mut client).await?.get(&name) {
+                        Some(agent) => println!("{agent}"),
+                        None => println!("you"),
+                    }
+                } else {
+                    step_up(&mut client).await?;
+                    client
+                        .call(Request::SetOwner {
+                            name,
+                            owner: agent.clone(),
+                        })
+                        .await?;
+                    match agent {
+                        Some(agent) => println!("Credential given to {agent}"),
+                        None => println!("Credential is yours"),
+                    }
+                }
+            }
             VaultAction::Add {
                 name,
                 kind,
@@ -1040,6 +1092,20 @@ async fn pair_import_if_running(client: &mut Client, root: &Path) -> Result<()> 
         println!("After starting the gateway, run `agent206 vault pair` so it can use credentials");
     }
     Ok(())
+}
+
+/// Agent-owned credentials by name, with their owner; none from a broker
+/// too old to have owners.
+async fn owners(
+    client: &mut a206_broker::Client,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    if client.version() < a206_broker::OWNER_VERSION {
+        return Ok(Default::default());
+    }
+    match client.call(Request::Owners).await? {
+        Reply::Owners(owners) => Ok(owners),
+        _ => bail!("unexpected broker reply"),
+    }
 }
 
 #[cfg(test)]
