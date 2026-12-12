@@ -390,24 +390,7 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     Stack { gap: StackGap::S1,
                         Text { overline: true, tone: TextTone::Muted, "Authority" }
                         for (capability, label) in AUTHORITY {
-                            Checkbox {
-                                key: "{label}",
-                                label: rsx! { "{label}" },
-                                onchange: move |on: bool| {
-                                    let mut set = authority.write();
-                                    if on {
-                                        set.insert(capability);
-                                        if capability == Capability::WriteWorkspace {
-                                            set.insert(Capability::ReadWorkspace);
-                                        }
-                                    } else {
-                                        set.remove(&capability);
-                                        if capability == Capability::ReadWorkspace {
-                                            set.remove(&Capability::WriteWorkspace);
-                                        }
-                                    }
-                                },
-                            }
+                            AuthorityBox { key: "{label}", capability, label, authority }
                         }
                     }
                     if workspace {
@@ -416,6 +399,38 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+/// One authority of a new local server, shown as `authority` holds it, so
+/// a box mounted again (after a switch to Remote and back) shows what will
+/// be saved.
+#[component]
+fn AuthorityBox(
+    capability: Capability,
+    label: &'static str,
+    mut authority: Signal<std::collections::BTreeSet<Capability>>,
+) -> Element {
+    let checked = use_memo(move || CheckState::from(authority.read().contains(&capability)));
+    rsx! {
+        Checkbox {
+            label: rsx! { "{label}" },
+            checked: ReadSignal::from(checked),
+            onchange: move |on: bool| {
+                let mut set = authority.write();
+                if on {
+                    set.insert(capability);
+                    if capability == Capability::WriteWorkspace {
+                        set.insert(Capability::ReadWorkspace);
+                    }
+                } else {
+                    set.remove(&capability);
+                    if capability == Capability::ReadWorkspace {
+                        set.remove(&Capability::WriteWorkspace);
+                    }
+                }
+            },
         }
     }
 }
@@ -542,5 +557,21 @@ mod tests {
             })
         );
         assert!(entry.executable.is_empty() && !entry.enabled);
+    }
+
+    #[test]
+    fn a_local_servers_authority_shows_what_it_keeps_after_a_switch_to_remote_and_back() {
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { McpServers {} });
+        page.click("fc-btn--secondary fc-btn--sm");
+        let checked = |page: &Live| page.html().matches("checked=true").count();
+        assert_eq!(checked(&page), 0);
+        // "Run system commands", the last authority.
+        page.check_nth("fc-check__input", AUTHORITY.len() - 1, true);
+        assert_eq!(checked(&page), 1);
+        page.choose("Where the MCP server runs", REMOTE);
+        assert_eq!(checked(&page), 0, "{}", page.html());
+        page.choose("Where the MCP server runs", LOCAL);
+        // The box is made again and shows the authority the save would keep.
+        assert_eq!(checked(&page), 1, "{}", page.html());
     }
 }

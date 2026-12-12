@@ -1771,6 +1771,20 @@ pub(crate) mod tests {
             assert!(found.len() > nth, "{} fields with {classes}", found.len());
             self.type_on(found[nth], text);
         }
+        /// Check (`on`) or uncheck the box made `nth` (from 0) with
+        /// `classes`, as a person's click would.
+        pub(crate) fn check_nth(&mut self, classes: &str, nth: usize, on: bool) {
+            let found = self.classed(classes);
+            assert!(found.len() > nth, "{} boxes with {classes}", found.len());
+            self.send(
+                "change",
+                Box::new(dioxus::html::SerializedFormData::new(
+                    on.to_string(),
+                    Vec::new(),
+                )),
+                found[nth],
+            );
+        }
         /// Type `text` into the first field made with `classes`.
         pub(crate) fn type_into_first(&mut self, classes: &str, text: &str) {
             let found = self.classed(classes);
