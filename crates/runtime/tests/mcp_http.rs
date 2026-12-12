@@ -6,7 +6,7 @@
 #![cfg(unix)]
 mod support;
 
-use a206_core::*;
+use a206_core::{agents::*, *};
 use axum::{
     Router,
     extract::State,
@@ -104,7 +104,15 @@ async fn serve(remote: Remote) -> String {
 
 /// An unlocked broker in a new profile holding `token` bound to `origin`;
 /// the credential's name and a gateway pairing.
-async fn broker(origin: &str, token: &str) -> (tempfile::TempDir, String, BrokerPairing) {
+async fn broker(
+    origin: &str,
+    token: &str,
+) -> (
+    tempfile::TempDir,
+    String,
+    BrokerPairing,
+    a206_broker::Client,
+) {
     use a206_broker::*;
     let dir = tempfile::tempdir().unwrap();
     let serving = dir.path().to_owned();
@@ -142,7 +150,12 @@ async fn broker(origin: &str, token: &str) -> (tempfile::TempDir, String, Broker
     let Reply::GatewayPairing { token } = user.call(Request::PairGateway).await.unwrap() else {
         panic!("expected a pairing");
     };
-    (dir, name, BrokerPairing::new(token.expose().to_owned()))
+    (
+        dir,
+        name,
+        BrokerPairing::new(token.expose().to_owned()),
+        user,
+    )
 }
 
 fn remote_entry(url: String, credential: Option<String>) -> McpServerConfig {
@@ -182,7 +195,7 @@ async fn a_remote_server_is_reached_through_the_broker_with_its_token() {
         seen: Arc::default(),
     };
     let origin = serve(remote.clone()).await;
-    let (state, credential, pairing) = broker(&origin, &remote.token).await;
+    let (state, credential, pairing, _user) = broker(&origin, &remote.token).await;
     let gateway = Gateway::open(state.path()).unwrap();
     assert_eq!(
         request(&gateway, Command::PairBroker { pairing }).await,
@@ -311,4 +324,165 @@ async fn a_remote_server_is_reached_through_the_broker_with_its_token() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test]
+async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_credential() {
+    use a206_broker::{Reply as BrokerReply, Request as BrokerRequest};
+    use a206_vault::{AgentEntry, AgentLevel, AgentList};
+    let remote = Remote {
+        token: nonce(),
+        session: nonce(),
+        tool: nonce().replace('-', "_"),
+        seen: Arc::default(),
+    };
+    let origin = serve(remote.clone()).await;
+    let (state, credential, pairing, mut user) = broker(&origin, &remote.token).await;
+    let gateway = Gateway::open(state.path()).unwrap();
+    assert_eq!(
+        request(&gateway, Command::PairBroker { pairing }).await,
+        Reply::Ok
+    );
+    let entry = remote_entry(format!("{origin}/mcp"), Some(credential.clone()));
+    let workspace = tempfile::tempdir().unwrap();
+    let Reply::Project(project) = request(
+        &gateway,
+        Command::CreateProject {
+            name: nonce(),
+            root: workspace.path().to_str().unwrap().into(),
+        },
+    )
+    .await
+    else {
+        panic!("project created");
+    };
+    let mut settings = gateway.snapshot().unwrap().settings;
+    settings.mcp_servers = vec![entry.clone()];
+    assert_eq!(
+        request(&gateway, Command::SaveSettings(Box::new(settings))).await,
+        Reply::Ok
+    );
+    let agent = format!("a{}", &nonce()[..12]);
+    let saved = request(
+        &gateway,
+        Command::SaveAgent {
+            draft: AgentDraft {
+                id: agent.clone(),
+                name: nonce(),
+                role: nonce(),
+                personality: None,
+                function: Function::Research,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            expected_digest: None,
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let staffed = request(
+        &gateway,
+        Command::SetStaffing {
+            staffing: Staffing {
+                agent: agent.clone(),
+                project: project.id,
+                capabilities: [Capability::Network].into(),
+                tool_permissions: Default::default(),
+                budget: ToolBudget::default(),
+                daily_tokens: None,
+                default: false,
+            },
+            expected: None,
+        },
+    )
+    .await;
+    assert_eq!(staffed, Reply::Ok);
+    let Reply::Thread(conversation) = request(
+        &gateway,
+        Command::StartAgentConversation {
+            project: project.id,
+            agent: agent.clone(),
+            title: nonce(),
+        },
+    )
+    .await
+    else {
+        panic!("agent conversation refused");
+    };
+    assert_eq!(
+        request(
+            &gateway,
+            Command::ConnectMcpServer {
+                name: entry.name.clone(),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let said = nonce();
+    let mut arguments = serde_json::Map::new();
+    arguments.insert("say".into(), Value::String(said.clone()));
+    let call = || {
+        gateway.call_mcp_tool(
+            conversation.id,
+            &entry.name,
+            &remote.tool,
+            arguments.clone(),
+            a206_mcp::Approval::Approved,
+        )
+    };
+    let calls = || {
+        remote
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .count()
+    };
+
+    // The server's session spends the credential, but an agent's call is
+    // the agent's use of it: refused while agents may not use it.
+    let before = calls();
+    let refused = call().await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(calls(), before, "a refused call reached the server");
+
+    user.call(BrokerRequest::SetAgentAccess { enabled: true })
+        .await
+        .unwrap();
+    let BrokerReply::AgentList { incarnation, .. } = user
+        .call(BrokerRequest::AgentList {
+            name: credential.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("no access list");
+    };
+    user.call(BrokerRequest::SetAgentList {
+        name: credential,
+        incarnation,
+        expected: AgentList::new(),
+        agents: AgentList::from([(
+            agent,
+            AgentEntry {
+                level: AgentLevel::Use,
+                disabled: None,
+            },
+        )]),
+    })
+    .await
+    .unwrap();
+    let output = call().await.unwrap();
+    assert_eq!(output.content, [a206_mcp::Content::Text(said)]);
 }

@@ -66,8 +66,14 @@ or `program_directories`. Every exchange goes through the vault broker
 and MCP protocol headers, and relays the answer as it arrives without ever
 relaying an error body. The gateway never holds the token, and the vault must
 be unlocked and paired for any remote server, with or without a credential.
-Responses to the client's messages are streamed, and a broken stream is
-resumed with `Last-Event-ID`; the server's standing event stream (a `GET`
+When an agent's conversation (or one of its helpers) calls a remote server
+that holds a credential, the gateway first asks the broker to check and
+record that agent's use of it (`AgentUse`, as for messengers): the session
+spends the credential, but each agent's call needs the vault's leave
+(AUTH-081, AUTH-082). Responses to the client's messages are streamed, and a
+stream the server ends before its response, initialization included, is
+resumed with `Last-Event-ID` (at most five times); a start that fails or
+times out ends every exchange it left open; the server's standing event stream (a `GET`
 without one) is not opened, so server-initiated messages are not received.
 Disconnecting ends the session at the server (`DELETE`).
 

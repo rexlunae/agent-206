@@ -84,3 +84,28 @@ impl Carrier for BrokerCarrier {
         Box::pin(async { Err(ProviderError::NoBroker) })
     }
 }
+
+/// See `McpClient::agent_may_spend`.
+#[cfg(unix)]
+pub(super) async fn agent_use(
+    root: &std::path::Path,
+    pairing: Option<a206_core::BrokerPairing>,
+    credential: String,
+    destination: String,
+    on_behalf: a206_broker::UseFor,
+) -> crate::gateway::Result<()> {
+    Ok(
+        crate::provider::agent_use(root, pairing.as_ref(), credential, destination, on_behalf)
+            .await?,
+    )
+}
+#[cfg(not(unix))]
+pub(super) async fn agent_use(
+    _: &std::path::Path,
+    _: Option<a206_core::BrokerPairing>,
+    _: String,
+    _: String,
+    _: a206_broker::UseFor,
+) -> crate::gateway::Result<()> {
+    Err(ProviderError::NoBroker.into())
+}
