@@ -47,12 +47,10 @@ struct Grant {
     tools: Option<BTreeSet<String>>,
 }
 impl Grant {
-    fn of(thread: &Thread, parent: Option<&Thread>) -> Self {
+    fn of(thread: &Thread, held: BTreeSet<Capability>) -> Self {
         Self {
             capabilities: thread.grant.capabilities.clone(),
-            held: parent
-                .map(|p| p.grant.capabilities.clone())
-                .unwrap_or_default(),
+            held,
             tools: thread.named_tools.clone(),
         }
     }
@@ -101,7 +99,7 @@ impl Grant {
 /// branch's ancestors, so a cycle in malformed parent links ends instead of
 /// recursing.
 fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>) -> Vec<Node> {
-    let holder = snapshot.thread(parent);
+    let held = holds(snapshot, parent);
     delegated(snapshot, parent, seen)
         .map(|thread| {
             let mut seen = seen.clone();
@@ -115,7 +113,7 @@ fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>
                 state: thread.state.clone(),
                 mode: thread.mode,
                 works_as: thread.works_as.as_ref().map(|a| a.name.clone()),
-                given: Grant::of(thread, holder),
+                given: Grant::of(thread, held.clone()),
                 below: if has_below && !more {
                     branch(snapshot, thread.id, level + 1, &seen)
                 } else {
@@ -128,6 +126,37 @@ fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>
 }
 
 /// The conversations delegated from `parent`, other than those in `seen`.
+/// What conversation `id` may use now, as the gateway decides it: its grant
+/// within its mode's ceiling, intersected with every ancestor's, so a grant
+/// an ancestor lost since is lost below it too. Nothing for a conversation
+/// the snapshot no longer has.
+fn holds(snapshot: &Snapshot, id: Uuid) -> BTreeSet<Capability> {
+    let own = |t: &Thread| -> BTreeSet<Capability> {
+        let ceiling = t.mode.ceiling();
+        t.grant
+            .capabilities
+            .iter()
+            .filter(|c| ceiling.contains(c))
+            .copied()
+            .collect()
+    };
+    let Some(thread) = snapshot.thread(id) else {
+        return BTreeSet::new();
+    };
+    let mut held = own(thread);
+    let mut seen = BTreeSet::from([id]);
+    let mut next = thread.parent;
+    // A malformed cycle in parent links ends at the first repeat.
+    while let Some(parent) = next.filter(|p| seen.insert(*p)) {
+        let Some(ancestor) = snapshot.thread(parent) else {
+            break;
+        };
+        held = held.intersection(&own(ancestor)).copied().collect();
+        next = ancestor.parent;
+    }
+    held
+}
+
 fn delegated<'a>(
     snapshot: &'a Snapshot,
     parent: Uuid,

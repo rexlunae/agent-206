@@ -124,6 +124,7 @@ fn a_long_chain_shows_its_first_levels_and_continues_from_the_last() {
 #[test]
 fn each_helper_shows_what_it_was_given_beside_what_its_parent_held() {
     let mut root = thread(None, RunState::Idle);
+    root.mode = Mode::Code;
     root.grant.capabilities = [Capability::ReadWorkspace, Capability::WriteWorkspace].into();
     let mut helper = thread(Some(root.id), RunState::Running);
     helper.grant.capabilities = [Capability::ReadWorkspace].into();
@@ -159,4 +160,35 @@ fn each_helper_shows_what_it_was_given_beside_what_its_parent_held() {
         "Given {given}; its parent holds {held} now; {tools} It uses only what its parent also holds."
     );
     assert!(html.contains(&line), "{html}");
+}
+
+/// A grant lost above the parent is lost by the parent too, as the gateway
+/// decides it, so a nested helper's line says so.
+#[test]
+fn a_grant_lost_further_up_shows_in_a_nested_helpers_line() {
+    let read = Capability::ReadWorkspace;
+    let mut root = thread(None, RunState::Idle);
+    root.grant.capabilities = [read].into();
+    let mut coordinator = thread(Some(root.id), RunState::Running);
+    coordinator.grant.capabilities = [read].into();
+    let mut member = thread(Some(coordinator.id), RunState::Running);
+    member.grant.capabilities = [read].into();
+    let line = |held: &str| format!("Given {}; its parent holds {held} now;", read.label());
+    let html = render(
+        vec![root.clone(), coordinator.clone(), member.clone()],
+        root.id,
+    );
+    assert!(html.contains(&line(read.label())), "{html}");
+    assert!(!html.contains("only what its parent also holds"), "{html}");
+    // Only the root loses it; the coordinator's stored grant is unchanged.
+    root.grant.capabilities.clear();
+    let id = root.id;
+    let html = render(vec![root, coordinator, member], id);
+    assert!(html.contains(&line("nothing")), "{html}");
+    assert_eq!(
+        html.matches("It uses only what its parent also holds.")
+            .count(),
+        2,
+        "{html}"
+    );
 }
