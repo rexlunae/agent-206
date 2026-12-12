@@ -975,7 +975,7 @@ impl Gateway {
                 let description = offer.description.as_deref().map(|text| {
                     let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
                     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    redact_output(crate::skill_tool::LIST, flat).0
+                    redact_output(crate::skill_tool::LIST, flat, &mut |_, _| None).0
                 });
                 (offer.name.as_str(), description)
             })
@@ -1297,13 +1297,19 @@ impl Gateway {
         // so no rule counts or keeps them, and again afterwards, since a
         // rule can join a credential's parts (stripping terminal escapes
         // from inside it).
-        let reduce = |record: &mut ToolCall, text: String| {
+        // An agent that may store credentials gets a handle for each value
+        // removed, so it can store one without seeing it (AUTH-099); the
+        // values stay in memory for this run only.
+        let holds = holds_values(&scope);
+        let held = self.held.clone();
+        let mut hold = |_: &'static str, value: &str| holds.then(|| held.hold(id, value)).flatten();
+        let mut reduce = |record: &mut ToolCall, text: String| {
             let (text, hidden) = a206_injection_scan::remove_hidden(text);
-            let (text, mut redactions) = redact_output(&record.tool, text);
+            let (text, mut redactions) = redact_output(&record.tool, text, &mut hold);
             let (text, reduction) =
                 reduce_output(rules, &record.tool, command.as_deref(), text, whole);
             let text = if reduction.is_some() {
-                let (text, more) = redact_output(&record.tool, text);
+                let (text, more) = redact_output(&record.tool, text, &mut hold);
                 merge_counts(&mut redactions, more);
                 text
             } else {
@@ -1505,8 +1511,22 @@ fn settle(call: &mut ToolCall, state: ToolCallState, why: &ToolError) {
 
 /// A tool result without the credential-shaped text it contained, and how
 /// often each kind was removed. Applies to every result, whole ones too.
-fn redact_output(tool: &str, text: String) -> (String, Vec<OutputCount>) {
-    let Some(redacted) = a206_leak_scan::redact(&text) else {
+/// Whether a call in `scope` gets a handle for each credential removed from
+/// its result: only an agent's conversation that may store credentials
+/// (AUTH-099), so no other run keeps a removed value even in memory.
+fn holds_values(scope: &crate::tools::ToolScope) -> bool {
+    scope.agent.is_some()
+        && scope
+            .capabilities
+            .contains(&a206_core::Capability::ManageCredentials)
+}
+
+fn redact_output(
+    tool: &str,
+    text: String,
+    hold: &mut dyn FnMut(&'static str, &str) -> Option<String>,
+) -> (String, Vec<OutputCount>) {
+    let Some(redacted) = a206_leak_scan::redact_holding(&text, hold) else {
         return (text, Vec::new());
     };
     let found: Vec<_> = redacted
@@ -1576,7 +1596,7 @@ fn redact_failure(record: &mut ToolCall) {
     let mut hidden = 0;
     if let Some(output) = record.output.take() {
         let (output, runs) = a206_injection_scan::remove_hidden(output);
-        let (output, redactions) = redact_output(&record.tool, output);
+        let (output, redactions) = redact_output(&record.tool, output, &mut |_, _| None);
         hidden = runs;
         record.output = Some(output);
         record.redactions = redactions;
@@ -1660,6 +1680,46 @@ fn finish_success(record: &mut ToolCall, text: String, room: usize, whole: bool)
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    /// Only an agent's conversation that may store credentials gets
+    /// handles, and only its values are held.
+    #[test]
+    fn only_a_credential_managing_agent_gets_handles() {
+        let token = format!("ghp_{}{}", Id::new_v4().simple(), Id::new_v4().simple());
+        let mut scope = crate::tools::ToolScope {
+            thread: Id::new_v4(),
+            workspace: None,
+            capabilities: [Capability::ManageCredentials].into(),
+            programs: vec![],
+            agent: None,
+            ticket: None,
+        };
+        assert!(!holds_values(&scope));
+        scope.agent = Some("boss".into());
+        assert!(holds_values(&scope));
+        scope.capabilities = [Capability::UseSecret].into();
+        assert!(!holds_values(&scope));
+        scope.capabilities.insert(Capability::ManageCredentials);
+        let held = super::super::held::HeldValues::default();
+        let (text, found) = redact_output("t", format!("key {token}\n"), &mut |_, value| {
+            holds_values(&scope)
+                .then(|| held.hold(scope.thread, value))
+                .flatten()
+        });
+        assert!(!text.contains(&token));
+        let handle = text
+            .strip_prefix("key [redacted github_token, handle ")
+            .and_then(|rest| rest.strip_suffix("]\n"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            held.get(scope.thread, handle)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(token.as_str())
+        );
+    }
     /// The shipped rules read the command tool's own result layout: its
     /// status line and stream headings survive, only noise goes.
     #[test]

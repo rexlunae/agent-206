@@ -380,17 +380,14 @@ impl Lending {
         .await?)
     }
 
-    /// `actor` changes a credential `owner` owns, or creates one for it
-    /// (AUTH-092, AUTH-093): its own, or those of an agent its definition
-    /// routes to (its team, AGT-090). The broker checks that `owner` owns
-    /// the credential and records the change (AUTH-094). Returns a
-    /// generated or rotated SSH key's public key.
-    pub async fn change_owned(
-        &self,
-        actor: &str,
-        owner: &str,
-        change: a206_vault::OwnedChange,
-    ) -> Result<Option<String>> {
+    /// Refuse unless `actor` may act for `owner`: itself, or an agent its
+    /// definition routes to (its team, AGT-090) that still exists. A route
+    /// may outlive the agent it names; a deleted agent owns nothing (its
+    /// credentials went to the user), and one given a credential would keep
+    /// its ID from being used again. A disabled one keeps its credentials,
+    /// disabled, which its manager may still maintain, but gets no new one
+    /// (`creating`).
+    async fn check_owner(&self, actor: &str, owner: &str, creating: bool) -> Result<()> {
         if actor != owner {
             let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
             let (id, target) = (actor.to_owned(), owner.to_owned());
@@ -412,13 +409,63 @@ impl Lending {
             // credential would keep its ID from being used again. A disabled
             // one keeps its credentials, disabled, which its manager may
             // still maintain, but gets no new one.
-            let generating = matches!(change, a206_vault::OwnedChange::Generate { .. });
             let owned_by = owned_by.map_err(|_| GatewayError::Denied("that agent was deleted"))?;
             check(
-                !(generating && owned_by.definition.disabled),
+                !(creating && owned_by.definition.disabled),
                 GatewayError::Denied("that agent is disabled, so it gets no new credential"),
             )?;
         }
+        Ok(())
+    }
+
+    /// `actor` stores the value `handle` names, which its conversation
+    /// `thread`'s current run removed from a tool result, as credential
+    /// `name` owned by `owner` (AUTH-099). The value goes from the run's
+    /// memory to the broker; the model only ever saw the handle. It starts
+    /// with no destinations (AUTH-100).
+    pub async fn store_owned(
+        &self,
+        actor: &str,
+        owner: &str,
+        thread: Id,
+        handle: &str,
+        name: String,
+        label: String,
+    ) -> Result<()> {
+        self.check_owner(actor, owner, true).await?;
+        let value = self.base.held.get(thread, handle)?.ok_or(GatewayError::NotFound(
+            "no value with that handle was removed from this run's tool results; a value you have seen cannot be stored by an agent, the user enters it in the vault",
+        ))?;
+        let (root, pairing) = self.broker()?;
+        crate::provider::store_owned(
+            &root,
+            pairing.as_ref(),
+            a206_broker::Request::StoreOwned {
+                owner: owner.to_owned(),
+                actor: actor.to_owned(),
+                name,
+                label,
+                value: a206_broker::WireSecret::new(value.to_string()),
+            },
+        )
+        .await?;
+        self.base.held.forget(thread, handle)?;
+        Ok(())
+    }
+
+    /// `actor` changes a credential `owner` owns, or creates one for it
+    /// (AUTH-092, AUTH-093): its own, or those of an agent its definition
+    /// routes to (its team, AGT-090). The broker checks that `owner` owns
+    /// the credential and records the change (AUTH-094). Returns a
+    /// generated or rotated SSH key's public key.
+    pub async fn change_owned(
+        &self,
+        actor: &str,
+        owner: &str,
+        change: a206_vault::OwnedChange,
+    ) -> Result<Option<String>> {
+        let generating = matches!(change, a206_vault::OwnedChange::Generate { .. });
+        self.check_owner(actor, owner, generating).await?;
         let (root, pairing) = self.broker()?;
         Ok(crate::provider::change_owned(
             &root,
@@ -577,6 +624,37 @@ mod tests {
             lending.change_owned("lead", "coder", delete()).await,
             Err(GatewayError::NotFound(_))
         ));
+    }
+
+    /// Only a value this run removed can be stored, by its handle; one
+    /// held for another conversation's run names nothing here.
+    #[tokio::test]
+    async fn only_a_held_value_of_this_run_is_stored() {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(profile.path()).unwrap();
+        let lending = gateway.lending();
+        let (run, other) = (Id::new_v4(), Id::new_v4());
+        let handle = gateway.held.hold(other, &word()).unwrap();
+        let store = |thread, handle: String| {
+            let lending = lending.clone();
+            async move {
+                lending
+                    .store_owned("boss", "boss", thread, &handle, word(), word())
+                    .await
+            }
+        };
+        let no_value = |result: Result<()>| matches!(result, Err(GatewayError::NotFound(why)) if why.contains("handle"));
+        assert!(no_value(store(run, handle.clone()).await));
+        assert!(no_value(store(run, "held-000000000000".into()).await));
+        // Held for this run, it goes on to the vault, which this user lacks,
+        // and stays held for a retry.
+        let handle = gateway.held.hold(run, &word()).unwrap();
+        let result = store(run, handle.clone()).await;
+        assert!(
+            matches!(&result, Err(GatewayError::NotFound(why)) if why.contains("vault")),
+            "{result:?}"
+        );
+        assert!(gateway.held.get(run, &handle).unwrap().is_some());
     }
 
     /// A lend in flight keeps its ticket's closure from vouching for its

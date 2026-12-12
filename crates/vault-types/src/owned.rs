@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub const MIN_GENERATED_LENGTH: u16 = 16;
 /// The longest random value an agent may ask for.
 pub const MAX_GENERATED_LENGTH: u16 = 256;
+/// The longest value an agent may store (AUTH-099): credential-shaped text
+/// is short, and a private key fits.
+pub const MAX_STORED_VALUE: usize = 16 * 1024;
 /// The longest label an agent may give a credential it creates.
 pub const MAX_OWNED_LABEL: usize = 256;
 

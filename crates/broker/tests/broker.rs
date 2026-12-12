@@ -5890,3 +5890,43 @@ async fn the_gateway_changes_an_agents_own_credentials_without_seeing_a_value() 
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let (name, value) = (random(), random());
+    let store = |name: &str, value: &str| Request::StoreOwned {
+        owner: "keeper".to_owned(),
+        actor: "boss".to_owned(),
+        name: name.to_owned(),
+        label: "signup key".to_owned(),
+        value: WireSecret::new(value.to_owned()),
+    };
+    assert_eq!(
+        denied(a.call(store(&name, &value)).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(gateway.call(store("a\nb", &value)).await),
+        BrokerError::Invalid(InvalidRequest::Name)
+    );
+    gateway.call(store(&name, &value)).await.unwrap();
+    assert_eq!(
+        denied(gateway.call(store(&name, &value)).await),
+        BrokerError::Invalid(InvalidRequest::NameTaken)
+    );
+    match a.call(Request::Owners).await.unwrap() {
+        Reply::Owners(owners) => assert_eq!(owners, [(name.clone(), "keeper".to_owned())].into()),
+        other => panic!("unexpected {other:?}"),
+    }
+    match a.call(Request::Credentials).await.unwrap() {
+        Reply::Credentials { typed, .. } => {
+            let meta = &typed.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert!(meta.destinations.is_empty());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

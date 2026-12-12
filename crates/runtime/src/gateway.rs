@@ -28,6 +28,7 @@ pub(crate) use mcp_servers::McpClient;
 pub use mcp_servers::{McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
+mod held;
 mod lending;
 mod plans;
 mod pushes;
@@ -530,6 +531,9 @@ pub struct Gateway {
     /// The user message that started each conversation's latest run;
     /// changed under the store lock.
     origins: Arc<Mutex<BTreeMap<Id, Id>>>,
+    /// Credential-shaped values removed from each run's tool results, held
+    /// for that run only (AUTH-099).
+    held: held::HeldValues,
     work_starts: Arc<Mutex<BTreeSet<Id>>>,
     /// Native runs taking `Steer` messages; changed under the store lock.
     accepting: Arc<Mutex<BTreeSet<Id>>>,
@@ -826,6 +830,7 @@ impl Gateway {
             downloads: Arc::new(Mutex::new(BTreeMap::new())),
             running: Arc::new(Mutex::new(BTreeMap::new())),
             origins: Arc::default(),
+            held: Default::default(),
             work_starts: Arc::default(),
             accepting: Arc::new(Mutex::new(BTreeSet::new())),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -951,6 +956,8 @@ impl Gateway {
     /// the message that started it.
     fn end_run(&self, id: Id) -> Result<()> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        // Values held for the run go with it (AUTH-099).
+        self.held.discard(id)?;
         let origin = self.origins.lock().map_err(poisoned("run"))?.remove(&id);
         // A run that moved its ticket and went on is no longer stopped by
         // a later move once it has ended: forget it.

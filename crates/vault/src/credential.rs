@@ -565,6 +565,7 @@ impl Vault {
         entries.extend(value_entries(name, &value));
         let stale = self.value_keys(name)?;
         let made = crate::owned::made_key(name);
+        let stored = crate::owned::stored_key(name);
         self.commit(|inner| {
             for key in stale {
                 crate::forget(inner, &key);
@@ -572,6 +573,7 @@ impl Vault {
             // A value put here is no longer one the broker generated, so
             // rotating it is refused.
             crate::forget(inner, &made);
+            crate::forget(inner, &stored);
             for (key, value) in &entries {
                 inner.set(key, value.as_str());
             }
@@ -625,6 +627,7 @@ impl Vault {
         keys.push(owner_key(name));
         keys.push(incarnation_key(name));
         keys.push(crate::owned::made_key(name));
+        keys.push(crate::owned::stored_key(name));
         // So do its leases, live or ended, in the same write.
         let mut leases = self.leases()?;
         leases.retain(|l| l.terms.credential != name);
