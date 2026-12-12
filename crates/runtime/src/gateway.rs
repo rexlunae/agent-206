@@ -3155,9 +3155,16 @@ impl Gateway {
                         "wait for the current response before changing its configuration",
                     ),
                 )?;
-                // An agent's conversation keeps its function's mode.
+                // An agent's conversation keeps its function's mode, and a
+                // helper the mode of the agent it works as (RUN-050).
                 if thread.mode != mode {
                     staffing::check_not_staffed(thread)?;
+                    check(
+                        thread.works_as.is_none(),
+                        GatewayError::Denied(
+                            "a helper keeps the mode of the agent it works as; start another helper to work as another agent",
+                        ),
+                    )?;
                 }
                 thread.mode = mode;
                 switch_model(thread, model);

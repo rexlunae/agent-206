@@ -176,4 +176,23 @@ fn an_agents_helpers_are_offered_its_routes_not_profiles_or_modes() {
     // A conversation of no agent still chooses a mode.
     let plain = spawn(&caller(None, &models));
     assert!(plain.get("mode").is_some() && plain.get("agent").is_none());
+    // A team coordinator in an agent's run still gives work to members.
+    let member = a206_core::TeamMember {
+        profile: name(),
+        name: name(),
+        description: None,
+    };
+    agent.routes = vec![name()];
+    agent.team = Some(Box::new(a206_core::ThreadTeam {
+        id: name(),
+        name: name(),
+        digest: String::new(),
+        instructions: String::new(),
+        role: a206_core::TeamRole::Coordinator,
+        coordinator: member.clone(),
+        members: vec![member.clone()],
+    }));
+    let coordinating = spawn(&agent);
+    assert_eq!(coordinating["profile"]["enum"], json!([member.profile]));
+    assert!(coordinating.get("agent").is_none(), "{coordinating}");
 }

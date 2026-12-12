@@ -267,7 +267,7 @@ impl DelegationHost {
         // An agent's helpers work as that agent, in its function's mode,
         // or borrow an agent of its routes (RUN-050, RUN-053); profiles and
         // modes are for conversations without an agent.
-        if caller.agent.is_some() {
+        if caller.works_as_agent() {
             let map = spawn.as_object_mut().expect("an object");
             map.remove("mode");
             map["model"]["description"] =
@@ -385,7 +385,7 @@ impl DelegationHost {
         let arguments = &request.arguments;
         let (caller, children) = self.delegator.family(scope.thread)?;
         match request.name.as_str() {
-            SPAWN if caller.agent.is_some() => {
+            SPAWN if caller.works_as_agent() => {
                 check_keys(
                     arguments,
                     &["task", "title", "model", "capabilities", "tools", "agent"],

@@ -2134,6 +2134,21 @@ async fn a_helper_works_as_its_agent_or_an_agent_of_its_routes() {
     assert_eq!(own.mode, Mode::Code);
     assert_eq!(own.grant.capabilities, both);
     assert!(own.agent.is_none());
+    // It keeps that agent's mode.
+    let Reply::Error(switched) = request(
+        &desk.gateway,
+        Command::ConfigureThread {
+            id: own.id,
+            mode: Mode::Plan,
+            model: own.model.clone(),
+            subagent_models: BTreeSet::new(),
+        },
+    )
+    .await
+    else {
+        panic!("a helper's mode changed");
+    };
+    assert_eq!(switched.kind, ErrorKind::PermissionDenied);
 
     // Borrowing a routed agent: its function, narrowed to its ceiling.
     let Reply::Thread(borrowed) = helper(conversation, Some(planner.clone()), model.clone()).await

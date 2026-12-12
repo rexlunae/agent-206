@@ -89,6 +89,11 @@ pub struct Caller {
     pub routes: Vec<String>,
 }
 impl Caller {
+    /// Whether its helpers work as its agent or one of the agent's routes
+    /// (`CreateHelper`). A team in an agent's run keeps its member profiles.
+    pub fn works_as_agent(&self) -> bool {
+        self.agent.is_some() && self.team.is_none()
+    }
     /// Whether its subagents start only from its team's member profiles.
     pub fn coordinates(&self) -> bool {
         self.team
