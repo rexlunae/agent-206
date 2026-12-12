@@ -1,7 +1,8 @@
 //! Where a conversation sits among its delegated conversations: the one it was
-//! delegated from and the tree of subagents below it, each with its state.
+//! delegated from and the tree of helpers below it, each with its state and
+//! what it was given beside what its parent held (RUN-057).
 use crate::{State, route::Route};
-use a206_core::{Mode, RunState, Snapshot, Thread};
+use a206_core::{Capability, Mode, RunState, Snapshot, Thread};
 use fc_dioxus::prelude::*;
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -28,15 +29,70 @@ struct Node {
     title: String,
     state: RunState,
     mode: Mode,
+    /// The agent it works as, by name, for an agent's helper.
+    works_as: Option<String>,
+    /// What it was given and what its parent held.
+    given: Grant,
     below: Vec<Node>,
     /// It has subagents deeper than one view shows; opening it shows them.
     more: bool,
+}
+
+/// A helper's capabilities and named tools beside its parent's.
+#[derive(Debug, Clone, PartialEq)]
+struct Grant {
+    capabilities: BTreeSet<Capability>,
+    held: BTreeSet<Capability>,
+    /// The tools its delegator named; `None` when the user started it.
+    tools: Option<BTreeSet<String>>,
+}
+impl Grant {
+    fn of(thread: &Thread, parent: Option<&Thread>) -> Self {
+        Self {
+            capabilities: thread.grant.capabilities.clone(),
+            held: parent
+                .map(|p| p.grant.capabilities.clone())
+                .unwrap_or_default(),
+            tools: thread.named_tools.clone(),
+        }
+    }
+    /// One line: what it was given, of what its parent held, and its tools.
+    fn line(&self) -> String {
+        let list = |caps: &BTreeSet<Capability>| {
+            if caps.is_empty() {
+                "nothing".to_owned()
+            } else {
+                caps.iter()
+                    .map(|c| c.label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        let tools = match &self.tools {
+            None => "tools as the user set them".to_owned(),
+            Some(tools) if tools.is_empty() => "no tools named".to_owned(),
+            Some(tools) => format!(
+                "tools {}",
+                tools
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        format!(
+            "Given {}; its parent held {}; {tools}.",
+            list(&self.capabilities),
+            list(&self.held)
+        )
+    }
 }
 
 /// The subagents delegated from `parent`, shown at `level`. `seen` holds the
 /// branch's ancestors, so a cycle in malformed parent links ends instead of
 /// recursing.
 fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>) -> Vec<Node> {
+    let holder = snapshot.thread(parent);
     delegated(snapshot, parent, seen)
         .map(|thread| {
             let mut seen = seen.clone();
@@ -49,6 +105,8 @@ fn branch(snapshot: &Snapshot, parent: Uuid, level: usize, seen: &BTreeSet<Uuid>
                 title: thread.title.clone(),
                 state: thread.state.clone(),
                 mode: thread.mode,
+                works_as: thread.works_as.as_ref().map(|a| a.name.clone()),
+                given: Grant::of(thread, holder),
                 below: if has_below && !more {
                     branch(snapshot, thread.id, level + 1, &seen)
                 } else {
@@ -93,7 +151,7 @@ pub(crate) fn Subagents(thread: Uuid) -> Element {
     }));
     let (delegator, below) = tree();
     rsx! { Stack {
-        h3 { "Subagents" }
+        h3 { "Helpers" }
         match delegator {
             Some(Some((parent, title))) => rsx! { Text { tone: TextTone::Muted, "Delegated from "
                 LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: parent, split: None, message: None }.to_string(), "{title}" }
@@ -102,9 +160,12 @@ pub(crate) fn Subagents(thread: Uuid) -> Element {
             None => rsx! {},
         }
         if below.is_empty() {
-            Text { tone: TextTone::Muted, "No subagents yet." }
+            Text { tone: TextTone::Muted, "No helpers yet." }
         } else {
-            NavList { Branch { nodes: below } }
+            NavList { Branch { nodes: below.clone() } }
+            Disclosure { summary: rsx! { "What each helper was given" },
+                Stack { Grants { nodes: below } }
+            }
         }
     } }
 }
@@ -116,10 +177,23 @@ fn Branch(nodes: Vec<Node>) -> Element {
             { let (tone, label) = self::state(&node.state);
               rsx! { NavLink { key: "{node.id}", label: node.title.clone(), href: Route::Chat { id: node.id, split: None, message: None }.to_string(),
                   meta: rsx! { Badge { tone, "{label}" } " " Badge { tone: BadgeTone::Accent, "{node.mode.label()}" }
-                      if node.more { " " Badge { "More subagents inside" } } },
+                      if let Some(agent) = &node.works_as { " " Badge { "As {agent}" } }
+                      if node.more { " " Badge { "More helpers inside" } } },
                   nested: (!node.below.is_empty()).then(|| rsx! { NavList { nested: true, Branch { nodes: node.below.clone() } } }),
               } }
             }
+        }
+    }
+}
+
+/// Each helper of the tree, depth first, with what it was given beside
+/// what its parent held.
+#[component]
+fn Grants(nodes: Vec<Node>) -> Element {
+    rsx! {
+        for node in nodes {
+            Text { key: "{node.id}", strong { "{node.title}" } ": {node.given.line()}" }
+            Grants { nodes: node.below.clone() }
         }
     }
 }

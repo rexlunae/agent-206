@@ -1,5 +1,5 @@
 use super::*;
-use a206_core::Mode;
+use a206_core::{Capability, Mode};
 use dioxus::history::{History, MemoryHistory};
 use std::rc::Rc;
 
@@ -67,7 +67,7 @@ fn the_tree_shows_every_descendant_nested_with_its_state() {
     // A subagent links back to where it was delegated from.
     let html = render(threads, grandchild.id);
     assert!(html.contains("Delegated from") && html.contains(&child.title));
-    assert!(html.contains("No subagents yet."));
+    assert!(html.contains("No helpers yet."));
     let html = render(vec![grandchild.clone()], grandchild.id);
     assert!(html.contains("a conversation that no longer exists"));
 }
@@ -78,7 +78,13 @@ fn a_cycle_in_parent_links_ends_instead_of_recursing() {
     let second = thread(Some(first.id), RunState::Idle);
     first.parent = Some(second.id);
     let html = render(vec![first.clone(), second.clone()], first.id);
-    assert_eq!(html.matches(&second.title).count(), 2, "{html}");
+    // Linked once from the tree and once back as the delegator.
+    assert_eq!(
+        html.matches(&format!("/conversations/{}", second.id))
+            .count(),
+        2,
+        "{html}"
+    );
 
     // A cycle at the depth limit is not reported as further subagents.
     let mut chain = vec![thread(None, RunState::Idle)];
@@ -88,10 +94,10 @@ fn a_cycle_in_parent_links_ends_instead_of_recursing() {
     }
     chain[0].parent = chain.last().map(|t| t.id);
     let html = render(chain.clone(), chain[0].id);
-    assert!(!html.contains("More subagents inside"), "{html}");
+    assert!(!html.contains("More helpers inside"), "{html}");
     chain.push(thread(chain.last().map(|t| t.id), RunState::Idle));
     let html = render(chain.clone(), chain[0].id);
-    assert!(html.contains("More subagents inside"), "{html}");
+    assert!(html.contains("More helpers inside"), "{html}");
 }
 
 #[test]
@@ -111,6 +117,39 @@ fn a_long_chain_shows_its_first_levels_and_continues_from_the_last() {
         assert!(shown.iter().all(|t| linked(&html, t)), "{html}");
         let rest = &chain[(start + 7).min(chain.len())..];
         assert!(rest.iter().all(|t| !linked(&html, t)));
-        assert_eq!(html.contains("More subagents inside"), !rest.is_empty());
+        assert_eq!(html.contains("More helpers inside"), !rest.is_empty());
     }
+}
+
+#[test]
+fn each_helper_shows_what_it_was_given_beside_what_its_parent_held() {
+    let mut root = thread(None, RunState::Idle);
+    root.grant.capabilities = [Capability::ReadWorkspace, Capability::WriteWorkspace].into();
+    let mut helper = thread(Some(root.id), RunState::Running);
+    helper.grant.capabilities = [Capability::ReadWorkspace].into();
+    helper.named_tools = Some(["read_file".to_owned()].into());
+    helper.works_as = Some(Box::new(a206_core::agents::ThreadAgent {
+        id: "rae".into(),
+        name: "Rae".into(),
+        digest: String::new(),
+        role: String::new(),
+        personality: None,
+        instructions: String::new(),
+        skills: vec![],
+        deleted: false,
+    }));
+    let html = render(vec![root.clone(), helper.clone()], root.id);
+    assert!(html.contains("As Rae"), "{html}");
+    let given = Capability::ReadWorkspace.label();
+    let held = format!(
+        "{}, {}",
+        Capability::ReadWorkspace.label(),
+        Capability::WriteWorkspace.label()
+    );
+    assert!(
+        html.contains(&format!(
+            "Given {given}; its parent held {held}; tools read_file."
+        )),
+        "{html}"
+    );
 }
