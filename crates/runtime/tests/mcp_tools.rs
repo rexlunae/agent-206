@@ -85,6 +85,7 @@ fn entry(install: &std::path::Path) -> McpServerConfig {
         enabled: true,
         executable: executable.to_str().unwrap().into(),
         runtime_root: install.to_str().unwrap().into(),
+        http: None,
         args: vec![],
         env: Default::default(),
         capabilities: [AUTHORITY].into(),

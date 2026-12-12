@@ -517,6 +517,19 @@ async fn paired_client(
         .map_err(ProviderError::Broker)?;
     Ok(client)
 }
+/// Start one MCP Streamable HTTP exchange through the broker (INT-031).
+#[cfg(unix)]
+pub async fn mcp_exchange(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    call: a206_broker::McpCall,
+) -> Result<a206_broker::McpExchange, ProviderError> {
+    paired_client(root, pairing)
+        .await?
+        .mcp(call)
+        .await
+        .map_err(ProviderError::Broker)
+}
 /// Whether any credential's access list names `agent` (AUTH-080): checked
 /// before an agent is created with the id of a deleted one.
 #[cfg(unix)]

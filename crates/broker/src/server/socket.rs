@@ -231,8 +231,11 @@ fn socket_error(error: tungstenite::Error) -> BrokerError {
 /// Ask the service where to connect, then connect there.
 async fn open(shared: &super::Shared, out: &SocketOut, web: Web) -> Result<Opened, BrokerError> {
     let (method, header) = match web {
-        Web::Discord { .. } => (HttpMethod::Get, format!("Bot {}", out.token.as_str())),
-        Web::Slack => (HttpMethod::Post, format!("Bearer {}", out.token.as_str())),
+        Web::Discord { .. } => (reqwest::Method::GET, format!("Bot {}", out.token.as_str())),
+        Web::Slack => (
+            reqwest::Method::POST,
+            format!("Bearer {}", out.token.as_str()),
+        ),
     };
     let response = request(
         shared.client(&out.url),
@@ -247,6 +250,7 @@ async fn open(shared: &super::Shared, out: &SocketOut, web: Web) -> Result<Opene
             expect: None,
             cancel: out.cancel.clone(),
             stream: false,
+            mcp: None,
         },
     )
     .await?;

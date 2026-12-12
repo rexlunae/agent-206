@@ -181,6 +181,10 @@ impl Classified for a206_mcp::McpError {
             | ProjectRequired
             | ProjectUnused
             | TimeoutRange { .. }
+            | RemoteUrl
+            | RemoteFields
+            | RemoteCapabilities
+            | CredentialName
             | Placement(_)
             | NonUtf8Path
             | UnknownTool => ErrorKind::InvalidRequest,
@@ -315,6 +319,7 @@ impl Classified for a206_broker::ClientError {
             C::Protocol(_) | C::Stream(_) => Some(ErrorKind::Protocol),
             // The provider layer falls back before this can reach a client.
             C::StreamUnsupported | C::SocketUnsupported => Some(ErrorKind::Unavailable),
+            C::McpUnsupported => Some(ErrorKind::Unavailable),
             // Reviewed migration must never fall back to unguarded import.
             C::ReviewedImportUnsupported | C::CredentialsUnsupported => {
                 Some(ErrorKind::Unavailable)

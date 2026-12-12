@@ -39,6 +39,12 @@ struct Shared {
     /// For plain HTTP, which is only ever loopback: never through a proxy,
     /// which would see the credential in the clear.
     direct: reqwest::Client,
+    /// Like `http` and `direct`, for MCP exchanges: no overall time limit,
+    /// since a tool call's response stream may run as long as the user lets
+    /// it. The gateway bounds each call and abandons the exchange by closing
+    /// its connection.
+    open_http: reqwest::Client,
+    open_direct: reqwest::Client,
     /// Cancels provider requests started under an earlier vault generation.
     in_flight: Mutex<(u64, CancellationToken)>,
     pairing: Mutex<Option<Pairing>>,
@@ -135,7 +141,7 @@ struct Session {
 }
 
 struct Outbound {
-    method: HttpMethod,
+    method: reqwest::Method,
     url: url::Url,
     /// The credential header, or `None` when the credential is in `url`.
     header: Option<(&'static str, Zeroizing<String>)>,
@@ -151,6 +157,14 @@ struct Outbound {
     cancel: CancellationToken,
     /// Relay the body as it arrives (`Request::ProviderStream`).
     stream: bool,
+    /// An MCP exchange: its session and extra headers. Always streamed.
+    mcp: Option<McpOut>,
+}
+
+/// What an MCP exchange sends besides an ordinary call.
+struct McpOut {
+    session: Option<String>,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
 }
 
 /// A socket session to open: the credential is attached for `url`'s origin.
@@ -527,6 +541,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             Request::GatewayAuth { .. }
             | Request::Provider(_)
             | Request::ProviderStream(_)
+            | Request::McpStream(_)
             | Request::SocketOpen(_)
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
@@ -548,6 +563,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             Request::GatewayAuth { .. }
             | Request::Provider(_)
             | Request::ProviderStream(_)
+            | Request::McpStream(_)
             | Request::SocketOpen(_)
             | Request::SocketSend { .. }
             | Request::GitReceivePack(_)
@@ -1196,6 +1212,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         }
         Request::Provider(call) => provider(shared, session, call, false),
         Request::ProviderStream(call) => provider(shared, session, call, true),
+        Request::McpStream(call) => mcp(shared, session, call),
         Request::SocketOpen(call) => socket(shared, session, call),
         // A connection carrying a socket never reaches here with one.
         Request::SocketSend { .. } => Err(BrokerError::Invalid(InvalidRequest::NoSocket)),
@@ -1320,8 +1337,13 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         AuthScheme::TelegramBot => (telegram_url(url, &value)?, None),
         AuthScheme::WebhookUrl => (webhook_url(&url, &value)?, None),
     };
+    let method = match call.method {
+        HttpMethod::Get => reqwest::Method::GET,
+        HttpMethod::Post => reqwest::Method::POST,
+        HttpMethod::Put => reqwest::Method::PUT,
+    };
     Ok(Outcome::Send(Box::new(Outbound {
-        method: call.method,
+        method,
         url,
         header,
         anthropic_version: call.anthropic_version,
@@ -1331,7 +1353,139 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         expect: None,
         cancel,
         stream,
+        mcp: None,
     })))
+}
+
+/// Validate one MCP exchange and attach its credential, if it has one, as a
+/// bearer token for the URL's exact origin. Always relayed as a stream.
+fn mcp(shared: &Shared, session: &Session, call: McpCall) -> Handled {
+    if session.version < crate::proto::MCP_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    let (mut vault, epoch) = paired(shared, session)?;
+    let url = request_url(&call.url)?;
+    let invalid = || BrokerError::Invalid(InvalidRequest::McpCall);
+    if call
+        .body
+        .as_ref()
+        .is_some_and(|b| b.len() > MAX_PROVIDER_BODY)
+    {
+        return Err(BrokerError::Invalid(InvalidRequest::ProviderBody));
+    }
+    let method = match (call.method, &call.body) {
+        (McpMethod::Post, Some(_)) => reqwest::Method::POST,
+        (McpMethod::Get, None) => reqwest::Method::GET,
+        (McpMethod::Delete, None) => reqwest::Method::DELETE,
+        _ => return Err(invalid()),
+    };
+    if call
+        .session
+        .as_deref()
+        .is_some_and(|session| !valid_mcp_session(session))
+    {
+        return Err(invalid());
+    }
+    if call.headers.len() > MAX_MCP_HEADERS {
+        return Err(invalid());
+    }
+    let headers = call
+        .headers
+        .into_iter()
+        .map(|(name, value)| mcp_header(&name, &value).ok_or_else(invalid))
+        .collect::<Result<Vec<_>, _>>()?;
+    let origin = url.origin().ascii_serialization();
+    let cancel = shared.in_flight(epoch);
+    let header = match &call.credential {
+        None => None,
+        Some(credential) => {
+            agent_use(&mut vault, session, credential, &origin, None)?;
+            let value = vault
+                .use_for_destination(credential, &origin, |s| {
+                    Zeroizing::new(format!("Bearer {}", s.expose(str::to_owned)))
+                })
+                .map_err(vault_error)?;
+            Some(("authorization", value))
+        }
+    };
+    drop(vault);
+    Ok(Outcome::Send(Box::new(Outbound {
+        method,
+        url,
+        header,
+        anthropic_version: None,
+        accept_json: false,
+        body: call.body,
+        content_type: "application/json",
+        expect: None,
+        cancel,
+        stream: true,
+        mcp: Some(McpOut {
+            session: call.session,
+            headers,
+        }),
+    })))
+}
+
+/// An `Mcp-Session-Id`: visible ASCII, as MCP requires, and bounded.
+fn valid_mcp_session(session: &str) -> bool {
+    (1..=MAX_MCP_SESSION).contains(&session.len())
+        && session.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// One extra header of an MCP call, if it is one the broker forwards: never
+/// one that could carry or replace a credential, the session or the media
+/// types the broker sets itself.
+fn mcp_header(
+    name: &str,
+    value: &str,
+) -> Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let lower = name.to_ascii_lowercase();
+    let allowed =
+        (lower.starts_with("mcp-") && lower != "mcp-session-id") || lower == "last-event-id";
+    if !allowed
+        || value.len() > MAX_MCP_HEADER
+        || !value
+            .bytes()
+            .all(|b| b == b' ' || (0x21..=0x7e).contains(&b))
+    {
+        return None;
+    }
+    Some((
+        reqwest::header::HeaderName::from_bytes(lower.as_bytes()).ok()?,
+        reqwest::header::HeaderValue::from_str(value).ok()?,
+    ))
+}
+
+/// The head of a relayed response: an MCP exchange also learns its media
+/// type and session.
+fn stream_head(mcp: bool, response: &reqwest::Response) -> Result<Reply, BrokerError> {
+    let status = response.status().as_u16();
+    if !mcp {
+        return Ok(Reply::ProviderHead { status });
+    }
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    let content_type = header(reqwest::header::CONTENT_TYPE.as_str())
+        .and_then(|value| value.split(';').next())
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty() && value.len() <= 128);
+    let session = match response.headers().get("mcp-session-id") {
+        None => None,
+        Some(value) => match value.to_str() {
+            Ok(session) if valid_mcp_session(session) => Some(session.to_owned()),
+            _ => return Err(BrokerError::Upstream(UpstreamFailure::McpSession)),
+        },
+    };
+    Ok(Reply::McpHead {
+        status,
+        content_type,
+        session,
+    })
 }
 
 /// Validate one round of a git push and attach the token, as HTTP Basic
@@ -1413,11 +1567,11 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         None => {
             url.set_path(&format!("{base}/info/refs"));
             url.set_query(Some(&format!("service={}", service.name())));
-            (HttpMethod::Get, advertisement, "application/json")
+            (reqwest::Method::GET, advertisement, "application/json")
         }
         Some(_) => {
             url.set_path(&format!("{base}/{}", service.name()));
-            (HttpMethod::Post, result, request)
+            (reqwest::Method::POST, result, request)
         }
     };
     Ok(Outcome::Send(Box::new(Outbound {
@@ -1431,6 +1585,7 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         expect: Some(expect),
         cancel,
         stream: false,
+        mcp: None,
     })))
 }
 
@@ -1501,10 +1656,13 @@ fn webhook_url(called: &url::Url, stored: &str) -> Result<url::Url, BrokerError>
 const GIT_AGENT: &str = concat!("git/agent206-", env!("CARGO_PKG_VERSION"));
 
 fn http_client() -> reqwest::ClientBuilder {
+    open_client().timeout(Duration::from_secs(180))
+}
+
+fn open_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         // Forge APIs refuse requests that do not name their client.
         .user_agent(concat!("agent206/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -1516,6 +1674,16 @@ impl Shared {
             &self.http
         } else {
             &self.direct
+        }
+    }
+
+    /// The client for an outbound call: MCP exchanges have no overall limit.
+    fn client_for(&self, out: &Outbound) -> &reqwest::Client {
+        match (out.url.scheme() == "https", out.mcp.is_some()) {
+            (true, false) => &self.http,
+            (false, false) => &self.direct,
+            (true, true) => &self.open_http,
+            (false, true) => &self.open_direct,
         }
     }
 }
@@ -1536,7 +1704,7 @@ async fn send(shared: &Shared, out: Outbound) -> Result<Reply, BrokerError> {
     let cancel = out.cancel.clone();
     if !cancel.is_cancelled() {
         tokio::select! {
-            reply = transmit(shared.client(&out.url), out) => return reply,
+            reply = transmit(shared.client_for(&out), out) => return reply,
             _ = cancel.cancelled() => {}
         }
     }
@@ -1545,12 +1713,7 @@ async fn send(shared: &Shared, out: Outbound) -> Result<Reply, BrokerError> {
 
 /// Attach the credential and send; resolves once the upstream status arrives.
 async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Response, BrokerError> {
-    let method = match out.method {
-        HttpMethod::Get => reqwest::Method::GET,
-        HttpMethod::Post => reqwest::Method::POST,
-        HttpMethod::Put => reqwest::Method::PUT,
-    };
-    let mut request = http.request(method, out.url);
+    let mut request = http.request(out.method, out.url);
     if let Some((name, value)) = &out.header {
         let mut header = reqwest::header::HeaderValue::from_str(value)
             .map_err(|_| BrokerError::Upstream(UpstreamFailure::InvalidHeader))?;
@@ -1568,6 +1731,18 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
         request = request
             .header(reqwest::header::ACCEPT, expect)
             .header(reqwest::header::USER_AGENT, GIT_AGENT);
+    }
+    if let Some(mcp) = out.mcp {
+        request = request.header(
+            reqwest::header::ACCEPT,
+            "application/json, text/event-stream",
+        );
+        if let Some(session) = mcp.session {
+            request = request.header("mcp-session-id", session);
+        }
+        for (name, value) in mcp.headers {
+            request = request.header(name, value);
+        }
     }
     if let Some(body) = out.body {
         request = request
@@ -1624,26 +1799,24 @@ async fn relay(
     inbox: &mut Inbox,
 ) -> std::io::Result<bool> {
     let cancel = out.cancel.clone();
+    let mcp = out.mcp.is_some();
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(revoked(shared)),
         _ = shared.stop.cancelled() => return Ok(false),
         closed = inbox.closed() => return closed.map(|()| false),
-        response = request(shared.client(&out.url), out) => response,
+        response = request(shared.client_for(&out), out) => response,
     };
     let response = match response {
         Ok(response) => response,
         Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
     };
     let status = response.status();
-    write(
-        writer,
-        id,
-        Reply::ProviderHead {
-            status: status.as_u16(),
-        },
-    )
-    .await?;
+    let head = match stream_head(mcp, &response) {
+        Ok(head) => head,
+        Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
+    };
+    write(writer, id, head).await?;
     // Never relay upstream error bodies: they can echo credentials or prompts.
     if !status.is_success() {
         let end = Reply::ProviderEnd {
@@ -1875,6 +2048,11 @@ pub async fn serve(root: &Path) -> std::io::Result<()> {
         stop: CancellationToken::new(),
         http: http_client().build().map_err(std::io::Error::other)?,
         direct: http_client()
+            .no_proxy()
+            .build()
+            .map_err(std::io::Error::other)?,
+        open_http: open_client().build().map_err(std::io::Error::other)?,
+        open_direct: open_client()
             .no_proxy()
             .build()
             .map_err(std::io::Error::other)?,

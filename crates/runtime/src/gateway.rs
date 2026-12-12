@@ -786,7 +786,8 @@ impl Gateway {
             Arc::new(crate::propose_tool::ProposeHost::new(extensions.clone()));
         // So are tools of enabled MCP servers the conversation may use. The
         // host holds only the MCP client, not this gateway.
-        let mcp = McpClient::new(store.clone());
+        let pairing = Arc::new(Mutex::new(None));
+        let mcp = McpClient::new(store.clone(), pairing.clone());
         let mcp_tools: Arc<dyn crate::tools::ToolHost> =
             Arc::new(crate::mcp_tools::McpToolHost::new(mcp.clone()));
         let prompts = Arc::new(crate::prompt_tool::Prompts::new(store.clone()));
@@ -814,7 +815,7 @@ impl Gateway {
             work_starts: Arc::default(),
             accepting: Arc::new(Mutex::new(BTreeSet::new())),
             pauses: Arc::new(tokio::sync::watch::Sender::new(0)),
-            pairing: Arc::new(Mutex::new(None)),
+            pairing,
             pair_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             refreshed: Arc::new(Mutex::new(BTreeMap::new())),
             paired: Arc::new(tokio::sync::Notify::new()),

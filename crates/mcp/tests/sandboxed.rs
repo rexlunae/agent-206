@@ -30,6 +30,7 @@ fn fixture_entry(capabilities: &[Capability]) -> McpServerConfig {
         name: "fixture".into(),
         enabled: true,
         runtime_root: executable.parent().unwrap().to_str().unwrap().into(),
+        http: None,
         executable: executable.to_str().unwrap().into(),
         args: vec![],
         env: Default::default(),

@@ -24,6 +24,10 @@ pub enum ClientError {
     StreamUnsupported,
     #[error("the running vault broker is too old to open sockets")]
     SocketUnsupported,
+    #[error(
+        "the running vault broker is too old for MCP servers over HTTP; run `agent206 vault stop`, then retry"
+    )]
+    McpUnsupported,
     #[error("the vault broker sent an invalid provider stream")]
     Stream(#[from] StreamViolation),
     #[error("a socket message is larger than the vault broker relays")]
@@ -197,11 +201,35 @@ impl Client {
         };
         Ok(ProviderStream {
             client: self,
-            id,
             status,
-            chunks: 0,
-            bytes: 0,
-            ended: false,
+            body: Body::new(id),
+        })
+    }
+
+    /// Start one MCP Streamable HTTP exchange and wait for its head. The
+    /// connection carries only this exchange, so it is consumed; dropping
+    /// the exchange closes it, which abandons the upstream request. Refused
+    /// with [`ClientError::McpUnsupported`] before anything is sent when the
+    /// broker predates MCP.
+    pub async fn mcp(mut self, call: McpCall) -> Result<McpExchange, ClientError> {
+        if self.version < MCP_VERSION {
+            return Err(ClientError::McpUnsupported);
+        }
+        let id = self.send(Request::McpStream(call)).await?;
+        let Reply::McpHead {
+            status,
+            content_type,
+            session,
+        } = self.recv(id).await?
+        else {
+            return Err(StreamViolation::Unexpected.into());
+        };
+        Ok(McpExchange {
+            client: self,
+            status,
+            content_type,
+            session,
+            body: Body::new(id),
         })
     }
 }
@@ -209,11 +237,8 @@ impl Client {
 /// The body of a streamed provider call, checked frame by frame.
 pub struct ProviderStream<'a> {
     client: &'a mut Client,
-    id: uuid::Uuid,
     status: u16,
-    chunks: u64,
-    bytes: u64,
-    ended: bool,
+    body: Body,
 }
 
 impl ProviderStream<'_> {
@@ -225,10 +250,60 @@ impl ProviderStream<'_> {
     /// Cancel-safe only between calls: dropping a pending call may lose a
     /// frame, after which the stream must be abandoned.
     pub async fn next(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.body.next(self.client).await
+    }
+}
+
+/// One MCP exchange: its head, then its body checked frame by frame.
+pub struct McpExchange {
+    client: Client,
+    status: u16,
+    content_type: Option<String>,
+    session: Option<String>,
+    body: Body,
+}
+
+impl McpExchange {
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+    /// The response's media type, lowercase and without parameters.
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+    /// The `Mcp-Session-Id` the server assigned with this response.
+    pub fn session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+    /// As [`ProviderStream::next`].
+    pub async fn next(&mut self) -> Result<Option<Vec<u8>>, ClientError> {
+        self.body.next(&mut self.client).await
+    }
+}
+
+/// Where a relayed body stands.
+struct Body {
+    id: uuid::Uuid,
+    chunks: u64,
+    bytes: u64,
+    ended: bool,
+}
+
+impl Body {
+    fn new(id: uuid::Uuid) -> Self {
+        Self {
+            id,
+            chunks: 0,
+            bytes: 0,
+            ended: false,
+        }
+    }
+
+    async fn next(&mut self, client: &mut Client) -> Result<Option<Vec<u8>>, ClientError> {
         if self.ended {
             return Ok(None);
         }
-        match self.client.recv(self.id).await {
+        match client.recv(self.id).await {
             Ok(Reply::ProviderChunk { seq, bytes }) => {
                 if seq != self.chunks {
                     return Err(self.violation(StreamViolation::OutOfOrder));

@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod remote;
+
 pub(super) struct McpServers {
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     /// Servers starting now. Each start holds the sender, so waiters learn
@@ -134,6 +136,8 @@ pub struct McpOffers {
 pub(crate) struct McpClient {
     store: Arc<Mutex<Store>>,
     servers: Arc<McpServers>,
+    /// The gateway's broker pairing, read for each remote server exchange.
+    pairing: Arc<Mutex<Option<super::Paired>>>,
 }
 
 impl Gateway {
@@ -355,10 +359,14 @@ fn granted<'a>(server: &McpServerConfig, programs: &'a [PathBuf]) -> &'a [PathBu
 }
 
 impl McpClient {
-    pub(super) fn new(store: Arc<Mutex<Store>>) -> Self {
+    pub(super) fn new(
+        store: Arc<Mutex<Store>>,
+        pairing: Arc<Mutex<Option<super::Paired>>>,
+    ) -> Self {
         Self {
             store,
             servers: Arc::default(),
+            pairing,
         }
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
@@ -429,6 +437,19 @@ impl McpClient {
         };
         let Launch { config, programs } = &launch;
         let started = async {
+            if let Some(http) = &config.http {
+                let carrier = remote::BrokerCarrier {
+                    root: state_root.clone(),
+                    pairing: self.pairing.clone(),
+                    credential: http.credential.clone(),
+                };
+                return Ok(a206_mcp::http::connect(
+                    Arc::new(carrier),
+                    &http.url,
+                    a206_mcp::Limits::default(),
+                )
+                .await?);
+            }
             // Checked again: the directories may have changed since they were saved.
             let mut hidden = a206_sandbox::hidden_home_paths();
             hidden.push(state_root.clone());
@@ -816,6 +837,7 @@ mod tests {
             enabled: false,
             executable: executable.to_str().unwrap().into(),
             runtime_root: root.to_str().unwrap().into(),
+            http: None,
             args: vec![],
             env: Default::default(),
             capabilities: Default::default(),

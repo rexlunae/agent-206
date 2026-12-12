@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 mod bounded;
 mod config;
+pub mod http;
 mod policy;
 mod sandbox;
 mod session;
@@ -77,6 +78,20 @@ pub enum McpError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "a remote MCP server's URL must be HTTPS (or HTTP on a loopback address) without credentials or a fragment"
+    )]
+    RemoteUrl,
+    #[error(
+        "a remote MCP server has no executable, installation directory, arguments, environment, project or program directories"
+    )]
+    RemoteFields,
+    #[error("a remote MCP server holds exactly the network capability")]
+    RemoteCapabilities,
+    #[error(
+        "a remote MCP server's credential names a vault entry: 1 to 256 characters without control characters"
+    )]
+    CredentialName,
     #[error("{0}")]
     Placement(&'static str),
     #[error("MCP server paths must be UTF-8")]
