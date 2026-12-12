@@ -256,6 +256,9 @@ fn describe(note: &MigrationNote) -> String {
                 KeptBecause::WorkItems { count } => format!(
                     "{kind} {id} is kept: {count} work items not yet started are assigned to it."
                 ),
+                KeptBecause::Team { team } => {
+                    format!("{kind} {id} is kept: team {team} stays and reads it.")
+                }
             }
         }
         MigrationNote::TeamIncomplete { team, agent } => {
