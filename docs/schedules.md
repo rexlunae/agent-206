@@ -298,7 +298,7 @@ pointed out, removal), the guests of both bundled triggers
 (`crates/extensions/src/tests.rs`), and restart recovery
 (`schedule/tests.rs`).
 
-Not yet: jitter for many jobs due at once.
+Triggers due at one moment are spread: one pass fires at most four, and the rest follow two seconds apart (TRG-013). Not yet: the same for many jobs due at once.
 
 ## Triggers that open tickets
 
