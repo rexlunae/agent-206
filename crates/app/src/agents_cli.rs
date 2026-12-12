@@ -8,7 +8,7 @@
 //! between is refused with a conflict rather than overwritten.
 use a206_core::{
     Agent, AgentDraft, Agents, Command, Reply,
-    migration::{AgentSource, MigrationNote, MigrationPlan, OldFileKind},
+    migration::{AgentSource, KeptBecause, MigrationNote, MigrationPlan, OldFileKind},
 };
 use a206_runtime::{agents, client::Client};
 use anyhow::{Context, Result, bail};
@@ -375,6 +375,20 @@ fn render_plan(plan: &MigrationPlan) -> String {
             MigrationNote::TeamIncomplete { team, agent } => format!(
                 "skip agent {agent}: another agent of team {team} is skipped, and a team moves whole"
             ),
+            MigrationNote::Kept { kind, id, why } => {
+                let kind = match kind {
+                    OldFileKind::Profile => "profile",
+                    OldFileKind::Team => "team",
+                };
+                match why {
+                    KeptBecause::AgentMissing => format!(
+                        "keep {kind} file {id}: the agent it became no longer exists, so it is the only copy"
+                    ),
+                    KeptBecause::WorkItems { count } => format!(
+                        "keep {kind} file {id}: {count} work items not yet started are assigned to it"
+                    ),
+                }
+            }
         });
     }
     for file in &plan.old_files {

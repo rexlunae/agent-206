@@ -31,6 +31,17 @@ impl MigrationPlan {
     }
 }
 
+/// Why a migrated file is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeptBecause {
+    /// The agent it became (a team's: its coordinator's) no longer exists,
+    /// so the file is the only copy left.
+    AgentMissing,
+    /// Work items not yet started are still assigned to it, and starting
+    /// them reads it.
+    WorkItems { count: usize },
+}
+
 /// A migrated profile or team file, by its ID and the digest it had when
 /// it was migrated; removing it removes only that exact file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,4 +121,10 @@ pub enum MigrationNote {
     /// Another agent of this team is not created, so none of the team's
     /// agents is: a team is migrated whole or not at all.
     TeamIncomplete { team: String, agent: String },
+    /// A migrated file is kept, not offered for removal.
+    Kept {
+        kind: OldFileKind,
+        id: String,
+        why: KeptBecause,
+    },
 }

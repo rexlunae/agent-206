@@ -19,7 +19,7 @@ use a206_core::{
     Snapshot, Staffing, Thread, ToolBudget, ToolPermission,
     agents::ThreadAgent,
     migration::{
-        AgentSource, MigrationNote, MigrationPlan, OldFile, OldFileKind, PlannedAgent,
+        AgentSource, KeptBecause, MigrationNote, MigrationPlan, OldFile, OldFileKind, PlannedAgent,
         PlannedConversation,
     },
 };
@@ -92,9 +92,11 @@ fn teams_of(agent: &PlannedAgent) -> Vec<&String> {
 
 /// What the gateway can take: how many more agents, and whether a draft
 /// is a valid agent (the reason it is not, for the user).
-pub(super) struct Room<F> {
+pub(super) struct Room<F, E> {
     pub agents: usize,
     pub check: F,
+    /// Whether an agent with this ID exists now.
+    pub exists: E,
 }
 
 /// What a conversation could do: the authority its migration agent's
@@ -117,7 +119,7 @@ pub(super) fn plan(
     teams: &AgentTeams,
     taken: impl Fn(&str) -> bool,
     migrated: impl Fn(OldFileKind, &str, &str) -> bool,
-    gateway: Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>>,
+    gateway: Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>, impl Fn(&str) -> bool>,
 ) -> MigrationPlan {
     let mut notes = vec![];
     let mut old_files = vec![];
@@ -444,6 +446,62 @@ pub(super) fn plan(
         record.default = seen.insert(record.project)
             && !state.staffing.iter().any(|s| s.project == record.project);
     }
+    // An old file is offered for removal only while the agent it became
+    // exists and no unstarted work item still reads it.
+    let mut needs: BTreeMap<(OldFileKind, &str), usize> = BTreeMap::new();
+    for item in state.work_items.iter().filter(|i| {
+        i.thread.is_none()
+            && !matches!(
+                i.status,
+                a206_core::operations::WorkStatus::Done
+                    | a206_core::operations::WorkStatus::Cancelled
+            )
+    }) {
+        match &item.assignee {
+            Some(a206_core::operations::WorkAssignee::Profile(id)) => {
+                *needs
+                    .entry((OldFileKind::Profile, id.as_str()))
+                    .or_default() += 1;
+            }
+            Some(a206_core::operations::WorkAssignee::Team(id)) => {
+                *needs.entry((OldFileKind::Team, id.as_str())).or_default() += 1;
+                // Starting a team's work reads its coordinator's and
+                // members' profiles too.
+                if let Some(team) = teams.get(id) {
+                    for profile in std::iter::once(&team.coordinator).chain(&team.members) {
+                        *needs
+                            .entry((OldFileKind::Profile, profile.as_str()))
+                            .or_default() += 1;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    old_files.retain(|file| {
+        let agent = match file.kind {
+            OldFileKind::Profile => Some(file.id.as_str()),
+            OldFileKind::Team => teams.get(&file.id).map(|t| t.coordinator.as_str()),
+        };
+        let why = if !agent.is_some_and(|a| (gateway.exists)(a)) {
+            Some(KeptBecause::AgentMissing)
+        } else {
+            needs
+                .get(&(file.kind, file.id.as_str()))
+                .map(|count| KeptBecause::WorkItems { count: *count })
+        };
+        match why {
+            Some(why) => {
+                notes.push(MigrationNote::Kept {
+                    kind: file.kind,
+                    id: file.id.clone(),
+                    why,
+                });
+                false
+            }
+            None => true,
+        }
+    });
     let mut plan = MigrationPlan {
         digest: String::new(),
         agents,
@@ -679,6 +737,7 @@ fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)
                 .map(drop)
                 .map_err(|error| error.to_string())
         },
+        exists: |id: &str| agents.get(id).is_some(),
     };
     let plan = plan(&store.state, &profiles, &teams, taken, migrated, gateway);
     Ok((plan, teams))
@@ -727,13 +786,16 @@ mod tests {
         (dir, state, project)
     }
 
-    fn room(agents: usize) -> Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>> {
+    fn room(
+        agents: usize,
+    ) -> Room<impl Fn(&AgentDraft) -> std::result::Result<(), String>, impl Fn(&str) -> bool> {
         Room {
             agents,
             check: |draft: &AgentDraft| match draft.id.as_str() {
                 "broken" => Err("too long".to_owned()),
                 _ => Ok(()),
             },
+            exists: |id: &str| id != "gone",
         }
     }
 
@@ -1089,6 +1151,67 @@ mod tests {
                 },
                 MigrationNote::NoRoom {
                     agent: "member".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_old_file_is_kept_while_it_is_the_only_copy_or_work_still_reads_it() {
+        use a206_core::operations::{WorkAssignee, WorkItem, WorkPriority, WorkStatus};
+        let (_dir, mut state, project) = state(&[]);
+        let item = |assignee: WorkAssignee, status| WorkItem {
+            id: Id::new_v4(),
+            project,
+            parent: None,
+            goal: None,
+            title: "Release".into(),
+            description: String::new(),
+            status,
+            priority: WorkPriority::Normal,
+            assignee: Some(assignee),
+            requested_capabilities: BTreeSet::new(),
+            blocked_reason: None,
+            thread: None,
+            brief_admitted: false,
+            run_state: None,
+            run_error: None,
+            revision: 1,
+        };
+        state.work_items = vec![
+            item(WorkAssignee::Profile("busy".into()), WorkStatus::Todo),
+            // Finished work reads nothing.
+            item(WorkAssignee::Profile("done".into()), WorkStatus::Done),
+        ];
+        let profiles = AgentProfiles {
+            profiles: ["busy", "done", "gone"]
+                .into_iter()
+                .map(|id| profile(id, Some(Mode::Code)))
+                .collect(),
+            problems: vec![],
+        };
+        let plan = plan(
+            &state,
+            &profiles,
+            &none(),
+            |_| true,
+            |_, _, _| true,
+            room(128),
+        );
+        let ids: Vec<_> = plan.old_files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["done"]);
+        assert_eq!(
+            plan.notes,
+            [
+                MigrationNote::Kept {
+                    kind: OldFileKind::Profile,
+                    id: "busy".into(),
+                    why: KeptBecause::WorkItems { count: 1 }
+                },
+                MigrationNote::Kept {
+                    kind: OldFileKind::Profile,
+                    id: "gone".into(),
+                    why: KeptBecause::AgentMissing
                 },
             ]
         );
