@@ -727,6 +727,15 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                         "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
                     );
                 }
+                // Owners name only agent-owned credentials: a name it does
+                // not list is the user's only if the credential exists.
+                if !credentials(&mut client)
+                    .await?
+                    .iter()
+                    .any(|(known, _)| *known == name)
+                {
+                    bail!("no credential is named {name}");
+                }
                 if agent.is_none() && !user {
                     match owners(&mut client).await?.get(&name) {
                         Some(agent) => println!("{agent}"),

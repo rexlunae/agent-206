@@ -138,6 +138,27 @@ async fn disabling_or_deleting_an_agent_disables_what_it_owns_first() {
     let paused_own = owned(&mut user, &paused).await;
     let deleted_own = owned(&mut user, &deleted).await;
 
+    // A disable or delete the gateway refuses for its own reasons (here a
+    // stale version) leaves what the agent owns as it was.
+    let stale = nonce();
+    let refused = save(&gateway, &paused, true, Some(stale.clone())).await;
+    assert!(matches!(refused, Reply::Error(_)), "{refused:?}");
+    let refused = request(
+        &gateway,
+        Command::DeleteAgent {
+            id: deleted.clone(),
+            expected_digest: stale,
+        },
+    )
+    .await;
+    assert!(matches!(refused, Reply::Error(_)), "{refused:?}");
+    assert!(!disabled(&mut user, &paused_own).await);
+    assert!(!disabled(&mut user, &deleted_own).await);
+    match user.call(BrokerRequest::Owners).await.unwrap() {
+        BrokerReply::Owners(owners) => assert_eq!(owners.len(), 2),
+        other => panic!("unexpected {other:?}"),
+    }
+
     // Disabling an agent disables what it owns, and only that.
     let expected = digest(&gateway, &paused).await;
     assert_eq!(

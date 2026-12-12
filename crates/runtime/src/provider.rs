@@ -587,8 +587,8 @@ pub async fn agent_named(
     Err(ProviderError::NoBroker)
 }
 /// Disable every credential `agent` owns, because it is being disabled, or
-/// deleted (`to_user`), when they also pass to the user (AUTH-095). A
-/// broker without owners holds none, so nothing is disabled there.
+/// deleted (`to_user`), when they also pass to the user (AUTH-095). A broker
+/// too old to know owners is refused: restarting it serves the new version.
 #[cfg(unix)]
 pub async fn disable_owned(
     root: &std::path::Path,
@@ -597,8 +597,10 @@ pub async fn disable_owned(
     to_user: bool,
 ) -> Result<Vec<String>, ProviderError> {
     let mut client = paired_client(root, pairing).await?;
+    // An older broker cannot say whether the vault holds owners (a newer
+    // one may have written them), so the agent is not changed through it.
     if client.version() < a206_broker::OWNER_VERSION {
-        return Ok(Vec::new());
+        return Err(ProviderError::BrokerTooOld);
     }
     match client
         .call(a206_broker::Request::DisableOwned {

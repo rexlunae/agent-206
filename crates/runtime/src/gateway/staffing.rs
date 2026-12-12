@@ -494,22 +494,7 @@ impl Gateway {
                 ),
             )?;
         }
-        let ceiling = draft.function.ceiling();
-        let ceiling: std::collections::BTreeSet<_> = match &draft.capabilities {
-            Some(own) => ceiling.intersection(own).copied().collect(),
-            None => ceiling,
-        };
-        check(
-            store
-                .state
-                .staffing
-                .iter()
-                .filter(|s| s.agent == draft.id)
-                .all(|s| s.capabilities.is_subset(&ceiling)),
-            GatewayError::Conflict(
-                "narrow this agent's grants on its projects before narrowing the agent",
-            ),
-        )?;
+        staffing_fits(&store.state, &draft)?;
         let created = expected_digest.is_none().then(|| draft.id.clone());
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
         if let Some(id) = created {
@@ -539,6 +524,32 @@ impl Gateway {
             )?;
         }
         Ok(Some(retired))
+    }
+
+    /// Whether saving `draft` over the version with `expected_digest` would
+    /// be accepted now, checked without writing: before the vault disables
+    /// the agent's credentials, so a save refused for its own reasons leaves
+    /// them as they were.
+    pub(super) fn check_save(
+        &self,
+        draft: &a206_core::AgentDraft,
+        expected_digest: Option<&str>,
+    ) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        crate::agents::checked(draft.clone())?;
+        let store = self.lock()?;
+        staffing_fits(&store.state, draft)?;
+        current_is(&agents, &draft.id, expected_digest)
+    }
+
+    /// Whether deleting agent `id` at `expected_digest` would be accepted
+    /// now, checked without changing anything: before the vault disables
+    /// its credentials and hands them to the user, so a delete refused for
+    /// its own reasons leaves them as they were.
+    pub(super) fn check_delete(&self, id: &str, expected_digest: &str) -> Result<()> {
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        let store = self.lock()?;
+        delete_blockers(&store, &agents, id, expected_digest)
     }
 
     /// Before agent `id` is deleted (`deleting`), or disabled while it was
@@ -588,47 +599,7 @@ impl Gateway {
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
         let mut store = self.lock()?;
-        check(
-            !store.state.staffing.iter().any(|s| s.agent == id),
-            GatewayError::Conflict(
-                "remove the agent from every project it is staffed on before deleting it",
-            ),
-        )?;
-        // An agent's open tickets would pass to a later agent with its id.
-        check(
-            store
-                .open_tickets_of(&a206_core::tickets::Party::Agent(id.clone()))?
-                .is_empty(),
-            GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
-        )?;
-        // So would the requester's place on the open tickets it opened.
-        check(
-            store.open_tickets_requested_by(&id)? == 0,
-            GatewayError::Conflict(
-                "close or cancel the open tickets the agent opened before deleting it",
-            ),
-        )?;
-        // A trigger targeting it, or added by it, would pass to a later agent
-        // with its id: fire for it, or be its to remove (TRG-061).
-        check(
-            !store.triggers(None)?.iter().any(|trigger| {
-                trigger.agent == id
-                    || trigger.author == a206_core::triggers::TriggerAuthor::Agent(id.clone())
-            }),
-            GatewayError::Conflict("remove the triggers that target the agent before deleting it"),
-        )?;
-        // Checked before anything changes, so a stale digest marks nothing.
-        // The file's identity, not a successful parse: an unusable agent
-        // file can still be deleted.
-        let current = crate::agent_profiles::source(&agents, &id, a206_core::agents::MAX_FILE)
-            .map_err(crate::agents::AgentError::from)?
-            .ok_or_else(|| crate::agents::AgentError::Unknown(id.clone()))?;
-        if current.digest != expected_digest {
-            return Err(crate::agents::AgentError::from(
-                crate::agent_profiles::ProfileError::Conflict,
-            )
-            .into());
-        }
+        delete_blockers(&store, &agents, &id, &expected_digest)?;
         let mut changed = vec![];
         for thread in store.state.threads.iter_mut() {
             if let Some(agent) = thread.agent.as_mut().filter(|a| a.id == id && !a.deleted) {
@@ -847,4 +818,83 @@ mod tests {
             "{unlisted:?}"
         );
     }
+}
+
+/// Whether `draft`'s ceiling still covers every grant it is staffed with.
+fn staffing_fits(state: &Snapshot, draft: &a206_core::AgentDraft) -> Result<()> {
+    let ceiling = draft.function.ceiling();
+    let ceiling: std::collections::BTreeSet<_> = match &draft.capabilities {
+        Some(own) => ceiling.intersection(own).copied().collect(),
+        None => ceiling,
+    };
+    check(
+        state
+            .staffing
+            .iter()
+            .filter(|s| s.agent == draft.id)
+            .all(|s| s.capabilities.is_subset(&ceiling)),
+        GatewayError::Conflict(
+            "narrow this agent's grants on its projects before narrowing the agent",
+        ),
+    )
+}
+
+/// Refuse unless agent `id`'s file is the version with `expected` digest;
+/// a create (`None`) is checked when it writes.
+fn current_is(agents: &std::path::Path, id: &str, expected: Option<&str>) -> Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let current = crate::agent_profiles::source(agents, id, a206_core::agents::MAX_FILE)
+        .map_err(crate::agents::AgentError::from)?
+        .ok_or_else(|| crate::agents::AgentError::Unknown(id.to_owned()))?;
+    if current.digest != expected {
+        return Err(
+            crate::agents::AgentError::from(crate::agent_profiles::ProfileError::Conflict).into(),
+        );
+    }
+    Ok(())
+}
+
+/// Why agent `id` at `expected_digest` cannot be deleted now, if anything.
+fn delete_blockers(
+    store: &super::Store,
+    agents: &std::path::Path,
+    id: &str,
+    expected_digest: &str,
+) -> Result<()> {
+    check(
+        !store.state.staffing.iter().any(|s| s.agent == id),
+        GatewayError::Conflict(
+            "remove the agent from every project it is staffed on before deleting it",
+        ),
+    )?;
+    // An agent's open tickets would pass to a later agent with its id.
+    check(
+        store
+            .open_tickets_of(&a206_core::tickets::Party::Agent(id.to_owned()))?
+            .is_empty(),
+        GatewayError::Conflict("close or reassign the agent's open tickets before deleting it"),
+    )?;
+    // So would the requester's place on the open tickets it opened.
+    check(
+        store.open_tickets_requested_by(id)? == 0,
+        GatewayError::Conflict(
+            "close or cancel the open tickets the agent opened before deleting it",
+        ),
+    )?;
+    // A trigger targeting it, or added by it, would pass to a later agent
+    // with its id: fire for it, or be its to remove (TRG-061).
+    check(
+        !store.triggers(None)?.iter().any(|trigger| {
+            trigger.agent == id
+                || trigger.author == a206_core::triggers::TriggerAuthor::Agent(id.to_owned())
+        }),
+        GatewayError::Conflict("remove the triggers that target the agent before deleting it"),
+    )?;
+    // Checked before anything changes, so a stale digest marks nothing.
+    // The file's identity, not a successful parse: an unusable agent
+    // file can still be deleted.
+    current_is(agents, id, Some(expected_digest))?;
+    Ok(())
 }

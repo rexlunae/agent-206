@@ -106,7 +106,9 @@ pub fn agent_view<'a>(
             }
             leased
         };
-        if owned && level.is_none() {
+        // An owner that may not use it directly still sees the leases it
+        // holds; without either it sees the credential as unusable.
+        if owned && level.is_none() && destinations.is_empty() {
             view.push(unusable(name, meta));
             continue;
         }
@@ -341,5 +343,23 @@ mod tests {
         }
         assert_eq!(find("disabled").destinations, std::slice::from_ref(&a));
         assert!(!find("theirs").owned);
+        // An owner the user limited to leases sees the lease it holds, on
+        // the leased destination only, not every bound one.
+        let b = "https://b.example".to_owned();
+        let leased_only = AgentList::from([(agent.clone(), entry(AgentLevel::Lease))]);
+        let both = meta(&[&a, &b]);
+        let lease = lease("leased-owner", &agent, &[&b]);
+        let (view, _) = agent_view(
+            true,
+            [("leased-owner", &both, &leased_only, Some(agent.as_str()))],
+            std::slice::from_ref(&lease),
+            &agent,
+            NOW,
+        );
+        assert_eq!(view.len(), 1);
+        assert!(view[0].owned);
+        assert_eq!(view[0].level, None);
+        assert_eq!(view[0].destinations, std::slice::from_ref(&b));
+        assert_eq!(view[0].leases.len(), 1);
     }
 }
