@@ -3631,6 +3631,36 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
             ),
             Some(ErrorKind::InvalidRequest)
         );
+        // Nor does a subagent, a profile's subagent or a team coordinator:
+        // only an agent's own definition gives these modes.
+        let spawns = [
+            Command::CreateSubagent {
+                parent: rig.thread,
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+            },
+            Command::CreateProfileSubagent {
+                parent: rig.thread,
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+                profile: "reviewer".into(),
+            },
+            Command::StartTeam {
+                parent: rig.thread,
+                team: "crew".into(),
+                title: nonce(),
+                mode,
+                model: rig.model.clone(),
+                requested: Default::default(),
+            },
+        ];
+        for spawn in spawns {
+            assert_eq!(kind(rig.run(spawn).await), Some(ErrorKind::InvalidRequest));
+        }
     }
 
     let Reply::Thread(thread) = start("coder").await else {
