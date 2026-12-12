@@ -101,23 +101,11 @@ pub(super) fn count_day_tokens(store: &Store, thread: Id, usage: &a206_core::Usa
     Ok(())
 }
 
-/// The daily budget of the agent `thread` runs for, when a response today
-/// left its tokens unmeasured: a run under that budget cannot show it was
-/// kept, and goes no further (AUTH-051).
-pub(super) fn day_unmeasured(store: &Store, thread: Id) -> Result<Option<u64>> {
-    let Some(thread) = store.state.thread(thread) else {
-        return Ok(None);
-    };
-    let Some((agent, project)) = counted_agent(&store.state, thread) else {
-        return Ok(None);
-    };
-    let Some(budget) = day_budget(&store.state, agent, project) else {
-        return Ok(None);
-    };
-    Ok(store
-        .day_tokens(agent, project, &today())?
-        .unmeasured
-        .then_some(budget))
+/// The daily token budget of the agent `thread` runs for, if it has one.
+pub(super) fn day_budget_of(store: &Store, thread: Id) -> Option<u64> {
+    let thread = store.state.thread(thread)?;
+    let (agent, project) = counted_agent(&store.state, thread)?;
+    day_budget(&store.state, agent, project)
 }
 
 /// Refuse starting a run of `thread` when the agent it runs for has used

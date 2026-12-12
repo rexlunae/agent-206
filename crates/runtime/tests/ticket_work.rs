@@ -3142,3 +3142,66 @@ async fn a_summary_spends_its_agents_day() {
         "{refused:?}"
     );
 }
+
+#[tokio::test]
+async fn another_conversations_unmeasured_reply_does_not_fail_a_measured_run() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 2).await;
+    let staffing = Staffing {
+        daily_tokens: Some(1000),
+        default: true,
+        ..staffing(&desk.agent, desk.project)
+    };
+    let expected = Staffing {
+        daily_tokens: None,
+        ..staffing.clone()
+    };
+    let reply = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing,
+            expected: Some(expected),
+        },
+    )
+    .await;
+    assert_eq!(reply, Reply::Ok);
+    let one = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::High))
+        .await;
+    let two = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 2);
+    let (first, second) = (
+        next_request(&mut requests).await,
+        next_request(&mut requests).await,
+    );
+    let (unmeasured, measured) = if first.body.to_string().contains(&one.ticket.key) {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let run_of = |ticket: Id, started: &mut Vec<StartedTicket>| {
+        let at = started.iter().position(|s| s.ticket == ticket).unwrap();
+        started.remove(at)
+    };
+    // The first conversation's reply reports nothing, and finishes first.
+    unmeasured.respond(text_response(api, &nonce())).await;
+    ended(run_of(one.ticket.id, &mut started)).await;
+    assert_eq!(
+        desk.get(one.ticket.id).await.ticket.waiting,
+        Some(WaitingOn::User)
+    );
+    // The second, measured, completes as usual.
+    measured
+        .respond(text_response_reporting(api, &nonce(), 3))
+        .await;
+    ended(run_of(two.ticket.id, &mut started)).await;
+    let now = desk.get(two.ticket.id).await;
+    assert_eq!(now.ticket.status, TicketStatus::Active);
+    assert!(gateway_comment(&now).contains("without changing"));
+}

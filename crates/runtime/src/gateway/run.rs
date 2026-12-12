@@ -289,8 +289,10 @@ enum Answer {
 }
 
 impl Gateway {
-    /// [`within_tokens`], and not past a response today that left the
-    /// tokens of a daily-budgeted agent unmeasured (AUTH-051, AUTH-052).
+    /// [`within_tokens`], and for an agent with a daily token budget,
+    /// not past a response of this run that left its tokens unmeasured:
+    /// such a run cannot show the day's budget was kept (AUTH-051,
+    /// AUTH-052). What other conversations reported is left to admission.
     /// The state lock is released before this returns.
     fn within_tokens_today(
         &self,
@@ -298,8 +300,11 @@ impl Gateway {
         total: Option<&Usage>,
         limit: Option<u64>,
     ) -> Result<std::result::Result<(), RunError>> {
-        if let Some(limit) = super::staffing::day_unmeasured(&*self.lock()?, thread)? {
-            return Ok(Err(RunError::UsageUnknown { limit }));
+        if let Some(daily) = super::staffing::day_budget_of(&*self.lock()?, thread)
+            && let Some(total) = total
+            && (total.input_tokens.is_none() || total.output_tokens.is_none())
+        {
+            return Ok(Err(RunError::UsageUnknown { limit: daily }));
         }
         Ok(within_tokens(total, limit))
     }
