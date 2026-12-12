@@ -90,23 +90,34 @@ fn today() -> String {
 
 /// Count one model response's `usage` against the day of the agent that
 /// `thread` runs for (AUTH-052). Other conversations count nothing.
-pub(super) fn count_day_tokens(store: &Store, thread: Id, usage: &a206_core::Usage) {
+pub(super) fn count_day_tokens(store: &Store, thread: Id, usage: &a206_core::Usage) -> Result<()> {
     let Some(thread) = store.state.thread(thread) else {
-        return;
+        return Ok(());
     };
     let Some((agent, project)) = counted_agent(&store.state, thread) else {
-        return;
+        return Ok(());
     };
-    if let Err(error) = store.add_day_tokens(agent, project, &today(), usage) {
-        // The response is already saved; an uncounted one leaves the day
-        // short, which the next count corrects only in part.
-        tracing::warn!(
-            error = &error as &dyn std::error::Error,
-            agent,
-            %project,
-            "could not count an agent's tokens for today"
-        );
-    }
+    store.add_day_tokens(agent, project, &today(), usage)?;
+    Ok(())
+}
+
+/// The daily budget of the agent `thread` runs for, when a response today
+/// left its tokens unmeasured: a run under that budget cannot show it was
+/// kept, and goes no further (AUTH-051).
+pub(super) fn day_unmeasured(store: &Store, thread: Id) -> Result<Option<u64>> {
+    let Some(thread) = store.state.thread(thread) else {
+        return Ok(None);
+    };
+    let Some((agent, project)) = counted_agent(&store.state, thread) else {
+        return Ok(None);
+    };
+    let Some(budget) = day_budget(&store.state, agent, project) else {
+        return Ok(None);
+    };
+    Ok(store
+        .day_tokens(agent, project, &today())?
+        .unmeasured
+        .then_some(budget))
 }
 
 /// Refuse starting a run of `thread` when the agent it runs for has used

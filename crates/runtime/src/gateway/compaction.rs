@@ -380,6 +380,10 @@ impl Gateway {
     fn count_summary(&self, request: &Request<'_>, usage: Option<&Usage>) -> Result<()> {
         let id = request.thread;
         let mut store = self.lock()?;
+        // A summary spends the agent's day like a reply (AUTH-052).
+        if let Some(usage) = usage {
+            super::staffing::count_day_tokens(&store, id, usage)?;
+        }
         let total = &mut store.thread_mut(id)?.usage_total;
         match usage {
             Some(usage) => total.record(request.config.id, usage),

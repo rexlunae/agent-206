@@ -289,6 +289,21 @@ enum Answer {
 }
 
 impl Gateway {
+    /// [`within_tokens`], and not past a response today that left the
+    /// tokens of a daily-budgeted agent unmeasured (AUTH-051, AUTH-052).
+    /// The state lock is released before this returns.
+    fn within_tokens_today(
+        &self,
+        thread: Id,
+        total: Option<&Usage>,
+        limit: Option<u64>,
+    ) -> Result<std::result::Result<(), RunError>> {
+        if let Some(limit) = super::staffing::day_unmeasured(&*self.lock()?, thread)? {
+            return Ok(Err(RunError::UsageUnknown { limit }));
+        }
+        Ok(within_tokens(total, limit))
+    }
+
     /// Add a source of tools. Hosts are consulted in the order they were added.
     pub fn with_tool_host(mut self, host: Arc<dyn ToolHost>) -> Self {
         Arc::make_mut(&mut self.tool_hosts).push(host);
@@ -532,7 +547,9 @@ impl Gateway {
             // or an approval waited; no request starts over it, compaction
             // included.
             let budget = effective_budget(&*self.lock()?, run.thread)?;
-            if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
+            if let Err(error) =
+                self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+            {
                 return Ok(Ended::Failed(error.into()));
             }
             // So may the round limit: a round over it never starts.
@@ -590,7 +607,9 @@ impl Gateway {
                             Some(sum) => add_usage(sum, &usage),
                         });
                         let budget = effective_budget(&*self.lock()?, run.thread)?;
-                        if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
+                        if let Err(error) =
+                            self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+                        {
                             return Ok(Ended::Failed(error.into()));
                         }
                     }
@@ -602,7 +621,9 @@ impl Gateway {
                             Some(sum) => add_usage(sum, &usage),
                         });
                         let budget = effective_budget(&*self.lock()?, run.thread)?;
-                        if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
+                        if let Err(error) =
+                            self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+                        {
                             return Ok(Ended::Failed(error.into()));
                         }
                     }
@@ -682,7 +703,7 @@ impl Gateway {
                     // A final reply may cross a known limit, but a limit
                     // with unmeasured use cannot be shown to have been kept.
                     if let Err(error @ RunError::UsageUnknown { .. }) =
-                        within_tokens(total.as_ref(), budget.tokens)
+                        self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
                     {
                         return Ok(Ended::Failed(error.into()));
                     }
@@ -709,7 +730,9 @@ impl Gateway {
             // Re-read at each check: a parent may lower its budget mid-run.
             let budget = effective_budget(&*self.lock()?, run.thread)?;
             // Calls are only worth running if another request can follow.
-            if let Err(error) = within_tokens(total.as_ref(), budget.tokens) {
+            if let Err(error) =
+                self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+            {
                 self.stop_calls(run.thread, message, &ToolError::Budget(error.clone()))?;
                 return Ok(Ended::Failed(error.into()));
             }
@@ -829,7 +852,7 @@ impl Gateway {
         }
         let mut store = self.lock()?;
         if let Some(Ok(turn)) = &result {
-            super::staffing::count_day_tokens(&store, run.thread, &turn.usage);
+            super::staffing::count_day_tokens(&store, run.thread, &turn.usage)?;
         }
         let thread = store.thread_mut(run.thread)?;
         if noticed {

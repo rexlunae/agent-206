@@ -2833,7 +2833,7 @@ impl Gateway {
         let mut store = self.lock()?;
         // Tokens are counted against the agent's day whoever bills them.
         if let Some(Ok((_, usage))) = &result {
-            staffing::count_day_tokens(&store, id, usage);
+            staffing::count_day_tokens(&store, id, usage)?;
         }
         let thread = store.thread_mut(id)?;
         // A backend reports one total for its whole run; a run that

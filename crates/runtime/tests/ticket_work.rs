@@ -3009,7 +3009,11 @@ async fn an_agent_out_of_todays_tokens_starts_nothing_more_on_the_project() {
     assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
     assert!(gateway_comment(&now).contains("used its tokens for today"));
     // ...and no message starts a run in the agent's conversation.
-    let refused = send(&desk.gateway, conversation).await.unwrap();
+    // Refused before any request: a run that started would wait for one.
+    let refused = tokio::time::timeout(PATIENCE, send(&desk.gateway, conversation))
+        .await
+        .expect("the message was refused at once")
+        .unwrap();
     assert!(
         matches!(&refused, Reply::Error(report) if report.message.contains("used its tokens for today")),
         "{refused:?}"
@@ -3021,13 +3025,21 @@ async fn an_agent_out_of_todays_tokens_starts_nothing_more_on_the_project() {
     let mut started = desk.work().await;
     let run = started.remove(0);
     assert_eq!(run.ticket, second.ticket.id);
-    // A response that reports no usage cannot be measured: the day is
-    // treated as used up, however much budget is left.
+    // A response that reports no usage cannot be measured: the run fails
+    // (AUTH-051) and the day is treated as used up, however much budget
+    // is left.
     next_request(&mut requests)
         .await
         .respond(text_response(api, &nonce()))
         .await;
     ended(run).await;
+    let now = desk.get(second.ticket.id).await;
+    assert_eq!(now.ticket.waiting, Some(WaitingOn::User));
+    assert!(
+        gateway_comment(&now).contains("failed"),
+        "{}",
+        gateway_comment(&now)
+    );
     let third = desk
         .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
         .await;
@@ -3058,4 +3070,75 @@ async fn an_agent_out_of_todays_tokens_starts_nothing_more_on_the_project() {
     desk.status(third.ticket.id, StatusChange::Ready).await;
     let mut started = desk.work().await;
     assert_eq!(started.remove(0).ticket, third.ticket.id);
+}
+
+#[tokio::test]
+async fn a_summary_spends_its_agents_day() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, Some(model), 1).await;
+    let staffing = Staffing {
+        daily_tokens: Some(100),
+        default: true,
+        ..staffing(&desk.agent, desk.project)
+    };
+    let expected = Staffing {
+        daily_tokens: None,
+        ..staffing.clone()
+    };
+    let reply = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing,
+            expected: Some(expected),
+        },
+    )
+    .await;
+    assert_eq!(reply, Reply::Ok);
+    desk.ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await;
+    let run = desk.work().await.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response_reporting(api, &nonce(), 1))
+        .await;
+    ended(run).await;
+    let asked = send(&desk.gateway, conversation);
+    next_request(&mut requests)
+        .await
+        .respond(text_response_reporting(api, &nonce(), 1))
+        .await;
+    finished(asked).await;
+
+    // Four tokens so far; the summary reports 200 more.
+    let compaction = {
+        let gateway = desk.gateway.clone();
+        tokio::spawn(async move {
+            request(
+                &gateway,
+                Command::CompactThread {
+                    thread: conversation,
+                },
+            )
+            .await
+        })
+    };
+    next_request(&mut requests)
+        .await
+        .respond(text_response_reporting(api, &nonce(), 200))
+        .await;
+    let compacted = compaction.await.unwrap();
+    assert!(matches!(compacted, Reply::Thread(_)), "{compacted:?}");
+    // Refused before any request: a run that started would wait for one.
+    let refused = tokio::time::timeout(PATIENCE, send(&desk.gateway, conversation))
+        .await
+        .expect("the message was refused at once")
+        .unwrap();
+    assert!(
+        matches!(&refused, Reply::Error(report) if report.message.contains("used its tokens for today")),
+        "{refused:?}"
+    );
 }
