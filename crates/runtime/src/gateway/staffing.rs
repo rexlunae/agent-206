@@ -541,6 +541,43 @@ impl Gateway {
         Ok(Some(retired))
     }
 
+    /// Before agent `id` is deleted (`deleting`), or disabled while it was
+    /// enabled, disable the credentials it owns (AUTH-095), so no one, the
+    /// agent or those it lent to, uses them meanwhile; a deleted agent's
+    /// pass to the user. Refused, leaving the agent as
+    /// it is, while the vault exists but cannot answer: the vault is
+    /// checked first, so a failure never leaves an agent gone with its
+    /// credentials still on. Nothing to do without a vault.
+    pub(super) async fn disable_owned_credentials(&self, id: &str, deleting: bool) -> Result<()> {
+        let root = self.lock()?.root.clone();
+        if !a206_broker::vault_path(&root).exists() {
+            return Ok(());
+        }
+        let pairing = self.pairing()?;
+        let disabled =
+            crate::provider::disable_owned(&root, pairing.as_ref(), id, deleting).await?;
+        if !disabled.is_empty() {
+            tracing::info!(agent = id, disabled = ?disabled, "disabled the agent's own credentials");
+        }
+        Ok(())
+    }
+
+    /// Whether saving `draft` over the agent's current file disables it.
+    /// Re-saving an agent that is already disabled does not, so credentials
+    /// the user enabled again meanwhile stay enabled.
+    pub(super) fn disables_agent(&self, draft: &a206_core::AgentDraft) -> Result<bool> {
+        if !draft.disabled {
+            return Ok(false);
+        }
+        let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
+        Ok(match crate::agents::find(&agents, &draft.id) {
+            Ok(agent) => !agent.definition.disabled,
+            Err(crate::agents::AgentError::Unknown(_)) => false,
+            // A file that cannot be read may be an enabled agent's.
+            Err(_) => true,
+        })
+    }
+
     /// Delete agent `id` if it is the version the user opened and is staffed
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between. Its conversations are marked deleted

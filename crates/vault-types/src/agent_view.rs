@@ -27,6 +27,11 @@ pub struct AgentCredential {
     /// The live leases it holds for the credential.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub leases: Vec<HeldLease>,
+    /// The agent owns it (AUTH-091). An owned credential is listed even
+    /// while it cannot be used, with `level` then `None`, so its owner
+    /// knows it holds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
 }
 
 /// A live lease as its recipient sees it: no business case or lender's
@@ -42,14 +47,15 @@ pub struct HeldLease {
     pub uses_left: Option<u32>,
 }
 
-/// The credentials `agent` may use or lend at `now`, in name order, at most
-/// [`MAX_AGENT_CREDENTIALS`]; `true` when more were left out. A credential
-/// the agent could not use now is left out: agent access off, credential
-/// disabled, entry disabled, listed only `lease` without a live lease, or a
-/// policy no agent use passes (AUTH-081).
+/// The credentials `agent` may use or lend at `now`, and those it owns, in
+/// name order, at most [`MAX_AGENT_CREDENTIALS`]; `true` when more were
+/// left out. A credential the agent could not use now is left out unless it
+/// owns it: agent access off, credential disabled, entry disabled, listed
+/// only `lease` without a live lease, or a policy no agent use passes
+/// (AUTH-081). Each credential comes with its owning agent, if any.
 pub fn agent_view<'a>(
     agent_access: bool,
-    credentials: impl IntoIterator<Item = (&'a str, &'a CredentialMeta, &'a AgentList)>,
+    credentials: impl IntoIterator<Item = (&'a str, &'a CredentialMeta, &'a AgentList, Option<&'a str>)>,
     leases: &[Lease],
     agent: &str,
     now: u64,
@@ -58,15 +64,24 @@ pub fn agent_view<'a>(
     if !agent_access {
         return (view, false);
     }
-    for (name, meta, list) in credentials {
+    for (name, meta, list, owner) in credentials {
+        let owned = owner == Some(agent);
         // The same policy check every agent use passes (AUTH-081).
         if meta.authorize(true, &AccessContext::default()).is_err() {
+            if owned {
+                view.push(unusable(name, meta));
+            }
             continue;
         }
         let level = match agent_may_use(list, agent) {
             Ok(level) => Some(level),
             // A disabled entry refuses even leased uses (AUTH-097).
-            Err(crate::Denial::AgentEntryDisabled) => continue,
+            Err(crate::Denial::AgentEntryDisabled) => {
+                if owned {
+                    view.push(unusable(name, meta));
+                }
+                continue;
+            }
             Err(_) => None,
         };
         let held: Vec<HeldLease> = leases
@@ -91,6 +106,10 @@ pub fn agent_view<'a>(
             }
             leased
         };
+        if owned && level.is_none() {
+            view.push(unusable(name, meta));
+            continue;
+        }
         if level.is_none() && destinations.is_empty() {
             continue;
         }
@@ -100,12 +119,26 @@ pub fn agent_view<'a>(
             destinations,
             level,
             leases: held,
+            owned,
         });
     }
     view.sort_by(|a, b| a.name.cmp(&b.name));
     let more = view.len() > MAX_AGENT_CREDENTIALS;
     view.truncate(MAX_AGENT_CREDENTIALS);
     (view, more)
+}
+
+/// An owned credential its owner cannot use now: shown with its
+/// destinations, so the owner can still manage it, and no level.
+fn unusable(name: &str, meta: &CredentialMeta) -> AgentCredential {
+    AgentCredential {
+        name: name.to_owned(),
+        kind: meta.kind,
+        destinations: meta.destinations.clone(),
+        level: None,
+        leases: Vec::new(),
+        owned: true,
+    }
 }
 
 /// A lease's destinations the credential is still bound to: a use anywhere
@@ -209,7 +242,7 @@ mod tests {
             lease("someone-elses", &word(), &[&a]),
             lease("entry-off", &agent, &[&a]),
         ];
-        let iter = || creds.iter().map(|(n, m, l)| (n.as_str(), m, l));
+        let iter = || creds.iter().map(|(n, m, l)| (n.as_str(), m, l, None));
         let (view, more) = agent_view(true, iter(), &leases, &agent, NOW);
         assert!(!more);
         let names: Vec<&str> = view.iter().map(|c| c.name.as_str()).collect();
@@ -245,7 +278,7 @@ mod tests {
             .collect();
         let (view, more) = agent_view(
             true,
-            names.iter().map(|n| (n.as_str(), &m, &list)),
+            names.iter().map(|n| (n.as_str(), &m, &list, None)),
             &[],
             &agent,
             NOW,
@@ -253,5 +286,60 @@ mod tests {
         assert!(more);
         assert_eq!(view.len(), MAX_AGENT_CREDENTIALS);
         assert_eq!(view[0].name, "c0000");
+    }
+
+    /// An agent sees what it owns even while it cannot use it, marked as
+    /// owned, and never another agent's credential as its own.
+    #[test]
+    fn an_owner_sees_its_credentials_even_while_it_cannot_use_them() {
+        let agent = word();
+        let other = word();
+        let a = "https://a.example".to_owned();
+        let mine = AgentList::from([(agent.clone(), entry(AgentLevel::Lend))]);
+        let mut off = meta(&[&a]);
+        off.disabled = true;
+        let mut entry_off = mine.clone();
+        entry_off.get_mut(&agent).unwrap().disabled = Some(EntryDisabler::User);
+        let creds: Vec<(String, CredentialMeta, AgentList, Option<String>)> = vec![
+            (
+                "usable".into(),
+                meta(&[&a]),
+                mine.clone(),
+                Some(agent.clone()),
+            ),
+            ("disabled".into(), off, mine.clone(), Some(agent.clone())),
+            (
+                "entry-off".into(),
+                meta(&[&a]),
+                entry_off,
+                Some(agent.clone()),
+            ),
+            (
+                "unlisted".into(),
+                meta(&[]),
+                AgentList::new(),
+                Some(agent.clone()),
+            ),
+            ("theirs".into(), meta(&[&a]), mine, Some(other.clone())),
+        ];
+        let (view, _) = agent_view(
+            true,
+            creds
+                .iter()
+                .map(|(n, m, l, o)| (n.as_str(), m, l, o.as_deref())),
+            &[],
+            &agent,
+            NOW,
+        );
+        let find = |name: &str| view.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(view.len(), 5);
+        assert!(find("usable").owned);
+        assert_eq!(find("usable").level, Some(AgentLevel::Lend));
+        for name in ["disabled", "entry-off", "unlisted"] {
+            assert!(find(name).owned, "{name}");
+            assert_eq!(find(name).level, None, "{name}");
+        }
+        assert_eq!(find("disabled").destinations, std::slice::from_ref(&a));
+        assert!(!find("theirs").owned);
     }
 }
