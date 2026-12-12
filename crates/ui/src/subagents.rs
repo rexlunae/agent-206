@@ -56,7 +56,10 @@ impl Grant {
             tools: thread.named_tools.clone(),
         }
     }
-    /// One line: what it was given, of what its parent held, and its tools.
+    /// One line: what it was given, what its parent holds now (the
+    /// parent's grant may have changed since), and the tools named for it.
+    /// A named tool is only a request: the gateway still denies one whose
+    /// capabilities the helper lacks.
     fn line(&self) -> String {
         let list = |caps: &BTreeSet<Capability>| {
             if caps.is_empty() {
@@ -72,7 +75,7 @@ impl Grant {
             None => "tools as the user set them".to_owned(),
             Some(tools) if tools.is_empty() => "no tools named".to_owned(),
             Some(tools) => format!(
-                "tools {}",
+                "tools named for it (each still needs its capabilities): {}",
                 tools
                     .iter()
                     .map(String::as_str)
@@ -80,8 +83,14 @@ impl Grant {
                     .join(", ")
             ),
         };
+        // The gateway allows a helper only what its ancestors hold now.
+        let lapsed = if self.capabilities.is_subset(&self.held) {
+            ""
+        } else {
+            " It uses only what its parent also holds."
+        };
         format!(
-            "Given {}; its parent held {}; {tools}.",
+            "Given {}; its parent holds {} now; {tools}.{lapsed}",
             list(&self.capabilities),
             list(&self.held)
         )

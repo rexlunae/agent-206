@@ -146,10 +146,17 @@ fn each_helper_shows_what_it_was_given_beside_what_its_parent_held() {
         Capability::ReadWorkspace.label(),
         Capability::WriteWorkspace.label()
     );
-    assert!(
-        html.contains(&format!(
-            "Given {given}; its parent held {held}; tools read_file."
-        )),
-        "{html}"
+    let tools = "tools named for it (each still needs its capabilities): read_file.";
+    let line = format!("Given {given}; its parent holds {held} now; {tools}");
+    assert!(html.contains(&line), "{html}");
+    assert!(!html.contains("only what its parent also holds"), "{html}");
+    // The parent's grant may shrink after the helper started: the helper
+    // keeps only what both hold, and the line says so.
+    root.grant.capabilities = [Capability::WriteWorkspace].into();
+    let html = render(vec![root.clone(), helper], root.id);
+    let held = Capability::WriteWorkspace.label();
+    let line = format!(
+        "Given {given}; its parent holds {held} now; {tools} It uses only what its parent also holds."
     );
+    assert!(html.contains(&line), "{html}");
 }
