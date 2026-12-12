@@ -25,7 +25,7 @@ structure:
 | Agents | 12 | 14 | 15 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 24 | 5 | 3 | 1 |
-| Runs | 28 | 7 | 0 | 1 |
+| Runs | 31 | 4 | 0 | 1 |
 | Authority | 16 | 14 | 9 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
@@ -201,10 +201,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-025 | Conflicts | The withheld-tools note (`tools::withheld`) names tools whose missing grant the mode ceiling excludes |
 | RUN-030, RUN-031 | Conforms | Output rules, `leak-scan`, `injection-scan` |
 | RUN-040 – RUN-043 | Conforms | |
-| RUN-050 | Partial | Subagents are delegated conversations; no agent attached |
-| RUN-051 | Partial | Models from the parent's subagent model set, not the agent's helper models |
+| RUN-050 | Conforms | In an agent's run, `helper_spawn` creates a helper (`Command::CreateHelper`) whose parent is the calling conversation and that works as the agent (`Thread::works_as`, in its prompt); whose work it is stays the ancestor that carries the agent. Helpers are conversations, never tickets |
+| RUN-051 | Conforms | An agent conversation's helper models are its definition's `helper_models`; a helper's capabilities are the parent's ∩ requested ∩ the ceiling of the agent it works as; tool permissions and budgets take the minimum along the chain |
 | RUN-052 | Conforms | Depth 3, 8 concurrent, no further delegation unless configured |
-| RUN-053 | Partial | Any profile may be borrowed; not limited to routes |
+| RUN-053 | Conforms | `helper_spawn`'s `agent` offers only the agent's routes and the gateway refuses any other (`NotRouted`); the borrowed role, personality, instructions and function shape the helper, which never acts as that agent |
 | RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`list` address only the caller's direct helpers; spawn, send and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
 | RUN-055 | Conforms | Helpers are not offered `ticket_create`, and the gateway refuses one from a helper (`TicketDesk::create`), as it refuses a helper's `trigger_add` that would open tickets |
 | RUN-056 | Conforms | `helper_spawn` gives no capabilities or tools unless named; a named tool keeps the caller's setting, any other tool is denied unless the user sets it on the subagent (`Thread::named_tools`, `tools::decide`) |

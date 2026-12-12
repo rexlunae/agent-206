@@ -2050,6 +2050,180 @@ async fn a_helper_reports_to_its_agent_and_opens_no_tickets() {
 }
 
 #[tokio::test]
+async fn a_helper_works_as_its_agent_or_an_agent_of_its_routes() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let planner = desk
+        .add_agent_as(vec![], vec![], None, 8, Function::Plan)
+        .await;
+    // A coder whose own capabilities stop short of its function's.
+    let reader = desk
+        .add_agent_as(vec![], vec![], None, 8, Function::Code)
+        .await;
+    let Reply::Agent(found) = request(&desk.gateway, Command::Agent { id: reader.clone() }).await
+    else {
+        panic!("no agent");
+    };
+    let mut draft = found.definition.clone();
+    draft.capabilities = Some([Capability::ReadWorkspace].into());
+    let saved = request(
+        &desk.gateway,
+        Command::SaveAgent {
+            draft,
+            expected_digest: Some(found.digest.clone()),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let agent = desk
+        .add_agent_with(
+            vec![planner.clone(), reader.clone()],
+            vec![],
+            Some(model.clone()),
+            vec![model.clone()],
+            8,
+            Function::Code,
+        )
+        .await;
+    // Staffed to read and write the workspace.
+    let before = desk
+        .gateway
+        .snapshot()
+        .unwrap()
+        .staffing
+        .into_iter()
+        .find(|s| s.agent == agent)
+        .unwrap();
+    let mut staffed = before.clone();
+    staffed.capabilities = [Capability::ReadWorkspace, Capability::WriteWorkspace].into();
+    let set = request(
+        &desk.gateway,
+        Command::SetStaffing {
+            staffing: staffed,
+            expected: Some(before),
+        },
+    )
+    .await;
+    assert_eq!(set, Reply::Ok);
+    let conversation = desk.conversation(&agent).await;
+    let both: BTreeSet<_> = [Capability::ReadWorkspace, Capability::WriteWorkspace].into();
+    let helper = |parent, borrow: Option<String>, model: ModelKey| {
+        request(
+            &desk.gateway,
+            Command::CreateHelper {
+                parent,
+                title: nonce(),
+                model,
+                requested: both.clone(),
+                borrow,
+            },
+        )
+    };
+
+    // As its own agent, in its function's mode, with what it asked for.
+    let Reply::Thread(own) = helper(conversation, None, model.clone()).await else {
+        panic!("helper refused");
+    };
+    assert_eq!(
+        own.works_as.as_ref().map(|a| a.id.as_str()),
+        Some(agent.as_str())
+    );
+    assert_eq!(own.parent, Some(conversation));
+    assert_eq!(own.mode, Mode::Code);
+    assert_eq!(own.grant.capabilities, both);
+    assert!(own.agent.is_none());
+    // It keeps that agent's mode.
+    let Reply::Error(switched) = request(
+        &desk.gateway,
+        Command::ConfigureThread {
+            id: own.id,
+            mode: Mode::Plan,
+            model: own.model.clone(),
+            subagent_models: BTreeSet::new(),
+        },
+    )
+    .await
+    else {
+        panic!("a helper's mode changed");
+    };
+    assert_eq!(switched.kind, ErrorKind::PermissionDenied);
+
+    // Borrowing a routed agent: its function, narrowed to its ceiling.
+    let Reply::Thread(borrowed) = helper(conversation, Some(planner.clone()), model.clone()).await
+    else {
+        panic!("borrowing refused");
+    };
+    assert_eq!(
+        borrowed.works_as.as_ref().map(|a| a.id.as_str()),
+        Some(planner.as_str())
+    );
+    assert_eq!(borrowed.mode, Mode::Plan);
+    assert!(
+        !borrowed
+            .grant
+            .capabilities
+            .contains(&Capability::WriteWorkspace),
+        "{:?}",
+        borrowed.grant.capabilities
+    );
+    assert!(borrowed.grant.capabilities.is_subset(&both));
+    // And to its own capabilities, short of its function's.
+    let Reply::Thread(reading) = helper(conversation, Some(reader.clone()), model.clone()).await
+    else {
+        panic!("borrowing refused");
+    };
+    assert_eq!(reading.mode, Mode::Code);
+    assert_eq!(
+        reading.grant.capabilities,
+        [Capability::ReadWorkspace].into()
+    );
+
+    // Not an agent of its routes, a model that is not a helper model, or
+    // a conversation of no agent: refused.
+    let Reply::Error(unrouted) =
+        helper(conversation, Some(desk.agent.clone()), model.clone()).await
+    else {
+        panic!("an unrouted agent was borrowed");
+    };
+    assert_eq!(unrouted.kind, ErrorKind::PermissionDenied);
+    let other = ModelKey {
+        provider: model.provider,
+        model: nonce(),
+    };
+    assert!(matches!(
+        helper(conversation, None, other).await,
+        Reply::Error(_)
+    ));
+    let Reply::Thread(plain) = request(
+        &desk.gateway,
+        Command::CreateThread {
+            title: nonce(),
+            mode: Mode::Code,
+        },
+    )
+    .await
+    else {
+        panic!("conversation refused");
+    };
+    let allowed = request(
+        &desk.gateway,
+        Command::SetSubagentModel {
+            id: plain.id,
+            model: model.clone(),
+            allowed: true,
+        },
+    )
+    .await;
+    assert!(!matches!(allowed, Reply::Error(_)), "{allowed:?}");
+    let Reply::Error(no_agent) = helper(plain.id, None, model).await else {
+        panic!("a helper as no agent");
+    };
+    assert_eq!(no_agent.kind, ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
 async fn an_agent_opens_a_bounded_number_of_tickets() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();

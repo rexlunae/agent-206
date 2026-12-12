@@ -452,6 +452,14 @@ until the user permits them on that conversation.
   its model must be in the caller's subagent model set (default: the caller's
   own model when permitted, or the only permitted one), and its grant is the
   caller's grant ∩ the requested capabilities ∩ its mode's ceiling.
+- In an agent's run (the conversation or an ancestor belongs to an agent),
+  `helper_spawn` creates a helper through `CreateHelper` instead: it works as
+  that agent (`Thread::works_as`, whose role, personality and instructions
+  its prompt carries) or, with `agent`, as one of the agent's routes. Its mode
+  is that agent's function, its model one of the conversation's helper models
+  (the agent's `helper_models`), and its grant the caller's ∩ requested ∩ that
+  agent's ceiling. It never acts as a borrowed agent: credentials, tickets and
+  triggers stay the carrying agent's. `mode` and `profile` are not offered.
 - It starts with the caller's tool permissions except the subagent tools, and
   no subagent models, so it cannot delegate further unless the user configures
   that. Decisions still take the minimum along the delegation chain, so a later

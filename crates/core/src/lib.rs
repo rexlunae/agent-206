@@ -988,6 +988,12 @@ pub struct Thread {
     /// agent's staffing on the conversation's project, never from this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Box<agents::ThreadAgent>>,
+    /// For a helper of an agent's run, the agent definition it works as
+    /// (RUN-050, RUN-053): its own agent's, or one it borrowed from its
+    /// agent's routes. Only its prompt and ceiling come from it; whose work
+    /// it is stays the ancestor that carries the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub works_as: Option<Box<agents::ThreadAgent>>,
 }
 /// One step of a conversation's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1072,6 +1078,7 @@ impl Thread {
             team: None,
             named_tools: None,
             agent: None,
+            works_as: None,
         }
     }
 }
@@ -1740,6 +1747,19 @@ pub enum Command {
         requested: BTreeSet<Capability>,
         profile: String,
     },
+    /// Start a helper of `parent`, a conversation an agent's run is part
+    /// of (RUN-050): it works as that agent or, with `borrow`, as an agent
+    /// in that agent's routes (RUN-053). Its mode is the function of the
+    /// agent it works as; its model must be one of `parent`'s helper models
+    /// and its capabilities are `parent`'s ∩ `requested` ∩ that agent's
+    /// ceiling (RUN-051).
+    CreateHelper {
+        parent: Id,
+        title: String,
+        model: ModelKey,
+        requested: BTreeSet<Capability>,
+        borrow: Option<String>,
+    },
     /// Start `team` on `parent`: a subagent from the team's coordinator
     /// profile, checked as `CreateProfileSubagent` checks it, that may start
     /// its own subagents only from the team's member profiles.
@@ -2147,6 +2167,7 @@ impl Command {
             Self::CreateProject { .. } => "create_project",
             Self::CreateSubagent { .. } => "create_subagent",
             Self::CreateProfileSubagent { .. } => "create_profile_subagent",
+            Self::CreateHelper { .. } => "create_helper",
             Self::StartTeam { .. } => "start_team",
             Self::Events { .. } => "events",
             Self::Download { .. } => "download",
