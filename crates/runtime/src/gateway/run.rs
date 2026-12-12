@@ -240,6 +240,11 @@ fn effective_budget(store: &Store, id: Id) -> Result<ToolBudget> {
 pub(crate) fn current_capabilities(store: &Store, id: Id) -> Option<BTreeSet<Capability>> {
     view(store, id).ok().map(|view| view.scope.capabilities)
 }
+/// Whose work a brokered use from conversation `id` is for, as its runs'
+/// tool scope names it: the agent that carries it, if any (AUTH-082).
+pub(crate) fn use_for(store: &Store, id: Id) -> Result<Option<a206_broker::UseFor>> {
+    Ok(view(store, id)?.scope.use_for())
+}
 fn view(store: &Store, id: Id) -> Result<View> {
     let mut lineage = lineage(store, id)?.into_iter().cloned();
     let thread = lineage

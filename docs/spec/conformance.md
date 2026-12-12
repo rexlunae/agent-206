@@ -276,7 +276,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-017 | Conforms | Streams replies, thoughts and tool calls; approvals become permission requests bound to the call's digest; images and text resources accepted; agents' questions are answered in the app |
 | INT-020 – INT-023 | Conforms | |
 | INT-030 | Conforms | |
-| INT-031 | Partial | Remote servers are `[mcp_servers.http]` entries (URL and an optional vault credential sent by the broker as a bearer token for the URL's exact origin, broker v31 `McpStream`), started and called like stdio servers with network authority only; added through settings files, not yet through the Extensions page; the server's standing event stream is not opened, so server-initiated messages are not received |
+| INT-031 | Partial | Remote servers are `[mcp_servers.http]` entries (URL and an optional vault credential sent by the broker as a bearer token for the URL's exact origin, broker v31 `McpStream`), started and called like stdio servers with network authority only, an agent's call needing the vault's leave to use the credential (`AgentUse`); added through settings files, not yet through the Extensions page; the server's standing event stream is not opened, so server-initiated messages are not received |
 | INT-032 | Conforms | |
 | INT-040 – INT-042 | Conforms | An agent's `skills` are offered in its prompt on every run, as the definition listed them when the conversation started, each only while its approval holds (AGT-020); other approved skills stay reachable through `skill_list` and `skill_info` |
 | INT-050 | Partial | No per-agent areas |

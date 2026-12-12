@@ -530,6 +530,31 @@ pub async fn mcp_exchange(
         .await
         .map_err(ProviderError::Broker)
 }
+/// Check and record an agent's use of `credential` at `destination`, which
+/// the gateway then spends through a session it already holds (AUTH-081,
+/// AUTH-082).
+#[cfg(unix)]
+pub async fn agent_use(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    credential: String,
+    destination: String,
+    on_behalf: a206_broker::UseFor,
+) -> Result<(), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::AGENT_USE_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    client
+        .call(a206_broker::Request::AgentUse {
+            credential,
+            destination,
+            on_behalf,
+        })
+        .await
+        .map_err(ProviderError::Broker)?;
+    Ok(())
+}
 /// Whether any credential's access list names `agent` (AUTH-080): checked
 /// before an agent is created with the id of a deleted one.
 #[cfg(unix)]

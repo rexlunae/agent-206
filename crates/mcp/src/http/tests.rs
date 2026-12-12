@@ -15,7 +15,15 @@ struct FakeServer {
     seen: Mutex<Vec<Exchange>>,
     /// Answer posts as event streams (else as JSON).
     streams: bool,
+    /// End the initialization stream after a resume cursor, and send the
+    /// result only to the client that resumes from it.
+    interrupts: bool,
+    /// The initialization result, held for the resume.
+    held: Mutex<Option<Value>>,
 }
+
+/// The cursor an interrupted initialization stream leaves.
+const CURSOR: &str = "init-7";
 
 impl FakeServer {
     fn new(streams: bool) -> Arc<Self> {
@@ -24,7 +32,14 @@ impl FakeServer {
             tool: uuid::Uuid::new_v4().simple().to_string(),
             seen: Mutex::default(),
             streams,
+            interrupts: false,
+            held: Mutex::default(),
         })
+    }
+    fn interrupting() -> Arc<Self> {
+        let mut server = Arc::into_inner(Self::new(true)).unwrap();
+        server.interrupts = true;
+        Arc::new(server)
     }
     fn seen(&self) -> Vec<Exchange> {
         self.seen.lock().unwrap().clone()
@@ -71,8 +86,26 @@ impl Carrier for FakeServer {
     type Error = Refused;
     fn send(&self, exchange: Exchange) -> BoxFuture<'static, Result<Answer<Refused>, Refused>> {
         self.seen.lock().unwrap().push(exchange.clone());
-        let (status, message, session) = self.answer(&exchange);
+        let resumed = exchange.method == Method::Get
+            && exchange
+                .headers
+                .iter()
+                .any(|(name, value)| name == "last-event-id" && value == CURSOR);
+        let (status, message, session) = match self.held.lock().unwrap().take() {
+            Some(message) if resumed => (200, Some(message), None),
+            _ => self.answer(&exchange),
+        };
+        let initialize = exchange.body.as_deref().is_some_and(|body| {
+            serde_json::from_slice::<Value>(body).unwrap()["method"] == "initialize"
+        });
         let (content_type, body) = match message {
+            Some(message) if self.interrupts && initialize => {
+                *self.held.lock().unwrap() = Some(message);
+                (
+                    Some(EVENT_STREAM.to_owned()),
+                    format!("id: {CURSOR}\nretry: 1\ndata:\n\n").into_bytes(),
+                )
+            }
             None => (None, vec![]),
             Some(message) if self.streams => (
                 Some(EVENT_STREAM.to_owned()),
@@ -158,6 +191,53 @@ async fn sessions_work_over_json_answers() {
 }
 
 #[tokio::test]
+async fn an_initialization_the_server_interrupts_is_resumed_from_its_cursor() {
+    let server = FakeServer::interrupting();
+    let session = connect(server.clone(), &url(), crate::Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(session.server(), Some("fake 1"));
+    let seen = server.seen();
+    assert_eq!(seen[1].method, Method::Get, "{seen:?}");
+    assert_eq!(seen[1].session.as_deref(), Some(server.session.as_str()));
+    session.stop();
+}
+
+#[tokio::test]
+async fn a_start_that_times_out_ends_its_open_exchanges() {
+    /// Never answers; each open exchange holds a count on `open`.
+    struct Silent {
+        open: Arc<()>,
+    }
+    impl Carrier for Silent {
+        type Error = Refused;
+        fn send(&self, _: Exchange) -> BoxFuture<'static, Result<Answer<Refused>, Refused>> {
+            let open = self.open.clone();
+            Box::pin(async move {
+                let _open = open;
+                std::future::pending().await
+            })
+        }
+    }
+    let open = Arc::new(());
+    let limits = crate::Limits {
+        connect_timeout: Duration::from_millis(50),
+        ..crate::Limits::default()
+    };
+    let failed = connect(Arc::new(Silent { open: open.clone() }), &url(), limits).await;
+    assert!(matches!(failed, Err(crate::McpError::Timeout(_))));
+    // The carrier is still held by the transport's worker; its exchange is not.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&open) > 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "an exchange outlived the failed start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_refused_credential_fails_the_start_with_its_status() {
     struct Unauthorized;
     impl Carrier for Unauthorized {
@@ -195,7 +275,7 @@ async fn a_carrier_failure_reaches_the_caller_typed() {
             Box::pin(async { Err(Refused) })
         }
     }
-    let client = HttpClient::new(Arc::new(Broken));
+    let client = HttpClient::new(Arc::new(Broken), CancellationToken::new());
     let message: ClientJsonRpcMessage =
         serde_json::from_value(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .unwrap();

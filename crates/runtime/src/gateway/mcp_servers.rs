@@ -681,6 +681,7 @@ impl McpClient {
         let mut changes = self.servers.changes.subscribe();
         let config = self.authorize(thread, server, tool, approval)?;
         let session = self.session(server)?.ok_or(McpError::NotConnected)?;
+        self.agent_may_spend(thread, &config).await?;
         let timeout = config.timeout_seconds.map(Duration::from_secs);
         let revoked = async {
             while changes.changed().await.is_ok() {
@@ -722,6 +723,38 @@ impl McpClient {
             }
             result => Ok(result?),
         }
+    }
+
+    /// An agent's call to a remote server spends the server's credential, so
+    /// the vault must let that agent use it, as it would a credential the
+    /// agent spent itself (AUTH-081, AUTH-082). The session holds the
+    /// credential's use; the broker checks and records each agent's call.
+    async fn agent_may_spend(&self, thread: Id, config: &McpServerConfig) -> Result<()> {
+        let Some((url, credential)) = config
+            .http
+            .as_ref()
+            .and_then(|http| Some((&http.url, http.credential.clone()?)))
+        else {
+            return Ok(());
+        };
+        let (on_behalf, root) = {
+            let store = self.lock()?;
+            (super::run::use_for(&store, thread)?, store.root.clone())
+        };
+        let Some(on_behalf) = on_behalf else {
+            return Ok(());
+        };
+        let destination = url::Url::parse(url)
+            .map_err(|_| McpError::RemoteUrl)?
+            .origin()
+            .ascii_serialization();
+        let pairing = self
+            .pairing
+            .lock()
+            .map_err(poisoned("pairing"))?
+            .as_ref()
+            .map(|paired| paired.pairing.clone());
+        remote::agent_use(&root, pairing, credential, destination, on_behalf).await
     }
 
     /// The server's live session. A session that ended is dropped here too,
