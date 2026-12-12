@@ -290,6 +290,13 @@ fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
     Ok(())
 }
 
+fn owner_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::OWNER_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
 fn vault_error(error: VaultError) -> BrokerError {
     use InvalidRequest as I;
     if matches!(
@@ -308,6 +315,8 @@ fn vault_error(error: VaultError) -> BrokerError {
         VaultError::Lease(refusal) => BrokerError::Lease(refusal),
         VaultError::InvalidName => BrokerError::Invalid(I::Name),
         VaultError::KindMismatch => BrokerError::Invalid(I::KindMismatch),
+        VaultError::TooManyOwned => BrokerError::Invalid(I::TooManyOwned),
+        VaultError::AgentListFull => BrokerError::Invalid(I::AgentList),
         VaultError::TotpEnrolled => BrokerError::Invalid(I::TotpEnrolled),
         VaultError::TotpNotEnrolled => BrokerError::Invalid(I::TotpNotEnrolled),
         VaultError::EnrollmentExpired => BrokerError::Invalid(I::EnrollmentExpired),
@@ -554,6 +563,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
+            | Request::DisableOwned { .. }
             | Request::AgentNamed { .. },
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
@@ -576,6 +586,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
+            | Request::DisableOwned { .. }
             | Request::AgentNamed { .. },
         ) => {
             return Err(BrokerError::Forbidden);
@@ -1148,6 +1159,53 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 "deleted agent taken off access lists"
             );
             ok()
+        }
+        Request::Owners => {
+            owner_version(session)?;
+            let vault = shared.vault();
+            let mut owners = std::collections::BTreeMap::new();
+            for (name, _) in vault.credentials().map_err(vault_error)? {
+                if let Some(owner) = vault.credential_owner(&name).map_err(vault_error)? {
+                    owners.insert(name, owner);
+                }
+            }
+            Ok(Outcome::Reply(Reply::Owners(owners)))
+        }
+        Request::SetOwner { name, owner } => {
+            owner_version(session)?;
+            if owner
+                .as_deref()
+                .is_some_and(|o| !a206_vault::valid_agent_id(o))
+            {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            // Ownership widens or moves access, so it needs step-up.
+            let mut vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            vault
+                .set_credential_owner(&name, owner.as_deref())
+                .map_err(vault_error)?;
+            tracing::info!(
+                credential = name.as_str(),
+                owner = owner.as_deref().unwrap_or("user"),
+                "credential owner set"
+            );
+            ok()
+        }
+        Request::DisableOwned { agent, to_user } => {
+            owner_version(session)?;
+            if !a206_vault::valid_agent_id(&agent) {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            let disabled = vault.disable_owned(&agent, to_user).map_err(vault_error)?;
+            tracing::info!(
+                agent = agent.as_str(),
+                disabled = ?disabled,
+                to_user,
+                "an agent's own credentials were disabled with it"
+            );
+            Ok(Outcome::Reply(Reply::DisabledOwned(disabled)))
         }
         Request::Reveal { name } => {
             let vault = shared.vault();

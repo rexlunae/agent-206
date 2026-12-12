@@ -18,8 +18,8 @@ pub use policy::{
     AccessContext, AccessPolicy, AgentCredential, AgentEntry, AgentLevel, AgentList,
     CredentialKind, CredentialMeta, Denial, EntryDisabler, HeldLease, KEEP_ENDED_SECS, Lease,
     LeaseEnd, LeaseRefusal, LeaseState, LeaseTerms, MAX_AGENT_CREDENTIALS, MAX_BUSINESS_CASE,
-    MAX_DISABLE_REASON, MAX_LEASE_SECS, MAX_LEASES, SwitchOutcome, Switched, agent_may_use,
-    end_where, switch_entry, valid_agent_id, valid_agent_list, valid_reason,
+    MAX_DISABLE_REASON, MAX_LEASE_SECS, MAX_LEASES, MAX_OWNED_CREDENTIALS, SwitchOutcome, Switched,
+    agent_may_use, end_where, switch_entry, valid_agent_id, valid_agent_list, valid_reason,
 };
 pub use ssh::{SshKeyError, SshUse, UserAuthDefect, generate_ssh_key, prepare_ssh_key};
 pub use totp::{PendingTotp, TotpOutcome, unix_now};
@@ -67,6 +67,10 @@ pub enum Error {
     SshKey(#[from] SshKeyError),
     #[error("credential value does not match its kind")]
     KindMismatch,
+    #[error("the agent already owns the most credentials an agent may own")]
+    TooManyOwned,
+    #[error("the credential's access list already names the most agents it may")]
+    AgentListFull,
     #[error("two-factor authentication is already enrolled")]
     TotpEnrolled,
     #[error("two-factor authentication is not enrolled")]

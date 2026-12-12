@@ -3267,13 +3267,25 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         matches!(stale, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
         "{stale:?}"
     );
-    // Deleting leaves the vault alone, so it cannot strip an agent that a
-    // concurrent edit or staffing keeps.
+    // Deleting first disables, in the vault, the credentials the agent
+    // owns (AUTH-095): while the vault exists but its broker cannot answer,
+    // the agent is not deleted.
     let vault = a206_broker::vault_path(rig._state.path());
     std::fs::create_dir_all(vault.parent().unwrap()).unwrap();
     std::fs::write(&vault, b"{}").unwrap();
+    let refused = delete(updated.digest.clone()).await;
+    assert!(
+        matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::Unavailable),
+        "{refused:?}"
+    );
+    assert_eq!(list().await.agents.len(), 1);
+    // Without a vault there is nothing it could own. Access lists are
+    // never touched by a delete, so it cannot strip an agent that a
+    // concurrent edit or staffing keeps.
+    std::fs::remove_file(&vault).unwrap();
     assert_eq!(delete(updated.digest).await, Reply::Ok);
     assert!(list().await.agents.is_empty());
+    std::fs::write(&vault, b"{}").unwrap();
     // Creating an agent with the deleted one's id first asks the vault
     // whether any list still names it; while the broker cannot answer, the
     // create waits.

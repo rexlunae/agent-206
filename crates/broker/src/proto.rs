@@ -34,12 +34,13 @@ use zeroize::Zeroizing;
 /// a lease's ID ([`Request::Lend`]'s `id`) and withdraw a lend it never
 /// heard the answer to ([`Request::WithdrawLease`]); 29 adds
 /// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`];
-/// 31 adds [`Request::McpStream`].
+/// 31 adds [`Request::McpStream`]; 32 adds credential owners
+/// ([`Request::Owners`], [`Request::SetOwner`], [`Request::DisableOwned`]).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 31;
+pub const BROKER_VERSION: u16 = 32;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -98,6 +99,8 @@ pub const SWITCH_ENTRIES_VERSION: u16 = 30;
 /// First version that carries MCP's Streamable HTTP transport
 /// ([`Request::McpStream`], INT-031).
 pub const MCP_VERSION: u16 = 31;
+/// First version with credential owners (AUTH-091, AUTH-095).
+pub const OWNER_VERSION: u16 = 32;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -641,6 +644,24 @@ pub enum Request {
     ForgetAgent {
         agent: String,
     },
+    /// User role, version 32: which agent owns each agent-owned credential
+    /// (AUTH-091). Answered `Owners`; a credential not named is the user's.
+    Owners,
+    /// User role, version 32, after step-up: give credential `name` to agent
+    /// `owner`, or back to the user (`None`). The agent's entry on its
+    /// access list becomes an enabled `lend` (AUTH-093). Answered `Ok`.
+    SetOwner {
+        name: String,
+        owner: Option<String>,
+    },
+    /// Gateway role, version 32: disable every credential `agent` owns,
+    /// because the agent is being disabled, or deleted (`to_user`), when they
+    /// also pass to the user (AUTH-095). Answered `DisabledOwned` with the
+    /// credentials it owned.
+    DisableOwned {
+        agent: String,
+        to_user: bool,
+    },
     /// Gateway role, version 26: whether any credential's access list names
     /// `agent`, asked before an agent is created with a deleted agent's id.
     /// Answered `AgentNamed`.
@@ -749,6 +770,9 @@ impl std::fmt::Debug for Request {
             Self::Leases => "Leases",
             Self::DecideLease { .. } => "DecideLease",
             Self::ForgetAgent { .. } => "ForgetAgent",
+            Self::Owners => "Owners",
+            Self::SetOwner { .. } => "SetOwner",
+            Self::DisableOwned { .. } => "DisableOwned",
             Self::AgentUse { .. } => "AgentUse",
             Self::AgentNamed { .. } => "AgentNamed",
             Self::PairGateway => "PairGateway",
@@ -856,6 +880,8 @@ pub enum InvalidRequest {
     Name,
     #[error("credential value does not match its kind")]
     KindMismatch,
+    #[error("an agent owns at most 32 credentials")]
+    TooManyOwned,
     #[error(
         "destinations must be HTTPS (or loopback HTTP) URLs, ircs:// servers or ssh://host[:port] servers, without embedded credentials"
     )]
@@ -1006,6 +1032,10 @@ pub enum Reply {
     },
     /// Whether any access list names the agent asked about, since version 26.
     AgentNamed(bool),
+    /// Agent-owned credentials by name, with their owner, since version 32.
+    Owners(std::collections::BTreeMap<String, String>),
+    /// The credentials `DisableOwned` disabled, since version 32.
+    DisabledOwned(Vec<String>),
     Provider {
         status: u16,
         #[serde(with = "serde_bytes")]

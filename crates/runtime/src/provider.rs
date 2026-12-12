@@ -586,6 +586,43 @@ pub async fn agent_named(
 ) -> Result<bool, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// Disable every credential `agent` owns, because it is being disabled, or
+/// deleted (`to_user`), when they also pass to the user (AUTH-095). A broker
+/// too old to know owners is refused: restarting it serves the new version.
+#[cfg(unix)]
+pub async fn disable_owned(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: &str,
+    to_user: bool,
+) -> Result<Vec<String>, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    // An older broker cannot say whether the vault holds owners (a newer
+    // one may have written them), so the agent is not changed through it.
+    if client.version() < a206_broker::OWNER_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::DisableOwned {
+            agent: agent.to_owned(),
+            to_user,
+        })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::DisabledOwned(names) => Ok(names),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn disable_owned(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: &str,
+    _: bool,
+) -> Result<Vec<String>, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// End every lease lent for `ticket` (AUTH-085): called once the ticket
 /// closes, so what was lent for it goes back to its lender.
 #[cfg(unix)]

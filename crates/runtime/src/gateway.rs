@@ -3753,6 +3753,12 @@ impl Gateway {
                     None => self.check_reused_agent_id(&draft.id).await?,
                     Some(_) => None,
                 };
+                if self.disables_agent(&draft)? {
+                    // A save refused for its own reasons must not leave the
+                    // credentials disabled: check it first.
+                    self.check_save(&draft, expected_digest.as_deref())?;
+                    self.disable_owned_credentials(&draft.id, false).await?;
+                }
                 self.save_agent(draft, expected_digest, checked)?;
                 self.tickets_changed();
                 Ok(Reply::Ok)
@@ -3761,6 +3767,10 @@ impl Gateway {
                 id,
                 expected_digest,
             } => {
+                // A delete refused for its own reasons must not leave the
+                // credentials disabled and the user's: check it first.
+                self.check_delete(&id, &expected_digest)?;
+                self.disable_owned_credentials(&id, true).await?;
                 self.delete_agent(id, expected_digest)?;
                 self.tickets_changed();
                 Ok(Reply::Ok)
