@@ -55,7 +55,9 @@ pub enum AgentError {
     Avatar,
     #[error("`capabilities` names {0:?}, which the agent's function never allows")]
     AboveCeiling(Capability),
-    #[error("`everywhere` names {0:?}, which acts on one project: grant it on the agent's staffing there")]
+    #[error(
+        "`everywhere` names {0:?}, which acts on one project: grant it on the agent's staffing there"
+    )]
     TowardProject(Capability),
     #[error("`everywhere` names {0:?}, which the agent's `capabilities` do not allow")]
     AboveOwn(Capability),

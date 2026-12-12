@@ -346,7 +346,10 @@ mod tests {
             networked.holds(&project),
             [Capability::ReadWorkspace, Capability::Network].into()
         );
-        assert_eq!(networked.holds(&BTreeSet::new()), [Capability::Network].into());
+        assert_eq!(
+            networked.holds(&BTreeSet::new()),
+            [Capability::Network].into()
+        );
         // Its own capabilities and its function's ceiling bound both.
         let narrowed = agent(
             Some([Capability::Network].into()),

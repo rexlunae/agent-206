@@ -141,7 +141,11 @@ fn an_agent_file_refuses_what_it_cannot_use() {
         .unwrap_err(),
         AgentError::AboveOwn(Capability::Network)
     ));
-    let granted = parse(source("me", &format!("{research}everywhere = [\"network\"]"))).unwrap();
+    let granted = parse(source(
+        "me",
+        &format!("{research}everywhere = [\"network\"]"),
+    ))
+    .unwrap();
     assert_eq!(granted.definition.everywhere, [Capability::Network].into());
     assert!(matches!(refused("routes = [\"me\"]"), AgentError::Itself));
     assert!(matches!(

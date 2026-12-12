@@ -902,11 +902,7 @@ mod tests {
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(
             ids,
-            [
-                "code".to_owned(),
-                "code-2".to_owned(),
-                "plan".to_owned()
-            ]
+            ["code".to_owned(), "code-2".to_owned(), "plan".to_owned()]
         );
         let names: Vec<_> = plan.agents.iter().map(|a| a.draft.name.as_str()).collect();
         assert_eq!(names, ["Code", "Code 2", "Plan"]);
@@ -1010,7 +1006,14 @@ mod tests {
         let staffed: Vec<_> = plan
             .staffing
             .iter()
-            .map(|s| (s.agent.as_str(), s.project, s.capabilities.clone(), s.default))
+            .map(|s| {
+                (
+                    s.agent.as_str(),
+                    s.project,
+                    s.capabilities.clone(),
+                    s.default,
+                )
+            })
             .collect();
         let read: BTreeSet<_> = [Capability::ReadWorkspace].into();
         assert_eq!(

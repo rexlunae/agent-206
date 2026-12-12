@@ -94,7 +94,11 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     let refused = request(
         &gateway,
         Command::SetStaffing {
-            staffing: staffing(&agent, first, &[Capability::ReadWorkspace, Capability::Download]),
+            staffing: staffing(
+                &agent,
+                first,
+                &[Capability::ReadWorkspace, Capability::Download],
+            ),
             expected: None,
         },
     )
@@ -107,10 +111,7 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
 
     // Reading the first project comes from its staffing; the network from
     // the agent, on both projects alike.
-    for (project, granted) in [
-        (first, &[Capability::ReadWorkspace][..]),
-        (second, &[][..]),
-    ] {
+    for (project, granted) in [(first, &[Capability::ReadWorkspace][..]), (second, &[][..])] {
         assert_eq!(
             request(
                 &gateway,
@@ -165,7 +166,10 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
         .await,
         Reply::Ok
     );
-    assert_eq!(grant_of(&gateway, on_first), [Capability::ReadWorkspace].into());
+    assert_eq!(
+        grant_of(&gateway, on_first),
+        [Capability::ReadWorkspace].into()
+    );
     assert!(grant_of(&gateway, on_second).is_empty());
 
     // A definition may not grant on itself what acts on one project.
@@ -182,5 +186,8 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     )
     .await;
     assert!(matches!(refused, Reply::Error(_)), "{refused:?}");
-    assert_eq!(grant_of(&gateway, on_first), [Capability::ReadWorkspace].into());
+    assert_eq!(
+        grant_of(&gateway, on_first),
+        [Capability::ReadWorkspace].into()
+    );
 }

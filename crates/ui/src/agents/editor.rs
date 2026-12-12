@@ -652,7 +652,12 @@ mod tests {
         let mut own = Some(Function::Code.ceiling());
         // Granted on the agent: only what acts beyond a project and is
         // still within its function and own set.
-        let chosen = [Capability::SpawnAgent, Capability::Network, Capability::Execute].into();
+        let chosen = [
+            Capability::SpawnAgent,
+            Capability::Network,
+            Capability::Execute,
+        ]
+        .into();
         assert_eq!(
             everywhere_within(&chosen, Function::Code, &own),
             [Capability::SpawnAgent].into()
