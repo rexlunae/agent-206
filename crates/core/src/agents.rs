@@ -120,8 +120,8 @@ pub struct AgentDraft {
     /// What it may do on every project it is staffed on: capabilities that
     /// act beyond any one project ([`Capability::toward_project`] is false),
     /// within its ceiling. Capabilities toward a project are granted by
-    /// each project's staffing instead.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    /// each project's staffing instead. Always sent, never defaulted: a
+    /// client that does not know it cannot save an agent and so erase it.
     pub everywhere: BTreeSet<Capability>,
     /// Agents it may hand tickets to, by ID.
     pub routes: Vec<String>,
