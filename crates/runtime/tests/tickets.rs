@@ -1078,7 +1078,7 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     use a206_broker::{Client, Reply as BrokerReply, Request as BrokerRequest, Role, WireSecret};
     use a206_core::Capability;
     use a206_runtime::{
-        credential_tool::{CredentialHost, LEASES, LEND, LIST, REVOKE},
+        credential_tool::{ACCESS, CredentialHost, LEASES, LEND, LIST, REVOKE},
         tools::{ToolHost, ToolRequest, ToolScope},
     };
     use a206_vault::{
@@ -1193,7 +1193,10 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
         .into_iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(offered, [LEND, LEASES, REVOKE].map(str::to_owned).into());
+    assert_eq!(
+        offered,
+        [LEND, LEASES, REVOKE, ACCESS].map(str::to_owned).into()
+    );
     let coder = scope(&[Capability::UseSecret], Some(ticket.id));
     let offered: Vec<String> = host
         .list(&coder)
@@ -1289,6 +1292,55 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
             ..
         }
     ));
+
+    // A manager switches only its team's access (AUTH-097, AGT-095).
+    let access =
+        |enabled: bool| json!({"agent": recipient, "enabled": enabled, "reason": "ticket paused"});
+    let refused = call(&manager, ACCESS, access(false)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let Reply::Agent(writer) = send(
+        &board.gateway,
+        Command::Agent {
+            id: board.agent.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("agent unavailable");
+    };
+    let mut leading = writer.definition.clone();
+    leading.routes = vec![recipient.clone()];
+    let saved = send(
+        &board.gateway,
+        Command::SaveAgent {
+            draft: leading,
+            expected_digest: Some(writer.digest.clone()),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    let refused = call(&coder, ACCESS, access(false)).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let mut own = access(false);
+    own["agent"] = json!(board.agent);
+    let refused = call(&manager, ACCESS, own).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::PermissionDenied);
+    let off = call(&manager, ACCESS, access(false)).await.unwrap();
+    assert_eq!(off["changed"], json!([name]));
+    let list = async |user: &mut Client| -> AgentList {
+        let BrokerReply::AgentList { agents, .. } = user
+            .call(BrokerRequest::AgentList { name: name.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("no access list");
+        };
+        agents
+    };
+    assert!(list(&mut user).await[&recipient].disabled.is_some());
+    let on = call(&manager, ACCESS, access(true)).await.unwrap();
+    assert_eq!(on["changed"], json!([name]));
+    assert!(list(&mut user).await[&recipient].disabled.is_none());
 
     // Closing the ticket ends what was lent for it, and nothing more is.
     let again = call(&manager, LEND, lend(&recipient)).await.unwrap();

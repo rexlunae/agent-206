@@ -535,6 +535,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
             | Request::AgentCredentials { .. }
+            | Request::SwitchAgentEntries { .. }
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
@@ -555,6 +556,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
             | Request::AgentCredentials { .. }
+            | Request::SwitchAgentEntries { .. }
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
@@ -967,6 +969,50 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             Ok(Outcome::Reply(Reply::AgentCredentials {
                 credentials,
                 more,
+            }))
+        }
+        Request::SwitchAgentEntries {
+            agent,
+            credential,
+            manager,
+            enabled,
+            reason,
+        } => {
+            if session.version < crate::proto::SWITCH_ENTRIES_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            if !a206_vault::valid_agent_id(&agent)
+                || !a206_vault::valid_agent_id(&manager)
+                || !a206_vault::valid_reason(&reason)
+            {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            let (outcome, ended) = vault
+                .switch_agent_entries(
+                    &agent,
+                    credential.as_deref(),
+                    &manager,
+                    enabled,
+                    &reason,
+                    unix_now(),
+                )
+                .map_err(vault_error)?;
+            tracing::info!(
+                agent = agent.as_str(),
+                manager = manager.as_str(),
+                enabled,
+                reason = reason.as_str(),
+                changed = ?outcome.changed,
+                kept_by_user = ?outcome.kept_by_user,
+                "manager switched agent credential access"
+            );
+            for lease in &ended {
+                record_lease("ended", lease);
+            }
+            Ok(Outcome::Reply(Reply::EntriesSwitched {
+                outcome,
+                ended: u32::try_from(ended.len()).unwrap_or(u32::MAX),
             }))
         }
         Request::EndTicketLeases { ticket } => {

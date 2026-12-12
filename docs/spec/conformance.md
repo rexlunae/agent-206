@@ -22,11 +22,11 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 12 | 14 | 15 | 2 |
+| Agents | 12 | 15 | 14 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 24 | 5 | 3 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
-| Authority | 16 | 15 | 8 | 0 |
+| Authority | 17 | 15 | 7 | 0 |
 | Gateways, clients | 11 | 3 | 4 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 31 | 6 | 4 | 0 |
@@ -111,7 +111,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-083 | Missing | |
 | AGT-090 | Partial | A team's coordinator is shown with its members |
 | AGT-091 | Conforms | No agent tool creates profiles or teams |
-| AGT-092 – AGT-095 | Missing | |
+| AGT-092 – AGT-094 | Missing | |
+| AGT-095 | Partial | `credential_access` switches only entries of agents the manager routes to, off or back on; it cannot add entries, raise levels or re-enable what the user disabled (AUTH-097, AUTH-098). No conversation is offered it in practice yet: ManageCredentials is only in Manage's ceiling, and Manage conversations wait for functions to replace modes (AGT-080) |
 
 ## Tickets
 
@@ -239,14 +240,14 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-087 | Conforms | A lease makes no one able to lend: lending needs the lender's own `lend` entry. Leases live in one gateway's vault |
 | AUTH-088 | Partial | The user (`vault lease revoke`) and the lender (`RevokeLease` naming it) revoke at once; uses after are refused; removing a lender's `lend`, or disabling its entry, ends its leases in the same vault write. An agent revokes the leases it gave through `credential_revoke` |
 | AUTH-089 | Partial | Leases, approvals, refusals, revocations and leased uses (with the lease's id, lender and business case) are recorded in the broker's structured log, as is each lease a ticket close, list change or agent removal ends,, not yet a vault audit log; `vault leases --credential/--agent/--ticket` lists them as TOML, leaving out those ended over 7 days ago; a spent lease ages from its last use |
-| AUTH-090 | Partial | `credential_lend`, `credential_leases` and `credential_revoke` (`crates/runtime/src/credential_tool.rs`) need ManageCredentials, ask before each call until the user sets them, and are listed only for an agent's conversation holding ManageCredentials while the user has a vault, so other conversations never see them named. Only Manage's ceiling has ManageCredentials, and conversations with Manage agents are not available until functions replace modes (AGT-080), so none is offered them in practice yet. `credential_list` needs UseSecret and is offered to any agent's conversation holding it while the user has a vault (AUTH-084). No `credential_generate`, `credential_store`, `credential_rotate`, `credential_delete` or `credential_access` |
+| AUTH-090 | Partial | `credential_lend`, `credential_leases` and `credential_revoke` (`crates/runtime/src/credential_tool.rs`) need ManageCredentials, ask before each call until the user sets them, and are listed only for an agent's conversation holding ManageCredentials while the user has a vault, so other conversations never see them named. Only Manage's ceiling has ManageCredentials, and conversations with Manage agents are not available until functions replace modes (AGT-080), so none is offered them in practice yet. `credential_list` needs UseSecret and is offered to any agent's conversation holding it while the user has a vault (AUTH-084); `credential_access` needs ManageCredentials (AUTH-097). No `credential_generate`, `credential_store`, `credential_rotate` or `credential_delete` |
 | AUTH-091 | Partial | The user has full access to every credential through the broker; credentials have no owner |
 | AUTH-092 | Partial | The broker generates Ed25519 SSH keys for the user (`vault add --kind ssh-key`, broker v16); agents cannot ask for one |
 | AUTH-099, AUTH-100 | Missing | Removed credential text is discarded, not held for storing |
 | AUTH-093 – AUTH-095 | Missing | |
 | AUTH-096 | Partial | A list names any number of agents (`agent206 vault agents` prints it as TOML), changed one agent at a time; no client shows lists yet |
-| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it, and a disabled entry refuses use and ends the leases it gave; managers cannot change entries yet |
-| AUTH-098 | Missing | |
+| AUTH-097 | Partial | Entries have a disabled flag recording whether the user or a manager (with its reason) set it; a disabled entry refuses use and ends the leases it gave. A manager switches its team's entries with `credential_access` (ManageCredentials): the gateway checks the agent is in the manager's `routes`, the broker (`SwitchAgentEntries`, v30) applies `a206_vault_types::switch_entry` to one credential or every list naming the agent in one vault write, ends the agent's leases of the switched credentials, and logs the manager, reason and result. Like the other managing tools, no conversation is offered it in practice until Manage conversations can start (AGT-080) |
+| AUTH-098 | Conforms | A manager's only change is `switch_entry`: an entry the user disabled stays disabled and is reported as kept by the user, levels, policies and destinations are untouched, and only the user's stepped-up `SetAgentList` adds entries. The entry records whether the user or a manager disabled it |
 
 ## Gateways and clients
 

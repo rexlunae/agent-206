@@ -33,12 +33,12 @@ use zeroize::Zeroizing;
 /// ([`Request::Lend`] and the requests after it); 28 lets the gateway choose
 /// a lease's ID ([`Request::Lend`]'s `id`) and withdraw a lend it never
 /// heard the answer to ([`Request::WithdrawLease`]); 29 adds
-/// [`Request::AgentCredentials`].
+/// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 29;
+pub const BROKER_VERSION: u16 = 30;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -91,6 +91,9 @@ pub const LEASE_ID_VERSION: u16 = 28;
 /// First version that lists what one agent may use
 /// ([`Request::AgentCredentials`], AUTH-084).
 pub const AGENT_CREDENTIALS_VERSION: u16 = 29;
+/// First version where a manager switches its agents' entries
+/// ([`Request::SwitchAgentEntries`], AUTH-097).
+pub const SWITCH_ENTRIES_VERSION: u16 = 30;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -554,6 +557,19 @@ pub enum Request {
     AgentCredentials {
         agent: String,
     },
+    /// Gateway role, version 30: `manager` disables or re-enables `agent`'s
+    /// entry on `credential`, or on every list naming it, with `reason`
+    /// (AUTH-097). Entries the user disabled stay (AUTH-098); disabling
+    /// ends the leases the agent gave of the changed credentials. The
+    /// gateway checks that `manager` manages `agent`. Answered
+    /// `EntriesSwitched`.
+    SwitchAgentEntries {
+        agent: String,
+        credential: Option<String>,
+        manager: String,
+        enabled: bool,
+        reason: String,
+    },
     /// Gateway role, version 27: every open lease for `ticket` ends, because
     /// it closed (AUTH-085). Answered `Ok`.
     EndTicketLeases {
@@ -675,6 +691,7 @@ impl std::fmt::Debug for Request {
             Self::Lend { .. } => "Lend",
             Self::AgentLeases { .. } => "AgentLeases",
             Self::AgentCredentials { .. } => "AgentCredentials",
+            Self::SwitchAgentEntries { .. } => "SwitchAgentEntries",
             Self::EndTicketLeases { .. } => "EndTicketLeases",
             Self::WithdrawLease { .. } => "WithdrawLease",
             Self::RevokeLease { .. } => "RevokeLease",
@@ -922,6 +939,12 @@ pub enum Reply {
     AgentCredentials {
         credentials: Vec<a206_vault::AgentCredential>,
         more: bool,
+    },
+    /// What a manager's switch changed, and how many leases it ended, since
+    /// version 30.
+    EntriesSwitched {
+        outcome: a206_vault::SwitchOutcome,
+        ended: u32,
     },
     /// Whether any access list names the agent asked about, since version 26.
     AgentNamed(bool),
