@@ -87,27 +87,80 @@ fn secret_map(json: &Secret) -> Result<BTreeMap<String, Secret>, Error> {
         .map_err(|_| Error::Corrupted)
 }
 
-fn meta_key(name: &str) -> String {
+pub(crate) fn meta_key(name: &str) -> String {
     format!("cred:{name}")
 }
-fn val_key(name: &str) -> String {
+pub(crate) fn val_key(name: &str) -> String {
     format!("val:{name}")
 }
 /// Where a credential's agent access list is kept: a reserved key, so no
 /// raw read or write can reach it.
-fn agents_key(name: &str) -> String {
+pub(crate) fn agents_key(name: &str) -> String {
     format!("__a206_agents:{name}")
 }
 /// Which agent owns a credential (AUTH-091): a reserved key, absent for the
 /// user's own credentials, so RustyClaw metadata keeps its shape.
-fn owner_key(name: &str) -> String {
+pub(crate) fn owner_key(name: &str) -> String {
     format!("__a206_owner:{name}")
 }
 /// A random id written when a credential is created and removed when it is
 /// deleted, so an edit made against one credential cannot land on another
 /// that later took its name.
-fn incarnation_key(name: &str) -> String {
+pub(crate) fn incarnation_key(name: &str) -> String {
     format!("__a206_since:{name}")
+}
+
+/// The vault entries holding `value` for credential `name`, each kind under
+/// its own suffixes.
+pub(crate) fn value_entries(
+    name: &str,
+    value: &CredentialValue,
+) -> Vec<(String, Zeroizing<String>)> {
+    let val = val_key(name);
+    let mut entries = Vec::new();
+    let mut add = |suffix: &str, s: &Secret| {
+        entries.push((
+            format!("{val}{suffix}"),
+            Zeroizing::new(s.expose(str::to_owned)),
+        ));
+    };
+    match value {
+        CredentialValue::Single(v) => add("", v),
+        CredentialValue::UserPass { username, password } => {
+            add("", password);
+            add(":user", username);
+        }
+        CredentialValue::SshKeyPair {
+            private_key,
+            public_key,
+        } => {
+            add("", private_key);
+            add(":pub", public_key);
+        }
+        CredentialValue::FormFields(fields) => {
+            add(":fields", &Secret::new(exposed_map(fields).to_string()));
+        }
+        CredentialValue::PaymentCard {
+            cardholder,
+            number,
+            expiry,
+            cvv,
+            extra,
+        } => {
+            let card = Card {
+                cardholder: cardholder.expose(str::to_owned),
+                number: number.expose(str::to_owned),
+                expiry: expiry.expose(str::to_owned),
+                cvv: cvv.expose(str::to_owned),
+            };
+            let json = Zeroizing::new(serde_json::to_string(&card).unwrap_or_default());
+            add(":card", &Secret::new(json.to_string()));
+            if !extra.is_empty() {
+                add(":card_extra", &Secret::new(exposed_map(extra).to_string()));
+            }
+        }
+    }
+    entries
 }
 
 impl Vault {
@@ -500,7 +553,6 @@ impl Vault {
             return Err(Error::KindMismatch);
         }
         let meta_json = serde_json::to_string(meta).map_err(|_| Error::Corrupted)?;
-        let val = val_key(name);
         let mut entries: Vec<(String, Zeroizing<String>)> =
             vec![(meta_key(name), Zeroizing::new(meta_json))];
         // A new credential gets a new incarnation; replacing one keeps it.
@@ -510,53 +562,16 @@ impl Vault {
                 Zeroizing::new(uuid::Uuid::new_v4().to_string()),
             ));
         }
-        let mut add = |suffix: &str, s: &Secret| {
-            entries.push((
-                format!("{val}{suffix}"),
-                Zeroizing::new(s.expose(str::to_owned)),
-            ));
-        };
-        match &value {
-            CredentialValue::Single(v) => add("", v),
-            CredentialValue::UserPass { username, password } => {
-                add("", password);
-                add(":user", username);
-            }
-            CredentialValue::SshKeyPair {
-                private_key,
-                public_key,
-            } => {
-                add("", private_key);
-                add(":pub", public_key);
-            }
-            CredentialValue::FormFields(fields) => {
-                add(":fields", &Secret::new(exposed_map(fields).to_string()));
-            }
-            CredentialValue::PaymentCard {
-                cardholder,
-                number,
-                expiry,
-                cvv,
-                extra,
-            } => {
-                let card = Card {
-                    cardholder: cardholder.expose(str::to_owned),
-                    number: number.expose(str::to_owned),
-                    expiry: expiry.expose(str::to_owned),
-                    cvv: cvv.expose(str::to_owned),
-                };
-                let json = Zeroizing::new(serde_json::to_string(&card).unwrap_or_default());
-                add(":card", &Secret::new(json.to_string()));
-                if !extra.is_empty() {
-                    add(":card_extra", &Secret::new(exposed_map(extra).to_string()));
-                }
-            }
-        }
+        entries.extend(value_entries(name, &value));
         let stale = self.value_keys(name)?;
+        let made = crate::owned::made_key(name);
         self.commit(|inner| {
             for key in stale {
                 crate::forget(inner, &key);
             }
+            // A value put here is no longer one the broker generated, so
+            // rotating it is refused.
+            crate::forget(inner, &made);
             for (key, value) in &entries {
                 inner.set(key, value.as_str());
             }
@@ -609,6 +624,7 @@ impl Vault {
         keys.push(agents_key(name));
         keys.push(owner_key(name));
         keys.push(incarnation_key(name));
+        keys.push(crate::owned::made_key(name));
         // So do its leases, live or ended, in the same write.
         let mut leases = self.leases()?;
         leases.retain(|l| l.terms.credential != name);
@@ -717,7 +733,7 @@ impl Vault {
         Ok(use_value(&self.load_value(name, meta.kind)?))
     }
 
-    fn value_keys(&self, name: &str) -> Result<Vec<String>, Error> {
+    pub(crate) fn value_keys(&self, name: &str) -> Result<Vec<String>, Error> {
         let val = val_key(name);
         let suffixed = format!("{val}:");
         Ok(self

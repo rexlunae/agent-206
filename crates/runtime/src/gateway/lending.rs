@@ -380,6 +380,42 @@ impl Lending {
         .await?)
     }
 
+    /// `actor` changes a credential `owner` owns, or creates one for it
+    /// (AUTH-092, AUTH-093): its own, or those of an agent its definition
+    /// routes to (its team, AGT-090). The broker checks that `owner` owns
+    /// the credential and records the change (AUTH-094). Returns a
+    /// generated or rotated SSH key's public key.
+    pub async fn change_owned(
+        &self,
+        actor: &str,
+        owner: &str,
+        change: a206_vault::OwnedChange,
+    ) -> Result<Option<String>> {
+        if actor != owner {
+            let agents = self.base.state_dir(a206_core::agents::DIRECTORY)?;
+            let id = actor.to_owned();
+            let found =
+                tokio::task::spawn_blocking(move || crate::agents::find(&agents, &id)).await?;
+            check(
+                found.is_ok_and(|found| found.definition.routes.iter().any(|r| r == owner)),
+                GatewayError::Denied(
+                    "you can change only your own credentials and those of agents you route tickets to",
+                ),
+            )?;
+        }
+        let (root, pairing) = self.broker()?;
+        Ok(crate::provider::change_owned(
+            &root,
+            pairing.as_ref(),
+            a206_broker::Request::ChangeOwned {
+                owner: owner.to_owned(),
+                actor: actor.to_owned(),
+                change,
+            },
+        )
+        .await?)
+    }
+
     /// The leases `agent` gave or received.
     pub async fn leases(&self, agent: &str) -> Result<Vec<a206_vault::Lease>> {
         let (root, pairing) = self.broker()?;
@@ -412,6 +448,70 @@ mod tests {
             })
             .await
             .body
+    }
+
+    /// An agent changes only its own credentials and its team's: anything
+    /// else is refused before the vault is asked.
+    #[tokio::test]
+    async fn an_agent_changes_only_its_own_and_its_teams_credentials() {
+        let profile = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(profile.path()).unwrap();
+        for (id, routes) in [("coder", vec![]), ("lead", vec!["coder".to_owned()])] {
+            let draft = AgentDraft {
+                id: id.to_owned(),
+                name: word(),
+                role: word(),
+                personality: None,
+                function: Function::Code,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                everywhere: Default::default(),
+                tool_permissions: Default::default(),
+                routes,
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            };
+            let saved = send(
+                &gateway,
+                Command::SaveAgent {
+                    draft,
+                    expected_digest: None,
+                },
+            )
+            .await;
+            assert_eq!(saved, Reply::Ok);
+        }
+        let lending = gateway.lending();
+        let delete = || a206_vault::OwnedChange::Delete { name: word() };
+        for (actor, owner) in [
+            ("coder", "lead"),
+            ("lead", "stranger"),
+            ("stranger", "coder"),
+        ] {
+            assert!(
+                matches!(
+                    lending.change_owned(actor, owner, delete()).await,
+                    Err(GatewayError::Denied(_))
+                ),
+                "{actor} for {owner}"
+            );
+        }
+        // Its own and its team's reach the vault, which this user lacks.
+        for (actor, owner) in [("lead", "lead"), ("lead", "coder"), ("coder", "coder")] {
+            assert!(
+                matches!(
+                    lending.change_owned(actor, owner, delete()).await,
+                    Err(GatewayError::NotFound(_))
+                ),
+                "{actor} for {owner}"
+            );
+        }
     }
 
     /// A lend in flight keeps its ticket's closure from vouching for its
