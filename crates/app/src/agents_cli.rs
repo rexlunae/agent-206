@@ -372,6 +372,9 @@ fn render_plan(plan: &MigrationPlan) -> String {
             MigrationNote::NoRoom { agent } => {
                 format!("skip agent {agent}: the gateway holds the most agents it may")
             }
+            MigrationNote::TeamIncomplete { team, agent } => format!(
+                "skip agent {agent}: another agent of team {team} is skipped, and a team moves whole"
+            ),
         });
     }
     for file in &plan.old_files {

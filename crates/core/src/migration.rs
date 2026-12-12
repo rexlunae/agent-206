@@ -107,4 +107,7 @@ pub enum MigrationNote {
     /// The gateway already holds the most agents it may, so this one is not
     /// created, and nothing of it is migrated.
     NoRoom { agent: String },
+    /// Another agent of this team is not created, so none of the team's
+    /// agents is: a team is migrated whole or not at all.
+    TeamIncomplete { team: String, agent: String },
 }
