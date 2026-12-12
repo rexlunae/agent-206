@@ -20,6 +20,15 @@ struct FakeServer {
     interrupts: bool,
     /// The initialization result, held for the resume.
     held: Mutex<Option<Value>>,
+    /// Answer `tools/list` with a JSON-RPC error.
+    fails_listing: bool,
+    /// Answer `tools/call`, and every resume, with a new cursor and no
+    /// result.
+    endless: bool,
+    /// Refuse every `GET` with 403.
+    refuses_resume: bool,
+    /// A `DELETE` was answered (not only begun).
+    deleted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The cursor an interrupted initialization stream leaves.
@@ -34,12 +43,25 @@ impl FakeServer {
             streams,
             interrupts: false,
             held: Mutex::default(),
+            fails_listing: false,
+            endless: false,
+            refuses_resume: false,
+            deleted: Arc::default(),
         })
     }
-    fn interrupting() -> Arc<Self> {
+    fn with(change: impl FnOnce(&mut Self)) -> Arc<Self> {
         let mut server = Arc::into_inner(Self::new(true)).unwrap();
-        server.interrupts = true;
+        change(&mut server);
         Arc::new(server)
+    }
+    fn interrupting() -> Arc<Self> {
+        Self::with(|server| server.interrupts = true)
+    }
+    fn gets(&self) -> usize {
+        self.seen()
+            .iter()
+            .filter(|exchange| exchange.method == Method::Get)
+            .count()
     }
     fn seen(&self) -> Vec<Exchange> {
         self.seen.lock().unwrap().clone()
@@ -65,6 +87,14 @@ impl FakeServer {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "1"},
             }),
+            "tools/list" if self.fails_listing => {
+                return (
+                    200,
+                    Some(json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32603, "message": "listing failed"}})),
+                    None,
+                );
+            }
             "tools/list" => json!({"tools": [
                 {"name": self.tool, "inputSchema": {"type": "object"}}
             ]}),
@@ -86,6 +116,43 @@ impl Carrier for FakeServer {
     type Error = Refused;
     fn send(&self, exchange: Exchange) -> BoxFuture<'static, Result<Answer<Refused>, Refused>> {
         self.seen.lock().unwrap().push(exchange.clone());
+        let answered =
+            |status, content_type: Option<&str>, body: Vec<u8>| -> BoxFuture<'static, _> {
+                let content_type = content_type.map(str::to_owned);
+                Box::pin(async move {
+                    Ok(Answer {
+                        status,
+                        content_type,
+                        session: None,
+                        body: futures_util::stream::iter([Ok(Bytes::from(body))]).boxed(),
+                    })
+                })
+            };
+        if exchange.method == Method::Delete {
+            let deleted = self.deleted.clone();
+            // Answered only after the client has had a chance to give up.
+            return Box::pin(async move {
+                tokio::task::yield_now().await;
+                deleted.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Answer {
+                    status: 200,
+                    content_type: None,
+                    session: None,
+                    body: futures_util::stream::empty().boxed(),
+                })
+            });
+        }
+        if self.refuses_resume && exchange.method == Method::Get {
+            return answered(403, None, vec![]);
+        }
+        let calls = exchange.body.as_deref().is_some_and(|body| {
+            serde_json::from_slice::<Value>(body).unwrap()["method"] == "tools/call"
+        });
+        if self.endless && (calls || exchange.method == Method::Get) {
+            let cursor = format!("c-{}", self.seen.lock().unwrap().len());
+            let body = format!("id: {cursor}\nretry: 1\ndata:\n\n").into_bytes();
+            return answered(200, Some(EVENT_STREAM), body);
+        }
         let resumed = exchange.method == Method::Get
             && exchange
                 .headers
@@ -283,4 +350,60 @@ async fn a_carrier_failure_reaches_the_caller_typed() {
         .post_message(url().into(), message, None, None, HashMap::new())
         .await;
     assert!(matches!(failed, Err(StreamableHttpError::Client(Refused))));
+}
+
+#[tokio::test]
+async fn a_start_that_fails_after_initialization_still_ends_its_session() {
+    let server = FakeServer::with(|server| server.fails_listing = true);
+    let failed = connect(server.clone(), &url(), crate::Limits::default()).await;
+    assert!(failed.is_err(), "a failed listing started a session");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !server.deleted.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the session was never ended at the server: {:?}",
+            server.seen()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_is_resumed_at_most_five_times() {
+    let server = FakeServer::with(|server| server.endless = true);
+    let session = connect(server.clone(), &url(), crate::Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(server.gets(), 0);
+    let called = tokio::time::timeout(
+        Duration::from_secs(20),
+        session.call(&server.tool, serde_json::Map::new(), None),
+    )
+    .await;
+    assert!(
+        matches!(called, Ok(Err(_))),
+        "a call that is never answered did not fail: {:?}",
+        server.seen()
+    );
+    assert_eq!(server.gets() as u32, MAX_RESUMES, "{:?}", server.seen());
+    session.stop();
+}
+
+#[tokio::test]
+async fn a_refused_resume_of_the_initialization_fails_the_start_with_its_status() {
+    let server = FakeServer::with(|server| {
+        server.interrupts = true;
+        server.refuses_resume = true;
+    });
+    let Err(error) = connect(server.clone(), &url(), crate::Limits::default()).await else {
+        panic!("a start whose resume was refused succeeded");
+    };
+    let mut chain = String::new();
+    let mut source: Option<&dyn std::error::Error> = Some(&error);
+    while let Some(error) = source {
+        chain.push_str(&error.to_string());
+        chain.push('\n');
+        source = error.source();
+    }
+    assert!(chain.contains("403"), "{chain}");
 }

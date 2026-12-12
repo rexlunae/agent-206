@@ -6,7 +6,7 @@ pub use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use http::{HeaderName, HeaderValue};
 use rmcp::{
-    model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
+    model::{ClientJsonRpcMessage, ClientRequest, ServerJsonRpcMessage},
     transport::streamable_http_client::{
         StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
     },
@@ -104,8 +104,9 @@ impl<C: Carrier> HttpClient<C> {
 
     /// The events of a response to request `id`, resumed with
     /// `Last-Event-ID` when the server ends the stream before the response
-    /// arrives. rmcp resumes ordinary calls itself, but not the
-    /// initialization handshake, so the client resumes every one.
+    /// arrives. This is the only place a response stream is resumed:
+    /// [`connect`] turns rmcp's own reconnecting off, so [`MAX_RESUMES`]
+    /// bounds every request, initialization included.
     fn resuming(
         &self,
         events: BoxStream<'static, Result<Sse, SseError>>,
@@ -148,6 +149,13 @@ impl<C: Carrier> HttpClient<C> {
                         }
                         resume.retry = event.retry.or(resume.retry);
                         resume.answered |= answers(&event, &resume.id);
+                        // rmcp sees no cursor, so it never resumes the
+                        // stream again after this one ends.
+                        let event = Sse {
+                            id: None,
+                            retry: None,
+                            ..event
+                        };
                         return Some((Ok(event), resume));
                     }
                     Some(Err(error)) => Some(error),
@@ -176,12 +184,20 @@ impl<C: Carrier> HttpClient<C> {
                     .await
                 {
                     Ok(events) => resume.events = Some(events),
+                    // A stream that ended cleanly ends with why it could
+                    // not be resumed, so the caller learns the cause.
                     Err(error) => {
-                        tracing::warn!(
-                            error = &error as &dyn std::error::Error,
-                            "an MCP response stream could not be resumed"
-                        );
-                        return ended.map(|error| (Err(error), resume));
+                        let failure = match ended {
+                            Some(ended) => {
+                                tracing::warn!(
+                                    error = &error as &dyn std::error::Error,
+                                    "an MCP response stream could not be resumed"
+                                );
+                                ended
+                            }
+                            None => SseError::Body(Box::new(error)),
+                        };
+                        return Some((Err(failure), resume));
                     }
                 }
             }
@@ -208,6 +224,9 @@ impl<C: Carrier> HttpClient<C> {
                 Ok((name.as_str().to_owned(), value.to_owned()))
             })
             .collect::<Result<_, StreamableHttpError<C::Error>>>()?;
+        // Ending a session is not stopped with the start that failed:
+        // rmcp sends it after the failure, under its own time limit.
+        let stoppable = method != Method::Delete;
         let sent = self.carrier.send(Exchange {
             method,
             url: uri.to_owned(),
@@ -215,11 +234,46 @@ impl<C: Carrier> HttpClient<C> {
             headers,
             body,
         });
+        let stopped = async {
+            if stoppable {
+                self.stop.cancelled().await
+            } else {
+                std::future::pending().await
+            }
+        };
         tokio::select! {
             answer = sent => Ok(self.bounded(answer.map_err(StreamableHttpError::Client)?)),
-            () = self.stop.cancelled() => Err(StreamableHttpError::TransportChannelClosed),
+            () = stopped => Err(StreamableHttpError::TransportChannelClosed),
         }
     }
+}
+
+/// The response to request `id` that `events` carries, or why it carries
+/// none.
+async fn response_in<E: std::error::Error + Send + Sync + 'static>(
+    mut events: BoxStream<'static, Result<Sse, SseError>>,
+    id: &serde_json::Value,
+) -> Result<ServerJsonRpcMessage, StreamableHttpError<E>> {
+    while let Some(event) = events.next().await {
+        let event = match event {
+            Ok(event) => event,
+            Err(SseError::Body(cause)) => {
+                return Err(match cause.downcast::<StreamableHttpError<E>>() {
+                    Ok(cause) => *cause,
+                    Err(cause) => StreamableHttpError::Sse(SseError::Body(cause)),
+                });
+            }
+            Err(error) => return Err(StreamableHttpError::Sse(error)),
+        };
+        if answers(&event, id) {
+            return Ok(serde_json::from_str(
+                event.data.as_deref().unwrap_or_default(),
+            )?);
+        }
+    }
+    Err(StreamableHttpError::UnexpectedServerResponse(
+        Cow::Borrowed("the server ended the response stream without a response"),
+    ))
 }
 
 /// Whether `event` carries the response to request `id`.
@@ -305,7 +359,15 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
                             .map(Arc::from)
                             .or(session_id.clone());
                         let id = serde_json::to_value(&request.id)?;
-                        self.resuming(events, uri.clone(), session, custom_headers, id)
+                        let events =
+                            self.resuming(events, uri.clone(), session, custom_headers, id.clone());
+                        if matches!(request.request, ClientRequest::InitializeRequest(_)) {
+                            // rmcp reports a failed initialization stream
+                            // without its cause; a failed post keeps it.
+                            let response = response_in::<C::Error>(events, &id).await?;
+                            return Ok(StreamableHttpPostResponse::Json(response, answer.session));
+                        }
+                        events
                     }
                     _ => events,
                 };
@@ -400,9 +462,13 @@ pub async fn connect<C: Carrier>(
     limits: crate::Limits,
 ) -> Result<crate::Session, crate::McpError> {
     use rmcp::transport::{
-        StreamableHttpClientTransport, streamable_http_client::StreamableHttpClientTransportConfig,
+        StreamableHttpClientTransport, common::client_side_sse::NeverRetry,
+        streamable_http_client::StreamableHttpClientTransportConfig,
     };
-    let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
+    let mut config = StreamableHttpClientTransportConfig::with_uri(url.to_owned());
+    // The client resumes response streams itself, a bounded number of
+    // times; rmcp's own reconnecting would resume them again, unbounded.
+    config.retry_config = Arc::new(NeverRetry::default());
     let stop = CancellationToken::new();
     // A start that fails, or is abandoned, ends its open exchanges too.
     let guard = stop.clone().drop_guard();

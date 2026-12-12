@@ -72,9 +72,11 @@ record that agent's use of it (`AgentUse`, as for messengers): the session
 spends the credential, but each agent's call needs the vault's leave
 (AUTH-081, AUTH-082). Responses to the client's messages are streamed, and a
 stream the server ends before its response, initialization included, is
-resumed with `Last-Event-ID` (at most five times); a start that fails or
-times out ends every exchange it left open; the server's standing event stream (a `GET`
-without one) is not opened, so server-initiated messages are not received.
+resumed with `Last-Event-ID` at most five times in all, after which the call
+fails; a refused resume fails the call or the start with its cause. A start
+that fails or times out ends every exchange it left open, but still ends the
+session at the server. The server's standing event stream (a `GET` without
+one) is not opened, so server-initiated messages are not received.
 Disconnecting ends the session at the server (`DELETE`).
 
 ## Isolation
