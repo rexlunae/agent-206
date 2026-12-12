@@ -16,7 +16,8 @@ reach them wherever servers can be launched: macOS and Linux.
 ## Configuration
 
 Servers are entries in `settings.toml` (`agent206 settings --apply FILE`, or the
-Extensions page in the desktop and terminal clients):
+Extensions page in the desktop and terminal clients, whose Add MCP server dialog
+offers a local program or a remote server):
 
 ```toml
 [[mcp_servers]]
@@ -199,8 +200,7 @@ The run engine's MCP host calls two gateway operations (`crates/runtime/src/gate
 
 ## Not yet implemented
 
-- Adding remote servers from the Extensions page (settings files only), and
-  credentials for stdio servers.
+- Credentials for stdio servers.
 - A remote server's standing event stream and OAuth sign-in.
 - Windows isolation.
 - Network grants that exclude the host's loopback services: not enforceable on
