@@ -27,6 +27,8 @@ struct FakeServer {
     endless: bool,
     /// Refuse every `GET` with 403.
     refuses_resume: bool,
+    /// Echo a numeric request ID as a string.
+    stringifies_ids: bool,
     /// A `DELETE` was answered (not only begun).
     deleted: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -46,6 +48,7 @@ impl FakeServer {
             fails_listing: false,
             endless: false,
             refuses_resume: false,
+            stringifies_ids: false,
             deleted: Arc::default(),
         })
     }
@@ -74,9 +77,12 @@ impl FakeServer {
             return (405, None, None);
         }
         let message: Value = serde_json::from_slice(exchange.body.as_deref().unwrap()).unwrap();
-        let Some(id) = message.get("id").cloned() else {
+        let Some(mut id) = message.get("id").cloned() else {
             return (202, None, None);
         };
+        if self.stringifies_ids && id.is_number() {
+            id = Value::String(id.to_string());
+        }
         let method = message["method"].as_str().unwrap();
         if method != "initialize" && exchange.session.as_deref() != Some(&self.session) {
             return (404, None, None);
@@ -406,4 +412,18 @@ async fn a_refused_resume_of_the_initialization_fails_the_start_with_its_status(
         source = error.source();
     }
     assert!(chain.contains("403"), "{chain}");
+}
+
+#[tokio::test]
+async fn a_server_that_echoes_numeric_ids_as_strings_is_understood() {
+    let server = FakeServer::with(|server| server.stringifies_ids = true);
+    let session = connect(server.clone(), &url(), crate::Limits::default())
+        .await
+        .unwrap();
+    assert_eq!(session.server(), Some("fake 1"));
+    assert_eq!(
+        session.tools().iter().map(|t| &t.name).collect::<Vec<_>>(),
+        [&server.tool]
+    );
+    session.stop();
 }

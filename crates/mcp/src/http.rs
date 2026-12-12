@@ -6,7 +6,7 @@ pub use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use http::{HeaderName, HeaderValue};
 use rmcp::{
-    model::{ClientJsonRpcMessage, ClientRequest, ServerJsonRpcMessage},
+    model::{ClientJsonRpcMessage, ClientRequest, RequestId, ServerJsonRpcMessage},
     transport::streamable_http_client::{
         StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
     },
@@ -113,7 +113,7 @@ impl<C: Carrier> HttpClient<C> {
         uri: Arc<str>,
         session: Option<Arc<str>>,
         headers: HashMap<HeaderName, HeaderValue>,
-        id: serde_json::Value,
+        id: RequestId,
     ) -> BoxStream<'static, Result<Sse, SseError>> {
         struct Resume<C> {
             client: HttpClient<C>,
@@ -121,7 +121,7 @@ impl<C: Carrier> HttpClient<C> {
             uri: Arc<str>,
             session: Option<Arc<str>>,
             headers: HashMap<HeaderName, HeaderValue>,
-            id: serde_json::Value,
+            id: RequestId,
             last: Option<String>,
             retry: Option<u64>,
             answered: bool,
@@ -252,7 +252,7 @@ impl<C: Carrier> HttpClient<C> {
 /// none.
 async fn response_in<E: std::error::Error + Send + Sync + 'static>(
     mut events: BoxStream<'static, Result<Sse, SseError>>,
-    id: &serde_json::Value,
+    id: &RequestId,
 ) -> Result<ServerJsonRpcMessage, StreamableHttpError<E>> {
     while let Some(event) = events.next().await {
         let event = match event {
@@ -276,15 +276,29 @@ async fn response_in<E: std::error::Error + Send + Sync + 'static>(
     ))
 }
 
-/// Whether `event` carries the response to request `id`.
-fn answers(event: &Sse, id: &serde_json::Value) -> bool {
+/// Whether `event` carries the response to request `id`. A server may
+/// echo a numeric ID as a string, which rmcp accepts too.
+fn answers(event: &Sse, id: &RequestId) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        id: Option<RequestId>,
+        result: Option<serde::de::IgnoredAny>,
+        error: Option<serde::de::IgnoredAny>,
+    }
     let Some(data) = &event.data else {
         return false;
     };
-    serde_json::from_str::<serde_json::Value>(data).is_ok_and(|message| {
-        message.get("id") == Some(id)
-            && (message.get("result").is_some() || message.get("error").is_some())
-    })
+    let Ok(reply) = serde_json::from_str::<Reply>(data) else {
+        return false;
+    };
+    let same = match (id, &reply.id) {
+        (_, None) => false,
+        (RequestId::Number(sent), Some(RequestId::String(echoed))) => {
+            echoed.parse::<i64>().ok() == Some(*sent)
+        }
+        (sent, Some(echoed)) => sent == echoed,
+    };
+    same && (reply.result.is_some() || reply.error.is_some())
 }
 
 /// An unsuccessful status, as the transport understands it.
@@ -358,7 +372,7 @@ impl<C: Carrier> StreamableHttpClient for HttpClient<C> {
                             .as_deref()
                             .map(Arc::from)
                             .or(session_id.clone());
-                        let id = serde_json::to_value(&request.id)?;
+                        let id = request.id.clone();
                         let events =
                             self.resuming(events, uri.clone(), session, custom_headers, id.clone());
                         if matches!(request.request, ClientRequest::InitializeRequest(_)) {
