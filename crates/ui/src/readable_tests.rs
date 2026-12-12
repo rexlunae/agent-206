@@ -514,6 +514,7 @@ fn narrow(
         parent.postMessage(JSON.stringify({
             window: { width: innerWidth, height: innerHeight },
             scroll: document.documentElement.scrollWidth,
+            scrollHeight: document.documentElement.scrollHeight,
             title: title && box(title), body: body && box(body), control: control && box(control),
             dialog: dialog && Object.assign(box(dialog), {
                 scrollWidth: dialog.scrollWidth,
@@ -949,6 +950,138 @@ fn pages_stay_usable_in_a_narrow_window() {
     assert!(
         failures.is_empty(),
         "pages unusable in a narrow window (pages in {}):\n{}",
+        dir.display(),
+        failures.join("\n")
+    );
+}
+
+/// Desktop-native layout & dialog-fit verification at a standard desktop window
+/// size (`1280x900`): ensures the app keeps a fixed viewport shell (no document
+/// overflow like a scrolling webpage) and that open dialogs stay inside the
+/// viewport without clipping. Set `A206_SCREENSHOT_DIR` to also write PNG
+/// screenshots of every checked desktop view for visual or vision-judge review.
+#[test]
+fn desktop_layout_and_dialog_fit_invariants() {
+    let chrome = chrome();
+    let dir = std::env::temp_dir().join(format!("a206-desktop-layout-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let screenshot_dir = std::env::var_os("A206_SCREENSHOT_DIR").map(PathBuf::from);
+    if let Some(ref out) = screenshot_dir {
+        std::fs::create_dir_all(out).unwrap();
+    }
+    let (snapshot, chat) = snapshot();
+    let chat_path = format!("/conversations/{chat}");
+    let cases: Vec<(&str, &str, Details)> = vec![
+        ("home", "/", Details::Closed),
+        ("chat", &chat_path, Details::Closed),
+        ("projects", "/projects", Details::Closed),
+        ("agents", "/agents", Details::Closed),
+        ("joshua", "/joshua", Details::Closed),
+        ("settings", "/settings", Details::Closed),
+        ("chat-details-dialog", &chat_path, Details::Dialog),
+        ("mode-prompts-dialog", "/", Details::ModePrompts),
+    ];
+    let size = (1280, 900);
+    let mut failures = Vec::new();
+    for (label, path, details) in cases {
+        let body = render(
+            path,
+            Page {
+                snapshot: snapshot.clone(),
+                theme: Theme::Dark,
+                design: Design::Helix,
+            },
+            details,
+        );
+        let name = format!("desktop-{label}");
+        let seen = narrow(&chrome, &body, &dir, &name, size);
+        if let Some(ref out) = screenshot_dir {
+            let png = out.join(format!("{name}.png"));
+            let _shot = Command::new(&chrome)
+                .args([
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--window-size=1280,900",
+                    "--virtual-time-budget=2000",
+                    "--force-prefers-reduced-motion",
+                ])
+                .arg(format!(
+                    "--user-data-dir={}",
+                    dir.join("shot-profile").display()
+                ))
+                .arg(format!("--screenshot={}", png.display()))
+                .arg(format!(
+                    "file://{}",
+                    dir.join(format!("{name}.html")).display()
+                ))
+                .output();
+        }
+        let width = seen["window"]["width"].as_f64().unwrap_or(0.0);
+        let height = seen["window"]["height"].as_f64().unwrap_or(0.0);
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{label} at 1280x900: {what}: {seen}"));
+            }
+        };
+        check(
+            seen["scroll"]
+                .as_f64()
+                .is_some_and(|scroll| scroll <= width + 0.5),
+            "desktop page overflows horizontally",
+        );
+        if details == Details::Closed {
+            check(
+                seen["scrollHeight"]
+                    .as_f64()
+                    .is_some_and(|sh| sh <= height + 2.0),
+                "desktop shell scrolls the document instead of keeping fixed panes",
+            );
+        } else if !seen["dialog"].is_null() {
+            let d = &seen["dialog"];
+            let fits = matches!(
+                (
+                    d["left"].as_f64(),
+                    d["right"].as_f64(),
+                    d["top"].as_f64(),
+                    d["bottom"].as_f64(),
+                    d["width"].as_f64(),
+                    d["height"].as_f64(),
+                    d["scrollWidth"].as_f64(),
+                    d["clientWidth"].as_f64(),
+                    d["bodyScrollWidth"].as_f64(),
+                    d["bodyClientWidth"].as_f64(),
+                ),
+                (
+                    Some(left),
+                    Some(right),
+                    Some(top),
+                    Some(bottom),
+                    Some(wide),
+                    Some(tall),
+                    Some(sw),
+                    Some(cw),
+                    Some(bsw),
+                    Some(bcw),
+                ) if left >= -0.5
+                    && right <= width + 0.5
+                    && top >= -0.5
+                    && bottom <= height + 0.5
+                    && wide >= 320.0
+                    && tall > 0.0
+                    && sw <= cw + 0.5
+                    && bsw <= bcw + 0.5
+            );
+            check(fits, "desktop dialog clips or overflows the viewport");
+        }
+    }
+    if failures.is_empty() {
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    assert!(
+        failures.is_empty(),
+        "desktop layout or dialog invariants failed (pages in {}):\n{}",
         dir.display(),
         failures.join("\n")
     );

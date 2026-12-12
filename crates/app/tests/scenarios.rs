@@ -1,0 +1,349 @@
+//! Holdout end-to-end user-journey scenarios against the real `agent206` binary
+//! and deterministic local Rust digital twins.
+//!
+//! Each scenario exercises a full user workflow across real processes (gateway,
+//! CLI, protocol socket, and external service twin) rather than in-memory mocks.
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+mod support;
+
+use a206_core::{Command as GatewayCommand, JoshuaRunState, Mode, ModelKey, Reply, Role};
+use a206_protocol::{HEADER, Request, Response, decode_payload, encode, payload_size};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::Path,
+    time::Duration,
+};
+use support::{App, TIMEOUT, capture, checked};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    process::Command,
+};
+use uuid::Uuid;
+
+async fn compile_joshua_twin(directory: &Path) -> Result<()> {
+    let executable = directory.join("joshua");
+    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    command
+        .args(["--edition=2024", "-D", "warnings", "-o"])
+        .arg(&executable)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/joshua.rs"));
+    checked(capture(command).await?).context("compile Rust Joshua digital twin")?;
+    Ok(())
+}
+
+fn available_port() -> Result<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port())
+}
+
+async fn gateway_call(root: &Path, body: GatewayCommand) -> Result<Reply> {
+    let mut stream = UnixStream::connect(root.join("gateway.sock"))
+        .await
+        .context("connect gateway socket")?;
+    let frame = encode(&Request {
+        id: Uuid::new_v4(),
+        body,
+    })?;
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+    let mut header = [0u8; HEADER];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut header))
+        .await
+        .context("gateway header timed out")??;
+    let size = payload_size(&header)?;
+    let mut payload = vec![0u8; size];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut payload))
+        .await
+        .context("gateway payload timed out")??;
+    let response: Response<Reply> = decode_payload(&payload)?;
+    match response.body {
+        Reply::Error(report) => anyhow::bail!("gateway rejected command: {}", report.message),
+        reply => Ok(reply),
+    }
+}
+
+/// Journey: dirty shell environment with ambient `JOSHUA_API_KEY` ->
+/// add local Joshua -> start -> auto-registered catalog -> load model ->
+/// select Joshua model in chat -> receive real streamed completion -> stop.
+#[tokio::test]
+async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
+    let directory = tempfile::Builder::new().prefix("a206-scen-").tempdir()?;
+    let home = directory.path().join("home");
+    let models_dir = directory.path().join("models");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&models_dir)?;
+
+    let model_stem = format!("model-{}", Uuid::new_v4().simple());
+    std::fs::write(models_dir.join(format!("{model_stem}.gguf")), b"gguf")?;
+
+    let bin_dir = directory.path().join("bin");
+    std::fs::create_dir(&bin_dir)?;
+    compile_joshua_twin(&bin_dir).await?;
+
+    let lifetime = directory.path().join("scenario-running");
+    std::fs::write(&lifetime, [])?;
+    let reply_nonce = format!("joshua-ok-{}", Uuid::new_v4().simple());
+    let ambient_key = format!("sk-ambient-{}", Uuid::new_v4().simple());
+
+    let mut path = vec![bin_dir];
+    if let Some(current) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&current));
+    }
+    let environment = BTreeMap::from([
+        (OsString::from("HOME"), home.into_os_string()),
+        (OsString::from("PATH"), std::env::join_paths(path)?),
+        (
+            OsString::from("A206_SMOKE_LIFETIME"),
+            lifetime.into_os_string(),
+        ),
+        (
+            OsString::from("A206_TWIN_REPLY"),
+            OsString::from(&reply_nonce),
+        ),
+        // Poison the gateway environment to ensure unauthenticated managed
+        // Joshua instances strip inherited JOSHUA_API_KEY instead of 401ing.
+        (
+            OsString::from("JOSHUA_API_KEY"),
+            OsString::from(&ambient_key),
+        ),
+    ]);
+
+    let mut app = App::start(directory, environment).await?;
+    let port = available_port()?;
+    let instance_name = format!("Local Joshua {}", Uuid::new_v4().simple());
+
+    app.cli(&[
+        "joshua",
+        "add",
+        &instance_name,
+        "--port",
+        &port.to_string(),
+        "--models-dir",
+        models_dir.to_str().context("models_dir utf8")?,
+    ])
+    .await?;
+
+    app.cli(&["joshua", "start", &instance_name]).await?;
+
+    let snapshot = app.snapshot().await?;
+    let inst = snapshot
+        .joshua_instances
+        .iter()
+        .find(|i| i.config.name == instance_name)
+        .context("Joshua instance missing from snapshot")?;
+    ensure!(
+        inst.run_state.is_managed_running(),
+        "expected managed running Joshua, got {:?}",
+        inst.run_state
+    );
+    let provider_id = inst
+        .provider_id
+        .context("auto-registered provider missing after start")?;
+
+    let catalog = snapshot
+        .catalogs
+        .iter()
+        .find(|c| c.provider == provider_id)
+        .context("Joshua provider catalog missing after start")?;
+    ensure!(
+        catalog.models.iter().any(|m| m.key.model == model_stem),
+        "discovered model {model_stem} missing from catalog: {:?}",
+        catalog.models
+    );
+
+    // Explicitly load the model through the management API and verify live status.
+    app.cli(&["joshua", "load", &instance_name, &model_stem])
+        .await?;
+    let loaded_snapshot = app.snapshot().await?;
+    let loaded_inst = loaded_snapshot
+        .joshua_instances
+        .iter()
+        .find(|i| i.config.id == inst.config.id)
+        .context("Joshua instance missing after load")?;
+    ensure!(
+        loaded_inst
+            .models
+            .iter()
+            .any(|m| m.id == model_stem && m.loaded),
+        "expected model {model_stem} to be loaded: {:?}",
+        loaded_inst.models
+    );
+
+    // Create a chat conversation, select the Joshua model via the gateway
+    // protocol (the same command the UI ModelSelector sends), and send a prompt.
+    let Reply::Thread(thread) = toml::from_str(&app.cli(&["new", "Joshua chat"]).await?)? else {
+        anyhow::bail!("expected new thread reply");
+    };
+    let _ = gateway_call(
+        &app.root,
+        GatewayCommand::ConfigureThread {
+            id: thread.id,
+            mode: Mode::Chat,
+            model: Some(ModelKey {
+                provider: provider_id,
+                model: model_stem.clone(),
+            }),
+            subagent_models: BTreeSet::new(),
+        },
+    )
+    .await?;
+
+    app.cli(&["chat", &thread.id.to_string(), "Ping from scenario"])
+        .await?;
+
+    let reply_arrived = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let snap = app.snapshot().await?;
+            if let Some(t) = snap.thread(thread.id)
+                && t.messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.text.contains(&reply_nonce))
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("timed out waiting for Joshua chat reply")?;
+    reply_arrived?;
+
+    app.cli(&["joshua", "unload", &instance_name, &model_stem])
+        .await?;
+    app.cli(&["joshua", "stop", &instance_name]).await?;
+    let stopped = app.snapshot().await?;
+    let stopped_inst = stopped
+        .joshua_instances
+        .iter()
+        .find(|i| i.config.id == inst.config.id)
+        .context("Joshua instance missing after stop")?;
+    ensure!(
+        matches!(stopped_inst.run_state, JoshuaRunState::Stopped),
+        "expected Stopped after stop, got {:?}",
+        stopped_inst.run_state
+    );
+
+    app.shutdown().await
+}
+
+/// Journey: a stopped Joshua instance honestly reports Stopped and refuses
+/// catalog refreshes until started, then recovers immediately on start.
+#[tokio::test]
+async fn scenario_stopped_joshua_reports_unavailable_until_started() -> Result<()> {
+    let directory = tempfile::Builder::new().prefix("a206-scen-").tempdir()?;
+    let home = directory.path().join("home");
+    let models_dir = directory.path().join("models");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&models_dir)?;
+
+    let model_stem = format!("offline-model-{}", Uuid::new_v4().simple());
+    std::fs::write(models_dir.join(format!("{model_stem}.gguf")), b"gguf")?;
+
+    let bin_dir = directory.path().join("bin");
+    std::fs::create_dir(&bin_dir)?;
+    compile_joshua_twin(&bin_dir).await?;
+
+    let lifetime = directory.path().join("scenario-running");
+    std::fs::write(&lifetime, [])?;
+
+    let mut path = vec![bin_dir];
+    if let Some(current) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&current));
+    }
+    let environment = BTreeMap::from([
+        (OsString::from("HOME"), home.into_os_string()),
+        (OsString::from("PATH"), std::env::join_paths(path)?),
+        (
+            OsString::from("A206_SMOKE_LIFETIME"),
+            lifetime.into_os_string(),
+        ),
+    ]);
+
+    let mut app = App::start(directory, environment).await?;
+    let port = available_port()?;
+    let instance_name = format!("Stopped Joshua {}", Uuid::new_v4().simple());
+
+    app.cli(&[
+        "joshua",
+        "add",
+        &instance_name,
+        "--port",
+        &port.to_string(),
+        "--models-dir",
+        models_dir.to_str().context("models_dir utf8")?,
+    ])
+    .await?;
+
+    let before = app.snapshot().await?;
+    let inst = before
+        .joshua_instances
+        .iter()
+        .find(|i| i.config.name == instance_name)
+        .context("Joshua instance missing")?;
+    ensure!(
+        matches!(inst.run_state, JoshuaRunState::Stopped),
+        "new unstarted Joshua must be Stopped"
+    );
+    let provider_id = inst.provider_id.context("provider link missing")?;
+
+    // Refreshing a stopped Joshua provider must fail honestly rather than fabricating models.
+    let failed_refresh =
+        capture(app.command(&["refresh-models", &provider_id.to_string()])).await?;
+    ensure!(
+        !failed_refresh.status.success(),
+        "refresh-models unexpectedly succeeded for a stopped Joshua server"
+    );
+
+    // Once started, refreshing immediately discovers the live model catalog.
+    app.cli(&["joshua", "start", &instance_name]).await?;
+    let Reply::Catalog(catalog) = toml::from_str(
+        &app.cli(&["refresh-models", &provider_id.to_string()])
+            .await?,
+    )?
+    else {
+        anyhow::bail!("expected catalog reply after start");
+    };
+    ensure!(
+        catalog.models.iter().any(|m| m.key.model == model_stem),
+        "catalog missing {model_stem} after Joshua start: {:?}",
+        catalog.models
+    );
+
+    app.cli(&["joshua", "stop", &instance_name]).await?;
+    app.shutdown().await
+}
+
+/// Journey: deliberate gateway stop persists across repeated client `status`
+/// polls (never auto-restarts on read-only inspection).
+#[tokio::test]
+async fn scenario_deliberate_gateway_stop_persists_across_status_polls() -> Result<()> {
+    let directory = tempfile::Builder::new().prefix("a206-scen-").tempdir()?;
+    let mut app = App::start(directory, BTreeMap::new()).await?;
+
+    let running = app.cli(&["status"]).await?;
+    ensure!(
+        !running.contains("stopped") || running.contains("running"),
+        "expected running gateway status, got:\n{running}"
+    );
+
+    app.shutdown().await?;
+
+    for poll in 0..2 {
+        let status_out = capture(app.command(&["status"])).await?;
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&status_out.stdout),
+            String::from_utf8_lossy(&status_out.stderr)
+        );
+        ensure!(
+            !app.root.join("gateway.sock").exists(),
+            "status poll {poll} silently recreated gateway.sock after deliberate stop:\n{combined}"
+        );
+    }
+    Ok(())
+}

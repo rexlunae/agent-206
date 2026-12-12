@@ -105,7 +105,7 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 
 .a206-joshua-layout { display: grid; grid-template-columns: minmax(13.5rem, 16rem) minmax(0, 1fr); gap: var(--fc-space-4); align-items: start; }
 @media (max-width: 720px) { .a206-joshua-layout { grid-template-columns: minmax(0, 1fr); } }
-.a206-joshua-item { display: flex; flex-direction: column; gap: var(--fc-space-1); inline-size: 100%; text-align: start; padding: var(--fc-space-2) var(--fc-space-3); border-radius: var(--fc-radius-md); border: 1px solid var(--fc-color-border-subtle); background: var(--fc-color-surface-default, transparent); color: inherit; cursor: pointer; }
+.a206-joshua-item { display: flex; flex-direction: column; gap: var(--fc-space-1); inline-size: 100%; text-align: start; padding: var(--fc-space-2) var(--fc-space-3); border-radius: var(--fc-radius-md); border: 1px solid var(--fc-color-border-subtle); background: var(--fc-color-bg-raised); color: inherit; cursor: pointer; }
 .a206-joshua-item:hover { border-color: var(--fc-color-border-strong, var(--fc-color-accent-bg-subtle)); }
 .a206-joshua-item--active { background: var(--fc-color-accent-bg-subtle); color: var(--fc-color-accent-text); border-color: var(--fc-color-accent-border, var(--fc-color-accent-text)); }
 .a206-joshua-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fc-space-2); padding-block: var(--fc-space-2); border-block-end: 1px solid var(--fc-color-border-subtle); }
