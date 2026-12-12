@@ -47,7 +47,7 @@ mod ticket_work;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
-pub use triggers::{AgentAction, TriggerDesk};
+pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};
 mod tickets;
 mod triggers;
 mod watchers;
@@ -569,6 +569,10 @@ pub struct Gateway {
     reserved: delegation::Reserved,
     /// Wakes the scheduler when a job is added or changed.
     jobs_changed: Arc<tokio::sync::Notify>,
+    /// While more clock triggers were due than one pass fires: the time
+    /// before which no further pass fires any, and when the spread's first
+    /// pass looked (TRG-013); zeros when none waits.
+    triggers_spread: Arc<Mutex<(u64, u64)>>,
     /// The send-message firing that has claimed each conversation, with the
     /// chain its run carries into the ticket changes it makes (TRG-041).
     run_chains: Arc<Mutex<std::collections::HashMap<Id, triggers::RunClaim>>>,
@@ -834,6 +838,7 @@ impl Gateway {
             delegation: Default::default(),
             reserved: Arc::default(),
             jobs_changed: Arc::default(),
+            triggers_spread: Arc::default(),
             run_chains: Arc::default(),
             tickets_changed: Arc::default(),
             ticket_runs: Arc::default(),
@@ -1325,6 +1330,46 @@ impl Gateway {
         Ok(Reply::Ok)
     }
 
+    async fn abort_failed_joshua_start(
+        &self,
+        id: Id,
+        generation: u64,
+        auto_register_provider: bool,
+        err: &crate::joshua::JoshuaError,
+    ) -> Result<()> {
+        let superseded = {
+            let mut manager = self.joshua.lock().await;
+            let current = manager.current_generation(id);
+            if current.is_some_and(|gen_id| gen_id != generation) {
+                true
+            } else {
+                if let Err(stop_err) = manager.stop_instance_if_generation(id, generation).await {
+                    crate::error::handle("stop_failed_joshua_start", &stop_err);
+                }
+                false
+            }
+        };
+        if superseded {
+            return Ok(());
+        }
+        if !auto_register_provider {
+            self.clear_joshua_instance_provider(id)?;
+        }
+        let mut store = self.lock()?;
+        if let Some(instance) = store
+            .state
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == id)
+        {
+            instance.run_state = JoshuaRunState::Error {
+                message: err.to_string(),
+            };
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+        }
+        Ok(())
+    }
+
     async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
         let (config, root) = {
             let store = self.lock()?;
@@ -1335,7 +1380,9 @@ impl Gateway {
             (instance.config.clone(), store.root.clone())
         };
 
-        let pid = {
+        let auth = self.joshua_auth(&config)?;
+
+        let (pid, generation) = {
             let mut manager = self.joshua.lock().await;
             manager.start_instance(&config, &root).await?
         };
@@ -1354,21 +1401,24 @@ impl Gateway {
             }
         }
 
-        let auth = self.joshua_auth(&config)?;
         // Wait for Joshua's HTTP API (`/v1/models`) to answer, checking process liveness.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut probe_err = None;
         loop {
             let alive = {
                 let mut manager = self.joshua.lock().await;
-                manager.check_instance(id)?
+                manager.check_instance_generation(id, generation)?
             };
             if alive.is_none() {
                 break;
             }
-            let (run_state, _) =
-                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await?;
-            if run_state.is_running() {
-                break;
+            match crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await {
+                Ok((run_state, _)) if run_state.is_running() => break,
+                Ok(_) => {}
+                Err(err) => {
+                    probe_err = Some(err);
+                    break;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -1376,12 +1426,40 @@ impl Gateway {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
-        let managed_pid = {
+        if let Some(err) = probe_err {
+            self.abort_failed_joshua_start(id, generation, config.auto_register_provider, &err)
+                .await?;
+            return Err(err.into());
+        }
+
+        let (managed_pid, superseded) = {
             let mut manager = self.joshua.lock().await;
-            manager.check_instance(id)?
+            let current = manager.current_generation(id);
+            let superseded = current.is_some_and(|gen_id| gen_id != generation);
+            let managed = if superseded {
+                None
+            } else {
+                manager.check_instance_generation(id, generation)?
+            };
+            (managed, superseded)
         };
+        if superseded {
+            return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+        }
         let (run_state, models) =
-            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await?;
+            match crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await {
+                Ok(probed) => probed,
+                Err(err) => {
+                    self.abort_failed_joshua_start(
+                        id,
+                        generation,
+                        config.auto_register_provider,
+                        &err,
+                    )
+                    .await?;
+                    return Err(err.into());
+                }
+            };
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();

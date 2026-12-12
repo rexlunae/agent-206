@@ -364,6 +364,7 @@ pub(crate) fn JoshuaContent() -> Element {
             if let Some(draft) = form_draft() {
                 InstanceFormDialog {
                     initial: draft,
+                    action_error,
                     onclose: move |()| form_draft.set(None),
                     onsaved: move |saved_id: Id| {
                         selected_id.set(Some(saved_id));
@@ -396,19 +397,20 @@ fn InstanceWorkspace(
     let external = instance.run_state.is_external();
     let running = instance.run_state.is_running();
 
-    let mut run_cmd = move |cmd: Command| {
+    let run_cmd = use_callback(move |cmd: Command| {
         if busy() {
             return;
         }
         action_error.set(None);
         busy.set(true);
         spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
+            match call(cmd).await {
+                Ok(_) => crate::refresh(state).await,
+                Err(report) => action_error.set(Some(report)),
             }
             busy.set(false);
         });
-    };
+    });
 
     let tab_value = use_memo(move || Some(active_tab()));
 
@@ -426,7 +428,11 @@ fn InstanceWorkspace(
                                     Badge { tone: BadgeTone::Accent, "{ver}" }
                                 }
                                 if instance.provider_id.is_some() {
-                                    Badge { tone: BadgeTone::Success, "Provider active" }
+                                    if running {
+                                        Badge { tone: BadgeTone::Success, "Provider active" }
+                                    } else {
+                                        Badge { tone: BadgeTone::Neutral, "Provider linked (stopped)" }
+                                    }
                                 }
                             }
                             Text { tag: HtmlTag::Span, tone: TextTone::Muted,
@@ -441,7 +447,7 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Primary,
                                 busy: busy(),
-                                onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::StartJoshuaInstance { id }),
                                 "Start"
                             }
                         }
@@ -449,7 +455,7 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 busy: busy(),
-                                onclick: move |_| run_cmd(Command::RestartJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::RestartJoshuaInstance { id }),
                                 "Restart"
                             }
                         }
@@ -457,14 +463,14 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 availability: Availability::enabled_when(!busy()),
-                                onclick: move |_| run_cmd(Command::StopJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::StopJoshuaInstance { id }),
                                 "Stop"
                             }
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
                             availability: Availability::enabled_when(!busy()),
-                            onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
+                            onclick: move |_| run_cmd.call(Command::RefreshJoshuaInstance { id }),
                             "Refresh"
                         }
                         Button {
@@ -524,7 +530,7 @@ fn InstanceWorkspace(
                         Button {
                             variant: ButtonVariant::Ghost,
                             availability: Availability::enabled_when(!busy() && !controllable_owned),
-                            onclick: move |_| run_cmd(Command::DeleteJoshuaInstance { id }),
+                            onclick: move |_| run_cmd.call(Command::DeleteJoshuaInstance { id }),
                             "Remove"
                         }
                     }
@@ -547,7 +553,7 @@ fn InstanceWorkspace(
                             availability: Availability::enabled_when(!busy()),
                             onclick: move |_| {
                                 active_tab.set("deploy".to_owned());
-                                run_cmd(Command::InstallJoshua { id, update: true });
+                                run_cmd.call(Command::InstallJoshua { id, update: true });
                             },
                             "Install Joshua"
                         }
@@ -575,7 +581,7 @@ fn InstanceWorkspace(
                         instance: instance.clone(),
                         downloads,
                         busy,
-                        action_error,
+                        oncommand: move |cmd| run_cmd.call(cmd),
                         onbrowse: move |()| active_tab.set("hub".to_owned()),
                     }
                 }
@@ -591,7 +597,7 @@ fn InstanceWorkspace(
                     DeployTab {
                         instance: instance.clone(),
                         busy,
-                        action_error,
+                        oncommand: move |cmd| run_cmd.call(cmd),
                         onedit,
                     }
                 }
@@ -604,27 +610,15 @@ fn InstanceWorkspace(
 fn ModelsTab(
     instance: JoshuaInstanceState,
     downloads: Vec<Download>,
-    mut busy: Signal<bool>,
-    mut action_error: Signal<Option<ErrorReport>>,
+    busy: Signal<bool>,
+    oncommand: EventHandler<Command>,
     onbrowse: EventHandler<()>,
 ) -> Element {
     let state = use_context::<State>();
     let instance_id = instance.config.id;
     let running = instance.run_state.is_running();
 
-    let mut run_cmd = move |cmd: Command| {
-        if busy() {
-            return;
-        }
-        action_error.set(None);
-        busy.set(true);
-        spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
-            }
-            busy.set(false);
-        });
-    };
+    let run_cmd = move |cmd: Command| oncommand.call(cmd);
 
     rsx! {
         Stack {
@@ -978,8 +972,8 @@ fn HubBrowserTab(
 #[component]
 fn DeployTab(
     instance: JoshuaInstanceState,
-    mut busy: Signal<bool>,
-    mut action_error: Signal<Option<ErrorReport>>,
+    busy: Signal<bool>,
+    oncommand: EventHandler<Command>,
     onedit: EventHandler<JoshuaInstanceConfig>,
 ) -> Element {
     let id = instance.config.id;
@@ -988,19 +982,7 @@ fn DeployTab(
     let mut force_install = use_signal(|| true);
     let force_checked = use_memo(move || CheckState::from(force_install()));
 
-    let mut run_cmd = move |cmd: Command| {
-        if busy() {
-            return;
-        }
-        action_error.set(None);
-        busy.set(true);
-        spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
-            }
-            busy.set(false);
-        });
-    };
+    let run_cmd = move |cmd: Command| oncommand.call(cmd);
 
     rsx! {
         Stack {
@@ -1037,6 +1019,20 @@ fn DeployTab(
                 }
                 CardFooter {
                     Cluster {
+                        if installed
+                            && !instance.run_state.is_running()
+                            && !matches!(instance.run_state, JoshuaRunState::Starting)
+                        {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                busy: busy(),
+                                availability: Availability::enabled_when(
+                                    !busy() && !instance.deploy_running,
+                                ),
+                                onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                "Start engine"
+                            }
+                        }
                         Button {
                             variant: ButtonVariant::Secondary,
                             availability: Availability::enabled_when(!busy() && !instance.deploy_running),
@@ -1044,7 +1040,14 @@ fn DeployTab(
                             "Detect binary"
                         }
                         Button {
-                            variant: ButtonVariant::Primary,
+                            variant: if installed
+                                && !instance.run_state.is_running()
+                                && !matches!(instance.run_state, JoshuaRunState::Starting)
+                            {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Primary
+                            },
                             busy: instance.deploy_running,
                             availability: Availability::enabled_when(!busy() && !instance.deploy_running && !external),
                             onclick: move |_| run_cmd(Command::InstallJoshua { id, update: force_install() }),
@@ -1103,9 +1106,11 @@ fn DeployTab(
 #[component]
 fn InstanceFormDialog(
     initial: InstanceDraft,
+    mut action_error: Signal<Option<ErrorReport>>,
     onclose: EventHandler<()>,
     onsaved: EventHandler<Id>,
 ) -> Element {
+    let state = try_consume_context::<State>();
     let is_edit = initial.id.is_some();
     let existing_id = initial.id;
     let mut name_sig = use_signal(|| initial.name);
@@ -1126,6 +1131,7 @@ fn InstanceFormDialog(
     let mut workers = use_signal(|| initial.workers);
     let mut credential = use_signal(|| initial.credential);
     let mut auto_register = use_signal(|| initial.auto_register_provider);
+    let mut start_after_save = use_signal(|| !is_edit);
     let mut problem = use_signal(|| None::<FormProblem>);
     let mut failure = use_signal(|| None::<ErrorReport>);
     let mut saving = use_signal(|| false);
@@ -1153,12 +1159,24 @@ fn InstanceFormDialog(
             Err(found) => problem.set(Some(found)),
             Ok(config) => {
                 let id = config.id;
+                let should_start = !is_edit && start_after_save();
                 problem.set(None);
                 failure.set(None);
+                action_error.set(None);
                 saving.set(true);
                 spawn(async move {
                     match call(Command::SaveJoshuaInstance { config }).await {
-                        Ok(_) => onsaved.call(id),
+                        Ok(_) => {
+                            if should_start
+                                && let Err(report) = call(Command::StartJoshuaInstance { id }).await
+                            {
+                                action_error.set(Some(report));
+                            }
+                            if let Some(state) = state {
+                                crate::refresh(state).await;
+                            }
+                            onsaved.call(id);
+                        }
                         Err(report) => failure.set(Some(report)),
                     }
                     saving.set(false);
@@ -1178,6 +1196,7 @@ fn InstanceFormDialog(
     let host_mode_opt = use_memo(move || Some(host_mode()));
     let device_opt = use_memo(move || Some(device()));
     let auto_register_state = use_memo(move || CheckState::from(auto_register()));
+    let start_after_save_state = use_memo(move || CheckState::from(start_after_save()));
 
     rsx! {
         Dialog {
@@ -1198,7 +1217,13 @@ fn InstanceFormDialog(
                     variant: ButtonVariant::Primary,
                     busy: saving(),
                     onclick: submit,
-                    if is_edit { "Save changes" } else { "Add instance" }
+                    if is_edit {
+                        "Save changes"
+                    } else if start_after_save() {
+                        "Save and start"
+                    } else {
+                        "Save instance"
+                    }
                 }
             },
             Stack {
@@ -1276,6 +1301,13 @@ fn InstanceFormDialog(
                     label: rsx! { "Register automatically as a chat provider when running" },
                     checked: ReadSignal::from(auto_register_state),
                     onchange: move |v: bool| auto_register.set(v),
+                }
+                if !is_edit {
+                    Checkbox {
+                        label: rsx! { "Start engine immediately after saving" },
+                        checked: ReadSignal::from(start_after_save_state),
+                        onchange: move |v: bool| start_after_save.set(v),
+                    }
                 }
                 Disclosure {
                     summary: rsx! { "Engine launch options" },
@@ -1432,14 +1464,13 @@ mod tests {
                 credential: None,
             });
             let busy = use_signal(|| false);
-            let action_error = use_signal(|| None);
             rsx! {
                 FutureCss {
                     stylesheets: Stylesheets::Inline,
                     DeployTab {
                         instance,
                         busy,
-                        action_error,
+                        oncommand: |_| {},
                         onedit: |_| {},
                     }
                 }
@@ -1451,5 +1482,68 @@ mod tests {
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("Force reinstall (--force)"));
         assert!(html.contains("checked=\"true\"") || html.contains("checked"));
+        assert!(!html.contains("Start engine"));
+    }
+
+    #[test]
+    fn deploy_tab_offers_start_engine_when_installed_and_stopped() {
+        use a206_core::{JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState};
+
+        #[component]
+        fn Host() -> Element {
+            let mut instance = JoshuaInstanceState::new(JoshuaInstanceConfig {
+                id: uuid::Uuid::new_v4(),
+                name: "Local".into(),
+                host: JoshuaHost::Local,
+                local_port: 18080,
+                models_dir: "~/models".into(),
+                auto_register_provider: true,
+                options: Default::default(),
+                credential: None,
+            });
+            instance.installed_version = Some("joshua 0.1.0".into());
+            let busy = use_signal(|| false);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    DeployTab {
+                        instance,
+                        busy,
+                        oncommand: |_| {},
+                        onedit: |_| {},
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Start engine"));
+    }
+
+    #[test]
+    fn add_instance_dialog_defaults_to_save_and_start() {
+        #[component]
+        fn Host() -> Element {
+            let action_error = use_signal(|| None);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    InstanceFormDialog {
+                        initial: InstanceDraft::local_preset(8331),
+                        action_error,
+                        onclose: |_| {},
+                        onsaved: |_| {},
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Save and start"));
+        assert!(html.contains("Start engine immediately after saving"));
     }
 }
