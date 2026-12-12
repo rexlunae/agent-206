@@ -325,20 +325,43 @@ fn resolve_local_joshua_binary() -> PathBuf {
     PathBuf::from("joshua")
 }
 
+/// Build the local `Command` for `joshua serve --model-dir ...`.
+fn build_local_serve_command(
+    models_dir_arg: &str,
+    bind_port: u16,
+    options: &JoshuaServeOptions,
+    clear_api_key: bool,
+) -> Command {
+    let args = build_serve_args(models_dir_arg, bind_port, options);
+    let mut cmd = Command::new(resolve_local_joshua_binary());
+    cmd.args(args);
+    if clear_api_key {
+        // Prevent an ambient JOSHUA_API_KEY in the gateway's environment from
+        // enabling auth on an unauthenticated managed server.
+        cmd.env_remove("JOSHUA_API_KEY");
+    }
+    cmd
+}
+
 /// Build the remote POSIX shell supervisor for SSH `joshua serve`.
 ///
 /// Prepends `$HOME/.cargo/bin` to `PATH` (matching `detect_binary` and `install_or_update`),
 /// runs `joshua` in the background, and waits for stdin EOF so closing the SSH control
 /// channel (or a dropped connection) sends `SIGTERM` to this exact owned PID.
-fn build_remote_serve_command(remote_dir: &str, args: &[String]) -> String {
+fn build_remote_serve_command(remote_dir: &str, args: &[String], clear_api_key: bool) -> String {
     let joined = args
         .iter()
         .map(|a| format!("\"{a}\""))
         .collect::<Vec<_>>()
         .join(" ");
+    let env_prefix = if clear_api_key {
+        "unset JOSHUA_API_KEY; "
+    } else {
+        ""
+    };
     format!(
         "PATH=\"$HOME/.cargo/bin:$PATH\" sh -c '\
-         mkdir -p \"{remote_dir}\" && \
+         {env_prefix}mkdir -p \"{remote_dir}\" && \
          joshua {joined} </dev/null & \
          pid=$!; \
          trap \"kill $pid 2>/dev/null; wait $pid 2>/dev/null\" INT TERM HUP EXIT; \
@@ -416,15 +439,18 @@ impl Manager {
             })?;
 
         let is_ssh = matches!(config.host, JoshuaHost::Ssh { .. });
+        let clear_api_key = config.credential.is_none();
         let mut command = match &config.host {
             JoshuaHost::Local => {
                 let dir = resolve_local_models_dir(&config.models_dir)?;
                 std::fs::create_dir_all(&dir).map_err(JoshuaError::ModelsDirectory)?;
                 let dir_str = dir.to_string_lossy().into_owned();
-                let args = build_serve_args(&dir_str, config.local_port, &config.options);
-                let mut cmd = Command::new(resolve_local_joshua_binary());
-                cmd.args(args);
-                cmd
+                build_local_serve_command(
+                    &dir_str,
+                    config.local_port,
+                    &config.options,
+                    clear_api_key,
+                )
             }
             JoshuaHost::Ssh {
                 endpoint,
@@ -432,7 +458,7 @@ impl Manager {
             } => {
                 let remote_dir = remote_models_dir_expr(&config.models_dir);
                 let args = build_serve_args(&remote_dir, *remote_port, &config.options);
-                let remote_cmd = build_remote_serve_command(&remote_dir, &args);
+                let remote_cmd = build_remote_serve_command(&remote_dir, &args, clear_api_key);
                 build_ssh_command(
                     endpoint,
                     Some((config.local_port, *remote_port)),
@@ -549,7 +575,7 @@ impl Manager {
             .map_err(|source| JoshuaError::PortInUse { port, source })?;
         let mut command = if let Some(remote) = remote {
             let remote_cmd = format!(
-                "exec joshua serve --model \"$HOME/models/{model_file}\" --addr 127.0.0.1:{port}"
+                "unset JOSHUA_API_KEY; exec joshua serve --model \"$HOME/models/{model_file}\" --addr 127.0.0.1:{port}"
             );
             build_ssh_command(&remote, Some((port, port)), &remote_cmd)?
         } else {
@@ -570,7 +596,8 @@ impl Manager {
                 .arg("--model")
                 .arg(model)
                 .arg("--addr")
-                .arg(format!("127.0.0.1:{port}"));
+                .arg(format!("127.0.0.1:{port}"))
+                .env_remove("JOSHUA_API_KEY");
             command
         };
         let log = std::fs::OpenOptions::new()
@@ -1177,10 +1204,33 @@ mod tests {
 
     #[test]
     fn remote_commands_include_cargo_path_supervision_and_symlink_guards() {
-        let serve = build_remote_serve_command("$HOME/models", &["serve".into()]);
+        let serve = build_remote_serve_command("$HOME/models", &["serve".into()], true);
         assert!(serve.contains("PATH=\"$HOME/.cargo/bin:$PATH\""));
+        assert!(serve.contains("unset JOSHUA_API_KEY;"));
         assert!(serve.contains("cat >/dev/null"));
         assert!(serve.contains("kill $pid"));
+
+        let serve_with_cred = build_remote_serve_command("$HOME/models", &["serve".into()], false);
+        assert!(!serve_with_cred.contains("unset JOSHUA_API_KEY"));
+
+        let local_unauth =
+            build_local_serve_command("/srv/models", 8331, &JoshuaServeOptions::default(), true);
+        assert!(
+            local_unauth
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "JOSHUA_API_KEY" && v.is_none()),
+            "unauthenticated local Joshua must remove inherited JOSHUA_API_KEY"
+        );
+        let local_auth =
+            build_local_serve_command("/srv/models", 8331, &JoshuaServeOptions::default(), false);
+        assert!(
+            !local_auth
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == "JOSHUA_API_KEY" && v.is_none()),
+            "credential-configured local Joshua should not remove JOSHUA_API_KEY"
+        );
 
         let del = build_remote_delete_command("$HOME/models", "sub/a.gguf");
         assert!(del.contains("cd -P"));

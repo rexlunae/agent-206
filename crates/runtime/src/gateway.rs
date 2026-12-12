@@ -1325,6 +1325,36 @@ impl Gateway {
         Ok(Reply::Ok)
     }
 
+    async fn abort_failed_joshua_start(
+        &self,
+        id: Id,
+        auto_register_provider: bool,
+        err: &crate::joshua::JoshuaError,
+    ) -> Result<()> {
+        {
+            let mut manager = self.joshua.lock().await;
+            if let Err(stop_err) = manager.stop_instance(id).await {
+                crate::error::handle("stop_failed_joshua_start", &stop_err);
+            }
+        }
+        if !auto_register_provider {
+            self.clear_joshua_instance_provider(id)?;
+        }
+        let mut store = self.lock()?;
+        if let Some(instance) = store
+            .state
+            .joshua_instances
+            .iter_mut()
+            .find(|i| i.config.id == id)
+        {
+            instance.run_state = JoshuaRunState::Error {
+                message: err.to_string(),
+            };
+            store.persist(Some(EventKind::JoshuaChanged { id }))?;
+        }
+        Ok(())
+    }
+
     async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
         let (config, root) = {
             let store = self.lock()?;
@@ -1334,6 +1364,8 @@ impl Gateway {
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
             (instance.config.clone(), store.root.clone())
         };
+
+        let auth = self.joshua_auth(&config)?;
 
         let pid = {
             let mut manager = self.joshua.lock().await;
@@ -1354,9 +1386,9 @@ impl Gateway {
             }
         }
 
-        let auth = self.joshua_auth(&config)?;
         // Wait for Joshua's HTTP API (`/v1/models`) to answer, checking process liveness.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut probe_err = None;
         loop {
             let alive = {
                 let mut manager = self.joshua.lock().await;
@@ -1365,10 +1397,13 @@ impl Gateway {
             if alive.is_none() {
                 break;
             }
-            let (run_state, _) =
-                crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await?;
-            if run_state.is_running() {
-                break;
+            match crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await {
+                Ok((run_state, _)) if run_state.is_running() => break,
+                Ok(_) => {}
+                Err(err) => {
+                    probe_err = Some(err);
+                    break;
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -1376,12 +1411,25 @@ impl Gateway {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
+        if let Some(err) = probe_err {
+            self.abort_failed_joshua_start(id, config.auto_register_provider, &err)
+                .await?;
+            return Err(err.into());
+        }
+
         let managed_pid = {
             let mut manager = self.joshua.lock().await;
             manager.check_instance(id)?
         };
         let (run_state, models) =
-            crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await?;
+            match crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await {
+                Ok(probed) => probed,
+                Err(err) => {
+                    self.abort_failed_joshua_start(id, config.auto_register_provider, &err)
+                        .await?;
+                    return Err(err.into());
+                }
+            };
         let detection = crate::joshua::detect_binary(&config.host)
             .await
             .unwrap_or_default();

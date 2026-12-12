@@ -403,8 +403,9 @@ fn InstanceWorkspace(
         action_error.set(None);
         busy.set(true);
         spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
+            match call(cmd).await {
+                Ok(_) => crate::refresh(state).await,
+                Err(report) => action_error.set(Some(report)),
             }
             busy.set(false);
         });
@@ -426,7 +427,11 @@ fn InstanceWorkspace(
                                     Badge { tone: BadgeTone::Accent, "{ver}" }
                                 }
                                 if instance.provider_id.is_some() {
-                                    Badge { tone: BadgeTone::Success, "Provider active" }
+                                    if running {
+                                        Badge { tone: BadgeTone::Success, "Provider active" }
+                                    } else {
+                                        Badge { tone: BadgeTone::Neutral, "Provider linked (stopped)" }
+                                    }
                                 }
                             }
                             Text { tag: HtmlTag::Span, tone: TextTone::Muted,
@@ -619,8 +624,9 @@ fn ModelsTab(
         action_error.set(None);
         busy.set(true);
         spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
+            match call(cmd).await {
+                Ok(_) => crate::refresh(state).await,
+                Err(report) => action_error.set(Some(report)),
             }
             busy.set(false);
         });
@@ -982,6 +988,7 @@ fn DeployTab(
     mut action_error: Signal<Option<ErrorReport>>,
     onedit: EventHandler<JoshuaInstanceConfig>,
 ) -> Element {
+    let state = try_consume_context::<State>();
     let id = instance.config.id;
     let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
@@ -995,8 +1002,13 @@ fn DeployTab(
         action_error.set(None);
         busy.set(true);
         spawn(async move {
-            if let Err(report) = call(cmd).await {
-                action_error.set(Some(report));
+            match call(cmd).await {
+                Ok(_) => {
+                    if let Some(state) = state {
+                        crate::refresh(state).await;
+                    }
+                }
+                Err(report) => action_error.set(Some(report)),
             }
             busy.set(false);
         });

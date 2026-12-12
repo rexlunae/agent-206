@@ -2,7 +2,10 @@
 //! connection (provider), then one of its models. Switching the provider loads
 //! that provider's model list afresh before the model selector offers it.
 use crate::{State, dispatch, route::Route};
-use a206_core::{CodingBackend, Command, ErrorReport, ModelKey, Reply, Snapshot};
+use a206_core::{
+    CodingBackend, Command, ErrorReport, JoshuaInstanceState, JoshuaRunState, ModelKey, Reply,
+    Snapshot,
+};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -150,6 +153,40 @@ impl Load {
     }
 }
 
+fn joshua_for_provider(snapshot: &Snapshot, provider: Uuid) -> Option<&JoshuaInstanceState> {
+    snapshot
+        .joshua_instances
+        .iter()
+        .find(|inst| inst.provider_id == Some(provider))
+}
+
+fn joshua_inactive_choice(inst: &JoshuaInstanceState) -> Option<SelectChoice> {
+    match &inst.run_state {
+        JoshuaRunState::Running { .. } => None,
+        JoshuaRunState::Stopped => Some(
+            SelectChoice::new("joshua-stopped", format!("{} is stopped", inst.config.name))
+                .describe("Start it in Settings → Joshua to load models")
+                .disabled(),
+        ),
+        JoshuaRunState::Starting => Some(
+            SelectChoice::new(
+                "joshua-starting",
+                format!("{} is starting…", inst.config.name),
+            )
+            .describe("Wait a moment, then reload the model list")
+            .disabled(),
+        ),
+        JoshuaRunState::Error { message } => Some(
+            SelectChoice::new(
+                "joshua-error",
+                format!("{} failed to start", inst.config.name),
+            )
+            .describe(message)
+            .disabled(),
+        ),
+    }
+}
+
 fn model_choices(
     snapshot: &Snapshot,
     provider: Option<Uuid>,
@@ -163,7 +200,10 @@ fn model_choices(
         return vec![SelectChoice::new("loading", "Loading models…").disabled()];
     }
     let mut choices = Vec::new();
-    if let Load::Failed(failed, report) = load
+    let inactive_joshua = joshua_for_provider(snapshot, provider).and_then(joshua_inactive_choice);
+    if let Some(notice) = inactive_joshua {
+        choices.push(notice);
+    } else if let Load::Failed(failed, report) = load
         && *failed == provider
     {
         choices.push(
@@ -320,6 +360,7 @@ pub(super) fn ModelSelector(
             if *load.peek() != Load::Loading(provider) {
                 return;
             }
+            let refreshed = matches!(outcome, Ok(Reply::Catalog(_)));
             load.set(match outcome {
                 Ok(Reply::Catalog(catalog)) => Load::Fetched(provider, catalog.fetched_at),
                 Ok(_) => Load::Settled,
@@ -331,10 +372,18 @@ pub(super) fn ModelSelector(
                     Load::Failed(provider, report)
                 }
             });
+            if refreshed {
+                crate::refresh(state).await;
+            }
         });
     });
     let busy = use_memo(move || {
         provider().is_some_and(|provider| load.read().pending(&state.data.read(), provider))
+    });
+    let is_joshua = use_memo(move || {
+        provider()
+            .filter(|_| shown_agent.read().is_none())
+            .is_some_and(|id| joshua_for_provider(&state.data.read(), id).is_some())
     });
     let current = provider().filter(|_| shown_agent.read().is_none());
     let on_agent = agent.is_some();
@@ -419,12 +468,21 @@ pub(super) fn ModelSelector(
                     onclick: move |_| reload.call(current),
                 }
             }
-            IconButton { icon: IconName::Link, label: name!("Connection settings"),
-                title: "Connection settings", aria_haspopup: "dialog",
+            IconButton { icon: IconName::Link,
+                label: if is_joshua() { name!("Joshua engine settings") } else { name!("Connection settings") },
+                title: if is_joshua() { "Joshua engine settings" } else { "Connection settings" },
+                aria_haspopup: "dialog",
                 variant: ButtonVariant::Ghost, size: ButtonSize::Sm,
                 onclick: move |_| {
+                    let joshua = is_joshua();
                     if let Some(overlays) = try_consume_context::<crate::overlays::Overlays>() {
-                        overlays.open_settings(crate::overlays::SettingsSection::Connections);
+                        overlays.open_settings(if joshua {
+                            crate::overlays::SettingsSection::Joshua
+                        } else {
+                            crate::overlays::SettingsSection::Connections
+                        });
+                    } else if joshua {
+                        state.navigator.push(Route::Joshua {});
                     } else {
                         state.navigator.push(Route::Providers {});
                     }
@@ -750,5 +808,50 @@ mod tests {
         assert!(names[0].1.contains("connection "));
         assert!(names[1].1.contains("connection "));
         assert_ne!(names[0].1, names[1].1);
+    }
+
+    #[test]
+    fn stopped_and_errored_joshua_providers_explain_how_to_load_models() {
+        let (mut snapshot, key) = fixture();
+        snapshot.catalogs.clear();
+        let mut instance = JoshuaInstanceState::new(a206_core::JoshuaInstanceConfig {
+            id: Uuid::new_v4(),
+            name: "Local Joshua".into(),
+            host: a206_core::JoshuaHost::Local,
+            local_port: 8331,
+            models_dir: "~/models".into(),
+            options: a206_core::JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+        });
+        instance.provider_id = Some(key.provider);
+        snapshot.joshua_instances.push(instance);
+
+        let failed = Load::Failed(
+            key.provider,
+            ErrorReport::new(a206_core::ErrorKind::Unavailable, "Connection refused"),
+        );
+        let stopped = model_choices(&snapshot, Some(key.provider), None, &failed);
+        assert!(stopped[0].disabled);
+        assert!(stopped[0].label.contains("Local Joshua is stopped"));
+        assert!(
+            stopped[0]
+                .description
+                .as_deref()
+                .is_some_and(|d| d.contains("Settings → Joshua"))
+        );
+
+        snapshot.joshua_instances[0].run_state = JoshuaRunState::Starting;
+        let starting = model_choices(&snapshot, Some(key.provider), None, &Load::Settled);
+        assert!(starting[0].disabled);
+        assert!(starting[0].label.contains("Local Joshua is starting"));
+
+        snapshot.joshua_instances[0].run_state = JoshuaRunState::Error {
+            message: "HTTP 401".into(),
+        };
+        let errored = model_choices(&snapshot, Some(key.provider), None, &Load::Settled);
+        assert!(errored[0].disabled);
+        assert!(errored[0].label.contains("Local Joshua failed to start"));
+        assert_eq!(errored[0].description.as_deref(), Some("HTTP 401"));
     }
 }
