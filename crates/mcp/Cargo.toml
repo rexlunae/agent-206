@@ -13,7 +13,13 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
-rmcp = { version = "3.5", features = ["client", "transport-async-rw"] }
+rmcp = { version = "3.5", features = ["client", "transport-async-rw", "transport-streamable-http-client"] }
+sse-stream = "0.2.4"
+http = "1"
+bytes = "1"
+futures-util.workspace = true
+url.workspace = true
+tokio-util = "0.7"
 schemars = "1"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["signal", "process"] }

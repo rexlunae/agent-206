@@ -58,6 +58,7 @@ mod tests {
             enabled: true,
             executable: "/opt/a/server".into(),
             runtime_root: "/opt/a".into(),
+            http: None,
             args: vec![],
             env: Default::default(),
             capabilities: [Capability::Network].into(),

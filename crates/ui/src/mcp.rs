@@ -112,11 +112,16 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
         McpServerState::Connected | McpServerState::Connecting
     );
     let tone = state_tone(status.state);
+    // A remote server is where it is reached; a local one, what runs.
+    let place = config
+        .http
+        .as_ref()
+        .map_or(config.executable.as_str(), |http| http.url.as_str());
     rsx! { Card { variant: CardVariant::Subtle,
         CardHeader {
             CardHeading {
                 CardTitle { "{config.name}" }
-                CardSubtitle { code { "{config.executable}" } }
+                CardSubtitle { code { "{place}" } }
                 if let Some(server) = &status.server {
                     Text { tone: TextTone::Muted, "Reports itself as {server}" }
                 }
@@ -137,7 +142,7 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
                             })
                         },
                     }
-                    Checkbox {
+                    if config.http.is_none() { Checkbox {
                         label: rsx! { "Use program directories" },
                         hint: rsx! { "Mounts the program directories chosen in Settings, Commands & git, read-only, with their programs on the server's PATH. Changing this stops a running server; connect it again to use them." },
                         checked: ReadSignal::from(programs),
@@ -147,7 +152,7 @@ fn McpServerCard(config: McpServerConfig, status: McpServerStatus) -> Element {
                                 for s in servers.iter_mut().filter(|s| s.name == name) { s.program_directories = on; }
                             })
                         },
-                    }
+                    } }
                 }
                 if let Some(report) = status.failure.clone() {
                     ErrorNotice { report, title: "MCP server failed".to_string() }
@@ -287,6 +292,7 @@ fn AddMcpServerDialog(open: bool, onclose: EventHandler<()>) -> Element {
                             enabled: false,
                             executable: executable().trim().to_owned(),
                             runtime_root: root().trim().to_owned(),
+                            http: None,
                             args: args()
                                 .lines()
                                 .map(str::trim)

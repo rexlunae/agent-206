@@ -29,7 +29,8 @@ impl ToolPolicy {
     }
 }
 
-/// A user-configured MCP server, run as an isolated child process over stdio.
+/// A user-configured MCP server: an isolated child process over stdio, or,
+/// with `http`, a remote server reached over Streamable HTTP.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Lowercase ASCII letters, digits and single hyphens; unique per profile.
@@ -37,10 +38,19 @@ pub struct McpServerConfig {
     /// Disabled servers never start. Off unless the user turns it on.
     #[serde(default)]
     pub enabled: bool,
-    /// Absolute path of the server program, inside `runtime_root`.
+    /// Absolute path of the server program, inside `runtime_root`. Empty
+    /// for a remote server.
+    #[serde(default)]
     pub executable: String,
-    /// Absolute installation directory the sandboxed server may read.
+    /// Absolute installation directory the sandboxed server may read. Empty
+    /// for a remote server.
+    #[serde(default)]
     pub runtime_root: String,
+    /// Reach the server over Streamable HTTP instead of starting a program.
+    /// Its capabilities are then exactly `network`: a thread's data leaves
+    /// the machine with every call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<McpHttp>,
     #[serde(default)]
     pub args: Vec<String>,
     /// Non-secret environment for the server. The ambient environment is never
@@ -70,6 +80,18 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub program_directories: bool,
 }
+/// Where a remote MCP server is and how it is authenticated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpHttp {
+    /// The server's MCP endpoint: HTTPS, or HTTP on a loopback address,
+    /// without credentials or a fragment.
+    pub url: String,
+    /// The vault credential the broker sends as a bearer token. It must be
+    /// bound to the URL's origin. `None` for a server that takes none.
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
 impl McpServerConfig {
     pub fn policy(&self, tool: &str) -> ToolPolicy {
         self.tools.get(tool).copied().unwrap_or(self.default_policy)

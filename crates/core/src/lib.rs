@@ -329,7 +329,7 @@ pub use messengers::{
 };
 pub mod mcp;
 pub mod schedule;
-pub use mcp::{McpServerConfig, McpServerState, McpServerStatus, McpToolInfo, ToolPolicy};
+pub use mcp::{McpHttp, McpServerConfig, McpServerState, McpServerStatus, McpToolInfo, ToolPolicy};
 pub use providers::{ProviderApi, ProviderPreset, ProviderPresetList};
 pub use schedule::{
     Delivery, Job, JobAuthor, JobKind, JobOutcome, JobRun, Schedule, ScheduleInputError,

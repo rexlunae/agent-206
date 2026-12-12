@@ -41,6 +41,43 @@ write_file = "deny"
 
 Imported MCP servers are never enabled implicitly (`docs/imports.md`).
 
+### Remote servers
+
+A server reached over MCP's Streamable HTTP transport names its endpoint
+instead of a program:
+
+```toml
+[[mcp_servers]]
+name = "tracker"
+enabled = false
+capabilities = ["network"]          # exactly this: a call sends the thread's data away
+default_policy = "ask"
+
+[mcp_servers.http]
+url = "https://mcp.example.com/mcp" # HTTPS, or HTTP to localhost/127.0.0.1/[::1]
+credential = "tracker-token"        # vault entry bound to https://mcp.example.com; optional
+```
+
+A remote entry has no `executable`, `runtime_root`, `args`, `env`, `project`
+or `program_directories`. Every exchange goes through the vault broker
+(`Request::McpStream`, broker protocol 31): the broker sends the credential as
+`Authorization: Bearer …` only to the URL's exact origin, adds the session
+and MCP protocol headers, and relays the answer as it arrives without ever
+relaying an error body. The gateway never holds the token, and the vault must
+be unlocked and paired for any remote server, with or without a credential.
+When an agent's conversation (or one of its helpers) calls a remote server
+that holds a credential, the gateway first asks the broker to check and
+record that agent's use of it (`AgentUse`, as for messengers): the session
+spends the credential, but each agent's call needs the vault's leave
+(AUTH-081, AUTH-082). Responses to the client's messages are streamed, and a
+stream the server ends before its response, initialization included, is
+resumed with `Last-Event-ID` at most five times in all, after which the call
+fails; a refused resume fails the call or the start with its cause. A start
+that fails or times out ends every exchange it left open, but still ends the
+session at the server. The server's standing event stream (a `GET` without
+one) is not opened, so server-initiated messages are not received.
+Disconnecting ends the session at the server (`DELETE`).
+
 ## Isolation
 
 Each server is its own process group with a cleared environment, a private
@@ -162,7 +199,9 @@ The run engine's MCP host calls two gateway operations (`crates/runtime/src/gate
 
 ## Not yet implemented
 
-- Streamable HTTP servers, and credentials for any server (vault-brokered auth).
+- Adding remote servers from the Extensions page (settings files only), and
+  credentials for stdio servers.
+- A remote server's standing event stream and OAuth sign-in.
 - Windows isolation.
 - Network grants that exclude the host's loopback services: not enforceable on
   Linux without a separate network namespace and relay (see Isolation).

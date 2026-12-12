@@ -5384,3 +5384,281 @@ async fn greeted_calls(root: &Path, role: Role, version: u16, request: Request) 
     }
     replies
 }
+
+/// What an MCP server behind the broker saw of one exchange.
+#[derive(Debug, Clone, PartialEq)]
+struct McpSeen {
+    method: String,
+    authorization: Option<String>,
+    accept: Option<String>,
+    content_type: Option<String>,
+    session: Option<String>,
+    version: Option<String>,
+    last_event: Option<String>,
+    body: Vec<u8>,
+}
+
+/// An MCP endpoint at `/mcp` that records every exchange and answers a post
+/// with an event stream that names `session`.
+async fn mcp_server(session: String) -> (String, Arc<Mutex<Vec<McpSeen>>>) {
+    use axum::{Router, body::Bytes, http::HeaderMap, http::Method, routing::any};
+    let seen = Arc::new(Mutex::new(Vec::<McpSeen>::new()));
+    let app = {
+        let seen = seen.clone();
+        Router::new().route(
+            "/mcp",
+            any(move |method: Method, headers: HeaderMap, body: Bytes| {
+                let (seen, session) = (seen.clone(), session.clone());
+                async move {
+                    let header = |name: &str| {
+                        headers
+                            .get(name)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                    };
+                    seen.lock().unwrap().push(McpSeen {
+                        method: method.to_string(),
+                        authorization: header("authorization"),
+                        accept: header("accept"),
+                        content_type: header("content-type"),
+                        session: header("mcp-session-id"),
+                        version: header("mcp-protocol-version"),
+                        last_event: header("last-event-id"),
+                        body: body.to_vec(),
+                    });
+                    let events = format!("id: 1\ndata: {}\n\n", String::from_utf8_lossy(&body));
+                    (
+                        [
+                            (
+                                "content-type",
+                                "text/event-stream; charset=utf-8".to_owned(),
+                            ),
+                            ("mcp-session-id", session),
+                        ],
+                        events,
+                    )
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, seen)
+}
+
+fn mcp_call(credential: Option<&str>, method: McpMethod, url: &str) -> McpCall {
+    McpCall {
+        credential: credential.map(str::to_owned),
+        method,
+        url: url.to_owned(),
+        session: None,
+        headers: vec![],
+        body: None,
+    }
+}
+
+async fn read_all(exchange: &mut McpExchange) -> Vec<u8> {
+    let mut body = vec![];
+    while let Some(part) = exchange.next().await.unwrap() {
+        body.extend(part);
+    }
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_exchanges_carry_the_bearer_token_session_and_mcp_headers_only() {
+    let session = random();
+    let (origin, seen) = mcp_server(session.clone()).await;
+    let url = format!("{origin}/mcp");
+    let (_dir, root, mut a, name, _) = broker_with_credential(&origin).await;
+    let token = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(token.clone())),
+        replace: true,
+    })
+    .await
+    .unwrap();
+
+    // A post: the token for the bound origin, the session and the protocol
+    // version go upstream; the head names the media type and the session.
+    let message = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{}\"}}", random()).into_bytes();
+    let gateway = paired_gateway(&mut a, &root).await;
+    let protocol = random();
+    let mut exchange = gateway
+        .mcp(McpCall {
+            session: Some(session.clone()),
+            headers: vec![("MCP-Protocol-Version".into(), protocol.clone())],
+            body: Some(message.clone()),
+            ..mcp_call(Some(&name), McpMethod::Post, &url)
+        })
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), 200);
+    assert_eq!(exchange.content_type(), Some("text/event-stream"));
+    assert_eq!(exchange.session(), Some(session.as_str()));
+    let events = read_all(&mut exchange).await;
+    assert_eq!(
+        events,
+        format!("id: 1\ndata: {}\n\n", String::from_utf8_lossy(&message)).into_bytes()
+    );
+
+    // A resumed stream and a session's end, from a server with no
+    // credential: nothing is attached.
+    let resumed = random();
+    let gateway = paired_gateway(&mut a, &root).await;
+    let mut exchange = gateway
+        .mcp(McpCall {
+            session: Some(session.clone()),
+            headers: vec![("Last-Event-ID".into(), resumed.clone())],
+            ..mcp_call(None, McpMethod::Get, &url)
+        })
+        .await
+        .unwrap();
+    read_all(&mut exchange).await;
+    let gateway = paired_gateway(&mut a, &root).await;
+    let mut exchange = gateway
+        .mcp(McpCall {
+            session: Some(session.clone()),
+            ..mcp_call(None, McpMethod::Delete, &url)
+        })
+        .await
+        .unwrap();
+    read_all(&mut exchange).await;
+
+    let accept = Some("application/json, text/event-stream".to_owned());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            McpSeen {
+                method: "POST".into(),
+                authorization: Some(format!("Bearer {token}")),
+                accept: accept.clone(),
+                content_type: Some("application/json".into()),
+                session: Some(session.clone()),
+                version: Some(protocol),
+                last_event: None,
+                body: message,
+            },
+            McpSeen {
+                method: "GET".into(),
+                authorization: None,
+                accept: accept.clone(),
+                content_type: None,
+                session: Some(session.clone()),
+                version: None,
+                last_event: Some(resumed),
+                body: vec![],
+            },
+            McpSeen {
+                method: "DELETE".into(),
+                authorization: None,
+                accept,
+                content_type: None,
+                session: Some(session),
+                version: None,
+                last_event: None,
+                body: vec![],
+            },
+        ]
+    );
+
+    // Headers that could carry or replace a credential or the session, a
+    // session that is not visible ASCII, and a body on the wrong method are
+    // refused before anything is sent.
+    let refusals = [
+        McpCall {
+            headers: vec![("Authorization".into(), random())],
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Post, &url)
+        },
+        McpCall {
+            headers: vec![("Mcp-Session-Id".into(), random())],
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Post, &url)
+        },
+        McpCall {
+            headers: vec![("Mcp-Name".into(), "line\nbreak".into())],
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Post, &url)
+        },
+        McpCall {
+            session: Some("two words".into()),
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Post, &url)
+        },
+        McpCall {
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Get, &url)
+        },
+        mcp_call(None, McpMethod::Post, &url),
+    ];
+    for call in refusals {
+        let gateway = paired_gateway(&mut a, &root).await;
+        assert!(
+            matches!(
+                gateway.mcp(call).await,
+                Err(ClientError::Broker(BrokerError::Invalid(
+                    InvalidRequest::McpCall
+                )))
+            ),
+            "an invalid MCP call was not refused"
+        );
+    }
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        3,
+        "a refused call reached the server"
+    );
+
+    // The credential is spent only for the origin it is bound to.
+    let (elsewhere, elsewhere_seen) = mcp_server(random()).await;
+    let gateway = paired_gateway(&mut a, &root).await;
+    let refused = gateway
+        .mcp(McpCall {
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(Some(&name), McpMethod::Post, &format!("{elsewhere}/mcp"))
+        })
+        .await;
+    assert!(matches!(refused, Err(ClientError::Broker(_))));
+    assert!(elsewhere_seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_session_that_is_not_visible_ascii_is_refused() {
+    let (origin, _) = mcp_server("x".repeat(MAX_MCP_SESSION + 1)).await;
+    let (_dir, root, mut a, _, _) = broker_with_credential(&origin).await;
+    let gateway = paired_gateway(&mut a, &root).await;
+    let refused = gateway
+        .mcp(McpCall {
+            body: Some(b"{}".to_vec()),
+            ..mcp_call(None, McpMethod::Post, &format!("{origin}/mcp"))
+        })
+        .await;
+    assert!(matches!(
+        refused,
+        Err(ClientError::Broker(BrokerError::Upstream(
+            UpstreamFailure::McpSession
+        )))
+    ));
+}
+
+#[tokio::test]
+async fn mcp_exchanges_are_never_requested_from_an_older_broker() {
+    let older = scripted_broker(MCP_VERSION - 1, vec![]).await;
+    let client = Client::connect(older.path(), Role::Gateway).await.unwrap();
+    assert_eq!(client.version(), MCP_VERSION - 1);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.mcp(mcp_call(
+            None,
+            McpMethod::Get,
+            "https://example.invalid/mcp",
+        )),
+    )
+    .await
+    .expect("an MCP request was sent to a broker that cannot answer it");
+    assert!(matches!(refused, Err(ClientError::McpUnsupported)));
+}

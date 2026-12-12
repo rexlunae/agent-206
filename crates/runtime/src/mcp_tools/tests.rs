@@ -188,6 +188,7 @@ async fn rig(policy: ToolPolicy) -> Rig {
         enabled: true,
         executable: executable.to_str().unwrap().into(),
         runtime_root: install.path().to_str().unwrap().into(),
+        http: None,
         args: vec![],
         env: Default::default(),
         capabilities: [Capability::Execute].into(),

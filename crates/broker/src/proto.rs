@@ -33,12 +33,13 @@ use zeroize::Zeroizing;
 /// ([`Request::Lend`] and the requests after it); 28 lets the gateway choose
 /// a lease's ID ([`Request::Lend`]'s `id`) and withdraw a lend it never
 /// heard the answer to ([`Request::WithdrawLease`]); 29 adds
-/// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`].
+/// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`];
+/// 31 adds [`Request::McpStream`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 30;
+pub const BROKER_VERSION: u16 = 31;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -94,6 +95,9 @@ pub const AGENT_CREDENTIALS_VERSION: u16 = 29;
 /// First version where a manager switches its agents' entries
 /// ([`Request::SwitchAgentEntries`], AUTH-097).
 pub const SWITCH_ENTRIES_VERSION: u16 = 30;
+/// First version that carries MCP's Streamable HTTP transport
+/// ([`Request::McpStream`], INT-031).
+pub const MCP_VERSION: u16 = 31;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -349,6 +353,48 @@ pub struct ProviderCall {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf: Option<UseFor>,
 }
+
+/// One HTTP exchange of MCP's Streamable HTTP transport with a server the
+/// user configured. The broker sends `Accept: application/json,
+/// text/event-stream`, a JSON body's content type, the session and the
+/// extra MCP headers, and the credential as `Authorization: Bearer …` for
+/// the URL's exact origin. Since [`MCP_VERSION`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct McpCall {
+    /// `None` for a server that takes no credential: nothing is attached.
+    pub credential: Option<String>,
+    pub method: McpMethod,
+    /// HTTPS (or loopback HTTP), without credentials or a fragment.
+    pub url: String,
+    /// The `Mcp-Session-Id` the server assigned: at most
+    /// [`MAX_MCP_SESSION`] visible ASCII characters.
+    pub session: Option<String>,
+    /// Further request headers. Only names starting with `mcp-` (any case;
+    /// not `mcp-session-id`) and `last-event-id` are allowed, at most
+    /// [`MAX_MCP_HEADERS`], each value at most [`MAX_MCP_HEADER`] bytes of
+    /// visible ASCII and spaces.
+    pub headers: Vec<(String, String)>,
+    /// A JSON-RPC message for `Post`; nothing for `Get` and `Delete`.
+    #[serde(with = "serde_bytes")]
+    pub body: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpMethod {
+    /// Send one JSON-RPC message.
+    Post,
+    /// Open, or resume, a stream of server messages.
+    Get,
+    /// End the session.
+    Delete,
+}
+
+/// Longest `Mcp-Session-Id` the broker carries either way.
+pub const MAX_MCP_SESSION: usize = 256;
+/// Most extra headers one [`McpCall`] names.
+pub const MAX_MCP_HEADERS: usize = 16;
+/// Longest value of one extra header of an [`McpCall`].
+pub const MAX_MCP_HEADER: usize = 1024;
 
 /// One round of a push or fetch over git's smart HTTP protocol, to the
 /// `git-receive-pack` or `git-upload-pack` service of a repository. The
@@ -627,6 +673,11 @@ pub enum Request {
     /// A lock, pairing replacement or pairing void ends it with an `Error`; a
     /// closed connection abandons the upstream request.
     ProviderStream(ProviderCall),
+    /// Gateway role, version 31: one MCP Streamable HTTP exchange, relayed
+    /// like `ProviderStream` but headed by `McpHead`, which also carries the
+    /// response's content type and session. Upstream error bodies are never
+    /// relayed.
+    McpStream(McpCall),
     /// Gateway role, version 8: open a WebSocket session for the rest of
     /// this connection. The broker answers with `SocketOpened` or
     /// `SocketRefused`, then relays each upstream text message as a
@@ -709,6 +760,7 @@ impl std::fmt::Debug for Request {
             Self::GitReceivePack(_) => "GitReceivePack",
             Self::GitUploadPack(_) => "GitUploadPack",
             Self::SshAgent(_) => "SshAgent",
+            Self::McpStream(_) => "McpStream",
         };
         f.debug_struct(operation).finish_non_exhaustive()
     }
@@ -853,6 +905,10 @@ pub enum InvalidRequest {
     #[error("an SSH key use names an ssh://host:port server and at most 16 KiB to sign")]
     SshAgent,
     #[error(
+        "an MCP call names a session of visible ASCII, only mcp- and last-event-id headers, and a body only when it posts"
+    )]
+    McpCall,
+    #[error(
         "the vault to import must be an absolute path to a readable regular file of at most 16 MiB"
     )]
     ImportSource,
@@ -896,6 +952,8 @@ pub enum UpstreamFailure {
     SocketProtocol,
     #[error("the server did not answer as a git smart HTTP service")]
     NotGit,
+    #[error("the MCP server named a session that is not visible ASCII of at most 256 characters")]
+    McpSession,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -966,6 +1024,16 @@ pub enum Reply {
     /// error bodies are never relayed.
     ProviderHead {
         status: u16,
+    },
+    /// The upstream status of an `McpStream` exchange, with the response's
+    /// media type (lowercase, without parameters) and the `Mcp-Session-Id`
+    /// it assigned, if any. Chunks and `ProviderEnd` follow as for
+    /// `ProviderHead`; an unsuccessful status is followed directly by
+    /// `ProviderEnd`.
+    McpHead {
+        status: u16,
+        content_type: Option<String>,
+        session: Option<String>,
     },
     /// At most [`MAX_STREAM_CHUNK`] bytes of a streamed body. `seq` counts
     /// chunks from 0 without gaps.

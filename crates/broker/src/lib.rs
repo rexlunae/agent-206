@@ -12,7 +12,8 @@ mod server;
 
 #[cfg(unix)]
 pub use client::{
-    Client, ClientError, ProviderStream, Socket, SocketEvent, SocketOpen, StreamViolation,
+    Client, ClientError, McpExchange, ProviderStream, Socket, SocketEvent, SocketOpen,
+    StreamViolation,
 };
 pub use proto::*;
 #[cfg(unix)]
