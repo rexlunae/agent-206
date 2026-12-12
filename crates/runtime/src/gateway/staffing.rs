@@ -211,19 +211,17 @@ pub(super) fn narrow_agent_conversations(
     changed
 }
 
-/// Give agent conversation `id`, about to run, exactly what its agent holds
-/// now: an edit to the agent widens a conversation only from its next run
-/// (AGT-006), while narrowing applies at once.
-pub(super) fn grant_for_run(state: &mut Snapshot, agents: &std::path::Path, id: Id) {
-    let Some(held) = state
-        .thread(id)
-        .and_then(|thread| held_now(state, agents, thread))
-    else {
-        return;
-    };
-    if let Some(thread) = state.threads.iter_mut().find(|t| t.id == id) {
-        thread.grant.capabilities = held;
-    }
+/// What agent conversation `thread`, about to run, is to hold: exactly what
+/// its agent holds now. An edit to the agent widens a conversation only
+/// from its next run (AGT-006), while narrowing applies at once. The caller
+/// installs it only once the run is admitted, so a refused send changes
+/// nothing. `None` when `thread` is no agent's conversation.
+pub(super) fn grant_for_run(
+    state: &Snapshot,
+    agents: &std::path::Path,
+    thread: &Thread,
+) -> Option<std::collections::BTreeSet<a206_core::Capability>> {
+    held_now(state, agents, thread)
 }
 
 /// Narrow each of `agent`'s conversations to what its new definition gives
@@ -938,8 +936,10 @@ mod tests {
             crate::agents::save(dir.path(), draft(&[Network]), Some(&saved.digest)).unwrap();
         assert!(regrant(&mut state, &saved).is_empty());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
-        grant_for_run(&mut state, dir.path(), id);
-        assert_eq!(grant(&state, id), [ReadWorkspace, Network].into());
+        let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap());
+        assert_eq!(held, Some([ReadWorkspace, Network].into()));
+        assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        state.threads[0].grant.capabilities = held.unwrap();
         // Withdrawn, it goes at once.
         let saved = crate::agents::save(dir.path(), draft(&[]), Some(&saved.digest)).unwrap();
         assert_eq!(regrant(&mut state, &saved), [id]);

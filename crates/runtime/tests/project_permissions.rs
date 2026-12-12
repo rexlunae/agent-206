@@ -190,4 +190,51 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
         grant_of(&gateway, on_first),
         [Capability::ReadWorkspace].into()
     );
+
+    // Granted on the agent again, the network waits for a run that starts:
+    // a send refused at admission (no model is configured here) widens
+    // nothing, even once a later change saves the conversation.
+    let Reply::Agent(current) = request(&gateway, Command::Agent { id: agent.clone() }).await
+    else {
+        panic!("no agent");
+    };
+    assert_eq!(
+        request(
+            &gateway,
+            Command::SaveAgent {
+                draft: draft(&agent, &[Capability::Network]),
+                expected_digest: Some(current.digest),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let refused = request(
+        &gateway,
+        Command::Send {
+            thread: on_first,
+            text: nonce(),
+            attachments: vec![],
+            images: vec![],
+        },
+    )
+    .await;
+    assert!(matches!(refused, Reply::Error(_)), "{refused:?}");
+    assert_eq!(
+        request(
+            &gateway,
+            Command::RenameThread {
+                id: on_first,
+                title: nonce(),
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    drop(gateway);
+    let gateway = Gateway::open(state.path()).unwrap();
+    assert_eq!(
+        grant_of(&gateway, on_first),
+        [Capability::ReadWorkspace].into()
+    );
 }

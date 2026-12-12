@@ -2566,10 +2566,13 @@ impl Gateway {
             )?;
             // Nor once it has used its day's tokens there (AUTH-052).
             staffing::check_day_budget(&store, current)?;
-            // It runs with what its agent holds now (AGT-006).
-            let agents_dir = store.root.join(a206_core::agents::DIRECTORY);
-            staffing::grant_for_run(&mut store.state, &agents_dir, id);
-            let current = store.thread(id)?;
+            // It runs with what its agent holds now (AGT-006), installed
+            // only once the run is admitted below.
+            let granted = staffing::grant_for_run(
+                &store.state,
+                &store.root.join(a206_core::agents::DIRECTORY),
+                current,
+            );
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {
@@ -2662,6 +2665,8 @@ impl Gateway {
             thread.error = None;
             // The previous run's cost is not this run's.
             thread.run_usage = None;
+            let replaced_grant =
+                granted.map(|held| std::mem::replace(&mut thread.grant.capabilities, held));
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -2681,6 +2686,9 @@ impl Gateway {
                 Err(error) => {
                     if let Some(previous) = previous {
                         *store.thread_mut(id)? = previous;
+                    } else if let Some(grant) = replaced_grant {
+                        // A refused run gains nothing a later save could keep.
+                        store.thread_mut(id)?.grant.capabilities = grant;
                     }
                     return Err(error);
                 }
@@ -2735,6 +2743,8 @@ impl Gateway {
                 }
                 if let Some(previous) = previous {
                     *store.thread_mut(id)? = previous;
+                } else if let Some(grant) = replaced_grant {
+                    store.thread_mut(id)?.grant.capabilities = grant;
                 }
                 // The thread stays as last saved: no run to cancel or steer.
                 self.withdraw(id);
