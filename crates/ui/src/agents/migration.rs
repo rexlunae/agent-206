@@ -6,7 +6,7 @@
 use crate::{State, error::ErrorNotice, fresh::unexpected};
 use a206_core::{
     Command, ErrorReport, Reply,
-    migration::{AgentSource, MigrationNote, MigrationPlan, OldFileKind},
+    migration::{AgentSource, KeptBecause, MigrationNote, MigrationPlan, OldFileKind},
 };
 use fc_dioxus::prelude::*;
 
@@ -24,7 +24,9 @@ const UNFINISHED: &str = "The migration did not finish. If the gateway refused, 
 /// `moved` runs once a step was taken, so the page reads its agents again.
 #[component]
 pub(crate) fn MigrationOffer(moved: EventHandler<()>) -> Element {
-    let plan = crate::fresh::use_fresh(false, || Command::MigrationPlan, decode_plan);
+    // Read again with every gateway event, and before each review: a plan
+    // shown from an older read would name a digest the gateway refuses.
+    let plan = crate::fresh::use_fresh(true, || Command::MigrationPlan, decode_plan);
     let mut reviewing = use_signal(|| false);
     let Some(shown) = plan.value.read().clone() else {
         return rsx! {};
@@ -48,12 +50,18 @@ pub(crate) fn MigrationOffer(moved: EventHandler<()>) -> Element {
             "{body}"
             Cluster {
                 Button { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, aria_haspopup: "dialog",
-                    aria_label: "Review the migration", onclick: move |_| reviewing.set(true), "Review" }
+                    aria_label: "Review the migration", onclick: move |_| {
+                        plan.reload();
+                        reviewing.set(true);
+                    }, "Review" }
             }
         }
-        if reviewing() {
+        if reviewing() && !plan.reading() {
             MigrationDialog { plan: shown,
-                onclose: move |_| reviewing.set(false),
+                onclose: move |_| {
+                    reviewing.set(false);
+                    plan.reload();
+                },
                 ondone: move |_| {
                     reviewing.set(false);
                     plan.reload();
@@ -236,6 +244,20 @@ fn describe(note: &MigrationNote) -> String {
         MigrationNote::NoRoom { agent } => {
             format!("{agent} is skipped: the gateway holds the most agents it may.")
         }
+        MigrationNote::Kept { kind, id, why } => {
+            let kind = match kind {
+                OldFileKind::Profile => "Profile",
+                OldFileKind::Team => "Team",
+            };
+            match why {
+                KeptBecause::AgentMissing => format!(
+                    "{kind} {id} is kept: the agent it became no longer exists, so it is the only copy."
+                ),
+                KeptBecause::WorkItems { count } => format!(
+                    "{kind} {id} is kept: {count} work items not yet started are assigned to it."
+                ),
+            }
+        }
         MigrationNote::TeamIncomplete { team, agent } => {
             format!("{agent} is skipped: another agent of team {team} is, and a team moves whole.")
         }
@@ -338,5 +360,39 @@ mod tests {
         app.work();
         let html = app.html();
         assert!(!html.contains("Review the migration"), "{html}");
+    }
+
+    #[test]
+    fn each_review_reads_the_plan_again_and_applies_the_digest_it_shows() {
+        let (snapshot, project) = staffed();
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        let seen = sent.clone();
+        let reads = Rc::new(std::cell::Cell::new(0u32));
+        let others = answers(project);
+        let mut app = Live::app_answering("/agents", snapshot, move |command| match command {
+            Command::MigrationPlan => {
+                // A profile was edited after the page first read the plan.
+                reads.set(reads.get() + 1);
+                let mut plan = reviewed();
+                plan.digest = reads.get().to_string().repeat(64);
+                Some(Reply::Migration(Box::new(plan)))
+            }
+            Command::ApplyMigration { .. } => {
+                seen.borrow_mut().push(command.clone());
+                Some(Reply::Migration(Box::default()))
+            }
+            other => others(other),
+        });
+        app.work();
+        app.click_named("Review the migration");
+        app.work();
+        app.settle();
+        app.click_named("Move to agents");
+        app.work();
+        let sent = sent.borrow();
+        let [Command::ApplyMigration { digest }] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        assert_ne!(*digest, "1".repeat(64), "the page's first read was applied");
     }
 }
