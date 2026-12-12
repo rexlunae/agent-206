@@ -478,29 +478,56 @@ pub(super) fn plan(
             None => {}
         }
     }
+    let mut keep = |file: &OldFile, why: Option<KeptBecause>| match why {
+        Some(why) => {
+            notes.push(MigrationNote::Kept {
+                kind: file.kind,
+                id: file.id.clone(),
+                why,
+            });
+            false
+        }
+        None => true,
+    };
+    // Teams first: a team that stays keeps the profiles it reads.
     old_files.retain(|file| {
-        let agent = match file.kind {
-            OldFileKind::Profile => Some(file.id.as_str()),
-            OldFileKind::Team => teams.get(&file.id).map(|t| t.coordinator.as_str()),
-        };
-        let why = if !agent.is_some_and(|a| (gateway.exists)(a)) {
+        if file.kind != OldFileKind::Team {
+            return true;
+        }
+        let coordinator = teams.get(&file.id).map(|t| t.coordinator.as_str());
+        let why = if !coordinator.is_some_and(|a| (gateway.exists)(a)) {
             Some(KeptBecause::AgentMissing)
         } else {
             needs
                 .get(&(file.kind, file.id.as_str()))
                 .map(|count| KeptBecause::WorkItems { count: *count })
         };
-        match why {
-            Some(why) => {
-                notes.push(MigrationNote::Kept {
-                    kind: file.kind,
-                    id: file.id.clone(),
-                    why,
-                });
-                false
-            }
-            None => true,
+        keep(file, why)
+    });
+    let staying: Vec<&a206_core::AgentTeam> = teams
+        .teams
+        .iter()
+        .filter(|t| {
+            !old_files
+                .iter()
+                .any(|f| f.kind == OldFileKind::Team && f.id == t.id)
+        })
+        .collect();
+    old_files.retain(|file| {
+        if file.kind != OldFileKind::Profile {
+            return true;
         }
+        let why = if !(gateway.exists)(&file.id) {
+            Some(KeptBecause::AgentMissing)
+        } else if let Some(count) = needs.get(&(file.kind, file.id.as_str())) {
+            Some(KeptBecause::WorkItems { count: *count })
+        } else {
+            staying
+                .iter()
+                .find(|t| t.coordinator == file.id || t.members.contains(&file.id))
+                .map(|t| KeptBecause::Team { team: t.id.clone() })
+        };
+        keep(file, why)
     });
     let mut plan = MigrationPlan {
         digest: String::new(),
@@ -1213,6 +1240,60 @@ mod tests {
                     id: "gone".into(),
                     why: KeptBecause::AgentMissing
                 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_team_that_stays_keeps_the_profiles_it_reads() {
+        let (_dir, state, _) = state(&[]);
+        let profiles = AgentProfiles {
+            profiles: ["gone", "solo", "writer"]
+                .into_iter()
+                .map(|id| profile(id, Some(Mode::Code)))
+                .collect(),
+            problems: vec![],
+        };
+        // Its coordinator's agent was deleted after the migration.
+        let teams = AgentTeams {
+            teams: vec![AgentTeam {
+                id: "crew".into(),
+                name: "Crew".into(),
+                description: None,
+                coordinator: "gone".into(),
+                members: vec!["writer".into()],
+                instructions: String::new(),
+                digest: "crew digest".into(),
+            }],
+            problems: vec![],
+        };
+        let plan = plan(
+            &state,
+            &profiles,
+            &teams,
+            |_| true,
+            |_, _, _| true,
+            room(128),
+        );
+        let ids: Vec<_> = plan.old_files.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["solo"]);
+        let kept = |kind, id: &str, why| MigrationNote::Kept {
+            kind,
+            id: id.into(),
+            why,
+        };
+        assert_eq!(
+            plan.notes,
+            [
+                kept(OldFileKind::Team, "crew", KeptBecause::AgentMissing),
+                kept(OldFileKind::Profile, "gone", KeptBecause::AgentMissing),
+                kept(
+                    OldFileKind::Profile,
+                    "writer",
+                    KeptBecause::Team {
+                        team: "crew".into()
+                    }
+                ),
             ]
         );
     }

@@ -40,6 +40,8 @@ pub enum KeptBecause {
     /// Work items not yet started are still assigned to it, and starting
     /// them reads it.
     WorkItems { count: usize },
+    /// A team that stays reads it: its coordinator or a member.
+    Team { team: String },
 }
 
 /// A migrated profile or team file, by its ID and the digest it had when

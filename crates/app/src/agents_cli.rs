@@ -387,6 +387,9 @@ fn render_plan(plan: &MigrationPlan) -> String {
                     KeptBecause::WorkItems { count } => format!(
                         "keep {kind} file {id}: {count} work items not yet started are assigned to it"
                     ),
+                    KeptBecause::Team { team } => {
+                        format!("keep {kind} file {id}: team {team} stays and reads it")
+                    }
                 }
             }
         });
