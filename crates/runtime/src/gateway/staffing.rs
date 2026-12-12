@@ -165,10 +165,74 @@ fn apply(thread: &mut Thread, staffing: &Staffing, agent: &Agent) {
     thread.named_tools = None;
 }
 
-/// Give each of `agent`'s conversations what it holds now on its project,
-/// after its definition changed, so a grant it lost stops at once (AGT-006,
-/// AUTH-032) and one it gained applies, as a staffing change does. Returns
-/// the conversations changed.
+/// What agent conversation `thread` may hold now: what its agent holds on
+/// its project, nothing once it is unstaffed there; `None` when it is no
+/// agent's conversation or its agent cannot be read (its runs are refused
+/// then, [`check_staffed`]).
+fn held_now(
+    state: &Snapshot,
+    agents: &std::path::Path,
+    thread: &Thread,
+) -> Option<(
+    std::collections::BTreeSet<a206_core::Capability>,
+    std::collections::BTreeMap<String, a206_core::ToolPermission>,
+)> {
+    let agent = thread.agent.as_ref().filter(|a| !a.deleted)?;
+    let definition = crate::agents::find(agents, &agent.id).ok()?;
+    let held = state
+        .staffing
+        .iter()
+        .find(|s| Some(s.project) == thread.project && s.agent == agent.id)
+        .map(|s| definition.holds(&s.capabilities))
+        .unwrap_or_default();
+    Some((held, definition.definition.tool_permissions))
+}
+
+/// Narrow each agent conversation to what its agent holds now, so one
+/// saved under an older rule (a project's grant of what acts beyond it)
+/// keeps nothing its agent no longer holds, nor do its helpers, whose
+/// grants every ancestor's bounds. Nothing is widened. Returns the
+/// conversations changed.
+pub(super) fn narrow_agent_conversations(
+    state: &mut Snapshot,
+    agents: &std::path::Path,
+) -> Vec<Id> {
+    let held: Vec<(Id, std::collections::BTreeSet<a206_core::Capability>)> = state
+        .threads
+        .iter()
+        .filter_map(|t| held_now(state, agents, t).map(|(h, _)| (t.id, h)))
+        .collect();
+    let mut changed = vec![];
+    for (id, held) in held {
+        if let Some(thread) = state.threads.iter_mut().find(|t| t.id == id)
+            && !thread.grant.capabilities.is_subset(&held)
+        {
+            thread.grant.capabilities.retain(|c| held.contains(c));
+            changed.push(id);
+        }
+    }
+    changed
+}
+
+/// Give agent conversation `id`, about to run, exactly what its agent holds
+/// now: an edit to the agent widens a conversation only from its next run
+/// (AGT-006), while narrowing applies at once.
+pub(super) fn grant_for_run(state: &mut Snapshot, agents: &std::path::Path, id: Id) {
+    let Some((held, tools)) = state
+        .thread(id)
+        .and_then(|thread| held_now(state, agents, thread))
+    else {
+        return;
+    };
+    if let Some(thread) = state.threads.iter_mut().find(|t| t.id == id) {
+        thread.grant.capabilities = held;
+        thread.agent_tool_permissions = tools;
+    }
+}
+
+/// Narrow each of `agent`'s conversations to what its new definition gives
+/// on its project, at once (AGT-006, AUTH-032); a grant it gained applies
+/// from each conversation's next run. Returns the conversations changed.
 fn regrant(state: &mut Snapshot, agent: &Agent) -> Vec<Id> {
     let mut changed = vec![];
     let staffing = state.staffing.clone();
@@ -177,18 +241,22 @@ fn regrant(state: &mut Snapshot, agent: &Agent) -> Vec<Id> {
             .as_ref()
             .is_some_and(|a| a.id == agent.id() && !a.deleted)
     }) {
-        let Some(staffed) = staffing
+        let held = staffing
             .iter()
             .find(|s| Some(s.project) == thread.project && s.agent == agent.id())
-        else {
-            // Unstaffed conversations hold nothing already (AGT-033).
-            continue;
-        };
-        let holds = agent.holds(&staffed.capabilities);
-        let tools = &agent.definition.tool_permissions;
-        if thread.grant.capabilities != holds || thread.agent_tool_permissions != *tools {
-            thread.grant.capabilities = holds;
-            thread.agent_tool_permissions = tools.clone();
+            .map(|s| agent.holds(&s.capabilities))
+            .unwrap_or_default();
+        // Tool settings tighten at once and loosen from the next run.
+        let mut tools = thread.agent_tool_permissions.clone();
+        for (tool, permission) in &agent.definition.tool_permissions {
+            let stricter = tools
+                .get(tool)
+                .map_or(*permission, |p| (*p).min(*permission));
+            tools.insert(tool.clone(), stricter);
+        }
+        if !thread.grant.capabilities.is_subset(&held) || thread.agent_tool_permissions != tools {
+            thread.grant.capabilities.retain(|c| held.contains(c));
+            thread.agent_tool_permissions = tools;
             changed.push(thread.id);
         }
     }
@@ -535,7 +603,7 @@ impl Gateway {
         if created {
             crate::agents::unretire(&agents, &id)?;
         }
-        // Its conversations hold what the new definition grants, at once.
+        // Its conversations lose at once what the new definition withdraws.
         let saved = crate::agents::find(&agents, &id)?;
         let changed = regrant(&mut store.state, &saved);
         if !changed.is_empty() {
@@ -824,6 +892,97 @@ fn delete_blockers(
 mod tests {
     use super::*;
     use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
+
+    #[test]
+    fn agent_conversations_narrow_at_once_and_widen_only_when_they_run() {
+        use a206_core::Capability::{Network, ReadWorkspace};
+        let dir = tempfile::tempdir().unwrap();
+        let draft = |everywhere: &[a206_core::Capability]| a206_core::AgentDraft {
+            id: "r".into(),
+            name: "R".into(),
+            role: "r".into(),
+            personality: None,
+            function: a206_core::Function::Research,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: everywhere.iter().copied().collect(),
+            tool_permissions: Default::default(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = crate::agents::save(dir.path(), draft(&[]), None).unwrap();
+        let project = Id::new_v4();
+        let state_dir = tempfile::tempdir().unwrap();
+        let mut state = super::super::Gateway::open(state_dir.path())
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        state.threads.clear();
+        // An older record granted the network on the project.
+        state.staffing.push(Staffing {
+            agent: "r".into(),
+            project,
+            capabilities: [ReadWorkspace, Network].into(),
+            tool_permissions: Default::default(),
+            budget: ToolBudget::default(),
+            daily_tokens: None,
+            default: true,
+        });
+        let mut thread = Thread::new("t".into(), a206_core::Mode::Research);
+        thread.project = Some(project);
+        thread.agent = Some(Box::new(ThreadAgent::from(&saved)));
+        thread.grant.capabilities = [ReadWorkspace, Network].into();
+        let id = thread.id;
+        // A conversation without an agent is left alone.
+        let mut plain = Thread::new("p".into(), a206_core::Mode::Research);
+        plain.grant.capabilities = [Network].into();
+        state.threads.extend([thread, plain]);
+        let grant = |state: &Snapshot, id| state.thread(id).unwrap().grant.capabilities.clone();
+
+        // At open, the network the project granted goes.
+        assert_eq!(narrow_agent_conversations(&mut state, dir.path()), [id]);
+        assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        assert_eq!(grant(&state, state.threads[1].id), [Network].into());
+        assert!(narrow_agent_conversations(&mut state, dir.path()).is_empty());
+
+        // Granted on the agent, the network waits for the next run.
+        let saved =
+            crate::agents::save(dir.path(), draft(&[Network]), Some(&saved.digest)).unwrap();
+        assert!(regrant(&mut state, &saved).is_empty());
+        assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        grant_for_run(&mut state, dir.path(), id);
+        assert_eq!(grant(&state, id), [ReadWorkspace, Network].into());
+        // Withdrawn, it goes at once.
+        let saved = crate::agents::save(dir.path(), draft(&[]), Some(&saved.digest)).unwrap();
+        assert_eq!(regrant(&mut state, &saved), [id]);
+        assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        // Its tool settings tighten at once and loosen from the next run.
+        let tools = |state: &Snapshot| state.thread(id).unwrap().agent_tool_permissions.clone();
+        let mut strict = draft(&[]);
+        strict.tool_permissions = [("t".to_owned(), a206_core::ToolPermission::Deny)].into();
+        let saved = crate::agents::save(dir.path(), strict, Some(&saved.digest)).unwrap();
+        assert_eq!(regrant(&mut state, &saved), [id]);
+        assert_eq!(tools(&state), saved.definition.tool_permissions);
+        let mut loose = draft(&[]);
+        loose.tool_permissions = [("t".to_owned(), a206_core::ToolPermission::Allow)].into();
+        let strict_tools = saved.definition.tool_permissions.clone();
+        let saved = crate::agents::save(dir.path(), loose, Some(&saved.digest)).unwrap();
+        assert!(regrant(&mut state, &saved).is_empty());
+        assert_eq!(tools(&state), strict_tools);
+        grant_for_run(&mut state, dir.path(), id);
+        assert_eq!(tools(&state), saved.definition.tool_permissions);
+        // Unstaffed, it holds nothing.
+        state.staffing.clear();
+        assert_eq!(narrow_agent_conversations(&mut state, dir.path()), [id]);
+        assert!(grant(&state, id).is_empty());
+    }
 
     #[test]
     fn a_day_is_the_date_in_the_users_zone() {

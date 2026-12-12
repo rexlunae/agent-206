@@ -65,7 +65,9 @@ pub enum AgentError {
     TowardProject(Capability),
     #[error("`everywhere` names {0:?}, which the agent's `capabilities` do not allow")]
     AboveOwn(Capability),
-    #[error("`tools` sets at most {MAX_STAFFED_TOOLS} tools, each named by 1–64 ASCII letters, digits, `_` or `-`")]
+    #[error(
+        "`tools` sets at most {MAX_STAFFED_TOOLS} tools, each named by 1–64 ASCII letters, digits, `_` or `-`"
+    )]
     Tools,
     #[error("no agent is named `{0}`")]
     Unknown(String),
@@ -392,7 +394,9 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             return Err(AgentError::AboveCeiling(*above));
         }
     }
-    if file.tools.len() > MAX_STAFFED_TOOLS || !file.tools.keys().all(|t| crate::tools::valid_name(t)) {
+    if file.tools.len() > MAX_STAFFED_TOOLS
+        || !file.tools.keys().all(|t| crate::tools::valid_name(t))
+    {
         return Err(AgentError::Tools);
     }
     if let Some(project) = file.everywhere.iter().find(|c| c.toward_project()) {

@@ -774,6 +774,20 @@ impl Gateway {
                 config: config.clone(),
             })
             .collect();
+        // An agent conversation saved under an older rule keeps nothing its
+        // agent no longer holds (D-14).
+        let narrowed = staffing::narrow_agent_conversations(
+            &mut store.state,
+            &root.join(a206_core::agents::DIRECTORY),
+        );
+        if !narrowed.is_empty() {
+            store.persist_all(
+                narrowed
+                    .into_iter()
+                    .map(|id| EventKind::ThreadChanged { id })
+                    .collect(),
+            )?;
+        }
         let store = Arc::new(Mutex::new(store));
         let extensions = crate::extension_host::ExtensionHost::new(store.clone(), root.to_owned());
         // Enabled, granted extension tools are offered by default; each
@@ -2552,6 +2566,10 @@ impl Gateway {
             )?;
             // Nor once it has used its day's tokens there (AUTH-052).
             staffing::check_day_budget(&store, current)?;
+            // It runs with what its agent holds now (AGT-006).
+            let agents_dir = store.root.join(a206_core::agents::DIRECTORY);
+            staffing::grant_for_run(&mut store.state, &agents_dir, id);
+            let current = store.thread(id)?;
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {

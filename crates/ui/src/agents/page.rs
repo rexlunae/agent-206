@@ -190,6 +190,11 @@ fn About(agent: Definition) -> Element {
                     for capability in everywhere.iter().copied() { Badge { key: "everywhere-{capability:?}", tone: BadgeTone::Success, "{capability.label()}" } }
                 }
             }
+            if !d.tool_permissions.is_empty() {
+                DescriptionItem { term: rsx! { "Tool settings on every project" },
+                    {d.tool_permissions.iter().map(|(tool, setting)| format!("{tool}: {}", setting.label())).collect::<Vec<_>>().join(", ")}
+                }
+            }
             DescriptionItem { term: rsx! { "Hands tickets to" }, {list(&d.routes)} }
             DescriptionItem { term: rsx! { "Reviewed by" }, {list(&d.reviewers)} }
             DescriptionItem { term: rsx! { "Tickets at once" }, numeric: true, "{d.max_active}" }
