@@ -213,7 +213,8 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
     let crew = std::fs::read_to_string(teams_dir.join("crew.migrated")).unwrap();
     std::fs::remove_file(teams_dir.join("crew.migrated")).unwrap();
     let stopped = plan(send(&gateway, Command::MigrationPlan).await);
-    assert_eq!(stopped.old_files.len(), 2, "{stopped:?}");
+    // The team stays, so the profiles it reads stay too.
+    assert!(stopped.old_files.is_empty(), "{stopped:?}");
     std::fs::write(teams_dir.join("crew.migrating"), &crew).unwrap();
     let resumed = plan(send(&gateway, Command::MigrationPlan).await);
     assert_eq!(resumed, applied);
