@@ -5337,7 +5337,23 @@ mod tests {
 
         // Reopening the gateway (running reset_runtime_joshua) must preserve the provider & selections.
         drop(g);
-        let reopened = Gateway::open(root.path()).unwrap();
+        // Saving started a detached catalog refresh that holds its own copy
+        // of the gateway, and so the profile lock, until its probe of the
+        // unused port gives up; on a slow runner that outlasts `drop(g)`.
+        let reopened = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                match Gateway::open(root.path()) {
+                    Err(StoreError::Owned(error))
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                    other => break other.unwrap(),
+                }
+            }
+        };
         let snap2 = reopened.snapshot().unwrap();
         let inst2 = snap2
             .joshua_instances
