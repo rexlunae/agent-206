@@ -229,16 +229,20 @@ pub(super) fn plan(
         *n += 1;
         let short = &project.simple().to_string()[..8];
         let base = format!("{}-{short}", authority.mode.label().to_lowercase());
-        let mut nth = *n;
-        let id = loop {
+        // At most as many tries as the gateway holds agents, plus this
+        // plan's: past that every ID reads as taken (an unreadable agents
+        // directory), and the group stays without an agent.
+        let tries = a206_core::agents::MAX_AGENTS + agents.len() + *n;
+        let free = (*n..=tries).find_map(|nth| {
             let id = match nth {
                 1 => base.clone(),
                 n => format!("{base}-{n}"),
             };
-            if !taken(&id) && !agents.iter().any(|a| a.draft.id == id) {
-                break id;
-            }
-            nth += 1;
+            (!taken(&id) && !agents.iter().any(|a| a.draft.id == id)).then_some(id)
+        });
+        let Some(id) = free else {
+            notes.push(MigrationNote::NoRoom { agent: base });
+            continue;
         };
         let function = function_of(authority.mode);
         let name = match *n {
@@ -890,5 +894,20 @@ mod tests {
             ]
         );
         assert!(plan.staffing.is_empty() && plan.conversations.is_empty());
+    }
+
+    #[test]
+    fn a_group_with_no_free_id_stays_without_an_agent() {
+        let read: &[Capability] = &[Capability::ReadWorkspace];
+        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let plan = plan_of(&state, |_| true);
+        let short = &project.simple().to_string()[..8];
+        assert!(plan.agents.is_empty() && plan.conversations.is_empty());
+        assert_eq!(
+            plan.notes,
+            [MigrationNote::NoRoom {
+                agent: format!("code-{short}")
+            }]
+        );
     }
 }
