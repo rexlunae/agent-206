@@ -33,6 +33,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
   | `model`, `connection` | no | The model it uses, by the name the provider's API lists, and the connection label when several list it | |
   | `helper_models` | no | Models its helpers may use | |
   | `capabilities` | no | The most this agent may hold anywhere; absent means its function's ceiling | |
+  | `everywhere` | no | What it may do on every project it is staffed on: capabilities that act beyond any one project (D-14), within its ceiling; empty by default | |
   | `routes` | no | Agents it may hand tickets to ([Routing](#routing)) | 32 |
   | `reviewers` | no | Agents that review its tickets before they close | 8 |
   | `skills` | no | Skills always offered to it, by name | 32 |
@@ -79,8 +80,13 @@ Manage, and Operate for business work outside code (D-10).
   in the table, and an editable base prompt stored in the user's settings with
   the shipped text as its default.
 - **AGT-011** An agent's effective capability set on a project MUST be the
-  intersection of its function's ceiling, its `capabilities`, and the grant
-  the user gave it on that project (AGT-030).
+  intersection of its function's ceiling and its `capabilities` with: for
+  capabilities toward a project (ReadWorkspace, WriteWorkspace, Execute,
+  GitRead, GitWrite, ReviewPullRequests), the grant the user gave it on that
+  project (AGT-030); for every other capability, its own `everywhere` (D-14).
+  A project's grant of a capability beyond the project MUST count for nothing,
+  and the definition MUST NOT list a capability toward a project in
+  `everywhere`.
 - **AGT-012** Ticket tools ([tickets.md](tickets.md#agent-tools)) MUST NOT need
   a capability: every function may read and update the tickets it holds.
   Which tickets an agent may *create for others* is governed by routing, not
@@ -115,12 +121,14 @@ post.
 ## Authority on a project
 
 An agent is defined once per gateway and **staffed** on the projects it works
-in. Staffing is where the user grants it access to that project.
+in. Staffing is where the user grants it access to that project, and only
+to that project: what acts beyond it is granted on the agent (D-14).
 
 - **AGT-030** A staffing record MUST hold the agent, the project, the
-  capabilities granted there, the tool permissions, the per-run budget and an
-  optional token budget per day. The user alone creates, changes or removes
-  staffing.
+  capabilities toward the project granted there, the tool permissions, the
+  per-run budget and an optional token budget per day. A change that grants a
+  capability beyond the project MUST be refused. The user alone creates,
+  changes or removes staffing.
 - **AGT-031** An agent MUST NOT be assigned a ticket in, or converse in, a
   project it is not staffed on.
 - **AGT-032** Each project MUST have exactly one default agent, staffed there,
@@ -129,6 +137,9 @@ in. Staffing is where the user grants it access to that project.
 - **AGT-033** Removing a staffing record MUST stop the agent's runs in that
   project and leave its open tickets there assigned and shown as waiting on an
   unstaffed agent.
+- **AGT-034** A tool that uses no capability toward a project MUST take its
+  setting from the agent, the same on every project, and a project's staffing
+  MUST set only tools that use a capability toward that project (D-14).
 
 ## Inbox and how an agent is woken
 
@@ -266,10 +277,12 @@ other's credentials unless the manager lends one for a ticket (AUTH-085).
   Manage function, `routes` set to the members, and the team's shared
   instructions appended to each member's instructions under a heading naming
   the team.
-- **AGT-082** Each existing conversation MUST be attached to an agent: for each
-  project and mode in use, a migration agent named after the mode, with that
-  function, staffed with the union of the grants its conversations held.
-  Nothing a conversation could do before MUST become possible after, and
-  nothing it could do MUST be lost without the user being told.
+- **AGT-082** Each existing conversation in a project MUST be attached to an
+  agent: for each mode and authority in use, a migration agent named after
+  the mode, with that function, granted on itself what the conversations held
+  beyond their project and staffed, on every project where they were, with
+  what they held toward it (D-14). Nothing a conversation could do before MUST
+  become possible after, and nothing it could do MUST be lost without the user
+  being told.
 - **AGT-083** Migration MUST be shown to the user as a review before it is
   applied and MUST keep the old files until the user confirms.

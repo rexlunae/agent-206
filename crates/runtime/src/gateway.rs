@@ -774,6 +774,20 @@ impl Gateway {
                 config: config.clone(),
             })
             .collect();
+        // An agent conversation saved under an older rule keeps nothing its
+        // agent no longer holds (D-14).
+        let narrowed = staffing::narrow_agent_conversations(
+            &mut store.state,
+            &root.join(a206_core::agents::DIRECTORY),
+        );
+        if !narrowed.is_empty() {
+            store.persist_all(
+                narrowed
+                    .into_iter()
+                    .map(|id| EventKind::ThreadChanged { id })
+                    .collect(),
+            )?;
+        }
         let store = Arc::new(Mutex::new(store));
         let extensions = crate::extension_host::ExtensionHost::new(store.clone(), root.to_owned());
         // Enabled, granted extension tools are offered by default; each
@@ -2552,6 +2566,13 @@ impl Gateway {
             )?;
             // Nor once it has used its day's tokens there (AUTH-052).
             staffing::check_day_budget(&store, current)?;
+            // It runs with what its agent holds now (AGT-006), installed
+            // only once the run is admitted below.
+            let granted = staffing::grant_for_run(
+                &store.state,
+                &store.root.join(a206_core::agents::DIRECTORY),
+                current,
+            );
             // An ACP agent runs under its own sign-in on a model it
             // chooses; everything else runs on a selected provider model.
             let selection = if current.backend == CodingBackend::Acp {
@@ -2644,6 +2665,8 @@ impl Gateway {
             thread.error = None;
             // The previous run's cost is not this run's.
             thread.run_usage = None;
+            let replaced_grant =
+                granted.map(|held| std::mem::replace(&mut thread.grant.capabilities, held));
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -2663,6 +2686,9 @@ impl Gateway {
                 Err(error) => {
                     if let Some(previous) = previous {
                         *store.thread_mut(id)? = previous;
+                    } else if let Some(grant) = replaced_grant {
+                        // A refused run gains nothing a later save could keep.
+                        store.thread_mut(id)?.grant.capabilities = grant;
                     }
                     return Err(error);
                 }
@@ -2717,6 +2743,8 @@ impl Gateway {
                 }
                 if let Some(previous) = previous {
                     *store.thread_mut(id)? = previous;
+                } else if let Some(grant) = replaced_grant {
+                    store.thread_mut(id)?.grant.capabilities = grant;
                 }
                 // The thread stays as last saved: no run to cancel or steer.
                 self.withdraw(id);
@@ -4385,6 +4413,7 @@ mod tests {
                 model: None,
                 helper_models: vec![],
                 capabilities: None,
+                everywhere: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

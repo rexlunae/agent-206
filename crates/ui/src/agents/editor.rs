@@ -177,6 +177,7 @@ pub(crate) fn AgentDialog(
             model: None,
             helper_models: Vec::new(),
             capabilities: None,
+            everywhere: Default::default(),
             routes: Vec::new(),
             reviewers: Vec::new(),
             skills: Vec::new(),
@@ -206,6 +207,7 @@ pub(crate) fn AgentDialog(
     };
     let mut model = use_signal(|| initial_model);
     let mut own = use_signal(|| start.capabilities.clone());
+    let mut everywhere = use_signal(|| start.everywhere.clone());
     let mut routes = use_signal(|| start.routes.clone());
     let mut reviewers = use_signal(|| start.reviewers.clone());
     let mut max_active = use_signal(|| start.max_active);
@@ -238,6 +240,8 @@ pub(crate) fn AgentDialog(
         model: model.peek().clone(),
         helper_models: kept.helper_models.clone(),
         capabilities: own.peek().clone(),
+        // Only what its function and own set still allow is sent.
+        everywhere: everywhere_within(&everywhere.peek(), *function.peek(), &own.peek()),
         routes: routes.peek().clone(),
         reviewers: reviewers.peek().clone(),
         skills: kept.skills.clone(),
@@ -290,6 +294,13 @@ pub(crate) fn AgentDialog(
         .filter(|chosen| models.read().iter().all(|(choice, _)| choice != chosen))
         .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
     let ceiling = function().ceiling();
+    // What may be granted on the agent: beyond any project, within its
+    // function and its own set.
+    let beyond: Vec<Capability> = ceiling
+        .iter()
+        .copied()
+        .filter(|c| !c.toward_project() && own().as_ref().is_none_or(|own| own.contains(c)))
+        .collect();
     let teammates: Vec<MultiOption> = others
         .value
         .read()
@@ -401,6 +412,15 @@ pub(crate) fn AgentDialog(
                         }
                       }
                     }
+                    Field { label: rsx! { "What it may do on every project" }, hint: rsx! { "These act beyond any one project, so they are granted here, once. Each project's staffing grants what acts on that project." },
+                      Stack {
+                        if beyond.is_empty() { Text { tone: TextTone::Muted, "Its function allows nothing beyond a project." } }
+                        for capability in beyond.iter().copied() {
+                            Toggle { key: "everywhere-{capability:?}", label: rsx! { "{capability.label()}" }, selected: everywhere.read().contains(&capability),
+                                onchange: move |on: bool| everywhere.with_mut(|set| if on { set.insert(capability); } else { set.remove(&capability); }) }
+                        }
+                      }
+                    }
                 },
                 Part::Team => rsx! {
                     if let Some(report) = (others.failure)() {
@@ -430,6 +450,25 @@ pub(crate) fn AgentDialog(
             if let Some(problem) = problem { Text { tone: TextTone::Muted, "{problem}" } }
         }
     } }
+}
+
+/// What of `chosen` an agent of `function` with its own set `own` may be
+/// granted on every project: capabilities beyond any project, within both.
+fn everywhere_within(
+    chosen: &BTreeSet<Capability>,
+    function: Function,
+    own: &Option<BTreeSet<Capability>>,
+) -> BTreeSet<Capability> {
+    let ceiling = function.ceiling();
+    chosen
+        .iter()
+        .copied()
+        .filter(|c| {
+            !c.toward_project()
+                && ceiling.contains(c)
+                && own.as_ref().is_none_or(|own| own.contains(c))
+        })
+        .collect()
 }
 
 /// Add `capability` to the agent's own set, or take it out.
@@ -611,6 +650,21 @@ mod tests {
     #[test]
     fn narrowing_keeps_only_what_is_chosen() {
         let mut own = Some(Function::Code.ceiling());
+        // Granted on the agent: only what acts beyond a project and is
+        // still within its function and own set.
+        let chosen = [
+            Capability::SpawnAgent,
+            Capability::Network,
+            Capability::Execute,
+        ]
+        .into();
+        assert_eq!(
+            everywhere_within(&chosen, Function::Code, &own),
+            [Capability::SpawnAgent].into()
+        );
+        choose(&mut own, Capability::SpawnAgent, false);
+        assert!(everywhere_within(&chosen, Function::Code, &own).is_empty());
+        choose(&mut own, Capability::SpawnAgent, true);
         choose(&mut own, Capability::Execute, false);
         assert!(!own.as_ref().unwrap().contains(&Capability::Execute));
         choose(&mut own, Capability::Execute, true);

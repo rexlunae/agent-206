@@ -146,6 +146,9 @@ pub(super) fn model_label(model: &AgentModel) -> String {
 fn About(agent: Definition) -> Element {
     let d = &agent.definition;
     let ceiling = agent.ceiling();
+    // What it holds on every project it is staffed on: its grant beyond
+    // any one project, within its ceiling.
+    let everywhere = agent.holds(&Default::default());
     let names = super::use_agents();
     let name_of = move |id: &str| {
         names
@@ -179,6 +182,12 @@ fn About(agent: Definition) -> Element {
                 Cluster {
                     if ceiling.is_empty() { Badge { "Nothing" } }
                     for capability in ceiling.iter().copied() { Badge { key: "{capability:?}", tone: BadgeTone::Info, "{capability.label()}" } }
+                }
+            }
+            DescriptionItem { term: rsx! { "On every project" },
+                Cluster {
+                    if everywhere.is_empty() { Badge { "Nothing beyond each project's staffing" } }
+                    for capability in everywhere.iter().copied() { Badge { key: "everywhere-{capability:?}", tone: BadgeTone::Success, "{capability.label()}" } }
                 }
             }
             DescriptionItem { term: rsx! { "Hands tickets to" }, {list(&d.routes)} }

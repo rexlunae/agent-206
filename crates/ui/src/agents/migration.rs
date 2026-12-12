@@ -131,7 +131,7 @@ fn MigrationDialog(
                     for planned in shown.agents.iter().cloned() {
                         ListItem { key: "{planned.draft.id}",
                             headline: rsx! { "{planned.draft.name}" },
-                            supporting: rsx! { "{source(&planned.source)}" },
+                            supporting: rsx! { "{source(&planned.source)}{everywhere(&planned.draft)}" },
                             trailing: rsx! { Badge { tone: BadgeTone::Accent, "{planned.draft.function.label()}" } },
                         }
                     }
@@ -172,6 +172,16 @@ fn MigrationDialog(
 }
 
 /// Where a planned agent comes from, in a line.
+/// What a planned agent is granted on every project, as a sentence after
+/// where it comes from; nothing when it is granted nothing there (D-14).
+fn everywhere(draft: &a206_core::AgentDraft) -> String {
+    if draft.everywhere.is_empty() {
+        return String::new();
+    }
+    let labels: Vec<&str> = draft.everywhere.iter().map(|c| c.label()).collect();
+    format!(". On every project: {}", labels.join(", "))
+}
+
 fn source(source: &AgentSource) -> String {
     match source {
         AgentSource::Profile {
@@ -188,9 +198,13 @@ fn source(source: &AgentSource) -> String {
             }
             line
         }
-        AgentSource::Conversations { mode, .. } => {
-            format!("Carries the project's older {} conversations", mode.label())
-        }
+        AgentSource::Conversations { mode, projects } => match projects.len() {
+            1 => format!("Carries the project's older {} conversations", mode.label()),
+            n => format!(
+                "Carries the older {} conversations of {n} projects, staffed on each",
+                mode.label()
+            ),
+        },
     }
 }
 
@@ -291,6 +305,7 @@ mod tests {
                     model: None,
                     helper_models: vec![],
                     capabilities: None,
+                    everywhere: Default::default(),
                     routes: vec![],
                     reviewers: vec![],
                     skills: vec![],

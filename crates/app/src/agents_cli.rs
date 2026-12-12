@@ -291,8 +291,13 @@ fn render_plan(plan: &MigrationPlan) -> String {
                 }
                 from
             }
-            AgentSource::Conversations { project, mode } => {
-                format!("{} conversations of project {project}", mode.label())
+            AgentSource::Conversations { projects, mode } => {
+                let projects: Vec<String> = projects.iter().map(|p| p.to_string()).collect();
+                format!(
+                    "{} conversations of project {}",
+                    mode.label(),
+                    projects.join(", ")
+                )
             }
         };
         line(format!(
@@ -303,6 +308,11 @@ fn render_plan(plan: &MigrationPlan) -> String {
         ));
         if !draft.routes.is_empty() {
             line(format!("  hands tickets to {}", draft.routes.join(", ")));
+        }
+        // What it is granted on every project, beyond each staffing (D-14).
+        if !draft.everywhere.is_empty() {
+            let granted: Vec<String> = draft.everywhere.iter().map(|c| format!("{c:?}")).collect();
+            line(format!("  may on every project: {}", granted.join(", ")));
         }
     }
     for staffing in &plan.staffing {
@@ -616,7 +626,7 @@ mod tests {
             agents: vec![a206_core::migration::PlannedAgent {
                 draft: agents::from_toml(
                     "lead",
-                    "name = \"Lead\"\nrole = \"Leads.\"\nfunction = \"manage\"\nroutes = [\"reviewer\"]\n",
+                    "name = \"Lead\"\nrole = \"Leads.\"\nfunction = \"manage\"\nroutes = [\"reviewer\"]\neverywhere = [\"spawn_agent\"]\n",
                 )
                 .unwrap(),
                 source: AgentSource::Profile {
@@ -641,6 +651,10 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("hands tickets to reviewer"), "{shown}");
+        assert!(
+            shown.contains("may on every project: SpawnAgent"),
+            "{shown}"
+        );
         assert!(shown.contains("outside any project"), "{shown}");
         assert!(
             shown.ends_with(&format!("agent206 agents migrate --apply {digest}\n")),

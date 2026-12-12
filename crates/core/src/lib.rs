@@ -94,6 +94,27 @@ impl Capability {
             Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
         }
     }
+    /// It acts on one project: its files, commands, repository or pull
+    /// requests. Only these are granted per project, on an agent's staffing
+    /// there; the others act beyond any one project and are granted on the
+    /// agent itself (AGT-011, AGT-030).
+    pub fn toward_project(self) -> bool {
+        match self {
+            Self::ReadWorkspace
+            | Self::WriteWorkspace
+            | Self::Execute
+            | Self::GitRead
+            | Self::GitWrite
+            | Self::ReviewPullRequests => true,
+            Self::Network
+            | Self::Download
+            | Self::Browser
+            | Self::UseSecret
+            | Self::ManageCredentials
+            | Self::SpawnAgent
+            | Self::ReadHarness => false,
+        }
+    }
     /// Grant or withdraw `self` in `capabilities`, preserving read/write
     /// dependency invariants: enabling write adds its required read, and
     /// disabling read removes what depends on it.

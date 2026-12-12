@@ -3205,6 +3205,7 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         model: None,
         helper_models: vec![],
         capabilities: Some([Capability::ReadWorkspace].into()),
+        everywhere: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],
@@ -3347,6 +3348,7 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
         model: None,
         helper_models: vec![],
         capabilities: None,
+        everywhere: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],
@@ -3404,8 +3406,13 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     );
     assert!(staffed().is_empty());
 
+    // What acts beyond the project is granted on the agent, never here.
+    assert_eq!(
+        kind(set(staffing("books", &[Capability::UseSecret], false), None).await),
+        Some(ErrorKind::InvalidRequest)
+    );
     // The first agent on a project becomes its default.
-    let books = staffing("books", &[Capability::UseSecret], false);
+    let books = staffing("books", &[Capability::WriteWorkspace], false);
     assert_eq!(set(books.clone(), None).await, Reply::Ok);
     let books = staffed().remove(0);
     assert!(books.default);
@@ -3432,14 +3439,14 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     assert_eq!(set(books.clone(), Some(cheaper)).await, Reply::Ok);
     // A change names the record it replaces.
     let mut wider = books.clone();
-    wider.capabilities.insert(Capability::Network);
+    wider.capabilities.insert(Capability::ReadWorkspace);
     assert_eq!(
         kind(set(wider.clone(), None).await),
         Some(ErrorKind::Conflict)
     );
     assert_eq!(set(wider.clone(), Some(books.clone())).await, Reply::Ok);
     // Making another agent default moves it: exactly one default.
-    let lead = staffing("lead", &[Capability::SpawnAgent], true);
+    let lead = staffing("lead", &[Capability::GitRead], true);
     assert_eq!(set(lead.clone(), None).await, Reply::Ok);
     let now = staffed();
     let default: Vec<_> = now
@@ -3521,6 +3528,7 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         model: None,
         helper_models: vec![],
         capabilities: None,
+        everywhere: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],
@@ -3589,8 +3597,9 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         panic!("Operate agent conversation refused");
     };
     assert_eq!(books.mode, Mode::Operate);
-    // Staffed with UseSecret, it is offered the credential listing
-    // (AUTH-084), which no other function's ceiling allows.
+    // Granted UseSecret on itself (it acts beyond the project, D-14), it
+    // is offered the credential listing (AUTH-084), which no other
+    // function's ceiling allows. A project's staffing may not grant it.
     let mut secret = staffing("books");
     secret.capabilities.insert(Capability::UseSecret);
     let set = rig
@@ -3599,7 +3608,19 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
             expected: Some(staffing("books")),
         })
         .await;
-    assert_eq!(set, Reply::Ok);
+    assert_eq!(kind(set), Some(ErrorKind::InvalidRequest));
+    let Reply::Agent(books_now) = rig.run(Command::Agent { id: "books".into() }).await else {
+        panic!("no agent");
+    };
+    let mut granted = draft("books", a206_core::Function::Operate, false);
+    granted.everywhere = [Capability::UseSecret].into();
+    let saved = rig
+        .run(Command::SaveAgent {
+            draft: granted,
+            expected_digest: Some(books_now.digest),
+        })
+        .await;
+    assert_eq!(saved, Reply::Ok);
     let Reply::Thread(keeper) = start("books").await else {
         panic!("Operate agent conversation refused");
     };
@@ -4068,6 +4089,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
         }),
         helper_models: vec![],
         capabilities: None,
+        everywhere: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![missing.clone(), listed.clone(), big.clone()],

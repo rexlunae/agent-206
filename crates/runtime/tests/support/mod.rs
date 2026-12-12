@@ -420,13 +420,14 @@ pub async fn connect_reporting(
     (catalog.models[0].key.clone(), requests)
 }
 pub async fn request(gateway: &Gateway, body: Command) -> Reply {
-    gateway
-        .request(a206_protocol::Request {
-            id: Id::new_v4(),
-            body,
-        })
-        .await
-        .body
+    // On the heap: a test awaiting many requests would otherwise hold the
+    // gateway's large request future on the test thread's stack.
+    Box::pin(gateway.request(a206_protocol::Request {
+        id: Id::new_v4(),
+        body,
+    }))
+    .await
+    .body
 }
 /// Start a run in the background; its reply is the finished thread.
 pub fn send(gateway: &Gateway, thread: Id) -> tokio::task::JoinHandle<Reply> {

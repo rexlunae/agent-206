@@ -99,11 +99,12 @@ pub(super) struct Room<F, E> {
     pub exists: E,
 }
 
-/// What a conversation could do: the authority its migration agent's
-/// staffing must give it exactly.
+/// What a conversation could do: the authority its migration agent and
+/// that agent's staffing must give it exactly. It names no project: one
+/// agent carries the conversations of every project that held the same
+/// authority, staffed on each (AGT-082).
 #[derive(PartialEq)]
 struct Authority<'a> {
-    project: Id,
     mode: Mode,
     capabilities: &'a BTreeSet<a206_core::Capability>,
     tool_permissions: &'a BTreeMap<String, ToolPermission>,
@@ -172,6 +173,9 @@ pub(super) fn plan(
                 }),
                 helper_models: vec![],
                 capabilities: profile.capabilities.clone(),
+                // A profile granted nothing itself: its subagents held
+                // what their parent passed on. The user grants it.
+                everywhere: BTreeSet::new(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],
@@ -238,9 +242,11 @@ pub(super) fn plan(
             coordinates.push(team.id.clone());
         }
     }
-    // Conversations: one migration agent for each project, mode and
-    // authority in use (AGT-082).
-    let mut groups: Vec<(Authority<'_>, Vec<&Thread>)> = vec![];
+    // Conversations: one migration agent for each mode and authority in
+    // use, staffed on every project whose conversations held it (AGT-082).
+    // Permissions tie to a project only where they act on it: what acts
+    // beyond the project goes on the agent, the rest on its staffing.
+    let mut groups: Vec<(Authority<'_>, Vec<(Id, &Thread)>)> = vec![];
     for thread in state
         .threads
         .iter()
@@ -258,39 +264,55 @@ pub(super) fn plan(
             continue;
         };
         let authority = Authority {
-            project,
             mode: thread.mode,
             capabilities: &thread.grant.capabilities,
             tool_permissions: &thread.tool_permissions,
             budget: thread.tool_budget,
         };
         match groups.iter_mut().find(|(a, _)| *a == authority) {
-            Some((_, threads)) => threads.push(thread),
-            None => groups.push((authority, vec![thread])),
+            Some((_, threads)) => threads.push((project, thread)),
+            None => groups.push((authority, vec![(project, thread)])),
         }
     }
     let mut staffing: Vec<Staffing> = vec![];
     let mut conversations = vec![];
-    let mut count: BTreeMap<(Id, &str), usize> = BTreeMap::new();
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
     for (authority, threads) in groups {
-        let project = authority.project;
-        let staffed = state
-            .staffing
-            .iter()
-            .filter(|s| s.project == project)
-            .count()
-            + staffing.iter().filter(|s| s.project == project).count();
-        if staffed >= MAX_PER_PROJECT {
-            notes.push(MigrationNote::ProjectFull {
-                project,
-                conversations: threads.len(),
-            });
+        // The projects it is staffed on, in the order first met; a project
+        // already holding the most agents it may keeps its conversations
+        // without an agent.
+        let mut projects: Vec<Id> = vec![];
+        let mut kept: Vec<(Id, &Thread)> = vec![];
+        for (project, thread) in threads {
+            if !projects.contains(&project) {
+                let staffed = state
+                    .staffing
+                    .iter()
+                    .filter(|s| s.project == project)
+                    .count()
+                    + staffing.iter().filter(|s| s.project == project).count();
+                if staffed >= MAX_PER_PROJECT {
+                    match notes.iter_mut().find(|n| {
+                        matches!(n, MigrationNote::ProjectFull { project: p, .. } if *p == project)
+                    }) {
+                        Some(MigrationNote::ProjectFull { conversations, .. }) => *conversations += 1,
+                        _ => notes.push(MigrationNote::ProjectFull {
+                            project,
+                            conversations: 1,
+                        }),
+                    }
+                    continue;
+                }
+                projects.push(project);
+            }
+            kept.push((project, thread));
+        }
+        if projects.is_empty() {
             continue;
         }
-        let n = count.entry((project, authority.mode.label())).or_default();
+        let n = count.entry(authority.mode.label()).or_default();
         *n += 1;
-        let short = &project.simple().to_string()[..8];
-        let base = format!("{}-{short}", authority.mode.label().to_lowercase());
+        let base = authority.mode.label().to_lowercase();
         // At most as many tries as the gateway holds agents, plus this
         // plan's: past that every ID reads as taken (an unreadable agents
         // directory), and the group stays without an agent.
@@ -311,17 +333,21 @@ pub(super) fn plan(
             1 => authority.mode.label().to_owned(),
             n => format!("{} {n}", authority.mode.label()),
         };
-        let project_name = state
-            .projects
-            .iter()
-            .find(|p| p.id == project)
-            .map_or_else(|| project.to_string(), |p| p.name.clone());
+        let ceiling = function.ceiling();
+        let held = |toward: bool| -> BTreeSet<a206_core::Capability> {
+            authority
+                .capabilities
+                .iter()
+                .filter(|c| c.toward_project() == toward && ceiling.contains(c))
+                .copied()
+                .collect()
+        };
         agents.push(PlannedAgent {
             draft: AgentDraft {
                 id: id.clone(),
                 name,
                 role: format!(
-                    "Carries the {} conversations of {project_name} that were started before agents",
+                    "Carries the {} conversations that were started before agents",
                     authority.mode.label()
                 ),
                 personality: None,
@@ -330,6 +356,7 @@ pub(super) fn plan(
                 model: None,
                 helper_models: vec![],
                 capabilities: None,
+                everywhere: held(false),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],
@@ -339,31 +366,28 @@ pub(super) fn plan(
                 disabled: false,
             },
             source: AgentSource::Conversations {
-                project,
+                projects: projects.clone(),
                 mode: authority.mode,
             },
         });
-        let ceiling = function.ceiling();
-        staffing.push(Staffing {
-            agent: id.clone(),
-            project,
-            capabilities: authority
-                .capabilities
-                .intersection(&ceiling)
-                .copied()
-                .collect(),
-            tool_permissions: {
-                // Tools set under an old name are staffed under the new one.
-                let mut permissions = authority.tool_permissions.clone();
-                a206_core::tools::rename_sent_tools(&mut permissions);
-                permissions
-            },
-            budget: authority.budget,
-            daily_tokens: None,
-            // A project's first staffing is its default (AGT-032).
-            default: staffed == 0,
-        });
-        conversations.extend(threads.into_iter().map(|t| PlannedConversation {
+        for project in projects {
+            staffing.push(Staffing {
+                agent: id.clone(),
+                project,
+                capabilities: held(true),
+                tool_permissions: {
+                    // Tools set under an old name are staffed under the new one.
+                    let mut permissions = authority.tool_permissions.clone();
+                    a206_core::tools::rename_sent_tools(&mut permissions);
+                    permissions
+                },
+                budget: authority.budget,
+                daily_tokens: None,
+                // Set below: a project's first staffing is its default.
+                default: false,
+            });
+        }
+        conversations.extend(kept.into_iter().map(|(_, t)| PlannedConversation {
             conversation: t.id,
             title: t.title.clone(),
             agent: id.clone(),
@@ -875,15 +899,10 @@ mod tests {
             |_, _, _| false,
             room(128),
         );
-        let short = &project.simple().to_string()[..8];
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(
             ids,
-            [
-                format!("code-{short}"),
-                format!("code-{short}-2"),
-                format!("plan-{short}")
-            ]
+            ["code".to_owned(), "code-2".to_owned(), "plan".to_owned()]
         );
         let names: Vec<_> = plan.agents.iter().map(|a| a.draft.name.as_str()).collect();
         assert_eq!(names, ["Code", "Code 2", "Plan"]);
@@ -929,10 +948,10 @@ mod tests {
             daily_tokens: None,
             default: true,
         });
-        let first = format!("code-{short}");
+        let first = "code".to_owned();
         let again = plan_of(&state, |id| id == first);
-        assert_eq!(again.agents[0].draft.id, format!("code-{short}-2"));
-        assert_eq!(again.agents[1].draft.id, format!("code-{short}-3"));
+        assert_eq!(again.agents[0].draft.id, "code-2".to_owned());
+        assert_eq!(again.agents[1].draft.id, "code-3".to_owned());
         assert!(again.staffing.iter().all(|s| !s.default));
         assert_ne!(again.digest, plan.digest);
     }
@@ -946,6 +965,72 @@ mod tests {
             |_, _, _| false,
             room(128),
         )
+    }
+
+    #[test]
+    fn one_agent_carries_the_same_authority_on_every_project_and_holds_what_acts_beyond_them() {
+        // Research conversations that read the project and use the network,
+        // on two projects: one agent, granted the network on itself and
+        // staffed on each project with reading it.
+        let held: &[Capability] = &[Capability::ReadWorkspace, Capability::Network];
+        let (_dir, mut state, first) = state(&[(Mode::Research, held)]);
+        let second = Id::new_v4();
+        state.projects.push(Project {
+            id: second,
+            name: "Ledger".into(),
+            root: "/".into(),
+            manager: Id::new_v4(),
+        });
+        let mut elsewhere = Thread::new("t".into(), Mode::Research);
+        elsewhere.project = Some(second);
+        elsewhere.grant.capabilities = held.iter().copied().collect();
+        // The same mode with less beyond its project needs its own agent.
+        let mut narrower = elsewhere.clone();
+        narrower.id = Id::new_v4();
+        narrower.grant.capabilities = [Capability::ReadWorkspace].into();
+        state.threads.extend([elsewhere, narrower.clone()]);
+
+        let plan = plan_of(&state, |_| false);
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.as_str()).collect();
+        assert_eq!(ids, ["research", "research-2"]);
+        let carrier = &plan.agents[0];
+        assert_eq!(carrier.draft.everywhere, [Capability::Network].into());
+        assert_eq!(
+            carrier.source,
+            AgentSource::Conversations {
+                projects: vec![first, second],
+                mode: Mode::Research
+            }
+        );
+        assert!(plan.agents[1].draft.everywhere.is_empty());
+        let staffed: Vec<_> = plan
+            .staffing
+            .iter()
+            .map(|s| {
+                (
+                    s.agent.as_str(),
+                    s.project,
+                    s.capabilities.clone(),
+                    s.default,
+                )
+            })
+            .collect();
+        let read: BTreeSet<_> = [Capability::ReadWorkspace].into();
+        assert_eq!(
+            staffed,
+            [
+                ("research", first, read.clone(), true),
+                ("research", second, read.clone(), true),
+                ("research-2", second, read, false),
+            ]
+        );
+        assert_eq!(plan.conversations.len(), 4);
+        let narrower_agent = plan
+            .conversations
+            .iter()
+            .find(|c| c.conversation == narrower.id)
+            .map(|c| c.agent.as_str());
+        assert_eq!(narrower_agent, Some("research-2"));
     }
 
     #[test]
@@ -1094,7 +1179,7 @@ mod tests {
         assert_eq!(lead.function, Function::Manage);
         assert_eq!(lead.capabilities, Some([Capability::ReadWorkspace].into()));
         assert_eq!(lead.routes, ["member"]);
-        let carrier = format!("code-{}", &state.projects[0].id.simple().to_string()[..8]);
+        let carrier = "code".to_owned();
         assert_eq!(
             plan.notes,
             [
@@ -1123,14 +1208,13 @@ mod tests {
     #[test]
     fn a_group_with_no_free_id_stays_without_an_agent() {
         let read: &[Capability] = &[Capability::ReadWorkspace];
-        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let (_dir, state, _project) = state(&[(Mode::Code, read)]);
         let plan = plan_of(&state, |_| true);
-        let short = &project.simple().to_string()[..8];
         assert!(plan.agents.is_empty() && plan.conversations.is_empty());
         assert_eq!(
             plan.notes,
             [MigrationNote::NoRoom {
-                agent: format!("code-{short}")
+                agent: "code".to_owned()
             }]
         );
     }
@@ -1138,7 +1222,7 @@ mod tests {
     #[test]
     fn a_team_that_does_not_fit_leaves_its_room_to_later_agents() {
         let read: &[Capability] = &[Capability::ReadWorkspace];
-        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let (_dir, state, _project) = state(&[(Mode::Code, read)]);
         let profiles = AgentProfiles {
             profiles: vec![
                 profile("lead", Some(Mode::Code)),
@@ -1166,7 +1250,7 @@ mod tests {
             |_, _, _| false,
             room(1),
         );
-        let carrier = format!("code-{}", &project.simple().to_string()[..8]);
+        let carrier = "code".to_owned();
         let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
         assert_eq!(ids, std::slice::from_ref(&carrier));
         assert_eq!(plan.conversations.len(), 2);

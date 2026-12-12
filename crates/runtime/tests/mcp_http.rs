@@ -376,6 +376,8 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
                 model: None,
                 helper_models: vec![],
                 capabilities: None,
+                // The network acts beyond the project: granted on the agent.
+                everywhere: [Capability::Network].into(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],
@@ -395,7 +397,7 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
             staffing: Staffing {
                 agent: agent.clone(),
                 project: project.id,
-                capabilities: [Capability::Network].into(),
+                capabilities: Default::default(),
                 tool_permissions: Default::default(),
                 budget: ToolBudget::default(),
                 daily_tokens: None,
