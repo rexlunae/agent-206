@@ -168,7 +168,7 @@ impl Gateway {
         check(parent_thread.team.is_none(), agent_teams::TeamError::Nested)?;
         let (models, permissions) = (
             parent_thread.subagent_models.clone(),
-            parent_thread.tool_permissions.clone(),
+            parent_thread.strictest_tool_settings(),
         );
         let mut thread = subagent(&store, parent, spawn, Some(&coordinator))?;
         thread.subagent_models = models;

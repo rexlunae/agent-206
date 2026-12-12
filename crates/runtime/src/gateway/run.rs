@@ -365,9 +365,7 @@ impl Gateway {
             .ancestors
             .iter()
             .filter_map(|t| {
-                t.tool_permissions
-                    .get(&tool)
-                    .copied()
+                t.strictest_tool_setting(&tool)
                     .or_else(|| tools::task_scope(t, &tool))
             })
             .min();

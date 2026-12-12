@@ -1646,6 +1646,7 @@ async fn an_extension_check_trigger_acts_on_its_report_under_the_staffing() {
                 helper_models: vec![],
                 capabilities: None,
                 everywhere: Default::default(),
+                tool_permissions: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

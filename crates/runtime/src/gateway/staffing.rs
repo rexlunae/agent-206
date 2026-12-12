@@ -159,6 +159,7 @@ pub(super) fn check_not_staffed(thread: &Thread) -> Result<()> {
 fn apply(thread: &mut Thread, staffing: &Staffing, agent: &Agent) {
     thread.grant.capabilities = agent.holds(&staffing.capabilities);
     thread.tool_permissions = staffing.tool_permissions.clone();
+    thread.agent_tool_permissions = agent.definition.tool_permissions.clone();
     thread.tool_budget = staffing.budget;
     // Staffed again after a removal: the staffing's tools apply once more.
     thread.named_tools = None;
@@ -184,8 +185,10 @@ fn regrant(state: &mut Snapshot, agent: &Agent) -> Vec<Id> {
             continue;
         };
         let holds = agent.holds(&staffed.capabilities);
-        if thread.grant.capabilities != holds {
+        let tools = &agent.definition.tool_permissions;
+        if thread.grant.capabilities != holds || thread.agent_tool_permissions != *tools {
             thread.grant.capabilities = holds;
+            thread.agent_tool_permissions = tools.clone();
             changed.push(thread.id);
         }
     }
@@ -394,7 +397,11 @@ impl Gateway {
             // Every tool is denied: settings it had become Deny, and an empty
             // task scope denies the rest, here and in every helper below.
             thread.grant.capabilities.clear();
-            for permission in thread.tool_permissions.values_mut() {
+            for permission in thread
+                .tool_permissions
+                .values_mut()
+                .chain(thread.agent_tool_permissions.values_mut())
+            {
                 *permission = a206_core::ToolPermission::Deny;
             }
             thread.named_tools = Some(Default::default());
@@ -726,6 +733,7 @@ pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.subagent_models = fresh.subagent_models;
     thread.grant = fresh.grant;
     thread.tool_permissions = fresh.tool_permissions;
+    thread.agent_tool_permissions = fresh.agent_tool_permissions;
     thread.tool_budget = fresh.tool_budget;
     thread.named_tools = fresh.named_tools;
 }

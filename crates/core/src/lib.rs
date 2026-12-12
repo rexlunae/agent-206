@@ -988,9 +988,15 @@ pub struct Thread {
     /// Why the most recent run failed, cleared when a new run starts.
     #[serde(default)]
     pub error: Option<ErrorReport>,
-    /// The user's per-tool permissions; a tool not listed is denied.
+    /// The user's per-tool permissions; a tool not listed is denied. In an
+    /// agent's conversation these come from its staffing on the project and
+    /// count only for tools that use a capability toward the project.
     #[serde(default)]
     pub tool_permissions: BTreeMap<String, ToolPermission>,
+    /// In an agent's conversation, the agent's own settings, for tools that
+    /// use no capability toward a project (AGT-034, D-14).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_tool_permissions: BTreeMap<String, ToolPermission>,
     #[serde(default)]
     pub tool_budget: ToolBudget,
     /// Tool calls of the current run waiting for the user.
@@ -1096,6 +1102,44 @@ pub struct MemoryFlush {
     pub after: Option<Id>,
 }
 impl Thread {
+    /// The user's setting of tool `name`, which uses `capabilities`: in an
+    /// agent's conversation, its staffing's for a tool that acts on the
+    /// project and the agent's own for any other (AGT-034); elsewhere the
+    /// conversation's.
+    pub fn tool_setting(
+        &self,
+        name: &str,
+        capabilities: &BTreeSet<Capability>,
+    ) -> Option<ToolPermission> {
+        if self.agent.is_some() && !capabilities.iter().any(|c| c.toward_project()) {
+            self.agent_tool_permissions.get(name).copied()
+        } else {
+            self.tool_permissions.get(name).copied()
+        }
+    }
+    /// Every tool either source sets, each at its strictest setting: what a
+    /// helper may copy from this conversation without widening anything.
+    pub fn strictest_tool_settings(&self) -> BTreeMap<String, ToolPermission> {
+        let mut all = self.tool_permissions.clone();
+        for (name, permission) in &self.agent_tool_permissions {
+            all.entry(name.clone())
+                .and_modify(|p| *p = (*p).min(*permission))
+                .or_insert(*permission);
+        }
+        all
+    }
+    /// The strictest setting of tool `name` either source gives, for a
+    /// caller that does not know the tool's capabilities: never looser than
+    /// [`Self::tool_setting`].
+    pub fn strictest_tool_setting(&self, name: &str) -> Option<ToolPermission> {
+        match (
+            self.tool_permissions.get(name),
+            self.agent_tool_permissions.get(name),
+        ) {
+            (Some(a), Some(b)) => Some((*a).min(*b)),
+            (a, b) => a.or(b).copied(),
+        }
+    }
     /// The latest compaction summary in the conversation, if any.
     pub fn latest_compaction(&self) -> Option<Id> {
         self.messages
@@ -1125,6 +1169,7 @@ impl Thread {
             backend_activity: None,
             error: None,
             tool_permissions: BTreeMap::new(),
+            agent_tool_permissions: BTreeMap::new(),
             tool_budget: ToolBudget::default(),
             approvals: vec![],
             prompts: vec![],

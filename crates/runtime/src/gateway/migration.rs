@@ -176,6 +176,7 @@ pub(super) fn plan(
                 // A profile granted nothing itself: its subagents held
                 // what their parent passed on. The user grants it.
                 everywhere: BTreeSet::new(),
+                tool_permissions: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],
@@ -342,6 +343,12 @@ pub(super) fn plan(
                 .copied()
                 .collect()
         };
+        // Tools set under an old name are set under the new one.
+        let renamed = {
+            let mut permissions = authority.tool_permissions.clone();
+            a206_core::tools::rename_sent_tools(&mut permissions);
+            permissions
+        };
         agents.push(PlannedAgent {
             draft: AgentDraft {
                 id: id.clone(),
@@ -357,6 +364,9 @@ pub(super) fn plan(
                 helper_models: vec![],
                 capabilities: None,
                 everywhere: held(false),
+                // Each side counts only for its own tools (AGT-034): the
+                // agent for tools beyond a project, the staffing for the rest.
+                tool_permissions: renamed.clone(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],
@@ -375,12 +385,7 @@ pub(super) fn plan(
                 agent: id.clone(),
                 project,
                 capabilities: held(true),
-                tool_permissions: {
-                    // Tools set under an old name are staffed under the new one.
-                    let mut permissions = authority.tool_permissions.clone();
-                    a206_core::tools::rename_sent_tools(&mut permissions);
-                    permissions
-                },
+                tool_permissions: renamed.clone(),
                 budget: authority.budget,
                 daily_tokens: None,
                 // Set below: a project's first staffing is its default.

@@ -123,6 +123,11 @@ pub struct AgentDraft {
     /// each project's staffing instead.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub everywhere: BTreeSet<Capability>,
+    /// Its settings of tools that use no capability toward a project, the
+    /// same on every project (AGT-034). A setting of a tool that acts on a
+    /// project counts for nothing: each project's staffing sets those.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_permissions: BTreeMap<String, ToolPermission>,
     /// Agents it may hand tickets to, by ID.
     pub routes: Vec<String>,
     /// Agents that review its tickets before they close, by ID.
@@ -328,6 +333,7 @@ mod tests {
                 helper_models: vec![],
                 capabilities: own,
                 everywhere,
+                tool_permissions: BTreeMap::new(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

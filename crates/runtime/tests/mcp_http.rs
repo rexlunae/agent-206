@@ -378,6 +378,7 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
                 capabilities: None,
                 // The network acts beyond the project: granted on the agent.
                 everywhere: [Capability::Network].into(),
+                tool_permissions: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

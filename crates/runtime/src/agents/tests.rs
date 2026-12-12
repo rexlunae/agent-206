@@ -22,6 +22,7 @@ fn draft(id: &str) -> AgentDraft {
         helper_models: vec![],
         capabilities: None,
         everywhere: Default::default(),
+        tool_permissions: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],

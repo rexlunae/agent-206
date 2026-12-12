@@ -331,9 +331,7 @@ pub(crate) fn decide(
     let granted = scope_capabilities(thread, ancestors);
     let missing: BTreeSet<_> = spec.capabilities.difference(&granted).copied().collect();
     let setting = |t: &Thread| {
-        t.tool_permissions
-            .get(&spec.name)
-            .copied()
+        t.tool_setting(&spec.name, &spec.capabilities)
             .unwrap_or_else(|| unset_in(spec, t, thread, ancestors))
     };
     let mut effective = spec.permission.min(setting(thread));
@@ -359,7 +357,7 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     description: routed.spec.description.clone(),
                     capabilities: routed.spec.capabilities.clone(),
                     host_permission: routed.spec.permission,
-                    permission: thread.tool_permissions.get(&routed.spec.name).copied(),
+                    permission: thread.tool_setting(&routed.spec.name, &routed.spec.capabilities),
                     // What a reset leaves, task scope included.
                     default: Some(unset_in(&routed.spec, thread, thread, ancestors)),
                     effective,
@@ -384,18 +382,18 @@ const WITHHELD_NAMES: usize = 48;
 /// are included, never host-written descriptions. Empty when nothing is
 /// withheld.
 pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) -> String {
-    let denied_by_user = |name: &str| {
+    let denied_by_user = |spec: &ToolSpec| {
         std::iter::once(thread)
             .chain(ancestors.iter().copied())
-            .any(|t| match t.tool_permissions.get(name) {
-                Some(permission) => *permission == ToolPermission::Deny,
-                None => task_scope(t, name).is_some(),
+            .any(|t| match t.tool_setting(&spec.name, &spec.capabilities) {
+                Some(permission) => permission == ToolPermission::Deny,
+                None => task_scope(t, &spec.name).is_some(),
             })
     };
     let mut ungranted: BTreeMap<BTreeSet<Capability>, Vec<&str>> = BTreeMap::new();
     for routed in catalog.tools.values() {
         let spec = &routed.spec;
-        if spec.permission == ToolPermission::Deny || denied_by_user(&spec.name) {
+        if spec.permission == ToolPermission::Deny || denied_by_user(spec) {
             continue;
         }
         let (effective, missing) = decide(spec, thread, ancestors);
@@ -609,6 +607,46 @@ mod tests {
             [Capability::ReadWorkspace].into()
         );
     }
+    #[test]
+    fn an_agents_tool_beyond_the_project_takes_the_agents_setting() {
+        use ToolPermission::*;
+        let net = spec("net", Allow, &[Capability::Network]);
+        let read = spec("read", Allow, &[Capability::ReadWorkspace]);
+        let mut thread = Thread::new(String::new(), Mode::Research);
+        thread.grant.capabilities = [Capability::Network, Capability::ReadWorkspace].into();
+        // The staffing's settings, then the agent's own.
+        thread.tool_permissions = [("net".into(), Allow), ("read".into(), Deny)].into();
+        thread.agent_tool_permissions = [("net".into(), Deny), ("read".into(), Allow)].into();
+        // A conversation without an agent has only its own settings.
+        assert_eq!(decide(&net, &thread, &[]).0, Allow);
+        assert_eq!(decide(&read, &thread, &[]).0, Deny);
+        thread.agent = Some(Box::new(a206_core::agents::ThreadAgent {
+            id: "r".into(),
+            name: "R".into(),
+            digest: String::new(),
+            role: String::new(),
+            personality: None,
+            instructions: String::new(),
+            skills: vec![],
+            deleted: false,
+        }));
+        // The network tool acts beyond the project: the agent's setting.
+        assert_eq!(decide(&net, &thread, &[]).0, Deny);
+        // Reading the project: the project's staffing.
+        assert_eq!(decide(&read, &thread, &[]).0, Deny);
+        thread.tool_permissions.insert("read".into(), Allow);
+        thread.agent_tool_permissions.insert("read".into(), Deny);
+        assert_eq!(decide(&read, &thread, &[]).0, Allow);
+        // A helper copying settings without knowing the tool takes the
+        // strictest of the two.
+        assert_eq!(thread.strictest_tool_setting("read"), Some(Deny));
+        assert_eq!(thread.strictest_tool_setting("net"), Some(Deny));
+        assert_eq!(
+            thread.strictest_tool_settings(),
+            [("net".into(), Deny), ("read".into(), Deny)].into()
+        );
+    }
+
     #[test]
     fn withheld_names_tools_waiting_on_the_user_but_not_ones_they_denied() {
         use ToolPermission::*;
