@@ -1,8 +1,10 @@
 //! Credential tools for agents (AUTH-090): `credential_list`,
-//! `credential_lend`, `credential_leases` and `credential_revoke`. An agent
-//! lists the credentials it may use or lend (AUTH-084); a manager lends a
-//! vault credential to another agent of this gateway for the ticket it works
-//! on, sees the leases it gave and received, and revokes those it gave.
+//! `credential_lend`, `credential_leases`, `credential_revoke` and
+//! `credential_access`. An agent lists the credentials it may use or lend
+//! (AUTH-084); a manager lends a vault credential to another agent of this
+//! gateway for the ticket it works on, sees the leases it gave and received,
+//! revokes those it gave, and switches its team's access off and on
+//! (AUTH-097, AGT-095).
 //!
 //! They are offered only to an agent's conversation, and only while the user
 //! has a vault: `credential_list` to one whose grant holds UseSecret, the
@@ -22,6 +24,7 @@ pub const LIST: &str = "credential_list";
 pub const LEND: &str = "credential_lend";
 pub const LEASES: &str = "credential_leases";
 pub const REVOKE: &str = "credential_revoke";
+pub const ACCESS: &str = "credential_access";
 /// The longest a lease may be asked for, in hours (AUTH-085).
 const MAX_HOURS: u64 = a206_vault::MAX_LEASE_SECS / 3600;
 
@@ -150,6 +153,22 @@ impl CredentialHost {
                 }),
                 true,
             ),
+            spec(
+                ACCESS,
+                "Switch an agent of your team's credential access off or on, with a reason the user sees: on one credential, or on every credential whose access list names it, for example to cut it off while its ticket is paused. You cannot add access, raise levels, or turn on access the user turned off. Turning access off also ends the leases that agent gave of those credentials.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "agent": {"type": "string", "description": "The ID of an agent you route tickets to."},
+                        "enabled": {"type": "boolean", "description": "false to switch its access off, true to switch it back on."},
+                        "reason": {"type": "string", "minLength": 1, "maxLength": a206_vault::MAX_DISABLE_REASON, "description": "Why, for the user's record."},
+                        "credential": {"type": "string", "description": "One credential's name; leave out for every credential that lists the agent."}
+                    },
+                    "required": ["agent", "enabled", "reason"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
         ]
     }
 
@@ -165,6 +184,7 @@ impl CredentialHost {
             ],
             LIST | LEASES => &[],
             REVOKE => &["lease"],
+            ACCESS => &["agent", "enabled", "reason", "credential"],
             other => return Err(fail(CredentialToolError::UnknownTool(other.to_owned()))),
         };
         // The gateway denies the call without the grant; never act on one.
@@ -201,6 +221,30 @@ impl CredentialHost {
             LEASES => {
                 let leases = self.lending.leases(agent).await.map_err(report)?;
                 Ok(json!({ "leases": leases }))
+            }
+            ACCESS => {
+                let target = text(args, "agent")?;
+                let enabled = args
+                    .get("enabled")
+                    .ok_or_else(|| fail(CredentialToolError::Missing("enabled")))?
+                    .as_bool()
+                    .ok_or_else(|| fail(CredentialToolError::Type("enabled")))?;
+                let reason = text(args, "reason")?.to_owned();
+                let credential = match args.get("credential") {
+                    None => None,
+                    Some(_) => Some(text(args, "credential")?.to_owned()),
+                };
+                let (outcome, ended) = self
+                    .lending
+                    .switch(agent, target, credential, enabled, reason)
+                    .await
+                    .map_err(report)?;
+                Ok(json!({
+                    "changed": outcome.changed,
+                    "already": outcome.unchanged,
+                    "kept_by_user": outcome.kept_by_user,
+                    "leases_ended": ended,
+                }))
             }
             _ => {
                 let id = text(args, "lease")?
@@ -360,9 +404,9 @@ mod tests {
         // A specialist using credentials sees only what it may use.
         assert_eq!(names(&scope), [LIST]);
         scope.capabilities.insert(Capability::ManageCredentials);
-        assert_eq!(names(&scope), [LIST, LEND, LEASES, REVOKE]);
+        assert_eq!(names(&scope), [LIST, LEND, LEASES, REVOKE, ACCESS]);
         scope.capabilities.remove(&Capability::UseSecret);
-        assert_eq!(names(&scope), [LEND, LEASES, REVOKE]);
+        assert_eq!(names(&scope), [LEND, LEASES, REVOKE, ACCESS]);
         // Outside an agent's conversation there is no lender to name.
         scope.agent = None;
         assert!(names(&scope).is_empty());

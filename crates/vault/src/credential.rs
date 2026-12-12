@@ -238,6 +238,81 @@ impl Vault {
         Ok((count, ended))
     }
 
+    /// `manager` switches `agent`'s entries on or off, with `reason`
+    /// (AUTH-097): on credential `only`, or on every credential whose list
+    /// names the agent. Entries the user disabled stay as they are
+    /// (AUTH-098). Disabling ends the leases the agent gave of the changed
+    /// credentials, in the same write. Naming a credential whose list does
+    /// not name the agent is `NotFound`. The caller checks that `manager`
+    /// manages `agent`.
+    pub fn switch_agent_entries(
+        &mut self,
+        agent: &str,
+        only: Option<&str>,
+        manager: &str,
+        enabled: bool,
+        reason: &str,
+        now: u64,
+    ) -> Result<(crate::SwitchOutcome, Vec<crate::Lease>), Error> {
+        let names: Vec<String> = match only {
+            Some(name) => {
+                self.credential(name)?;
+                vec![name.to_owned()]
+            }
+            None => self
+                .credentials()?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+        };
+        let mut outcome = crate::SwitchOutcome::default();
+        let mut writes: Vec<(String, Zeroizing<String>)> = Vec::new();
+        for name in names {
+            let mut list = self.agent_list(&name)?;
+            let Some(entry) = list.get_mut(agent) else {
+                if only.is_some() {
+                    return Err(Error::NotFound);
+                }
+                continue;
+            };
+            match crate::switch_entry(entry, manager, enabled, reason) {
+                crate::Switched::Changed => {}
+                crate::Switched::AlreadySo => {
+                    outcome.unchanged.push(name);
+                    continue;
+                }
+                crate::Switched::KeptByUser => {
+                    outcome.kept_by_user.push(name);
+                    continue;
+                }
+            }
+            let json = serde_json::to_string(&list).map_err(|_| Error::Corrupted)?;
+            writes.push((agents_key(&name), Zeroizing::new(json)));
+            outcome.changed.push(name);
+        }
+        let mut leases = self.leases()?;
+        let ended = if enabled {
+            Vec::new()
+        } else {
+            crate::end_where(&mut leases, crate::LeaseEnd::LendRemoved, now, |l| {
+                l.lender == agent && outcome.changed.contains(&l.terms.credential)
+            })
+        };
+        let leases_json = crate::leases::leases_json(&leases)?;
+        if !writes.is_empty() {
+            // One write: the entries and the leases they end change together.
+            self.commit(|inner| {
+                for (key, json) in &writes {
+                    inner.set(key, json.as_str());
+                }
+                if !ended.is_empty() {
+                    crate::leases::write_leases(inner, leases_json.as_deref());
+                }
+            })?;
+        }
+        Ok((outcome, ended))
+    }
+
     /// Whether any credential's access list names `agent`, enabled or not,
     /// or an open lease was given by or to it.
     pub fn agent_named(&self, agent: &str, now: u64) -> Result<bool, Error> {
@@ -946,6 +1021,111 @@ mod tests {
             let list = vault.agent_list(name).unwrap();
             assert_eq!(list.keys().collect::<Vec<_>>(), ["kept"]);
         }
+    }
+
+    #[test]
+    fn a_manager_switches_its_agents_entries_and_the_user_wins() {
+        let (_dir, mut vault, password) = unlocked();
+        vault.set_agent_access(true).unwrap();
+        let api = "https://api.example.test".to_owned();
+        let entry = |level, disabled| crate::AgentEntry { level, disabled };
+        let names: Vec<String> = (0..4).map(|_| random()).collect();
+        for (i, name) in names.iter().enumerate() {
+            vault
+                .put_credential(
+                    name,
+                    &CredentialMeta {
+                        destinations: vec![api.clone()],
+                        ..meta(CredentialKind::ApiKey, AccessPolicy::Always)
+                    },
+                    CredentialValue::Single(Secret::new(random())),
+                )
+                .unwrap();
+            let coder = match i {
+                // The user disabled this one; no manager re-enables it.
+                1 => Some(entry(
+                    crate::AgentLevel::Lend,
+                    Some(crate::EntryDisabler::User),
+                )),
+                // This one does not list the coder at all.
+                3 => None,
+                _ => Some(entry(crate::AgentLevel::Lend, None)),
+            };
+            let mut list =
+                crate::AgentList::from([("other".to_owned(), entry(crate::AgentLevel::Use, None))]);
+            if let Some(coder) = coder {
+                list.insert("coder".to_owned(), coder);
+            }
+            vault.set_agent_list(name, &list, 0).unwrap();
+        }
+        let now = 1_000;
+        let lent = vault
+            .lend(
+                "coder",
+                crate::LeaseTerms {
+                    credential: names[0].clone(),
+                    recipient: "other".to_owned(),
+                    ticket: uuid::Uuid::new_v4(),
+                    destinations: vec![api.clone()],
+                    expires_at: now + 600,
+                    max_uses: None,
+                    business_case: "check the deploy".to_owned(),
+                },
+                uuid::Uuid::new_v4(),
+                now,
+            )
+            .unwrap();
+        // Off everywhere the coder is listed, except where the user decided.
+        let (outcome, ended) = vault
+            .switch_agent_entries("coder", None, "lead", false, "ticket paused", now)
+            .unwrap();
+        let mut changed = vec![names[0].clone(), names[2].clone()];
+        changed.sort();
+        let mut got = outcome.changed.clone();
+        got.sort();
+        assert_eq!(got, changed);
+        assert_eq!(outcome.kept_by_user, std::slice::from_ref(&names[1]));
+        assert!(outcome.unchanged.is_empty());
+        // What the coder lent of a switched credential ends in the same write.
+        assert_eq!(ended.iter().map(|l| l.id).collect::<Vec<_>>(), [lent.id]);
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        assert!(matches!(
+            vault.check_agent_use(&names[0], "coder", None, &api, now),
+            Err(Error::Denied(Denial::AgentEntryDisabled))
+        ));
+        let list = vault.agent_list(&names[0]).unwrap();
+        assert_eq!(
+            list["coder"].disabled,
+            Some(crate::EntryDisabler::Manager {
+                agent: "lead".into(),
+                reason: "ticket paused".into()
+            })
+        );
+        // Others' entries and levels are untouched.
+        assert_eq!(list["coder"].level, crate::AgentLevel::Lend);
+        assert_eq!(list["other"].disabled, None);
+        // Back on, one credential at a time; the user's stays off.
+        let (outcome, ended) = vault
+            .switch_agent_entries("coder", Some(&names[0]), "lead", true, "resumed", now)
+            .unwrap();
+        assert_eq!(outcome.changed, std::slice::from_ref(&names[0]));
+        assert!(ended.is_empty());
+        assert!(
+            vault
+                .check_agent_use(&names[0], "coder", None, &api, now)
+                .is_ok()
+        );
+        let (outcome, _) = vault
+            .switch_agent_entries("coder", Some(&names[1]), "lead", true, "resumed", now)
+            .unwrap();
+        assert_eq!(outcome.kept_by_user, std::slice::from_ref(&names[1]));
+        // A credential whose list does not name the agent cannot be switched.
+        assert!(matches!(
+            vault.switch_agent_entries("coder", Some(&names[3]), "lead", false, "x", now),
+            Err(Error::NotFound)
+        ));
+        assert!(!vault.agent_list(&names[3]).unwrap().contains_key("coder"));
     }
 
     #[test]
