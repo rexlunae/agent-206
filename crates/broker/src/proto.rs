@@ -32,12 +32,13 @@ use zeroize::Zeroizing;
 /// [`UseFor`] to provider, git and SSH key calls; 27 adds credential leases
 /// ([`Request::Lend`] and the requests after it); 28 lets the gateway choose
 /// a lease's ID ([`Request::Lend`]'s `id`) and withdraw a lend it never
-/// heard the answer to ([`Request::WithdrawLease`]).
+/// heard the answer to ([`Request::WithdrawLease`]); 29 adds
+/// [`Request::AgentCredentials`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 28;
+pub const BROKER_VERSION: u16 = 29;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -87,6 +88,9 @@ pub const LEASE_VERSION: u16 = 27;
 /// First version where the gateway names a lease's ID and can withdraw a
 /// lend ([`Request::WithdrawLease`]).
 pub const LEASE_ID_VERSION: u16 = 28;
+/// First version that lists what one agent may use
+/// ([`Request::AgentCredentials`], AUTH-084).
+pub const AGENT_CREDENTIALS_VERSION: u16 = 29;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -544,6 +548,12 @@ pub enum Request {
     AgentLeases {
         agent: String,
     },
+    /// Gateway role, version 29: the credentials `agent` may use or lend
+    /// now, by name, kind and destinations, never values (AUTH-084).
+    /// Answered `AgentCredentials`.
+    AgentCredentials {
+        agent: String,
+    },
     /// Gateway role, version 27: every open lease for `ticket` ends, because
     /// it closed (AUTH-085). Answered `Ok`.
     EndTicketLeases {
@@ -664,6 +674,7 @@ impl std::fmt::Debug for Request {
             Self::Reveal { .. } => "Reveal",
             Self::Lend { .. } => "Lend",
             Self::AgentLeases { .. } => "AgentLeases",
+            Self::AgentCredentials { .. } => "AgentCredentials",
             Self::EndTicketLeases { .. } => "EndTicketLeases",
             Self::WithdrawLease { .. } => "WithdrawLease",
             Self::RevokeLease { .. } => "RevokeLease",
@@ -905,6 +916,12 @@ pub enum Reply {
     Leases(Vec<a206_vault::Lease>),
     GatewayPairing {
         token: WireSecret,
+    },
+    /// What one agent may use or lend, since version 29; `more` when the
+    /// list was cut at [`a206_vault::MAX_AGENT_CREDENTIALS`].
+    AgentCredentials {
+        credentials: Vec<a206_vault::AgentCredential>,
+        more: bool,
     },
     /// Whether any access list names the agent asked about, since version 26.
     AgentNamed(bool),

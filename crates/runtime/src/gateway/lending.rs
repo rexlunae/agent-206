@@ -327,6 +327,16 @@ impl Lending {
         .await?
     }
 
+    /// The credentials `agent` may use or lend now (AUTH-084), and whether
+    /// the vault left some out.
+    pub async fn credentials(
+        &self,
+        agent: &str,
+    ) -> Result<(Vec<a206_vault::AgentCredential>, bool)> {
+        let (root, pairing) = self.broker()?;
+        Ok(crate::provider::agent_credentials(&root, pairing.as_ref(), agent.to_owned()).await?)
+    }
+
     /// The leases `agent` gave or received.
     pub async fn leases(&self, agent: &str) -> Result<Vec<a206_vault::Lease>> {
         let (root, pairing) = self.broker()?;

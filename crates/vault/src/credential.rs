@@ -252,6 +252,32 @@ impl Vault {
             .any(|l| l.is_open(now) && (l.lender == agent || l.terms.recipient == agent)))
     }
 
+    /// The credentials `agent` may use or lend at `now` (AUTH-084), by name,
+    /// kind and destinations, and whether more were left out.
+    pub fn agent_credentials(
+        &self,
+        agent: &str,
+        now: u64,
+    ) -> Result<(Vec<crate::AgentCredential>, bool), Error> {
+        let access = self.agent_access()?;
+        if !access {
+            return Ok((Vec::new(), false));
+        }
+        let mut credentials = Vec::new();
+        for (name, meta) in self.credentials()? {
+            let list = self.agent_list(&name)?;
+            credentials.push((name, meta, list));
+        }
+        let leases = self.leases()?;
+        Ok(a206_vault_types::agent_view(
+            access,
+            credentials.iter().map(|(n, m, l)| (n.as_str(), m, l)),
+            &leases,
+            agent,
+            now,
+        ))
+    }
+
     /// Refuse unless credential `name` is bound to `origin`, for a use
     /// through a session the gateway holds, whose value the broker already
     /// gave out when the session opened.

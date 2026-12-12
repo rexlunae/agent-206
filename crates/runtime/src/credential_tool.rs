@@ -1,11 +1,13 @@
-//! Credential tools for agents (AUTH-090): `credential_lend`,
-//! `credential_leases` and `credential_revoke`. A manager lends a vault
-//! credential to another agent of this gateway for the ticket it works on,
-//! sees the leases it gave and received, and revokes those it gave.
+//! Credential tools for agents (AUTH-090): `credential_list`,
+//! `credential_lend`, `credential_leases` and `credential_revoke`. An agent
+//! lists the credentials it may use or lend (AUTH-084); a manager lends a
+//! vault credential to another agent of this gateway for the ticket it works
+//! on, sees the leases it gave and received, and revokes those it gave.
 //!
-//! They are offered only to an agent's conversation whose grant holds
-//! ManageCredentials, and only while the user has a vault, so a specialist
-//! such as a coder never sees them named (RUN-025). Credential values never
+//! They are offered only to an agent's conversation, and only while the user
+//! has a vault: `credential_list` to one whose grant holds UseSecret, the
+//! others to one holding ManageCredentials, so a specialist such as a coder
+//! never sees those named (RUN-025). Credential values never
 //! pass through them: the broker checks and stores each lease (AUTH-085 –
 //! AUTH-088), and the gateway names the lender and the ticket itself.
 use crate::{
@@ -16,6 +18,7 @@ use a206_core::{Capability, ErrorKind, ErrorReport, ToolPermission};
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
+pub const LIST: &str = "credential_list";
 pub const LEND: &str = "credential_lend";
 pub const LEASES: &str = "credential_leases";
 pub const REVOKE: &str = "credential_revoke";
@@ -35,14 +38,14 @@ pub enum CredentialToolError {
     UnknownTool(String),
     #[error("credential tools work only in an agent's conversation")]
     NoAgent,
-    #[error("this conversation may not manage credentials")]
-    NotGranted,
+    #[error("this conversation may not {0}")]
+    NotGranted(&'static str),
 }
 impl crate::error::Classified for CredentialToolError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::UnknownTool(_) => ErrorKind::NotFound,
-            Self::NoAgent | Self::NotGranted => ErrorKind::PermissionDenied,
+            Self::NoAgent | Self::NotGranted(_) => ErrorKind::PermissionDenied,
             _ => ErrorKind::InvalidRequest,
         })
     }
@@ -60,11 +63,42 @@ impl CredentialHost {
         Self { lending }
     }
 
-    /// Whether `scope` may be offered the tools at all.
+    /// Whether `scope` may be offered the managing tools.
     pub fn offered(scope: &ToolScope) -> bool {
         scope.agent.is_some() && scope.capabilities.contains(&Capability::ManageCredentials)
     }
 
+    /// Whether `scope` may be offered `credential_list`.
+    pub fn lists(scope: &ToolScope) -> bool {
+        scope.agent.is_some() && scope.capabilities.contains(&Capability::UseSecret)
+    }
+
+    /// The tools `scope` is offered.
+    pub fn specs_for(scope: &ToolScope) -> Vec<ToolSpec> {
+        let mut specs = Vec::new();
+        if Self::lists(scope) {
+            specs.push(Self::list_spec());
+        }
+        if Self::offered(scope) {
+            specs.extend(Self::specs());
+        }
+        specs
+    }
+
+    pub fn list_spec() -> ToolSpec {
+        ToolSpec {
+            name: LIST.into(),
+            description: "List the vault credentials you may use or lend now: each one's name, kind and the destinations you may use it at, your level on its access list (or none, when you hold it only through leases), and the leases you hold for it. Values are never shown; tools that need a credential use it through the vault by name.".into(),
+            parameters: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            capabilities: [Capability::UseSecret].into(),
+            permission: ToolPermission::Allow,
+            whole_output: true,
+            side_effects: false,
+            waits_for_user: false,
+        }
+    }
+
+    /// The managing tools, for a scope holding ManageCredentials.
     pub fn specs() -> Vec<ToolSpec> {
         let spec = |name: &str, description: String, parameters: Value, side_effects| ToolSpec {
             name: name.into(),
@@ -129,13 +163,17 @@ impl CredentialHost {
                 "max_uses",
                 "business_case",
             ],
-            LEASES => &[],
+            LIST | LEASES => &[],
             REVOKE => &["lease"],
             other => return Err(fail(CredentialToolError::UnknownTool(other.to_owned()))),
         };
         // The gateway denies the call without the grant; never act on one.
-        if !scope.capabilities.contains(&Capability::ManageCredentials) {
-            return Err(fail(CredentialToolError::NotGranted));
+        let (needs, what) = match request.name.as_str() {
+            LIST => (Capability::UseSecret, "use credentials"),
+            _ => (Capability::ManageCredentials, "manage credentials"),
+        };
+        if !scope.capabilities.contains(&needs) {
+            return Err(fail(CredentialToolError::NotGranted(what)));
         }
         let agent = scope
             .agent
@@ -147,6 +185,10 @@ impl CredentialHost {
         }
         let report = |error: crate::gateway::GatewayError| crate::error::report(&error);
         match request.name.as_str() {
+            LIST => {
+                let (credentials, more) = self.lending.credentials(agent).await.map_err(report)?;
+                Ok(json!({ "credentials": credentials, "more": more }))
+            }
             LEND => {
                 let terms = lend_terms(args)?;
                 let lease = self
@@ -224,10 +266,9 @@ impl ToolHost for CredentialHost {
     fn list<'a>(&'a self, scope: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
         Box::pin(async move {
             ToolListing {
-                tools: if Self::offered(scope) && self.lending.has_vault() {
-                    Self::specs()
-                } else {
-                    vec![]
+                tools: match Self::specs_for(scope) {
+                    specs if !specs.is_empty() && self.lending.has_vault() => specs,
+                    _ => vec![],
                 },
                 unavailable: vec![],
             }
@@ -310,12 +351,25 @@ mod tests {
             agent: Some("coder".into()),
             ticket: None,
         };
-        assert!(!CredentialHost::offered(&scope));
+        let names = |scope: &ToolScope| -> Vec<String> {
+            CredentialHost::specs_for(scope)
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect()
+        };
+        // A specialist using credentials sees only what it may use.
+        assert_eq!(names(&scope), [LIST]);
         scope.capabilities.insert(Capability::ManageCredentials);
-        assert!(CredentialHost::offered(&scope));
+        assert_eq!(names(&scope), [LIST, LEND, LEASES, REVOKE]);
+        scope.capabilities.remove(&Capability::UseSecret);
+        assert_eq!(names(&scope), [LEND, LEASES, REVOKE]);
         // Outside an agent's conversation there is no lender to name.
         scope.agent = None;
-        assert!(!CredentialHost::offered(&scope));
+        assert!(names(&scope).is_empty());
+        assert_eq!(
+            CredentialHost::list_spec().capabilities,
+            [Capability::UseSecret].into()
+        );
         for spec in CredentialHost::specs() {
             assert_eq!(spec.capabilities, [Capability::ManageCredentials].into());
             assert!(serde_json::to_vec(&spec.parameters).unwrap().len() < 4096);

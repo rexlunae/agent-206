@@ -534,6 +534,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SshAgent(_)
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
+            | Request::AgentCredentials { .. }
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
@@ -553,6 +554,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::SshAgent(_)
             | Request::Lend { .. }
             | Request::AgentLeases { .. }
+            | Request::AgentCredentials { .. }
             | Request::EndTicketLeases { .. }
             | Request::WithdrawLease { .. }
             | Request::AgentUse { .. }
@@ -953,6 +955,19 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             let mut leases = vault.listed_leases(unix_now()).map_err(vault_error)?;
             leases.retain(|l| l.lender == agent || l.terms.recipient == agent);
             Ok(Outcome::Reply(Reply::Leases(leases_for(session, leases))))
+        }
+        Request::AgentCredentials { agent } => {
+            if session.version < crate::proto::AGENT_CREDENTIALS_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let (vault, _) = paired(shared, session)?;
+            let (credentials, more) = vault
+                .agent_credentials(&agent, unix_now())
+                .map_err(vault_error)?;
+            Ok(Outcome::Reply(Reply::AgentCredentials {
+                credentials,
+                more,
+            }))
         }
         Request::EndTicketLeases { ticket } => {
             lease_version(session)?;

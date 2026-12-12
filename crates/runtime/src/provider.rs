@@ -686,6 +686,35 @@ pub async fn agent_leases(
 ) -> Result<Vec<a206_vault::Lease>, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// The credentials `agent` may use or lend now (AUTH-084), and whether the
+/// vault left some out.
+#[cfg(unix)]
+pub async fn agent_credentials(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    agent: String,
+) -> Result<(Vec<a206_vault::AgentCredential>, bool), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::AGENT_CREDENTIALS_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::AgentCredentials { agent })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::AgentCredentials { credentials, more } => Ok((credentials, more)),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn agent_credentials(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: String,
+) -> Result<(Vec<a206_vault::AgentCredential>, bool), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// `lender` revokes a lease it gave (AUTH-088).
 #[cfg(unix)]
 pub async fn revoke_lease(

@@ -5093,8 +5093,32 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         denied(gateway.call(call("coder", ticket)).await),
         BrokerError::Denied(Denial::LeaseRequired)
     );
+    // Each agent sees only what it may use or lend now (AUTH-084); only
+    // the gateway asks, for the agent whose work it runs.
+    let sees = |agent: &str| Request::AgentCredentials {
+        agent: agent.to_owned(),
+    };
+    let seen = |reply: Result<Reply, ClientError>| match reply {
+        Ok(Reply::AgentCredentials { credentials, more }) => {
+            assert!(!more);
+            credentials
+        }
+        other => panic!("expected credentials, got {other:?}"),
+    };
+    assert_eq!(denied(a.call(sees("lead")).await), BrokerError::Forbidden);
+    let lead = seen(gateway.call(sees("lead")).await);
+    assert_eq!(lead.len(), 1);
+    assert_eq!(lead[0].name, name);
+    assert_eq!(lead[0].level, Some(AgentLevel::Lend));
+    assert_eq!(lead[0].destinations, std::slice::from_ref(&origin));
+    assert!(seen(gateway.call(sees("coder")).await).is_empty());
     let live = lease(gateway.call(lend("lead", terms("coder"))).await);
     assert_eq!(live.state, LeaseState::Live);
+    let coder = seen(gateway.call(sees("coder")).await);
+    assert_eq!(coder.len(), 1);
+    assert_eq!(coder[0].level, None);
+    assert_eq!(coder[0].leases[0].id, live.id);
+    assert_eq!(coder[0].destinations, std::slice::from_ref(&origin));
     assert!(ok(gateway.call(call("coder", ticket)).await));
     // The lease is for its ticket only.
     assert_eq!(
@@ -5134,6 +5158,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
         BrokerError::Forbidden
     );
     gateway.call(revoke(live.id, Some("lead"))).await.unwrap();
+    assert!(seen(gateway.call(sees("coder")).await).is_empty());
     assert_eq!(
         denied(gateway.call(call("coder", ticket)).await),
         BrokerError::Denied(Denial::LeaseRequired)

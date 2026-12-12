@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 
+mod agent_view;
 mod leases;
+pub use agent_view::*;
 pub use leases::*;
 
 /// What kind of secret a credential holds.
