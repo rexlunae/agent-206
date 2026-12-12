@@ -207,6 +207,18 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
             old(OldFileKind::Team, "crew"),
         ]
     );
+    // An apply that stopped after writing all of a team's agents, before
+    // marking the team, is finished by the next plan.
+    let teams_dir = dir.path().join(TEAMS);
+    let crew = std::fs::read_to_string(teams_dir.join("crew.migrated")).unwrap();
+    std::fs::remove_file(teams_dir.join("crew.migrated")).unwrap();
+    let stopped = plan(send(&gateway, Command::MigrationPlan).await);
+    assert_eq!(stopped.old_files.len(), 2, "{stopped:?}");
+    std::fs::write(teams_dir.join("crew.migrating"), &crew).unwrap();
+    let resumed = plan(send(&gateway, Command::MigrationPlan).await);
+    assert_eq!(resumed, applied);
+    std::fs::remove_file(teams_dir.join("crew.migrating")).unwrap();
+    std::fs::write(teams_dir.join("crew.migrated"), &crew).unwrap();
     let Reply::Agents(agents) = send(&gateway, Command::Agents).await else {
         panic!("agents listing failed");
     };

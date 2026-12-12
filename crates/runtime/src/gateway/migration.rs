@@ -30,6 +30,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// holding the digest the file had when it was migrated.
 const MIGRATED: &str = "migrated";
 
+/// The suffix of the marker beside a team file whose agents a migration
+/// started writing, holding the team file's digest.
+const MIGRATING: &str = "migrating";
+
 /// Drop every agent of a team one of whose agents is dropped: a team is
 /// migrated whole or not at all, since its routes and shared instructions
 /// live in its agents and its file is removed once they are written.
@@ -71,6 +75,18 @@ fn incomplete_teams(
         if !more {
             return;
         }
+    }
+}
+
+/// The teams `agent` coordinates or belongs to.
+fn teams_of(agent: &PlannedAgent) -> Vec<&String> {
+    match &agent.source {
+        AgentSource::Profile {
+            coordinates,
+            member_of,
+            ..
+        } => coordinates.iter().chain(member_of).collect(),
+        AgentSource::Conversations { .. } => vec![],
     }
 }
 
@@ -377,20 +393,45 @@ pub(super) fn plan(
         }
     }
     incomplete_teams(teams, &agents, &mut dropped, &mut notes);
+    // Room is given to whole teams: a team that does not fit takes none,
+    // and agents after it may still fit.
     let mut room = gateway.agents;
+    let mut placed: Vec<&str> = vec![];
     for planned in &agents {
-        let id = &planned.draft.id;
-        if dropped.contains(id) {
+        let id = planned.draft.id.as_str();
+        if dropped.iter().any(|d| d == id) || placed.contains(&id) {
             continue;
         }
-        if room == 0 {
-            notes.push(MigrationNote::NoRoom { agent: id.clone() });
-            dropped.push(id.clone());
+        // Every agent joined to this one through teams, transitively.
+        let mut group = vec![planned];
+        let mut grow = true;
+        while grow {
+            grow = false;
+            for other in &agents {
+                if group.iter().any(|g| g.draft.id == other.draft.id) {
+                    continue;
+                }
+                let joined = teams_of(other)
+                    .iter()
+                    .any(|t| group.iter().any(|g| teams_of(g).contains(t)));
+                if joined {
+                    group.push(other);
+                    grow = true;
+                }
+            }
+        }
+        if group.len() <= room {
+            room -= group.len();
+            placed.extend(group.iter().map(|g| g.draft.id.as_str()));
         } else {
-            room -= 1;
+            for member in group {
+                notes.push(MigrationNote::NoRoom {
+                    agent: member.draft.id.clone(),
+                });
+                dropped.push(member.draft.id.clone());
+            }
         }
     }
-    incomplete_teams(teams, &agents, &mut dropped, &mut notes);
     agents.retain(|a| !dropped.contains(&a.draft.id));
     for planned in &mut agents {
         planned.draft.routes.retain(|r| !dropped.contains(r));
@@ -478,27 +519,34 @@ impl Gateway {
         )?;
         let root = store.root.clone();
         let agents_dir = root.join(a206_core::agents::DIRECTORY);
+        let teams_dir = directory(&root, OldFileKind::Team);
+        let migrating: Vec<&a206_core::AgentTeam> = teams
+            .teams
+            .iter()
+            .filter(|t| {
+                plan.agents.iter().any(|a| {
+                    matches!(&a.source, AgentSource::Profile { coordinates, .. }
+                        if coordinates.contains(&t.id))
+                })
+            })
+            .collect();
+        // A team is marked as being migrated first, so if apply stops once
+        // all its profiles are written, a fresh plan still finishes it.
+        for team in &migrating {
+            crate::agent_profiles::set_mark(&teams_dir, &team.id, MIGRATING, Some(&team.digest))?;
+        }
         // Agents first: a conversation is attached only to one that exists.
-        // Each profile and team is marked as soon as its agent is written,
-        // so if a later step fails, a fresh plan lists it as migrated
-        // rather than as an ID collision.
+        // Each profile is marked as soon as its agent is written, so if a
+        // later step fails, a fresh plan lists it as migrated rather than as
+        // an ID collision.
         for planned in &plan.agents {
             crate::agents::save(&agents_dir, planned.draft.clone(), None)?;
             mark_profile(&root, &planned.source)?;
         }
-        // A team only once all its agents are written: one interrupted
-        // before keeps its file.
-        for planned in &plan.agents {
-            if let AgentSource::Profile { coordinates, .. } = &planned.source {
-                for team in teams.teams.iter().filter(|t| coordinates.contains(&t.id)) {
-                    crate::agent_profiles::set_mark(
-                        &directory(&root, OldFileKind::Team),
-                        &team.id,
-                        MIGRATED,
-                        Some(&team.digest),
-                    )?;
-                }
-            }
+        // A team only once all its agents are written.
+        for team in &migrating {
+            crate::agent_profiles::set_mark(&teams_dir, &team.id, MIGRATED, Some(&team.digest))?;
+            crate::agent_profiles::set_mark(&teams_dir, &team.id, MIGRATING, None)?;
         }
         let mut events = vec![];
         for staffing in &plan.staffing {
@@ -548,6 +596,9 @@ impl Gateway {
                 a206_core::profiles::MAX_FILE,
             )?;
             crate::agent_profiles::set_mark(&dir, &file.id, MIGRATED, None)?;
+            if file.kind == OldFileKind::Team {
+                crate::agent_profiles::set_mark(&dir, &file.id, MIGRATING, None)?;
+            }
         }
         Ok(plan_under(&store)?.0)
     }
@@ -585,6 +636,23 @@ fn plan_under(store: &crate::store::Store) -> Result<(MigrationPlan, AgentTeams)
         let dir = directory(root, OldFileKind::Team);
         if let Some(mark) = crate::agent_profiles::mark(&dir, &team.id, MIGRATED)? {
             marks.insert((OldFileKind::Team, team.id.clone()), mark);
+            continue;
+        }
+        // A migration that stopped after writing all of a team's agents:
+        // the team as it was then, and each of its profiles migrated
+        // unchanged, finish it.
+        let started = crate::agent_profiles::mark(&dir, &team.id, MIGRATING)?;
+        let done = |id: &String| {
+            profiles
+                .get(id)
+                .is_none_or(|p| marks.get(&(OldFileKind::Profile, id.clone())) == Some(&p.digest))
+        };
+        if started.as_ref() == Some(&team.digest)
+            && profiles.get(&team.coordinator).is_some()
+            && done(&team.coordinator)
+            && team.members.iter().all(done)
+        {
+            marks.insert((OldFileKind::Team, team.id.clone()), team.digest.clone());
         }
     }
     let taken = |id: &str| {
@@ -975,6 +1043,54 @@ mod tests {
             [MigrationNote::NoRoom {
                 agent: format!("code-{short}")
             }]
+        );
+    }
+
+    #[test]
+    fn a_team_that_does_not_fit_leaves_its_room_to_later_agents() {
+        let read: &[Capability] = &[Capability::ReadWorkspace];
+        let (_dir, state, project) = state(&[(Mode::Code, read)]);
+        let profiles = AgentProfiles {
+            profiles: vec![
+                profile("lead", Some(Mode::Code)),
+                profile("member", Some(Mode::Review)),
+            ],
+            problems: vec![],
+        };
+        let teams = AgentTeams {
+            teams: vec![AgentTeam {
+                id: "crew".into(),
+                name: "Crew".into(),
+                description: None,
+                coordinator: "lead".into(),
+                members: vec!["member".into()],
+                instructions: String::new(),
+                digest: "crew digest".into(),
+            }],
+            problems: vec![],
+        };
+        let plan = plan(
+            &state,
+            &profiles,
+            &teams,
+            |_| false,
+            |_, _, _| false,
+            room(1),
+        );
+        let carrier = format!("code-{}", &project.simple().to_string()[..8]);
+        let ids: Vec<_> = plan.agents.iter().map(|a| a.draft.id.clone()).collect();
+        assert_eq!(ids, std::slice::from_ref(&carrier));
+        assert_eq!(plan.conversations.len(), 2);
+        assert_eq!(
+            plan.notes,
+            [
+                MigrationNote::NoRoom {
+                    agent: "lead".into()
+                },
+                MigrationNote::NoRoom {
+                    agent: "member".into()
+                },
+            ]
         );
     }
 }
