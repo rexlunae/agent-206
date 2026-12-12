@@ -1328,14 +1328,24 @@ impl Gateway {
     async fn abort_failed_joshua_start(
         &self,
         id: Id,
+        generation: u64,
         auto_register_provider: bool,
         err: &crate::joshua::JoshuaError,
     ) -> Result<()> {
-        {
+        let superseded = {
             let mut manager = self.joshua.lock().await;
-            if let Err(stop_err) = manager.stop_instance(id).await {
-                crate::error::handle("stop_failed_joshua_start", &stop_err);
+            let current = manager.current_generation(id);
+            if current.is_some_and(|gen_id| gen_id != generation) {
+                true
+            } else {
+                if let Err(stop_err) = manager.stop_instance_if_generation(id, generation).await {
+                    crate::error::handle("stop_failed_joshua_start", &stop_err);
+                }
+                false
             }
+        };
+        if superseded {
+            return Ok(());
         }
         if !auto_register_provider {
             self.clear_joshua_instance_provider(id)?;
@@ -1367,7 +1377,7 @@ impl Gateway {
 
         let auth = self.joshua_auth(&config)?;
 
-        let pid = {
+        let (pid, generation) = {
             let mut manager = self.joshua.lock().await;
             manager.start_instance(&config, &root).await?
         };
@@ -1392,7 +1402,7 @@ impl Gateway {
         loop {
             let alive = {
                 let mut manager = self.joshua.lock().await;
-                manager.check_instance(id)?
+                manager.check_instance_generation(id, generation)?
             };
             if alive.is_none() {
                 break;
@@ -1412,21 +1422,36 @@ impl Gateway {
         }
 
         if let Some(err) = probe_err {
-            self.abort_failed_joshua_start(id, config.auto_register_provider, &err)
+            self.abort_failed_joshua_start(id, generation, config.auto_register_provider, &err)
                 .await?;
             return Err(err.into());
         }
 
-        let managed_pid = {
+        let (managed_pid, superseded) = {
             let mut manager = self.joshua.lock().await;
-            manager.check_instance(id)?
+            let current = manager.current_generation(id);
+            let superseded = current.is_some_and(|gen_id| gen_id != generation);
+            let managed = if superseded {
+                None
+            } else {
+                manager.check_instance_generation(id, generation)?
+            };
+            (managed, superseded)
         };
+        if superseded {
+            return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
+        }
         let (run_state, models) =
             match crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await {
                 Ok(probed) => probed,
                 Err(err) => {
-                    self.abort_failed_joshua_start(id, config.auto_register_provider, &err)
-                        .await?;
+                    self.abort_failed_joshua_start(
+                        id,
+                        generation,
+                        config.auto_register_provider,
+                        &err,
+                    )
+                    .await?;
                     return Err(err.into());
                 }
             };

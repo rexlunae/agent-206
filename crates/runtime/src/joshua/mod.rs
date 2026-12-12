@@ -128,6 +128,9 @@ struct ManagedProcess {
     label: String,
     #[allow(dead_code)]
     port: u16,
+    /// Unique monotonic launch token so a stale startup rollback can never
+    /// stop or overwrite a replacement process started for the same instance.
+    generation: u64,
 }
 
 /// Owns all gateway-spawned Joshua processes (both multi-instance and legacy single-model).
@@ -135,6 +138,7 @@ struct ManagedProcess {
 pub struct Manager {
     processes: HashMap<Id, ManagedProcess>,
     legacy_id: Option<Id>,
+    next_generation: u64,
 }
 
 /// Default local `~/models` directory.
@@ -361,7 +365,7 @@ fn build_remote_serve_command(remote_dir: &str, args: &[String], clear_api_key: 
     };
     format!(
         "PATH=\"$HOME/.cargo/bin:$PATH\" sh -c '\
-         {env_prefix}mkdir -p \"{remote_dir}\" && \
+         {env_prefix}mkdir -p \"{remote_dir}\" || exit; \
          joshua {joined} </dev/null & \
          pid=$!; \
          trap \"kill $pid 2>/dev/null; wait $pid 2>/dev/null\" INT TERM HUP EXIT; \
@@ -421,12 +425,26 @@ impl Manager {
         Ok(proc.child.id())
     }
 
+    /// Return the active launch generation for `id`, if a managed process is tracked.
+    pub fn current_generation(&self, id: Id) -> Option<u64> {
+        self.processes.get(&id).map(|proc| proc.generation)
+    }
+
+    /// Poll `try_wait` on `id` only if its tracked process matches `generation`.
+    pub fn check_instance_generation(&mut self, id: Id, generation: u64) -> Result<Option<u32>> {
+        if self.current_generation(id) != Some(generation) {
+            return Ok(None);
+        }
+        self.check_instance(id)
+    }
+
     /// Start a configured multi-model Joshua instance (`joshua serve --model-dir ...`).
+    /// Returns `(pid, generation)` where `generation` uniquely identifies this launch.
     pub async fn start_instance(
         &mut self,
         config: &JoshuaInstanceConfig,
         root: &Path,
-    ) -> Result<u32> {
+    ) -> Result<(u32, u64)> {
         validate_instance_config(config)?;
         if self.check_instance(config.id)?.is_some() {
             return Err(JoshuaError::AlreadyRunning);
@@ -488,6 +506,8 @@ impl Manager {
             .map_err(JoshuaError::Spawn)?;
         let stdin = child.stdin.take();
         let pid = child.id().unwrap_or_default();
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         self.processes.insert(
             config.id,
             ManagedProcess {
@@ -495,9 +515,19 @@ impl Manager {
                 stdin,
                 label: config.name.clone(),
                 port: config.local_port,
+                generation,
             },
         );
-        Ok(pid)
+        Ok((pid, generation))
+    }
+
+    /// Stop a gateway-owned Joshua instance only if it still matches `generation`.
+    /// Returns `Ok(true)` if the matching generation was stopped.
+    pub async fn stop_instance_if_generation(&mut self, id: Id, generation: u64) -> Result<bool> {
+        if self.current_generation(id) != Some(generation) {
+            return Ok(false);
+        }
+        self.stop_instance(id).await
     }
 
     /// Stop a gateway-owned Joshua instance. Returns `Ok(true)` if a managed process was stopped.
@@ -614,6 +644,8 @@ impl Manager {
             .spawn()
             .map_err(JoshuaError::Spawn)?;
         let id = Id::new_v4();
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
         self.processes.insert(
             id,
             ManagedProcess {
@@ -621,6 +653,7 @@ impl Manager {
                 stdin: None,
                 label: label.clone(),
                 port,
+                generation,
             },
         );
         self.legacy_id = Some(id);
@@ -1207,6 +1240,7 @@ mod tests {
         let serve = build_remote_serve_command("$HOME/models", &["serve".into()], true);
         assert!(serve.contains("PATH=\"$HOME/.cargo/bin:$PATH\""));
         assert!(serve.contains("unset JOSHUA_API_KEY;"));
+        assert!(serve.contains("mkdir -p \"$HOME/models\" || exit;"));
         assert!(serve.contains("cat >/dev/null"));
         assert!(serve.contains("kill $pid"));
 
@@ -1241,5 +1275,115 @@ mod tests {
         assert!(up.contains("mktemp"));
         assert!(up.contains("[ ! -L \"$dest\" ]"));
         assert!(up.contains("mv -n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_supervisor_terminates_child_on_stdin_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join(".cargo/bin");
+        let models_dir = dir.path().join("models");
+        let pid_file = dir.path().join("child.pid");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_joshua = bin_dir.join("joshua");
+        std::fs::write(
+            &fake_joshua,
+            format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_joshua, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cmd_str =
+            build_remote_serve_command(&models_dir.to_string_lossy(), &["serve".into()], true);
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(&cmd_str)
+            .env("HOME", dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+
+        // Wait for fake joshua to record its exact PID.
+        let child_pid: i32 = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = text.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake joshua did not write its PID");
+
+        // Closing stdin must terminate the launched child, not leave it orphaned.
+        drop(stdin);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("supervisor did not exit after stdin EOF")
+            .unwrap();
+
+        let still_alive = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let status = Command::new("kill")
+                    .args(["-0", &child_pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await
+                    .unwrap();
+                if !status.success() {
+                    return false;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(true);
+        assert!(
+            !still_alive,
+            "launched child PID {child_pid} remained alive after supervisor stdin EOF"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_instance_if_generation_ignores_replacement_process() {
+        let id = Id::new_v4();
+        let mut manager = Manager::default();
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        manager.next_generation = 2;
+        manager.processes.insert(
+            id,
+            ManagedProcess {
+                child,
+                stdin: None,
+                label: "replacement".into(),
+                port: 18331,
+                generation: 2,
+            },
+        );
+        // Stale generation 1 must not stop generation 2.
+        assert!(!manager.stop_instance_if_generation(id, 1).await.unwrap());
+        assert_eq!(manager.current_generation(id), Some(2));
+        assert!(manager.check_instance(id).unwrap().is_some());
+        // Matching generation 2 stops cleanly.
+        assert!(manager.stop_instance_if_generation(id, 2).await.unwrap());
+        assert_eq!(manager.current_generation(id), None);
     }
 }

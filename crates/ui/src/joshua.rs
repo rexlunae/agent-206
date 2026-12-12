@@ -397,7 +397,7 @@ fn InstanceWorkspace(
     let external = instance.run_state.is_external();
     let running = instance.run_state.is_running();
 
-    let mut run_cmd = move |cmd: Command| {
+    let run_cmd = use_callback(move |cmd: Command| {
         if busy() {
             return;
         }
@@ -410,7 +410,7 @@ fn InstanceWorkspace(
             }
             busy.set(false);
         });
-    };
+    });
 
     let tab_value = use_memo(move || Some(active_tab()));
 
@@ -447,7 +447,7 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Primary,
                                 busy: busy(),
-                                onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::StartJoshuaInstance { id }),
                                 "Start"
                             }
                         }
@@ -455,7 +455,7 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 busy: busy(),
-                                onclick: move |_| run_cmd(Command::RestartJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::RestartJoshuaInstance { id }),
                                 "Restart"
                             }
                         }
@@ -463,14 +463,14 @@ fn InstanceWorkspace(
                             Button {
                                 variant: ButtonVariant::Secondary,
                                 availability: Availability::enabled_when(!busy()),
-                                onclick: move |_| run_cmd(Command::StopJoshuaInstance { id }),
+                                onclick: move |_| run_cmd.call(Command::StopJoshuaInstance { id }),
                                 "Stop"
                             }
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
                             availability: Availability::enabled_when(!busy()),
-                            onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
+                            onclick: move |_| run_cmd.call(Command::RefreshJoshuaInstance { id }),
                             "Refresh"
                         }
                         Button {
@@ -530,7 +530,7 @@ fn InstanceWorkspace(
                         Button {
                             variant: ButtonVariant::Ghost,
                             availability: Availability::enabled_when(!busy() && !controllable_owned),
-                            onclick: move |_| run_cmd(Command::DeleteJoshuaInstance { id }),
+                            onclick: move |_| run_cmd.call(Command::DeleteJoshuaInstance { id }),
                             "Remove"
                         }
                     }
@@ -553,7 +553,7 @@ fn InstanceWorkspace(
                             availability: Availability::enabled_when(!busy()),
                             onclick: move |_| {
                                 active_tab.set("deploy".to_owned());
-                                run_cmd(Command::InstallJoshua { id, update: true });
+                                run_cmd.call(Command::InstallJoshua { id, update: true });
                             },
                             "Install Joshua"
                         }
@@ -581,7 +581,7 @@ fn InstanceWorkspace(
                         instance: instance.clone(),
                         downloads,
                         busy,
-                        action_error,
+                        oncommand: move |cmd| run_cmd.call(cmd),
                         onbrowse: move |()| active_tab.set("hub".to_owned()),
                     }
                 }
@@ -597,7 +597,7 @@ fn InstanceWorkspace(
                     DeployTab {
                         instance: instance.clone(),
                         busy,
-                        action_error,
+                        oncommand: move |cmd| run_cmd.call(cmd),
                         onedit,
                     }
                 }
@@ -610,28 +610,15 @@ fn InstanceWorkspace(
 fn ModelsTab(
     instance: JoshuaInstanceState,
     downloads: Vec<Download>,
-    mut busy: Signal<bool>,
-    mut action_error: Signal<Option<ErrorReport>>,
+    busy: Signal<bool>,
+    oncommand: EventHandler<Command>,
     onbrowse: EventHandler<()>,
 ) -> Element {
     let state = use_context::<State>();
     let instance_id = instance.config.id;
     let running = instance.run_state.is_running();
 
-    let mut run_cmd = move |cmd: Command| {
-        if busy() {
-            return;
-        }
-        action_error.set(None);
-        busy.set(true);
-        spawn(async move {
-            match call(cmd).await {
-                Ok(_) => crate::refresh(state).await,
-                Err(report) => action_error.set(Some(report)),
-            }
-            busy.set(false);
-        });
-    };
+    let run_cmd = move |cmd: Command| oncommand.call(cmd);
 
     rsx! {
         Stack {
@@ -985,35 +972,17 @@ fn HubBrowserTab(
 #[component]
 fn DeployTab(
     instance: JoshuaInstanceState,
-    mut busy: Signal<bool>,
-    mut action_error: Signal<Option<ErrorReport>>,
+    busy: Signal<bool>,
+    oncommand: EventHandler<Command>,
     onedit: EventHandler<JoshuaInstanceConfig>,
 ) -> Element {
-    let state = try_consume_context::<State>();
     let id = instance.config.id;
     let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
     let mut force_install = use_signal(|| true);
     let force_checked = use_memo(move || CheckState::from(force_install()));
 
-    let mut run_cmd = move |cmd: Command| {
-        if busy() {
-            return;
-        }
-        action_error.set(None);
-        busy.set(true);
-        spawn(async move {
-            match call(cmd).await {
-                Ok(_) => {
-                    if let Some(state) = state {
-                        crate::refresh(state).await;
-                    }
-                }
-                Err(report) => action_error.set(Some(report)),
-            }
-            busy.set(false);
-        });
-    };
+    let run_cmd = move |cmd: Command| oncommand.call(cmd);
 
     rsx! {
         Stack {
@@ -1495,14 +1464,13 @@ mod tests {
                 credential: None,
             });
             let busy = use_signal(|| false);
-            let action_error = use_signal(|| None);
             rsx! {
                 FutureCss {
                     stylesheets: Stylesheets::Inline,
                     DeployTab {
                         instance,
                         busy,
-                        action_error,
+                        oncommand: |_| {},
                         onedit: |_| {},
                     }
                 }
@@ -1535,14 +1503,13 @@ mod tests {
             });
             instance.installed_version = Some("joshua 0.1.0".into());
             let busy = use_signal(|| false);
-            let action_error = use_signal(|| None);
             rsx! {
                 FutureCss {
                     stylesheets: Stylesheets::Inline,
                     DeployTab {
                         instance,
                         busy,
-                        action_error,
+                        oncommand: |_| {},
                         onedit: |_| {},
                     }
                 }
