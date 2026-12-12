@@ -138,6 +138,8 @@ pub const MAX_AGENT_ENTRIES: usize = 256;
 pub const MAX_AGENT_ID: usize = 64;
 /// Longest reason a manager gives for disabling an entry.
 pub const MAX_DISABLE_REASON: usize = 512;
+/// Most credentials one agent may own (AUTH-094).
+pub const MAX_OWNED_CREDENTIALS: usize = 32;
 
 /// Whether `id` can name an agent: 1–64 lower-case ASCII letters, digits,
 /// `-` or `_`, as agent files are named.
