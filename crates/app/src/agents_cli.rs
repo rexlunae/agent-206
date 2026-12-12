@@ -291,8 +291,13 @@ fn render_plan(plan: &MigrationPlan) -> String {
                 }
                 from
             }
-            AgentSource::Conversations { project, mode } => {
-                format!("{} conversations of project {project}", mode.label())
+            AgentSource::Conversations { projects, mode } => {
+                let projects: Vec<String> = projects.iter().map(|p| p.to_string()).collect();
+                format!(
+                    "{} conversations of project {}",
+                    mode.label(),
+                    projects.join(", ")
+                )
             }
         };
         line(format!(

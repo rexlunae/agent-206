@@ -99,6 +99,7 @@ async fn setup() -> Setup {
         model: None,
         helper_models: vec![],
         capabilities: None,
+        everywhere: Default::default(),
         routes: vec![],
         reviewers: vec![],
         skills: vec![],

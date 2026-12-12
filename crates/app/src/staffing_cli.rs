@@ -166,6 +166,9 @@ fn changed(current: Option<Staffing>, project: uuid::Uuid, options: SetStaffing)
         daily_tokens: None,
         default: false,
     });
+    // What acts beyond the project is granted on the agent: an older
+    // record's grant of it counts for nothing and goes with this change.
+    staffing.capabilities.retain(|c| c.toward_project());
     staffing.capabilities.extend(options.allow);
     for capability in &options.revoke {
         staffing.capabilities.remove(capability);
@@ -283,7 +286,14 @@ mod tests {
         let current = Staffing {
             agent: "coder".into(),
             project: uuid::Uuid::new_v4(),
-            capabilities: [Capability::ReadWorkspace, Capability::Execute].into(),
+            // Network acts beyond the project: an older record's grant of
+            // it goes with the next change.
+            capabilities: [
+                Capability::ReadWorkspace,
+                Capability::Execute,
+                Capability::Network,
+            ]
+            .into(),
             tool_permissions: [
                 ("edit_file".to_owned(), ToolPermission::Allow),
                 ("run".to_owned(), ToolPermission::Ask),

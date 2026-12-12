@@ -188,9 +188,13 @@ fn source(source: &AgentSource) -> String {
             }
             line
         }
-        AgentSource::Conversations { mode, .. } => {
-            format!("Carries the project's older {} conversations", mode.label())
-        }
+        AgentSource::Conversations { mode, projects } => match projects.len() {
+            1 => format!("Carries the project's older {} conversations", mode.label()),
+            n => format!(
+                "Carries the older {} conversations of {n} projects, staffed on each",
+                mode.label()
+            ),
+        },
     }
 }
 
@@ -291,6 +295,7 @@ mod tests {
                     model: None,
                     helper_models: vec![],
                     capabilities: None,
+                    everywhere: Default::default(),
                     routes: vec![],
                     reviewers: vec![],
                     skills: vec![],

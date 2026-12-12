@@ -2,9 +2,10 @@
 //!
 //! An agent is a TOML file in the gateway's protected `agents` directory. It
 //! has a role, an optional personality, a function that fixes the most it may
-//! ever hold, and standing instructions. Definitions only describe an agent:
-//! the authority it gets on a project comes from staffing (AGT-030), never
-//! from its file, and every field can only narrow.
+//! ever hold, and standing instructions. Capabilities that act on one project
+//! are granted per project by staffing (AGT-030); the others are granted on
+//! the agent itself, in `everywhere` (AGT-011). Nothing else in a definition
+//! grants anything.
 use crate::{Capability, Id, Mode, ProfileProblem, ToolBudget, ToolPermission};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,6 +117,12 @@ pub struct AgentDraft {
     pub helper_models: Vec<AgentModel>,
     /// The most it may hold anywhere; absent means its function's ceiling.
     pub capabilities: Option<BTreeSet<Capability>>,
+    /// What it may do on every project it is staffed on: capabilities that
+    /// act beyond any one project ([`Capability::toward_project`] is false),
+    /// within its ceiling. Capabilities toward a project are granted by
+    /// each project's staffing instead.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub everywhere: BTreeSet<Capability>,
     /// Agents it may hand tickets to, by ID.
     pub routes: Vec<String>,
     /// Agents that review its tickets before they close, by ID.
@@ -152,6 +159,22 @@ impl Agent {
             Some(own) => ceiling.intersection(own).copied().collect(),
             None => ceiling,
         }
+    }
+    /// What it holds on a project whose staffing grants `project`: within
+    /// its ceiling, the capabilities toward that project the staffing
+    /// grants and the others its own `everywhere` grants (AGT-011). A
+    /// capability beyond the project in `project` counts for nothing.
+    pub fn holds(&self, project: &BTreeSet<Capability>) -> BTreeSet<Capability> {
+        self.ceiling()
+            .into_iter()
+            .filter(|c| {
+                if c.toward_project() {
+                    project.contains(c)
+                } else {
+                    self.definition.everywhere.contains(c)
+                }
+            })
+            .collect()
     }
 }
 
@@ -271,7 +294,9 @@ pub struct Staffing {
     /// The agent's ID.
     pub agent: String,
     pub project: Id,
-    /// The grant on this project; within the agent's ceiling (AGT-011).
+    /// The grant on this project: only capabilities toward the project
+    /// ([`Capability::toward_project`]), within the agent's ceiling
+    /// (AGT-011). The agent's other capabilities are granted on the agent.
     pub capabilities: BTreeSet<Capability>,
     /// Per-tool settings on this project; an unset tool takes its default.
     pub tool_permissions: BTreeMap<String, ToolPermission>,

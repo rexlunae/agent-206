@@ -376,6 +376,7 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
                 model: None,
                 helper_models: vec![],
                 capabilities: None,
+                everywhere: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

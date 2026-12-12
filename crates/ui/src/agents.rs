@@ -179,6 +179,7 @@ pub(crate) mod tests {
                 model: None,
                 helper_models: Vec::new(),
                 capabilities: None,
+                everywhere: Default::default(),
                 routes: Vec::new(),
                 reviewers: Vec::new(),
                 skills: Vec::new(),

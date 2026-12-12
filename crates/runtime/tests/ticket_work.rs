@@ -54,6 +54,7 @@ impl Desk {
             }),
             helper_models: vec![],
             capabilities: None,
+            everywhere: Default::default(),
             routes: vec![],
             reviewers: vec![],
             skills: vec![],
@@ -1591,6 +1592,7 @@ impl Desk {
                 })
                 .collect(),
             capabilities: None,
+            everywhere: Default::default(),
             routes,
             reviewers,
             skills: vec![],

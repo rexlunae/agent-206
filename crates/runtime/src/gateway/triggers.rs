@@ -951,7 +951,7 @@ impl Gateway {
             .ok_or(GatewayError::Conflict(
                 "the agent is not staffed on the trigger's project",
             ))?;
-        let ceiling = crate::agents::find(&agents, agent)?.ceiling();
+        let definition = crate::agents::find(&agents, agent)?;
         let root = store
             .state
             .projects
@@ -959,14 +959,7 @@ impl Gateway {
             .find(|p| p.id == project)
             .map(|p| PathBuf::from(&p.root))
             .ok_or(GatewayError::NotFound("project: no such project"))?;
-        Ok((
-            root,
-            staffing
-                .capabilities
-                .intersection(&ceiling)
-                .copied()
-                .collect(),
-        ))
+        Ok((root, definition.holds(&staffing.capabilities)))
     }
 
     /// The checklist in `HEARTBEAT.md` at the trigger's project root, read

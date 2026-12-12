@@ -75,9 +75,9 @@ pub enum AgentSource {
         coordinates: Vec<String>,
         member_of: Vec<String>,
     },
-    /// The conversations of one project and mode that held the same
-    /// authority (AGT-082).
-    Conversations { project: Id, mode: Mode },
+    /// The conversations of one mode that held the same authority, on
+    /// every project where they did (AGT-082); it is staffed on each.
+    Conversations { projects: Vec<Id>, mode: Mode },
 }
 
 /// A conversation the migration attaches to an agent.

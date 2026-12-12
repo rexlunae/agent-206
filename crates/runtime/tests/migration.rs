@@ -77,6 +77,7 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
                 model: None,
                 helper_models: vec![],
                 capabilities: None,
+                everywhere: Default::default(),
                 routes: vec![],
                 reviewers: vec![],
                 skills: vec![],

@@ -183,7 +183,16 @@ fn StaffingDialog(
     let mut granted = use_signal(|| {
         start
             .as_ref()
-            .map(|s| s.capabilities.clone())
+            // What acts beyond the project is granted on the agent: an
+            // older record's grant of it counts for nothing and goes with
+            // this change.
+            .map(|s| {
+                s.capabilities
+                    .iter()
+                    .copied()
+                    .filter(|c| c.toward_project())
+                    .collect::<BTreeSet<_>>()
+            })
             .unwrap_or_default()
     });
     let was_default = start.as_ref().is_some_and(|s| s.default);
@@ -201,7 +210,12 @@ fn StaffingDialog(
         .map(|s| s.tool_permissions.clone())
         .unwrap_or_default();
     let project_value = use_memo(move || project().map(|id| id.to_string()));
-    let ceiling = agent.ceiling();
+    // Only what acts on the project is granted here (AGT-030).
+    let ceiling: Vec<Capability> = agent
+        .ceiling()
+        .into_iter()
+        .filter(|c| c.toward_project())
+        .collect();
     let daily_tokens = parse_daily(&daily());
     let ready = project().is_some() && daily_tokens.is_ok();
     let id = agent.definition.id.clone();
@@ -230,9 +244,9 @@ fn StaffingDialog(
                     onchange: move |value: String| project.set(value.parse().ok()) }
             }
         }
-        Field { label: rsx! { "What it may do on this project" }, hint: rsx! { "Only what you tick. It cannot hold more than its definition allows." },
+        Field { label: rsx! { "What it may do on this project" }, hint: rsx! { "Only what you tick. It cannot hold more than its definition allows. What acts beyond this project, such as the network or credentials, is granted on the agent itself." },
             Stack {
-                if ceiling.is_empty() { Text { tone: TextTone::Muted, "Its definition allows no capabilities." } }
+                if ceiling.is_empty() { Text { tone: TextTone::Muted, "Its definition allows nothing that acts on a project." } }
                 for capability in ceiling.iter().copied() {
                     Toggle { key: "{capability:?}", label: rsx! { "{capability.label()}" }, selected: granted.read().contains(&capability),
                         onchange: move |on: bool| granted.with_mut(|set| grant(set, capability, on)) }

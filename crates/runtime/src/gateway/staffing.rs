@@ -152,22 +152,44 @@ pub(super) fn check_not_staffed(thread: &Thread) -> Result<()> {
     )
 }
 
-/// Give `thread` the authority `staffing` grants `agent` there: the grant
-/// within the agent's ceiling, the tool settings and the run budget.
-fn apply(
-    thread: &mut Thread,
-    staffing: &Staffing,
-    ceiling: &std::collections::BTreeSet<a206_core::Capability>,
-) {
-    thread.grant.capabilities = staffing
-        .capabilities
-        .intersection(ceiling)
-        .copied()
-        .collect();
+/// Give `thread` the authority `staffing` grants `agent` there: what the
+/// agent holds on the project (its staffing's grant toward the project and
+/// its own grant beyond it, within its ceiling), the tool settings and the
+/// run budget.
+fn apply(thread: &mut Thread, staffing: &Staffing, agent: &Agent) {
+    thread.grant.capabilities = agent.holds(&staffing.capabilities);
     thread.tool_permissions = staffing.tool_permissions.clone();
     thread.tool_budget = staffing.budget;
     // Staffed again after a removal: the staffing's tools apply once more.
     thread.named_tools = None;
+}
+
+/// Give each of `agent`'s conversations what it holds now on its project,
+/// after its definition changed, so a grant it lost stops at once (AGT-006,
+/// AUTH-032) and one it gained applies, as a staffing change does. Returns
+/// the conversations changed.
+fn regrant(state: &mut Snapshot, agent: &Agent) -> Vec<Id> {
+    let mut changed = vec![];
+    let staffing = state.staffing.clone();
+    for thread in state.threads.iter_mut().filter(|t| {
+        t.agent
+            .as_ref()
+            .is_some_and(|a| a.id == agent.id() && !a.deleted)
+    }) {
+        let Some(staffed) = staffing
+            .iter()
+            .find(|s| Some(s.project) == thread.project && s.agent == agent.id())
+        else {
+            // Unstaffed conversations hold nothing already (AGT-033).
+            continue;
+        };
+        let holds = agent.holds(&staffed.capabilities);
+        if thread.grant.capabilities != holds {
+            thread.grant.capabilities = holds;
+            changed.push(thread.id);
+        }
+    }
+    changed
 }
 
 /// The provider model an agent names: the one entry with its name, on the
@@ -254,6 +276,12 @@ impl Gateway {
         // read under the state lock so a delete cannot slip in between.
         let agent = crate::agents::find(&agents, &staffing.agent)?;
         check(
+            staffing.capabilities.iter().all(|c| c.toward_project()),
+            GatewayError::Invalid(
+                "a project's staffing grants only what acts on that project; grant the rest on the agent",
+            ),
+        )?;
+        check(
             staffing.capabilities.is_subset(&agent.ceiling()),
             GatewayError::Denied(
                 "an agent cannot be granted more than its function and definition allow",
@@ -302,7 +330,6 @@ impl Gateway {
         let project = staffing.project;
         // The agent's conversations on the project take the new authority
         // at once; running calls re-check it (AUTH-032).
-        let ceiling = agent.ceiling();
         let mut changed = vec![];
         for thread in store.state.threads.iter_mut().filter(|t| {
             t.project == Some(project)
@@ -310,7 +337,7 @@ impl Gateway {
                     .as_ref()
                     .is_some_and(|a| a.id == staffing.agent && !a.deleted)
         }) {
-            apply(thread, &staffing, &ceiling);
+            apply(thread, &staffing, &agent);
             changed.push(thread.id);
         }
         match current {
@@ -485,7 +512,7 @@ impl Gateway {
         checked: Option<String>,
     ) -> Result<()> {
         let agents = self.state_dir(a206_core::agents::DIRECTORY)?;
-        let store = self.lock()?;
+        let mut store = self.lock()?;
         if expected_digest.is_none() {
             check(
                 crate::agents::retired(&agents, &draft.id)? == checked,
@@ -505,15 +532,33 @@ impl Gateway {
                 .staffing
                 .iter()
                 .filter(|s| s.agent == draft.id)
-                .all(|s| s.capabilities.is_subset(&ceiling)),
+                .flat_map(|s| s.capabilities.iter())
+                // A staffing's grant beyond its project counts for nothing.
+                .filter(|c| c.toward_project())
+                .all(|c| ceiling.contains(c)),
             GatewayError::Conflict(
                 "narrow this agent's grants on its projects before narrowing the agent",
             ),
         )?;
-        let created = expected_digest.is_none().then(|| draft.id.clone());
+        let id = draft.id.clone();
+        let created = expected_digest.is_none();
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
-        if let Some(id) = created {
+        if created {
             crate::agents::unretire(&agents, &id)?;
+        }
+        // Its conversations hold what the new definition grants, at once.
+        let saved = crate::agents::find(&agents, &id)?;
+        let changed = regrant(&mut store.state, &saved);
+        if !changed.is_empty() {
+            store.persist_all(
+                changed
+                    .into_iter()
+                    .map(|id| EventKind::ThreadChanged { id })
+                    .collect(),
+            )?;
+            drop(store);
+            self.policy_changed();
+            self.grants_changed()?;
         }
         Ok(())
     }
@@ -662,7 +707,7 @@ pub(super) fn agent_thread(
     thread.grant.models.extend(model.clone());
     thread.subagent_models = helpers;
     thread.model = model;
-    apply(&mut thread, &staffing, &definition.ceiling());
+    apply(&mut thread, &staffing, &definition);
     Ok(thread)
 }
 

@@ -55,6 +55,10 @@ pub enum AgentError {
     Avatar,
     #[error("`capabilities` names {0:?}, which the agent's function never allows")]
     AboveCeiling(Capability),
+    #[error("`everywhere` names {0:?}, which acts on one project: grant it on the agent's staffing there")]
+    TowardProject(Capability),
+    #[error("`everywhere` names {0:?}, which the agent's `capabilities` do not allow")]
+    AboveOwn(Capability),
     #[error("no agent is named `{0}`")]
     Unknown(String),
     #[error("agent `{0}` could not be read")]
@@ -80,6 +84,8 @@ impl crate::error::Classified for AgentError {
             | Self::MaxActive
             | Self::Avatar
             | Self::AboveCeiling(_)
+            | Self::TowardProject(_)
+            | Self::AboveOwn(_)
             | Self::Unusable(..) => ErrorKind::InvalidRequest,
         })
     }
@@ -121,6 +127,8 @@ struct File {
     helper_models: Vec<FileModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     capabilities: Option<BTreeSet<Capability>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    everywhere: BTreeSet<Capability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     routes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -219,6 +227,7 @@ pub fn to_toml(draft: AgentDraft) -> Result<String, AgentError> {
             })
             .collect(),
         capabilities: draft.capabilities,
+        everywhere: draft.everywhere,
         routes: draft.routes,
         reviewers: draft.reviewers,
         skills: draft.skills,
@@ -371,6 +380,18 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             return Err(AgentError::AboveCeiling(*above));
         }
     }
+    if let Some(project) = file.everywhere.iter().find(|c| c.toward_project()) {
+        return Err(AgentError::TowardProject(*project));
+    }
+    let ceiling = file.function.ceiling();
+    if let Some(above) = file.everywhere.iter().find(|c| !ceiling.contains(c)) {
+        return Err(AgentError::AboveCeiling(*above));
+    }
+    if let Some(own) = &file.capabilities
+        && let Some(above) = file.everywhere.iter().find(|c| !own.contains(c))
+    {
+        return Err(AgentError::AboveOwn(*above));
+    }
     let agent_id = |field| {
         let id = source.id.clone();
         move |name: &str| {
@@ -427,6 +448,7 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             model,
             helper_models,
             capabilities: file.capabilities,
+            everywhere: file.everywhere,
             routes,
             reviewers,
             skills,
