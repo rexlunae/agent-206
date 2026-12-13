@@ -678,6 +678,20 @@ impl Gateway {
                         GatewayError::Conflict("the ticket is already that agent's"),
                     )?;
                     if let (Some(agent), Some(definition)) = (agent, &definition) {
+                        // A manager moving its team's work keeps it within
+                        // the team: its routes only, not its reviewers or
+                        // the ticket's requester (AGT-092).
+                        if next.owner != Party::Agent(agent.to_owned())
+                            && let Party::Agent(target) = &to
+                            && !team.contains(target)
+                        {
+                            return Err(GatewayError::NotRouted {
+                                agent: agent.to_owned(),
+                                to: target.clone(),
+                                routes: team.to_vec(),
+                                reviewers: vec![],
+                            });
+                        }
                         routed(definition, agent, &next.requester, &to)?;
                     }
                     check_party(&store, &agents, next.project, &to)?;

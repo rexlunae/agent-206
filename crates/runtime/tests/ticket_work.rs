@@ -1796,9 +1796,16 @@ async fn a_manager_moves_waiting_work_among_its_team() {
     let desk = Desk::open(workspace.path(), gateway, None, 1).await;
     let peer = desk.add_agent(vec![], None, 8).await;
     let outsider = desk.add_agent(vec![], None, 8).await;
+    let reviewer = desk.add_agent(vec![], None, 8).await;
     let team = vec![desk.agent.clone(), peer.clone()];
     let lead = desk
-        .add_agent_as(team.clone(), vec![], None, 8, Function::Manage)
+        .add_agent_as(
+            team.clone(),
+            vec![reviewer.clone()],
+            None,
+            8,
+            Function::Manage,
+        )
         .await;
     let coder = desk.add_agent(team, None, 8).await;
     let ticket = desk
@@ -1826,6 +1833,12 @@ async fn a_manager_moves_waiting_work_among_its_team() {
         .await
         .unwrap_err();
     assert!(astray.to_string().contains("routes"), "{astray}");
+    // Its reviewers take its own work, never its team's.
+    let outside = tools
+        .change(by_lead, &lead, &ticket.key, Some(at), hand(&reviewer), None)
+        .await
+        .unwrap_err();
+    assert!(outside.to_string().contains(&reviewer), "{outside}");
     let moved = tools
         .change(by_lead, &lead, &ticket.key, Some(at), hand(&peer), None)
         .await
