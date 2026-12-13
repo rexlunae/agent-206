@@ -14,6 +14,8 @@ mod messenger_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod operations_cli;
 #[cfg(not(target_arch = "wasm32"))]
+mod peer_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod profiles_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod running_cli;
@@ -175,6 +177,11 @@ mod native {
             /// List only this project's staffing: its ID or exact name.
             #[arg(long)]
             project: Option<String>,
+        },
+        /// List the gateways paired with this one, pair one or unpair one.
+        Peer {
+            #[command(subcommand)]
+            command: Option<crate::peer_cli::PeerAction>,
         },
         /// Show the agent profiles subagents can start from, and any profile
         /// file that could not be used.
@@ -1415,6 +1422,9 @@ mod native {
                 }
                 if let Action::Staffing { command, project } = action {
                     return crate::staffing_cli::run(&client, command, project).await;
+                }
+                if let Action::Peer { command } = action {
+                    return crate::peer_cli::run(&client, command).await;
                 }
                 if let Action::Profiles = action {
                     return crate::profiles_cli::run(&client).await;

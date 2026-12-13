@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod day_tokens;
+mod peers;
 mod tickets;
 /// A ticket for tests outside the store.
 #[cfg(test)]
@@ -137,6 +138,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS job_runs_by_job ON job_runs(job, seq);")?;
         db.execute_batch(tickets::SCHEMA)?;
         db.execute_batch(day_tokens::SCHEMA)?;
+        db.execute_batch(peers::SCHEMA)?;
         db.execute_batch(triggers::SCHEMA)?;
         triggers::migrate(&db)?;
         triggers::unrecorded(&db)?;

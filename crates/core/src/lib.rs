@@ -14,6 +14,7 @@ pub mod imports;
 pub mod joshua;
 pub mod migration;
 pub mod operations;
+pub mod peers;
 pub mod profiles;
 pub mod prompts;
 pub mod search;
@@ -2243,6 +2244,21 @@ pub enum Command {
     RemoveWatcher {
         id: Id,
     },
+    /// The gateways paired with this one (FED-001).
+    Peers,
+    /// Pair with another gateway: record `key` (an OpenSSH `ssh-ed25519`
+    /// line) under `name`. `fingerprint` is the one the user confirmed with
+    /// the other side; a pairing whose key has another is refused. Only the
+    /// user pairs (FED-001).
+    PairPeer {
+        name: String,
+        key: String,
+        fingerprint: String,
+    },
+    /// Remove a pairing (FED-003).
+    UnpairPeer {
+        name: String,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -2370,6 +2386,9 @@ impl Command {
             Self::Watchers => "watchers",
             Self::AddWatcher { .. } => "add_watcher",
             Self::RemoveWatcher { .. } => "remove_watcher",
+            Self::Peers => "peers",
+            Self::PairPeer { .. } => "pair_peer",
+            Self::UnpairPeer { .. } => "unpair_peer",
         }
     }
 }
@@ -2420,6 +2439,8 @@ pub enum Reply {
     JoshuaInstance(Box<JoshuaInstanceState>),
     HubModels(Vec<HubModelSummary>),
     HubFiles(Vec<HubGgufFile>),
+    Peers(Vec<peers::Peer>),
+    Peer(Box<peers::Peer>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

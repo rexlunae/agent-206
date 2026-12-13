@@ -52,10 +52,12 @@ name = "a206-core"
 version = "0.1.0"
 dependencies = [
  "a206-extension-abi",
+ "base64 0.22.1",
  "jiff",
  "rmp-serde",
  "serde",
  "serde_bytes",
+ "sha2",
  "thiserror 2.0.21",
  "toml 0.9.12+spec-1.1.0",
  "url",

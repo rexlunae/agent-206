@@ -14,6 +14,9 @@ jiff = "0.2"
 uuid.workspace = true
 url.workspace = true
 zeroize.workspace = true
+# Fingerprints of paired gateways' keys (FED-001).
+sha2.workspace = true
+base64 = "0.22"
 [dev-dependencies]
 rmp-serde.workspace = true
 toml.workspace = true
