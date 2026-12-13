@@ -192,7 +192,7 @@ pub(crate) fn Subagents(thread: Uuid) -> Element {
         h3 { "Helpers" }
         match delegator {
             Some(Some((parent, title))) => rsx! { Text { tone: TextTone::Muted, "Delegated from "
-                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: parent, split: None, message: None }.to_string(), "{title}" }
+                LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::chat(parent).to_string(), "{title}" }
             } },
             Some(None) => rsx! { Text { tone: TextTone::Muted, "Delegated from a conversation that no longer exists." } },
             None => rsx! {},
@@ -213,7 +213,7 @@ fn Branch(nodes: Vec<Node>) -> Element {
     rsx! {
         for node in nodes {
             { let (tone, label) = self::state(&node.state);
-              rsx! { NavLink { key: "{node.id}", label: node.title.clone(), href: Route::Chat { id: node.id, split: None, message: None }.to_string(),
+              rsx! { NavLink { key: "{node.id}", label: node.title.clone(), href: Route::chat(node.id).to_string(),
                   meta: rsx! { Badge { tone, "{label}" } " " Badge { tone: BadgeTone::Accent, "{node.mode.label()}" }
                       if let Some(agent) = &node.works_as { " " Badge { "As {agent}" } }
                       if node.more { " " Badge { "More helpers inside" } } },

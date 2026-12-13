@@ -149,7 +149,17 @@ pub(crate) fn profile_choices() -> Vec<GatewayChoice> {
 /// came from the gateway before, so the snapshot is emptied, the window goes
 /// Home and the new gateway is read afresh.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorReport> {
+pub(crate) fn switch_gateway(state: State, name: &str) -> Result<(), ErrorReport> {
+    switch_gateway_to(state, name, Route::Workspace {})
+}
+/// [`switch_gateway`], then open `destination` there, as a link that named
+/// the gateway asks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn switch_gateway_to(
+    mut state: State,
+    name: &str,
+    destination: Route,
+) -> Result<(), ErrorReport> {
     use a206_runtime::connection;
     if state.gateway_busy.peek().is_some() {
         return Err(ErrorReport::new(
@@ -190,7 +200,7 @@ pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorRe
     state.gateway.set(None);
     state.outage.set(None);
     state.error.set(None);
-    state.navigator.push(Route::Workspace {});
+    state.navigator.push(destination);
     dioxus::core::spawn_forever(refresh(state));
     Ok(())
 }
@@ -457,11 +467,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
         match call(command).await {
             Ok(Reply::Thread(thread)) => {
                 if navigate {
-                    destination = Some(Route::Chat {
-                        id: thread.id,
-                        split: None,
-                        message: None,
-                    });
+                    destination = Some(Route::chat(thread.id));
                 }
                 state.status.set(String::new());
                 state.error.set(None);
@@ -553,6 +559,7 @@ pub(crate) fn start_chat_with_provider(
                 }
                 refresh(state).await;
                 state.navigator.push(Route::Chat {
+                    gateway: crate::client::active_name(),
                     id,
                     split: None,
                     message: None,

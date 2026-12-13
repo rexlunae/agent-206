@@ -304,7 +304,7 @@ fn Loaded(
             match trail.value.read().clone() {
                 Some(trail) => rsx! { Trail { trail, names: names.clone(), onopen: move |conversation: Uuid| {
                     onclose.call(());
-                    navigator.push(Route::Chat { id: conversation, split: None, message: None });
+                    navigator.push(Route::chat(conversation));
                 } } },
                 None => match (trail.failure)() {
                     Some(report) => rsx! { ErrorNotice { report, title: "Trail unavailable".to_string() } },

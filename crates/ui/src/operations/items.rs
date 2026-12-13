@@ -340,7 +340,7 @@ fn WorkItemCard(
                         Text { tone: TextTone::Muted, "Assigned conversation: {thread.state:?}" }
                         LinkButton {
                             variant: ButtonVariant::Secondary,
-                            href: Route::Chat { id: thread.id, split: None, message: None }.to_string(),
+                            href: Route::chat(thread.id).to_string(),
                             Icon { name: IconName::Sparkles, size: IconSize::Sm } "Open agent conversation"
                         }
                     }

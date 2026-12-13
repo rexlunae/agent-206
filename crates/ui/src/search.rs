@@ -85,7 +85,7 @@ fn SearchResults(query: String, hits: Vec<MessageHit>) -> Element {
         List { divided: true, aria_label: "Matching messages",
             for hit in hits {
                 ListItem { key: "{hit.message}",
-                    action: ListAction::Link(Route::Chat { id: hit.thread, split: None, message: Some(hit.message) }.to_string()),
+                    action: ListAction::Link(Route::Chat { gateway: crate::client::active_name(), id: hit.thread, split: None, message: Some(hit.message) }.to_string()),
                     leading: rsx! { Icon { name: IconName::Search, size: IconSize::Sm } },
                     headline: rsx! { "{hit.title}" },
                     supporting: rsx! { "{role(&hit.role)}: {hit.before}" mark { "{hit.matched}" } "{hit.after}" },
@@ -167,6 +167,7 @@ mod tests {
         assert!(
             html.contains(
                 &Route::Chat {
+                    gateway: None,
                     id: hit.thread,
                     split: None,
                     message: Some(hit.message),

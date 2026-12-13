@@ -195,11 +195,7 @@ pub(crate) fn entries(snapshot: &Snapshot, route: &Route, can_create: bool) -> V
         .detail("From RustyClaw, Claude Code or Codex"),
     );
     for thread in snapshot.threads.iter().rev() {
-        let open = Route::Chat {
-            id: thread.id,
-            split: None,
-            message: None,
-        };
+        let open = Route::chat(thread.id);
         if visible.contains(&thread.id) {
             continue;
         }
@@ -449,6 +445,7 @@ mod tests {
 
     fn chat(id: Id) -> Route {
         Route::Chat {
+            gateway: None,
             id,
             split: None,
             message: None,
@@ -689,6 +686,7 @@ mod tests {
         let other = thread(Mode::Chat);
         let snap = snapshot(vec![first.clone(), second.clone(), other.clone()]);
         let route = Route::Chat {
+            gateway: None,
             id: first.id,
             split: crate::route::Columns::of([second.id]),
             message: None,

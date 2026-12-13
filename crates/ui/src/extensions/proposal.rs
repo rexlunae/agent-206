@@ -42,7 +42,7 @@ pub(super) fn ProposalCard(proposal: ExtensionProposal) -> Element {
                             LinkButton {
                                 size: ButtonSize::Sm,
                                 variant: ButtonVariant::Ghost,
-                                href: crate::Route::Chat { id: proposal.thread, split: None, message: None }.to_string(),
+                                href: crate::Route::chat(proposal.thread).to_string(),
                                 "{title}"
                             }
                         }

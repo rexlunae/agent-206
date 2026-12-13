@@ -60,7 +60,7 @@ fn RosterEntry(thread: Thread, parent: Option<String>, manager: bool) -> Element
                     }
                     LinkButton {
                         variant: ButtonVariant::Secondary,
-                        href: Route::Chat { id: thread.id, split: None, message: None }.to_string(),
+                        href: Route::chat(thread.id).to_string(),
                         "Open conversation"
                     }
                 }

@@ -19,6 +19,7 @@ mod extensions;
 mod files;
 mod forms;
 mod fresh;
+mod gateway_link;
 mod health;
 mod imports;
 mod inbox;

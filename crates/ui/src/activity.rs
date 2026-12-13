@@ -331,16 +331,7 @@ mod tests {
             "A tool call is waiting for approval in “{}”",
             thread.title
         )));
-        assert!(
-            html.contains(
-                &Route::Chat {
-                    id: thread.id,
-                    split: None,
-                    message: None,
-                }
-                .to_string()
-            )
-        );
+        assert!(html.contains(&Route::chat(thread.id).to_string()));
         assert!(html.contains("Question declined in a conversation that no longer exists"));
         assert!(html.contains("2 hours ago"));
     }
@@ -375,6 +366,7 @@ mod tests {
         assert_eq!(
             entry.link,
             Some(describe::Link::Page(Route::Chat {
+                gateway: None,
                 id,
                 split: None,
                 message: None
@@ -414,11 +406,7 @@ mod tests {
         );
         assert_eq!(
             entry.link,
-            Some(describe::Link::Page(Route::Chat {
-                id: thread.id,
-                split: None,
-                message: None,
-            }))
+            Some(describe::Link::Page(Route::chat(thread.id)))
         );
         let removed = describe(&EventKind::JobChanged { id: Id::new_v4() }, &snapshot);
         assert_eq!(removed.text, "A removed scheduled message changed");

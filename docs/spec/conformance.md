@@ -27,7 +27,7 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
 | Authority | 29 | 9 | 1 | 0 |
-| Gateways, clients | 11 | 4 | 3 | 0 |
+| Gateways, clients | 11 | 5 | 2 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 
@@ -264,7 +264,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-010 – GW-012 | Conforms | |
 | GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. The desktop and terminal clients switch between them on the Gateway page ("Gateways in this profile"), reading the chosen gateway afresh from Home; a window still talks to one gateway at a time, and the web bridge to its default |
 | GW-021 | Partial | Every command already targets the one connected gateway |
-| GW-022 – GW-024 | Missing | |
+| GW-022 – GW-023 | Missing | |
+| GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on (`?gateway=NAME`); a link for another gateway in the profile shows what it is for and offers to switch there, and one for a gateway the profile lacks says so, so neither opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
 | FED-001 – FED-033 | Missing | No peer role, pairing or outbox |

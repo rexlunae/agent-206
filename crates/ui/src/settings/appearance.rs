@@ -119,11 +119,12 @@ mod appearance_tests {
         Page {},
         #[route("/projects")]
         Projects {},
-        #[route("/conversations/:id?:split&:message")]
+        #[route("/conversations/:id?:split&:message&:gateway")]
         Content {
             id: uuid::Uuid,
             split: Option<crate::route::Columns>,
             message: Option<uuid::Uuid>,
+            gateway: Option<String>,
         },
         #[route("/settings/appearance")]
         LegacyAppearance {},
@@ -133,6 +134,7 @@ mod appearance_tests {
         id: uuid::Uuid,
         split: Option<crate::route::Columns>,
         message: Option<uuid::Uuid>,
+        gateway: Option<String>,
     ) -> Element {
         rsx! { p { "Conversation {id}: {split:?} {message:?}" } }
     }
@@ -210,6 +212,7 @@ mod appearance_tests {
             [(true, false), (false, false), (true, true), (false, true)]
         {
             let previous = crate::route::Route::Chat {
+                gateway: Some("default".into()),
                 id: uuid::Uuid::new_v4(),
                 split: crate::route::Columns::of([uuid::Uuid::new_v4()]),
                 message: Some(uuid::Uuid::new_v4()),
@@ -252,6 +255,7 @@ mod appearance_tests {
                 id: uuid::Uuid::new_v4(),
                 split: None,
                 message: None,
+                gateway: None,
             };
             dom.in_scope(ScopeId::ROOT, || state.navigator.push(chat.clone()));
             settle(&mut dom);
@@ -299,6 +303,7 @@ mod appearance_tests {
                 id: uuid::Uuid::new_v4(),
                 split: None,
                 message: None,
+                gateway: None,
             };
             dom.in_scope(ScopeId::ROOT, || state.navigator.push(chat.clone()));
             settle(&mut dom);
@@ -330,6 +335,7 @@ mod appearance_tests {
             id: uuid::Uuid::new_v4(),
             split: None,
             message: None,
+            gateway: None,
         };
         dom.in_scope(ScopeId::ROOT, || {
             state.navigator.push(chat.clone());
@@ -346,6 +352,7 @@ mod appearance_tests {
             id: uuid::Uuid::new_v4(),
             split: None,
             message: None,
+            gateway: None,
         };
         dom.in_scope(ScopeId::ROOT, || state.navigator.push(chat.clone()));
         settle(&mut dom);
