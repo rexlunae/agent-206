@@ -733,6 +733,7 @@ mod imp {
     pub(crate) fn request_start_chat(_provider: uuid::Uuid, _model: Option<String>) -> bool {
         false
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn request_use_gateway(_name: String) -> bool {
         false
     }
@@ -740,7 +741,9 @@ mod imp {
 
 #[cfg(feature = "desktop")]
 pub(crate) use imp::take_events_rx;
+// Switching gateways is offered only where the client holds a profile.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::request_use_gateway;
 pub(crate) use imp::{
-    active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat,
-    request_use_gateway, sync_main,
+    active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat, sync_main,
 };

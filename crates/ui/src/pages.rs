@@ -666,6 +666,7 @@ fn ProfileGateways() -> Element {
     #[cfg(target_arch = "wasm32")]
     rsx! {}
 }
+#[cfg(not(target_arch = "wasm32"))]
 #[component]
 pub(crate) fn GatewayChoiceList(
     choices: Vec<crate::client::GatewayChoice>,
@@ -693,6 +694,7 @@ pub(crate) fn GatewayChoiceList(
     } }
 }
 /// "In use" for the gateway in use, a button to use any other.
+#[cfg(not(target_arch = "wasm32"))]
 fn choice_action(
     choice: &crate::client::GatewayChoice,
     busy: bool,

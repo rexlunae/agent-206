@@ -83,6 +83,7 @@ pub(crate) fn active_name() -> Option<String> {
 }
 /// Whether the gateway in use is draining, as when it waits to restart once
 /// idle. Its controller holds that restart, so this client keeps it.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn draining(report: Option<&GatewayReport>) -> bool {
     report.is_some_and(|report| {
         report.pending_restart
@@ -99,6 +100,7 @@ pub(crate) fn set_active_name(name: Option<String>) {
     }
 }
 /// One gateway of the client's profile, as the Gateway page offers it.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GatewayChoice {
     pub(crate) name: String,
@@ -108,6 +110,7 @@ pub(crate) struct GatewayChoice {
     pub(crate) active: bool,
 }
 /// The profile's gateways, the default first, marking `active`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn choices(
     profile: &a206_core::GatewayConnection,
     active: Option<&str>,
