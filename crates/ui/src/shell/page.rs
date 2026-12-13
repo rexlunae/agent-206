@@ -12,6 +12,10 @@ use fc_dioxus::prelude::*;
 /// `detail` sits after the title, for state such as a badge; `actions` are
 /// the view's own commands at the far end. `fill` hands the whole body to
 /// content that lays itself out, such as a conversation.
+///
+/// When the profile has more than one gateway, the header names the gateway
+/// the view shows (GW-022): every conversation, agent and ticket a window
+/// shows belongs to it.
 #[component]
 pub(crate) fn View(
     icon: IconName,
@@ -21,6 +25,14 @@ pub(crate) fn View(
     #[props(default)] fill: bool,
     children: Element,
 ) -> Element {
+    let here = crate::elsewhere::use_label_here()();
+    let detail = match (here, detail) {
+        (None, detail) => detail,
+        (Some(here), detail) => Some(rsx! {
+            Badge { tone: BadgeTone::Accent, "Gateway {here}" }
+            {detail}
+        }),
+    };
     rsx! { Page { title: Clipped::lines(title, 1), accent: true, fill,
         mark: rsx! { Icon { name: icon, size: IconSize::Sm } },
         detail, actions,
