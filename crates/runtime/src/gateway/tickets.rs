@@ -317,7 +317,7 @@ impl Gateway {
                 let handed_out = asking
                     .filter(|_| {
                         definition.function == a206_core::Function::Manage
-                            && draft.owner != Party::Agent(agent.clone())
+                            && matches!(&draft.owner, Party::Agent(owner) if owner != agent)
                     })
                     .map(|working| crate::store::HandedOut {
                         agent: agent.clone(),

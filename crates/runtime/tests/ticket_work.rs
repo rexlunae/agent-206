@@ -2995,6 +2995,28 @@ async fn a_manager_hears_how_the_work_it_handed_out_moves() {
     news.respond(text_response(api, &nonce())).await;
     ended(run).await;
 
+    // Work it opened for the user was handed to no agent: nothing to follow.
+    let for_user = tickets_desk
+        .create(
+            conversation,
+            &lead,
+            Some(worked.id),
+            a206_runtime::gateway::DeskTicket {
+                title: nonce(),
+                brief: String::new(),
+                acceptance: vec![],
+                priority: TicketPriority::Low,
+                owner: Party::User,
+                child: false,
+                links: vec![],
+            },
+        )
+        .unwrap()
+        .ticket;
+    desk.status(for_user.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    assert!(desk.deliver().is_empty());
+
     // Once it no longer works that ticket, there is nowhere to tell it.
     desk.status(worked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
         .await;
