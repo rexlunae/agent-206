@@ -16,6 +16,9 @@ pub(super) struct ListDraft {
     adding: BTreeSet<String>,
     /// The level they are added at.
     level: AgentLevel,
+    /// Entries off when read, and never removed since: turned back off,
+    /// they keep whoever had turned them off.
+    kept: BTreeSet<String>,
 }
 impl ListDraft {
     pub(super) fn new(
@@ -24,6 +27,11 @@ impl ListDraft {
         incarnation: Option<String>,
         agents: AgentList,
     ) -> Self {
+        let read_off = agents
+            .iter()
+            .filter(|(_, entry)| entry.disabled.is_some())
+            .map(|(agent, _)| agent.clone())
+            .collect();
         Self {
             name,
             label,
@@ -32,7 +40,33 @@ impl ListDraft {
             agents,
             adding: BTreeSet::new(),
             level: AgentLevel::Use,
+            kept: read_off,
         }
+    }
+    /// Turn `agent`'s entry on, or off. An entry off when read and turned
+    /// back off keeps whoever turned it off, so a manager may still turn on
+    /// what it paused (AUTH-098); any other is turned off by the user.
+    fn switch(&mut self, agent: &str) {
+        let was = self
+            .kept
+            .contains(agent)
+            .then(|| {
+                self.read
+                    .get(agent)
+                    .and_then(|entry| entry.disabled.clone())
+            })
+            .flatten();
+        if let Some(entry) = self.agents.get_mut(agent) {
+            entry.disabled = match entry.disabled {
+                Some(_) => None,
+                None => Some(was.unwrap_or(EntryDisabler::User)),
+            };
+        }
+    }
+    /// Take `agent` off the list; added again, it starts afresh.
+    fn remove(&mut self, agent: &str) {
+        self.agents.remove(agent);
+        self.kept.remove(agent);
     }
     /// What saving asks the broker to do.
     fn task(&self) -> Task {
@@ -237,29 +271,14 @@ fn AgentListEditor(
                         Button { variant: ButtonVariant::Ghost, availability: available.clone(),
                             onclick: {
                                 let agent = agent.clone();
-                                let on = entry.disabled.is_some();
-                                move |_| {
-                                    if let Some(draft) = draft.write().as_mut() {
-                                        // Turned back off, an entry off when read keeps
-                                        // whoever turned it off, so a manager may still
-                                        // turn on what it paused (AUTH-098).
-                                        let was = draft.read.get(&agent).and_then(|entry| entry.disabled.clone());
-                                        if let Some(entry) = draft.agents.get_mut(&agent) {
-                                            entry.disabled = if on { None } else { Some(was.unwrap_or(EntryDisabler::User)) };
-                                        }
-                                    }
-                                }
+                                move |_| { if let Some(draft) = draft.write().as_mut() { draft.switch(&agent); } }
                             },
                             if entry.disabled.is_some() { "Turn on {agent}" } else { "Turn off {agent}" }
                         }
                         Button { variant: ButtonVariant::Ghost, availability: available.clone(),
                             onclick: {
                                 let agent = agent.clone();
-                                move |_| {
-                                    if let Some(draft) = draft.write().as_mut() {
-                                        draft.agents.remove(&agent);
-                                    }
-                                }
+                                move |_| { if let Some(draft) = draft.write().as_mut() { draft.remove(&agent); } }
                             },
                             "Remove {agent}"
                         }
@@ -459,6 +478,28 @@ mod tests {
         assert_eq!(html.matches("Agent coder (coder)").count(), 1, "{html}");
         // Nothing changed or ticked yet: nothing to add or save.
         assert_eq!(html.matches(" disabled=true").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn a_paused_entry_switched_back_off_stays_the_managers_until_removed() {
+        let pause = Some(EntryDisabler::Manager {
+            agent: "lead".into(),
+            reason: "checking".into(),
+        });
+        let read: AgentList = [("tester".to_owned(), entry(AgentLevel::Use, pause.clone()))].into();
+        let mut draft = ListDraft::new("n".into(), "l".into(), None, read.clone());
+        draft.switch("tester");
+        assert_eq!(draft.agents["tester"].disabled, None);
+        draft.switch("tester");
+        assert_eq!(draft.agents["tester"].disabled, pause);
+        assert_eq!(draft.agents, read);
+        // Removed and added again, it is a new entry the user turns off.
+        draft.remove("tester");
+        draft.adding.insert("tester".into());
+        draft.add_ticked();
+        draft.switch("tester");
+        assert_eq!(draft.agents["tester"].disabled, Some(EntryDisabler::User));
+        assert_ne!(draft.agents, read);
     }
 
     #[test]
