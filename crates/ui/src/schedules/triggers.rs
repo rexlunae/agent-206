@@ -258,7 +258,7 @@ fn TriggerDoes(trigger: Trigger, names: Names) -> Element {
             deliver_to,
         } => rsx! {
             p { "Messages " match names.conversations.get(conversation) {
-                Some(title) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: *conversation, split: None, message: None }.to_string(), "{title}" } },
+                Some(title) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::chat(*conversation).to_string(), "{title}" } },
                 None => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "a conversation that no longer exists" } },
             } }
             if !text.is_empty() { blockquote { class: "a206-quote", "{text}" } }

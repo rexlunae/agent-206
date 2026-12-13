@@ -185,8 +185,18 @@ struct Heading {
 
 /// The conversation `id`, with the conversations `split` names beside it
 /// and `message` marked.
+/// Opened by a link naming another gateway, it asks first (GW-024).
 #[component]
-pub(crate) fn Workspace(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
+pub(crate) fn Workspace(
+    id: Uuid,
+    split: Option<Columns>,
+    message: Option<Uuid>,
+    gateway: Option<crate::gateway_link::GatewayLink>,
+) -> Element {
+    rsx! { crate::gateway_link::OnGateway { gateway, WorkspaceView { id, split, message } } }
+}
+#[component]
+fn WorkspaceView(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element {
     let state = use_context::<State>();
     let heading = use_memo(use_reactive!(|id, split| {
         let snapshot = state.data.read();
@@ -268,7 +278,7 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
         }
         if message.is_some_and(|message| !thread.messages.iter().any(|m| m.id == message)) {
             Alert { title: rsx! { "Message unavailable" }, "That message is no longer in this conversation.",
-                LinkButton { href: Route::Chat { id, split: split.clone(), message: None }.to_string(), variant: ButtonVariant::Ghost, "Show the whole conversation" }
+                LinkButton { href: Route::Chat { gateway: crate::gateway_link::GatewayLink::here(), id, split: split.clone(), message: None }.to_string(), variant: ButtonVariant::Ghost, "Show the whole conversation" }
             }
         }
         if !shown.is_empty() {
@@ -287,6 +297,7 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
 /// The workspace with exactly `beside` next to conversation `id`.
 fn columns(id: Uuid, beside: Vec<Uuid>) -> Route {
     Route::Chat {
+        gateway: crate::gateway_link::GatewayLink::here(),
         id,
         split: Columns::of(beside),
         message: None,

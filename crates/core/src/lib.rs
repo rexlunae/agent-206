@@ -2461,6 +2461,11 @@ pub struct GatewayInfo {
     /// messenger replies) that a graceful restart must wait for.
     #[serde(default)]
     pub active_background: usize,
+    /// The gateway's own id, made once for its data directory (GW-024).
+    /// Links carry it so they never open on another gateway that took over
+    /// the name. `None` from older gateways, or when it could not be saved.
+    #[serde(default)]
+    pub identity: Option<Id>,
 }
 impl GatewayInfo {
     /// Whether this gateway is running a different build than `client_build`,

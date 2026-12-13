@@ -279,7 +279,7 @@ fn ConversationRow(row: Listed, current: bool) -> Element {
         None
     };
     rsx! { ListItem { current,
-        action: ListAction::Link(Route::Chat { id: row.id, split: None, message: None }.to_string()),
+        action: ListAction::Link(Route::chat(row.id).to_string()),
         leading: row.status.glyph(),
         leading_label: AccessibleName::try_from(said).ok(),
         headline_clipped: Clipped::lines(row.title.clone(), 1),

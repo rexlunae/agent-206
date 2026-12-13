@@ -125,7 +125,7 @@ pub(crate) fn AgentsCard() -> Element {
                 onsaved: move |id: String| {
                     creating.set(false);
                     agents.reload();
-                    navigator.push(Route::Agent { id });
+                    navigator.push(Route::agent(id));
                 } }
         }
     }
@@ -149,7 +149,7 @@ fn AgentRow(agent: AgentSummary, projects: usize) -> Element {
                 if agent.disabled { Badge { tone: BadgeTone::Warning, "Disabled" } }
             }
         },
-        action: ListAction::Link(Route::Agent { id: agent.id.clone() }.to_string()),
+        action: ListAction::Link(Route::agent(agent.id.clone()).to_string()),
     } }
 }
 
@@ -438,7 +438,10 @@ pub(crate) mod tests {
         app.work();
         let html = app.html();
         assert!(html.contains("Rae"), "{html}");
-        assert!(html.contains("href=\"/agents/rae\""), "{html}");
+        assert!(
+            html.contains("href=\"/agents/rae?gateway=default\""),
+            "{html}"
+        );
         assert!(html.contains("Staffed on 1 project"), "{html}");
         assert!(html.contains("New agent"), "{html}");
     }

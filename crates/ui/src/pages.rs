@@ -108,7 +108,7 @@ pub(crate) fn Overview() -> Element {
                     List { divided: true,
                         for thread in &summary.recent {
                             ListItem { key: "{thread.id}",
-                                action: ListAction::Link(Route::Chat { id: thread.id, split: None, message: None }.to_string()),
+                                action: ListAction::Link(Route::chat(thread.id).to_string()),
                                 leading: rsx! { Icon { name: IconName::Sparkles, size: IconSize::Sm } },
                                 headline: rsx! { "{thread.title}" },
                                 supporting: rsx! { "{thread.mode}" },
@@ -259,7 +259,7 @@ pub(crate) fn Projects() -> Element {
                     }
                     CardFooter {
                         LinkButton { variant: ButtonVariant::Primary, size: ButtonSize::Sm, href: Route::Work { project: Some(project_id) }.to_string(), Icon { name: IconName::Check, size: IconSize::Sm } "Work board" }
-                        LinkButton { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, href: Route::Chat { id: manager, split: None, message: None }.to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Coordinator" }
+                        LinkButton { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, href: Route::chat(manager).to_string(), Icon { name: IconName::Sparkles, size: IconSize::Sm } "Coordinator" }
                         LinkButton { variant: ButtonVariant::Ghost, size: ButtonSize::Sm, href: Route::Memory { project: Some(project_id) }.to_string(), Icon { name: IconName::File, size: IconSize::Sm } "Memory" }
                     }
                 } }
@@ -887,6 +887,7 @@ mod draining_tests {
             tool_defaults: true,
             build: None,
             active_background: 0,
+            identity: None,
         };
         let mut report = GatewayReport::new(
             "local".into(),

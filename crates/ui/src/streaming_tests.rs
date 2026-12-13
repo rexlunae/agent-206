@@ -125,6 +125,7 @@ fn running() -> Running {
     crate::route::tests::configured();
     let mut dom = VirtualDom::new(crate::App);
     let path = Route::Chat {
+        gateway: None,
         id,
         split: None,
         message: None,

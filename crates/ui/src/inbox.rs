@@ -71,7 +71,7 @@ pub(crate) fn Inbox() -> Element {
                 { let id = thread.id;
                   rsx! { Card { key: "{id}", variant: CardVariant::Elevated,
                     CardHeader {
-                        CardTitle { LinkButton { variant: ButtonVariant::Ghost, href: Route::Chat { id, split: None, message: None }.to_string(), "{thread.title}" } }
+                        CardTitle { LinkButton { variant: ButtonVariant::Ghost, href: Route::chat(id).to_string(), "{thread.title}" } }
                         CardSubtitle {
                             "{thread.mode.label()} · {thread.backend.label()}"
                             if let Some(parent) = parent { " · Subagent of {parent}" }

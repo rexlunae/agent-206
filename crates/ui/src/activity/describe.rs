@@ -21,11 +21,7 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
     let conversation = |id: &Id, text: &dyn Fn(&str) -> String| match snapshot.thread(*id) {
         Some(thread) => (
             text(&format!("“{}”", thread.title)),
-            Some(Link::Page(Route::Chat {
-                id: *id,
-                split: None,
-                message: None,
-            })),
+            Some(Link::Page(Route::chat(*id))),
         ),
         None => (text("a conversation that no longer exists"), None),
     };

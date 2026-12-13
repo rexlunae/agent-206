@@ -590,6 +590,7 @@ mod imp {
                 tool_defaults: true,
                 build: Some("test-build".to_string()),
                 active_background: 0,
+                identity: None,
             };
             let report = GatewayReport::new(
                 "local".to_string(),

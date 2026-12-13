@@ -33,11 +33,14 @@ pub(crate) enum Route {
     Conversations {},
     /// `message` asks the first column to show one message, for example a
     /// search result.
-    #[route("/conversations/:id?:split&:message")]
+    /// `gateway` names the profile's gateway the conversation is on, so a
+    /// link opens it there and never on another (GW-024).
+    #[route("/conversations/:id?:split&:message&:gateway")]
     Chat {
         id: Uuid,
         split: Option<Columns>,
         message: Option<Uuid>,
+        gateway: Option<crate::gateway_link::GatewayLink>,
     },
     #[end_layout]
     #[route("/projects")]
@@ -65,8 +68,11 @@ pub(crate) enum Route {
     #[route("/agents")]
     Prompts {},
     /// One agent: what it is, where it works and its queue.
-    #[route("/agents/:id")]
-    Agent { id: String },
+    #[route("/agents/:id?:gateway")]
+    Agent {
+        id: String,
+        gateway: Option<crate::gateway_link::GatewayLink>,
+    },
     /// Dialog-backed legacy addresses: intercepted by `OverlayNavigation` and
     /// also handled by fallback components if reached directly.
     #[route("/settings/appearance")]
@@ -93,6 +99,25 @@ pub(crate) enum Route {
     NotFound { segments: Vec<String> },
 }
 
+impl Route {
+    /// A conversation on the gateway in use, named in the link so it opens
+    /// there and never on another (GW-024).
+    pub(crate) fn chat(id: Uuid) -> Self {
+        Route::Chat {
+            id,
+            split: None,
+            message: None,
+            gateway: crate::gateway_link::GatewayLink::here(),
+        }
+    }
+    /// An agent on the gateway in use, named in the link likewise.
+    pub(crate) fn agent(id: impl Into<String>) -> Self {
+        Route::Agent {
+            id: id.into(),
+            gateway: crate::gateway_link::GatewayLink::here(),
+        }
+    }
+}
 impl Route {
     pub(crate) fn is_current(&self, current: &Self) -> bool {
         match (self, current) {
@@ -481,26 +506,31 @@ pub(crate) mod tests {
         let split = Uuid::new_v4();
         for route in [
             Route::Chat {
+                gateway: None,
                 id,
                 split: None,
                 message: None,
             },
             Route::Chat {
+                gateway: None,
                 id,
                 split: Columns::of([split]),
                 message: None,
             },
             Route::Chat {
+                gateway: None,
                 id,
                 split: None,
                 message: Some(split),
             },
             Route::Chat {
+                gateway: None,
                 id,
                 split: Columns::of([split]),
                 message: Some(id),
             },
             Route::Chat {
+                gateway: None,
                 id,
                 split: Columns::of([split, Uuid::new_v4(), Uuid::new_v4()]),
                 message: None,
@@ -512,6 +542,7 @@ pub(crate) mod tests {
         assert_eq!(
             format!("/conversations/{id}").parse::<Route>().unwrap(),
             Route::Chat {
+                gateway: None,
                 id,
                 split: None,
                 message: None
@@ -767,6 +798,7 @@ pub(crate) mod tests {
         // As Manage connections in the dialog does.
         app.go(Route::Providers {});
         app.go(Route::Chat {
+            gateway: None,
             id,
             split: None,
             message: None,
@@ -2042,6 +2074,7 @@ pub(crate) mod tests {
                 .parse::<Route>()
                 .unwrap(),
             Route::Chat {
+                gateway: None,
                 id: first,
                 split: Columns::of([a]),
                 message: None
@@ -2089,11 +2122,7 @@ pub(crate) mod tests {
         assert!(html.contains("Message unavailable"));
         assert!(!html.contains("Linked message"));
         assert!(html.contains(&linked.text), "the conversation stays open");
-        let whole = Route::Chat {
-            id: thread.id,
-            split: None,
-            message: None,
-        };
+        let whole = Route::chat(thread.id);
         assert!(html.contains(&format!("href=\"{whole}\"")));
     }
 

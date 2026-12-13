@@ -29,6 +29,7 @@ pub use mcp_servers::{McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
 mod held;
+mod identity;
 mod lending;
 mod plans;
 mod pushes;
@@ -516,6 +517,9 @@ impl Drop for DrainAttempt {
 #[derive(Clone)]
 pub struct Gateway {
     admission: Arc<Mutex<Admission>>,
+    /// This gateway's own id (GW-024); `None` when it could not be read or
+    /// saved, which clients treat as a gateway they cannot confirm.
+    identity: Option<uuid::Uuid>,
     shutdown_committed: Arc<tokio::sync::Mutex<bool>>,
     started: std::time::Instant,
     stop: tokio_util::sync::CancellationToken,
@@ -817,8 +821,19 @@ impl Gateway {
         let list_tools: Arc<dyn crate::tools::ToolHost> = Arc::new(
             crate::extension_list_tool::ListHost::new(extensions.clone(), skill_tools.clone()),
         );
+        let identity = match identity::identity(root) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "this gateway has no id, so links to it cannot be confirmed"
+                );
+                None
+            }
+        };
         let mut gateway = Self {
             admission: Arc::new(Mutex::new(Admission::default())),
+            identity,
             shutdown_committed: Arc::new(tokio::sync::Mutex::new(false)),
             started: std::time::Instant::now(),
             stop: tokio_util::sync::CancellationToken::new(),
@@ -3000,6 +3015,7 @@ impl Gateway {
                     tool_defaults: true,
                     build: Some(a206_core::BUILD_ID.into()),
                     active_background,
+                    identity: self.identity,
                 }))
             }
             Command::Snapshot => Ok(Reply::Snapshot(Box::new(self.snapshot()?))),
@@ -5041,6 +5057,12 @@ mod tests {
         }
         let initial = status(&g).await;
         assert_eq!(initial.build.as_deref(), Some(a206_core::BUILD_ID));
+        // The gateway's id is the one saved in its data directory (GW-024).
+        let saved = std::fs::read_to_string(dir.path().join(identity::FILE)).unwrap();
+        assert_eq!(
+            initial.identity.map(|id| id.to_string()),
+            Some(saved.trim().to_owned())
+        );
         assert_eq!(initial.accepting_work, Some(true));
 
         // Drain stops new work while keeping GatewayStatus and in-flight controls reachable.

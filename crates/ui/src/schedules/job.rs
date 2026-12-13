@@ -33,7 +33,7 @@ pub(super) fn JobCard(
                 Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{author}" }
             }
             p { "To " match conversation {
-                Some(title) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::Chat { id: job.thread, split: None, message: None }.to_string(), "{title}" } },
+                Some(title) => rsx! { LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, href: Route::chat(job.thread).to_string(), "{title}" } },
                 None => rsx! { Text { tag: HtmlTag::Span, tone: TextTone::Muted, "a conversation that no longer exists" } },
             } }
             JobPayload { job: job.clone(), plugins }

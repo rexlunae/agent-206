@@ -69,6 +69,34 @@ pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarge
         *active = Some((target.clone(), pinned));
     }
 }
+/// The id the gateway in use last reported (GW-024), which links carry so
+/// they never open on another gateway that took over its name. Kept while
+/// the gateway is stopped; forgotten when the window turns to another.
+static ACTIVE_IDENTITY: std::sync::Mutex<Option<uuid::Uuid>> = std::sync::Mutex::new(None);
+pub(crate) fn active_identity() -> Option<uuid::Uuid> {
+    ACTIVE_IDENTITY.lock().ok().and_then(|id| *id)
+}
+/// Remember the id in `report`. Every answer from a gateway replaces it,
+/// one without an id too, so a gateway that took over the endpoint never
+/// passes for the one before; only a report with no answer (a stopped or
+/// unreachable gateway) keeps the last.
+fn note_identity(report: &GatewayReport) {
+    if let Ok(mut active) = ACTIVE_IDENTITY.lock() {
+        *active = noted(*active, report);
+    }
+}
+fn noted(last: Option<uuid::Uuid>, report: &GatewayReport) -> Option<uuid::Uuid> {
+    match &report.info {
+        Some(info) => info.identity,
+        None => last,
+    }
+}
+/// The window turns to another gateway, or another setup: its id is unknown.
+pub(crate) fn forget_identity() {
+    if let Ok(mut active) = ACTIVE_IDENTITY.lock() {
+        *active = None;
+    }
+}
 /// The name of the profile's gateway in use, to tell a confirmation given
 /// for one gateway from a later one; `None` on the web, which has one.
 pub(crate) fn active_name() -> Option<String> {
@@ -149,7 +177,17 @@ pub(crate) fn profile_choices() -> Vec<GatewayChoice> {
 /// came from the gateway before, so the snapshot is emptied, the window goes
 /// Home and the new gateway is read afresh.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorReport> {
+pub(crate) fn switch_gateway(state: State, name: &str) -> Result<(), ErrorReport> {
+    switch_gateway_to(state, name, Route::Workspace {})
+}
+/// [`switch_gateway`], then open `destination` there, as a link that named
+/// the gateway asks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn switch_gateway_to(
+    mut state: State,
+    name: &str,
+    destination: Route,
+) -> Result<(), ErrorReport> {
     use a206_runtime::connection;
     if state.gateway_busy.peek().is_some() {
         return Err(ErrorReport::new(
@@ -187,10 +225,11 @@ pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorRe
     state.data.set(crate::state::empty_snapshot());
     state.loaded.set(false);
     state.connected.set(false);
+    forget_identity();
     state.gateway.set(None);
     state.outage.set(None);
     state.error.set(None);
-    state.navigator.push(Route::Workspace {});
+    state.navigator.push(destination);
     dioxus::core::spawn_forever(refresh(state));
     Ok(())
 }
@@ -291,6 +330,7 @@ pub(crate) fn control_gateway_with(
             Ok(report) => {
                 state.connected.set(report.phase == GatewayPhase::Running);
                 let failure = report.failure_report();
+                note_identity(&report);
                 state.gateway.set(Some(report));
                 failure
             }
@@ -457,11 +497,7 @@ pub(crate) fn dispatch(mut state: State, command: Command) {
         match call(command).await {
             Ok(Reply::Thread(thread)) => {
                 if navigate {
-                    destination = Some(Route::Chat {
-                        id: thread.id,
-                        split: None,
-                        message: None,
-                    });
+                    destination = Some(Route::chat(thread.id));
                 }
                 state.status.set(String::new());
                 state.error.set(None);
@@ -553,6 +589,7 @@ pub(crate) fn start_chat_with_provider(
                 }
                 refresh(state).await;
                 state.navigator.push(Route::Chat {
+                    gateway: crate::gateway_link::GatewayLink::here(),
                     id,
                     split: None,
                     message: None,
@@ -592,6 +629,7 @@ pub(crate) async fn refresh(mut state: State) {
             // stay until dismissed.
             set_outage(state, report.failure_report());
             set_changed(state.connected, running);
+            note_identity(&report);
             set_changed(state.gateway, Some(report));
             if !running {
                 return;
@@ -640,6 +678,39 @@ fn set_changed<T: PartialEq + 'static>(mut signal: Signal<T>, value: T) {
 #[cfg(test)]
 mod unseen_tests {
     use super::*;
+
+    #[test]
+    fn every_answer_from_a_gateway_replaces_the_id_it_is_known_by() {
+        let first = uuid::Uuid::new_v4();
+        let answer = |identity| {
+            GatewayReport::new(
+                "lab".into(),
+                GatewayPhase::Running,
+                Some(a206_core::GatewayInfo {
+                    pid: 1,
+                    version: String::new(),
+                    protocol: 0,
+                    uptime_seconds: 0,
+                    data_dir: String::new(),
+                    active_runs: 0,
+                    active_downloads: 0,
+                    accepting_work: None,
+                    vault_paired: None,
+                    tool_defaults: true,
+                    build: None,
+                    active_background: 0,
+                    identity,
+                }),
+                None,
+            )
+        };
+        assert_eq!(noted(None, &answer(Some(first))), Some(first));
+        // A gateway now at the endpoint that reports no id is not the last.
+        assert_eq!(noted(Some(first), &answer(None)), None);
+        // A stopped gateway gives no answer: the last id stands.
+        let stopped = GatewayReport::new("lab".into(), GatewayPhase::Stopped, None, None);
+        assert_eq!(noted(Some(first), &stopped), Some(first));
+    }
 
     #[test]
     fn a_refusal_whose_view_is_gone_keeps_the_views_guidance_over_the_report() {
