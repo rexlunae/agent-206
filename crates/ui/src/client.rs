@@ -81,17 +81,13 @@ pub(crate) fn active_name() -> Option<String> {
         None
     }
 }
-/// Whether the gateway in use is draining, as when it waits to restart once
-/// idle. Its controller holds that restart, so this client keeps it.
+/// Whether this client's controller waits to restart the gateway in use
+/// once idle. That restart lives in the controller, which a switch drops,
+/// so the client keeps it until the restart is done or cancelled. A drain
+/// another client left behind holds nothing here and does not keep it.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn draining(report: Option<&GatewayReport>) -> bool {
-    report.is_some_and(|report| {
-        report.pending_restart
-            || report
-                .info
-                .as_ref()
-                .is_some_and(|info| info.accepting_work == Some(false))
-    })
+pub(crate) fn restart_pending(report: Option<&GatewayReport>) -> bool {
+    report.is_some_and(|report| report.pending_restart)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_active_name(name: Option<String>) {
@@ -161,12 +157,12 @@ pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorRe
             "wait for the gateway action in progress before switching gateways",
         ));
     }
-    if draining(state.gateway.peek().as_ref()) {
+    if restart_pending(state.gateway.peek().as_ref()) {
         // This client's controller restarts it once idle; switching would
         // drop that controller and leave the gateway refusing new work.
         return Err(ErrorReport::new(
             ErrorKind::Conflict,
-            "the gateway in use is draining; cancel its restart or wait for it before switching gateways",
+            "the gateway in use waits to restart when idle; cancel the restart or wait for it before switching gateways",
         ));
     }
     let (root, _) = PROFILE

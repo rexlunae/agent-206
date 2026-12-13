@@ -643,10 +643,16 @@ fn ProfileGateways() -> Element {
         }
         rsx! { GatewayChoiceList {
             choices,
+            // A check or repair under way in Settings would be cut off by
+            // the switch closing Settings, as Change gateway is.
             busy: (state.gateway_busy)().is_some()
-                || crate::client::draining(state.gateway.read().as_ref()),
+                || crate::client::restart_pending(state.gateway.read().as_ref())
+                || overlays.is_some_and(|o| o.settings_busy()),
             failure: failure(),
             on_use: move |name: String| {
+                if overlays.is_some_and(|o| o.settings_is_busy()) {
+                    return;
+                }
                 // A native Settings window hands the switch to the main
                 // window, which owns the workspace being replaced.
                 if crate::desktop_windows::request_use_gateway(name.clone()) {
@@ -867,7 +873,7 @@ mod draining_tests {
     use a206_core::{GatewayInfo, GatewayPhase, GatewayReport};
 
     #[test]
-    fn a_gateway_waiting_to_restart_or_draining_is_not_switched_away_from() {
+    fn only_a_restart_this_client_waits_to_make_keeps_it_on_its_gateway() {
         let info = |accepting_work| GatewayInfo {
             pid: 1,
             version: "0.1.0".into(),
@@ -888,12 +894,13 @@ mod draining_tests {
             Some(info(Some(true))),
             None,
         );
-        assert!(!crate::client::draining(Some(&report)));
-        assert!(!crate::client::draining(None));
+        assert!(!crate::client::restart_pending(Some(&report)));
+        assert!(!crate::client::restart_pending(None));
         report.pending_restart = true;
-        assert!(crate::client::draining(Some(&report)));
+        assert!(crate::client::restart_pending(Some(&report)));
+        // A drain another client left behind holds no restart here.
         report.pending_restart = false;
         report.info = Some(info(Some(false)));
-        assert!(crate::client::draining(Some(&report)));
+        assert!(!crate::client::restart_pending(Some(&report)));
     }
 }

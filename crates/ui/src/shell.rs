@@ -408,7 +408,9 @@ fn GatewayNoticeView(
 ) -> Element {
     use a206_core::{BUILD_ID, GatewayAction, GatewayPhase};
     let mut dismissed = use_signal(|| None::<(String, u32, Option<String>)>);
-    let mut confirm_now = use_signal(|| false);
+    // A restart-now confirmation names the gateway it was asked for, so it
+    // never carries over to another the window switches to.
+    let mut confirm_now = use_signal(|| None::<Option<String>>);
 
     let Some(report) = report else {
         return rsx! {};
@@ -446,7 +448,7 @@ fn GatewayNoticeView(
         } else {
             "New work is paused. Restart the gateway or resume accepting work.".into()
         };
-        let confirming = confirm_now();
+        let confirming = confirm_now.read().as_ref() == Some(&crate::client::active_name());
         return rsx! {
             div { class: "a206-status",
                 Alert { tone: AlertTone::Warning, title: rsx! { "{title}" },
@@ -454,32 +456,32 @@ fn GatewayNoticeView(
                     Cluster { gap: ClusterGap::S2,
                         if !report.pending_restart && active > 0 {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::RestartWhenIdle); },
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
                                 "Restart when idle"
                             }
                         }
                         if active == 0 {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
                                 "Restart now"
                             }
                         } else if confirming {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
                                 "Confirm restart (interrupts work)"
                             }
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                onclick: move |_| confirm_now.set(false),
+                                onclick: move |_| confirm_now.set(None),
                                 "Keep waiting"
                             }
                         } else {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
-                                onclick: move |_| confirm_now.set(true),
+                                onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
                                 "Restart now"
                             }
                         }
                         Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost, availability,
-                            onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::CancelRestart); },
+                            onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::CancelRestart); },
                             if report.pending_restart { "Cancel restart" } else { "Resume accepting work" }
                         }
                     }
@@ -518,7 +520,7 @@ fn GatewayNoticeView(
     if active > 0 {
         body.push_str(&format!(" {work} in progress."));
     }
-    let confirming = confirm_now();
+    let confirming = confirm_now.read().as_ref() == Some(&crate::client::active_name());
 
     rsx! {
         div { class: "a206-status",
@@ -532,27 +534,27 @@ fn GatewayNoticeView(
                         }
                     } else {
                         Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, availability: availability.clone(),
-                            onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::RestartWhenIdle); },
+                            onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::RestartWhenIdle); },
                             "Restart when idle"
                         }
                         if confirming {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Danger, availability: availability.clone(),
-                                onclick: move |_| { confirm_now.set(false); onaction.call(GatewayAction::Restart); },
+                                onclick: move |_| { confirm_now.set(None); onaction.call(GatewayAction::Restart); },
                                 "Confirm restart (interrupts work)"
                             }
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                                onclick: move |_| confirm_now.set(false),
+                                onclick: move |_| confirm_now.set(None),
                                 "Keep waiting"
                             }
                         } else {
                             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: availability.clone(),
-                                onclick: move |_| confirm_now.set(true),
+                                onclick: move |_| confirm_now.set(Some(crate::client::active_name())),
                                 "Restart now"
                             }
                         }
                     }
                     Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
-                        onclick: move |_| { confirm_now.set(false); dismissed.set(Some(key.clone())); },
+                        onclick: move |_| { confirm_now.set(None); dismissed.set(Some(key.clone())); },
                         "Dismiss"
                     }
                 }
