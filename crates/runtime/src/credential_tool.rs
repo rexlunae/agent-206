@@ -130,7 +130,7 @@ impl CredentialHost {
             spec(
                 LEND,
                 format!(
-                    "Lend a vault credential you may lend to another agent of this gateway, for the ticket you work on in this conversation. The lease ends when the ticket closes, when its time runs out (at most {MAX_HOURS} hours), after its maximum uses, or when you or the user revoke it. A recipient not on the credential's access list gets it only once the user approves. Values are never shown; the recipient's tools use the credential through the vault."
+                    "Lend a vault credential you may lend to another agent of this gateway, for the ticket you work on in this conversation. The lease ends when the ticket closes, when its time runs out (at most {MAX_HOURS} hours), after its maximum uses, or when you or the user revoke it. A recipient not on the credential's access list gets it only once the user approves. Lend no more than the ticket needs: only the destinations its work uses and the shortest time that covers it. A ticket holds one lease of a credential per recipient; to change its terms, revoke it and lend again. Values are never shown; the recipient's tools use the credential through the vault."
                 ),
                 json!({
                     "type": "object",
