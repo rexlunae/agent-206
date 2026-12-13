@@ -301,20 +301,32 @@ pub(crate) fn use_other_gateways() -> Signal<Vec<Gateway>> {
 /// to tell it from.
 pub(crate) fn label_here() -> Option<String> {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let choices = crate::client::profile_choices();
-        if choices.len() > 1 {
-            return crate::client::active_name();
-        }
-    }
+    return label_among(&crate::client::profile_choices());
+    #[cfg(target_arch = "wasm32")]
     None
+}
+
+/// The gateway in use among the profile's `choices`, when there are others.
+#[cfg(not(target_arch = "wasm32"))]
+fn label_among(choices: &[crate::client::GatewayChoice]) -> Option<String> {
+    if choices.len() < 2 {
+        return None;
+    }
+    choices
+        .iter()
+        .find(|choice| choice.active)
+        .map(|choice| choice.name.clone())
 }
 
 /// [`label_here`], read again only when the window turns to another gateway.
 pub(crate) fn use_label_here() -> Memo<Option<String>> {
-    let state = use_context::<State>();
+    // A view rendered without the app's state (a component test) has no
+    // switch to follow.
+    let state = try_use_context::<State>();
     use_memo(move || {
-        let _switched = (state.gateway_generation)();
+        if let Some(state) = state {
+            let _switched = (state.gateway_generation)();
+        }
         label_here()
     })
 }
@@ -498,6 +510,26 @@ mod tests {
         assert_eq!(gateway.failure, Some(unreachable));
         update(&mut gateway, Ok(Seen::default()));
         assert_eq!(gateway.failure, None, "a fresh read is no longer stale");
+    }
+
+    #[test]
+    fn views_name_their_gateway_only_when_the_profile_has_others() {
+        use crate::client::GatewayChoice;
+        let choice = |name: &str, active| GatewayChoice {
+            name: name.into(),
+            place: "This computer".into(),
+            active,
+        };
+        assert_eq!(label_among(&[choice("home", true)]), None);
+        assert_eq!(
+            label_among(&[choice("home", false), choice("lab", true)]),
+            Some("lab".into())
+        );
+        // A window on an endpoint the profile does not name labels nothing.
+        assert_eq!(
+            label_among(&[choice("home", false), choice("lab", false)]),
+            None
+        );
     }
 
     #[test]
