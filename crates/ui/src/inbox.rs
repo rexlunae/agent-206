@@ -51,6 +51,7 @@ pub(crate) fn Inbox() -> Element {
             .collect::<Vec<_>>()
     });
     let waiting = items.read();
+    let here = crate::elsewhere::use_label_here()();
     rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval and questions agents asked, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
         if !connected {
             // The cards would only fail; the last report may be stale too.
@@ -73,6 +74,7 @@ pub(crate) fn Inbox() -> Element {
                     CardHeader {
                         CardTitle { LinkButton { variant: ButtonVariant::Ghost, href: Route::chat(id).to_string(), "{thread.title}" } }
                         CardSubtitle {
+                            if let Some(here) = &here { "Gateway {here} · " }
                             "{thread.mode.label()} · {thread.backend.label()}"
                             if let Some(parent) = parent { " · Subagent of {parent}" }
                         }
@@ -84,6 +86,7 @@ pub(crate) fn Inbox() -> Element {
                 } } }
             }
         }
+        crate::elsewhere::OtherGateways { showing: crate::elsewhere::Showing::Waiting }
     } }
 }
 

@@ -143,6 +143,7 @@ pub(crate) fn Running() -> Element {
     });
     let (trees, waiting, scheduled, paused) = view.read().clone();
     let responses: usize = trees.iter().map(count).sum();
+    let here = crate::elsewhere::use_label_here()();
     rsx! { PageFrame { icon: IconName::Play, title: "Running", description: "Every response in progress, across conversations, with the subagents it delegated to. Pausing or stopping a conversation also holds or stops its subagents.",
         GridAuto {
             Metric { label: name!("Running responses"), title: rsx! { "Running" }, value: Some(responses as f64), display: responses.to_string(), meta: rsx! { "Including subagents" } }
@@ -169,7 +170,7 @@ pub(crate) fn Running() -> Element {
             EmptyState { compact: true, title: rsx! { "Nothing is running" }, body: rsx! { "Responses in progress appear here, with their subagents, while they run." } }
         }
         for tree in trees {
-            RunCard { key: "{tree.thread.id}", node: tree, connected }
+            RunCard { key: "{tree.thread.id}", node: tree, connected, here: here.clone() }
         }
         if !scheduled.is_empty() {
             Card {
@@ -189,13 +190,14 @@ pub(crate) fn Running() -> Element {
                 CardFooter { LinkButton { variant: ButtonVariant::Ghost, href: Route::Schedules {}.to_string(), "All schedules" } }
             }
         }
+        crate::elsewhere::OtherGateways { showing: crate::elsewhere::Showing::Running }
     } }
 }
 
 /// One running conversation that no other running conversation delegated,
 /// with its actions and the running subagents below it.
 #[component]
-fn RunCard(node: Node, connected: bool) -> Element {
+fn RunCard(node: Node, connected: bool, here: Option<String>) -> Element {
     let thread = node.thread;
     let id = thread.id;
     let (lifecycle, status) = run_status(&thread);
@@ -210,7 +212,10 @@ fn RunCard(node: Node, connected: bool) -> Element {
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader {
             CardTitle { LinkButton { variant: ButtonVariant::Ghost, href: chat(id), "{thread.title}" } }
-            CardSubtitle { "{thread.mode.label()} · {thread.backend.label()}" }
+            CardSubtitle {
+                if let Some(here) = &here { "Gateway {here} · " }
+                "{thread.mode.label()} · {thread.backend.label()}"
+            }
         }
         CardBody {
             AgentStatus { state: lifecycle, label: rsx! { "{status}" } }

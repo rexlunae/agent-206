@@ -14,6 +14,7 @@ mod client;
 mod connections;
 mod conversation;
 mod desktop_windows;
+mod elsewhere;
 mod error;
 mod extensions;
 mod files;
