@@ -5929,4 +5929,23 @@ async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
         }
         other => panic!("unexpected {other:?}"),
     }
+    // The user sees which agent stored it (AUTH-100); a credential the user
+    // entered is not named, and the gateway may not ask.
+    let entered = random();
+    a.call(Request::PutCredential {
+        name: entered.clone(),
+        meta: meta(vec!["https://example.test".to_owned()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    match a.call(Request::StoredBy).await.unwrap() {
+        Reply::StoredBy(stored) => assert_eq!(stored, [(name.clone(), "boss".to_owned())].into()),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        denied(gateway.call(Request::StoredBy).await),
+        BrokerError::Forbidden
+    );
 }

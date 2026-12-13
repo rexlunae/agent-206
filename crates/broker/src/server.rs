@@ -1178,6 +1178,19 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             Ok(Outcome::Reply(Reply::Owners(owners)))
         }
+        Request::StoredBy => {
+            if session.version < crate::proto::STORED_BY_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let vault = shared.vault();
+            let mut stored = std::collections::BTreeMap::new();
+            for (name, _) in vault.credentials().map_err(vault_error)? {
+                if let Some(agent) = vault.stored_by(&name).map_err(vault_error)? {
+                    stored.insert(name, agent);
+                }
+            }
+            Ok(Outcome::Reply(Reply::StoredBy(stored)))
+        }
         Request::SetOwner { name, owner } => {
             owner_version(session)?;
             if owner

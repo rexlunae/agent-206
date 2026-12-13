@@ -36,12 +36,13 @@ use zeroize::Zeroizing;
 /// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`];
 /// 31 adds [`Request::McpStream`]; 32 adds credential owners
 /// ([`Request::Owners`], [`Request::SetOwner`], [`Request::DisableOwned`]);
-/// 33 adds [`Request::ChangeOwned`]; 34 adds [`Request::StoreOwned`].
+/// 33 adds [`Request::ChangeOwned`]; 34 adds [`Request::StoreOwned`]; 35 adds
+/// [`Request::StoredBy`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 34;
+pub const BROKER_VERSION: u16 = 35;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -108,6 +109,9 @@ pub const OWNED_CHANGE_VERSION: u16 = 33;
 /// First version where an agent stores a value it obtained elsewhere
 /// ([`Request::StoreOwned`], AUTH-099).
 pub const STORE_OWNED_VERSION: u16 = 34;
+/// First version that tells the user which agent stored each credential an
+/// agent stored ([`Request::StoredBy`], AUTH-100).
+pub const STORED_BY_VERSION: u16 = 35;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -654,6 +658,10 @@ pub enum Request {
     /// User role, version 32: which agent owns each agent-owned credential
     /// (AUTH-091). Answered `Owners`; a credential not named is the user's.
     Owners,
+    /// User role, version 35: which agent stored each credential an agent
+    /// stored from a value it obtained elsewhere (AUTH-100). Answered
+    /// `StoredBy`; a credential not named was entered or generated.
+    StoredBy,
     /// User role, version 32, after step-up: give credential `name` to agent
     /// `owner`, or back to the user (`None`). The agent's entry on its
     /// access list becomes an enabled `lend` (AUTH-093). Answered `Ok`.
@@ -800,6 +808,7 @@ impl std::fmt::Debug for Request {
             Self::DecideLease { .. } => "DecideLease",
             Self::ForgetAgent { .. } => "ForgetAgent",
             Self::Owners => "Owners",
+            Self::StoredBy => "StoredBy",
             Self::SetOwner { .. } => "SetOwner",
             Self::DisableOwned { .. } => "DisableOwned",
             Self::ChangeOwned { .. } => "ChangeOwned",
@@ -1071,6 +1080,9 @@ pub enum Reply {
     AgentNamed(bool),
     /// Agent-owned credentials by name, with their owner, since version 32.
     Owners(std::collections::BTreeMap<String, String>),
+    /// Agent-stored credentials by name, with the agent that stored them,
+    /// since version 35.
+    StoredBy(std::collections::BTreeMap<String, String>),
     /// The credentials `DisableOwned` disabled, since version 32.
     DisabledOwned(Vec<String>),
     /// What `ChangeOwned` returns, since version 33: a generated or rotated
