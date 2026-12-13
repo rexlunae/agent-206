@@ -302,9 +302,7 @@ impl Classified for a206_broker::BrokerError {
                     | L::TooMany
                     | L::IdTaken
                     | L::Withdrawn
-                    | L::AlreadyLent => {
-                        ErrorKind::Conflict
-                    }
+                    | L::AlreadyLent => ErrorKind::Conflict,
                     L::ToItself
                     | L::Recipient
                     | L::Destinations

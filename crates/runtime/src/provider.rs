@@ -680,7 +680,9 @@ pub async fn lend(
     id: uuid::Uuid,
 ) -> Result<Result<a206_vault::Lease, ProviderError>, ProviderError> {
     let mut client = paired_client(root, pairing).await?;
-    if client.version() < a206_broker::LEASE_ID_VERSION {
+    // An older broker would make a second lease of a credential to the
+    // same agent for the same ticket (AGT-093), so it is not asked.
+    if client.version() < a206_broker::ALREADY_LENT_VERSION {
         return Err(ProviderError::BrokerTooOld);
     }
     let reply = client
