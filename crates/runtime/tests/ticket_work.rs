@@ -1786,6 +1786,88 @@ async fn an_agent_passes_work_only_along_its_routes() {
     );
 }
 
+/// A manager moves a Ready ticket among its team, along its routes, but
+/// never one a run works; an agent of any other function moves only its
+/// own (AGT-092).
+#[tokio::test]
+async fn a_manager_moves_waiting_work_among_its_team() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let peer = desk.add_agent(vec![], None, 8).await;
+    let outsider = desk.add_agent(vec![], None, 8).await;
+    let reviewer = desk.add_agent(vec![], None, 8).await;
+    let team = vec![desk.agent.clone(), peer.clone()];
+    let lead = desk
+        .add_agent_as(
+            team.clone(),
+            vec![reviewer.clone()],
+            None,
+            8,
+            Function::Manage,
+        )
+        .await;
+    let coder = desk.add_agent(team, None, 8).await;
+    let ticket = desk
+        .ticket(desk.draft(TicketKind::Task, TicketPriority::Normal))
+        .await
+        .ticket;
+    assert_eq!(ticket.status, TicketStatus::Ready);
+    let tools = desk.gateway.ticket_desk();
+    let hand = |to: &str| {
+        vec![TicketChange::HandOff {
+            to: Party::Agent(to.to_owned()),
+            note: nonce(),
+        }]
+    };
+    let at = ticket.revision;
+    let by_coder = desk.conversation(&coder).await;
+    let refused = tools
+        .change(by_coder, &coder, &ticket.key, Some(at), hand(&peer), None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("manager"), "{refused}");
+    let by_lead = desk.conversation(&lead).await;
+    let astray = tools
+        .change(by_lead, &lead, &ticket.key, Some(at), hand(&outsider), None)
+        .await
+        .unwrap_err();
+    assert!(astray.to_string().contains("routes"), "{astray}");
+    // Its reviewers take its own work, never its team's.
+    let outside = tools
+        .change(by_lead, &lead, &ticket.key, Some(at), hand(&reviewer), None)
+        .await
+        .unwrap_err();
+    assert!(outside.to_string().contains(&reviewer), "{outside}");
+    let moved = tools
+        .change(by_lead, &lead, &ticket.key, Some(at), hand(&peer), None)
+        .await
+        .unwrap()
+        .ticket;
+    assert_eq!(moved.owner, Party::Agent(peer.clone()));
+    assert_eq!(moved.assignee, Party::Agent(peer.clone()));
+    assert_eq!(moved.status, TicketStatus::Ready);
+    // Its team member's ticket, once a run works it, stays where it is.
+    let mut started = desk.work().await;
+    assert_eq!(started.len(), 1);
+    let active = desk.get(ticket.id).await.ticket;
+    assert_eq!(active.status, TicketStatus::Active);
+    assert!(
+        tools
+            .change(
+                by_lead,
+                &lead,
+                &ticket.key,
+                Some(active.revision),
+                hand(&desk.agent),
+                None,
+            )
+            .await
+            .is_err()
+    );
+    drop(started.remove(0));
+}
+
 /// Work passed back and forth goes to the user after 16 handoffs without
 /// them (TKT-053); once the user takes part, it is passed on again.
 #[tokio::test]

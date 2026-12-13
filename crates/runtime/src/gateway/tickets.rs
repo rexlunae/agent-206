@@ -581,15 +581,8 @@ impl Gateway {
         // agent makes gives it a place on the ticket it lacked, so each is
         // checked here against the ticket as stored, and again below
         // against the ticket as the changes before it left it.
-        if let Some(agent) = agent {
-            for change in &changes {
-                super::ticket_desk::agent_may(&ticket, agent, change)?;
-            }
-        }
-        let at = now();
-        let tickets = project_map(&store, ticket.project)?;
-        // Whom an agent may hand work to is read under the state lock,
-        // as agent saves write it.
+        // Whom an agent may hand work to, and whose work a manager may
+        // move, is read under the state lock, as agent saves write it.
         let definition = match agent {
             Some(agent)
                 if changes
@@ -600,13 +593,21 @@ impl Gateway {
             }
             _ => None,
         };
+        let team = super::ticket_desk::team(definition.as_ref());
+        if let Some(agent) = agent {
+            for change in &changes {
+                super::ticket_desk::agent_may(&ticket, agent, change, team)?;
+            }
+        }
+        let at = now();
+        let tickets = project_map(&store, ticket.project)?;
         let mut next = ticket.clone();
         let mut events = vec![];
         for change in changes {
             // An agent's change is checked against the ticket as the changes
             // before it left it.
             if let Some(agent) = agent {
-                super::ticket_desk::agent_may(&next, agent, &change)?;
+                super::ticket_desk::agent_may(&next, agent, &change, team)?;
             }
             match change {
                 TicketChange::Edit(edit) => {
@@ -677,6 +678,20 @@ impl Gateway {
                         GatewayError::Conflict("the ticket is already that agent's"),
                     )?;
                     if let (Some(agent), Some(definition)) = (agent, &definition) {
+                        // A manager moving its team's work keeps it within
+                        // the team: its routes only, not its reviewers or
+                        // the ticket's requester (AGT-092).
+                        if next.owner != Party::Agent(agent.to_owned())
+                            && let Party::Agent(target) = &to
+                            && !team.contains(target)
+                        {
+                            return Err(GatewayError::NotRouted {
+                                agent: agent.to_owned(),
+                                to: target.clone(),
+                                routes: team.to_vec(),
+                                reviewers: vec![],
+                            });
+                        }
                         routed(definition, agent, &next.requester, &to)?;
                     }
                     check_party(&store, &agents, next.project, &to)?;

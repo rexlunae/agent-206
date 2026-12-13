@@ -741,10 +741,28 @@ pub(super) fn caller(
     Ok((project, thread.id))
 }
 
+/// The agents whose tickets a manager may move among them (AGT-092): a
+/// Manage agent's routes; nobody's for any other agent.
+pub(super) fn team(definition: Option<&a206_core::AgentDraft>) -> &[String] {
+    match definition {
+        Some(definition) if definition.function == a206_core::Function::Manage => {
+            &definition.routes
+        }
+        _ => &[],
+    }
+}
+
 /// Whether `agent` may make `change` to `ticket` as it stands (the "who
 /// may" column of the agent tools). Status moves the user makes, such as
-/// reopening or reassigning, are not an agent's.
-pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> Result<()> {
+/// reopening or reassigning, are not an agent's. A manager may also hand
+/// off a Ready ticket that an agent of its `team` holds (AGT-092); whom to
+/// is checked against its routes like any handoff.
+pub(super) fn agent_may(
+    ticket: &Ticket,
+    agent: &str,
+    change: &TicketChange,
+    team: &[String],
+) -> Result<()> {
     let me = Party::Agent(agent.to_owned());
     let owner = ticket.owner == me;
     let assignee = ticket.assignee == me;
@@ -796,12 +814,18 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
             assignee && ticket.status == TicketStatus::Review,
             "only the ticket's reviewer, while it is in review, reviews it",
         ),
-        TicketChange::HandOff { .. } => (
-            owner
-                && assignee
-                && matches!(ticket.status, TicketStatus::Ready | TicketStatus::Active),
-            "only the ticket's owner, while it holds the ticket, Ready or Active, hands it off",
-        ),
+        TicketChange::HandOff { .. } => {
+            let teammate = |party: &Party| matches!(party, Party::Agent(a) if team.contains(a));
+            (
+                (owner
+                    && assignee
+                    && matches!(ticket.status, TicketStatus::Ready | TicketStatus::Active))
+                    || (teammate(&ticket.owner)
+                        && ticket.owner == ticket.assignee
+                        && ticket.status == TicketStatus::Ready),
+                "only the ticket's owner, while it holds the ticket, Ready or Active, hands it off, or its manager while it waits Ready",
+            )
+        }
         TicketChange::Assign { .. }
         | TicketChange::RemoveCriterion(_)
         | TicketChange::Status(
@@ -814,6 +838,11 @@ pub(super) fn agent_may(ticket: &Ticket, agent: &str, change: &TicketChange) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's change, with no team to manage.
+    fn may(ticket: &Ticket, agent: &str, change: &TicketChange) -> Result<()> {
+        agent_may(ticket, agent, change, &[])
+    }
     use a206_core::tickets::TicketPriority;
     use std::collections::BTreeMap;
 
@@ -865,47 +894,90 @@ mod tests {
         );
         // The owner working it may do all of these.
         for change in [&comment, &wait, &done, &cancel, &check_one, &add] {
-            assert!(agent_may(&active, "coder", change).is_ok(), "{change:?}");
+            assert!(may(&active, "coder", change).is_ok(), "{change:?}");
         }
         // The requester comments, adds criteria and cancels, nothing else.
         for change in [&comment, &cancel, &add] {
-            assert!(agent_may(&active, "lead", change).is_ok(), "{change:?}");
+            assert!(may(&active, "lead", change).is_ok(), "{change:?}");
         }
         for change in [&wait, &done, &check_one] {
-            assert!(agent_may(&active, "lead", change).is_err(), "{change:?}");
+            assert!(may(&active, "lead", change).is_err(), "{change:?}");
         }
         // Another agent does nothing.
         for change in [&comment, &wait, &done, &cancel, &check_one, &add] {
-            assert!(agent_may(&active, "other", change).is_err(), "{change:?}");
+            assert!(may(&active, "other", change).is_err(), "{change:?}");
         }
         // Not working it, the owner neither waits nor closes it as Done.
         let review = ticket("coder", "reviewer", Requester::User, TicketStatus::Review);
-        assert!(agent_may(&review, "coder", &done).is_err());
-        assert!(agent_may(&review, "coder", &wait).is_err());
+        assert!(may(&review, "coder", &done).is_err());
+        assert!(may(&review, "coder", &wait).is_err());
         // A goal's owner closes it as Done though no run ever works it.
         let mut goal = ticket("coder", "coder", Requester::User, TicketStatus::Ready);
         goal.kind = TicketKind::Goal;
-        assert!(agent_may(&goal, "coder", &done).is_ok());
-        assert!(agent_may(&goal, "lead", &done).is_err());
+        assert!(may(&goal, "coder", &done).is_ok());
+        assert!(may(&goal, "lead", &done).is_err());
         // The assignee comments.
-        assert!(agent_may(&review, "reviewer", &comment).is_ok());
+        assert!(may(&review, "reviewer", &comment).is_ok());
         // Only the owner holding it hands it off.
         let handoff = TicketChange::HandOff {
             to: Party::Agent("other".into()),
             note: "over to you".into(),
         };
-        assert!(agent_may(&active, "coder", &handoff).is_ok());
-        assert!(agent_may(&active, "lead", &handoff).is_err());
-        assert!(agent_may(&review, "coder", &handoff).is_err());
-        assert!(agent_may(&review, "reviewer", &handoff).is_err());
+        assert!(may(&active, "coder", &handoff).is_ok());
+        assert!(may(&active, "lead", &handoff).is_err());
+        assert!(may(&review, "coder", &handoff).is_err());
+        assert!(may(&review, "reviewer", &handoff).is_err());
+        // A manager moves a Ready ticket its team member holds (AGT-092),
+        // never one a run works, one in review, or one outside its team.
+        let team = ["coder".to_owned()];
+        let ready = ticket("coder", "coder", Requester::User, TicketStatus::Ready);
+        assert!(agent_may(&ready, "lead", &handoff, &team).is_ok());
+        assert!(agent_may(&ready, "lead", &handoff, &[]).is_err());
+        assert!(agent_may(&ready, "lead", &handoff, &["other".to_owned()]).is_err());
+        assert!(agent_may(&active, "lead", &handoff, &team).is_err());
+        assert!(agent_may(&review, "lead", &handoff, &team).is_err());
+        let held = ticket("coder", "reviewer", Requester::User, TicketStatus::Ready);
+        assert!(agent_may(&held, "lead", &handoff, &team).is_err());
+        // The team lets a manager do nothing else to the ticket.
+        for change in [&comment, &wait, &done, &cancel, &check_one, &add] {
+            assert!(
+                agent_may(&ready, "lead", change, &team).is_err(),
+                "{change:?}"
+            );
+        }
+        // Only a Manage agent has a team.
+        let mut lead = a206_core::AgentDraft {
+            id: "lead".into(),
+            name: "Lead".into(),
+            role: "Runs the team.".into(),
+            personality: None,
+            function: a206_core::Function::Code,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: Default::default(),
+            tool_permissions: Default::default(),
+            routes: team.to_vec(),
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        assert!(super::team(Some(&lead)).is_empty());
+        lead.function = a206_core::Function::Manage;
+        assert_eq!(super::team(Some(&lead)), team);
+        assert!(super::team(None).is_empty());
         // The owner working it sends it for review; its reviewer decides.
         let verdict = TicketChange::Review(a206_core::tickets::Verdict::Approve);
-        assert!(agent_may(&active, "coder", &TicketChange::Submit).is_ok());
-        assert!(agent_may(&active, "lead", &TicketChange::Submit).is_err());
-        assert!(agent_may(&review, "coder", &TicketChange::Submit).is_err());
-        assert!(agent_may(&review, "reviewer", &verdict).is_ok());
-        assert!(agent_may(&review, "coder", &verdict).is_err());
-        assert!(agent_may(&active, "coder", &verdict).is_err());
+        assert!(may(&active, "coder", &TicketChange::Submit).is_ok());
+        assert!(may(&active, "lead", &TicketChange::Submit).is_err());
+        assert!(may(&review, "coder", &TicketChange::Submit).is_err());
+        assert!(may(&review, "reviewer", &verdict).is_ok());
+        assert!(may(&review, "coder", &verdict).is_err());
+        assert!(may(&active, "coder", &verdict).is_err());
         // The user's own moves are never an agent's.
         for change in [
             TicketChange::Status(StatusChange::Reopen),
@@ -915,7 +987,7 @@ mod tests {
                 to: Party::Agent("lead".into()),
             },
         ] {
-            assert!(agent_may(&active, "coder", &change).is_err(), "{change:?}");
+            assert!(may(&active, "coder", &change).is_err(), "{change:?}");
         }
     }
 
@@ -950,8 +1022,8 @@ mod tests {
             depends_on: t.depends_on.clone(),
             links: t.links.clone(),
         };
-        assert!(agent_may(&t, "coder", &TicketChange::Edit(edit.clone())).is_ok());
+        assert!(may(&t, "coder", &TicketChange::Edit(edit.clone())).is_ok());
         edit.parent = Some(Id::new_v4());
-        assert!(agent_may(&t, "coder", &TicketChange::Edit(edit)).is_err());
+        assert!(may(&t, "coder", &TicketChange::Edit(edit)).is_err());
     }
 }
