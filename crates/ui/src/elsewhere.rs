@@ -126,7 +126,88 @@ fn attached(name: &str) -> Result<a206_runtime::control::GatewayController, Erro
     let controller =
         a206_runtime::control::GatewayController::attach(root, target.remote().map(str::to_owned));
     all.insert(name.to_owned(), (target, controller.clone()));
+    // What the name showed before was another gateway's.
+    if let Ok(mut last) = LAST.lock() {
+        last.remove(name);
+    }
     Ok(controller)
+}
+
+/// What each other gateway showed last, kept for the window's life so the
+/// Inbox and Running pages share it and a page opened during an outage
+/// still shows it, stale. A name pointed elsewhere starts afresh.
+#[cfg(not(target_arch = "wasm32"))]
+static LAST: std::sync::Mutex<std::collections::BTreeMap<String, Gateway>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// What `names` showed last, in that order; one never read shows nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn remembered(names: &[String]) -> Vec<Gateway> {
+    let last = LAST.lock().map(|last| last.clone()).unwrap_or_default();
+    names
+        .iter()
+        .map(|name| {
+            last.get(name).cloned().unwrap_or(Gateway {
+                name: name.clone(),
+                seen: None,
+                failure: None,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record(name: &str, read: Result<Seen, ErrorReport>) {
+    if let Ok(mut last) = LAST.lock() {
+        let gateway = last.entry(name.to_owned()).or_insert_with(|| Gateway {
+            name: name.to_owned(),
+            seen: None,
+            failure: None,
+        });
+        update(gateway, read);
+    }
+}
+
+/// How long one gateway has to answer a round's reads.
+#[cfg(not(target_arch = "wasm32"))]
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Read each of `names` at once, each cut off when its `deadline` ends, and
+/// hand each result to `done` as it arrives: a gateway that stops answering
+/// never holds back another's entries.
+#[cfg(any(test, not(target_arch = "wasm32")))]
+async fn round<R, F, D, T>(
+    names: Vec<String>,
+    read: R,
+    deadline: D,
+    mut done: impl FnMut(&str, Result<Seen, ErrorReport>),
+) where
+    R: Fn(String) -> F,
+    F: std::future::Future<Output = Result<Seen, ErrorReport>>,
+    D: Fn() -> T,
+    T: std::future::Future<Output = ()>,
+{
+    use futures_util::{FutureExt as _, StreamExt as _, future::Either};
+    let mut reads: futures_util::stream::FuturesUnordered<_> = names
+        .into_iter()
+        .map(|name| {
+            let reading = Box::pin(read(name.clone()));
+            let ends = Box::pin(deadline());
+            futures_util::future::select(reading, ends).map(move |first| {
+                let result = match first {
+                    Either::Left((result, _)) => result,
+                    Either::Right(((), _)) => Err(ErrorReport::new(
+                        a206_core::ErrorKind::Timeout,
+                        format!("gateway {name} did not answer in time"),
+                    )),
+                };
+                (name, result)
+            })
+        })
+        .collect();
+    while let Some((name, result)) = reads.next().await {
+        done(&name, result);
+    }
 }
 
 /// Read gateway `name`'s status and state.
@@ -145,6 +226,7 @@ async fn read(name: &str) -> Result<Seen, ErrorReport> {
         .call(Command::GatewayStatus)
         .await
         .map_err(report)?
+        .into_result()?
     {
         Reply::Gateway(info) => info.identity,
         reply => return Err(unexpected(reply)),
@@ -169,49 +251,50 @@ fn unexpected(_: a206_core::Reply) -> ErrorReport {
 }
 
 /// The profile's other gateways, read now and then again every [`EVERY`]
-/// while the calling page is shown. Empty on the web, which has one gateway.
+/// while the calling page is shown, starting from what they showed last.
+/// Empty on the web, which has one gateway.
 pub(crate) fn use_other_gateways() -> Signal<Vec<Gateway>> {
-    let state = use_context::<State>();
-    let gateways = use_signal(Vec::<Gateway>::new);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut gateways = gateways;
-        let _ = state;
+        let others = || {
+            let active = crate::client::active_name();
+            crate::client::profile_choices()
+                .into_iter()
+                .map(|choice| choice.name)
+                .filter(|name| Some(name) != active.as_ref())
+                .collect::<Vec<_>>()
+        };
+        let mut gateways = use_signal(move || remembered(&others()));
         // Each round asks again which gateway is in use, so after a switch
         // the one left becomes one of the others and the new one drops out.
         use_future(move || async move {
             loop {
-                let active = crate::client::active_name();
-                let names: Vec<String> = crate::client::profile_choices()
-                    .into_iter()
-                    .map(|choice| choice.name)
-                    .filter(|name| Some(name) != active.as_ref())
-                    .collect();
-                let mut next = Vec::with_capacity(names.len());
-                for name in names {
-                    let mut gateway = gateways
-                        .peek()
-                        .iter()
-                        .find(|gateway| gateway.name == name)
-                        .cloned()
-                        .unwrap_or(Gateway {
-                            name: name.clone(),
-                            seen: None,
-                            failure: None,
-                        });
-                    update(&mut gateway, read(&name).await);
-                    next.push(gateway);
-                }
-                if *gateways.peek() != next {
-                    gateways.set(next);
-                }
+                let names = others();
+                let shown = names.clone();
+                let mut publish = move || {
+                    let next = remembered(&shown);
+                    if *gateways.peek() != next {
+                        gateways.set(next);
+                    }
+                };
+                publish();
+                round(
+                    names,
+                    |name| async move { read(&name).await },
+                    || futures_timer::Delay::new(DEADLINE),
+                    |name, result| {
+                        record(name, result);
+                        publish();
+                    },
+                )
+                .await;
                 futures_timer::Delay::new(EVERY).await;
             }
         });
+        gateways
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = state;
-    gateways
+    use_signal(Vec::<Gateway>::new)
 }
 
 /// The gateway in use, to label entries with, when the profile has others
@@ -288,10 +371,16 @@ fn OtherGateway(
 ) -> Element {
     let name = gateway.name.clone();
     let stale = gateway.failure.is_some();
+    let failure = gateway.failure.clone();
     let Some(seen) = gateway.seen else {
         return rsx! { Card {
             CardHeader { CardTitle { "Gateway {name}" } CardSubtitle { "Not connected" } }
-            CardBody { "Nothing from it has been read. Its entries appear here while it is running and reachable." }
+            CardBody {
+                "Nothing from it has been read. Its entries appear here while it is running and reachable."
+                if let Some(error) = failure {
+                    crate::error::ErrorNotice { report: error, title: format!("Could not read gateway {name}") }
+                }
+            }
         } };
     };
     let entries = match showing {
@@ -308,6 +397,9 @@ fn OtherGateway(
             }
         }
         CardBody {
+            if let Some(error) = failure {
+                crate::error::ErrorNotice { report: error, title: format!("Could not read gateway {name}") }
+            }
             if entries.is_empty() {
                 match showing {
                     Showing::Waiting => rsx! { "Nothing is waiting on you there." },
@@ -409,6 +501,75 @@ mod tests {
     }
 
     #[test]
+    fn what_a_gateway_showed_outlives_the_page_that_read_it() {
+        // Names of their own, so other tests never share these entries.
+        let lab = format!("lab-{}", Uuid::new_v4().simple());
+        let never = format!("never-{}", Uuid::new_v4().simple());
+        let seen = Seen {
+            identity: Some(Uuid::new_v4()),
+            ..Seen::default()
+        };
+        record(&lab, Ok(seen.clone()));
+        let unreachable = ErrorReport::new(ErrorKind::Unavailable, "no route to host");
+        record(&lab, Err(unreachable.clone()));
+        // A page opened now, during the outage, starts from what was read.
+        let shown = remembered(&[lab.clone(), never.clone()]);
+        assert_eq!(shown[0].seen, Some(seen));
+        assert_eq!(shown[0].failure, Some(unreachable));
+        assert_eq!(shown[1].seen, None);
+        assert_eq!(shown[1].name, never);
+    }
+
+    #[test]
+    fn a_gateway_that_stops_answering_never_holds_back_another() {
+        use std::{cell::RefCell, future::Future, pin::pin, task::Context};
+        let answered = Seen {
+            identity: Some(Uuid::new_v4()),
+            ..Seen::default()
+        };
+        let read = |name: String| {
+            let answered = answered.clone();
+            async move {
+                if name == "stalled" {
+                    std::future::pending::<()>().await;
+                }
+                Ok(answered)
+            }
+        };
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        // While the deadline has not passed, the answer that came is handed on
+        // and the stalled read still waits.
+        let done = RefCell::new(Vec::new());
+        let mut waiting = pin!(round(
+            vec!["stalled".into(), "office".into()],
+            read,
+            std::future::pending::<()>,
+            |name, result| done.borrow_mut().push((name.to_owned(), result)),
+        ));
+        assert!(waiting.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            *done.borrow(),
+            vec![("office".to_owned(), Ok(answered.clone()))]
+        );
+        // Once it has, the stalled gateway is told apart as out of time.
+        let done = RefCell::new(Vec::new());
+        let mut ended = pin!(round(
+            vec!["stalled".into(), "office".into()],
+            read,
+            || std::future::ready(()),
+            |name, result| done.borrow_mut().push((name.to_owned(), result)),
+        ));
+        assert!(ended.as_mut().poll(&mut context).is_ready());
+        let done = done.borrow();
+        assert_eq!(done.len(), 2);
+        let (_, stalled) = done.iter().find(|(name, _)| name == "stalled").unwrap();
+        assert_eq!(
+            stalled.as_ref().map_err(|e| e.kind),
+            Err(a206_core::ErrorKind::Timeout)
+        );
+    }
+
+    #[test]
     fn each_entry_from_another_gateway_is_labeled_and_marked_stale_when_unreachable() {
         let entry = Entry {
             thread: Uuid::new_v4(),
@@ -452,6 +613,8 @@ mod tests {
         assert!(html.contains("Stale"), "{html}");
         assert!(html.contains("Gateway cellar"), "{html}");
         assert!(html.contains("Not connected"), "{html}");
+        // Why a gateway could not be read is shown, not only that it could not.
+        assert!(html.contains("Could not read gateway attic"), "{html}");
         let running = Live::page(crate::empty_snapshot(), move || {
             rsx! { OtherGatewayList { gateways: gateways.clone(), showing: Showing::Running } }
         });
