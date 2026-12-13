@@ -578,9 +578,7 @@ pub(crate) mod tests {
             let root = std::env::temp_dir().join(format!("a206-ui-{}", Uuid::new_v4()));
             a206_runtime::connection::save(
                 &root,
-                &a206_core::GatewayConnection {
-                    target: a206_core::GatewayTarget::Local,
-                },
+                &a206_core::GatewayConnection::new(a206_core::GatewayTarget::Local),
             )
             .unwrap();
             crate::configure(root, None);

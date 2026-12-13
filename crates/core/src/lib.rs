@@ -2577,9 +2577,65 @@ impl GatewayTarget {
     }
 }
 
+/// A client profile's gateways (GW-020): the default one, `target`, and
+/// any number of others, each by its name. Every client command reaches
+/// exactly one of them (GW-021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayConnection {
+    /// The default gateway.
     pub target: GatewayTarget,
+    /// The default gateway's name; [`DEFAULT_GATEWAY_NAME`] when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The profile's other gateways, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gateways: BTreeMap<String, GatewayTarget>,
+}
+
+/// The default gateway's name in a profile that names none.
+pub const DEFAULT_GATEWAY_NAME: &str = "default";
+/// Longest gateway name.
+pub const MAX_GATEWAY_NAME: usize = 64;
+
+/// Whether `name` can name a gateway: 1–64 lower-case ASCII letters, digits,
+/// `-` or `_`, so it fits a route and a command line unquoted.
+pub fn valid_gateway_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_GATEWAY_NAME
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+impl GatewayConnection {
+    /// A profile with one gateway, the default.
+    pub fn new(target: GatewayTarget) -> Self {
+        Self {
+            target,
+            name: None,
+            gateways: BTreeMap::new(),
+        }
+    }
+    /// The default gateway's name.
+    pub fn default_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(DEFAULT_GATEWAY_NAME)
+    }
+    /// The gateway called `name`, the default included.
+    pub fn named(&self, name: &str) -> Option<&GatewayTarget> {
+        if name == self.default_name() {
+            Some(&self.target)
+        } else {
+            self.gateways.get(name)
+        }
+    }
+    /// Every gateway, the default first, then the others by name.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &GatewayTarget)> {
+        std::iter::once((self.default_name(), &self.target)).chain(
+            self.gateways
+                .iter()
+                .map(|(name, target)| (name.as_str(), target)),
+        )
+    }
 }
 
 /// An SSH host key offered during setup. Only the fingerprint is shown to the user;

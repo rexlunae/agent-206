@@ -1,5 +1,6 @@
 //! `agent206 doctor`: print the shared health report, and with `--repair`
 //! offer the shared repairs one by one.
+use a206_runtime::connection::Selection;
 use a206_runtime::doctor::{DoctorReport, Health};
 use anyhow::{Result, bail};
 use std::io::BufRead;
@@ -42,22 +43,30 @@ pub fn print(report: &DoctorReport) {
     }
 }
 
-async fn facts(root: &Path, remote: Option<String>) -> Result<a206_runtime::doctor::Facts> {
+async fn facts(root: &Path, selection: Selection) -> Result<a206_runtime::doctor::Facts> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    Ok(a206_runtime::doctor::gather(root, remote, now).await)
+    Ok(a206_runtime::doctor::gather(root, selection, now).await)
 }
 
 /// Gather and evaluate the shared health report for this profile.
-pub async fn report(root: &Path, remote: Option<String>) -> Result<DoctorReport> {
-    Ok(a206_runtime::doctor::evaluate(&facts(root, remote).await?))
+pub async fn report(root: &Path, selection: impl Into<Selection>) -> Result<DoctorReport> {
+    Ok(a206_runtime::doctor::evaluate(
+        &facts(root, selection.into()).await?,
+    ))
 }
 
 /// Offer each available repair, make the confirmed ones, then check again.
 /// Fails if a repair failed or problems remain.
-pub async fn repair(root: &Path, remote: Option<String>, yes: bool) -> Result<()> {
-    let checked = report(root, remote.clone()).await?;
+pub async fn repair(root: &Path, selection: Selection, yes: bool) -> Result<()> {
+    let checked = report(root, selection.clone()).await?;
+    // Repairs that reach the gateway reach the one checked: its SSH
+    // endpoint, or `None` for the local gateway.
+    let remote = a206_runtime::connection::resolve(root, selection.clone())
+        .ok()
+        .flatten()
+        .and_then(|target| target.remote().map(str::to_owned));
     print(&checked);
     let repairs = &checked.repairs;
     println!();
@@ -88,7 +97,7 @@ pub async fn repair(root: &Path, remote: Option<String>, yes: bool) -> Result<()
     }
     println!();
     println!("Health checks after repair:");
-    let report = report(root, remote).await?;
+    let report = report(root, selection).await?;
     print(&report);
     finish(&report, failures)
 }
@@ -103,8 +112,8 @@ fn finish(report: &DoctorReport, failures: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(root: &Path, remote: Option<String>, toml: bool) -> Result<()> {
-    let report = report(root, remote).await?;
+pub async fn run(root: &Path, selection: Selection, toml: bool) -> Result<()> {
+    let report = report(root, selection).await?;
     if toml {
         print!("{}", toml::to_string_pretty(&report)?);
     } else {

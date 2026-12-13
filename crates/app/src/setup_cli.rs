@@ -534,7 +534,11 @@ async fn import_vault(root: &Path, source: &Path) -> Result<()> {
     vault_cli::import_reviewed(&mut client, root, source, true).await
 }
 
-pub async fn import(root: &Path, remote: Option<String>, source: ImportSource) -> Result<()> {
+pub async fn import(
+    root: &Path,
+    remote: a206_runtime::connection::Selection,
+    source: ImportSource,
+) -> Result<()> {
     let (path, apply, skip_vault, skip_providers, skip_messengers, toml, personality_project) =
         match source {
             ImportSource::ReviewClaudeCode { path } => {
@@ -825,7 +829,11 @@ async fn offer_personality(
     Ok(())
 }
 
-async fn review_command(root: &Path, remote: Option<String>, command: Command) -> Result<()> {
+async fn review_command(
+    root: &Path,
+    remote: a206_runtime::connection::Selection,
+    command: Command,
+) -> Result<()> {
     let expected_tool = match &command {
         Command::PreviewImport { .. } => Some(a206_core::imports::Tool::RustyClaw),
         Command::PreviewSourceImport { tool, .. } => Some(*tool),

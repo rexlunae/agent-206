@@ -13,8 +13,8 @@ use crate::{
     control::GatewayController,
 };
 use a206_core::{
-    Command, ErrorReport, GatewayAction, GatewayConnection, GatewayTarget, Reply, SetupReply,
-    SetupRequest, SetupStatus, SignInReply, SignInRequest, VaultReply, VaultRequest, VaultState,
+    Command, ErrorReport, GatewayAction, GatewayTarget, Reply, SetupReply, SetupRequest,
+    SetupStatus, SignInReply, SignInRequest, VaultReply, VaultRequest, VaultState,
 };
 use a206_protocol::{Decoder, Request};
 use access::{Access, Loopback, Network};
@@ -145,12 +145,7 @@ impl Web {
     /// controller cannot disagree when two tabs save at once.
     fn install(&self, target: GatewayTarget) -> Result<(), ConnectionError> {
         let mut gateway = self.gateway.write().unwrap_or_else(PoisonError::into_inner);
-        connection::save(
-            &self.root,
-            &GatewayConnection {
-                target: target.clone(),
-            },
-        )?;
+        connection::save_target(&self.root, None, target.clone())?;
         *gateway = Gateway {
             client: Some(GatewayController::new(
                 self.root.to_path_buf(),
@@ -1278,11 +1273,9 @@ mod tests {
         let endpoint = format!("ssh://u{}@gateway.test", uuid::Uuid::new_v4().simple());
         connection::save(
             root.path(),
-            &GatewayConnection {
-                target: GatewayTarget::Ssh {
-                    endpoint: endpoint.clone(),
-                },
-            },
+            &a206_core::GatewayConnection::new(GatewayTarget::Ssh {
+                endpoint: endpoint.clone(),
+            }),
         )
         .unwrap();
         let (_, report) = post::<_, DoctorReport>(&app, &state, "/api/health", ()).await;
@@ -1441,9 +1434,7 @@ mod tests {
         // bridge reports, because it does not change what this bridge uses.
         connection::save(
             root.path(),
-            &GatewayConnection {
-                target: GatewayTarget::Local,
-            },
+            &a206_core::GatewayConnection::new(GatewayTarget::Local),
         )
         .unwrap();
         let (_, reply) =

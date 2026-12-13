@@ -120,9 +120,7 @@ impl Drop for App {
 pub fn configure_local(root: &std::path::Path) -> Result<()> {
     a206_runtime::connection::save(
         root,
-        &a206_core::GatewayConnection {
-            target: a206_core::GatewayTarget::Local,
-        },
+        &a206_core::GatewayConnection::new(a206_core::GatewayTarget::Local),
     )?;
     Ok(())
 }
