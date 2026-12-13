@@ -76,12 +76,19 @@ static ACTIVE_IDENTITY: std::sync::Mutex<Option<uuid::Uuid>> = std::sync::Mutex:
 pub(crate) fn active_identity() -> Option<uuid::Uuid> {
     ACTIVE_IDENTITY.lock().ok().and_then(|id| *id)
 }
-/// Remember the id in `report`, when the gateway reported one.
+/// Remember the id in `report`. Every answer from a gateway replaces it,
+/// one without an id too, so a gateway that took over the endpoint never
+/// passes for the one before; only a report with no answer (a stopped or
+/// unreachable gateway) keeps the last.
 fn note_identity(report: &GatewayReport) {
-    if let Some(id) = report.info.as_ref().and_then(|info| info.identity)
-        && let Ok(mut active) = ACTIVE_IDENTITY.lock()
-    {
-        *active = Some(id);
+    if let Ok(mut active) = ACTIVE_IDENTITY.lock() {
+        *active = noted(*active, report);
+    }
+}
+fn noted(last: Option<uuid::Uuid>, report: &GatewayReport) -> Option<uuid::Uuid> {
+    match &report.info {
+        Some(info) => info.identity,
+        None => last,
     }
 }
 /// The window turns to another gateway, or another setup: its id is unknown.
@@ -671,6 +678,39 @@ fn set_changed<T: PartialEq + 'static>(mut signal: Signal<T>, value: T) {
 #[cfg(test)]
 mod unseen_tests {
     use super::*;
+
+    #[test]
+    fn every_answer_from_a_gateway_replaces_the_id_it_is_known_by() {
+        let first = uuid::Uuid::new_v4();
+        let answer = |identity| {
+            GatewayReport::new(
+                "lab".into(),
+                GatewayPhase::Running,
+                Some(a206_core::GatewayInfo {
+                    pid: 1,
+                    version: String::new(),
+                    protocol: 0,
+                    uptime_seconds: 0,
+                    data_dir: String::new(),
+                    active_runs: 0,
+                    active_downloads: 0,
+                    accepting_work: None,
+                    vault_paired: None,
+                    tool_defaults: true,
+                    build: None,
+                    active_background: 0,
+                    identity,
+                }),
+                None,
+            )
+        };
+        assert_eq!(noted(None, &answer(Some(first))), Some(first));
+        // A gateway now at the endpoint that reports no id is not the last.
+        assert_eq!(noted(Some(first), &answer(None)), None);
+        // A stopped gateway gives no answer: the last id stands.
+        let stopped = GatewayReport::new("lab".into(), GatewayPhase::Stopped, None, None);
+        assert_eq!(noted(Some(first), &stopped), Some(first));
+    }
 
     #[test]
     fn a_refusal_whose_view_is_gone_keeps_the_views_guidance_over_the_report() {
