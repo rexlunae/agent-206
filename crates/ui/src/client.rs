@@ -69,6 +69,29 @@ pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarge
         *active = Some((target.clone(), pinned));
     }
 }
+/// The name of the profile's gateway in use, to tell a confirmation given
+/// for one gateway from a later one; `None` on the web, which has one.
+pub(crate) fn active_name() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ACTIVE_NAME.lock().ok().and_then(|name| name.clone())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+/// Whether the gateway in use is draining, as when it waits to restart once
+/// idle. Its controller holds that restart, so this client keeps it.
+pub(crate) fn draining(report: Option<&GatewayReport>) -> bool {
+    report.is_some_and(|report| {
+        report.pending_restart
+            || report
+                .info
+                .as_ref()
+                .is_some_and(|info| info.accepting_work == Some(false))
+    })
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn set_active_name(name: Option<String>) {
     if let Ok(mut active) = ACTIVE_NAME.lock() {
@@ -133,6 +156,14 @@ pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorRe
         return Err(ErrorReport::new(
             ErrorKind::Conflict,
             "wait for the gateway action in progress before switching gateways",
+        ));
+    }
+    if draining(state.gateway.peek().as_ref()) {
+        // This client's controller restarts it once idle; switching would
+        // drop that controller and leave the gateway refusing new work.
+        return Err(ErrorReport::new(
+            ErrorKind::Conflict,
+            "the gateway in use is draining; cancel its restart or wait for it before switching gateways",
         ));
     }
     let (root, _) = PROFILE

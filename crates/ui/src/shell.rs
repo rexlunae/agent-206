@@ -182,6 +182,14 @@ pub(crate) fn Shell() -> Element {
                     overlays.close_settings();
                     crate::client::start_chat_with_provider(state, provider, model);
                 }
+                crate::desktop_windows::WindowEvent::UseGateway(name) => {
+                    overlays.close_settings();
+                    // Settings has closed, so a refusal is the shell's to show.
+                    if let Err(error) = crate::client::switch_gateway(state, &name) {
+                        let mut slot = state.error;
+                        slot.set(Some(error));
+                    }
+                }
             }
         }
     });
