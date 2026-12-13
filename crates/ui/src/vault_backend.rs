@@ -19,6 +19,20 @@ fn checked(reply: Reply) -> Result<Reply, Failure> {
 // serializing a reviewed request or its secrets for an unsupported connection.
 #[cfg(any(target_arch = "wasm32", test))]
 fn reviewed_supported(version: u16, request: &Request) -> Result<(), Failure> {
+    if version < a206_vault_channel::AGENT_LISTS_BROKER_VERSION
+        && matches!(
+            request,
+            Request::AgentList { .. } | Request::SetAgentList { .. }
+        )
+    {
+        return Err(Failure {
+            code: Code::Other,
+            report: a206_core::ErrorReport::new(
+                a206_core::ErrorKind::Unavailable,
+                "This broker cannot show or change which agents hold a credential through this panel. Stop the old vault broker and retry with the updated application.",
+            ),
+        });
+    }
     if version < a206_vault_channel::CREDENTIAL_DELETE_BROKER_VERSION
         && matches!(request, Request::DeleteCredential { .. })
     {
@@ -155,10 +169,15 @@ mod imp {
             }
             // The native opcode already exists. This editor specifically needs
             // v21's atomic metadata-size check, not a new native request variant.
-            let minimum = if matches!(request, Request::SetCredentialPolicy { .. }) {
-                a206_vault_channel::CREDENTIAL_POLICY_BROKER_VERSION
-            } else {
-                a206_broker::MIN_BROKER_VERSION
+            let minimum = match request {
+                Request::SetCredentialPolicy { .. } => {
+                    a206_vault_channel::CREDENTIAL_POLICY_BROKER_VERSION
+                }
+                // The native requests these map to came with access lists.
+                Request::AgentList { .. } | Request::SetAgentList { .. } => {
+                    a206_broker::AGENT_LIST_VERSION
+                }
+                _ => a206_broker::MIN_BROKER_VERSION,
             };
             let result = self
                 .0
@@ -378,6 +397,23 @@ mod tests {
                 .is_ok(),
                 version >= 21
             );
+        }
+    }
+    #[test]
+    fn access_lists_refuse_old_web_peers_before_sealing() {
+        let name = uuid::Uuid::new_v4().to_string();
+        for version in 0..=38 {
+            for request in [
+                Request::AgentList { name: name.clone() },
+                Request::SetAgentList {
+                    name: name.clone(),
+                    incarnation: None,
+                    expected: Default::default(),
+                    agents: Default::default(),
+                },
+            ] {
+                assert_eq!(reviewed_supported(version, &request).is_ok(), version >= 37);
+            }
         }
     }
     #[test]

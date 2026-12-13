@@ -212,7 +212,8 @@ pub(super) fn Credentials(
         || (panel.key_editor)()
         || editing().is_some()
         || deleting().is_some()
-        || (panel.policy_editor)().is_some();
+        || (panel.policy_editor)().is_some()
+        || (panel.agent_list)().is_some();
     let available = Availability::enabled_when(!changing);
     let rows = page
         .as_ref()
@@ -274,6 +275,12 @@ pub(super) fn Credentials(
                                 }, "Edit policy for {meta.label}"
                             }
                             Button { variant: ButtonVariant::Ghost, availability: available.clone(),
+                                onclick: {
+                                    let (name, label) = (name.clone(), meta.label.clone());
+                                    move |_| panel.read_agent_list(name.clone(), label.clone())
+                                }, "Agents for {meta.label}"
+                            }
+                            Button { variant: ButtonVariant::Ghost, availability: available.clone(),
                                 onclick: { let name = name.clone(); move |_| deleting.set(Some(name.clone())) },
                                 "Delete {meta.label}"
                             }
@@ -313,6 +320,12 @@ pub(super) fn Credentials(
                     oncancel: move |_| panel.policy_editor.set(None),
                 }
             }
+            if (panel.agent_list)().is_some() {
+                super::agent_lists::AgentListForm { draft: panel.agent_list, busy: busy || (panel.flow)() != Flow::Idle,
+                    onsave: move |task| panel.start(task),
+                    oncancel: move |_| panel.agent_list.set(None),
+                }
+            }
             if let Some(name) = deleting() {
                 DeleteConfirmation { name, busy: busy || (panel.flow)() != Flow::Idle,
                     ondelete: move |name| panel.start(Task::DeleteCredential { name }),
@@ -321,9 +334,9 @@ pub(super) fn Credentials(
             }
         }
         CardFooter {
-            CredentialPaging { unavailable: busy || (panel.flow)() != Flow::Idle || (panel.key_editor)(), editing: editing().is_some() || (panel.policy_editor)().is_some() || deleting().is_some(), failed,
+            CredentialPaging { unavailable: busy || (panel.flow)() != Flow::Idle || (panel.key_editor)(), editing: editing().is_some() || (panel.policy_editor)().is_some() || (panel.agent_list)().is_some() || deleting().is_some(), failed,
                 next: page.as_ref().and_then(|p| p.next.clone()), onread }
-            if page.is_some() && !(panel.key_editor)() && editing().is_none() && (panel.policy_editor)().is_none() && deleting().is_none() {
+            if page.is_some() && !(panel.key_editor)() && editing().is_none() && (panel.policy_editor)().is_none() && (panel.agent_list)().is_none() && deleting().is_none() {
                 Button { variant: ButtonVariant::Secondary, availability: available, onclick: move |_| panel.start(Task::AddCredential), "Add API key" }
             }
         }

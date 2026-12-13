@@ -2693,6 +2693,138 @@ async fn oversized_legacy_metadata_still_allows_disabling_and_destination_recove
     assert!(task.await.unwrap_err().is_cancelled());
 }
 
+/// The Security panel shows which agents hold a credential and replaces the
+/// list, after step-up, only while it is the list it read (AUTH-096); a list
+/// too long for one message is refused, and the channel stays usable.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_shows_and_replaces_a_credentials_agents() {
+    use a206_vault::{AgentEntry, AgentLevel, AgentList, EntryDisabler};
+    use a206_vault_channel::{Code, Reply as R, Request as Q, Secret};
+    let (_dir, root, task) = start().await;
+    let password = random();
+    let mut owner = user(&root).await;
+    owner.call(unlock(&password, None, true)).await.unwrap();
+    let name = random();
+    owner
+        .call(Request::PutCredential {
+            name: name.clone(),
+            meta: meta(vec!["https://example.invalid".into()]),
+            value: WireValue::Single(WireSecret::new(random())),
+            replace: false,
+        })
+        .await
+        .unwrap();
+    let (mut relay, mut channel) = secure_open(&root).await;
+    let read = |reply: R| match reply {
+        R::AgentList {
+            incarnation,
+            agents,
+        } => (incarnation, agents),
+        other => panic!("unexpected {other:?}"),
+    };
+    let (incarnation, empty) = read(
+        secure_call(
+            &mut relay,
+            &mut channel,
+            Q::AgentList { name: name.clone() },
+        )
+        .await,
+    );
+    assert!(incarnation.is_some() && empty.is_empty());
+    let entry = |level| AgentEntry {
+        level,
+        disabled: None,
+    };
+    let team = AgentList::from([
+        ("coder".to_owned(), entry(AgentLevel::Use)),
+        ("tester".to_owned(), entry(AgentLevel::Lease)),
+        ("lead".to_owned(), entry(AgentLevel::Lend)),
+    ]);
+    let set = |expected: &AgentList, agents: &AgentList| Q::SetAgentList {
+        name: name.clone(),
+        incarnation: incarnation.clone(),
+        expected: expected.clone(),
+        agents: agents.clone(),
+    };
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, set(&empty, &team)).await,
+        R::Error(error) if error.code == Code::StepUpRequired
+    ));
+    assert!(matches!(
+        secure_call(
+            &mut relay,
+            &mut channel,
+            Q::StepUp {
+                password: Some(Secret::new(password)),
+                totp: None
+            }
+        )
+        .await,
+        R::Ok
+    ));
+    // Many agents at once.
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, set(&empty, &team)).await,
+        R::Ok
+    ));
+    let (_, now) = read(
+        secure_call(
+            &mut relay,
+            &mut channel,
+            Q::AgentList { name: name.clone() },
+        )
+        .await,
+    );
+    assert_eq!(now, team);
+    // A change made from a stale read is refused.
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, set(&empty, &AgentList::new())).await,
+        R::Error(error) if error.report.kind == a206_core::ErrorKind::Conflict
+    ));
+
+    // A list too long for the panel is refused before the broker reads it,
+    // and one already that long is not sent, but named as such.
+    let long: AgentList = (0..60)
+        .map(|n| {
+            (
+                format!("agent-{n}"),
+                AgentEntry {
+                    level: AgentLevel::Use,
+                    disabled: Some(EntryDisabler::Manager {
+                        agent: "lead".into(),
+                        reason: "r".repeat(512),
+                    }),
+                },
+            )
+        })
+        .collect();
+    assert!(!a206_vault_channel::panel_carries(&long));
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, set(&team, &long)).await,
+        R::Error(error) if error.report.kind == a206_core::ErrorKind::InvalidRequest
+    ));
+    owner
+        .call(Request::SetAgentList {
+            name: name.clone(),
+            incarnation: incarnation.clone(),
+            expected: team.clone(),
+            agents: long.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, Q::AgentList { name: name.clone() }).await,
+        R::Error(error) if error.report.kind == a206_core::ErrorKind::Unavailable
+    ));
+    // The channel still answers.
+    assert!(matches!(
+        secure_call(&mut relay, &mut channel, Q::Status).await,
+        R::Status(_)
+    ));
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn oversized_policy_update_is_refused_before_persisting_any_change() {
     use a206_vault_channel::{Reply as R, Request as Q, Secret};

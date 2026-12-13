@@ -511,11 +511,16 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                     .open::<a206_vault_channel::Request>(&bytes)
                     .map_err(crate::channel::channel_error)?;
                 session.role = Some(Role::User);
-                let outcome = if matches!(
+                let outcome = if (matches!(
                     operation,
                     a206_vault_channel::Request::DeleteCredential { .. }
                 ) && session.version
-                    < a206_vault_channel::CREDENTIAL_DELETE_BROKER_VERSION
+                    < a206_vault_channel::CREDENTIAL_DELETE_BROKER_VERSION)
+                    || (matches!(
+                        operation,
+                        a206_vault_channel::Request::AgentList { .. }
+                            | a206_vault_channel::Request::SetAgentList { .. }
+                    ) && session.version < a206_vault_channel::AGENT_LISTS_BROKER_VERSION)
                 {
                     // This is a new encrypted-panel capability; the native
                     // User deletion opcode keeps its existing compatibility.

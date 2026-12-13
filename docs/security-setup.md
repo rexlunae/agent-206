@@ -222,6 +222,23 @@ and lock/reopen persistence with the other entry's policy and destination retain
 and global access off. Native desktop interaction remains unverified; the TUI guard
 stays in place.
 
+Credential rows also offer Agents for each credential (AUTH-096): the panel reads
+the credential's agent access list (broker v37 encrypted-panel `AgentList`, mapped
+to the native v25 request) and shows each agent with its level (use, lease only,
+use and lend) and whether its entry is on, or who turned it off: the user, or a
+manager with its reason. The editor changes levels, turns entries on or off,
+removes agents and adds any number of the gateway's agents at once at one level.
+Saving sends the whole list with the list and credential incarnation it read
+(`SetAgentList`, step-up); the broker refuses it if either changed since, and the
+step-up prompt names every addition, level change, switch and removal. A list is
+carried only while it encodes in at most 24 KiB (`MAX_PANEL_AGENT_LIST_BYTES`), so
+the list read and its replacement fit one channel message; a longer list is
+answered with a typed error naming `agent206 vault agents`, and the channel stays
+usable. Old web peers are refused before sealing. Broker test
+`the_panel_shows_and_replaces_a_credentials_agents` covers step-up, many agents at
+once, a stale read and both size limits. Native desktop interaction remains
+unverified.
+
 Native broker request diagnostics expose only the operation name. This includes
 authenticator codes that retain their legacy string wire representation, along
 with passwords, credential values and user-supplied request payloads. Regression

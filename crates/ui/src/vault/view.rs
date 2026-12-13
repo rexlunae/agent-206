@@ -53,6 +53,7 @@ fn use_panel(target: &Target, allow_totp_removal: bool) -> Panel {
         key_editor: use_signal(|| false),
         destination_editor: use_signal(|| None),
         policy_editor: use_signal(|| None),
+        agent_list: use_signal(|| None),
         delete_credential: use_signal(|| None),
         progress: VaultProgress::listener(),
     }
@@ -136,6 +137,7 @@ pub(super) fn VaultPanel(
             || (panel.key_editor)()
             || panel.destination_editor.read().is_some()
             || panel.policy_editor.read().is_some()
+            || panel.agent_list.read().is_some()
             || panel.delete_credential.read().is_some()
             || visible_import_review,
     );
@@ -305,6 +307,9 @@ fn step_up_prompt(task: &Task) -> &'static str {
         Task::SetCredentialPolicy { .. } => {
             "Confirm it is you before changing this credential's policy."
         }
+        Task::SetAgentList { .. } => {
+            "Confirm it is you before changing which agents hold this credential."
+        }
     }
 }
 
@@ -325,6 +330,10 @@ fn StepUpDetails(task: Task) -> Element {
                 p { "New permitted destinations:" }
                 if destinations.is_empty() { p { "None: brokered use will be refused." } }
                 for destination in destinations { p { code { "{destination}" } } }
+            },
+            Task::SetAgentList { name, expected, agents, .. } => rsx! {
+                Text { tag: HtmlTag::Code, prewrap: true, break_anywhere: true, "{name:?}" }
+                for line in super::agent_lists::changes(&expected, &agents) { p { "{line}" } }
             },
             Task::Pair | Task::Enroll | Task::AddCredential | Task::SetAgentAccess(_) => rsx! {},
         }
@@ -457,7 +466,7 @@ fn FlowActions(panel: Panel, forms: Forms) -> Element {
             if offer.enroll {
                 Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| panel.start(Task::Enroll), "Set up two-factor" }
             }
-            if offer.remove_totp && !(panel.key_editor)() && (panel.destination_editor)().is_none() && (panel.policy_editor)().is_none() && (panel.delete_credential)().is_none() {
+            if offer.remove_totp && !(panel.key_editor)() && (panel.destination_editor)().is_none() && (panel.policy_editor)().is_none() && (panel.agent_list)().is_none() && (panel.delete_credential)().is_none() {
                 Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| { forms.clear(); panel.request_totp_removal(); }, "Remove two-factor" }
             }
             if offer.lock {
@@ -524,7 +533,7 @@ fn CardActions(panel: Panel, forms: Forms, onsetup: EventHandler<()>) -> Element
         if offer.pair {
             Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| panel.start(Task::Pair), "Pair gateway" }
         }
-        if offer.remove_totp && !(panel.key_editor)() && (panel.destination_editor)().is_none() && (panel.policy_editor)().is_none() && (panel.delete_credential)().is_none() {
+        if offer.remove_totp && !(panel.key_editor)() && (panel.destination_editor)().is_none() && (panel.policy_editor)().is_none() && (panel.agent_list)().is_none() && (panel.delete_credential)().is_none() {
             Button { variant: ButtonVariant::Secondary, availability: availability.clone(), onclick: move |_| { forms.clear(); panel.request_totp_removal(); }, "Remove two-factor…" }
         }
         if offer.lock {
