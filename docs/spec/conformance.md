@@ -22,7 +22,7 @@ structure:
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
 | Invariants, concepts | 11 | 3 | 0 | 0 |
-| Agents | 21 | 16 | 3 | 2 |
+| Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
@@ -114,7 +114,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AGT-091 | Conforms | No agent tool creates profiles or teams |
 | AGT-092 | Conforms | A Manage agent hands on, with `ticket_handoff`, a Ready ticket that an agent of its routes owns and holds, to another agent of its routes, not to its reviewers or the ticket's requester (`ticket_desk::team`, `agent_may`, the handoff's team check); never one a run works or one in review, and no other function's agent moves a ticket it does not hold (unit test in `gateway/ticket_desk.rs`, test `a_manager_moves_waiting_work_among_its_team`). It cancels the tickets it opened as their requester; closing as Done stays with the agent working the ticket (TKT-050) |
 | AGT-093 | Partial | A manager listed `lend` lends with `credential_lend` (AUTH-085): one credential per lease, destinations a non-empty subset of the credential's, an expiry of at most 7 days that also ends when the ticket closes, for the open ticket it works on. A ticket holds one open lease of a credential per recipient, so leases cannot pile up: a second lend is refused until the first ends or is revoked (`LeaseRefusal::AlreadyLent`, broker v36; older gateways are told `AlreadyExists`, and the gateway sends no lend to a broker older than v36, test `a_lend_is_never_sent_to_a_broker_that_would_lend_twice`; vault-types test `only_a_lender_lends_within_the_credentials_terms`, broker test `a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoked`). The tool tells the manager to lend only the destinations the work uses for the shortest time that covers it, but which destinations and how long a ticket's work needs is the manager's judgment, not checked |
-| AGT-094 | Missing | |
+| AGT-094 | Conforms | A Manage agent that opens a ticket for another agent (`ticket_create`), or hands one off (`ticket_handoff`), while working a ticket follows it: `ticket_handed_out` records the manager and that ticket, and every write that changes the handed-out ticket's status, made by anyone but the manager, queues news on the manager's ticket while it is Active and the manager's (`store/tickets.rs` `handed_out_news`, in the write's transaction, so starts, reviews and returns by the gateway count too). A close it already hears of as requester, parent or dependent (TKT-054, AGT-042) is told once; the latest manager to hand it out follows it (unit test `a_manager_hears_of_work_it_handed_out_moved_by_others`, test `a_manager_hears_how_the_work_it_handed_out_moves`) |
 | AGT-095 | Conforms | `credential_access` switches only entries of agents the manager routes to, off or back on; it cannot add entries, raise levels or re-enable what the user disabled (AUTH-097, AUTH-098). Manage agents' conversations are offered it while they hold ManageCredentials and the user has a vault |
 
 ## Tickets

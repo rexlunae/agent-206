@@ -407,6 +407,7 @@ mod tests {
             entries,
             closure: None,
             asked_from: None,
+            handed_out: None,
             failure,
         };
         // Written while there are no watchers: never queued.
@@ -511,6 +512,7 @@ mod tests {
             entries,
             closure: None,
             asked_from: None,
+            handed_out: None,
             failure: true,
         };
         store.persist_tickets(&[write]).unwrap();

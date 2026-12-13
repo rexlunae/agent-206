@@ -2826,6 +2826,11 @@ async fn the_agent_that_asked_for_a_ticket_hears_it_closed() {
         .unwrap();
     assert!(desk.deliver().is_empty());
 
+    // Not a manager, it is not told of the work's other moves (AGT-094).
+    desk.status(asked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    assert!(desk.deliver().is_empty());
+
     // Closed by the user: the agent is woken on the ticket it asked from
     // (TKT-054).
     let reason = nonce();
@@ -2882,6 +2887,119 @@ async fn the_agent_that_asked_for_a_ticket_hears_it_closed() {
     assert!(brief.contains(&why), "{brief}");
     opened.respond(text_response(api, &nonce())).await;
     ended(run).await;
+}
+
+/// A manager hears, on the ticket it works, when work it handed out
+/// changes status, whether it opened that work for an agent of its team or
+/// handed it one (AGT-094); not of what it did itself, and a close it
+/// asked for only once (TKT-054).
+#[tokio::test]
+async fn a_manager_hears_how_the_work_it_handed_out_moves() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let api = ProviderApi::OpenAi;
+    let (model, mut requests) = connect(&gateway, api).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    let peer = desk.add_agent(vec![], None, 8).await;
+    let lead = desk
+        .add_agent_as(
+            vec![desk.agent.clone(), peer.clone()],
+            vec![],
+            Some(model),
+            8,
+            Function::Manage,
+        )
+        .await;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(lead.clone());
+    let worked = desk.ticket(draft).await.ticket;
+    let run = desk.work().await.remove(0);
+    let conversation = run.conversation;
+    next_request(&mut requests)
+        .await
+        .respond(text_response(api, &nonce()))
+        .await;
+    ended(run).await;
+    let tickets_desk = desk.gateway.ticket_desk();
+    let opened = tickets_desk
+        .create(
+            conversation,
+            &lead,
+            Some(worked.id),
+            a206_runtime::gateway::DeskTicket {
+                title: nonce(),
+                brief: String::new(),
+                acceptance: vec![],
+                priority: TicketPriority::Low,
+                owner: Party::Agent(peer.clone()),
+                child: false,
+                links: vec![],
+            },
+        )
+        .unwrap()
+        .ticket;
+    let mut draft = desk.draft(TicketKind::Task, TicketPriority::Normal);
+    draft.owner = Party::Agent(desk.agent.clone());
+    let handed = desk.ticket(draft).await.ticket;
+    // Its own handoff is nothing to tell it (AGT-043).
+    desk.hand_off(conversation, &lead, handed.id, &peer, &nonce())
+        .await
+        .unwrap();
+    assert!(desk.deliver().is_empty());
+
+    // Each moved by someone else: it hears on the ticket it works.
+    for ticket in [&opened, &handed] {
+        let why = nonce();
+        desk.status(
+            ticket.id,
+            StatusChange::Wait(WaitingOn::Outside(why.clone())),
+        )
+        .await;
+        let mut woken = desk.deliver();
+        assert_eq!(woken.len(), 1);
+        let run = woken.remove(0);
+        assert_eq!(run.conversation, conversation);
+        let news = next_request(&mut requests).await;
+        let body = news.body.to_string();
+        let sent = &body[body.rfind("News on ticket").expect("news")..];
+        assert!(sent.contains(&worked.key), "{sent}");
+        assert!(
+            sent.contains(&format!(
+                "ticket {} \\\"{}\\\", which you handed out",
+                ticket.key, ticket.title
+            )),
+            "{sent}"
+        );
+        assert!(sent.contains(&why), "{sent}");
+        news.respond(text_response(api, &nonce())).await;
+        ended(run).await;
+    }
+
+    // Closed, the work it asked for is told once, as asked for.
+    let reason = nonce();
+    desk.status(
+        opened.id,
+        StatusChange::Cancel {
+            reason: reason.clone(),
+        },
+    )
+    .await;
+    let mut woken = desk.deliver();
+    assert_eq!(woken.len(), 1);
+    let run = woken.remove(0);
+    let news = next_request(&mut requests).await;
+    let body = news.body.to_string();
+    let sent = &body[body.rfind("News on ticket").expect("news")..];
+    assert!(sent.contains("which you asked for"), "{sent}");
+    assert!(!sent.contains("which you handed out"), "{sent}");
+    news.respond(text_response(api, &nonce())).await;
+    ended(run).await;
+
+    // Once it no longer works that ticket, there is nowhere to tell it.
+    desk.status(worked.id, StatusChange::Wait(WaitingOn::Outside(nonce())))
+        .await;
+    desk.status(handed.id, StatusChange::Ready).await;
+    assert!(desk.deliver().is_empty());
 }
 
 #[tokio::test]

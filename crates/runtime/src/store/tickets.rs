@@ -3,7 +3,9 @@
 use super::{Result, Store};
 use a206_core::{
     EventKind, Id,
-    tickets::{Party, Requester, Ticket, TicketEntry, TicketEvent, TicketSummary},
+    tickets::{
+        Actor, Party, Requester, Ticket, TicketEntry, TicketEvent, TicketStatus, TicketSummary,
+    },
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
@@ -21,7 +23,8 @@ pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS ticket_requesters(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS ticket_requesters_by_agent ON ticket_requesters(agent);
     CREATE TABLE IF NOT EXISTS ticket_reviews(ticket TEXT PRIMARY KEY, sent INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS ticket_asking(ticket TEXT PRIMARY KEY, asking TEXT NOT NULL);";
+    CREATE TABLE IF NOT EXISTS ticket_asking(ticket TEXT PRIMARY KEY, asking TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS ticket_handed_out(ticket TEXT PRIMARY KEY, agent TEXT NOT NULL, working TEXT NOT NULL);";
 
 /// One ticket as the database holds it: the record and its number in its
 /// project, the `<n>` of its key.
@@ -45,9 +48,21 @@ pub struct TicketWrite {
     /// For a new ticket an agent opened while working another: that
     /// ticket, which is woken when this one closes (TKT-054).
     pub asked_from: Option<Id>,
+    /// A manager handed the ticket out, to an agent of its team, while
+    /// working another: told on that one when this one changes status
+    /// (AGT-094).
+    pub handed_out: Option<HandedOut>,
     /// The write sends the ticket to the user because a run working it
     /// failed, for watchers of failures (TKT-080).
     pub failure: bool,
+}
+
+/// A manager that handed a ticket out, and the ticket it worked when it
+/// did, on which it hears of the handed-out ticket's status (AGT-094).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandedOut {
+    pub agent: String,
+    pub working: Id,
 }
 
 /// News for the agent working a ticket, about something someone else did,
@@ -617,6 +632,13 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
                 params![id, asking.to_string()],
             )?;
         }
+        // The manager that last handed it out follows it (AGT-094).
+        if let Some(handed) = &write.handed_out {
+            tx.execute(
+                "INSERT INTO ticket_handed_out(ticket, agent, working) VALUES(?1, ?2, ?3) ON CONFLICT(ticket) DO UPDATE SET agent=excluded.agent, working=excluded.working",
+                params![id, handed.agent, handed.working.to_string()],
+            )?;
+        }
         match write.closure {
             Some(closure) => {
                 tx.execute(
@@ -647,6 +669,16 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
             tx.execute("DELETE FROM ticket_wakes WHERE ticket=?1", [&id])?;
         }
     }
+    // Written after every ticket of the batch, so the ticket a manager
+    // works is read as the batch leaves it.
+    for write in batch.writes {
+        if let Some(wake) = handed_out_news(tx, write)? {
+            tx.execute(
+                "INSERT INTO ticket_wakes(ticket, payload) VALUES(?1, ?2)",
+                params![wake.ticket.to_string(), rmp_serde::to_vec_named(&wake)?],
+            )?;
+        }
+    }
     for wake in batch.queue {
         tx.execute(
             "INSERT INTO ticket_wakes(ticket, payload) VALUES(?1, ?2)",
@@ -657,6 +689,97 @@ pub(super) fn write(tx: &Transaction<'_>, batch: &Batch<'_>) -> Result<()> {
         tx.execute("DELETE FROM ticket_wakes WHERE n=?1", [n])?;
     }
     Ok(())
+}
+
+/// News for the manager that handed `write`'s ticket out, when the write
+/// changes its status and someone else made the change (AGT-094): queued
+/// on the ticket the manager worked when it handed it out, while the
+/// manager still works that ticket. A close it already hears of as the
+/// ticket's requester, parent or dependent (TKT-054, AGT-042) is not told
+/// twice.
+fn handed_out_news(tx: &Transaction<'_>, write: &TicketWrite) -> Result<Option<Wake>> {
+    let ticket = &write.ticket;
+    if !write
+        .entries
+        .iter()
+        .any(|e| matches!(e.event, TicketEvent::Status { .. }))
+    {
+        return Ok(None);
+    }
+    let id = ticket.id.to_string();
+    let row: Option<(String, Vec<u8>)> = tx
+        .query_row(
+            "SELECT h.agent, t.payload FROM ticket_handed_out h JOIN tickets t ON t.id=h.working WHERE h.ticket=?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((agent, working)) = row else {
+        return Ok(None);
+    };
+    let working: Ticket = rmp_serde::from_slice(&working)?;
+    let manager = Party::Agent(agent.clone());
+    let Some(&conversation) = working.conversations.get(&agent) else {
+        return Ok(None);
+    };
+    if working.id == ticket.id
+        || working.status != TicketStatus::Active
+        || working.assignee != manager
+        || ticket.assignee == manager
+    {
+        return Ok(None);
+    }
+    let by_manager = Actor::Agent(agent.clone());
+    let others = |e: &&TicketEntry| e.by != by_manager;
+    if !write
+        .entries
+        .iter()
+        .filter(others)
+        .any(|e| matches!(e.event, TicketEvent::Status { .. }))
+    {
+        return Ok(None);
+    }
+    if !ticket.status.is_open() {
+        let asked_from: Option<String> = tx
+            .query_row(
+                "SELECT asking FROM ticket_asking WHERE ticket=?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if ticket.parent == Some(working.id)
+            || working.depends_on.contains(&ticket.id)
+            || (ticket.requester == Requester::Agent(agent.clone())
+                && asked_from == Some(working.id.to_string()))
+        {
+            return Ok(None);
+        }
+    }
+    let lines: Vec<String> = write
+        .entries
+        .iter()
+        .filter(others)
+        .filter(|e| {
+            matches!(
+                e.event,
+                TicketEvent::Status { .. } | TicketEvent::Held { .. }
+            )
+        })
+        .map(|e| {
+            format!(
+                "ticket {} \"{}\", which you handed out: {}",
+                ticket.key,
+                ticket.title,
+                e.describe()
+            )
+        })
+        .collect();
+    Ok(Some(Wake {
+        ticket: working.id,
+        agent,
+        conversation,
+        text: lines.join("\n- "),
+    }))
 }
 
 #[cfg(test)]
@@ -692,6 +815,101 @@ pub(crate) mod tests {
         }
     }
 
+    /// A manager hears of the status of work it handed out only from
+    /// others, while it works the ticket it handed it out from and the
+    /// work is not back with it (AGT-094).
+    #[test]
+    fn a_manager_hears_of_work_it_handed_out_moved_by_others() {
+        use a206_core::tickets::Actor;
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path()).unwrap();
+        let conversation = Id::new_v4();
+        let working = ticket("lead", [("lead".to_owned(), conversation)].into());
+        let mut out = ticket("coder", BTreeMap::new());
+        out.status = TicketStatus::Ready;
+        let mut seq = 0;
+        let mut write = |ticket: &Ticket, by: Option<Actor>, handed: bool| {
+            seq += 1;
+            TicketWrite {
+                ticket: ticket.clone(),
+                number: 1,
+                new: seq == 1,
+                entries: by
+                    .into_iter()
+                    .map(|by| TicketEntry {
+                        seq,
+                        at: 1,
+                        by,
+                        event: TicketEvent::Status {
+                            from: TicketStatus::Ready,
+                            to: ticket.status,
+                            waiting: None,
+                            reason: None,
+                        },
+                    })
+                    .collect(),
+                closure: None,
+                asked_from: None,
+                handed_out: handed.then(|| HandedOut {
+                    agent: "lead".to_owned(),
+                    working: working.id,
+                }),
+                failure: false,
+            }
+        };
+        let mut lead_ticket = working.clone();
+        lead_ticket.key = "B-2".into();
+        store.persist_tickets(&[write(&out, None, true)]).unwrap();
+        store
+            .persist_tickets(&[TicketWrite {
+                number: 2,
+                new: true,
+                ..write(&lead_ticket, None, false)
+            }])
+            .unwrap();
+        let queued = |store: &Store| store.wakes_of(working.id, 64).unwrap().len();
+        // Moved by the manager itself: nothing.
+        out.status = TicketStatus::Waiting;
+        store
+            .persist_tickets(&[write(&out, Some(Actor::Agent("lead".into())), false)])
+            .unwrap();
+        assert_eq!(queued(&store), 0);
+        // Moved by the user: the manager hears on the ticket it works.
+        store
+            .persist_tickets(&[write(&out, Some(Actor::User), false)])
+            .unwrap();
+        let wakes = store.wakes_of(working.id, 64).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].1.conversation, conversation);
+        assert!(
+            wakes[0]
+                .1
+                .text
+                .contains("which you handed out: the user moved it to Waiting")
+        );
+        // Back with the manager, the work is its own to act on.
+        out.assignee = Party::Agent("lead".into());
+        store
+            .persist_tickets(&[write(&out, Some(Actor::User), false)])
+            .unwrap();
+        assert_eq!(queued(&store), 1);
+        // Once the manager's ticket is no longer Active, nowhere to tell it.
+        out.assignee = Party::Agent("coder".into());
+        let mut paused = lead_ticket.clone();
+        paused.status = TicketStatus::Waiting;
+        store
+            .persist_tickets(&[TicketWrite {
+                number: 2,
+                new: false,
+                ..write(&paused, None, false)
+            }])
+            .unwrap();
+        store
+            .persist_tickets(&[write(&out, Some(Actor::Gateway), false)])
+            .unwrap();
+        assert_eq!(queued(&store), 1);
+    }
+
     #[test]
     fn a_conversation_names_the_open_ticket_its_agent_holds_there() {
         let directory = tempfile::tempdir().unwrap();
@@ -715,6 +933,7 @@ pub(crate) mod tests {
             entries: vec![],
             closure: None,
             asked_from: None,
+            handed_out: None,
             failure: false,
         };
         store
@@ -755,6 +974,7 @@ pub(crate) mod tests {
         closed.status = TicketStatus::Cancelled;
         let write = |ticket: &Ticket, new, closure| TicketWrite {
             asked_from: None,
+            handed_out: None,
             failure: false,
             ticket: ticket.clone(),
             number: 1,

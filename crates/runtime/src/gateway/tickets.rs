@@ -264,9 +264,9 @@ impl Gateway {
             .ok_or(GatewayError::NotFound("project: no such project"))?;
         let prefix = key_prefix(&project.name);
         check_party(store, agents, draft.project, &draft.owner)?;
-        let (requester, actor, run) = match by {
-            Changer::User => (Requester::User, Actor::User, None),
-            Changer::Trigger(trigger) => (Requester::Trigger(*trigger), Actor::Gateway, None),
+        let (requester, actor, run, handed_out) = match by {
+            Changer::User => (Requester::User, Actor::User, None, None),
+            Changer::Trigger(trigger) => (Requester::Trigger(*trigger), Actor::Gateway, None, None),
             Changer::Agent {
                 agent,
                 conversation,
@@ -312,10 +312,22 @@ impl Gateway {
                         "a run opens at most 32 tickets; say what else is needed and stop here",
                     ),
                 )?;
+                // A manager opening work for another agent while working a
+                // ticket follows its status there (AGT-094).
+                let handed_out = asking
+                    .filter(|_| {
+                        definition.function == a206_core::Function::Manage
+                            && draft.owner != Party::Agent(agent.clone())
+                    })
+                    .map(|working| crate::store::HandedOut {
+                        agent: agent.clone(),
+                        working,
+                    });
                 (
                     requester,
                     Actor::Agent(agent.clone()),
                     origin.map(|origin| (root, origin, opened)),
+                    handed_out,
                 )
             }
         };
@@ -398,6 +410,7 @@ impl Gateway {
             new: true,
             closure: None,
             asked_from: asking,
+            handed_out,
             failure: false,
         };
         let fired = with(&write.ticket);
@@ -594,6 +607,28 @@ impl Gateway {
             _ => None,
         };
         let team = super::ticket_desk::team(definition.as_ref());
+        // A manager handing work out while working a ticket follows its
+        // status there (AGT-094).
+        let handed_out = match (changer, &definition) {
+            (
+                Changer::Agent {
+                    agent,
+                    conversation,
+                },
+                Some(definition),
+            ) if definition.function == a206_core::Function::Manage => {
+                let (_, holder) =
+                    super::ticket_desk::caller(&store, &agents, agent, *conversation)?;
+                store
+                    .open_ticket_worked_in(agent, holder)?
+                    .filter(|working| *working != id)
+                    .map(|working| crate::store::HandedOut {
+                        agent: agent.clone(),
+                        working,
+                    })
+            }
+            _ => None,
+        };
         if let Some(agent) = agent {
             for change in &changes {
                 super::ticket_desk::agent_may(&ticket, agent, change, team)?;
@@ -896,6 +931,7 @@ impl Gateway {
             new: false,
             closure,
             asked_from: None,
+            handed_out,
             failure: false,
         }];
         // What waits on this ticket follows it: tickets waiting for it return
@@ -1661,6 +1697,7 @@ fn dependents(store: &Store, tickets: &Map, changed: &Ticket, at: u64) -> Result
             new: false,
             closure: None,
             asked_from: None,
+            handed_out: None,
             failure: false,
         });
     }
