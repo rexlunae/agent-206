@@ -1304,6 +1304,11 @@ impl Gateway {
         // removed, so it can store one without seeing it (AUTH-099); the
         // values stay in memory for this run only.
         let holds = holds_values(&scope);
+        let sent = if holds {
+            sent_credentials(&sent)
+        } else {
+            Vec::new()
+        };
         let held = self.held.clone();
         let mut hold = |kind: &'static str, value: &str| {
             holds
@@ -1535,18 +1540,47 @@ fn holds_values(scope: &crate::tools::ToolScope) -> bool {
 fn offer(
     held: &super::held::HeldValues,
     thread: Id,
-    sent: &serde_json::Value,
+    sent: &[String],
     kind: &str,
     value: &str,
 ) -> Option<String> {
-    if mentions(sent, value) {
+    let stored = storable(kind, value)?;
+    if sent.iter().any(|sent| sent == value || *sent == stored) {
         return None;
     }
-    let value = storable(kind, value)?;
-    if mentions(sent, &value) {
-        return None;
+    held.hold(thread, &stored)
+}
+
+/// The credentials the model sent in a call's arguments, as they appear
+/// and as they would be stored: the same credential-shaped spans a result
+/// is scanned for, so a short password that only shares text with a file
+/// name still counts as obtained.
+fn sent_credentials(arguments: &serde_json::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut scan = |text: &str| {
+        a206_leak_scan::redact_holding(text, &mut |kind, value| {
+            found.push(value.to_owned());
+            if let Some(stored) = storable(kind, value) {
+                found.push(stored.into_owned());
+            }
+            None
+        });
+    };
+    let mut pending = vec![arguments];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::String(text) => scan(text),
+            serde_json::Value::Array(items) => pending.extend(items),
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    scan(key);
+                    pending.push(item);
+                }
+            }
+            _ => {}
+        }
     }
-    held.hold(thread, &value)
+    found
 }
 
 /// The value a removed credential stores as, or `None` when a handle would
@@ -1583,18 +1617,6 @@ fn percent_decoded(text: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
-}
-
-/// Whether any string in `value` (a call's arguments) contains `needle`.
-fn mentions(value: &serde_json::Value, needle: &str) -> bool {
-    match value {
-        serde_json::Value::String(text) => text.contains(needle),
-        serde_json::Value::Array(items) => items.iter().any(|item| mentions(item, needle)),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(key, item)| key.contains(needle) || mentions(item, needle)),
-        _ => false,
-    }
 }
 
 fn redact_output(
@@ -1788,7 +1810,7 @@ mod output_tests {
             .and_then(|rest| rest.strip_suffix("]\n"))
             .unwrap_or_else(|| panic!("{text}"));
         assert_eq!(found.len(), 1);
-        let none = serde_json::json!({});
+        let none: Vec<String> = Vec::new();
         let url = |text: &str| {
             redact_output(
                 "t",
@@ -1823,9 +1845,10 @@ mod output_tests {
             offer(&held, scope.thread, &none, kind, value)
         });
         assert!(text.starts_with("[redacted private_key") && handle_of(&text).is_none());
-        // A value the model sent itself gets no handle, nor does its URL
-        // spelling's decoded password.
-        let sent = serde_json::json!({"command": ["echo", format!("say {token}")]});
+        // A credential the model sent itself gets no handle, nor does a
+        // password spelled another way that decodes the same.
+        let sent =
+            sent_credentials(&serde_json::json!({"command": ["echo", format!("say {token}")]}));
         let (text, _) = redact_output("t", format!("key {token}"), &mut |kind, value| {
             offer(&held, scope.thread, &sent, kind, value)
         });
@@ -1833,13 +1856,22 @@ mod output_tests {
             !text.contains(&token) && handle_of(&text).is_none(),
             "{text}"
         );
-        let sent = serde_json::json!({"password": "lake@dawn"});
+        let sent = sent_credentials(&serde_json::json!({"url": "mysql://b:lake%40dawn@other"}));
         let (text, _) = redact_output(
             "t",
-            "postgres://a:lake%40dawn@h".into(),
+            "postgres://a:lake%40%64awn@h".into(),
             &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
         );
         assert!(handle_of(&text).is_none(), "{text}");
+        // Text the model sent that is not a credential, such as a file
+        // name sharing a short password, does not count.
+        let sent = sent_credentials(&serde_json::json!({"path": "postgres.env"}));
+        let (text, _) = redact_output(
+            "t",
+            "postgres://app:postgres@db".into(),
+            &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+        );
+        assert!(handle_of(&text).is_some(), "{text}");
         assert_eq!(
             held.get(scope.thread, handle)
                 .unwrap()
