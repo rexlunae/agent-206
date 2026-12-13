@@ -460,6 +460,7 @@ mod tests {
             tool_defaults: true,
             build: Some(a206_core::BUILD_ID.into()),
             active_background: 0,
+            identity: None,
         };
         GatewayReport::new(text(), GatewayPhase::Running, Some(info), None)
     }

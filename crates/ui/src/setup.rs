@@ -265,6 +265,7 @@ async fn finish(mut state: State, target: GatewayTarget) -> Result<(), ErrorRepo
     state.gateway_generation.set(generation);
     state.data.set(crate::empty_snapshot());
     state.loaded.set(false);
+    crate::client::forget_identity();
     state.gateway.set(None);
     state.connected.set(false);
     state.outage.set(None);

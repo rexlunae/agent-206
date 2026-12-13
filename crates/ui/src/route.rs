@@ -40,7 +40,7 @@ pub(crate) enum Route {
         id: Uuid,
         split: Option<Columns>,
         message: Option<Uuid>,
-        gateway: Option<String>,
+        gateway: Option<crate::gateway_link::GatewayLink>,
     },
     #[end_layout]
     #[route("/projects")]
@@ -69,7 +69,10 @@ pub(crate) enum Route {
     Prompts {},
     /// One agent: what it is, where it works and its queue.
     #[route("/agents/:id?:gateway")]
-    Agent { id: String, gateway: Option<String> },
+    Agent {
+        id: String,
+        gateway: Option<crate::gateway_link::GatewayLink>,
+    },
     /// Dialog-backed legacy addresses: intercepted by `OverlayNavigation` and
     /// also handled by fallback components if reached directly.
     #[route("/settings/appearance")]
@@ -104,14 +107,14 @@ impl Route {
             id,
             split: None,
             message: None,
-            gateway: crate::client::active_name(),
+            gateway: crate::gateway_link::GatewayLink::here(),
         }
     }
     /// An agent on the gateway in use, named in the link likewise.
     pub(crate) fn agent(id: impl Into<String>) -> Self {
         Route::Agent {
             id: id.into(),
-            gateway: crate::client::active_name(),
+            gateway: crate::gateway_link::GatewayLink::here(),
         }
     }
 }

@@ -1012,6 +1012,7 @@ mod tests {
                 tool_defaults: true,
                 build: build.map(str::to_owned),
                 active_background: 0,
+                identity: None,
             }),
             None,
         )

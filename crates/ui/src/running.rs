@@ -96,7 +96,7 @@ fn asks(thread: &Thread) -> String {
 
 fn chat(id: Uuid) -> String {
     Route::Chat {
-        gateway: crate::client::active_name(),
+        gateway: crate::gateway_link::GatewayLink::here(),
         id,
         split: None,
         message: None,

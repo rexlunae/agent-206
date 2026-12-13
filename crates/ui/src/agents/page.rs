@@ -12,7 +12,7 @@ const DELETE: &str = "delete";
 
 /// The page at `/agents/:id`.
 #[component]
-pub(crate) fn Agent(id: String, gateway: Option<String>) -> Element {
+pub(crate) fn Agent(id: String, gateway: Option<crate::gateway_link::GatewayLink>) -> Element {
     rsx! { crate::gateway_link::OnGateway { gateway, AgentPage { key: "{id}", id } } }
 }
 

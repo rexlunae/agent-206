@@ -69,6 +69,27 @@ pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarge
         *active = Some((target.clone(), pinned));
     }
 }
+/// The id the gateway in use last reported (GW-024), which links carry so
+/// they never open on another gateway that took over its name. Kept while
+/// the gateway is stopped; forgotten when the window turns to another.
+static ACTIVE_IDENTITY: std::sync::Mutex<Option<uuid::Uuid>> = std::sync::Mutex::new(None);
+pub(crate) fn active_identity() -> Option<uuid::Uuid> {
+    ACTIVE_IDENTITY.lock().ok().and_then(|id| *id)
+}
+/// Remember the id in `report`, when the gateway reported one.
+fn note_identity(report: &GatewayReport) {
+    if let Some(id) = report.info.as_ref().and_then(|info| info.identity)
+        && let Ok(mut active) = ACTIVE_IDENTITY.lock()
+    {
+        *active = Some(id);
+    }
+}
+/// The window turns to another gateway, or another setup: its id is unknown.
+pub(crate) fn forget_identity() {
+    if let Ok(mut active) = ACTIVE_IDENTITY.lock() {
+        *active = None;
+    }
+}
 /// The name of the profile's gateway in use, to tell a confirmation given
 /// for one gateway from a later one; `None` on the web, which has one.
 pub(crate) fn active_name() -> Option<String> {
@@ -197,6 +218,7 @@ pub(crate) fn switch_gateway_to(
     state.data.set(crate::state::empty_snapshot());
     state.loaded.set(false);
     state.connected.set(false);
+    forget_identity();
     state.gateway.set(None);
     state.outage.set(None);
     state.error.set(None);
@@ -301,6 +323,7 @@ pub(crate) fn control_gateway_with(
             Ok(report) => {
                 state.connected.set(report.phase == GatewayPhase::Running);
                 let failure = report.failure_report();
+                note_identity(&report);
                 state.gateway.set(Some(report));
                 failure
             }
@@ -559,7 +582,7 @@ pub(crate) fn start_chat_with_provider(
                 }
                 refresh(state).await;
                 state.navigator.push(Route::Chat {
-                    gateway: crate::client::active_name(),
+                    gateway: crate::gateway_link::GatewayLink::here(),
                     id,
                     split: None,
                     message: None,
@@ -599,6 +622,7 @@ pub(crate) async fn refresh(mut state: State) {
             // stay until dismissed.
             set_outage(state, report.failure_report());
             set_changed(state.connected, running);
+            note_identity(&report);
             set_changed(state.gateway, Some(report));
             if !running {
                 return;

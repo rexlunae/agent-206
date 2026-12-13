@@ -191,7 +191,7 @@ pub(crate) fn Workspace(
     id: Uuid,
     split: Option<Columns>,
     message: Option<Uuid>,
-    gateway: Option<String>,
+    gateway: Option<crate::gateway_link::GatewayLink>,
 ) -> Element {
     rsx! { crate::gateway_link::OnGateway { gateway, WorkspaceView { id, split, message } } }
 }
@@ -278,7 +278,7 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
         }
         if message.is_some_and(|message| !thread.messages.iter().any(|m| m.id == message)) {
             Alert { title: rsx! { "Message unavailable" }, "That message is no longer in this conversation.",
-                LinkButton { href: Route::Chat { gateway: crate::client::active_name(), id, split: split.clone(), message: None }.to_string(), variant: ButtonVariant::Ghost, "Show the whole conversation" }
+                LinkButton { href: Route::Chat { gateway: crate::gateway_link::GatewayLink::here(), id, split: split.clone(), message: None }.to_string(), variant: ButtonVariant::Ghost, "Show the whole conversation" }
             }
         }
         if !shown.is_empty() {
@@ -297,7 +297,7 @@ fn Columned(id: Uuid, split: Option<Columns>, message: Option<Uuid>) -> Element 
 /// The workspace with exactly `beside` next to conversation `id`.
 fn columns(id: Uuid, beside: Vec<Uuid>) -> Route {
     Route::Chat {
-        gateway: crate::client::active_name(),
+        gateway: crate::gateway_link::GatewayLink::here(),
         id,
         split: Columns::of(beside),
         message: None,

@@ -887,6 +887,7 @@ mod draining_tests {
             tool_defaults: true,
             build: None,
             active_background: 0,
+            identity: None,
         };
         let mut report = GatewayReport::new(
             "local".into(),
