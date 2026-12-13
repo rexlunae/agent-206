@@ -1237,6 +1237,9 @@ impl Gateway {
             .get("command")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        // What the model sent, so a value it supplied is never taken for one
+        // the tool obtained (AUTH-099).
+        let sent = serde_json::Value::Object(arguments.object.clone());
         let request = ToolRequest {
             call: call.clone(),
             name: record.tool.clone(),
@@ -1302,7 +1305,11 @@ impl Gateway {
         // values stay in memory for this run only.
         let holds = holds_values(&scope);
         let held = self.held.clone();
-        let mut hold = |_: &'static str, value: &str| holds.then(|| held.hold(id, value)).flatten();
+        let mut hold = |kind: &'static str, value: &str| {
+            holds
+                .then(|| offer(&held, id, &sent, kind, value))
+                .flatten()
+        };
         let mut reduce = |record: &mut ToolCall, text: String| {
             let (text, hidden) = a206_injection_scan::remove_hidden(text);
             let (text, mut redactions) = redact_output(&record.tool, text, &mut hold);
@@ -1521,6 +1528,75 @@ fn holds_values(scope: &crate::tools::ToolScope) -> bool {
             .contains(&a206_core::Capability::ManageCredentials)
 }
 
+/// A handle for a credential of `kind` that a tool returned, or `None`
+/// when it could not be stored usefully or the model itself sent it in the
+/// call's arguments `sent`: a handle stands for a value obtained elsewhere,
+/// not one the model wrote.
+fn offer(
+    held: &super::held::HeldValues,
+    thread: Id,
+    sent: &serde_json::Value,
+    kind: &str,
+    value: &str,
+) -> Option<String> {
+    if mentions(sent, value) {
+        return None;
+    }
+    let value = storable(kind, value)?;
+    if mentions(sent, &value) {
+        return None;
+    }
+    held.hold(thread, &value)
+}
+
+/// The value a removed credential stores as, or `None` when a handle would
+/// store something that could not be used: a private key (the vault keeps
+/// SSH keys as typed pairs it makes itself), or a URL password whose
+/// percent escapes do not decode to text. A URL password is decoded once,
+/// so the stored value is the password itself, not its URL spelling.
+fn storable<'a>(kind: &str, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    match kind {
+        "private_key" => None,
+        "url_password" => percent_decoded(value).map(std::borrow::Cow::Owned),
+        _ => Some(std::borrow::Cow::Borrowed(value)),
+    }
+}
+
+/// `text` with each `%XX` escape decoded once; `None` for a `%` not
+/// followed by two hex digits or bytes that are not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = bytes.get(at + 1..at + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Whether any string in `value` (a call's arguments) contains `needle`.
+fn mentions(value: &serde_json::Value, needle: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text.contains(needle),
+        serde_json::Value::Array(items) => items.iter().any(|item| mentions(item, needle)),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(key, item)| key.contains(needle) || mentions(item, needle)),
+        _ => false,
+    }
+}
+
 fn redact_output(
     tool: &str,
     text: String,
@@ -1712,6 +1788,58 @@ mod output_tests {
             .and_then(|rest| rest.strip_suffix("]\n"))
             .unwrap_or_else(|| panic!("{text}"));
         assert_eq!(found.len(), 1);
+        let none = serde_json::json!({});
+        let url = |text: &str| {
+            redact_output(
+                "t",
+                format!("db postgres://app:{text}@db/x\n"),
+                &mut |kind, value| offer(&held, scope.thread, &none, kind, value),
+            )
+            .0
+        };
+        let decoded = url("lake%40dawn");
+        let handle_of = |text: &str| {
+            text.split("handle ")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .map(str::to_owned)
+        };
+        let url_handle = handle_of(&decoded).unwrap_or_else(|| panic!("{decoded}"));
+        assert_eq!(
+            held.get(scope.thread, &url_handle)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("lake@dawn")
+        );
+        // Escapes that are not text are redacted but get no handle.
+        for bad in ["lake%4", "lake%zz", "lake%ff", "lake%+1"] {
+            let text = url(bad);
+            assert!(!text.contains(bad) && handle_of(&text).is_none(), "{text}");
+        }
+        // A private key is redacted without a handle.
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
+        let (text, _) = redact_output("t", key.to_owned(), &mut |kind, value| {
+            offer(&held, scope.thread, &none, kind, value)
+        });
+        assert!(text.starts_with("[redacted private_key") && handle_of(&text).is_none());
+        // A value the model sent itself gets no handle, nor does its URL
+        // spelling's decoded password.
+        let sent = serde_json::json!({"command": ["echo", format!("say {token}")]});
+        let (text, _) = redact_output("t", format!("key {token}"), &mut |kind, value| {
+            offer(&held, scope.thread, &sent, kind, value)
+        });
+        assert!(
+            !text.contains(&token) && handle_of(&text).is_none(),
+            "{text}"
+        );
+        let sent = serde_json::json!({"password": "lake@dawn"});
+        let (text, _) = redact_output(
+            "t",
+            "postgres://a:lake%40dawn@h".into(),
+            &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+        );
+        assert!(handle_of(&text).is_none(), "{text}");
         assert_eq!(
             held.get(scope.thread, handle)
                 .unwrap()

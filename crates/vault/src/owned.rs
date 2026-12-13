@@ -217,7 +217,7 @@ impl Vault {
             || name.chars().any(char::is_control)
             || label.chars().any(char::is_control)
             || label.trim().is_empty()
-            || label.len() > MAX_OWNED_LABEL
+            || label.chars().count() > MAX_OWNED_LABEL
         {
             return Err(Error::InvalidName);
         }
@@ -530,6 +530,15 @@ mod tests {
                 &"x".repeat(crate::MAX_STORED_VALUE + 1)
             ),
             Err(Error::KindMismatch)
+        ));
+        // A label's limit counts characters, as the tool's schema does.
+        let mut label = |label: String| {
+            vault.store_owned("keeper", "boss", &random(), &label, Secret::new(random()))
+        };
+        label("键".repeat(crate::MAX_OWNED_LABEL)).unwrap();
+        assert!(matches!(
+            label("键".repeat(crate::MAX_OWNED_LABEL + 1)),
+            Err(Error::InvalidName)
         ));
         // Once the user puts their own value, no agent stored it.
         vault
