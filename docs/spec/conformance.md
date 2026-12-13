@@ -28,7 +28,7 @@ structure:
 | Runs | 32 | 3 | 0 | 1 |
 | Authority | 29 | 9 | 1 | 0 |
 | Gateways, clients | 11 | 7 | 0 | 0 |
-| Events between gateways | 0 | 0 | 13 | 0 |
+| Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 
 ## Restructuring
@@ -269,7 +269,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on: its name in the profile and the id the gateway made once for its data directory (`?gateway=NAME~ID`, `GatewayInfo::identity`). A link for another gateway in the profile shows what it is for and offers to switch there; one for a gateway the profile lacks says so; one whose name now points at a different gateway (another id, or a gateway too old to report one) is not opened. None opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
-| FED-001 – FED-033 | Missing | No peer role, pairing or outbox |
+| FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
+| FED-002 | Missing | No peer connection or peer role yet |
+| FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
+| FED-010 – FED-033 | Missing | No peer commands, remote tickets or outbox |
 
 ## Integrations
 

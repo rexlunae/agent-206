@@ -42,6 +42,7 @@ mod imports;
 mod migration;
 mod operations;
 mod pause;
+mod peers;
 mod profiles;
 mod skills;
 mod staffing;
@@ -2162,6 +2163,7 @@ impl Gateway {
                 | Command::TicketHistory { .. }
                 | Command::TicketTrail { .. }
                 | Command::AgentQueue { .. }
+                | Command::Peers
                 // Never journal a pairing: request bodies are persisted.
                 | Command::PairBroker { .. }
         );
@@ -3788,6 +3790,20 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::TriggerFirings { id } => Ok(Reply::TriggerFirings(self.trigger_firings(id)?)),
+            Command::Peers => Ok(Reply::Peers(self.list_peers()?)),
+            Command::PairPeer {
+                name,
+                key,
+                fingerprint,
+            } => Ok(Reply::Peer(Box::new(self.pair_peer(
+                &name,
+                &key,
+                &fingerprint,
+            )?))),
+            Command::UnpairPeer { name } => {
+                self.unpair_peer(&name)?;
+                Ok(Reply::Ok)
+            }
             Command::Watchers => Ok(Reply::Watchers(self.list_watchers()?)),
             Command::AddWatcher { draft } => Ok(Reply::Watcher(Box::new(self.add_watcher(draft)?))),
             Command::RemoveWatcher { id } => {
