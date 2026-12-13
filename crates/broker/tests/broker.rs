@@ -5948,4 +5948,35 @@ async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
         denied(gateway.call(Request::StoredBy).await),
         BrokerError::Forbidden
     );
+    // The desktop panel's page carries the same origins, entry by entry.
+    use a206_vault_channel::{
+        CREDENTIALS_SCHEMA_VERSION, CredentialOrigin, Reply as R, Request as Q,
+    };
+    let (mut relay, mut channel) = secure_open(&root).await;
+    let R::CredentialPage(page) = secure_call(
+        &mut relay,
+        &mut channel,
+        Q::CredentialPage {
+            version: CREDENTIALS_SCHEMA_VERSION,
+            after: None,
+            limit: 5,
+        },
+    )
+    .await
+    else {
+        panic!("no page")
+    };
+    let origin_of = |wanted: &str| {
+        let at = page.entries.iter().position(|(n, _)| n == wanted).unwrap();
+        page.origins[at].clone()
+    };
+    assert_eq!(page.origins.len(), page.entries.len());
+    assert_eq!(
+        origin_of(&name),
+        CredentialOrigin {
+            owner: Some("keeper".to_owned()),
+            stored_by: Some("boss".to_owned()),
+        }
+    );
+    assert_eq!(origin_of(&entered), CredentialOrigin::default());
 }

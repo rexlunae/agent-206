@@ -44,6 +44,11 @@ fn metadata_size(name: &str, meta: CredentialMeta) -> Result<usize, BrokerError>
         next: Some(name.to_owned()),
         total: usize::MAX,
         legacy_count: usize::MAX,
+        // The longest origin a page can carry beside the entry.
+        origins: vec![a206_vault_channel::CredentialOrigin {
+            owner: Some("a".repeat(a206_vault::MAX_AGENT_ID)),
+            stored_by: Some("a".repeat(a206_vault::MAX_AGENT_ID)),
+        }],
     };
     a206_protocol::encoded_size(&page).map_err(|error| {
         BrokerError::Channel(
@@ -78,6 +83,17 @@ pub(super) fn page(
     entries.retain(|(name, _)| after.as_ref().is_none_or(|after| name > after));
     let more = entries.len() > usize::from(limit);
     entries.truncate(usize::from(limit));
+    let vault = shared.vault();
+    let origins = entries
+        .iter()
+        .map(|(name, _)| {
+            Ok(a206_vault_channel::CredentialOrigin {
+                owner: vault.credential_owner(name).map_err(vault_error)?,
+                stored_by: vault.stored_by(name).map_err(vault_error)?,
+            })
+        })
+        .collect::<Result<Vec<_>, BrokerError>>()?;
+    drop(vault);
     let mut page = CredentialPage {
         version: CREDENTIALS_SCHEMA_VERSION,
         next: if more {
@@ -88,6 +104,7 @@ pub(super) fn page(
         entries,
         total,
         legacy_count,
+        origins,
     };
     loop {
         // This shared page is also sealed in Noise; its payload must fit that
@@ -101,6 +118,7 @@ pub(super) fn page(
                     return Err(BrokerError::Vault(VaultFailure::MetadataTooLarge));
                 }
                 page.entries.pop();
+                page.origins.pop();
                 page.next = page.entries.last().map(|(name, _)| name.clone());
             }
             Err(a206_protocol::Error::Encode(error)) => {

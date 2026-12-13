@@ -47,6 +47,31 @@ pub struct CredentialPage {
     pub total: usize,
     /// Untyped entries remain hidden and locked; this is only a count.
     pub legacy_count: usize,
+    /// Who owns and who stored each entry, one per entry in the same order
+    /// (AUTH-091, AUTH-100); empty from a broker that does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<CredentialOrigin>,
+}
+
+/// Where a credential came from: the agent that owns it (none: the user)
+/// and the agent that stored it from a value it obtained elsewhere (none:
+/// the user entered it or the vault generated it).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialOrigin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_by: Option<String>,
+}
+
+impl CredentialOrigin {
+    /// Whether every agent it names is a well-formed agent ID.
+    pub fn valid(&self) -> bool {
+        [&self.owner, &self.stored_by]
+            .into_iter()
+            .flatten()
+            .all(|agent| a206_vault_types::valid_agent_id(agent))
+    }
 }
 
 /// Public identity of a source held privately by this broker connection.
