@@ -303,12 +303,31 @@ pub fn save_target(root: &Path, name: Option<&str>, target: GatewayTarget) -> Re
             name: name.to_owned(),
         }));
     }
-    let connection = match load(root)? {
-        None => {
-            let mut connection = GatewayConnection::new(target);
-            connection.name = name.map(str::to_owned);
-            connection
+    let fresh = |target| {
+        let mut connection = GatewayConnection::new(target);
+        connection.name = name.map(str::to_owned);
+        connection
+    };
+    let loaded = match load(root) {
+        Ok(loaded) => loaded,
+        // Setting up the default gateway again is how a damaged profile is
+        // repaired, as it was before profiles named several. The damaged
+        // file is kept beside the new one rather than lost. A file that
+        // could not be read at all is not damaged, and stays.
+        Err(error) if name.is_none() && damaged(&error) => {
+            let path = root.join(FILE);
+            std::fs::rename(&path, root.join(DAMAGED)).map_err(io(&path))?;
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                kept = %root.join(DAMAGED).display(),
+                "replaced a damaged gateway profile"
+            );
+            None
         }
+        Err(error) => return Err(error),
+    };
+    let connection = match loaded {
+        None => fresh(target),
         Some(mut connection) => {
             match name {
                 Some(name) if name != connection.default_name() => {
@@ -320,6 +339,19 @@ pub fn save_target(root: &Path, name: Option<&str>, target: GatewayTarget) -> Re
         }
     };
     save(root, &connection)
+}
+/// Where [`save_target`] keeps a damaged profile it replaced.
+pub const DAMAGED: &str = "connection.toml.damaged";
+/// The profile file was read but does not hold a valid profile.
+fn damaged(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::InvalidSetup { .. }
+            | ConnectionError::InvalidEndpoint { .. }
+            | ConnectionError::InvalidGatewayName { .. }
+            | ConnectionError::SecondLocalGateway { .. }
+            | ConnectionError::DuplicateGateway { .. }
+    )
 }
 /// Make the gateway called `name` the default; the old default keeps its
 /// name among the others.
@@ -772,6 +804,45 @@ mod tests {
             std::fs::write(root.path().join(FILE), text).unwrap();
             assert!(load(root.path()).is_err(), "{text}");
         }
+    }
+    #[test]
+    fn setting_up_the_default_again_repairs_a_damaged_profile() {
+        for text in [
+            "target = 7\n",
+            "[target]\nkind = \"local\"\n[gateways.two]\nkind = \"local\"\n",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join(FILE), text).unwrap();
+            // A named gateway is not added to a profile that can't be read.
+            assert!(save_target(root.path(), Some("lab"), ssh("lab")).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(FILE)).unwrap(),
+                text
+            );
+            // Setting up the default replaces it and keeps the old file.
+            save_target(root.path(), None, GatewayTarget::Local).unwrap();
+            assert_eq!(
+                load(root.path()).unwrap(),
+                Some(GatewayConnection::new(GatewayTarget::Local))
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(DAMAGED)).unwrap(),
+                text
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_profile_is_not_taken_for_a_damaged_one() {
+        let root = tempfile::tempdir().unwrap();
+        // A directory where the file belongs cannot be read as one.
+        std::fs::create_dir(root.path().join(FILE)).unwrap();
+        assert!(matches!(
+            save_target(root.path(), None, GatewayTarget::Local),
+            Err(ConnectionError::Io { .. })
+        ));
+        assert!(root.path().join(FILE).is_dir());
+        assert!(!root.path().join(DAMAGED).exists());
     }
     #[test]
     fn the_default_moves_and_is_never_forgotten() {

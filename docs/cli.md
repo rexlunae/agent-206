@@ -17,7 +17,10 @@ move the default and remove one that is not the default. `--gateway NAME` points
 one command at a named gateway and `--remote ssh://user@host` at an unsaved
 endpoint; the two cannot be combined. The desktop, terminal and web clients
 still reach one gateway, the default or `--remote`, and refuse `--gateway`
-until they connect to several at once. Unconfigured client commands fail
+until they connect to several at once, and `vault` commands act on this
+computer's vault only. Setting up the default gateway again replaces a damaged
+`connection.toml`, keeping the old file as `connection.toml.damaged`.
+Unconfigured client commands fail
 without launching a gateway. With no subcommand, the app launches the desktop; `tui`
 (alias `ui`) explicitly launches the shared terminal UI when built with that feature.
 

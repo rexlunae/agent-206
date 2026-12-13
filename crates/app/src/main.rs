@@ -1045,11 +1045,28 @@ mod native {
             _ => anyhow::bail!("not a profile command"),
         }
     }
+    /// `joshua add --remote HOST` names the host of the engine, not a
+    /// gateway, but clap fills the global `--remote` with it too, as both
+    /// share an id (a second argument with the same long name is refused by
+    /// clap). Without this, the gateway would be looked for on the engine's
+    /// host. A global `--remote` cannot be combined with `joshua add --remote`.
+    fn engine_host_is_not_a_gateway(args: &mut Args) {
+        if let Some(Action::Joshua {
+            command: JoshuaAction::Add {
+                remote: Some(host), ..
+            },
+        }) = &args.command
+            && args.remote.as_ref() == Some(host)
+        {
+            args.remote = None;
+        }
+    }
     pub fn run() -> anyhow::Result<()> {
-        let args = Args::parse();
+        let mut args = Args::parse();
+        engine_host_is_not_a_gateway(&mut args);
         let root = args.data_dir.map(Ok).unwrap_or_else(default_root)?;
         // Checked here rather than by clap: `joshua add --remote` shares the
-        // global flag's name, and clap would report that clash confusingly.
+        // global flag's id, so clap cannot tell the two apart.
         anyhow::ensure!(
             args.gateway.is_none() || args.remote.is_none(),
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
@@ -1090,7 +1107,14 @@ mod native {
                 Ok(())
             }
             #[cfg(unix)]
-            Action::Vault { command } => crate::vault_cli::run(&root, command),
+            Action::Vault { command } => {
+                // The vault CLI speaks to this computer's vault broker only.
+                anyhow::ensure!(
+                    args.gateway.is_none() && args.remote.is_none(),
+                    "vault commands act on this computer's vault; run them on the gateway's host instead of passing --gateway or --remote"
+                );
+                crate::vault_cli::run(&root, command)
+            }
             Action::ExtensionWorker => {
                 a206_extensions::worker::serve(std::io::stdin(), std::io::stdout())?;
                 Ok(())
@@ -2285,6 +2309,37 @@ mod native {
                     }
                 })
             ));
+        }
+        #[test]
+        fn joshuas_engine_host_is_not_taken_for_a_gateway() {
+            use super::{Action, Args, JoshuaAction, engine_host_is_not_a_gateway};
+            use clap::Parser;
+            let mut add = Args::try_parse_from([
+                "agent206",
+                "--gateway",
+                "lab",
+                "joshua",
+                "add",
+                "GPU Box",
+                "--remote",
+                "ssh://me@gpu.example",
+            ])
+            .unwrap();
+            engine_host_is_not_a_gateway(&mut add);
+            assert_eq!(add.gateway.as_deref(), Some("lab"));
+            assert_eq!(add.remote, None);
+            assert!(matches!(
+                add.command,
+                Some(Action::Joshua {
+                    command: JoshuaAction::Add { remote: Some(ref host), .. }
+                }) if host == "ssh://me@gpu.example"
+            ));
+            // Any other command keeps its gateway endpoint.
+            let mut status =
+                Args::try_parse_from(["agent206", "--remote", "ssh://me@gw.example", "status"])
+                    .unwrap();
+            engine_host_is_not_a_gateway(&mut status);
+            assert_eq!(status.remote.as_deref(), Some("ssh://me@gw.example"));
         }
         #[test]
         fn gateway_setup_takes_a_name_and_gateway_is_global() {

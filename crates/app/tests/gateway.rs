@@ -130,6 +130,15 @@ async fn named_gateways_are_listed_chosen_with_gateway_and_kept_apart() -> Resul
         let output = capture(command(&args)).await?;
         ensure!(!output.status.success(), "{args:?} ran");
     }
+    // The vault commands reach this computer's vault only, so a named
+    // gateway is refused before any vault is asked.
+    #[cfg(unix)]
+    {
+        let output = capture(command(&["--gateway", "lab", "vault", "status"])).await?;
+        ensure!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(stderr.contains("this computer's vault"), "{stderr}");
+    }
     // The default moves; the default is never forgotten.
     support::checked(capture(command(&["gateway", "default", "lab"])).await?)?;
     let list = support::checked(capture(command(&["gateway", "list"])).await?)?;
