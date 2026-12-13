@@ -1003,7 +1003,8 @@ is also held in the gateway's memory for that run only and its marker names a
 random handle, `[redacted <kind>, handle held-…]`, so the agent can store it
 with `credential_store` without ever seeing it (AUTH-099). Held values are
 never written, logged or sent to a client, and go when the run ends.
-A credential the model itself sent in the call's arguments gets no handle, nor
+A credential the model itself sent in the call's arguments, credential-shaped
+or as a bare word, gets no handle, nor
 does a private key (the vault keeps SSH keys only as pairs it makes); a URL
 password is held decoded, and gets no handle when its escapes are not text.
 `ToolCall::redactions` records each kind and how often it was removed, never

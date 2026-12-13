@@ -1553,11 +1553,18 @@ fn offer(
 
 /// The credentials the model sent in a call's arguments, as they appear
 /// and as they would be stored: the same credential-shaped spans a result
-/// is scanned for, so a short password that only shares text with a file
-/// name still counts as obtained.
+/// is scanned for, and every word of the arguments (split at spaces,
+/// quotes and `=`, `:`, `,`, `;`), so a bare password the model passed is
+/// known, while a short password that only shares text with a file name
+/// still counts as obtained.
 fn sent_credentials(arguments: &serde_json::Value) -> Vec<String> {
     let mut found = Vec::new();
     let mut scan = |text: &str| {
+        found.extend(
+            text.split(|c: char| c.is_whitespace() || "\"'`=:,;".contains(c))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned),
+        );
         a206_leak_scan::redact_holding(text, &mut |kind, value| {
             found.push(value.to_owned());
             if let Some(stored) = storable(kind, value) {
@@ -1872,6 +1879,20 @@ mod output_tests {
             &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
         );
         assert!(handle_of(&text).is_some(), "{text}");
+        // A bare password the model passed is known, however the result
+        // spells it.
+        for args in [
+            serde_json::json!({"password": "lake@dawn"}),
+            serde_json::json!({"command": "createdb --password='lake@dawn' app"}),
+        ] {
+            let sent = sent_credentials(&args);
+            let (text, _) = redact_output(
+                "t",
+                "postgres://app:lake%40dawn@db".into(),
+                &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+            );
+            assert!(handle_of(&text).is_none(), "{args} {text}");
+        }
         assert_eq!(
             held.get(scope.thread, handle)
                 .unwrap()
