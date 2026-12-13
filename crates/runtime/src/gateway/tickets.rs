@@ -581,15 +581,8 @@ impl Gateway {
         // agent makes gives it a place on the ticket it lacked, so each is
         // checked here against the ticket as stored, and again below
         // against the ticket as the changes before it left it.
-        if let Some(agent) = agent {
-            for change in &changes {
-                super::ticket_desk::agent_may(&ticket, agent, change)?;
-            }
-        }
-        let at = now();
-        let tickets = project_map(&store, ticket.project)?;
-        // Whom an agent may hand work to is read under the state lock,
-        // as agent saves write it.
+        // Whom an agent may hand work to, and whose work a manager may
+        // move, is read under the state lock, as agent saves write it.
         let definition = match agent {
             Some(agent)
                 if changes
@@ -600,13 +593,21 @@ impl Gateway {
             }
             _ => None,
         };
+        let team = super::ticket_desk::team(definition.as_ref());
+        if let Some(agent) = agent {
+            for change in &changes {
+                super::ticket_desk::agent_may(&ticket, agent, change, team)?;
+            }
+        }
+        let at = now();
+        let tickets = project_map(&store, ticket.project)?;
         let mut next = ticket.clone();
         let mut events = vec![];
         for change in changes {
             // An agent's change is checked against the ticket as the changes
             // before it left it.
             if let Some(agent) = agent {
-                super::ticket_desk::agent_may(&next, agent, &change)?;
+                super::ticket_desk::agent_may(&next, agent, &change, team)?;
             }
             match change {
                 TicketChange::Edit(edit) => {

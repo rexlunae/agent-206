@@ -241,7 +241,7 @@ impl TicketHost {
             ),
             spec(
                 HANDOFF,
-                "Hand a ticket you own and hold, Ready or Active, to another agent with a note: it becomes the owner and starts the ticket in its own conversation, with the brief and your note. Only the agents your definition routes work to or names as reviewers, and the ticket's requester, may take it. After 16 handoffs and returns without the user, the next goes to the user instead.",
+                "Hand a ticket you own and hold, Ready or Active, to another agent with a note: it becomes the owner and starts the ticket in its own conversation, with the brief and your note. Only the agents your definition routes work to or names as reviewers, and the ticket's requester, may take it. A manager may also hand on a Ready ticket that an agent it routes work to owns and holds, to another agent it routes work to. After 16 handoffs and returns without the user, the next goes to the user instead.",
                 json!({
                     "type": "object",
                     "properties": {
