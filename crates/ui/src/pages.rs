@@ -536,6 +536,7 @@ pub(crate) fn GatewayContent() -> Element {
     let pending_restart = report.as_ref().is_some_and(|r| r.pending_restart);
     rsx! { Stack {
         GatewayControls {}
+        ProfileGateways {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
             CardBody { Stack {
@@ -625,6 +626,74 @@ pub(crate) fn GatewayContent() -> Element {
     } }
 }
 
+/// The profile's gateways, when it has more than one, with the one in use
+/// marked and the others offered (GW-020).
+#[component]
+fn ProfileGateways() -> Element {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = use_context::<State>();
+        // Read from the profile each time the page opens; a switch re-renders
+        // the page from Home, so the mark follows it.
+        let choices = use_hook(crate::client::profile_choices);
+        let mut failure = use_signal(|| None::<ErrorReport>);
+        if choices.len() < 2 {
+            return rsx! {};
+        }
+        rsx! { GatewayChoiceList {
+            choices,
+            busy: (state.gateway_busy)().is_some(),
+            failure: failure(),
+            on_use: move |name: String| {
+                failure.set(crate::client::switch_gateway(state, &name).err());
+            },
+        } }
+    }
+    #[cfg(target_arch = "wasm32")]
+    rsx! {}
+}
+#[component]
+pub(crate) fn GatewayChoiceList(
+    choices: Vec<crate::client::GatewayChoice>,
+    busy: bool,
+    failure: Option<ErrorReport>,
+    on_use: EventHandler<String>,
+) -> Element {
+    rsx! { Card {
+        CardHeader { CardTitle { "Gateways in this profile" } }
+        CardBody { Stack {
+            Text { tone: TextTone::Muted, "This window talks to one gateway at a time. Switching shows the other gateway's conversations, agents and work from its Home page." }
+            List { dense: true,
+                for choice in choices {
+                    ListItem { key: "{choice.name}",
+                        headline: rsx! { "{choice.name}" },
+                        supporting: rsx! { "{choice.place}" },
+                        trailing: choice_action(&choice, busy, on_use),
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                ErrorNotice { report: error, title: "Could not switch gateways".to_string() }
+            }
+        } }
+    } }
+}
+/// "In use" for the gateway in use, a button to use any other.
+fn choice_action(
+    choice: &crate::client::GatewayChoice,
+    busy: bool,
+    on_use: EventHandler<String>,
+) -> Element {
+    if choice.active {
+        return rsx! { Badge { tone: BadgeTone::Success, dot: true, "In use" } };
+    }
+    let name = choice.name.clone();
+    rsx! { Button { variant: ButtonVariant::Secondary,
+    availability: Availability::enabled_when(!busy),
+    aria_label: "Use gateway {choice.name}",
+    onclick: move |_| on_use.call(name.clone()),
+    "Use" } }
+}
 #[component]
 pub(crate) fn Gateway() -> Element {
     rsx! { PageFrame { icon: IconName::Globe, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
@@ -703,4 +772,69 @@ fn GatewayControls() -> Element {
             } }
         }
     } }
+}
+
+#[cfg(test)]
+mod gateway_choice_tests {
+    use super::GatewayChoiceList;
+    use crate::client::{GatewayChoice, choices};
+    use crate::route::tests::Live;
+    use a206_core::{GatewayConnection, GatewayTarget};
+    use fc_dioxus::prelude::*;
+
+    #[test]
+    fn a_profiles_gateways_are_listed_default_first_with_the_active_marked() {
+        let mut profile = GatewayConnection::new(GatewayTarget::Local);
+        profile.name = Some("home".into());
+        profile.gateways.insert(
+            "lab".into(),
+            GatewayTarget::Ssh {
+                endpoint: "ssh://me@lab.test".into(),
+            },
+        );
+        assert_eq!(
+            choices(&profile, Some("lab")),
+            [
+                GatewayChoice {
+                    name: "home".into(),
+                    place: "This computer".into(),
+                    active: false,
+                },
+                GatewayChoice {
+                    name: "lab".into(),
+                    place: "ssh://me@lab.test".into(),
+                    active: true,
+                },
+            ]
+        );
+        // Started with --remote, none of the profile's is in use.
+        assert!(choices(&profile, None).iter().all(|choice| !choice.active));
+    }
+
+    #[test]
+    fn using_another_gateway_names_it_and_the_one_in_use_offers_nothing() {
+        #[component]
+        fn Host() -> Element {
+            let mut used = use_signal(|| None::<String>);
+            rsx! {
+                GatewayChoiceList {
+                    choices: vec![
+                        GatewayChoice { name: "home".into(), place: "This computer".into(), active: true },
+                        GatewayChoice { name: "lab".into(), place: "ssh://me@lab.test".into(), active: false },
+                    ],
+                    busy: false,
+                    failure: None,
+                    on_use: move |name| used.set(Some(name)),
+                }
+                if let Some(name) = used() { p { "switched to {name}" } }
+            }
+        }
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { Host {} });
+        let html = page.html();
+        assert!(html.contains("In use"), "{html}");
+        assert!(html.contains("ssh://me@lab.test"), "{html}");
+        assert!(!html.contains("aria-label=\"Use gateway home\""), "{html}");
+        page.click_named("Use gateway lab");
+        assert!(page.html().contains("switched to lab"));
+    }
 }

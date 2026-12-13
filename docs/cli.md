@@ -15,9 +15,10 @@ profile's default; `gateway setup --name NAME ...` saves another beside it, and
 `gateway list`, `gateway default NAME` and `gateway forget NAME` show the list,
 move the default and remove one that is not the default. `--gateway NAME` points
 one command at a named gateway and `--remote ssh://user@host` at an unsaved
-endpoint; the two cannot be combined. The desktop, terminal and web clients
-still reach one gateway, the default or `--remote`, and refuse `--gateway`
-until they connect to several at once, and `vault` commands act on this
+endpoint; the two cannot be combined. The desktop and terminal clients start
+on the gateway `--gateway` names (or the default) and switch between the
+profile's gateways on their Gateway page; the web bridge still reaches one
+gateway, the default or `--remote`, and refuses `--gateway`. `vault` commands act on this
 computer's vault only. Setting up the default gateway again replaces a damaged
 `connection.toml`, keeping each old file as a new `connection.toml.damaged-N`.
 Unconfigured client commands fail

@@ -75,7 +75,18 @@ pub(crate) fn placement() -> Placement {
     let Some((root, remote)) = crate::PROFILE.lock().ok().and_then(|p| p.clone()) else {
         return Placement::NoProfile;
     };
-    match a206_runtime::connection::resolve(&root, remote) {
+    // The gateway this client talks to now, which may be another of the
+    // profile's than the one it started with.
+    let active = crate::TARGET
+        .lock()
+        .ok()
+        .and_then(|active| active.clone())
+        .map(|(target, _)| target);
+    let target = match active {
+        Some(target) => Ok(Some(target)),
+        None => a206_runtime::connection::resolve(&root, remote),
+    };
+    match target {
         Ok(Some(GatewayTarget::Ssh { endpoint })) => Placement::Remote(endpoint),
         // Without a chosen gateway, setup is shown instead of this page; a
         // local vault is still this profile's vault.
