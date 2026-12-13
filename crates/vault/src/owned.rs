@@ -18,6 +18,11 @@ pub(crate) fn made_key(name: &str) -> String {
     format!("__a206_made:{name}")
 }
 
+/// Which agent stored a credential's value, obtained elsewhere (AUTH-100).
+pub(crate) fn stored_key(name: &str) -> String {
+    format!("__a206_stored:{name}")
+}
+
 /// A random value of `length` characters from `alphabet`, each drawn
 /// uniformly from the OS CSPRNG by rejection sampling.
 fn random_value(length: u16, alphabet: crate::Alphabet) -> Zeroizing<String> {
@@ -140,14 +145,79 @@ impl Vault {
         made: Generated,
         destinations: &[String],
     ) -> Result<Option<String>, Error> {
-        // A control character in the name would reach a generated SSH
-        // key's comment, where a line break adds an `authorized_keys` line.
+        if !made.valid() {
+            return Err(Error::InvalidName);
+        }
+        self.check_new_owned(owner, name, label)?;
+        let kind = match made {
+            Generated::Random { .. } => CredentialKind::Token,
+            Generated::SshKey => CredentialKind::SshKey,
+        };
+        let (value, public) = generate(made, name)?;
+        self.create_owned(
+            owner,
+            name,
+            label,
+            kind,
+            &value,
+            destinations,
+            (made_key(name), json(&made)?),
+        )?;
+        Ok(public)
+    }
+
+    /// Store `value`, which agent `actor` obtained elsewhere, as a token
+    /// owned by `owner` (AUTH-092, AUTH-099). It starts with no
+    /// destinations, so it cannot be used until they are set (AUTH-100),
+    /// and records which agent stored it. Only the broker calls this, for
+    /// the gateway, which took the value from a tool result the model never
+    /// saw it in.
+    pub fn store_owned(
+        &mut self,
+        owner: &str,
+        actor: &str,
+        name: &str,
+        label: &str,
+        value: Secret,
+    ) -> Result<(), Error> {
+        if !crate::valid_agent_id(owner) || !crate::valid_agent_id(actor) {
+            return Err(Error::InvalidName);
+        }
+        if value.expose(|v| v.is_empty() || v.len() > crate::MAX_STORED_VALUE) {
+            return Err(Error::KindMismatch);
+        }
+        self.check_new_owned(owner, name, label)?;
+        self.create_owned(
+            owner,
+            name,
+            label,
+            CredentialKind::Token,
+            &CredentialValue::Single(value),
+            &[],
+            (stored_key(name), actor.to_owned()),
+        )
+    }
+
+    /// The agent that stored credential `name`, when an agent stored a value
+    /// it obtained elsewhere (AUTH-100).
+    pub fn stored_by(&self, name: &str) -> Result<Option<String>, Error> {
+        self.credential(name)?;
+        Ok(self
+            .raw(&stored_key(name))?
+            .map(|id| id.expose(str::to_owned)))
+    }
+
+    /// Refuse a new credential `name` for `owner` that could not be
+    /// created: a reserved or taken name, a control character in the name
+    /// or label (a line break would reach a generated SSH key's comment and
+    /// add an `authorized_keys` line), an empty or long label, or an owner
+    /// already at its limit (AUTH-094).
+    fn check_new_owned(&self, owner: &str, name: &str, label: &str) -> Result<(), Error> {
         if reserved_credential_name(name)
             || name.chars().any(char::is_control)
             || label.chars().any(char::is_control)
             || label.trim().is_empty()
-            || label.len() > MAX_OWNED_LABEL
-            || !made.valid()
+            || label.chars().count() > MAX_OWNED_LABEL
         {
             return Err(Error::InvalidName);
         }
@@ -157,12 +227,26 @@ impl Vault {
         if self.owned_by(owner)?.len() >= crate::MAX_OWNED_CREDENTIALS {
             return Err(Error::TooManyOwned);
         }
+        Ok(())
+    }
+
+    /// Write a new credential for `owner` in one write: its record, value,
+    /// owner, the owner's enabled `lend` entry (AUTH-093) and `origin`,
+    /// the entry saying how it was made.
+    #[allow(clippy::too_many_arguments)]
+    fn create_owned(
+        &mut self,
+        owner: &str,
+        name: &str,
+        label: &str,
+        kind: CredentialKind,
+        value: &CredentialValue,
+        destinations: &[String],
+        origin: (String, String),
+    ) -> Result<(), Error> {
         let meta = CredentialMeta {
             label: label.to_owned(),
-            kind: match made {
-                Generated::Random { .. } => CredentialKind::Token,
-                Generated::SshKey => CredentialKind::SshKey,
-            },
+            kind,
             // The default: each use waits for the user's approval until the
             // user chooses otherwise (AUTH-093: the agent never sets it).
             policy: Default::default(),
@@ -170,7 +254,6 @@ impl Vault {
             disabled: false,
             destinations: destinations.to_vec(),
         };
-        let (value, public) = generate(made, name)?;
         let mut list = crate::AgentList::new();
         list.insert(
             owner.to_owned(),
@@ -187,15 +270,14 @@ impl Vault {
             ),
             (owner_key(name), Zeroizing::new(owner.to_owned())),
             (agents_key(name), Zeroizing::new(json(&list)?)),
-            (made_key(name), Zeroizing::new(json(&made)?)),
+            (origin.0, Zeroizing::new(origin.1)),
         ];
-        entries.extend(value_entries(name, &value));
+        entries.extend(value_entries(name, value));
         self.commit(|inner| {
             for (key, value) in &entries {
                 inner.set(key, value.as_str());
             }
-        })?;
-        Ok(public)
+        })
     }
 }
 
@@ -400,5 +482,72 @@ mod tests {
         vault
             .change_owned("other", &generate_change(&random(), made))
             .unwrap();
+    }
+
+    #[test]
+    fn a_stored_value_starts_unbound_and_records_who_stored_it() {
+        let (_dir, mut vault, password) = unlocked();
+        let (name, value) = (random(), random());
+        let store = |vault: &mut Vault, name: &str, value: &str| {
+            vault.store_owned(
+                "keeper",
+                "boss",
+                name,
+                "signup key",
+                Secret::new(value.to_owned()),
+            )
+        };
+        store(&mut vault, &name, &value).unwrap();
+        vault.lock();
+        vault.unlock(&password).unwrap();
+        let meta = vault.credential(&name).unwrap();
+        assert_eq!(meta.kind, CredentialKind::Token);
+        assert!(meta.destinations.is_empty());
+        assert_eq!(meta.policy, crate::AccessPolicy::WithApproval);
+        assert_eq!(single(&vault, &name), value);
+        assert_eq!(vault.stored_by(&name).unwrap().as_deref(), Some("boss"));
+        assert_eq!(
+            vault.credential_owner(&name).unwrap().as_deref(),
+            Some("keeper")
+        );
+        // A stored value was not generated, so it cannot be rotated.
+        assert!(matches!(
+            vault.change_owned("keeper", &OwnedChange::Rotate { name: name.clone() }),
+            Err(Error::NotGenerated)
+        ));
+        assert!(matches!(
+            store(&mut vault, &name, &value),
+            Err(Error::NameTaken)
+        ));
+        assert!(matches!(
+            store(&mut vault, &random(), ""),
+            Err(Error::KindMismatch)
+        ));
+        assert!(matches!(
+            store(
+                &mut vault,
+                &random(),
+                &"x".repeat(crate::MAX_STORED_VALUE + 1)
+            ),
+            Err(Error::KindMismatch)
+        ));
+        // A label's limit counts characters, as the tool's schema does.
+        let mut label = |label: String| {
+            vault.store_owned("keeper", "boss", &random(), &label, Secret::new(random()))
+        };
+        label("键".repeat(crate::MAX_OWNED_LABEL)).unwrap();
+        assert!(matches!(
+            label("键".repeat(crate::MAX_OWNED_LABEL + 1)),
+            Err(Error::InvalidName)
+        ));
+        // Once the user puts their own value, no agent stored it.
+        vault
+            .put_credential(&name, &meta, CredentialValue::Single(Secret::new(random())))
+            .unwrap();
+        assert_eq!(vault.stored_by(&name).unwrap(), None);
+        vault
+            .change_owned("keeper", &OwnedChange::Delete { name: name.clone() })
+            .unwrap();
+        assert!(vault.raw(&stored_key(&name)).unwrap().is_none());
     }
 }

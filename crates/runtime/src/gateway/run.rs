@@ -975,7 +975,7 @@ impl Gateway {
                 let description = offer.description.as_deref().map(|text| {
                     let (text, _) = a206_injection_scan::remove_hidden(text.to_owned());
                     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                    redact_output(crate::skill_tool::LIST, flat).0
+                    redact_output(crate::skill_tool::LIST, flat, &mut |_, _| None).0
                 });
                 (offer.name.as_str(), description)
             })
@@ -1237,6 +1237,9 @@ impl Gateway {
             .get("command")
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
+        // What the model sent, so a value it supplied is never taken for one
+        // the tool obtained (AUTH-099).
+        let sent = serde_json::Value::Object(arguments.object.clone());
         let request = ToolRequest {
             call: call.clone(),
             name: record.tool.clone(),
@@ -1297,13 +1300,28 @@ impl Gateway {
         // so no rule counts or keeps them, and again afterwards, since a
         // rule can join a credential's parts (stripping terminal escapes
         // from inside it).
-        let reduce = |record: &mut ToolCall, text: String| {
+        // An agent that may store credentials gets a handle for each value
+        // removed, so it can store one without seeing it (AUTH-099); the
+        // values stay in memory for this run only.
+        let holds = holds_values(&scope);
+        let sent = if holds {
+            sent_credentials(&sent)
+        } else {
+            Vec::new()
+        };
+        let held = self.held.clone();
+        let mut hold = |kind: &'static str, value: &str| {
+            holds
+                .then(|| offer(&held, id, &sent, kind, value))
+                .flatten()
+        };
+        let mut reduce = |record: &mut ToolCall, text: String| {
             let (text, hidden) = a206_injection_scan::remove_hidden(text);
-            let (text, mut redactions) = redact_output(&record.tool, text);
+            let (text, mut redactions) = redact_output(&record.tool, text, &mut hold);
             let (text, reduction) =
                 reduce_output(rules, &record.tool, command.as_deref(), text, whole);
             let text = if reduction.is_some() {
-                let (text, more) = redact_output(&record.tool, text);
+                let (text, more) = redact_output(&record.tool, text, &mut hold);
                 merge_counts(&mut redactions, more);
                 text
             } else {
@@ -1505,8 +1523,115 @@ fn settle(call: &mut ToolCall, state: ToolCallState, why: &ToolError) {
 
 /// A tool result without the credential-shaped text it contained, and how
 /// often each kind was removed. Applies to every result, whole ones too.
-fn redact_output(tool: &str, text: String) -> (String, Vec<OutputCount>) {
-    let Some(redacted) = a206_leak_scan::redact(&text) else {
+/// Whether a call in `scope` gets a handle for each credential removed from
+/// its result: only an agent's conversation that may store credentials
+/// (AUTH-099), so no other run keeps a removed value even in memory.
+fn holds_values(scope: &crate::tools::ToolScope) -> bool {
+    scope.agent.is_some()
+        && scope
+            .capabilities
+            .contains(&a206_core::Capability::ManageCredentials)
+}
+
+/// A handle for a credential of `kind` that a tool returned, or `None`
+/// when it could not be stored usefully or the model itself sent it in the
+/// call's arguments `sent`: a handle stands for a value obtained elsewhere,
+/// not one the model wrote.
+fn offer(
+    held: &super::held::HeldValues,
+    thread: Id,
+    sent: &[String],
+    kind: &str,
+    value: &str,
+) -> Option<String> {
+    let stored = storable(kind, value)?;
+    if sent.iter().any(|sent| sent == value || *sent == stored) {
+        return None;
+    }
+    held.hold(thread, &stored)
+}
+
+/// The credentials the model sent in a call's arguments, as they appear
+/// and as they would be stored: the same credential-shaped spans a result
+/// is scanned for, and every word of the arguments (split at spaces,
+/// quotes and `=`, `:`, `,`, `;`), so a bare password the model passed is
+/// known, while a short password that only shares text with a file name
+/// still counts as obtained.
+fn sent_credentials(arguments: &serde_json::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut scan = |text: &str| {
+        found.extend(
+            text.split(|c: char| c.is_whitespace() || "\"'`=:,;".contains(c))
+                .filter(|word| !word.is_empty())
+                .map(str::to_owned),
+        );
+        a206_leak_scan::redact_holding(text, &mut |kind, value| {
+            found.push(value.to_owned());
+            if let Some(stored) = storable(kind, value) {
+                found.push(stored.into_owned());
+            }
+            None
+        });
+    };
+    let mut pending = vec![arguments];
+    while let Some(value) = pending.pop() {
+        match value {
+            serde_json::Value::String(text) => scan(text),
+            serde_json::Value::Array(items) => pending.extend(items),
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    scan(key);
+                    pending.push(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The value a removed credential stores as, or `None` when a handle would
+/// store something that could not be used: a private key (the vault keeps
+/// SSH keys as typed pairs it makes itself), or a URL password whose
+/// percent escapes do not decode to text. A URL password is decoded once,
+/// so the stored value is the password itself, not its URL spelling.
+fn storable<'a>(kind: &str, value: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    match kind {
+        "private_key" => None,
+        "url_password" => percent_decoded(value).map(std::borrow::Cow::Owned),
+        _ => Some(std::borrow::Cow::Borrowed(value)),
+    }
+}
+
+/// `text` with each `%XX` escape decoded once; `None` for a `%` not
+/// followed by two hex digits or bytes that are not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' {
+            let hex = bytes.get(at + 1..at + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            let hex = std::str::from_utf8(hex).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn redact_output(
+    tool: &str,
+    text: String,
+    hold: &mut dyn FnMut(&'static str, &str) -> Option<String>,
+) -> (String, Vec<OutputCount>) {
+    let Some(redacted) = a206_leak_scan::redact_holding(&text, hold) else {
         return (text, Vec::new());
     };
     let found: Vec<_> = redacted
@@ -1576,7 +1701,7 @@ fn redact_failure(record: &mut ToolCall) {
     let mut hidden = 0;
     if let Some(output) = record.output.take() {
         let (output, runs) = a206_injection_scan::remove_hidden(output);
-        let (output, redactions) = redact_output(&record.tool, output);
+        let (output, redactions) = redact_output(&record.tool, output, &mut |_, _| None);
         hidden = runs;
         record.output = Some(output);
         record.redactions = redactions;
@@ -1660,6 +1785,122 @@ fn finish_success(record: &mut ToolCall, text: String, room: usize, whole: bool)
 #[cfg(test)]
 mod output_tests {
     use super::*;
+
+    /// Only an agent's conversation that may store credentials gets
+    /// handles, and only its values are held.
+    #[test]
+    fn only_a_credential_managing_agent_gets_handles() {
+        let token = format!("ghp_{}{}", Id::new_v4().simple(), Id::new_v4().simple());
+        let mut scope = crate::tools::ToolScope {
+            thread: Id::new_v4(),
+            workspace: None,
+            capabilities: [Capability::ManageCredentials].into(),
+            programs: vec![],
+            agent: None,
+            ticket: None,
+        };
+        assert!(!holds_values(&scope));
+        scope.agent = Some("boss".into());
+        assert!(holds_values(&scope));
+        scope.capabilities = [Capability::UseSecret].into();
+        assert!(!holds_values(&scope));
+        scope.capabilities.insert(Capability::ManageCredentials);
+        let held = super::super::held::HeldValues::default();
+        let (text, found) = redact_output("t", format!("key {token}\n"), &mut |_, value| {
+            holds_values(&scope)
+                .then(|| held.hold(scope.thread, value))
+                .flatten()
+        });
+        assert!(!text.contains(&token));
+        let handle = text
+            .strip_prefix("key [redacted github_token, handle ")
+            .and_then(|rest| rest.strip_suffix("]\n"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(found.len(), 1);
+        let none: Vec<String> = Vec::new();
+        let url = |text: &str| {
+            redact_output(
+                "t",
+                format!("db postgres://app:{text}@db/x\n"),
+                &mut |kind, value| offer(&held, scope.thread, &none, kind, value),
+            )
+            .0
+        };
+        let decoded = url("lake%40dawn");
+        let handle_of = |text: &str| {
+            text.split("handle ")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+                .map(str::to_owned)
+        };
+        let url_handle = handle_of(&decoded).unwrap_or_else(|| panic!("{decoded}"));
+        assert_eq!(
+            held.get(scope.thread, &url_handle)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("lake@dawn")
+        );
+        // Escapes that are not text are redacted but get no handle.
+        for bad in ["lake%4", "lake%zz", "lake%ff", "lake%+1"] {
+            let text = url(bad);
+            assert!(!text.contains(bad) && handle_of(&text).is_none(), "{text}");
+        }
+        // A private key is redacted without a handle.
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
+        let (text, _) = redact_output("t", key.to_owned(), &mut |kind, value| {
+            offer(&held, scope.thread, &none, kind, value)
+        });
+        assert!(text.starts_with("[redacted private_key") && handle_of(&text).is_none());
+        // A credential the model sent itself gets no handle, nor does a
+        // password spelled another way that decodes the same.
+        let sent =
+            sent_credentials(&serde_json::json!({"command": ["echo", format!("say {token}")]}));
+        let (text, _) = redact_output("t", format!("key {token}"), &mut |kind, value| {
+            offer(&held, scope.thread, &sent, kind, value)
+        });
+        assert!(
+            !text.contains(&token) && handle_of(&text).is_none(),
+            "{text}"
+        );
+        let sent = sent_credentials(&serde_json::json!({"url": "mysql://b:lake%40dawn@other"}));
+        let (text, _) = redact_output(
+            "t",
+            "postgres://a:lake%40%64awn@h".into(),
+            &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+        );
+        assert!(handle_of(&text).is_none(), "{text}");
+        // Text the model sent that is not a credential, such as a file
+        // name sharing a short password, does not count.
+        let sent = sent_credentials(&serde_json::json!({"path": "postgres.env"}));
+        let (text, _) = redact_output(
+            "t",
+            "postgres://app:postgres@db".into(),
+            &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+        );
+        assert!(handle_of(&text).is_some(), "{text}");
+        // A bare password the model passed is known, however the result
+        // spells it.
+        for args in [
+            serde_json::json!({"password": "lake@dawn"}),
+            serde_json::json!({"command": "createdb --password='lake@dawn' app"}),
+        ] {
+            let sent = sent_credentials(&args);
+            let (text, _) = redact_output(
+                "t",
+                "postgres://app:lake%40dawn@db".into(),
+                &mut |kind, value| offer(&held, scope.thread, &sent, kind, value),
+            );
+            assert!(handle_of(&text).is_none(), "{args} {text}");
+        }
+        assert_eq!(
+            held.get(scope.thread, handle)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some(token.as_str())
+        );
+    }
     /// The shipped rules read the command tool's own result layout: its
     /// status line and stream headings survive, only noise goes.
     #[test]

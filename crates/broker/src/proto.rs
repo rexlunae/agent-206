@@ -36,12 +36,12 @@ use zeroize::Zeroizing;
 /// [`Request::AgentCredentials`]; 30 adds [`Request::SwitchAgentEntries`];
 /// 31 adds [`Request::McpStream`]; 32 adds credential owners
 /// ([`Request::Owners`], [`Request::SetOwner`], [`Request::DisableOwned`]);
-/// 33 adds [`Request::ChangeOwned`].
+/// 33 adds [`Request::ChangeOwned`]; 34 adds [`Request::StoreOwned`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 33;
+pub const BROKER_VERSION: u16 = 34;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -105,6 +105,9 @@ pub const OWNER_VERSION: u16 = 32;
 /// First version where agents generate, rotate, bind and delete the
 /// credentials they own ([`Request::ChangeOwned`], AUTH-092 – AUTH-094).
 pub const OWNED_CHANGE_VERSION: u16 = 33;
+/// First version where an agent stores a value it obtained elsewhere
+/// ([`Request::StoreOwned`], AUTH-099).
+pub const STORE_OWNED_VERSION: u16 = 34;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -676,6 +679,18 @@ pub enum Request {
         actor: String,
         change: a206_vault::OwnedChange,
     },
+    /// Gateway role, version 34: store `value`, which `actor` obtained
+    /// elsewhere, as token `name` owned by `owner` (AUTH-099). The gateway
+    /// took it from a tool result the model saw only a handle in, and checks
+    /// that `actor` is `owner` or manages it. It starts with no
+    /// destinations (AUTH-100). Answered `Ok`.
+    StoreOwned {
+        owner: String,
+        actor: String,
+        name: String,
+        label: String,
+        value: WireSecret,
+    },
     /// Gateway role, version 26: whether any credential's access list names
     /// `agent`, asked before an agent is created with a deleted agent's id.
     /// Answered `AgentNamed`.
@@ -788,6 +803,7 @@ impl std::fmt::Debug for Request {
             Self::SetOwner { .. } => "SetOwner",
             Self::DisableOwned { .. } => "DisableOwned",
             Self::ChangeOwned { .. } => "ChangeOwned",
+            Self::StoreOwned { .. } => "StoreOwned",
             Self::AgentUse { .. } => "AgentUse",
             Self::AgentNamed { .. } => "AgentNamed",
             Self::PairGateway => "PairGateway",

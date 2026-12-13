@@ -1,14 +1,15 @@
 //! Credential tools for agents (AUTH-090): `credential_list`,
 //! `credential_lend`, `credential_leases`, `credential_revoke`,
 //! `credential_access`, `credential_generate`, `credential_rotate`,
-//! `credential_destinations` and `credential_delete`. An agent lists the
+//! `credential_destinations`, `credential_delete` and `credential_store`. An agent lists the
 //! credentials it may use or lend (AUTH-084); a manager lends a vault
 //! credential to another agent of this gateway for the ticket it works on,
 //! sees the leases it gave and received, revokes those it gave, and switches
 //! its team's access off and on (AUTH-097, AGT-095); and it has the vault
 //! generate credentials it or its team own, rotates those, binds them to
-//! destinations and deletes them (AUTH-092 – AUTH-094), never seeing a
-//! value.
+//! destinations and deletes them (AUTH-092 – AUTH-094), or stores a value
+//! it obtained elsewhere by the handle the gateway put in its place when it
+//! removed it from a tool result (AUTH-099), never seeing a value.
 //!
 //! They are offered only to an agent's conversation, and only while the user
 //! has a vault: `credential_list` to one whose grant holds UseSecret, the
@@ -34,6 +35,7 @@ pub const GENERATE: &str = "credential_generate";
 pub const ROTATE: &str = "credential_rotate";
 pub const DESTINATIONS: &str = "credential_destinations";
 pub const DELETE: &str = "credential_delete";
+pub const STORE: &str = "credential_store";
 /// The longest a lease may be asked for, in hours (AUTH-085).
 const MAX_HOURS: u64 = a206_vault::MAX_LEASE_SECS / 3600;
 
@@ -244,6 +246,22 @@ impl CredentialHost {
                 }),
                 true,
             ),
+            spec(
+                STORE,
+                "Store a credential you obtained elsewhere, such as an API key a service issued when you signed up, as a credential owned by you or an agent you route tickets to. Tool results never show you such a value: it appears as `[redacted KIND, handle HANDLE]`, and you name it by that handle. Only values removed from this run's tool results can be stored; they are forgotten when the run ends. It starts with no destinations: set them with credential_destinations before it can be used. The user sees each one you store.".into(),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "handle": {"type": "string", "description": "The handle in the value's `[redacted …]` marker."},
+                        "name": {"type": "string", "description": "A new name for it in the vault."},
+                        "label": {"type": "string", "minLength": 1, "maxLength": a206_vault::MAX_OWNED_LABEL, "description": "What it is for. The user sees this."},
+                        "owner": {"type": "string", "description": "The ID of the agent that owns it: yours when left out, or an agent you route tickets to."}
+                    },
+                    "required": ["handle", "name", "label"],
+                    "additionalProperties": false
+                }),
+                true,
+            ),
         ]
     }
 
@@ -271,6 +289,7 @@ impl CredentialHost {
             ],
             ROTATE | DELETE => &["name", "owner"],
             DESTINATIONS => &["name", "destinations", "owner"],
+            STORE => &["handle", "name", "label", "owner"],
             other => return Err(fail(CredentialToolError::UnknownTool(other.to_owned()))),
         };
         // The gateway denies the call without the grant; never act on one.
@@ -331,6 +350,25 @@ impl CredentialHost {
                     "kept_by_user": outcome.kept_by_user,
                     "leases_ended": ended,
                 }))
+            }
+            STORE => {
+                let owner = match args.get("owner").filter(|value| !value.is_null()) {
+                    None => agent.to_owned(),
+                    Some(_) => text(args, "owner")?.to_owned(),
+                };
+                let name = text(args, "name")?.to_owned();
+                self.lending
+                    .store_owned(
+                        agent,
+                        &owner,
+                        scope.thread,
+                        text(args, "handle")?,
+                        name.clone(),
+                        text(args, "label")?.to_owned(),
+                    )
+                    .await
+                    .map_err(report)?;
+                Ok(json!({ "name": name, "owner": owner, "destinations": [] }))
             }
             GENERATE | ROTATE | DESTINATIONS | DELETE => {
                 let change = owned_change(&request.name, args)?;
@@ -647,7 +685,8 @@ mod tests {
                 GENERATE,
                 ROTATE,
                 DESTINATIONS,
-                DELETE
+                DELETE,
+                STORE
             ]
         );
         scope.capabilities.remove(&Capability::UseSecret);
@@ -661,7 +700,8 @@ mod tests {
                 GENERATE,
                 ROTATE,
                 DESTINATIONS,
-                DELETE
+                DELETE,
+                STORE
             ]
         );
         // Outside an agent's conversation there is no lender to name.

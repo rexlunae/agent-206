@@ -1082,7 +1082,7 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
     use a206_runtime::{
         credential_tool::{
             ACCESS, CredentialHost, DELETE, DESTINATIONS, GENERATE, LEASES, LEND, LIST, REVOKE,
-            ROTATE,
+            ROTATE, STORE,
         },
         tools::{ToolHost, ToolRequest, ToolScope},
     };
@@ -1208,7 +1208,8 @@ async fn a_manager_lends_for_its_ticket_through_its_tools() {
             GENERATE,
             ROTATE,
             DESTINATIONS,
-            DELETE
+            DELETE,
+            STORE
         ]
         .map(str::to_owned)
         .into()

@@ -105,6 +105,18 @@ pub fn kinds() -> Vec<&'static str> {
 /// `text` without the credentials it contains, or `None` when it contains
 /// none.
 pub fn redact(text: &str) -> Option<Redacted> {
+    redact_holding(text, &mut |_, _| None)
+}
+
+/// Like [`redact`], but offers each removed value to `hold` with its kind;
+/// a handle `hold` returns is named in the value's marker, as
+/// `[redacted KIND, handle HANDLE]`, so the value can be referred to later
+/// without being shown (AUTH-099). A handle must not itself look like a
+/// credential.
+pub fn redact_holding(
+    text: &str,
+    hold: &mut dyn FnMut(&'static str, &str) -> Option<String>,
+) -> Option<Redacted> {
     let mut spans: Vec<(usize, usize, &'static str)> = Vec::new();
     for kind in KINDS.iter() {
         for captures in kind.pattern.captures_iter(text) {
@@ -129,6 +141,10 @@ pub fn redact(text: &str) -> Option<Redacted> {
         out.push_str(&text[end..start]);
         out.push_str("[redacted ");
         out.push_str(name);
+        if let Some(handle) = hold(name, &text[start..stop]) {
+            out.push_str(", handle ");
+            out.push_str(&handle);
+        }
         out.push(']');
         end = stop;
         match found.iter_mut().find(|found| found.kind == name) {

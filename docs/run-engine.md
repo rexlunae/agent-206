@@ -998,6 +998,15 @@ tokens, JWTs and passwords in URLs (only the password: `postgres://user:[redacte
 url_password]@host`). This applies to successful results, failures a tool
 reports, every link of a host failure's report, and whole-output results too,
 so the removed text reaches neither the model nor the stored conversation.
+In an agent's conversation that holds ManageCredentials, each removed value
+is also held in the gateway's memory for that run only and its marker names a
+random handle, `[redacted <kind>, handle held-…]`, so the agent can store it
+with `credential_store` without ever seeing it (AUTH-099). Held values are
+never written, logged or sent to a client, and go when the run ends.
+A credential the model itself sent in the call's arguments, credential-shaped
+or as a bare word, gets no handle, nor
+does a private key (the vault keeps SSH keys only as pairs it makes); a URL
+password is held decoded, and gets no handle when its escapes are not text.
 `ToolCall::redactions` records each kind and how often it was removed, never
 the text, and the tool trace says "Credentials removed before the model saw
 this result". Output rules then see only the cleaned text, and a result a

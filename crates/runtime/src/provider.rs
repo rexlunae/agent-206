@@ -840,6 +840,31 @@ pub async fn change_owned(
 ) -> Result<Option<String>, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// Store a value an agent obtained elsewhere as a credential it owns
+/// (AUTH-099).
+#[cfg(unix)]
+pub async fn store_owned(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    request: a206_broker::Request,
+) -> Result<(), ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::STORE_OWNED_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client.call(request).await.map_err(ProviderError::Broker)? {
+        a206_broker::Reply::Ok => Ok(()),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn store_owned(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+    _: a206_broker::Request,
+) -> Result<(), ProviderError> {
+    Err(ProviderError::NoBroker)
+}
 /// `lender` revokes a lease it gave (AUTH-088).
 #[cfg(unix)]
 pub async fn revoke_lease(

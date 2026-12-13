@@ -176,3 +176,22 @@ fn redaction_keeps_utf8_text_around_a_secret() {
         "ключ «[redacted github_token]» 🔑"
     );
 }
+
+#[test]
+fn a_held_value_is_named_by_its_handle_and_only_what_was_removed_is_offered() {
+    let (a, b) = (format!("ghp_{}", random(36)), format!("ghp_{}", random(36)));
+    let text = format!("{a} and {b}\n");
+    let mut offered = Vec::new();
+    let redacted = redact_holding(&text, &mut |kind, value| {
+        offered.push((kind, value.to_owned()));
+        // Only the first is held.
+        (offered.len() == 1).then(|| "h1".to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        redacted.text,
+        "[redacted github_token, handle h1] and [redacted github_token]\n"
+    );
+    assert_eq!(offered, [("github_token", a), ("github_token", b)]);
+    assert_eq!(redact(&text).unwrap().found, redacted.found);
+}

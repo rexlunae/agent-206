@@ -568,6 +568,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::AgentUse { .. }
             | Request::DisableOwned { .. }
             | Request::ChangeOwned { .. }
+            | Request::StoreOwned { .. }
             | Request::AgentNamed { .. },
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
@@ -592,6 +593,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::AgentUse { .. }
             | Request::DisableOwned { .. }
             | Request::ChangeOwned { .. }
+            | Request::StoreOwned { .. }
             | Request::AgentNamed { .. },
         ) => {
             return Err(BrokerError::Forbidden);
@@ -1258,6 +1260,42 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             );
             let public_key = result.map_err(vault_error)?;
             Ok(Outcome::Reply(Reply::OwnedChanged { public_key }))
+        }
+        Request::StoreOwned {
+            owner,
+            actor,
+            name,
+            label,
+            value,
+        } => {
+            if session.version < crate::proto::STORE_OWNED_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            if !a206_vault::valid_agent_id(&owner) || !a206_vault::valid_agent_id(&actor) {
+                return Err(BrokerError::Invalid(InvalidRequest::AgentList));
+            }
+            check_name(&name)?;
+            if label.chars().any(char::is_control) {
+                return Err(BrokerError::Invalid(InvalidRequest::CredentialLabel));
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            let result = vault.store_owned(
+                &owner,
+                &actor,
+                &name,
+                &label,
+                a206_vault::Secret::new(value.expose().to_owned()),
+            );
+            tracing::info!(
+                credential = name.as_str(),
+                change = "store",
+                owner = owner.as_str(),
+                actor = actor.as_str(),
+                done = result.is_ok(),
+                "agent stored a credential it obtained"
+            );
+            result.map_err(vault_error)?;
+            ok()
         }
         Request::Reveal { name } => {
             let vault = shared.vault();
