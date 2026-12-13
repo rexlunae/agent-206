@@ -15,16 +15,34 @@ pub(crate) static PROFILE: std::sync::Mutex<Option<(std::path::PathBuf, Option<S
 /// A saved setup that could not be loaded; the setup screen shows it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) static SETUP_ERROR: std::sync::Mutex<Option<ErrorReport>> = std::sync::Mutex::new(None);
-/// Connect only to an explicit `--remote` or a saved setup. Without either, the
-/// desktop and terminal clients open first-time setup instead of launching a gateway.
+/// The name of the profile's gateway `CLIENT` talks to; `None` for an
+/// endpoint named with `--remote`, or before setup.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn configure(root: std::path::PathBuf, remote: Option<String>) {
+pub(crate) static ACTIVE_NAME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Connect only to an explicit `--remote`, a gateway of the profile named
+/// with `--gateway`, or the profile's default. Without a saved setup, the
+/// desktop and terminal clients open first-time setup instead of launching
+/// a gateway.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn configure(root: std::path::PathBuf, remote: Option<String>, gateway: Option<String>) {
+    use a206_runtime::connection;
     if let Ok(mut profile) = PROFILE.lock() {
         *profile = Some((root.clone(), remote.clone()));
     }
     let pinned = remote.is_some();
-    match a206_runtime::connection::resolve(&root, remote) {
-        Ok(Some(target)) => connect(root, &target, pinned),
+    let name = match (&remote, gateway.clone()) {
+        (Some(_), _) => None,
+        (None, Some(name)) => Some(name),
+        (None, None) => connection::load(&root)
+            .ok()
+            .flatten()
+            .map(|profile| profile.default_name().to_owned()),
+    };
+    match connection::resolve(&root, connection::Selection { remote, gateway }) {
+        Ok(Some(target)) => {
+            connect(root, &target, pinned);
+            set_active_name(name);
+        }
         Ok(None) => {}
         Err(error) => {
             if let Ok(mut slot) = SETUP_ERROR.lock() {
@@ -50,6 +68,131 @@ pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarge
     if let Ok(mut active) = TARGET.lock() {
         *active = Some((target.clone(), pinned));
     }
+}
+/// The name of the profile's gateway in use, to tell a confirmation given
+/// for one gateway from a later one; `None` on the web, which has one.
+pub(crate) fn active_name() -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ACTIVE_NAME.lock().ok().and_then(|name| name.clone())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+/// Whether this client's controller waits to restart the gateway in use
+/// once idle. That restart lives in the controller, which a switch drops,
+/// so the client keeps it until the restart is done or cancelled. A drain
+/// another client left behind holds nothing here and does not keep it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn restart_pending(report: Option<&GatewayReport>) -> bool {
+    report.is_some_and(|report| report.pending_restart)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn set_active_name(name: Option<String>) {
+    if let Ok(mut active) = ACTIVE_NAME.lock() {
+        *active = name;
+    }
+}
+/// One gateway of the client's profile, as the Gateway page offers it.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GatewayChoice {
+    pub(crate) name: String,
+    /// Where it runs: this computer, or its SSH endpoint.
+    pub(crate) place: String,
+    /// The gateway this client talks to now.
+    pub(crate) active: bool,
+}
+/// The profile's gateways, the default first, marking `active`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn choices(
+    profile: &a206_core::GatewayConnection,
+    active: Option<&str>,
+) -> Vec<GatewayChoice> {
+    profile
+        .all()
+        .map(|(name, target)| GatewayChoice {
+            name: name.to_owned(),
+            place: match target {
+                a206_core::GatewayTarget::Local => "This computer".to_owned(),
+                a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
+            },
+            active: active == Some(name),
+        })
+        .collect()
+}
+/// The gateways this client may switch between: none when started with
+/// `--remote`, whose endpoint is not one of the profile's.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn profile_choices() -> Vec<GatewayChoice> {
+    let pinned = TARGET
+        .lock()
+        .ok()
+        .and_then(|target| target.as_ref().map(|(_, pinned)| *pinned))
+        .unwrap_or(false);
+    let Some((root, _)) = PROFILE.lock().ok().and_then(|profile| profile.clone()) else {
+        return vec![];
+    };
+    if pinned {
+        return vec![];
+    }
+    let active = ACTIVE_NAME.lock().ok().and_then(|name| name.clone());
+    match a206_runtime::connection::load(&root) {
+        Ok(Some(profile)) => choices(&profile, active.as_deref()),
+        // A damaged profile is the setup screen's to show.
+        Ok(None) | Err(_) => vec![],
+    }
+}
+/// Talk to the profile's gateway called `name` from now on. What was shown
+/// came from the gateway before, so the snapshot is emptied, the window goes
+/// Home and the new gateway is read afresh.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn switch_gateway(mut state: State, name: &str) -> Result<(), ErrorReport> {
+    use a206_runtime::connection;
+    if state.gateway_busy.peek().is_some() {
+        return Err(ErrorReport::new(
+            ErrorKind::Conflict,
+            "wait for the gateway action in progress before switching gateways",
+        ));
+    }
+    if restart_pending(state.gateway.peek().as_ref()) {
+        // This client's controller restarts it once idle; switching would
+        // drop that controller and leave the gateway refusing new work.
+        return Err(ErrorReport::new(
+            ErrorKind::Conflict,
+            "the gateway in use waits to restart when idle; cancel the restart or wait for it before switching gateways",
+        ));
+    }
+    let (root, _) = PROFILE
+        .lock()
+        .ok()
+        .and_then(|profile| profile.clone())
+        .ok_or_else(|| ErrorReport::new(ErrorKind::Internal, "this client has no profile"))?;
+    let target = connection::require(
+        &root,
+        connection::Selection {
+            remote: None,
+            gateway: Some(name.to_owned()),
+        },
+    )
+    .map_err(|error| a206_runtime::error::report(&error))?;
+    connect(root, &target, false);
+    set_active_name(Some(name.to_owned()));
+    // A poll already on its way reports the old gateway; the new
+    // generation makes `refresh` drop it.
+    let generation = state.gateway_generation.peek().wrapping_add(1);
+    state.gateway_generation.set(generation);
+    state.data.set(crate::state::empty_snapshot());
+    state.loaded.set(false);
+    state.connected.set(false);
+    state.gateway.set(None);
+    state.outage.set(None);
+    state.error.set(None);
+    state.navigator.push(Route::Workspace {});
+    dioxus::core::spawn_forever(refresh(state));
+    Ok(())
 }
 /// True until this client has a gateway to talk to.
 pub(crate) fn setup_required() -> bool {

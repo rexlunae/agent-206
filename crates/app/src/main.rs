@@ -990,16 +990,16 @@ mod native {
         }
         Ok(())
     }
-    /// The desktop, terminal and web clients still reach one gateway for
-    /// their whole run, by `--remote` or the default; a named gateway other
-    /// than the default waits for them to hold several at once (GW-020).
+    /// The web bridge still reaches one gateway for its whole run, by
+    /// `--remote` or the default; a named gateway other than the default
+    /// waits for it to switch between them as the desktop does.
     fn one_gateway(
         remote: Option<String>,
         gateway: Option<String>,
     ) -> anyhow::Result<Option<String>> {
         anyhow::ensure!(
             gateway.is_none(),
-            "this client uses the profile's default gateway; make it the default with `agent206 gateway default NAME`, or pass --remote"
+            "the web bridge uses the profile's default gateway; make it the default with `agent206 gateway default NAME`, or pass --remote"
         );
         Ok(remote)
     }
@@ -1108,7 +1108,7 @@ mod native {
             Action::Desktop => {
                 #[cfg(feature = "desktop")]
                 {
-                    a206_ui::configure(root, one_gateway(args.remote, args.gateway)?);
+                    a206_ui::configure(root, args.remote, args.gateway);
                     dioxus::LaunchBuilder::desktop()
                         .with_cfg(a206_ui::desktop_config())
                         .launch(a206_ui::App);
@@ -1122,7 +1122,7 @@ mod native {
             Action::Tui => {
                 #[cfg(feature = "tui")]
                 {
-                    a206_ui::configure(root, one_gateway(args.remote, args.gateway)?);
+                    a206_ui::configure(root, args.remote, args.gateway);
                     a206_ui::configure_terminal();
                     dioxus_tui::launch(a206_ui::App)
                 }

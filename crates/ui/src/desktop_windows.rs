@@ -41,6 +41,8 @@ pub(crate) enum WindowEvent {
         provider: uuid::Uuid,
         model: Option<String>,
     },
+    /// Switch the main window to the profile's gateway with this name.
+    UseGateway(String),
 }
 
 #[cfg(feature = "desktop")]
@@ -165,6 +167,23 @@ mod imp {
             tracing::warn!(
                 error = &error as &dyn std::error::Error,
                 "main window event channel closed before StartChat could be delivered"
+            );
+        }
+        close(WindowKind::Settings);
+        true
+    }
+
+    /// From a native secondary window, asks the main shell, which owns the
+    /// workspace, to switch gateways, closes Settings and returns `true`.
+    /// Returns `false` in the main window.
+    pub(crate) fn request_use_gateway(name: String) -> bool {
+        if try_consume_context::<WindowKind>().is_none() {
+            return false;
+        }
+        if let Err(error) = bridge().event_tx.send(WindowEvent::UseGateway(name)) {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "main window event channel closed before UseGateway could be delivered"
             );
         }
         close(WindowKind::Settings);
@@ -714,10 +733,17 @@ mod imp {
     pub(crate) fn request_start_chat(_provider: uuid::Uuid, _model: Option<String>) -> bool {
         false
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn request_use_gateway(_name: String) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "desktop")]
 pub(crate) use imp::take_events_rx;
+// Switching gateways is offered only where the client holds a profile.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use imp::request_use_gateway;
 pub(crate) use imp::{
     active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat, sync_main,
 };

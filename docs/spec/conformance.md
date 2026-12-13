@@ -262,10 +262,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-001 – GW-007 | Conforms | |
 | GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
 | GW-010 – GW-012 | Conforms | |
-| GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. Clients still connect to one gateway at a time |
+| GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. The desktop and terminal clients switch between them on the Gateway page ("Gateways in this profile"), reading the chosen gateway afresh from Home; a window still talks to one gateway at a time, and the web bridge to its default |
 | GW-021 | Partial | Every command already targets the one connected gateway |
 | GW-022 – GW-024 | Missing | |
-| GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default; the desktop, terminal and web launchers refuse it until they connect to several gateways |
+| GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
 | FED-001 – FED-033 | Missing | No peer role, pairing or outbox |
 

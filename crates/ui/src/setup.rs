@@ -94,7 +94,14 @@ mod backend {
         }
         // The controller owns its own threads, so it is created here on the UI
         // thread rather than on the short-lived setup worker.
-        crate::connect(root, &target, false);
+        crate::connect(root.clone(), &target, false);
+        // Setup saves the profile's default gateway.
+        crate::client::set_active_name(
+            connection::load(&root)
+                .ok()
+                .flatten()
+                .map(|profile| profile.default_name().to_owned()),
+        );
         Ok(())
     }
 }

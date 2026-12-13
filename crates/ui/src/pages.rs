@@ -536,6 +536,7 @@ pub(crate) fn GatewayContent() -> Element {
     let pending_restart = report.as_ref().is_some_and(|r| r.pending_restart);
     rsx! { Stack {
         GatewayControls {}
+        ProfileGateways {}
         Card { variant: CardVariant::Elevated,
             CardHeader { CardTitle { "Connection details" } }
             CardBody { Stack {
@@ -625,6 +626,96 @@ pub(crate) fn GatewayContent() -> Element {
     } }
 }
 
+/// The profile's gateways, when it has more than one, with the one in use
+/// marked and the others offered (GW-020).
+#[component]
+fn ProfileGateways() -> Element {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let state = use_context::<State>();
+        let overlays = crate::overlays::Overlays::listener();
+        // Read from the profile each time the page opens; a switch closes
+        // Settings, so the page is read again when it next opens.
+        let choices = use_hook(crate::client::profile_choices);
+        let mut failure = use_signal(|| None::<ErrorReport>);
+        if choices.len() < 2 {
+            return rsx! {};
+        }
+        rsx! { GatewayChoiceList {
+            choices,
+            // A check or repair under way in Settings would be cut off by
+            // the switch closing Settings, as Change gateway is.
+            busy: (state.gateway_busy)().is_some()
+                || crate::client::restart_pending(state.gateway.read().as_ref())
+                || overlays.is_some_and(|o| o.settings_busy()),
+            failure: failure(),
+            on_use: move |name: String| {
+                if overlays.is_some_and(|o| o.settings_is_busy()) {
+                    return;
+                }
+                // A native Settings window hands the switch to the main
+                // window, which owns the workspace being replaced.
+                if crate::desktop_windows::request_use_gateway(name.clone()) {
+                    return;
+                }
+                match crate::client::switch_gateway(state, &name) {
+                    Ok(()) => {
+                        if let Some(overlays) = overlays {
+                            overlays.close_all();
+                        }
+                    }
+                    Err(error) => failure.set(Some(error)),
+                }
+            },
+        } }
+    }
+    #[cfg(target_arch = "wasm32")]
+    rsx! {}
+}
+#[cfg(not(target_arch = "wasm32"))]
+#[component]
+pub(crate) fn GatewayChoiceList(
+    choices: Vec<crate::client::GatewayChoice>,
+    busy: bool,
+    failure: Option<ErrorReport>,
+    on_use: EventHandler<String>,
+) -> Element {
+    rsx! { Card {
+        CardHeader { CardTitle { "Gateways in this profile" } }
+        CardBody { Stack {
+            Text { tone: TextTone::Muted, "This window talks to one gateway at a time. Switching shows the other gateway's conversations, agents and work from its Home page." }
+            List { dense: true,
+                for choice in choices {
+                    ListItem { key: "{choice.name}",
+                        headline: rsx! { "{choice.name}" },
+                        supporting: rsx! { "{choice.place}" },
+                        trailing: choice_action(&choice, busy, on_use),
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                ErrorNotice { report: error, title: "Could not switch gateways".to_string() }
+            }
+        } }
+    } }
+}
+/// "In use" for the gateway in use, a button to use any other.
+#[cfg(not(target_arch = "wasm32"))]
+fn choice_action(
+    choice: &crate::client::GatewayChoice,
+    busy: bool,
+    on_use: EventHandler<String>,
+) -> Element {
+    if choice.active {
+        return rsx! { Badge { tone: BadgeTone::Success, dot: true, "In use" } };
+    }
+    let name = choice.name.clone();
+    rsx! { Button { variant: ButtonVariant::Secondary,
+    availability: Availability::enabled_when(!busy),
+    aria_label: "Use gateway {choice.name}",
+    onclick: move |_| on_use.call(name.clone()),
+    "Use" } }
+}
 #[component]
 pub(crate) fn Gateway() -> Element {
     rsx! { PageFrame { icon: IconName::Globe, title: "Gateway", description: "Manage the gateway shared by your clients. Starting a process and completing its security setup are separate steps.",
@@ -652,7 +743,9 @@ fn GatewayControls() -> Element {
             .as_ref()
             .and_then(|report| report.info.as_ref())
             .is_some_and(|info| info.accepting_work == Some(false));
-    let mut confirm = use_signal(|| None::<GatewayAction>);
+    // A confirmation names the gateway it was asked for, so it never acts on
+    // another the client has switched to since.
+    let mut confirm = use_signal(|| None::<(GatewayAction, Option<String>)>);
     let stopped = report
         .as_ref()
         .is_some_and(|report| report.phase == GatewayPhase::Stopped);
@@ -680,7 +773,7 @@ fn GatewayControls() -> Element {
             Button { variant: ButtonVariant::Primary, availability: if !running { availability.clone() } else { Availability::Disabled }, busy: busy == Some(GatewayAction::Start),
                 onclick: move |_| crate::control_gateway(state, GatewayAction::Start), Icon { name: IconName::Play, size: IconSize::Sm } "Start gateway" }
             Button { variant: ButtonVariant::Secondary, availability: if !stopped { availability.clone() } else { Availability::Disabled },
-                onclick: move |_| confirm.set(Some(GatewayAction::Stop)), Icon { name: IconName::Stop, size: IconSize::Sm } "Stop gateway" }
+                onclick: move |_| confirm.set(Some((GatewayAction::Stop, crate::client::active_name()))), Icon { name: IconName::Stop, size: IconSize::Sm } "Stop gateway" }
             if running && active_work > 0 && !pending_restart {
                 Button { variant: ButtonVariant::Secondary, availability: availability.clone(), busy: busy == Some(GatewayAction::RestartWhenIdle),
                     onclick: move |_| crate::control_gateway(state, GatewayAction::RestartWhenIdle), Icon { name: IconName::Clock, size: IconSize::Sm } "Restart when idle" }
@@ -692,15 +785,122 @@ fn GatewayControls() -> Element {
                 }
             }
             Button { variant: ButtonVariant::Secondary, availability: if !stopped { availability.clone() } else { Availability::Disabled },
-                onclick: move |_| confirm.set(Some(GatewayAction::Restart)), Icon { name: IconName::Refresh, size: IconSize::Sm } if active_work > 0 { "Restart now" } else { "Restart gateway" } }
+                onclick: move |_| confirm.set(Some((GatewayAction::Restart, crate::client::active_name()))), Icon { name: IconName::Refresh, size: IconSize::Sm } if active_work > 0 { "Restart now" } else { "Restart gateway" } }
             Button { variant: ButtonVariant::Secondary, availability,
                 onclick: move |_| crate::control_gateway(state, GatewayAction::Reconnect), Icon { name: IconName::Link, size: IconSize::Sm } "Reconnect" }
         }
-        if let Some(action) = confirm() {
+        if let Some((action, asked_for)) = confirm() {
             CardBody { Alert { title: rsx! { "Interrupt shared work?" }, "This affects all clients, active agent runs, downloads and managed local inference.",
-                Button { variant: ButtonVariant::Danger, onclick: move |_| { confirm.set(None); crate::control_gateway(state, action); }, if action == GatewayAction::Stop { "Confirm stop" } else { "Confirm restart" } }
+                Button { variant: ButtonVariant::Danger, onclick: move |_| {
+                    confirm.set(None);
+                    if crate::client::active_name() == asked_for {
+                        crate::control_gateway(state, action);
+                    }
+                }, if action == GatewayAction::Stop { "Confirm stop" } else { "Confirm restart" } }
                 Button { variant: ButtonVariant::Ghost, onclick: move |_| confirm.set(None), "Keep running" }
             } }
         }
     } }
+}
+
+#[cfg(test)]
+mod gateway_choice_tests {
+    use super::GatewayChoiceList;
+    use crate::client::{GatewayChoice, choices};
+    use crate::route::tests::Live;
+    use a206_core::{GatewayConnection, GatewayTarget};
+    use fc_dioxus::prelude::*;
+
+    #[test]
+    fn a_profiles_gateways_are_listed_default_first_with_the_active_marked() {
+        let mut profile = GatewayConnection::new(GatewayTarget::Local);
+        profile.name = Some("home".into());
+        profile.gateways.insert(
+            "lab".into(),
+            GatewayTarget::Ssh {
+                endpoint: "ssh://me@lab.test".into(),
+            },
+        );
+        assert_eq!(
+            choices(&profile, Some("lab")),
+            [
+                GatewayChoice {
+                    name: "home".into(),
+                    place: "This computer".into(),
+                    active: false,
+                },
+                GatewayChoice {
+                    name: "lab".into(),
+                    place: "ssh://me@lab.test".into(),
+                    active: true,
+                },
+            ]
+        );
+        // Started with --remote, none of the profile's is in use.
+        assert!(choices(&profile, None).iter().all(|choice| !choice.active));
+    }
+
+    #[test]
+    fn using_another_gateway_names_it_and_the_one_in_use_offers_nothing() {
+        #[component]
+        fn Host() -> Element {
+            let mut used = use_signal(|| None::<String>);
+            rsx! {
+                GatewayChoiceList {
+                    choices: vec![
+                        GatewayChoice { name: "home".into(), place: "This computer".into(), active: true },
+                        GatewayChoice { name: "lab".into(), place: "ssh://me@lab.test".into(), active: false },
+                    ],
+                    busy: false,
+                    failure: None,
+                    on_use: move |name| used.set(Some(name)),
+                }
+                if let Some(name) = used() { p { "switched to {name}" } }
+            }
+        }
+        let mut page = Live::page(crate::empty_snapshot(), || rsx! { Host {} });
+        let html = page.html();
+        assert!(html.contains("In use"), "{html}");
+        assert!(html.contains("ssh://me@lab.test"), "{html}");
+        assert!(!html.contains("aria-label=\"Use gateway home\""), "{html}");
+        page.click_named("Use gateway lab");
+        assert!(page.html().contains("switched to lab"));
+    }
+}
+
+#[cfg(test)]
+mod draining_tests {
+    use a206_core::{GatewayInfo, GatewayPhase, GatewayReport};
+
+    #[test]
+    fn only_a_restart_this_client_waits_to_make_keeps_it_on_its_gateway() {
+        let info = |accepting_work| GatewayInfo {
+            pid: 1,
+            version: "0.1.0".into(),
+            protocol: 1,
+            uptime_seconds: 1,
+            data_dir: "/tmp/gw".into(),
+            active_runs: 1,
+            active_downloads: 0,
+            accepting_work,
+            vault_paired: None,
+            tool_defaults: true,
+            build: None,
+            active_background: 0,
+        };
+        let mut report = GatewayReport::new(
+            "local".into(),
+            GatewayPhase::Running,
+            Some(info(Some(true))),
+            None,
+        );
+        assert!(!crate::client::restart_pending(Some(&report)));
+        assert!(!crate::client::restart_pending(None));
+        report.pending_restart = true;
+        assert!(crate::client::restart_pending(Some(&report)));
+        // A drain another client left behind holds no restart here.
+        report.pending_restart = false;
+        report.info = Some(info(Some(false)));
+        assert!(!crate::client::restart_pending(Some(&report)));
+    }
 }

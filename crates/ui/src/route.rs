@@ -581,7 +581,7 @@ pub(crate) mod tests {
                 &a206_core::GatewayConnection::new(a206_core::GatewayTarget::Local),
             )
             .unwrap();
-            crate::configure(root, None);
+            crate::configure(root, None, None);
         });
     }
 
