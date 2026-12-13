@@ -981,9 +981,16 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             if let Ok(lease) = &made {
                 record_lease("lent", lease);
             }
-            Ok(Outcome::Reply(Reply::Lease(Box::new(
-                made.map_err(vault_error)?,
-            ))))
+            let made = made.map_err(vault_error);
+            // An older client cannot read the newer refusal.
+            if matches!(
+                made,
+                Err(BrokerError::Lease(a206_vault::LeaseRefusal::AlreadyLent))
+            ) && session.version < crate::proto::ALREADY_LENT_VERSION
+            {
+                return Err(BrokerError::AlreadyExists);
+            }
+            Ok(Outcome::Reply(Reply::Lease(Box::new(made?))))
         }
         Request::AgentLeases { agent } => {
             lease_version(session)?;

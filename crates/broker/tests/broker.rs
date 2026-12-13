@@ -85,6 +85,48 @@ async fn paired_gateway(user: &mut Client, root: &Path) -> Client {
     gateway
 }
 
+/// The replies to `bodies`, sent by a gateway that greets at `version`.
+async fn gateway_at(
+    root: &Path,
+    token: WireSecret,
+    version: u16,
+    bodies: Vec<Request>,
+) -> Vec<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket_path(root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    let greeting = [
+        Request::Hello {
+            role: Role::Gateway,
+            version,
+        },
+        Request::GatewayAuth { token },
+    ];
+    for body in greeting.into_iter().chain(bodies) {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    replies
+}
+
 async fn pairing(user: &mut Client) -> WireSecret {
     match user.call(Request::PairGateway).await.unwrap() {
         Reply::GatewayPairing { token } => token,
@@ -5203,6 +5245,27 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
     assert!(seen(gateway.call(sees("coder")).await).is_empty());
     let live = lease(gateway.call(lend("lead", terms("coder"))).await);
     assert_eq!(live.state, LeaseState::Live);
+    // A ticket holds one open lease of a credential per recipient (AGT-093);
+    // a gateway too old to know that refusal is told the lease exists.
+    assert_eq!(
+        denied(gateway.call(lend("lead", terms("coder"))).await),
+        BrokerError::Lease(LeaseRefusal::AlreadyLent)
+    );
+    let token = pairing(&mut a).await;
+    let replies = gateway_at(
+        &root,
+        token,
+        a206_broker::ALREADY_LENT_VERSION - 1,
+        vec![lend("lead", terms("coder"))],
+    )
+    .await;
+    assert!(
+        matches!(replies[2], Reply::Error(BrokerError::AlreadyExists)),
+        "{:?}",
+        replies[2]
+    );
+    // Pair afresh for the rest of the test.
+    let mut gateway = paired_gateway(&mut a, &root).await;
     let coder = seen(gateway.call(sees("coder")).await);
     assert_eq!(coder.len(), 1);
     assert_eq!(coder[0].level, None);

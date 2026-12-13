@@ -37,12 +37,13 @@ use zeroize::Zeroizing;
 /// 31 adds [`Request::McpStream`]; 32 adds credential owners
 /// ([`Request::Owners`], [`Request::SetOwner`], [`Request::DisableOwned`]);
 /// 33 adds [`Request::ChangeOwned`]; 34 adds [`Request::StoreOwned`]; 35 adds
-/// [`Request::StoredBy`].
+/// [`Request::StoredBy`]; 36 refuses a second open lease of one credential to
+/// one agent for one ticket with [`a206_vault::LeaseRefusal::AlreadyLent`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 35;
+pub const BROKER_VERSION: u16 = 36;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -112,6 +113,10 @@ pub const STORE_OWNED_VERSION: u16 = 34;
 /// First version that tells the user which agent stored each credential an
 /// agent stored ([`Request::StoredBy`], AUTH-100).
 pub const STORED_BY_VERSION: u16 = 35;
+/// First version that names a repeated lend as
+/// [`a206_vault::LeaseRefusal::AlreadyLent`] (AGT-093); older clients get
+/// [`BrokerError::AlreadyExists`] for it.
+pub const ALREADY_LENT_VERSION: u16 = 36;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access

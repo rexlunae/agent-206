@@ -156,6 +156,12 @@ pub enum LeaseRefusal {
     IdTaken,
     #[error("the gateway withdrew this lend before it was made")]
     Withdrawn,
+    /// AGT-093: one ticket needs one lease of a credential per recipient;
+    /// changing its terms means revoking it and lending again.
+    #[error(
+        "this credential is already lent to that agent for this ticket; revoke that lease first to lend it on other terms"
+    )]
+    AlreadyLent,
 }
 
 /// Make a lease from `lender` on `terms` (AUTH-085, AUTH-086). `list` is the
@@ -202,6 +208,14 @@ pub fn lend(
     forget_old(leases, now);
     if leases.iter().any(|l| l.id == id) {
         return Err(LeaseRefusal::IdTaken);
+    }
+    if leases.iter().any(|l| {
+        l.is_open(now)
+            && l.terms.ticket == terms.ticket
+            && l.terms.credential == terms.credential
+            && l.terms.recipient == terms.recipient
+    }) {
+        return Err(LeaseRefusal::AlreadyLent);
     }
     if leases.len() >= MAX_LEASES {
         return Err(LeaseRefusal::TooMany);
@@ -444,6 +458,43 @@ mod tests {
             lend_as("lender", terms("outsider", ticket)).unwrap().state,
             LeaseState::Pending
         );
+        // One ticket gets one open lease of a credential per recipient
+        // (AGT-093), pending or live; another ticket, recipient or
+        // credential is a lease of its own.
+        for recipient in ["leaser", "outsider"] {
+            assert_eq!(
+                lend_as("lender", terms(recipient, ticket)),
+                Err(LeaseRefusal::AlreadyLent)
+            );
+        }
+        lend_as("lender", terms("user", ticket)).unwrap();
+        lend_as("lender", terms("leaser", Uuid::new_v4())).unwrap();
+        let other = LeaseTerms {
+            credential: "other".to_owned(),
+            ..terms("leaser", ticket)
+        };
+        lend_as("lender", other).unwrap();
+        // Once the lease ends, the ticket may lend it again.
+        let open = leases
+            .iter()
+            .find(|l| {
+                l.terms.recipient == "leaser"
+                    && l.terms.ticket == ticket
+                    && l.terms.credential == "gh"
+            })
+            .unwrap()
+            .id;
+        revoke(&mut leases, open, Some("lender"), NOW).unwrap();
+        lend(
+            &mut leases,
+            &list(),
+            &bound(),
+            "lender",
+            terms("leaser", ticket),
+            Uuid::new_v4(),
+            NOW,
+        )
+        .unwrap();
         // The gateway chooses the ID; one already held is refused.
         let id = Uuid::new_v4();
         let mut again = || {
@@ -452,7 +503,7 @@ mod tests {
                 &list(),
                 &bound(),
                 "lender",
-                terms("leaser", ticket),
+                terms("leaser", Uuid::new_v4()),
                 id,
                 NOW,
             )
