@@ -26,6 +26,13 @@ pub const CREDENTIAL_POLICY_BROKER_VERSION: u16 = 21;
 pub const TOTP_REMOVAL_BROKER_VERSION: u16 = 23;
 /// First broker accepting credential deletion through the encrypted panel.
 pub const CREDENTIAL_DELETE_BROKER_VERSION: u16 = 24;
+/// First broker that shows and replaces a credential's agent access list
+/// through the encrypted panel (AUTH-096).
+pub const AGENT_LISTS_BROKER_VERSION: u16 = 37;
+/// Largest agent access list, encoded, that the panel reads or sends. Two of
+/// them (the list read and its replacement) fit one channel message; a
+/// longer list is changed with the trusted local CLI.
+pub const MAX_PANEL_AGENT_LIST_BYTES: usize = 24 * 1024;
 pub const MAX_POLICY_SCOPES: usize = 64;
 pub const MAX_POLICY_SCOPE_BYTES: usize = 256;
 pub const CREDENTIALS_SCHEMA_VERSION: u16 = 1;
@@ -35,7 +42,15 @@ pub const MAX_API_KEY_BYTES: usize = 16 * 1024;
 pub const MAX_CREDENTIAL_NAME_BYTES: usize = 256;
 pub const MAX_CREDENTIAL_LABEL_BYTES: usize = 256;
 pub const MAX_CREDENTIAL_DESTINATION_BYTES: usize = 2048;
-pub use a206_vault_types::{AccessPolicy, CredentialKind, CredentialMeta};
+pub use a206_vault_types::{
+    AccessPolicy, AgentEntry, AgentLevel, AgentList, CredentialKind, CredentialMeta, EntryDisabler,
+};
+
+/// Whether `list` is small enough for the panel to carry
+/// ([`MAX_PANEL_AGENT_LIST_BYTES`]).
+pub fn panel_carries(list: &AgentList) -> bool {
+    rmp_serde::to_vec_named(list).is_ok_and(|bytes| bytes.len() <= MAX_PANEL_AGENT_LIST_BYTES)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialPage {
@@ -250,6 +265,19 @@ pub enum Request {
     DeleteCredential {
         name: String,
     },
+    /// A credential's agent access list (AUTH-096).
+    AgentList {
+        name: String,
+    },
+    /// Replace a credential's agent access list, after step-up, if it is
+    /// still `expected` on the same credential (`incarnation`), as
+    /// [`Reply::AgentList`] gave them (AUTH-083).
+    SetAgentList {
+        name: String,
+        incarnation: Option<String>,
+        expected: AgentList,
+        agents: AgentList,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -276,6 +304,13 @@ pub enum Reply {
         token: Secret,
     },
     Error(Failure),
+    /// Which credential of that name the list belongs to (it changes when
+    /// the credential is deleted and created again) and its agents. Last, so
+    /// the variants before it keep their places on the wire.
+    AgentList {
+        incarnation: Option<String>,
+        agents: AgentList,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Code {

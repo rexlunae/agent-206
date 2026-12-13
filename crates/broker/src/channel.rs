@@ -44,6 +44,14 @@ pub fn validate(value: &wire::Request) -> Result<(), BrokerError> {
             crate::InvalidRequest::CredentialPolicy,
         ));
     }
+    // Each list fits the panel's message, so the reply never outgrows it.
+    if let wire::Request::SetAgentList {
+        expected, agents, ..
+    } = value
+        && !(wire::panel_carries(expected) && wire::panel_carries(agents))
+    {
+        return Err(BrokerError::Invalid(crate::InvalidRequest::PanelAgentList));
+    }
     if let wire::Request::SetCredentialDestinations { destinations, .. } = value {
         for destination in destinations {
             if destination.len() > wire::MAX_CREDENTIAL_DESTINATION_BYTES
@@ -145,6 +153,18 @@ pub fn request(value: wire::Request) -> Request {
             disabled: None,
             destinations: None,
         },
+        wire::Request::AgentList { name } => Request::AgentList { name },
+        wire::Request::SetAgentList {
+            name,
+            incarnation,
+            expected,
+            agents,
+        } => Request::SetAgentList {
+            name,
+            incarnation,
+            expected,
+            agents,
+        },
     }
 }
 pub fn code(error: &BrokerError) -> wire::Code {
@@ -171,6 +191,21 @@ pub fn reply(result: Result<Reply, BrokerError>) -> wire::Reply {
         }
         Ok(Reply::Ok) => wire::Reply::Ok,
         Ok(Reply::CredentialPage(page)) => wire::Reply::CredentialPage(page),
+        Ok(Reply::AgentList {
+            incarnation,
+            agents,
+        }) if wire::panel_carries(&agents) => wire::Reply::AgentList {
+            incarnation,
+            agents,
+        },
+        // Sealed, it would not fit one message; the trusted CLI shows it.
+        Ok(Reply::AgentList { .. }) => wire::Reply::Error(wire::Failure {
+            code: wire::Code::Other,
+            report: ErrorReport::new(
+                ErrorKind::Unavailable,
+                "this access list is too long for the panel; use `agent206 vault agents` to see and change it",
+            ),
+        }),
         Ok(Reply::VaultImportReview(review)) => wire::Reply::VaultImportReview(review),
         Ok(Reply::VaultImportApplied(applied)) => wire::Reply::VaultImportApplied(applied),
         Ok(Reply::Status(s)) => wire::Reply::Status(status(s)),

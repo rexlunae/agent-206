@@ -1,6 +1,9 @@
 //! The vault panel's controller: the broker session, what it last
 //! reported and the flow in progress, with every request the panel makes.
-use super::{Enrollment, Failure, Flow, TOTP_ACCOUNT, Task, credential_policy, credentials, offer};
+use super::{
+    Enrollment, Failure, Flow, TOTP_ACCOUNT, Task, agent_lists, credential_policy, credentials,
+    offer,
+};
 use crate::error::record;
 use crate::vault_backend::{Session, unexpected};
 use crate::welcome::{VaultFacts, VaultProgress, VaultSeen};
@@ -39,6 +42,8 @@ pub(super) struct Panel {
     pub(super) key_editor: Signal<bool>,
     pub(super) destination_editor: Signal<Option<credentials::DestinationDraft>>,
     pub(super) policy_editor: Signal<Option<credential_policy::PolicyDraft>>,
+    /// A credential's agent access list being changed (AUTH-096).
+    pub(super) agent_list: Signal<Option<agent_lists::ListDraft>>,
     pub(super) delete_credential: Signal<Option<String>>,
     /// The Get started checklist, when this panel is on that page.
     pub(super) progress: Option<VaultProgress>,
@@ -160,6 +165,7 @@ impl Panel {
         self.key_editor.set(false);
         self.destination_editor.set(None);
         self.policy_editor.set(None);
+        self.agent_list.set(None);
         self.delete_credential.set(None);
     }
     /// The Get started page's background re-read. It never starts a broker,
@@ -376,6 +382,51 @@ impl Panel {
                         self.fail("vault_credential_policy", if error.report.kind == a206_core::ErrorKind::InvalidRequest {
                             "Policy rejected; correct the scope identifiers and retry"
                         } else { "Policy change not confirmed; cancel the edit and refresh credentials before retrying" }, &error);
+                    }
+                }
+            }
+            Task::SetAgentList {
+                name,
+                incarnation,
+                expected,
+                agents,
+            } => {
+                match self
+                    .session()
+                    .call(Request::SetAgentList {
+                        name,
+                        incarnation,
+                        expected,
+                        agents,
+                    })
+                    .await
+                {
+                    Ok(Reply::Ok) => {
+                        self.flow.set(Flow::Idle);
+                        self.agent_list.set(None);
+                        self.notice.set(Some("Access list saved. The credential's policy, destinations and enabled state are unchanged."));
+                    }
+                    Err(error) if broker_refused(&error, BrokerError::StepUpRequired) => {
+                        self.flow.set(Flow::StepUp(task));
+                    }
+                    result => {
+                        self.flow.set(Flow::Idle);
+                        let error = result.err().unwrap_or_else(unexpected);
+                        let title = match error.report.kind {
+                            // Changed since it was read: read it again before deciding.
+                            a206_core::ErrorKind::Conflict => {
+                                self.agent_list.set(None);
+                                "The access list changed since you opened it; open it again to see it"
+                            }
+                            a206_core::ErrorKind::InvalidRequest => {
+                                "Access list rejected; correct it and retry"
+                            }
+                            _ => {
+                                self.agent_list.set(None);
+                                "Access list change not confirmed; open it again before retrying"
+                            }
+                        };
+                        self.fail("vault_agent_list", title, &error);
                     }
                 }
             }

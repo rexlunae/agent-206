@@ -23,6 +23,7 @@ use a206_vault_channel::{
 };
 use fc_dioxus::prelude::*;
 mod agent_access;
+mod agent_lists;
 mod credential_policy;
 mod credentials;
 mod migration;
@@ -132,6 +133,13 @@ enum Task {
     SetCredentialPolicy {
         name: String,
         policy: a206_vault_channel::AccessPolicy,
+    },
+    /// Replace a credential's agent access list (AUTH-096).
+    SetAgentList {
+        name: String,
+        incarnation: Option<String>,
+        expected: a206_vault_channel::AgentList,
+        agents: a206_vault_channel::AgentList,
     },
 }
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -245,6 +253,7 @@ mod tests {
                 key_editor: Signal::new(false),
                 destination_editor: Signal::new(None),
                 policy_editor: Signal::new(None),
+                agent_list: Signal::new(None),
                 delete_credential: Signal::new(None),
                 progress: None,
             };

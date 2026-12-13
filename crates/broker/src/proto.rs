@@ -38,12 +38,14 @@ use zeroize::Zeroizing;
 /// ([`Request::Owners`], [`Request::SetOwner`], [`Request::DisableOwned`]);
 /// 33 adds [`Request::ChangeOwned`]; 34 adds [`Request::StoreOwned`]; 35 adds
 /// [`Request::StoredBy`]; 36 refuses a second open lease of one credential to
-/// one agent for one ticket with [`a206_vault::LeaseRefusal::AlreadyLent`].
+/// one agent for one ticket with [`a206_vault::LeaseRefusal::AlreadyLent`];
+/// 37 shows and replaces agent access lists through the encrypted panel
+/// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 36;
+pub const BROKER_VERSION: u16 = 37;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -989,6 +991,10 @@ pub enum InvalidRequest {
         "the vault to import must be an absolute path to a readable regular file of at most 16 MiB"
     )]
     ImportSource,
+    #[error(
+        "an access list sent through the panel is at most 24 KiB encoded; change a longer one with `agent206 vault agents`"
+    )]
+    PanelAgentList,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
