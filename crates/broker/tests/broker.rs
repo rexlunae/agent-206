@@ -5929,4 +5929,54 @@ async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
         }
         other => panic!("unexpected {other:?}"),
     }
+    // The user sees which agent stored it (AUTH-100); a credential the user
+    // entered is not named, and the gateway may not ask.
+    let entered = random();
+    a.call(Request::PutCredential {
+        name: entered.clone(),
+        meta: meta(vec!["https://example.test".to_owned()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    match a.call(Request::StoredBy).await.unwrap() {
+        Reply::StoredBy(stored) => assert_eq!(stored, [(name.clone(), "boss".to_owned())].into()),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        denied(gateway.call(Request::StoredBy).await),
+        BrokerError::Forbidden
+    );
+    // The desktop panel's page carries the same origins, entry by entry.
+    use a206_vault_channel::{
+        CREDENTIALS_SCHEMA_VERSION, CredentialOrigin, Reply as R, Request as Q,
+    };
+    let (mut relay, mut channel) = secure_open(&root).await;
+    let R::CredentialPage(page) = secure_call(
+        &mut relay,
+        &mut channel,
+        Q::CredentialPage {
+            version: CREDENTIALS_SCHEMA_VERSION,
+            after: None,
+            limit: 5,
+        },
+    )
+    .await
+    else {
+        panic!("no page")
+    };
+    let origin_of = |wanted: &str| {
+        let at = page.entries.iter().position(|(n, _)| n == wanted).unwrap();
+        page.origins[at].clone()
+    };
+    assert_eq!(page.origins.len(), page.entries.len());
+    assert_eq!(
+        origin_of(&name),
+        CredentialOrigin {
+            owner: Some("keeper".to_owned()),
+            stored_by: Some("boss".to_owned()),
+        }
+    );
+    assert_eq!(origin_of(&entered), CredentialOrigin::default());
 }

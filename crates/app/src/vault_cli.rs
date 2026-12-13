@@ -702,6 +702,7 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
             VaultAction::List => match client.call(Request::Credentials).await? {
                 Reply::Credentials { typed, legacy } => {
                     let owners = owners(&mut client).await?;
+                    let stored = stored_by(&mut client).await?;
                     for name in legacy {
                         println!("{name}\tuntyped (convert with `agent206 vault adopt`)");
                     }
@@ -711,8 +712,12 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
                             .get(&name)
                             .map(|agent| format!("\towned by {agent}"))
                             .unwrap_or_default();
+                        let stored = stored
+                            .get(&name)
+                            .map(|agent| format!("\tstored by {agent}"))
+                            .unwrap_or_default();
                         println!(
-                            "{name}\t{:?}\t{:?}\t{}{state}{owner}",
+                            "{name}\t{:?}\t{:?}\t{}{state}{owner}{stored}",
                             meta.kind,
                             meta.policy,
                             meta.destinations.join(",")
@@ -1104,6 +1109,20 @@ async fn owners(
     }
     match client.call(Request::Owners).await? {
         Reply::Owners(owners) => Ok(owners),
+        _ => bail!("unexpected broker reply"),
+    }
+}
+
+/// Credentials an agent stored from a value it obtained elsewhere, by
+/// name, with that agent (AUTH-100); none from a broker too old to say.
+async fn stored_by(
+    client: &mut a206_broker::Client,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    if client.version() < a206_broker::STORED_BY_VERSION {
+        return Ok(Default::default());
+    }
+    match client.call(Request::StoredBy).await? {
+        Reply::StoredBy(stored) => Ok(stored),
         _ => bail!("unexpected broker reply"),
     }
 }

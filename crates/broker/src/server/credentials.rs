@@ -44,6 +44,9 @@ fn metadata_size(name: &str, meta: CredentialMeta) -> Result<usize, BrokerError>
         next: Some(name.to_owned()),
         total: usize::MAX,
         legacy_count: usize::MAX,
+        // Origins are left out of a page they would not fit (see `fitted`),
+        // so they take no part in the metadata budget.
+        origins: Vec::new(),
     };
     a206_protocol::encoded_size(&page).map_err(|error| {
         BrokerError::Channel(
@@ -78,7 +81,24 @@ pub(super) fn page(
     entries.retain(|(name, _)| after.as_ref().is_none_or(|after| name > after));
     let more = entries.len() > usize::from(limit);
     entries.truncate(usize::from(limit));
-    let mut page = CredentialPage {
+    let vault = shared.vault();
+    let origins = entries
+        .iter()
+        .map(|(name, _)| {
+            Ok(a206_vault_channel::CredentialOrigin {
+                owner: vault.credential_owner(name).map_err(vault_error)?,
+                stored_by: vault.stored_by(name).map_err(vault_error)?,
+            })
+        })
+        .collect::<Result<Vec<_>, BrokerError>>()?;
+    drop(vault);
+    // A page of the user's own credentials only carries no origins at all.
+    let origins = if origins.iter().any(|o| *o != Default::default()) {
+        origins
+    } else {
+        Vec::new()
+    };
+    let page = CredentialPage {
         version: CREDENTIALS_SCHEMA_VERSION,
         next: if more {
             entries.last().map(|(name, _)| name.clone())
@@ -88,19 +108,32 @@ pub(super) fn page(
         entries,
         total,
         legacy_count,
+        origins,
     };
+    fitted(page).map(|page| Outcome::Reply(Reply::CredentialPage(page)))
+}
+
+/// `page` cut to fit the sealed reply: whole entries go from its end, with
+/// their origins; a single entry that fits only without origins is sent
+/// without them, so origins never make a readable credential unreachable.
+fn fitted(mut page: CredentialPage) -> Result<CredentialPage, BrokerError> {
     loop {
         // This shared page is also sealed in Noise; its payload must fit that
         // tighter bound. Shrink only by whole entries, never a policy or scope.
         match a206_protocol::encode(&page) {
             Ok(bytes) if bytes.len() <= MAX_CREDENTIAL_PAGE_BYTES => {
-                return Ok(Outcome::Reply(Reply::CredentialPage(page)));
+                return Ok(page);
             }
             Ok(_) | Err(a206_protocol::Error::TooLarge) => {
                 if page.entries.len() <= 1 {
-                    return Err(BrokerError::Vault(VaultFailure::MetadataTooLarge));
+                    if page.origins.is_empty() {
+                        return Err(BrokerError::Vault(VaultFailure::MetadataTooLarge));
+                    }
+                    page.origins.clear();
+                    continue;
                 }
                 page.entries.pop();
+                page.origins.pop();
                 page.next = page.entries.last().map(|(name, _)| name.clone());
             }
             Err(a206_protocol::Error::Encode(error)) => {
@@ -196,4 +229,78 @@ pub(super) fn put(
         .put_credential(&name, &meta, (&value).into())
         .map_err(vault_error)?;
     ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_vault_channel::CredentialOrigin;
+
+    fn page(
+        entries: Vec<(String, CredentialMeta)>,
+        origins: Vec<CredentialOrigin>,
+    ) -> CredentialPage {
+        CredentialPage {
+            version: CREDENTIALS_SCHEMA_VERSION,
+            next: None,
+            total: entries.len(),
+            legacy_count: 0,
+            entries,
+            origins,
+        }
+    }
+
+    fn meta(label: String) -> CredentialMeta {
+        CredentialMeta {
+            label,
+            kind: a206_vault_channel::CredentialKind::ApiKey,
+            policy: a206_vault_channel::AccessPolicy::WithApproval,
+            description: None,
+            disabled: false,
+            destinations: vec![],
+        }
+    }
+
+    fn size(page: &CredentialPage) -> usize {
+        a206_protocol::encode(page).unwrap().len()
+    }
+
+    #[test]
+    fn origins_never_make_a_readable_credential_unreachable() {
+        let owned = || CredentialOrigin {
+            owner: Some("keeper".into()),
+            stored_by: Some("boss".into()),
+        };
+        // One entry that fills the page to within a byte without origins.
+        let name = uuid::Uuid::new_v4().to_string();
+        let mut label = "x".repeat(40_000);
+        let bare = size(&page(vec![(name.clone(), meta(label.clone()))], vec![]));
+        label.push_str(&"x".repeat(MAX_CREDENTIAL_PAGE_BYTES - 1 - bare));
+        let entry = (name, meta(label));
+        assert_eq!(
+            size(&page(vec![entry.clone()], vec![])),
+            MAX_CREDENTIAL_PAGE_BYTES - 1
+        );
+        let sent = fitted(page(vec![entry.clone()], vec![owned()])).unwrap();
+        assert_eq!(sent.entries, vec![entry.clone()]);
+        assert!(sent.origins.is_empty());
+        // Behind a small entry, the large one moves to the next page with
+        // its origin, and the small one keeps its own.
+        let small = ("a".to_owned(), meta("small".into()));
+        let sent = fitted(page(
+            vec![small.clone(), entry.clone()],
+            vec![owned(), CredentialOrigin::default()],
+        ))
+        .unwrap();
+        assert_eq!(sent.entries, vec![small.clone()]);
+        assert_eq!(sent.origins, vec![owned()]);
+        assert_eq!(sent.next, Some(small.0));
+        // An entry too large even without origins is still refused.
+        let mut huge = entry;
+        huge.1.label.push_str("xx");
+        assert!(matches!(
+            fitted(page(vec![huge], vec![owned()])),
+            Err(BrokerError::Vault(VaultFailure::MetadataTooLarge))
+        ));
+    }
 }

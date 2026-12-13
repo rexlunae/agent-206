@@ -1,7 +1,8 @@
 //! User-only metadata and API-key entry, through the private broker session.
 use super::*;
 use a206_vault_channel::{
-    AccessPolicy, CREDENTIALS_SCHEMA_VERSION, CredentialKind, CredentialPage, MAX_CREDENTIAL_PAGE,
+    AccessPolicy, CREDENTIALS_SCHEMA_VERSION, CredentialKind, CredentialOrigin, CredentialPage,
+    MAX_CREDENTIAL_PAGE,
 };
 use zeroize::Zeroize;
 
@@ -132,6 +133,25 @@ fn valid_page(page: &CredentialPage) -> bool {
             .next
             .as_ref()
             .is_none_or(|next| page.entries.last().is_some_and(|(name, _)| name == next))
+        && (page.origins.is_empty() || page.origins.len() == page.entries.len())
+        && page.origins.iter().all(CredentialOrigin::valid)
+}
+/// Who owns a credential and which agent stored it, when an agent did
+/// either (AUTH-091, AUTH-100); `None` for the user's own entries.
+fn origin(origin: &CredentialOrigin) -> Option<String> {
+    let owner = origin
+        .owner
+        .as_ref()
+        .map(|agent| format!("Owned by agent {agent}"));
+    let stored = origin
+        .stored_by
+        .as_ref()
+        .map(|agent| format!("Stored by agent {agent} from a value it obtained"));
+    match (owner, stored) {
+        (Some(owner), Some(stored)) => Some(format!("{owner}. {stored}.")),
+        (Some(line), None) | (None, Some(line)) => Some(format!("{line}.")),
+        (None, None) => None,
+    }
 }
 fn policy(policy: &AccessPolicy) -> String {
     match policy {
@@ -199,13 +219,21 @@ pub(super) fn Credentials(
         .map(|page| {
             page.entries
                 .iter()
-                .map(|(name, meta)| TableRow {
+                .enumerate()
+                .map(|(at, (name, meta))| (name, meta, page.origins.get(at).and_then(origin)))
+                .map(|(name, meta, origin)| TableRow {
                     key: name.clone(),
                     selected: false,
                     cells: vec![
                         TableCell::rich(
                             name,
-                            rsx! { strong { "{meta.label}" } br {} code { "{name}" } },
+                            rsx! {
+                                strong { "{meta.label}" } br {} code { "{name}" }
+                                if let Some(origin) = origin {
+                                    br {}
+                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "{origin}" }
+                                }
+                            },
                         ),
                         TableCell::text(kind(meta.kind)),
                         TableCell::rich(name, rsx! { Text { tag: HtmlTag::Span, prewrap: true, break_anywhere: true, "{policy(&meta.policy)}" } }),
@@ -686,6 +714,7 @@ mod tests {
             next: None,
             total: 0,
             legacy_count: 0,
+            origins: vec![],
         };
         assert!(valid_page(&page));
         page.next = Some(uuid::Uuid::new_v4().to_string());
@@ -713,6 +742,34 @@ mod tests {
         assert!(!valid_page(&page));
         page.next = Some(last);
         assert!(valid_page(&page));
+        // Origins, when sent, are one per entry and name only agent IDs.
+        page.origins = vec![CredentialOrigin::default()];
+        assert!(!valid_page(&page));
+        page.origins.push(CredentialOrigin {
+            owner: Some("keeper".into()),
+            stored_by: None,
+        });
+        assert!(valid_page(&page));
+        page.origins[1].stored_by = Some("Not An Agent".into());
+        assert!(!valid_page(&page));
+    }
+    #[test]
+    fn origins_name_the_owning_and_storing_agents_only() {
+        assert_eq!(origin(&CredentialOrigin::default()), None);
+        let (owner, storer) = ("keeper".to_owned(), "boss".to_owned());
+        let owned = CredentialOrigin {
+            owner: Some(owner.clone()),
+            stored_by: None,
+        };
+        assert_eq!(origin(&owned).as_deref(), Some("Owned by agent keeper."));
+        let stored = CredentialOrigin {
+            owner: Some(owner),
+            stored_by: Some(storer),
+        };
+        assert_eq!(
+            origin(&stored).as_deref(),
+            Some("Owned by agent keeper. Stored by agent boss from a value it obtained.")
+        );
     }
     #[test]
     fn empty_scopes_are_shown_locked_and_always_keeps_other_restrictions() {
