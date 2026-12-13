@@ -42,10 +42,11 @@ pub async fn run(client: &Client, action: Option<PeerAction>) -> Result<()> {
             fingerprint: None,
         }) => {
             let (_, fingerprint) = a206_core::peers::peer_key(&key)?;
+            let _ = name;
             bail!(
                 "nothing was paired. The key's fingerprint is {fingerprint}. Confirm it with \
-                 the other gateway's owner, then run: agent206 peer pair {name} --key '…' \
-                 --fingerprint {fingerprint}"
+                 the other gateway's owner, then run the same command again, with the same \
+                 gateway and data-dir options, adding --fingerprint {fingerprint}"
             )
         }
         Some(PeerAction::Pair {
