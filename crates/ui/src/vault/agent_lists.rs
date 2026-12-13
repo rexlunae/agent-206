@@ -300,7 +300,7 @@ fn AgentListEditor(
         h4 { "Add agents" }
         match known {
             None => match failure {
-                Some(report) => rsx! { ErrorNotice { report, title: "Could not read the gateway's agents".to_string() } },
+                Some(report) => rsx! { crate::error::ErrorNotice { report, title: "Could not read the gateway's agents".to_string() } },
                 None => rsx! { Text { tone: TextTone::Muted, "Reading the gateway's agents…" } },
             },
             Some(_) if addable.is_empty() => rsx! { Text { tone: TextTone::Muted, "Every agent of the gateway is on this list." } },
