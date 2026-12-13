@@ -12,7 +12,7 @@ mod tickets;
 pub(crate) use tickets::tests::ticket as test_ticket;
 mod triggers;
 pub(crate) mod watchers;
-pub use tickets::{Stored as StoredTicket, TicketWrite, Wake};
+pub use tickets::{HandedOut, Stored as StoredTicket, TicketWrite, Wake};
 pub use triggers::{Fired, QueuedChange, TriggerWrite};
 
 /// Why durable gateway state could not be opened, read or written.

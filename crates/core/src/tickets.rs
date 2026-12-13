@@ -482,6 +482,58 @@ pub struct TicketEntry {
     pub event: TicketEvent,
 }
 
+impl TicketEntry {
+    /// The entry as a line of news or of a brief: who did what.
+    pub fn describe(&self) -> String {
+        let by = match &self.by {
+            Actor::User => "the user".to_owned(),
+            Actor::Agent(agent) => agent.clone(),
+            Actor::Gateway => "the gateway".to_owned(),
+        };
+        let what = match &self.event {
+            TicketEvent::Opened => "opened the ticket".to_owned(),
+            TicketEvent::Edited { fields } => format!("edited {fields:?}").to_lowercase(),
+            TicketEvent::Status {
+                to,
+                reason,
+                waiting,
+                ..
+            } => {
+                let mut text = format!("moved it to {}", to.label());
+                match waiting {
+                    Some(WaitingOn::User) => text.push_str(", waiting on the user"),
+                    Some(WaitingOn::Tickets(ids)) => {
+                        text.push_str(&format!(", waiting on {} tickets", ids.len()));
+                    }
+                    Some(WaitingOn::Outside(what)) => {
+                        text.push_str(&format!(", waiting on: {what}"));
+                    }
+                    None => {}
+                }
+                if let Some(reason) = reason {
+                    text.push_str(&format!(" ({reason})"));
+                }
+                text
+            }
+            TicketEvent::Held { to, how, note } => {
+                let mut text = format!("{} it to {to}", how.label());
+                if let Some(note) = note {
+                    text.push_str(&format!(": {note}"));
+                }
+                text
+            }
+            TicketEvent::Owner { to, .. } => format!("made {to} its owner"),
+            TicketEvent::Comment(text) => format!("commented: {text}"),
+            TicketEvent::CriterionAdded { id, text } => format!("added criterion {id}: {text}"),
+            TicketEvent::CriterionRemoved { id, text } => format!("removed criterion {id}: {text}"),
+            TicketEvent::Checked { id, evidence } => {
+                format!("checked criterion {id} with evidence: {evidence}")
+            }
+        };
+        format!("{by} {what}")
+    }
+}
+
 /// Which tickets of a project to list. Empty sets match everything.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

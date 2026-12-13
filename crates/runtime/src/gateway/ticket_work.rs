@@ -326,6 +326,7 @@ impl Gateway {
                 new: false,
                 closure: None,
                 asked_from: None,
+                handed_out: None,
                 failure: false,
             }],
             &[],
@@ -421,6 +422,7 @@ impl Gateway {
                 new: false,
                 closure: None,
                 asked_from: None,
+                handed_out: None,
                 failure: false,
             },
             sent,
@@ -1123,6 +1125,7 @@ fn write_as(
         new: false,
         closure: None,
         asked_from: None,
+        handed_out: None,
         failure,
     }])?;
     Ok(())
@@ -1587,52 +1590,7 @@ fn recent_history(store: &Store, ticket: Id, pending: &[TicketEntry]) -> Result<
 }
 
 pub(super) fn describe(entry: &TicketEntry) -> String {
-    let by = match &entry.by {
-        Actor::User => "the user".to_owned(),
-        Actor::Agent(agent) => agent.clone(),
-        Actor::Gateway => "the gateway".to_owned(),
-    };
-    let what = match &entry.event {
-        TicketEvent::Opened => "opened the ticket".to_owned(),
-        TicketEvent::Edited { fields } => format!("edited {fields:?}").to_lowercase(),
-        TicketEvent::Status {
-            to,
-            reason,
-            waiting,
-            ..
-        } => {
-            let mut text = format!("moved it to {}", to.label());
-            match waiting {
-                Some(WaitingOn::User) => text.push_str(", waiting on the user"),
-                Some(WaitingOn::Tickets(ids)) => {
-                    text.push_str(&format!(", waiting on {} tickets", ids.len()));
-                }
-                Some(WaitingOn::Outside(what)) => {
-                    text.push_str(&format!(", waiting on: {what}"));
-                }
-                None => {}
-            }
-            if let Some(reason) = reason {
-                text.push_str(&format!(" ({reason})"));
-            }
-            text
-        }
-        TicketEvent::Held { to, how, note } => {
-            let mut text = format!("{} it to {to}", how.label());
-            if let Some(note) = note {
-                text.push_str(&format!(": {note}"));
-            }
-            text
-        }
-        TicketEvent::Owner { to, .. } => format!("made {to} its owner"),
-        TicketEvent::Comment(text) => format!("commented: {text}"),
-        TicketEvent::CriterionAdded { id, text } => format!("added criterion {id}: {text}"),
-        TicketEvent::CriterionRemoved { id, text } => format!("removed criterion {id}: {text}"),
-        TicketEvent::Checked { id, evidence } => {
-            format!("checked criterion {id} with evidence: {evidence}")
-        }
-    };
-    format!("{by} {what}")
+    entry.describe()
 }
 
 #[cfg(test)]
