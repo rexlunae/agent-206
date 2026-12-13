@@ -1046,24 +1046,55 @@ mod native {
         }
     }
     /// `joshua add --remote HOST` names the host of the engine, not a
-    /// gateway, but clap fills the global `--remote` with it too, as both
-    /// share an id (a second argument with the same long name is refused by
-    /// clap). Without this, the gateway would be looked for on the engine's
-    /// host. A global `--remote` cannot be combined with `joshua add --remote`.
-    fn engine_host_is_not_a_gateway(args: &mut Args) {
-        if let Some(Action::Joshua {
-            command: JoshuaAction::Add {
-                remote: Some(host), ..
-            },
-        }) = &args.command
-            && args.remote.as_ref() == Some(host)
-        {
-            args.remote = None;
+    /// gateway. Both arguments share clap's id `remote` (clap refuses two
+    /// arguments with one long name in a command), so clap copies either
+    /// value into both fields. Where it was written tells them apart: before
+    /// the subcommand it names the gateway, after it the engine's host.
+    fn engine_host_is_not_a_gateway(
+        args: &mut Args,
+        argv: &[std::ffi::OsString],
+    ) -> anyhow::Result<()> {
+        let Some(Action::Joshua {
+            command: JoshuaAction::Add { remote: engine, .. },
+        }) = &mut args.command
+        else {
+            return Ok(());
+        };
+        let (mut gateway, mut host, mut in_subcommand) = (false, false, false);
+        let mut words = argv.iter().skip(1).map(|word| word.to_string_lossy());
+        while let Some(word) = words.next() {
+            if word == "--" {
+                break;
+            }
+            if word == "--remote" || word.starts_with("--remote=") {
+                if in_subcommand {
+                    host = true;
+                } else {
+                    gateway = true;
+                }
+            }
+            if !in_subcommand {
+                if ["--remote", "--gateway", "--data-dir"].contains(&word.as_ref()) {
+                    words.next();
+                } else if !word.starts_with('-') {
+                    in_subcommand = true;
+                }
+            }
         }
+        match (gateway, host) {
+            (true, true) => anyhow::bail!(
+                "`--remote` before `joshua` names a gateway and after `joshua add` the engine's host; clap keeps only one, so name the gateway with --gateway NAME"
+            ),
+            (true, false) => *engine = None,
+            (false, true) => args.remote = None,
+            (false, false) => {}
+        }
+        Ok(())
     }
     pub fn run() -> anyhow::Result<()> {
-        let mut args = Args::parse();
-        engine_host_is_not_a_gateway(&mut args);
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let mut args = Args::parse_from(&argv);
+        engine_host_is_not_a_gateway(&mut args, &argv)?;
         let root = args.data_dir.map(Ok).unwrap_or_else(default_root)?;
         // Checked here rather than by clap: `joshua add --remote` shares the
         // global flag's id, so clap cannot tell the two apart.
@@ -2314,32 +2345,66 @@ mod native {
         fn joshuas_engine_host_is_not_taken_for_a_gateway() {
             use super::{Action, Args, JoshuaAction, engine_host_is_not_a_gateway};
             use clap::Parser;
-            let mut add = Args::try_parse_from([
-                "agent206",
+            let parse = |words: &[&str]| {
+                let argv: Vec<std::ffi::OsString> = std::iter::once("agent206")
+                    .chain(words.iter().copied())
+                    .map(Into::into)
+                    .collect();
+                let mut args = Args::try_parse_from(&argv).unwrap();
+                engine_host_is_not_a_gateway(&mut args, &argv).map(|()| args)
+            };
+            let engine = |args: &Args| match &args.command {
+                Some(Action::Joshua {
+                    command: JoshuaAction::Add { remote, .. },
+                }) => remote.clone(),
+                _ => panic!("not joshua add"),
+            };
+            // The engine's host only, beside a named gateway.
+            let add = parse(&[
                 "--gateway",
                 "lab",
                 "joshua",
                 "add",
-                "GPU Box",
+                "GPU",
                 "--remote",
-                "ssh://me@gpu.example",
+                "ssh://me@gpu",
             ])
             .unwrap();
-            engine_host_is_not_a_gateway(&mut add);
             assert_eq!(add.gateway.as_deref(), Some("lab"));
             assert_eq!(add.remote, None);
-            assert!(matches!(
-                add.command,
-                Some(Action::Joshua {
-                    command: JoshuaAction::Add { remote: Some(ref host), .. }
-                }) if host == "ssh://me@gpu.example"
-            ));
-            // Any other command keeps its gateway endpoint.
-            let mut status =
-                Args::try_parse_from(["agent206", "--remote", "ssh://me@gw.example", "status"])
-                    .unwrap();
-            engine_host_is_not_a_gateway(&mut status);
-            assert_eq!(status.remote.as_deref(), Some("ssh://me@gw.example"));
+            assert_eq!(engine(&add).as_deref(), Some("ssh://me@gpu"));
+            // A gateway only: the engine runs on that gateway's own computer.
+            for words in [
+                &["--remote", "ssh://me@gw", "joshua", "add", "GPU"][..],
+                &[
+                    "--remote=ssh://me@gw",
+                    "--data-dir",
+                    "/p",
+                    "joshua",
+                    "add",
+                    "GPU",
+                ][..],
+            ] {
+                let add = parse(words).unwrap();
+                assert_eq!(add.remote.as_deref(), Some("ssh://me@gw"), "{words:?}");
+                assert_eq!(engine(&add), None, "{words:?}");
+            }
+            // Both: clap kept only one, so neither can be trusted.
+            assert!(
+                parse(&[
+                    "--remote",
+                    "ssh://me@gw",
+                    "joshua",
+                    "add",
+                    "GPU",
+                    "--remote",
+                    "ssh://me@gpu",
+                ])
+                .is_err()
+            );
+            // Any other command keeps its gateway endpoint wherever written.
+            let status = parse(&["status", "--remote", "ssh://me@gw"]).unwrap();
+            assert_eq!(status.remote.as_deref(), Some("ssh://me@gw"));
         }
         #[test]
         fn gateway_setup_takes_a_name_and_gateway_is_global() {
