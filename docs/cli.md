@@ -10,8 +10,17 @@ Current headless build: `cargo build -p agent206 --no-default-features`.
 Use `--data-dir` for an isolated profile. Before a client command connects, choose
 the profile's gateway once with `gateway setup --local` or `gateway setup --ssh
 ssh://user@host[:port]` (an unknown host prints its key fingerprints; rerun with
-`--trust SHA256:...` after verifying one out of band). `--remote ssh://user@host`
-overrides the saved choice for one invocation. Unconfigured client commands fail
+`--trust SHA256:...` after verifying one out of band). That first gateway is the
+profile's default; `gateway setup --name NAME ...` saves another beside it, and
+`gateway list`, `gateway default NAME` and `gateway forget NAME` show the list,
+move the default and remove one that is not the default. `--gateway NAME` points
+one command at a named gateway and `--remote ssh://user@host` at an unsaved
+endpoint; the two cannot be combined. The desktop, terminal and web clients
+still reach one gateway, the default or `--remote`, and refuse `--gateway`
+until they connect to several at once, and `vault` commands act on this
+computer's vault only. Setting up the default gateway again replaces a damaged
+`connection.toml`, keeping each old file as a new `connection.toml.damaged-N`.
+Unconfigured client commands fail
 without launching a gateway. With no subcommand, the app launches the desktop; `tui`
 (alias `ui`) explicitly launches the shared terminal UI when built with that feature.
 

@@ -591,9 +591,13 @@ async fn broker(root: &Path) -> BrokerFacts {
 }
 
 /// Collect facts for `root` without starting or changing anything.
-/// `remote` overrides the saved gateway as `--remote` does.
-pub async fn gather(root: &Path, remote: Option<String>, now: u64) -> Facts {
-    let target = crate::connection::resolve(root, remote)
+/// `selection` overrides the saved default as `--remote` or `--gateway` do.
+pub async fn gather(
+    root: &Path,
+    selection: impl Into<crate::connection::Selection>,
+    now: u64,
+) -> Facts {
+    let target = crate::connection::resolve(root, selection)
         .map_err(|error| crate::error::handle("doctor", &error));
     gather_for(root, target, now).await
 }

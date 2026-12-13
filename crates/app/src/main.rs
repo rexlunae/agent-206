@@ -50,8 +50,13 @@ mod native {
     struct Args {
         #[arg(long, global = true)]
         data_dir: Option<PathBuf>,
+        /// Reach the gateway at this SSH endpoint for this one command.
         #[arg(long, global = true)]
         remote: Option<String>,
+        /// Use the profile's gateway with this name (see `gateway list`)
+        /// instead of its default gateway.
+        #[arg(long, global = true)]
+        gateway: Option<String>,
         #[command(subcommand)]
         command: Option<Action>,
     }
@@ -444,6 +449,20 @@ mod native {
             /// Trust this SSH host key fingerprint after verifying it out of band.
             #[arg(long, requires = "ssh")]
             trust: Vec<String>,
+            /// Save it under this name beside the profile's other gateways.
+            /// Without a name, it replaces the default gateway.
+            #[arg(long)]
+            name: Option<String>,
+        },
+        /// List the gateways this profile knows, the default first.
+        List,
+        /// Make the named gateway the profile's default.
+        Default {
+            name: String,
+        },
+        /// Remove a gateway that is not the default from this profile.
+        Forget {
+            name: String,
         },
         Status,
         Start,
@@ -937,8 +956,9 @@ mod native {
         local: bool,
         ssh: Option<String>,
         trust: &[String],
+        name: Option<&str>,
     ) -> anyhow::Result<()> {
-        use a206_core::{GatewayConnection, GatewayProbe, GatewayTarget};
+        use a206_core::{GatewayProbe, GatewayTarget};
         use a206_runtime::connection;
         let target = match ssh {
             Some(endpoint) if !local => {
@@ -963,20 +983,132 @@ mod native {
             }
             _ => GatewayTarget::Local,
         };
-        connection::save(root, &GatewayConnection { target })?;
-        println!("Gateway configured");
+        connection::save_target(root, name, target)?;
+        match name {
+            Some(name) => println!("Gateway {name} configured"),
+            None => println!("Gateway configured"),
+        }
+        Ok(())
+    }
+    /// The desktop, terminal and web clients still reach one gateway for
+    /// their whole run, by `--remote` or the default; a named gateway other
+    /// than the default waits for them to hold several at once (GW-020).
+    fn one_gateway(
+        remote: Option<String>,
+        gateway: Option<String>,
+    ) -> anyhow::Result<Option<String>> {
+        anyhow::ensure!(
+            gateway.is_none(),
+            "this client uses the profile's default gateway; make it the default with `agent206 gateway default NAME`, or pass --remote"
+        );
+        Ok(remote)
+    }
+    /// `gateway setup`, `list`, `default` and `forget`: the profile's list of
+    /// named gateways (GW-020).
+    async fn profile_gateways(
+        root: &std::path::Path,
+        command: &GatewayAction,
+    ) -> anyhow::Result<()> {
+        use a206_runtime::connection;
+        match command {
+            GatewayAction::Setup {
+                local,
+                ssh,
+                trust,
+                name,
+            } => setup(root, *local, ssh.clone(), trust, name.as_deref()).await,
+            GatewayAction::List => {
+                let Some(profile) = connection::load(root)? else {
+                    println!("No gateway is set up; run `agent206 gateway setup`.");
+                    return Ok(());
+                };
+                for (index, (name, target)) in profile.all().enumerate() {
+                    let place = match target {
+                        a206_core::GatewayTarget::Local => "on this computer".to_owned(),
+                        a206_core::GatewayTarget::Ssh { endpoint } => endpoint.clone(),
+                    };
+                    let default = if index == 0 { "  (default)" } else { "" };
+                    println!("{name}  {place}{default}");
+                }
+                Ok(())
+            }
+            GatewayAction::Default { name } => {
+                connection::make_default(root, name)?;
+                println!("{name} is now the default gateway");
+                Ok(())
+            }
+            GatewayAction::Forget { name } => {
+                connection::forget(root, name)?;
+                println!("Removed gateway {name}");
+                Ok(())
+            }
+            _ => anyhow::bail!("not a profile command"),
+        }
+    }
+    /// `joshua add --remote HOST` names the host of the engine, not a
+    /// gateway. Both arguments share clap's id `remote` (clap refuses two
+    /// arguments with one long name in a command), so clap copies either
+    /// value into both fields. Where it was written tells them apart: before
+    /// the subcommand it names the gateway, after it the engine's host.
+    fn engine_host_is_not_a_gateway(
+        args: &mut Args,
+        argv: &[std::ffi::OsString],
+    ) -> anyhow::Result<()> {
+        let Some(Action::Joshua {
+            command: JoshuaAction::Add { remote: engine, .. },
+        }) = &mut args.command
+        else {
+            return Ok(());
+        };
+        let (mut gateway, mut host, mut in_subcommand) = (false, false, false);
+        let mut words = argv.iter().skip(1).map(|word| word.to_string_lossy());
+        while let Some(word) = words.next() {
+            if word == "--" {
+                break;
+            }
+            if word == "--remote" || word.starts_with("--remote=") {
+                if in_subcommand {
+                    host = true;
+                } else {
+                    gateway = true;
+                }
+            }
+            if !in_subcommand {
+                if ["--remote", "--gateway", "--data-dir"].contains(&word.as_ref()) {
+                    words.next();
+                } else if !word.starts_with('-') {
+                    in_subcommand = true;
+                }
+            }
+        }
+        match (gateway, host) {
+            (true, true) => anyhow::bail!(
+                "`--remote` before `joshua` names a gateway and after `joshua add` the engine's host; clap keeps only one, so name the gateway with --gateway NAME"
+            ),
+            (true, false) => *engine = None,
+            (false, true) => args.remote = None,
+            (false, false) => {}
+        }
         Ok(())
     }
     pub fn run() -> anyhow::Result<()> {
-        let args = Args::parse();
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let mut args = Args::parse_from(&argv);
+        engine_host_is_not_a_gateway(&mut args, &argv)?;
         let root = args.data_dir.map(Ok).unwrap_or_else(default_root)?;
+        // Checked here rather than by clap: `joshua add --remote` shares the
+        // global flag's id, so clap cannot tell the two apart.
+        anyhow::ensure!(
+            args.gateway.is_none() || args.remote.is_none(),
+            "choose one gateway: --gateway NAME or --remote ENDPOINT"
+        );
         let action = args.command.unwrap_or(Action::Desktop);
         init_tracing(&root, matches!(action, Action::Tui))?;
         match action {
             Action::Desktop => {
                 #[cfg(feature = "desktop")]
                 {
-                    a206_ui::configure(root, args.remote);
+                    a206_ui::configure(root, one_gateway(args.remote, args.gateway)?);
                     dioxus::LaunchBuilder::desktop()
                         .with_cfg(a206_ui::desktop_config())
                         .launch(a206_ui::App);
@@ -990,7 +1122,7 @@ mod native {
             Action::Tui => {
                 #[cfg(feature = "tui")]
                 {
-                    a206_ui::configure(root, args.remote);
+                    a206_ui::configure(root, one_gateway(args.remote, args.gateway)?);
                     a206_ui::configure_terminal();
                     dioxus_tui::launch(a206_ui::App)
                 }
@@ -1006,7 +1138,14 @@ mod native {
                 Ok(())
             }
             #[cfg(unix)]
-            Action::Vault { command } => crate::vault_cli::run(&root, command),
+            Action::Vault { command } => {
+                // The vault CLI speaks to this computer's vault broker only.
+                anyhow::ensure!(
+                    args.gateway.is_none() && args.remote.is_none(),
+                    "vault commands act on this computer's vault; run them on the gateway's host instead of passing --gateway or --remote"
+                );
+                crate::vault_cli::run(&root, command)
+            }
             Action::ExtensionWorker => {
                 a206_extensions::worker::serve(std::io::stdin(), std::io::stdout())?;
                 Ok(())
@@ -1019,22 +1158,33 @@ mod native {
                 {
                     return print_acp_presets();
                 }
+                let selection = a206_runtime::connection::Selection {
+                    remote: args.remote.clone(),
+                    gateway: args.gateway.clone(),
+                };
                 let remote = || -> anyhow::Result<Option<String>> {
-                    let target = a206_runtime::connection::require(&root, args.remote.clone())?;
+                    let target = a206_runtime::connection::require(&root, selection.clone())?;
                     Ok(target.remote().map(str::to_owned))
                 };
                 if let Action::Gateway {
-                    command: Some(GatewayAction::Setup { local, ssh, trust }),
+                    command: Some(command @ (GatewayAction::Setup { .. }
+                        | GatewayAction::List
+                        | GatewayAction::Default { .. }
+                        | GatewayAction::Forget { .. })),
                     ..
                 } = &action
                 {
-                    return setup(&root, *local, ssh.clone(), trust).await;
+                    anyhow::ensure!(
+                        args.gateway.is_none() && args.remote.is_none(),
+                        "gateway setup, list, default and forget change or read the profile itself; name a gateway with --name or as their argument, not --gateway or --remote"
+                    );
+                    return profile_gateways(&root, command).await;
                 }
                 if let Action::Doctor { toml, repair, yes } = action {
                     if repair {
-                        return crate::doctor_cli::repair(&root, args.remote.clone(), yes).await;
+                        return crate::doctor_cli::repair(&root, selection, yes).await;
                     }
-                    return crate::doctor_cli::run(&root, args.remote.clone(), toml).await;
+                    return crate::doctor_cli::run(&root, selection, toml).await;
                 }
                 #[cfg(unix)]
                 if let Action::Setup {
@@ -1044,8 +1194,12 @@ mod native {
                     skip_totp,
                 } = action
                 {
+                    anyhow::ensure!(
+                        args.gateway.is_none(),
+                        "setup prepares the default gateway; use `gateway setup --name` for another"
+                    );
                     if local || ssh.is_some() {
-                        setup(&root, local, ssh, &trust).await?;
+                        setup(&root, local, ssh, &trust, None).await?;
                     }
                     crate::setup_cli::secure(&root, skip_totp).await?;
                     crate::setup_cli::provider(&root).await?;
@@ -1058,7 +1212,7 @@ mod native {
                 }
                 #[cfg(unix)]
                 if let Action::Import { source } = action {
-                    return crate::setup_cli::import(&root, args.remote.clone(), source).await;
+                    return crate::setup_cli::import(&root, selection, source).await;
                 }
                 if matches!(action, Action::Status | Action::StopGateway) {
                     use a206_core::{GatewayAction as Control, GatewayPhase};
@@ -1155,7 +1309,12 @@ mod native {
                         );
                         // Status/reconnect/stop must not launch a missing gateway.
                         let (control_action, wait_for_drain) = match action {
-                            GatewayAction::Setup { .. } => anyhow::bail!("setup was not handled"),
+                            GatewayAction::Setup { .. }
+                            | GatewayAction::List
+                            | GatewayAction::Default { .. }
+                            | GatewayAction::Forget { .. } => {
+                                anyhow::bail!("profile commands were not handled")
+                            }
                             GatewayAction::Status => (Control::Status, false),
                             GatewayAction::Start => (Control::Start, false),
                             GatewayAction::Stop => (Control::Stop, false),
@@ -1225,7 +1384,7 @@ mod native {
                     // The bridge offers first-time setup to the browser itself.
                     return Ok(a206_runtime::web::serve(
                         root.clone(),
-                        args.remote.clone(),
+                        one_gateway(args.remote.clone(), args.gateway.clone())?,
                         static_dir,
                         exposure,
                     )
@@ -2180,6 +2339,91 @@ mod native {
                         command: JoshuaHubAction::Search { limit: 5, .. }
                     }
                 })
+            ));
+        }
+        #[test]
+        fn joshuas_engine_host_is_not_taken_for_a_gateway() {
+            use super::{Action, Args, JoshuaAction, engine_host_is_not_a_gateway};
+            use clap::Parser;
+            let parse = |words: &[&str]| {
+                let argv: Vec<std::ffi::OsString> = std::iter::once("agent206")
+                    .chain(words.iter().copied())
+                    .map(Into::into)
+                    .collect();
+                let mut args = Args::try_parse_from(&argv).unwrap();
+                engine_host_is_not_a_gateway(&mut args, &argv).map(|()| args)
+            };
+            let engine = |args: &Args| match &args.command {
+                Some(Action::Joshua {
+                    command: JoshuaAction::Add { remote, .. },
+                }) => remote.clone(),
+                _ => panic!("not joshua add"),
+            };
+            // The engine's host only, beside a named gateway.
+            let add = parse(&[
+                "--gateway",
+                "lab",
+                "joshua",
+                "add",
+                "GPU",
+                "--remote",
+                "ssh://me@gpu",
+            ])
+            .unwrap();
+            assert_eq!(add.gateway.as_deref(), Some("lab"));
+            assert_eq!(add.remote, None);
+            assert_eq!(engine(&add).as_deref(), Some("ssh://me@gpu"));
+            // A gateway only: the engine runs on that gateway's own computer.
+            for words in [
+                &["--remote", "ssh://me@gw", "joshua", "add", "GPU"][..],
+                &[
+                    "--remote=ssh://me@gw",
+                    "--data-dir",
+                    "/p",
+                    "joshua",
+                    "add",
+                    "GPU",
+                ][..],
+            ] {
+                let add = parse(words).unwrap();
+                assert_eq!(add.remote.as_deref(), Some("ssh://me@gw"), "{words:?}");
+                assert_eq!(engine(&add), None, "{words:?}");
+            }
+            // Both: clap kept only one, so neither can be trusted.
+            assert!(
+                parse(&[
+                    "--remote",
+                    "ssh://me@gw",
+                    "joshua",
+                    "add",
+                    "GPU",
+                    "--remote",
+                    "ssh://me@gpu",
+                ])
+                .is_err()
+            );
+            // Any other command keeps its gateway endpoint wherever written.
+            let status = parse(&["status", "--remote", "ssh://me@gw"]).unwrap();
+            assert_eq!(status.remote.as_deref(), Some("ssh://me@gw"));
+        }
+        #[test]
+        fn gateway_setup_takes_a_name_and_gateway_is_global() {
+            use super::{Action, Args, GatewayAction};
+            use clap::Parser;
+            let status =
+                Args::try_parse_from(["agent206", "gateway", "status", "--gateway", "lab"])
+                    .unwrap();
+            assert_eq!(status.gateway.as_deref(), Some("lab"));
+            assert_eq!(status.remote, None);
+            let setup =
+                Args::try_parse_from(["agent206", "gateway", "setup", "--local", "--name", "home"])
+                    .unwrap();
+            assert!(matches!(
+                setup.command,
+                Some(Action::Gateway {
+                    command: Some(GatewayAction::Setup { name: Some(name), local: true, .. }),
+                    ..
+                }) if name == "home"
             ));
         }
         #[test]

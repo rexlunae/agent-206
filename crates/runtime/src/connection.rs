@@ -5,7 +5,7 @@
 //! Failures are typed [`ConnectionError`]s, recorded with `tracing` where they
 //! occur, so clients can both branch on them (an untrusted host key opens the
 //! fingerprint review) and display them without parsing strings.
-use a206_core::{GatewayConnection, GatewayProbe, GatewayTarget, HostKey};
+use a206_core::{GatewayConnection, GatewayProbe, GatewayTarget, HostKey, valid_gateway_name};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::{
@@ -86,6 +86,18 @@ pub enum ConnectionError {
     HostKeyMismatch,
     #[error("{host} no longer offers the key you verified; check its fingerprints again")]
     FingerprintNotOffered { host: String },
+    #[error("no gateway is named {name:?}; this profile has {}", known.join(", "))]
+    UnknownGateway { name: String, known: Vec<String> },
+    #[error("{name:?} cannot name a gateway: use 1–64 lower-case letters, digits, `-` or `_`")]
+    InvalidGatewayName { name: String },
+    #[error(
+        "this profile already has a local gateway, {existing}; a profile runs one local gateway"
+    )]
+    SecondLocalGateway { existing: String },
+    #[error("{name} is the default gateway; make another the default before removing it")]
+    RemovingDefault { name: String },
+    #[error("two gateways are named {name:?} in {}", path.display())]
+    DuplicateGateway { path: PathBuf, name: String },
     /// A client could not run setup work off its UI thread.
     #[error("gateway setup work stopped before finishing")]
     SetupWorker {
@@ -98,6 +110,9 @@ impl crate::error::Classified for ConnectionError {
         use a206_core::ErrorKind as K;
         Some(match self {
             Self::NotConfigured | Self::NotInstalled { .. } => K::Unavailable,
+            Self::UnknownGateway { .. } => K::NotFound,
+            Self::InvalidGatewayName { .. } | Self::DuplicateGateway { .. } => K::InvalidRequest,
+            Self::SecondLocalGateway { .. } | Self::RemovingDefault { .. } => K::Conflict,
             Self::InvalidEndpoint { .. } | Self::InvalidSetup { .. } => K::InvalidRequest,
             Self::UnknownHost { .. }
             | Self::HostKeyChanged { .. }
@@ -165,11 +180,38 @@ pub fn load(root: &Path) -> Result<Option<GatewayConnection>> {
             source,
         })
     })?;
-    validate(&connection.target)?;
+    checked(&connection, &path)?;
     Ok(Some(connection))
 }
+/// Every gateway of a profile valid, each name once, at most one local.
+fn checked(connection: &GatewayConnection, path: &Path) -> Result<()> {
+    let mut local: Option<&str> = None;
+    for (name, target) in connection.all() {
+        if !valid_gateway_name(name) {
+            return Err(traced(ConnectionError::InvalidGatewayName {
+                name: name.to_owned(),
+            }));
+        }
+        validate(target)?;
+        if *target == GatewayTarget::Local {
+            if let Some(existing) = local {
+                return Err(traced(ConnectionError::SecondLocalGateway {
+                    existing: existing.to_owned(),
+                }));
+            }
+            local = Some(name);
+        }
+    }
+    if connection.gateways.contains_key(connection.default_name()) {
+        return Err(traced(ConnectionError::DuplicateGateway {
+            path: path.to_owned(),
+            name: connection.default_name().to_owned(),
+        }));
+    }
+    Ok(())
+}
 pub fn save(root: &Path, connection: &GatewayConnection) -> Result<()> {
-    validate(&connection.target)?;
+    checked(connection, &root.join(FILE))?;
     let path = root.join(FILE);
     let text = toml::to_string_pretty(connection).map_err(|source| {
         traced(ConnectionError::EncodeSetup {
@@ -200,18 +242,179 @@ fn endpoint_of(endpoint: &str) -> Result<crate::transport::SshEndpoint> {
         })
     })
 }
-/// An explicit `--remote` wins; otherwise the saved setup. `None` means setup is required.
-pub fn resolve(root: &Path, remote: Option<String>) -> Result<Option<GatewayTarget>> {
-    if let Some(endpoint) = remote {
+/// Which gateway a client command reaches (GW-021, GW-025): an SSH endpoint
+/// named for this one command (`--remote`), a gateway of the profile by its
+/// name (`--gateway`), or else the profile's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub remote: Option<String>,
+    pub gateway: Option<String>,
+}
+impl From<Option<String>> for Selection {
+    fn from(remote: Option<String>) -> Self {
+        Self {
+            remote,
+            gateway: None,
+        }
+    }
+}
+/// An explicit `--remote` wins, then a gateway named with `--gateway`;
+/// otherwise the profile's default. `None` means setup is required.
+pub fn resolve(root: &Path, selection: impl Into<Selection>) -> Result<Option<GatewayTarget>> {
+    let selection = selection.into();
+    if let Some(endpoint) = selection.remote {
         let target = GatewayTarget::Ssh { endpoint };
         validate(&target)?;
         return Ok(Some(target));
     }
-    Ok(load(root)?.map(|connection| connection.target))
+    let Some(connection) = load(root)? else {
+        return match selection.gateway {
+            // A name with no profile names nothing.
+            Some(name) => Err(traced(ConnectionError::UnknownGateway {
+                name,
+                known: vec![],
+            })),
+            None => Ok(None),
+        };
+    };
+    match selection.gateway {
+        None => Ok(Some(connection.target)),
+        Some(name) => match connection.named(&name) {
+            Some(target) => Ok(Some(target.clone())),
+            None => Err(traced(ConnectionError::UnknownGateway {
+                name,
+                known: connection.all().map(|(name, _)| name.to_owned()).collect(),
+            })),
+        },
+    }
 }
 /// Like [`resolve`], but a missing setup is [`ConnectionError::NotConfigured`].
-pub fn require(root: &Path, remote: Option<String>) -> Result<GatewayTarget> {
-    resolve(root, remote)?.ok_or_else(|| traced(ConnectionError::NotConfigured))
+pub fn require(root: &Path, selection: impl Into<Selection>) -> Result<GatewayTarget> {
+    resolve(root, selection)?.ok_or_else(|| traced(ConnectionError::NotConfigured))
+}
+/// Save `target` as the gateway called `name`, or as the default gateway
+/// when `name` is `None` or the default's name, keeping the profile's
+/// other gateways. The first gateway saved is the default, by `name`.
+pub fn save_target(root: &Path, name: Option<&str>, target: GatewayTarget) -> Result<()> {
+    if let Some(name) = name
+        && !valid_gateway_name(name)
+    {
+        return Err(traced(ConnectionError::InvalidGatewayName {
+            name: name.to_owned(),
+        }));
+    }
+    let fresh = |target| {
+        let mut connection = GatewayConnection::new(target);
+        connection.name = name.map(str::to_owned);
+        connection
+    };
+    let loaded = match load(root) {
+        Ok(loaded) => loaded,
+        // Setting up the default gateway again is how a damaged profile is
+        // repaired, as it was before profiles named several. The damaged
+        // file is copied beside the new one, under a name no earlier copy
+        // holds, rather than lost. A file that could not be read at all is
+        // not damaged, and stays.
+        Err(error) if name.is_none() && damaged(&error) => {
+            let kept = keep_damaged(root)?;
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                kept = %kept.display(),
+                "replaced a damaged gateway profile"
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    let connection = match loaded {
+        None => fresh(target),
+        Some(mut connection) => {
+            match name {
+                Some(name) if name != connection.default_name() => {
+                    connection.gateways.insert(name.to_owned(), target);
+                }
+                _ => connection.target = target,
+            }
+            connection
+        }
+    };
+    save(root, &connection)
+}
+/// [`save_target`] keeps each damaged profile it replaces as
+/// `connection.toml.damaged-N`, the first N no earlier copy holds.
+pub const DAMAGED: &str = "connection.toml.damaged";
+const MAX_DAMAGED: u32 = 1000;
+/// Copy the profile file to a new `DAMAGED-N`, never over an earlier copy.
+fn keep_damaged(root: &Path) -> Result<PathBuf> {
+    let path = root.join(FILE);
+    let bytes = std::fs::read(&path).map_err(io(&path))?;
+    // NamedTempFile is created owner-only (0600), like the profile.
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(io(root))?;
+    file.write_all(&bytes).map_err(io(&path))?;
+    file.as_file().sync_all().map_err(io(&path))?;
+    for n in 1..=MAX_DAMAGED {
+        let kept = root.join(format!("{DAMAGED}-{n}"));
+        match file.persist_noclobber(&kept) {
+            Ok(_) => return Ok(kept),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                file = error.file;
+            }
+            Err(error) => return Err(io(&kept)(error.error)),
+        }
+    }
+    Err(io(&path)(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{MAX_DAMAGED} damaged copies are kept already; remove some"),
+    )))
+}
+/// The profile file was read but does not hold a valid profile.
+fn damaged(error: &ConnectionError) -> bool {
+    matches!(
+        error,
+        ConnectionError::InvalidSetup { .. }
+            | ConnectionError::InvalidEndpoint { .. }
+            | ConnectionError::InvalidGatewayName { .. }
+            | ConnectionError::SecondLocalGateway { .. }
+            | ConnectionError::DuplicateGateway { .. }
+    )
+}
+/// Make the gateway called `name` the default; the old default keeps its
+/// name among the others.
+pub fn make_default(root: &Path, name: &str) -> Result<()> {
+    let mut connection = load(root)?.ok_or_else(|| traced(ConnectionError::NotConfigured))?;
+    if name == connection.default_name() {
+        return Ok(());
+    }
+    let Some(target) = connection.gateways.remove(name) else {
+        return Err(unknown(&connection, name));
+    };
+    let old = std::mem::replace(&mut connection.target, target);
+    let old_name = connection
+        .name
+        .replace(name.to_owned())
+        .unwrap_or_else(|| a206_core::DEFAULT_GATEWAY_NAME.to_owned());
+    connection.gateways.insert(old_name, old);
+    save(root, &connection)
+}
+/// Remove the gateway called `name`, which is not the default. Host keys
+/// stay in known_hosts, where other gateways on the same host may use them.
+pub fn forget(root: &Path, name: &str) -> Result<()> {
+    let mut connection = load(root)?.ok_or_else(|| traced(ConnectionError::NotConfigured))?;
+    if name == connection.default_name() {
+        return Err(traced(ConnectionError::RemovingDefault {
+            name: name.to_owned(),
+        }));
+    }
+    if connection.gateways.remove(name).is_none() {
+        return Err(unknown(&connection, name));
+    }
+    save(root, &connection)
+}
+fn unknown(connection: &GatewayConnection, name: &str) -> ConnectionError {
+    traced(ConnectionError::UnknownGateway {
+        name: name.to_owned(),
+        known: connection.all().map(|(name, _)| name.to_owned()).collect(),
+    })
 }
 
 /// Connect with strict host checking and return the remote `agent206 --version`.
@@ -481,11 +684,9 @@ mod tests {
         assert_eq!(load(root.path()).unwrap(), None);
         assert_eq!(resolve(root.path(), None).unwrap(), None);
         let endpoint = format!("ssh://u{}@gateway.test:2222", uuid::Uuid::new_v4().simple());
-        let saved = GatewayConnection {
-            target: GatewayTarget::Ssh {
-                endpoint: endpoint.clone(),
-            },
-        };
+        let saved = GatewayConnection::new(GatewayTarget::Ssh {
+            endpoint: endpoint.clone(),
+        });
         save(root.path(), &saved).unwrap();
         assert_eq!(load(root.path()).unwrap(), Some(saved.clone()));
         assert_eq!(
@@ -496,15 +697,7 @@ mod tests {
             let target = GatewayTarget::Ssh {
                 endpoint: bad.into(),
             };
-            assert!(
-                save(
-                    root.path(),
-                    &GatewayConnection {
-                        target: target.clone()
-                    }
-                )
-                .is_err()
-            );
+            assert!(save(root.path(), &GatewayConnection::new(target.clone())).is_err());
             assert!(resolve(root.path(), Some(bad.into())).is_err(), "{bad}");
         }
         // A hand-edited file is validated on load, not trusted.
@@ -542,19 +735,206 @@ mod tests {
             ));
         }
     }
+    fn ssh(host: &str) -> GatewayTarget {
+        GatewayTarget::Ssh {
+            endpoint: format!("ssh://u{}@{host}.test", uuid::Uuid::new_v4().simple()),
+        }
+    }
+    #[test]
+    fn a_profile_keeps_named_gateways_beside_its_default() {
+        let root = tempfile::tempdir().unwrap();
+        let (lab, office) = (ssh("lab"), ssh("office"));
+        // The first gateway saved is the default, under the name given.
+        save_target(root.path(), Some("home"), GatewayTarget::Local).unwrap();
+        save_target(root.path(), Some("lab"), lab.clone()).unwrap();
+        save_target(root.path(), Some("office"), office.clone()).unwrap();
+        let named = |name: &str| Selection {
+            remote: None,
+            gateway: Some(name.to_owned()),
+        };
+        assert_eq!(require(root.path(), None).unwrap(), GatewayTarget::Local);
+        assert_eq!(
+            require(root.path(), named("home")).unwrap(),
+            GatewayTarget::Local
+        );
+        assert_eq!(require(root.path(), named("lab")).unwrap(), lab);
+        assert_eq!(require(root.path(), named("office")).unwrap(), office);
+        match require(root.path(), named("attic")) {
+            Err(ConnectionError::UnknownGateway { name, known }) => {
+                assert_eq!(name, "attic");
+                assert_eq!(known, ["home", "lab", "office"]);
+            }
+            other => panic!("expected an unknown gateway, got {other:?}"),
+        }
+        // `--remote` names an endpoint for one command and wins.
+        let elsewhere = ssh("elsewhere");
+        let GatewayTarget::Ssh { endpoint } = &elsewhere else {
+            unreachable!()
+        };
+        assert_eq!(
+            require(root.path(), Some(endpoint.clone())).unwrap(),
+            elsewhere
+        );
+        // Saving without a name replaces only the default.
+        let moved = ssh("moved");
+        save_target(root.path(), None, moved.clone()).unwrap();
+        assert_eq!(require(root.path(), None).unwrap(), moved);
+        assert_eq!(require(root.path(), named("home")).unwrap(), moved);
+        assert_eq!(require(root.path(), named("lab")).unwrap(), lab);
+        // Saving a name again replaces that gateway only.
+        let lab2 = ssh("lab2");
+        save_target(root.path(), Some("lab"), lab2.clone()).unwrap();
+        assert_eq!(require(root.path(), named("lab")).unwrap(), lab2);
+        assert_eq!(require(root.path(), named("office")).unwrap(), office);
+    }
+    #[test]
+    fn a_name_with_no_profile_names_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let selection = Selection {
+            remote: None,
+            gateway: Some("lab".into()),
+        };
+        assert!(matches!(
+            resolve(root.path(), selection),
+            Err(ConnectionError::UnknownGateway { known, .. }) if known.is_empty()
+        ));
+        assert_eq!(resolve(root.path(), None).unwrap(), None);
+    }
+    #[test]
+    fn a_profile_runs_one_local_gateway_and_valid_names_only() {
+        let root = tempfile::tempdir().unwrap();
+        save_target(root.path(), None, GatewayTarget::Local).unwrap();
+        assert!(matches!(
+            save_target(root.path(), Some("second"), GatewayTarget::Local),
+            Err(ConnectionError::SecondLocalGateway { existing }) if existing == "default"
+        ));
+        for bad in ["", "Lab", "lab box", "../lab", &"x".repeat(65)] {
+            assert!(
+                matches!(
+                    save_target(root.path(), Some(bad), ssh("lab")),
+                    Err(ConnectionError::InvalidGatewayName { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        save_target(root.path(), Some(&"x".repeat(64)), ssh("lab")).unwrap();
+        // A hand-edited file that repeats the default's name, holds two local
+        // gateways or an unsafe endpoint is refused on load.
+        for text in [
+            "name = \"lab\"\n[target]\nkind = \"local\"\n[gateways.lab]\nkind = \"ssh\"\nendpoint = \"ssh://u@lab.test\"\n",
+            "[target]\nkind = \"local\"\n[gateways.two]\nkind = \"local\"\n",
+            "[target]\nkind = \"local\"\n[gateways.lab]\nkind = \"ssh\"\nendpoint = \"ssh://-evil\"\n",
+            "[target]\nkind = \"local\"\n[gateways.\"Lab\"]\nkind = \"ssh\"\nendpoint = \"ssh://u@lab.test\"\n",
+        ] {
+            std::fs::write(root.path().join(FILE), text).unwrap();
+            assert!(load(root.path()).is_err(), "{text}");
+        }
+    }
+    #[test]
+    fn setting_up_the_default_again_repairs_a_damaged_profile() {
+        let root = tempfile::tempdir().unwrap();
+        // Each recovery keeps its own copy; none overwrites an earlier one.
+        for (n, text) in [
+            "target = 7\n",
+            "[target]\nkind = \"local\"\n[gateways.two]\nkind = \"local\"\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(root.path().join(FILE), text).unwrap();
+            // A named gateway is not added to a profile that can't be read.
+            assert!(save_target(root.path(), Some("lab"), ssh("lab")).is_err());
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(FILE)).unwrap(),
+                text
+            );
+            // Setting up the default replaces it and keeps the old file.
+            save_target(root.path(), None, GatewayTarget::Local).unwrap();
+            assert_eq!(
+                load(root.path()).unwrap(),
+                Some(GatewayConnection::new(GatewayTarget::Local))
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.path().join(format!("{DAMAGED}-{}", n + 1))).unwrap(),
+                text
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(format!("{DAMAGED}-1"))).unwrap(),
+            "target = 7\n"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_profile_is_not_taken_for_a_damaged_one() {
+        let root = tempfile::tempdir().unwrap();
+        // A directory where the file belongs cannot be read as one.
+        std::fs::create_dir(root.path().join(FILE)).unwrap();
+        assert!(matches!(
+            save_target(root.path(), None, GatewayTarget::Local),
+            Err(ConnectionError::Io { .. })
+        ));
+        assert!(root.path().join(FILE).is_dir());
+        assert!(!root.path().join(format!("{DAMAGED}-1")).exists());
+    }
+    #[test]
+    fn the_default_moves_and_is_never_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let lab = ssh("lab");
+        save_target(root.path(), None, GatewayTarget::Local).unwrap();
+        save_target(root.path(), Some("lab"), lab.clone()).unwrap();
+        assert!(matches!(
+            forget(root.path(), "default"),
+            Err(ConnectionError::RemovingDefault { name }) if name == "default"
+        ));
+        assert!(matches!(
+            make_default(root.path(), "attic"),
+            Err(ConnectionError::UnknownGateway { .. })
+        ));
+        make_default(root.path(), "lab").unwrap();
+        let profile = load(root.path()).unwrap().unwrap();
+        assert_eq!(
+            profile.all().collect::<Vec<_>>(),
+            [("lab", &lab), ("default", &GatewayTarget::Local)]
+        );
+        // Making the default the default changes nothing.
+        make_default(root.path(), "lab").unwrap();
+        assert_eq!(load(root.path()).unwrap().unwrap(), profile);
+        forget(root.path(), "default").unwrap();
+        assert_eq!(
+            load(root.path())
+                .unwrap()
+                .unwrap()
+                .all()
+                .collect::<Vec<_>>(),
+            [("lab", &lab)]
+        );
+        assert!(matches!(
+            forget(root.path(), "default"),
+            Err(ConnectionError::UnknownGateway { .. })
+        ));
+    }
+    #[test]
+    fn a_profile_with_one_gateway_reads_as_before() {
+        // Profiles saved before named gateways have only `[target]`.
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path()).unwrap();
+        std::fs::write(root.path().join(FILE), "[target]\nkind = \"local\"\n").unwrap();
+        let profile = load(root.path()).unwrap().unwrap();
+        assert_eq!(profile, GatewayConnection::new(GatewayTarget::Local));
+        save(root.path(), &profile).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(FILE)).unwrap(),
+            "[target]\nkind = \"local\"\n"
+        );
+    }
     #[cfg(unix)]
     #[test]
     fn setup_files_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("profile");
-        save(
-            &root,
-            &GatewayConnection {
-                target: GatewayTarget::Local,
-            },
-        )
-        .unwrap();
+        save(&root, &GatewayConnection::new(GatewayTarget::Local)).unwrap();
         let key = uuid::Uuid::new_v4().into_bytes();
         let keys = parse_host_keys(&format!("gateway.test ssh-ed25519 {}", blob(&key)));
         trust_host_keys(&root, &keys).unwrap();

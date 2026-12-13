@@ -84,6 +84,78 @@ async fn clients_require_gateway_setup_before_connecting() -> Result<()> {
 }
 
 #[tokio::test]
+async fn named_gateways_are_listed_chosen_with_gateway_and_kept_apart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("named");
+    let command = |args: &[&str]| {
+        let mut command = tokio::process::Command::new(support::binary().unwrap());
+        command.arg("--data-dir").arg(&root).args(args);
+        command
+    };
+    support::checked(capture(command(&["gateway", "setup", "--local", "--name", "home"])).await?)?;
+    // An SSH gateway is verified when set up; the profile file is what a
+    // verified setup leaves behind.
+    let lab = format!("ssh://u{}@lab.test", uuid::Uuid::new_v4().simple());
+    a206_runtime::connection::save_target(
+        &root,
+        Some("lab"),
+        a206_core::GatewayTarget::Ssh {
+            endpoint: lab.clone(),
+        },
+    )?;
+    let list = support::checked(capture(command(&["gateway", "list"])).await?)?;
+    ensure!(
+        list == format!("home  on this computer  (default)\nlab  {lab}\n"),
+        "{list}"
+    );
+    // A named gateway is the one a command reaches.
+    let started: GatewayReport = toml::from_str(&support::checked(
+        capture(command(&["--gateway", "home", "gateway", "start"])).await?,
+    )?)?;
+    ensure!(started.phase == GatewayPhase::Running, "{started:?}");
+    support::checked(capture(command(&["gateway", "stop", "--gateway", "home"])).await?)?;
+    // An unknown name is refused, naming the ones there are, and starts nothing.
+    let output = capture(command(&["--gateway", "attic", "gateway", "start"])).await?;
+    ensure!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        stderr.contains("no gateway is named \"attic\"") && stderr.contains("home, lab"),
+        "{stderr}"
+    );
+    for args in [
+        vec!["--gateway", "lab", "--remote", lab.as_str(), "status"],
+        vec!["--gateway", "lab", "gateway", "list"],
+        vec!["--gateway", "lab", "web", "--static-dir", "."],
+    ] {
+        let output = capture(command(&args)).await?;
+        ensure!(!output.status.success(), "{args:?} ran");
+    }
+    // The vault commands reach this computer's vault only, so a named
+    // gateway is refused before any vault is asked.
+    #[cfg(unix)]
+    {
+        let output = capture(command(&["--gateway", "lab", "vault", "status"])).await?;
+        ensure!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(stderr.contains("this computer's vault"), "{stderr}");
+    }
+    // The default moves; the default is never forgotten.
+    support::checked(capture(command(&["gateway", "default", "lab"])).await?)?;
+    let list = support::checked(capture(command(&["gateway", "list"])).await?)?;
+    ensure!(
+        list == format!("lab  {lab}  (default)\nhome  on this computer\n"),
+        "{list}"
+    );
+    let output = capture(command(&["gateway", "forget", "lab"])).await?;
+    ensure!(!output.status.success());
+    support::checked(capture(command(&["gateway", "default", "home"])).await?)?;
+    support::checked(capture(command(&["gateway", "forget", "lab"])).await?)?;
+    let list = support::checked(capture(command(&["gateway", "list"])).await?)?;
+    ensure!(list == "home  on this computer  (default)\n", "{list}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn stop_persists_for_a_fresh_offline_profile() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().join("fresh");

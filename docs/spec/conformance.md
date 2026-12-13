@@ -27,7 +27,7 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 32 | 3 | 0 | 1 |
 | Authority | 29 | 9 | 1 | 0 |
-| Gateways, clients | 11 | 3 | 4 | 0 |
+| Gateways, clients | 11 | 4 | 3 | 0 |
 | Events between gateways | 0 | 0 | 13 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 
@@ -262,10 +262,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-001 – GW-007 | Conforms | |
 | GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
 | GW-010 – GW-012 | Conforms | |
-| GW-020 | Missing | One saved target per client profile |
+| GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. Clients still connect to one gateway at a time |
 | GW-021 | Partial | Every command already targets the one connected gateway |
 | GW-022 – GW-024 | Missing | |
-| GW-025 | Partial | `--remote ssh://…` per invocation, not named gateways |
+| GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default; the desktop, terminal and web launchers refuse it until they connect to several gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
 | FED-001 – FED-033 | Missing | No peer role, pairing or outbox |
 

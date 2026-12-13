@@ -12,9 +12,7 @@ pub(crate) use backend::status;
 #[cfg(not(target_arch = "wasm32"))]
 mod backend {
     use crate::{PROFILE, SETUP_ERROR, TARGET};
-    use a206_core::{
-        ErrorKind, ErrorReport, GatewayConnection, GatewayProbe, GatewayTarget, SetupStatus,
-    };
+    use a206_core::{ErrorKind, ErrorReport, GatewayProbe, GatewayTarget, SetupStatus};
     use a206_runtime::connection::{self, ConnectionError};
     use std::path::PathBuf;
 
@@ -90,13 +88,7 @@ mod backend {
         let (root, _) = profile()?;
         let check = (root.clone(), target.clone());
         off_ui(async move { connection::verify(&check.0, &check.1).await }).await?;
-        connection::save(
-            &root,
-            &GatewayConnection {
-                target: target.clone(),
-            },
-        )
-        .map_err(|error| report(&error))?;
+        connection::save_target(&root, None, target.clone()).map_err(|error| report(&error))?;
         if let Ok(mut slot) = SETUP_ERROR.lock() {
             *slot = None;
         }

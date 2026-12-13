@@ -1,5 +1,6 @@
 //! `agent206 doctor`: print the shared health report, and with `--repair`
 //! offer the shared repairs one by one.
+use a206_runtime::connection::Selection;
 use a206_runtime::doctor::{DoctorReport, Health};
 use anyhow::{Result, bail};
 use std::io::BufRead;
@@ -42,22 +43,41 @@ pub fn print(report: &DoctorReport) {
     }
 }
 
-async fn facts(root: &Path, remote: Option<String>) -> Result<a206_runtime::doctor::Facts> {
+/// The gateway a doctor run checks, resolved once so its checks, repairs and
+/// the check after them all reach the same gateway even if the profile's
+/// default changes meanwhile.
+type Checked = std::result::Result<Option<a206_core::GatewayTarget>, a206_core::ErrorReport>;
+
+fn resolved(root: &Path, selection: impl Into<Selection>) -> Checked {
+    a206_runtime::connection::resolve(root, selection)
+        .map_err(|error| a206_runtime::error::handle("doctor", &error))
+}
+
+async fn checked_report(root: &Path, target: Checked) -> Result<DoctorReport> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs();
-    Ok(a206_runtime::doctor::gather(root, remote, now).await)
+    let facts = a206_runtime::doctor::gather_for(root, target, now).await;
+    Ok(a206_runtime::doctor::evaluate(&facts))
 }
 
 /// Gather and evaluate the shared health report for this profile.
-pub async fn report(root: &Path, remote: Option<String>) -> Result<DoctorReport> {
-    Ok(a206_runtime::doctor::evaluate(&facts(root, remote).await?))
+pub async fn report(root: &Path, selection: impl Into<Selection>) -> Result<DoctorReport> {
+    checked_report(root, resolved(root, selection)).await
 }
 
 /// Offer each available repair, make the confirmed ones, then check again.
 /// Fails if a repair failed or problems remain.
-pub async fn repair(root: &Path, remote: Option<String>, yes: bool) -> Result<()> {
-    let checked = report(root, remote.clone()).await?;
+pub async fn repair(root: &Path, selection: Selection, yes: bool) -> Result<()> {
+    let target = resolved(root, selection);
+    let checked = checked_report(root, target.clone()).await?;
+    // Repairs that reach the gateway reach the one checked: its SSH
+    // endpoint, or `None` for the local gateway. A gateway that could not
+    // be resolved was never reached, so it offers no gateway repairs.
+    let remote = match &target {
+        Ok(Some(target)) => target.remote().map(str::to_owned),
+        Ok(None) | Err(_) => None,
+    };
     print(&checked);
     let repairs = &checked.repairs;
     println!();
@@ -88,7 +108,7 @@ pub async fn repair(root: &Path, remote: Option<String>, yes: bool) -> Result<()
     }
     println!();
     println!("Health checks after repair:");
-    let report = report(root, remote).await?;
+    let report = checked_report(root, target).await?;
     print(&report);
     finish(&report, failures)
 }
@@ -103,8 +123,8 @@ fn finish(report: &DoctorReport, failures: usize) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(root: &Path, remote: Option<String>, toml: bool) -> Result<()> {
-    let report = report(root, remote).await?;
+pub async fn run(root: &Path, selection: Selection, toml: bool) -> Result<()> {
+    let report = report(root, selection).await?;
     if toml {
         print!("{}", toml::to_string_pretty(&report)?);
     } else {
