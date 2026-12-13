@@ -103,12 +103,17 @@ pub(super) fn changes(read: &AgentList, agents: &AgentList) -> Vec<String> {
             Some(_) => {}
         }
         if let Some(was) = read.get(agent)
-            && was.disabled.is_some() != entry.disabled.is_some()
+            && was.disabled != entry.disabled
         {
-            lines.push(if entry.disabled.is_some() {
-                format!("Turn off {agent}")
-            } else {
-                format!("Turn on {agent}")
+            lines.push(match (&was.disabled, &entry.disabled) {
+                (None, Some(_)) => format!("Turn off {agent}"),
+                (Some(_), None) => format!("Turn on {agent}"),
+                // Who turned it off decides who may turn it on (AUTH-098).
+                _ => format!(
+                    "{agent}: {} instead of {}",
+                    entry_state(entry),
+                    entry_state(was)
+                ),
             });
         }
     }
@@ -234,10 +239,14 @@ fn AgentListEditor(
                                 let agent = agent.clone();
                                 let on = entry.disabled.is_some();
                                 move |_| {
-                                    if let Some(draft) = draft.write().as_mut()
-                                        && let Some(entry) = draft.agents.get_mut(&agent)
-                                    {
-                                        entry.disabled = if on { None } else { Some(EntryDisabler::User) };
+                                    if let Some(draft) = draft.write().as_mut() {
+                                        // Turned back off, an entry off when read keeps
+                                        // whoever turned it off, so a manager may still
+                                        // turn on what it paused (AUTH-098).
+                                        let was = draft.read.get(&agent).and_then(|entry| entry.disabled.clone());
+                                        if let Some(entry) = draft.agents.get_mut(&agent) {
+                                            entry.disabled = if on { None } else { Some(was.unwrap_or(EntryDisabler::User)) };
+                                        }
                                     }
                                 }
                             },
@@ -450,6 +459,27 @@ mod tests {
         assert_eq!(html.matches("Agent coder (coder)").count(), 1, "{html}");
         // Nothing changed or ticked yet: nothing to add or save.
         assert_eq!(html.matches(" disabled=true").count(), 2, "{html}");
+    }
+
+    #[test]
+    fn a_manager_pause_replaced_by_the_users_is_named() {
+        let paused = entry(
+            AgentLevel::Use,
+            Some(EntryDisabler::Manager {
+                agent: "lead".into(),
+                reason: "checking".into(),
+            }),
+        );
+        let read: AgentList = [("tester".to_owned(), paused)].into();
+        let mut agents = read.clone();
+        agents.get_mut("tester").unwrap().disabled = Some(EntryDisabler::User);
+        assert_eq!(
+            changes(&read, &agents),
+            vec![
+                "tester: Turned off by you instead of Turned off by its manager lead: checking"
+                    .to_owned()
+            ]
+        );
     }
 
     #[test]
