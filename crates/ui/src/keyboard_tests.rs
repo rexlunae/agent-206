@@ -30,6 +30,13 @@ enum Case {
     PageGroup,
     /// A card on a page whose marked button is its default among others.
     MarkedAction,
+    /// A form dialog holding a row with a field and a button of its own (a
+    /// sub-form), not marked as a group.
+    Row,
+    /// The same row marked as its own group.
+    ScopedRow,
+    /// The marked row while its button is disabled.
+    ScopedRowDisabled,
 }
 
 #[component]
@@ -45,6 +52,16 @@ fn Fixture(case: Case) -> Element {
         rsx! { FormDialog { title: "Add a thing".to_string(), submit: "Save".to_string(), ready,
             onsubmit: |_| {}, onclose: |()| {}, {body}
         } }
+    };
+    let row = |scoped: bool, enabled: bool| {
+        let mut name = second;
+        let input = rsx! { Input { value: ReadSignal::from(name), oninput: move |v| name.set(v), placeholder: "folder" } };
+        let button = rsx! { Button { variant: ButtonVariant::Secondary, availability: Availability::enabled_when(enabled), "New folder" } };
+        if scoped {
+            rsx! { Cluster { "data-a206-default-scope": "true", {input} {button} } }
+        } else {
+            rsx! { Cluster { {input} {button} } }
+        }
     };
     let body = match case {
         Case::Form => form(
@@ -93,9 +110,16 @@ fn Fixture(case: Case) -> Element {
                 Button { variant: ButtonVariant::Secondary, "Add" }
             }
         },
+        Case::Row => form(true, rsx! { {field("first", first)} {row(false, true)} }),
+        Case::ScopedRow => form(true, rsx! { {field("first", first)} {row(true, true)} }),
+        Case::ScopedRowDisabled => form(true, rsx! { {field("first", first)} {row(true, false)} }),
         Case::MarkedAction => rsx! {
             Card { "data-a206-default-scope": "true",
-                CardBody { {field("first", first)} Button { variant: ButtonVariant::Primary, "Create key" } }
+                CardBody {
+                    {field("first", first)}
+                    // A button that opens a dialog is not an action on the field.
+                    Cluster { Button { variant: ButtonVariant::Secondary, aria_haspopup: "dialog", "Set up two-factor" } }
+                }
                 CardFooter {
                     Button { variant: ButtonVariant::Primary, "data-a206-default-action": "true", "Unlock vault" }
                     Button { variant: ButtonVariant::Secondary, "Lock vault" }
@@ -131,11 +155,13 @@ fn run(
     let next_step = serde_json::to_string(&next_step).unwrap();
     let page = format!(
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body>\
+         <div id=\"frame\" tabindex=\"-1\"></div>\
          <template id=\"case\">{markup}</template>\
          <script>{script}</script>\
          <script>addEventListener('load', () => {{\
            const pressed = [];\
            document.addEventListener('click', e => pressed.push(e.target.closest('button')?.textContent.trim() ?? ''), true);\
+           document.getElementById('frame').focus();\
            document.body.append(document.getElementById('case').content.cloneNode(true));\
            for (const d of document.querySelectorAll('dialog')) {{ d.removeAttribute('open'); d.showModal(); }}\
            const step = {next_step};\
@@ -144,7 +170,7 @@ fn run(
            }}, 0);\
            setTimeout(() => {{\
              const a = document.activeElement;\
-             const focus = !a || a === document.body ? 'nothing'\
+             const focus = !a || a === document.body || a.id === 'frame' ? 'nothing'\
                : a.placeholder ? 'field ' + a.placeholder\
                : a.matches('.fc-dialog__close') ? 'close button'\
                : a.tagName.toLowerCase() + ' ' + a.textContent.trim();\
@@ -195,7 +221,7 @@ fn dialogs_and_groups_take_focus_and_run_their_default_action_on_enter() {
     let dir = std::env::temp_dir().join(format!("a206-keyboard-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     // (case, field Enter is pressed in, where focus goes, what each Enter presses)
-    let cases: [Expectation; 8] = [
+    let cases: [Expectation; 11] = [
         (
             "form",
             Case::Form,
@@ -245,6 +271,27 @@ fn dialogs_and_groups_take_focus_and_run_their_default_action_on_enter() {
             &["first"],
             "nothing",
             &["Unlock vault"],
+        ),
+        (
+            "row",
+            Case::Row,
+            &["first", "folder"],
+            "field first",
+            &["Save", "nothing"],
+        ),
+        (
+            "scoped-row",
+            Case::ScopedRow,
+            &["first", "folder"],
+            "field first",
+            &["Save", "New folder"],
+        ),
+        (
+            "scoped-row-disabled",
+            Case::ScopedRowDisabled,
+            &["folder"],
+            "field first",
+            &["nothing"],
         ),
     ];
     let mut failures = Vec::new();

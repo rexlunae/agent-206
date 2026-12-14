@@ -158,7 +158,8 @@ pub(super) fn Migration(
     let review = (panel.import_review)();
     let needs_code = (panel.import_totp)();
     let enabled = can_apply(review.as_ref(), &password(), &code(), needs_code, busy);
-    rsx! { Disclosure { summary: rsx! { "Import a RustyClaw vault" },
+    // Enter in its fields previews, then imports (keyboard.js).
+    rsx! { Disclosure { summary: rsx! { "Import a RustyClaw vault" }, "data-a206-default-scope": "true",
         p { "Import a whole password-protected vault before creating a new one. The source stays in place. Password, authenticator enrollment, credential policies, agent-access setting and disabled flags are preserved. An existing vault is never replaced or merged. Key-file vaults are not supported yet." }
         if let Some(review) = review {
             DescriptionList {
