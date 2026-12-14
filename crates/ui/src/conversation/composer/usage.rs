@@ -57,8 +57,12 @@ pub(super) fn UsageWidgets(thread: Thread) -> Element {
         .map(|v| format!("Cost {v:.4}"))
         .unwrap_or_else(|| "Cost —".into());
     let tool_count = thread.grant.capabilities.len();
-    let speed =
-        crate::conversation::timing::latest_rate(&thread).map(crate::conversation::timing::rate);
+    // The composer's copy has no messages; read the speed from the snapshot.
+    let speed = crate::use_thread_with(id, |thread, _| {
+        crate::conversation::timing::latest_rate(thread)
+    })()
+    .flatten()
+    .map(crate::conversation::timing::rate);
     rsx! {
         Button { class: "a206-context-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
             onclick: move |_| details.set(Some(id)),

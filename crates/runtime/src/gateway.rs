@@ -2885,6 +2885,7 @@ impl Gateway {
                 .transpose()?;
             let thread = store.thread_mut(id)?;
             let origin = Id::new_v4();
+            let started = a206_core::now_millis();
             thread.messages.push(Message {
                 id: origin,
                 role: Role::User,
@@ -2898,8 +2899,11 @@ impl Gateway {
                 reasoning: String::new(),
                 reasoning_shortened: false,
                 // The run this message starts (RUN-083).
-                timing: Some(a206_core::Timing::starting(a206_core::now_millis())),
+                timing: Some(a206_core::Timing::starting(started)),
             });
+            // A coding backend's run is one request, saved with admission
+            // so no later write can fail between them (RUN-082).
+            thread.model_started = backend.as_ref().map(|_| started);
             thread.state = RunState::Running;
             thread.stopped_by_lock = false;
             thread.backend_activity = None;
@@ -3088,12 +3092,11 @@ impl Gateway {
         };
         let mut operation = Box::pin(operation);
         let mut progress_open = true;
-        let mut partial = PartialReply::starting();
-        {
-            let mut store = self.lock()?;
-            store.thread_mut(id)?.model_started = Some(partial.started);
-            store.persist(Some(EventKind::ThreadChanged { id }))?;
-        }
+        // Its request began when the run was admitted.
+        let mut partial = PartialReply {
+            started: thread.model_started.unwrap_or_else(a206_core::now_millis),
+            ..PartialReply::default()
+        };
         let mut activity_count = 0;
         let result = loop {
             let due = partial.due();

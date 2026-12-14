@@ -68,23 +68,26 @@ pub(crate) fn reply_note(timing: &Timing) -> Option<String> {
 
 /// For each message, how long the run it ends ran, when it is the last
 /// message of a finished run: the run its user message started, up to the
-/// next message that started another. Steered messages start none.
+/// next message that started another. Steered messages start none, and a
+/// summary compaction put between runs ends none.
 pub(crate) fn turn_ends(messages: &[Message]) -> Vec<Option<u64>> {
     let mut ends = vec![None; messages.len()];
-    let mut open: Option<u64> = None;
+    // The open run's duration and its latest message.
+    let mut open: Option<(Option<u64>, usize)> = None;
     for (index, message) in messages.iter().enumerate() {
-        let starts = message.role == Role::User && message.timing.is_some();
-        if starts {
-            if let Some(took) = open.take()
-                && let Some(previous) = index.checked_sub(1)
-            {
-                ends[previous] = Some(took);
+        if message.role == Role::User && message.timing.is_some() {
+            if let Some((Some(took), last)) = open {
+                ends[last] = Some(took);
             }
-            open = message.timing.as_ref().and_then(Timing::duration);
+            open = Some((message.timing.as_ref().and_then(Timing::duration), index));
+        } else if message.compaction.is_none()
+            && let Some((_, last)) = &mut open
+        {
+            *last = index;
         }
     }
-    if let (Some(took), Some(last)) = (open, ends.last_mut()) {
-        *last = Some(took);
+    if let Some((Some(took), last)) = open {
+        ends[last] = Some(took);
     }
     ends
 }
@@ -138,12 +141,17 @@ pub(crate) fn current_step(thread: &Thread) -> Option<Step> {
                 "Writing".into()
             },
             since,
-            streamed: timing.first_output.map(|at| {
-                (
-                    at,
-                    message.text.chars().count() + message.reasoning.chars().count(),
-                )
-            }),
+            // A coding backend's text spans its tool use, so its pace is
+            // no measure of speed (RUN-084).
+            streamed: timing
+                .first_output
+                .filter(|_| message.backend == a206_core::CodingBackend::Native)
+                .map(|at| {
+                    (
+                        at,
+                        message.text.chars().count() + message.reasoning.chars().count(),
+                    )
+                }),
         },
         _ => Step {
             label: "Waiting for the model".into(),
@@ -237,6 +245,35 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_between_runs_leaves_the_duration_on_the_reply() {
+        let mut summary = message(Role::System, None);
+        summary.compaction = Some(a206_core::Compaction {
+            trigger: a206_core::CompactionTrigger::Manual,
+            messages: 2,
+            previous: None,
+            input_tokens: None,
+            context_limit: None,
+            usage: a206_core::Usage {
+                input_tokens: None,
+                output_tokens: None,
+                cost: None,
+            },
+            request: None,
+        });
+        let messages = [
+            message(Role::User, ran(1_000, Some(3_000))),
+            message(Role::Assistant, None),
+            summary,
+            message(Role::User, ran(5_000, Some(6_000))),
+            message(Role::Assistant, None),
+        ];
+        assert_eq!(
+            turn_ends(&messages),
+            vec![None, Some(2_000), None, None, Some(1_000)]
+        );
+    }
+
+    #[test]
     fn the_status_names_the_running_tool_then_the_model() {
         let mut thread = Thread::new("t".into(), a206_core::Mode::Chat);
         thread.messages.push(message(Role::User, ran(1_000, None)));
@@ -259,5 +296,9 @@ mod tests {
         assert_eq!(step.label, "Writing");
         assert_eq!(step.streamed, Some((2_500, 5)));
         assert_eq!(run_started(&thread), Some(1_000));
+        // A coding backend's text is timed but not given a speed.
+        thread.messages.last_mut().unwrap().backend = CodingBackend::Acp;
+        let step = current_step(&thread).unwrap();
+        assert_eq!((step.label.as_str(), step.streamed), ("Writing", None));
     }
 }
