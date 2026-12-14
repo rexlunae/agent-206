@@ -2152,22 +2152,32 @@ fn upstream_error(error: &Value, fields: &[&str]) -> ProviderError {
         code: short_code(error, fields),
     }
 }
-/// The first of `fields` in `error` that is a short machine code: letters,
-/// digits, `_`, `-` and `.`, at most 64 bytes.
+/// The first of `fields` in `error` that is a machine code, as
+/// [`machine_code`] decides; a field that is not one is skipped.
 fn short_code(error: &Value, fields: &[&str]) -> Option<String> {
-    fields
-        .iter()
-        .find_map(|field| match error.get(field)? {
-            Value::String(code) => Some(code.clone()),
-            Value::Number(code) => Some(code.to_string()),
-            _ => None,
-        })
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    fields.iter().find_map(|field| {
+        let code = match error.get(field)? {
+            Value::String(code) => code.clone(),
+            Value::Number(code) => code.to_string(),
+            _ => return None,
+        };
+        machine_code(&code).then_some(code)
+    })
+}
+/// Whether `code` reads as a provider's machine code (`model_load_failed`,
+/// `INVALID_ARGUMENT`, `429`) rather than something a provider echoed back,
+/// such as a key: at most 64 bytes of words joined by `_`, `-` or `.`, each
+/// word at most 24 bytes and either all letters or all digits. Credentials
+/// and ids mix letters with digits, so they never pass and never reach an
+/// error report or log.
+fn machine_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code.split(['_', '-', '.']).all(|word| {
+            !word.is_empty()
+                && word.len() <= 24
+                && (word.bytes().all(|b| b.is_ascii_alphabetic())
+                    || word.bytes().all(|b| b.is_ascii_digit()))
         })
 }
 /// Text and reasoning one stream event appended.
@@ -2222,7 +2232,7 @@ mod tests {
     use super::*;
     #[test]
     fn a_failed_response_keeps_only_its_short_error_code() {
-        let code = format!("code_{}", Id::new_v4().simple());
+        let code = "model_load_failed".to_owned();
         let secret = Id::new_v4().to_string();
         let body = serde_json::json!({
             "error": { "message": secret, "type": "invalid_request_error", "code": code }
@@ -2244,6 +2254,33 @@ mod tests {
             body_error_code(typed.to_string().as_bytes()).as_deref(),
             Some("server_error")
         );
+        // An unusable code is skipped for a usable type, and a key-shaped
+        // value is never kept.
+        for unusable in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(65)),
+            serde_json::json!("sk-proj-Ab3dEf9hIjK2mN"),
+            serde_json::json!(Id::new_v4().to_string()),
+        ] {
+            let body = serde_json::json!({
+                "error": { "code": unusable, "type": "model_load_failed" }
+            });
+            assert_eq!(
+                body_error_code(body.to_string().as_bytes()).as_deref(),
+                Some("model_load_failed"),
+                "{unusable}"
+            );
+        }
+        let keyed = serde_json::json!({ "error": { "code": "key-a1b2c3d4e5" } });
+        assert_eq!(body_error_code(keyed.to_string().as_bytes()), None);
+        for code in [
+            "INVALID_ARGUMENT",
+            "429",
+            "rate_limit_exceeded",
+            "overloaded.error",
+        ] {
+            assert!(machine_code(code), "{code}");
+        }
         let prose = serde_json::json!({ "error": { "code": "not a code: has spaces" } });
         assert_eq!(body_error_code(prose.to_string().as_bytes()), None);
         assert_eq!(body_error_code(b"<html>bad gateway</html>"), None);
