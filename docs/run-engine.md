@@ -443,10 +443,23 @@ get confined to memory files, and saving only with the separate write grant.
 ### Subagents
 
 `crate::delegation_tool` offers `helper_spawn`, `helper_send`,
-`helper_list`, `helper_status`, `helper_wait` and `helper_cancel`
-(RustyClaw's `sessions_spawn/send/list/history/kill`). They are listed only to
-conversations the user gave subagent models, and, like every tool, are denied
-until the user permits them on that conversation.
+`helper_list`, `helper_status`, `helper_wait`, `helper_pause`,
+`helper_resume` and `helper_cancel` (RustyClaw's
+`sessions_spawn/send/list/history/kill`, plus pausing). They are listed only
+to conversations with subagent models; an agent's conversation also needs
+SpawnAgent, which every agent holds unless its own `capabilities` leave it out,
+and whose helper models default to its own model (RUN-058). Starting,
+steering, pausing, resuming and cancelling ask by default.
+
+- `helper_spawn` requires a `title` saying what the helper is for, shown to
+  the user.
+- Every helper is offered `helper_report` (a one-line `status`, optional
+  `detail` and `progress`), and one a model starts is named it. The latest
+  report is stored on the helper (`Thread::report`, numbered) and shown by
+  `helper_status`, `helper_list` and `helper_wait`; `helper_wait` with
+  `until: "report"` also returns when a new report arrives (RUN-059).
+- `helper_pause` and `helper_resume` send `PauseRun` and `ResumeRun`: the
+  helper and its own helpers wait before their next model request.
 
 - A subagent is an ordinary delegated thread created through `CreateSubagent`:
   its model must be in the caller's subagent model set (default: the caller's

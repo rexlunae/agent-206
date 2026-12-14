@@ -66,6 +66,10 @@ can send each other events and tickets (decisions D-06, D-07).
 - **GW-026** Authority MUST stay per gateway: grants, staffing, approvals and the
   vault of one gateway MUST NOT apply to another, and approving on one gateway
   MUST NOT answer a request on another.
+- **GW-027** Clients MUST show each helper where its parent started it in the
+  parent's conversation: its title, state and latest report (RUN-059), expandable
+  to its recent messages, with controls for the user to steer, pause, resume and
+  stop it and to open its own conversation.
 
 ## Events between gateways
 

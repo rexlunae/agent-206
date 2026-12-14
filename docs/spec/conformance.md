@@ -25,12 +25,12 @@ structure:
 | Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
-| Runs | 32 | 3 | 0 | 1 |
+| Runs | 34 | 3 | 0 | 1 |
 | Authority | 29 | 9 | 1 | 0 |
-| Gateways, clients | 11 | 7 | 0 | 0 |
+| Gateways, clients | 11 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 0 | 0 | 30 | 0 |
+| Environments | 4 | 7 | 19 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
@@ -211,10 +211,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-051 | Conforms | An agent conversation's helper models are its definition's `helper_models`; a helper's capabilities are the parent's ∩ requested ∩ the ceiling of the agent it works as; tool permissions and budgets take the minimum along the chain |
 | RUN-052 | Conforms | Depth 3, 8 concurrent, no further delegation unless configured |
 | RUN-053 | Conforms | `helper_spawn`'s `agent` offers only the agent's routes and the gateway refuses any other (`NotRouted`); the borrowed role, personality, instructions and function shape the helper, which never acts as that agent |
-| RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`list` address only the caller's direct helpers; spawn, send and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
+| RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`pause`/`resume`/`list` address only the caller's direct helpers; spawn, send, pause, resume and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
 | RUN-055 | Conforms | Helpers are not offered `ticket_create`, and the gateway refuses one from a helper (`TicketDesk::create`), as it refuses a helper's `trigger_add` that would open tickets |
 | RUN-056 | Conforms | `helper_spawn` gives no capabilities or tools unless named; a named tool keeps the caller's setting, any other tool is denied unless the user sets it on the subagent (`Thread::named_tools`, `tools::decide`) |
 | RUN-057 | Conforms | `helper_spawn` tells the model to request the least the task needs; conversation details list, under the helper tree, what each helper was given (capabilities, named tools) beside what its parent held, and badge the agent it works as (`ui/src/subagents.rs`) |
+| RUN-058 | Conforms | `Mode::ceiling` holds SpawnAgent in every function; `Agent::holds` gives it unless the agent's own `capabilities` leave it out (`Agent::starts_helpers`), and an agent's conversation is offered the helper tools only while it holds it (`Caller::may_spawn`). Without `helper_models`, a new agent conversation's helper models are its own model, and the gateway gives older ones the same when it opens (`staffing::default_helper_models`). `helper_spawn` requires a one-line `title` of at most 80 bytes (tool_loop test `a_helper_reports_its_status_and_its_parent_pauses_and_resumes_it`) |
+| RUN-059 | Conforms | Every helper is offered `helper_report`, and a model-started helper is named it; reports are stored as `Thread::report` with a count, shown by `helper_status`, `helper_list` and `helper_wait` (`until: "report"` returns on a new one); `helper_pause`/`helper_resume` send `PauseRun`/`ResumeRun` (same tool_loop test) |
 | RUN-060 | Conforms | `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md` (`instructions::FILES`) |
 | RUN-061 | Conforms | None of them is read into the prompt; `SOUL.md`/`IDENTITY.md` are listed as not read (AGT-024) |
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
@@ -271,6 +273,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on: its name in the profile and the id the gateway made once for its data directory (`?gateway=NAME~ID`, `GatewayInfo::identity`). A link for another gateway in the profile shows what it is for and offers to switch there; one for a gateway the profile lacks says so; one whose name now points at a different gateway (another id, or a gateway too old to report one) is not opened. None opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
+| GW-027 | Partial | Chat details list each helper with its state and what it was given (`subagents.rs`); no card in the parent's conversation yet |
 | FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
 | FED-002 | Missing | No peer connection or peer role yet |
 | FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
@@ -308,15 +311,25 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Nothing implements environments yet. The order to build them is step 13 below.
+Environment records, keys and brokers exist; sealed gateways, locking on
+inactivity and windows do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
 | ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
-| ENV-010 – ENV-016 | Missing | No environment records, keys or broker requests |
-| ENV-020 – ENV-026 | Missing | No environment unlock, inactivity lock or lock cascade |
+| ENV-010, ENV-011, ENV-012 | Conforms | `Vault::create_environment` keeps records and 256-bit keys under reserved `__a206_` keys (`a206-vault` environments tests); the main broker writes the key only to the environment's own broker on its stdin pipe (`server/environments.rs`; `crates/broker/tests/environments.rs`, `crates/app/tests/vault.rs` with real processes) |
+| ENV-013 | Partial | The store key is made in the environment's vault on first open and given only to that environment's paired gateway (`Request::StoreKey`, refused by the main broker and to users); no gateway asks for it yet |
+| ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
+| ENV-015 | Partial | The environment broker serves its own vault, but its user connections cannot step up yet, so its credentials cannot be added; copying from the main vault is missing |
+| ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
+| ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
+| ENV-021 – ENV-023 | Missing | No inactivity lock or pausing on lock |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it; lock one or all from the CLI; no window controls yet |
+| ENV-025 | Missing | No sleep or screen-lock hook |
+| ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
 | ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
-| ENV-040, ENV-041 | Missing | No `agent206 environments` command or broker requests |
+| ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
+| ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`) and the CLI names the recovery |
 
 ## The application as agents see it
 
@@ -357,9 +370,11 @@ replacement works. Each step is one or more pull requests.
 7. **Triggers** (TRG-001, TRG-040–TRG-041, TRG-070–TRG-073, TRG-100): jobs become
    triggers targeting agents, with the open-ticket action and ticket-event
    sources; watchers (TKT-080–TKT-082).
-8. **Helpers** (RUN-050–RUN-057, INV-011): rename subagent tools, helper
+8. **Helpers** (RUN-050–RUN-059, GW-027, INV-011): rename subagent tools, helper
    models on the agent, borrowing limited to routes, and each helper's grant
-   shown beside its parent's. Least-privilege spawning is done.
+   shown beside its parent's. Least-privilege spawning, helpers for every
+   agent, titles, reports and parent control are done; the helper card in the
+   parent's conversation (GW-027) is next.
 9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
    lists and enable flags in the vault, agent identity on brokered requests,
    agent-generated keys, then leases and managers switching access.

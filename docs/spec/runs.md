@@ -99,7 +99,7 @@ today's subagents, kept separate from tickets (decision D-05).
   function ceiling and `capabilities`; its tool permissions and budgets MUST be
   bounded by every ancestor's at each decision.
 - **RUN-052** Helpers MUST NOT start helpers unless the user allows it on the
-  agent, a helper chain MUST be at most 3 deep, and at most 8 helpers of one
+  helper, a helper chain MUST be at most 3 deep, and at most 8 helpers of one
   conversation MAY run at once.
 - **RUN-053** A run MAY start a helper borrowing another agent's role,
   personality, function and instructions, but only an agent in its routes
@@ -113,9 +113,23 @@ today's subagents, kept separate from tickets (decision D-05).
   least the task needs, and clients MUST show, for each helper, what it was
   given beside what its parent held.
 - **RUN-054** Helper tools (`helper_spawn`, `helper_send`, `helper_wait`,
-  `helper_status`, `helper_cancel`, `helper_list`) MUST address only the
-  calling conversation's direct helpers. Starting, steering and cancelling
-  change things (default Ask).
+  `helper_status`, `helper_cancel`, `helper_pause`, `helper_resume`,
+  `helper_list`) MUST address only the calling conversation's direct helpers.
+  Starting, steering, pausing, resuming and cancelling change things (default
+  Ask).
+- **RUN-058** Every agent, whatever its function, MUST be able to start helpers
+  unless its own `capabilities` leave out SpawnAgent (D-18): SpawnAgent is in
+  every function's ceiling and needs no grant. An agent without `helper_models`
+  MUST offer its helpers its own model. Starting a helper MUST give it a title
+  of at most 80 bytes saying what it is for, which clients show.
+- **RUN-059** A helper MUST be able to report its status to the conversation
+  that started it (`helper_report`: one line, optional detail and progress),
+  without being named the tool (RUN-056). The latest report MUST be stored on
+  the helper and shown to its parent by `helper_status`, `helper_list` and
+  `helper_wait`, which MAY return as soon as a new report arrives. The parent
+  MUST be able to steer (`helper_send`), pause, resume and cancel each helper;
+  pausing holds the helper and its own helpers before their next model
+  request.
 - **RUN-055** Work a helper finds that needs an owner MUST be turned into a
   ticket by the parent agent with `ticket_create`; helpers themselves MUST NOT
   have ticket-creating tools.

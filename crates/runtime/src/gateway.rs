@@ -787,10 +787,20 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let narrowed = staffing::narrow_agent_conversations(
+        let mut narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
+        // One started before every agent could start helpers uses its own
+        // model for them, as a new one does (RUN-058).
+        for id in staffing::default_helper_models(
+            &mut store.state,
+            &root.join(a206_core::agents::DIRECTORY),
+        ) {
+            if !narrowed.contains(&id) {
+                narrowed.push(id);
+            }
+        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed

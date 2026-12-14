@@ -154,9 +154,18 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     let (on_first, on_second) = (start(first).await, start(second).await);
     assert_eq!(
         grant_of(&gateway, on_first),
-        [Capability::ReadWorkspace, Capability::Network].into()
+        [
+            Capability::ReadWorkspace,
+            Capability::Network,
+            Capability::SpawnAgent
+        ]
+        .into()
     );
-    assert_eq!(grant_of(&gateway, on_second), [Capability::Network].into());
+    // Every agent may start helpers without a grant (RUN-058).
+    assert_eq!(
+        grant_of(&gateway, on_second),
+        [Capability::Network, Capability::SpawnAgent].into()
+    );
 
     // Taking the network off the agent takes it from every conversation
     // at once; what the first project's staffing grants stays.
@@ -177,9 +186,12 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     );
     assert_eq!(
         grant_of(&gateway, on_first),
-        [Capability::ReadWorkspace].into()
+        [Capability::ReadWorkspace, Capability::SpawnAgent].into()
     );
-    assert!(grant_of(&gateway, on_second).is_empty());
+    assert_eq!(
+        grant_of(&gateway, on_second),
+        [Capability::SpawnAgent].into()
+    );
 
     // A definition may not grant on itself what acts on one project.
     let Reply::Agent(current) = request(&gateway, Command::Agent { id: agent.clone() }).await
@@ -197,7 +209,7 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     assert!(matches!(refused, Reply::Error(_)), "{refused:?}");
     assert_eq!(
         grant_of(&gateway, on_first),
-        [Capability::ReadWorkspace].into()
+        [Capability::ReadWorkspace, Capability::SpawnAgent].into()
     );
 
     // Granted on the agent again, the network waits for a run that starts:
@@ -244,6 +256,6 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     let gateway = Gateway::open(state.path()).unwrap();
     assert_eq!(
         grant_of(&gateway, on_first),
-        [Capability::ReadWorkspace].into()
+        [Capability::ReadWorkspace, Capability::SpawnAgent].into()
     );
 }
