@@ -378,3 +378,8 @@ replacement works. Each step is one or more pull requests.
     (ENV-001–ENV-007); unlock, inactivity lock and the main vault lock cascade
     (ENV-020–ENV-026); the CLI (ENV-040); then environment windows, band and
     unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
+14. **The application as agents see it** (APP-001–APP-033, decision D-17):
+    places, `app_read`, `app_open`, `app_change` and `app_request` (done);
+    then the opened page carrying a request's proposed values for the user to
+    confirm (APP-032), requests listed in the Inbox (APP-031), and reading
+    Activity, files and agent definitions (APP-003).
