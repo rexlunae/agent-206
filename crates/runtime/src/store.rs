@@ -325,6 +325,8 @@ impl Store {
             // Nor does a pause, which held a run.
             thread.paused = false;
             thread.held = false;
+            // Nor any wait on a model; its timings stay unfinished.
+            thread.model_started = None;
             for message in &mut thread.messages {
                 interrupted_calls(&mut message.tool_calls);
             }
@@ -1067,6 +1069,7 @@ mod tests {
             injection: Vec::new(),
             repeated: None,
             steps: Vec::new(),
+            timing: None,
         };
         // A graph run whose step waited for approval (GRF-026).
         let mut graph = call(ToolCallState::Running);

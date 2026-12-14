@@ -81,6 +81,7 @@ impl Reason {
             ProviderError::Status {
                 status,
                 retry_after,
+                ..
             } if matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529) => Some(Self {
                 status: Some(*status),
                 retry_after: *retry_after,
@@ -119,6 +120,7 @@ mod tests {
     fn status(status: u16, retry_after: Option<Duration>) -> ProviderError {
         ProviderError::Status {
             status,
+            code: None,
             retry_after,
         }
     }

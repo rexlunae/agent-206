@@ -57,6 +57,12 @@ pub(super) fn UsageWidgets(thread: Thread) -> Element {
         .map(|v| format!("Cost {v:.4}"))
         .unwrap_or_else(|| "Cost —".into());
     let tool_count = thread.grant.capabilities.len();
+    // The composer's copy has no messages; read the speed from the snapshot.
+    let speed = crate::use_thread_with(id, |thread, _| {
+        crate::conversation::timing::latest_rate(thread)
+    })()
+    .flatten()
+    .map(crate::conversation::timing::rate);
     rsx! {
         Button { class: "a206-context-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
             onclick: move |_| details.set(Some(id)),
@@ -75,6 +81,10 @@ pub(super) fn UsageWidgets(thread: Thread) -> Element {
         Button { class: "a206-account-widget", size: ButtonSize::Sm, variant: ButtonVariant::Ghost, aria_haspopup: "dialog",
             onclick: move |_| details.set(Some(id)),
             aria_label: "API balance and model costs", title: "API balance and model costs", "{balance_label}" span { "· {cost_label}" }
+        }
+        if let Some(speed) = speed {
+            Text { tag: HtmlTag::Span, tone: TextTone::Muted, type_role: TypeRole::BodySmall,
+                title: "Output speed of the latest reply that reported its tokens", "{speed}" }
         }
     }
 }

@@ -440,6 +440,7 @@ impl Gateway {
                 injection: Vec::new(),
                 repeated: None,
                 steps: Vec::new(),
+                timing: None,
             };
             record.path.push(at.clone());
             let parsed = match parsed {

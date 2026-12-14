@@ -423,7 +423,7 @@ fn document(body: &str) -> String {
     )
 }
 
-fn chrome() -> PathBuf {
+pub(crate) fn chrome() -> PathBuf {
     let candidates = std::env::var_os("CHROME_PATH")
         .map(PathBuf::from)
         .into_iter()
@@ -451,7 +451,13 @@ fn chrome() -> PathBuf {
 
 /// The JSON a page's script left in the element with `id`, read from the
 /// document Chrome ends up with.
-fn result(chrome: &Path, file: &Path, dir: &Path, id: &str, name: &str) -> serde_json::Value {
+pub(crate) fn result(
+    chrome: &Path,
+    file: &Path,
+    dir: &Path,
+    id: &str,
+    name: &str,
+) -> serde_json::Value {
     let output = Command::new(chrome)
         .args([
             "--headless=new",

@@ -311,6 +311,10 @@ pub struct ToolCall {
     /// output, never its steps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<ToolCall>,
+    /// When the call started running and when it ended (RUN-081). `None`
+    /// for a call that never ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<crate::Timing>,
 }
 
 /// How an output rule reduced a tool result. The reduced text is the call's

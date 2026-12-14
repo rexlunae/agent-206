@@ -45,6 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = { version = "0.3", features = ["sink"] }
 url = { version = "2", features = ["serde"] }
 zeroize = { version = "1.8", features = ["derive", "serde"] }
+sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
 dioxus = { version = "=0.7.9", default-features = false, features = ["lib"] }

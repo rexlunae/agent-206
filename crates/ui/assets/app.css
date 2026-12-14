@@ -118,3 +118,4 @@ body { max-inline-size: none; inline-size: 100%; padding: 0; background: var(--f
 .a206-native-window__footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--fc-space-2); padding: var(--fc-space-3) var(--fc-space-6); background: color-mix(in srgb, var(--fc-color-accent-bg-subtle) 35%, var(--fc-color-bg-subtle)); border-block-start: var(--fc-border-width-thin) solid color-mix(in srgb, var(--fc-color-accent-border) 28%, var(--fc-color-border-subtle)); }
 
 @media (forced-colors: active) { .a206-shell::before, .a206-native-window::before { display: none; } .a206-shell .fc-page__body { background-image: none; } .a206-compose-surface { border-color: ButtonText; } .a206-joshua-item--active { border-color: Highlight; } }
+.a206-folder-list { max-block-size: 18rem; overflow-y: auto; }

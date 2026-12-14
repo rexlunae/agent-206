@@ -84,6 +84,7 @@ fn update(state: ToolCallState) -> Message {
         injection: Vec::new(),
         repeated: None,
         steps: Vec::new(),
+        timing: None,
     });
     message
 }

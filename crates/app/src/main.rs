@@ -324,9 +324,13 @@ mod native {
             #[arg(long, default_value_t = 20)]
             limit: u32,
         },
+        /// Create project NAME with its workspace at ROOT on the gateway host.
         Project {
             name: String,
             root: PathBuf,
+            /// Make ROOT, and any missing folders above it, if it does not exist.
+            #[arg(long)]
+            create: bool,
         },
         GitStatus {
             project: uuid::Uuid,
@@ -360,6 +364,13 @@ mod native {
         Environments {
             #[command(subcommand)]
             command: crate::environments_cli::EnvironmentsAction,
+        },
+        /// A sealed environment's own window, started by `environments open`
+        /// (ENV-030). Not for direct use.
+        #[cfg(unix)]
+        #[command(hide = true)]
+        EnvironmentWindow {
+            id: uuid::Uuid,
         },
         /// Manage the encrypted vault through its isolated broker.
         #[cfg(unix)]
@@ -1162,7 +1173,15 @@ mod native {
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
         );
         let action = args.command.unwrap_or(Action::Desktop);
-        init_tracing(&root, matches!(action, Action::Tui))?;
+        // An environment's window writes no log: an unsealed file would hold
+        // what its environment seals (ENV-004).
+        #[cfg(unix)]
+        let logged = !matches!(action, Action::EnvironmentWindow { .. });
+        #[cfg(not(unix))]
+        let logged = true;
+        if logged {
+            init_tracing(&root, matches!(action, Action::Tui))?;
+        }
         match action {
             Action::Desktop => {
                 #[cfg(feature = "desktop")]
@@ -1204,6 +1223,22 @@ mod native {
                     "environments live on this computer only; run this without --gateway or --remote"
                 );
                 crate::environments_cli::run(&root, command)
+            }
+            #[cfg(unix)]
+            Action::EnvironmentWindow { id } => {
+                #[cfg(feature = "desktop")]
+                {
+                    a206_ui::configure_environment(root, id);
+                    dioxus::LaunchBuilder::desktop()
+                        .with_cfg(a206_ui::desktop_config())
+                        .launch(a206_ui::App);
+                    Ok(())
+                }
+                #[cfg(not(feature = "desktop"))]
+                {
+                    let _ = (root, id);
+                    anyhow::bail!("build with --features desktop")
+                }
             }
             #[cfg(unix)]
             Action::Vault {
@@ -2232,10 +2267,17 @@ mod native {
                     Action::RefreshModels { provider } => Command::RefreshCatalog { provider },
                     Action::Search { query, limit } => Command::SearchMessages { query, limit },
                     Action::Activity { before, limit } => Command::Activity { before, limit },
-                    Action::Project { name, root } => Command::CreateProject {
-                        name,
-                        root: root.to_string_lossy().into_owned(),
-                    },
+                    Action::Project { name, root, create } => {
+                        // Paths travel as text; say so here rather than lose
+                        // the connection when the request cannot be encoded.
+                        if root.to_str().is_none() {
+                            anyhow::bail!(
+                                "{} is not UTF-8; project folders must have UTF-8 paths",
+                                root.display()
+                            );
+                        }
+                        Command::CreateProject { name, root, create }
+                    }
                     Action::GitStatus { project } => Command::GitStatus { project },
                     Action::Document { project, path } => Command::ReadDocument { project, path },
                     Action::Download {
