@@ -2157,7 +2157,7 @@ impl Gateway {
             .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
                 path: file_path.clone(),
             })?;
-        let folder = crate::joshua::hub_model_folder(&repo_id).ok_or_else(|| {
+        let folder = crate::joshua::hub_model_folder(&repo_id, &file.path).ok_or_else(|| {
             crate::hub::HubError::InvalidRepoId {
                 repo: repo_id.clone(),
             }

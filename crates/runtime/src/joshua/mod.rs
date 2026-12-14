@@ -1500,23 +1500,33 @@ pub async fn upload_verified_file_to_ssh(
     Ok(())
 }
 
-/// The folder a model downloaded from Hub repository `repo_id` goes in under
-/// `models_dir`: `namespace--name`, so each model keeps its tokenizer beside
-/// it and two namespaces' same-named repos never share one. The Hub forbids
-/// `--` and `..` inside either part, which keeps the mapping one-to-one.
-pub fn hub_model_folder(repo_id: &str) -> Option<String> {
+/// The folder a GGUF at `gguf_path` in Hub repository `repo_id` goes in
+/// under `models_dir`: `namespace--name`, plus `--dir--sub` for a GGUF in a
+/// subdirectory, since each directory may ship its own tokenizer. Every model
+/// keeps its own tokenizer beside it, and two namespaces' same-named repos
+/// never share one. The Hub forbids `--` and `..` inside either part of a
+/// repo id, and a directory containing `--` is refused, which keeps the
+/// mapping one-to-one.
+pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
     let repo = repo_id.trim().trim_matches('/');
     if !crate::hub::valid_repo_id(repo) {
         return None;
     }
     let (namespace, name) = repo.split_once('/')?;
-    if [namespace, name]
-        .iter()
-        .any(|part| part.contains("--") || part.contains("..") || part.starts_with('.'))
-    {
+    let dirs: Vec<&str> = match gguf_path.trim_matches('/').rsplit_once('/') {
+        Some((dir, _)) => dir.split('/').collect(),
+        None => Vec::new(),
+    };
+    if [namespace, name].iter().chain(&dirs).any(|part| {
+        part.is_empty() || part.contains("--") || part.contains("..") || part.starts_with('.')
+    }) {
         return None;
     }
-    let folder = format!("{namespace}--{name}");
+    let folder = std::iter::once(namespace)
+        .chain(std::iter::once(name))
+        .chain(dirs)
+        .collect::<Vec<_>>()
+        .join("--");
     valid_filename(&folder).then_some(folder)
 }
 
@@ -1927,14 +1937,27 @@ mod tests {
     #[test]
     fn hub_models_get_a_folder_named_after_their_repository() {
         assert_eq!(
-            hub_model_folder("Qwen/Qwen4-35B-A3B-GGUF").as_deref(),
+            hub_model_folder("Qwen/Qwen4-35B-A3B-GGUF", "q.gguf").as_deref(),
             Some("Qwen--Qwen4-35B-A3B-GGUF")
         );
-        assert_eq!(hub_model_folder("/ns/name/").as_deref(), Some("ns--name"));
-        assert_ne!(
-            hub_model_folder("alice/Models"),
-            hub_model_folder("bob/Models")
+        assert_eq!(
+            hub_model_folder("/ns/name/", "q.gguf").as_deref(),
+            Some("ns--name")
         );
+        assert_ne!(
+            hub_model_folder("alice/Models", "m.gguf"),
+            hub_model_folder("bob/Models", "m.gguf")
+        );
+        // Each directory may bring its own tokenizer, so each gets a folder.
+        assert_eq!(
+            hub_model_folder("team/models", "v1/alpha.gguf").as_deref(),
+            Some("team--models--v1")
+        );
+        assert_eq!(
+            hub_model_folder("team/models", "v2/q/beta.gguf").as_deref(),
+            Some("team--models--v2--q")
+        );
+        assert_eq!(hub_model_folder("team/models", "a--b/c.gguf"), None);
         for bad in [
             "ns/...",
             "ns/.hidden",
@@ -1944,7 +1967,7 @@ mod tests {
             ".ns/x",
             "name",
         ] {
-            assert_eq!(hub_model_folder(bad), None, "{bad}");
+            assert_eq!(hub_model_folder(bad, "m.gguf"), None, "{bad}");
         }
     }
 
