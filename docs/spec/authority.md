@@ -7,12 +7,13 @@ This document states the rules every other part of the spec relies on.
 
 Capabilities: ReadHarness, ReadWorkspace, WriteWorkspace, Execute, Network,
 GitRead, GitWrite, ReviewPullRequests, Download, Browser, UseSecret,
-ManageCredentials, SpawnAgent. A grant is a set of capabilities and a set of models. Neither has
+ManageCredentials, SpawnAgent, ChangeSettings. A grant is a set of capabilities and a set of models. Neither has
 wildcards; empty means none.
 
 - **AUTH-001** A capability MUST be declared as reading or changing things.
   WriteWorkspace, Execute, GitWrite, ReviewPullRequests, Download, Browser,
-  UseSecret, ManageCredentials and SpawnAgent change things; the rest read.
+  UseSecret, ManageCredentials, SpawnAgent and ChangeSettings (the user's own
+  view of the app, APP-010) change things; the rest read.
 - **AUTH-002** The capabilities a call may use MUST be:
 
   ```

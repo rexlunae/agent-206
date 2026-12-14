@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::io::AsyncWriteExt;
+mod app_desk;
 mod compaction;
 mod mcp_servers;
 mod memory_flush;
@@ -59,6 +60,7 @@ pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
 pub use messengers::Outbox;
 mod web_search;
+pub use app_desk::AppDesk;
 pub use schedules::{Jobs, MAX_AGENT_JOBS};
 pub use statuses::Statuses;
 pub use web_search::Searcher;
@@ -932,6 +934,10 @@ impl Gateway {
             gateway.trigger_desk(),
         ));
         Arc::make_mut(&mut gateway.tool_hosts).push(trigger_tools);
+        // App tools: reading and opening pages, asking the user for changes,
+        // and changing the user's own view with ChangeSettings (APP-001).
+        let app_tools = Arc::new(crate::app_tool::AppHost::new(gateway.app_desk()));
+        Arc::make_mut(&mut gateway.tool_hosts).push(app_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();

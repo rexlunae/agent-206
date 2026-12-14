@@ -30,6 +30,7 @@ structure:
 | Gateways, clients | 11 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
+| The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
 
@@ -303,6 +304,22 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-120 | Partial | MCP servers and extensions exist; credentials are not per agent |
 | INT-121 | Missing | No email messenger |
 | INT-122 | Partial | Text documents and previews only; no spreadsheet or office-format extension |
+
+## The application as agents see it
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| APP-001 | Conforms | `a206_core::app::Place`; `Route::of_place` and `Route::place` match every place and route exhaustively (UI test `every_place_opens_its_route`, which also checks each place's heading is its route's) |
+| APP-002 | Conforms | `app_read` (`crates/runtime/src/app_tool.rs`); `Setting::read` shows credential names and an MCP server's environment names only (core test `reading_leaves_out_program_environment_values`) |
+| APP-003 | Partial | Conversations, the inbox, running work, projects, staffing, extensions, downloads, Joshua instances and messenger status are read; Activity, Files & git and agent definitions are not, and tickets, schedules and memory point to their own tools |
+| APP-010 | Conforms | `app_change` needs ChangeSettings (in Chat, Operate and Manage ceilings, no default grant) and declares side effects (runtime test `only_changing_needs_change_settings_and_asks`); only `Guard::Agent` settings change (core test `agents_change_only_their_users_view`) |
+| APP-011 | Conforms | `AppDesk::change` applies one setting to a copy at the revision it read and saves it through `save_settings`, the user's path |
+| APP-020 | Conforms | `app_change` refuses every other setting with `PermissionDenied` and nothing changes (runtime test `an_agent_cannot_change_what_only_the_user_changes`); no app tool reaches the vault, agents, staffing or permissions |
+| APP-021 | Conforms | `app_request` checks place, settings and shapes, changes nothing and returns at once (runtime test `a_request_is_checked_and_changes_nothing`) |
+| APP-030 | Conforms | `app_open`; the conversation shows a link that the router opens (UI test `an_opening_links_to_the_place`) |
+| APP-031 | Partial | The card shows each proposed value beside the value now, marks user-only places and links to the place, with no control that applies anything (UI test `a_request_shows_the_proposal_and_opens_the_place`). Not yet listed in the Inbox |
+| APP-032 | Missing | The opened page does not yet carry the proposed values |
+| APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
 
 ## Path to conformance
 
