@@ -1196,7 +1196,7 @@ pub(crate) mod tests {
                 Route::Projects {},
                 "New project",
                 ">New project</h2>",
-                &["Project name", "Workspace directory"][..],
+                &["Project name", "Project folder"][..],
             ),
             (
                 Route::Downloads {},

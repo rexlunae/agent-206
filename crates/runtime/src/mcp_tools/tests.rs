@@ -204,6 +204,7 @@ async fn rig(policy: ToolPolicy) -> Rig {
         Command::CreateProject {
             name: nonce(),
             root: workspace.path().display().to_string(),
+            create: false,
         },
     )
     .await

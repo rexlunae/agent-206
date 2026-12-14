@@ -34,6 +34,7 @@ impl Desk {
             Command::CreateProject {
                 name: nonce(),
                 root: workspace.to_string_lossy().into_owned(),
+                create: false,
             },
         )
         .await

@@ -1078,6 +1078,7 @@ async fn project_rig(api: ProviderApi) -> (Rig, tempfile::TempDir) {
         .run(Command::CreateProject {
             name: nonce(),
             root: project.path().to_string_lossy().into_owned(),
+            create: false,
         })
         .await
     else {

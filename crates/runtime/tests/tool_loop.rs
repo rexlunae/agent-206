@@ -1103,6 +1103,7 @@ async fn a_parent_losing_a_grant_stops_its_childs_running_call() {
         .run(Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_string_lossy().into(),
+            create: false,
         })
         .await
     else {
@@ -1171,6 +1172,7 @@ async fn changing_a_grant_lets_tool_hosts_stop_work_it_no_longer_covers() {
         .run(Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_string_lossy().into(),
+            create: false,
         })
         .await
     else {
@@ -1233,6 +1235,7 @@ async fn a_grant_changed_during_a_call_is_rescoped_once_the_call_returns() {
         .run(Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_string_lossy().into(),
+            create: false,
         })
         .await
     else {
@@ -3456,6 +3459,7 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
         .run(Command::CreateProject {
             name: nonce(),
             root: root.path().to_string_lossy().into_owned(),
+            create: false,
         })
         .await
     else {
@@ -3637,6 +3641,7 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         .run(Command::CreateProject {
             name: nonce(),
             root: root.path().to_string_lossy().into_owned(),
+            create: false,
         })
         .await
     else {
@@ -4205,6 +4210,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
         .run(Command::CreateProject {
             name: nonce(),
             root: root.path().to_string_lossy().into_owned(),
+            create: false,
         })
         .await
     else {

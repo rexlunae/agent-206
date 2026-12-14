@@ -8,7 +8,7 @@ license.workspace = true
 default = []
 web = ["dioxus/web", "fc-dioxus/web"]
 # The system menu bar of the desktop window.
-desktop = ["dioxus/desktop"]
+desktop = ["dioxus/desktop", "dep:rfd"]
 [dependencies]
 base64 = "0.22"
 a206-vault-channel.workspace = true
@@ -38,6 +38,9 @@ arboard = { version = "3.7", default-features = false }
 a206-runtime.workspace = true
 a206-broker.workspace = true
 tokio.workspace = true
+# The system's folder picker, for a desktop window whose gateway is local; the
+# same backend Dioxus desktop uses for file inputs.
+rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"], optional = true }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The browser's clock and time zone, and IANA zones it has no files for.
 jiff = { version = "0.2", features = ["js", "tzdb-bundle-always"] }
