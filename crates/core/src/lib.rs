@@ -211,9 +211,11 @@ impl Mode {
     }
     pub fn ceiling(self) -> BTreeSet<Capability> {
         use Capability::*;
+        // Every function may start helpers (RUN-058): a helper never holds
+        // more than its parent, so the capability widens no authority.
         let grants: &[Capability] = match self {
-            Self::Chat => &[ReadHarness],
-            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead],
+            Self::Chat => &[ReadHarness, SpawnAgent],
+            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead, SpawnAgent],
             Self::Code => &[
                 ReadHarness,
                 ReadWorkspace,
@@ -223,8 +225,21 @@ impl Mode {
                 GitWrite,
                 SpawnAgent,
             ],
-            Self::Review => &[ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests],
-            Self::Research => &[ReadHarness, ReadWorkspace, Network, Download, Browser],
+            Self::Review => &[
+                ReadHarness,
+                ReadWorkspace,
+                GitRead,
+                ReviewPullRequests,
+                SpawnAgent,
+            ],
+            Self::Research => &[
+                ReadHarness,
+                ReadWorkspace,
+                Network,
+                Download,
+                Browser,
+                SpawnAgent,
+            ],
             Self::Operate => &[
                 ReadHarness,
                 ReadWorkspace,
@@ -1053,6 +1068,10 @@ pub struct Thread {
     /// delegates to, instead of taking its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_tools: Option<BTreeSet<String>>,
+    /// The latest status this helper reported to the conversation that
+    /// started it, with `helper_report` (RUN-059).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<Box<HelperReport>>,
     /// The agent this conversation belongs to, as its definition was when
     /// the conversation started (AGT-006). Its authority comes from the
     /// agent's staffing on the conversation's project, never from this.
@@ -1064,6 +1083,26 @@ pub struct Thread {
     /// it is stays the ancestor that carries the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub works_as: Option<Box<agents::ThreadAgent>>,
+}
+/// Most bytes of a helper report's `status`.
+pub const MAX_REPORT_STATUS: usize = 280;
+/// Most bytes of a helper report's `detail`.
+pub const MAX_REPORT_DETAIL: usize = 4096;
+/// A status a helper reported to the conversation that started it (RUN-059).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperReport {
+    /// One line on where its work stands.
+    pub status: String,
+    /// Findings or what it is blocked on, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// How far through the task it thinks it is, 0–100.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    /// Seconds since the Unix epoch.
+    pub at: u64,
+    /// Counts this helper's reports from 1, so a reader can tell a new one.
+    pub number: u64,
 }
 /// One step of a conversation's plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1194,6 +1233,7 @@ impl Thread {
             profile: None,
             team: None,
             named_tools: None,
+            report: None,
             agent: None,
             works_as: None,
         }

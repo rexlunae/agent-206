@@ -106,3 +106,67 @@ async fn vault_import_preview_never_copies_unlocks_or_starts_a_gateway() -> Resu
     );
     Ok(())
 }
+
+/// ENV-001, ENV-012, ENV-024: the real main broker starts an environment's
+/// broker as its own process, with the key on its pipe; the environment's
+/// vault opens on its own socket, and locking it ends that process.
+#[tokio::test]
+async fn environment_brokers_run_as_their_own_processes() -> Result<()> {
+    use a206_broker::{Client, Reply, Request, Role, WireSecret, environment_root};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().to_owned();
+    let mut broker = vault(&root, &["broker"])?
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut user = tokio::time::timeout(support::TIMEOUT, async {
+        loop {
+            if let Ok(client) = Client::connect(&root, Role::User).await {
+                break client;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    user.call(Request::Unlock {
+        password: WireSecret::new(uuid::Uuid::new_v4().to_string()),
+        totp: None,
+        create: true,
+    })
+    .await?;
+    let Reply::Environment(record) = user
+        .call(Request::CreateEnvironment {
+            draft: a206_vault::EnvironmentDraft::new("Sealed", "lock", "violet"),
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected reply");
+    };
+    let Reply::EnvironmentPairing { .. } = user
+        .call(Request::UnlockEnvironment { id: record.id })
+        .await?
+    else {
+        anyhow::bail!("unexpected reply");
+    };
+    let inner = environment_root(&root, record.id);
+    let mut inside = Client::connect(&inner, Role::User).await?;
+    let Reply::Status(status) = inside.call(Request::Status).await? else {
+        anyhow::bail!("unexpected reply");
+    };
+    assert!(status.unlocked);
+    // Its broker is another process than the main one.
+    let socket = inner.join("vault").join("broker.sock");
+    assert!(socket.exists());
+    user.call(Request::LockEnvironment { id: record.id })
+        .await?;
+    tokio::time::timeout(support::TIMEOUT, async {
+        while socket.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    user.call(Request::Shutdown).await?;
+    tokio::time::timeout(support::TIMEOUT, broker.wait()).await??;
+    Ok(())
+}

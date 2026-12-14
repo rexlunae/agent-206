@@ -218,6 +218,34 @@ pub(super) fn narrow_agent_conversations(
     changed
 }
 
+/// Give each agent conversation without helper models its own model for
+/// its helpers, when its agent starts helpers and names no helper models
+/// (RUN-058), as [`agent_thread`] does for a new one. Returns the
+/// conversations changed.
+pub(super) fn default_helper_models(state: &mut Snapshot, agents: &std::path::Path) -> Vec<Id> {
+    let mut changed = vec![];
+    for thread in &mut state.threads {
+        let Some(agent) = thread.agent.as_ref().filter(|a| !a.deleted) else {
+            continue;
+        };
+        let Some(model) = thread.model.clone() else {
+            continue;
+        };
+        if !thread.subagent_models.is_empty() {
+            continue;
+        }
+        let Ok(definition) = crate::agents::find(agents, &agent.id) else {
+            continue;
+        };
+        if definition.definition.helper_models.is_empty() && definition.starts_helpers() {
+            thread.subagent_models.insert(model.clone());
+            thread.grant.models.insert(model);
+            changed.push(thread.id);
+        }
+    }
+    changed
+}
+
 /// What an agent conversation holds for a run: its capabilities and its
 /// agent's tool settings.
 pub(super) type RunGrant = (
@@ -814,12 +842,17 @@ pub(super) fn agent_thread(
         .as_ref()
         .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
         .transpose()?;
-    let helpers = definition
+    let mut helpers = definition
         .definition
         .helper_models
         .iter()
         .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
+    // Every agent may start helpers (RUN-058); without helper models of its
+    // own they use its model, which the user already chose for it.
+    if helpers.is_empty() && definition.starts_helpers() {
+        helpers.extend(model.clone());
+    }
     let mut thread = Thread::new(title, mode);
     thread.project = Some(project);
     thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
@@ -934,8 +967,77 @@ mod tests {
     use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
 
     #[test]
+    fn an_agent_without_helper_models_lends_its_own_model_to_its_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = |own: Option<std::collections::BTreeSet<a206_core::Capability>>| {
+            a206_core::AgentDraft {
+                id: "c".into(),
+                name: "C".into(),
+                role: "c".into(),
+                personality: None,
+                function: a206_core::Function::Chat,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: own,
+                everywhere: Default::default(),
+                tool_permissions: Default::default(),
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            }
+        };
+        let saved = crate::agents::save(dir.path(), draft(None), None).unwrap();
+        let model = ModelKey {
+            provider: Id::new_v4(),
+            model: "own".into(),
+        };
+        let conversation = |state: &mut Snapshot| {
+            let mut thread = Thread::new("t".into(), a206_core::Mode::Chat);
+            thread.agent = Some(Box::new(ThreadAgent::from(&saved)));
+            thread.model = Some(model.clone());
+            let id = thread.id;
+            state.threads.push(thread);
+            id
+        };
+        let state_dir = tempfile::tempdir().unwrap();
+        let empty = super::super::Gateway::open(state_dir.path())
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        let mut state = empty.clone();
+        let id = conversation(&mut state);
+        // A plain conversation is left alone.
+        let mut plain = Thread::new("p".into(), a206_core::Mode::Chat);
+        plain.model = Some(model.clone());
+        state.threads.push(plain);
+        assert_eq!(default_helper_models(&mut state, dir.path()), [id]);
+        let thread = state.thread(id).unwrap();
+        assert_eq!(thread.subagent_models, [model.clone()].into());
+        assert!(thread.grant.models.contains(&model));
+        assert!(state.threads[1].subagent_models.is_empty());
+        assert!(default_helper_models(&mut state, dir.path()).is_empty());
+
+        // An agent whose own capabilities leave starting helpers out gets
+        // no helper models.
+        crate::agents::save(
+            dir.path(),
+            draft(Some([a206_core::Capability::ReadHarness].into())),
+            Some(&saved.digest),
+        )
+        .unwrap();
+        let mut state = empty;
+        conversation(&mut state);
+        assert!(default_helper_models(&mut state, dir.path()).is_empty());
+    }
+
+    #[test]
     fn agent_conversations_narrow_at_once_and_widen_only_when_they_run() {
-        use a206_core::Capability::{Network, ReadWorkspace};
+        use a206_core::Capability::{Network, ReadWorkspace, SpawnAgent};
         let dir = tempfile::tempdir().unwrap();
         let draft = |everywhere: &[a206_core::Capability]| a206_core::AgentDraft {
             id: "r".into(),
@@ -997,15 +1099,19 @@ mod tests {
             crate::agents::save(dir.path(), draft(&[Network]), Some(&saved.digest)).unwrap();
         assert!(regrant(&mut state, &saved).is_empty());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        // Starting helpers comes with it: every agent may (RUN-058).
         let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap()).unwrap();
-        assert_eq!(held.0, [ReadWorkspace, Network].into());
+        assert_eq!(held.0, [ReadWorkspace, Network, SpawnAgent].into());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
         swap_grant(&mut state.threads[0], held);
-        assert_eq!(grant(&state, id), [ReadWorkspace, Network].into());
+        assert_eq!(
+            grant(&state, id),
+            [ReadWorkspace, Network, SpawnAgent].into()
+        );
         // Withdrawn, it goes at once.
         let saved = crate::agents::save(dir.path(), draft(&[]), Some(&saved.digest)).unwrap();
         assert_eq!(regrant(&mut state, &saved), [id]);
-        assert_eq!(grant(&state, id), [ReadWorkspace].into());
+        assert_eq!(grant(&state, id), [ReadWorkspace, SpawnAgent].into());
         // Its tool settings tighten at once and loosen from the next run.
         let tools = |state: &Snapshot| state.thread(id).unwrap().agent_tool_permissions.clone();
         let mut strict = draft(&[]);

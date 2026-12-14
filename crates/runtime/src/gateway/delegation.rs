@@ -87,6 +87,13 @@ pub struct Caller {
     /// That agent's routes, as its definition lists them now; empty when it
     /// cannot be read.
     pub routes: Vec<String>,
+    /// Whether it may start helpers: an agent's own conversation needs
+    /// [`Capability::SpawnAgent`] in what it holds now (RUN-058); any other
+    /// conversation needs only the helper models the user gave it.
+    pub may_spawn: bool,
+    /// Whether it is a helper: it may report its status to its parent
+    /// with `helper_report` (RUN-059).
+    pub has_parent: bool,
 }
 impl Caller {
     /// Whether its helpers work as its agent or one of the agent's routes
@@ -121,6 +128,10 @@ pub struct Child {
     pub tools: Option<BTreeSet<String>>,
     /// The ID of the agent it works as, for an agent's helper.
     pub works_as: Option<String>,
+    /// The latest status it reported (RUN-059).
+    pub report: Option<HelperReport>,
+    /// It is paused, by its parent or the user.
+    pub paused: bool,
 }
 impl Child {
     fn of(thread: &Thread) -> Self {
@@ -142,6 +153,8 @@ impl Child {
             profile: thread.profile.as_ref().map(|p| p.id.clone()),
             tools: thread.named_tools.clone(),
             works_as: thread.works_as.as_ref().map(|a| a.id.clone()),
+            report: thread.report.as_deref().cloned(),
+            paused: thread.paused,
         }
     }
 }
@@ -300,6 +313,7 @@ impl Delegator {
         let store = self.base.lock()?;
         let thread = store.thread(caller)?;
         let mut ancestors = 0;
+        let mut chain = vec![];
         let mut parent = thread.parent;
         while let Some(id) = parent {
             ancestors += 1;
@@ -307,8 +321,12 @@ impl Delegator {
                 ancestors <= store.state.threads.len(),
                 GatewayError::Invalid("conversation delegation is circular"),
             )?;
-            parent = store.thread(id)?.parent;
+            let above = store.thread(id)?;
+            chain.push(above);
+            parent = above.parent;
         }
+        let may_spawn = thread.agent.is_none()
+            || crate::tools::scope_capabilities(thread, &chain).contains(&Capability::SpawnAgent);
         let agent = super::profiles::carrier(&store, caller)?;
         // Routes only shape what is offered; creating a helper checks them
         // again from the definition then.
@@ -342,6 +360,8 @@ impl Delegator {
                 team: thread.team.clone(),
                 agent,
                 routes,
+                may_spawn,
+                has_parent: thread.parent.is_some(),
             },
             children,
         ))
@@ -502,6 +522,53 @@ impl Delegator {
         })
         .await
         .map(drop)
+    }
+    /// Pause or resume `child`'s work and its own subagents', as the
+    /// user's `PauseRun` and `ResumeRun` do.
+    pub async fn pause(&self, child: Id, paused: bool) -> Result<(), ErrorReport> {
+        let command = if paused {
+            Command::PauseRun { thread: child }
+        } else {
+            Command::ResumeRun { thread: child }
+        };
+        self.request(command).await.map(drop)
+    }
+    /// Record `status` as the latest report of helper `helper` to the
+    /// conversation that started it (RUN-059). It changes only the
+    /// helper's own conversation.
+    pub fn report(
+        &self,
+        helper: Id,
+        status: String,
+        detail: Option<String>,
+        progress: Option<u8>,
+    ) -> Result<HelperReport, ErrorReport> {
+        self.record_report(helper, status, detail, progress)
+            .map_err(|e| crate::error::report(&DelegatorError::from(e)))
+    }
+    fn record_report(
+        &self,
+        helper: Id,
+        status: String,
+        detail: Option<String>,
+        progress: Option<u8>,
+    ) -> Result<HelperReport> {
+        let mut store = self.base.lock()?;
+        let thread = store.thread_mut(helper)?;
+        check(
+            thread.parent.is_some(),
+            GatewayError::Invalid("only a helper reports to a parent"),
+        )?;
+        let report = HelperReport {
+            status,
+            detail,
+            progress,
+            at: crate::provider::now(),
+            number: thread.report.as_ref().map_or(1, |r| r.number + 1),
+        };
+        thread.report = Some(Box::new(report.clone()));
+        store.persist(Some(EventKind::ThreadChanged { id: helper }))?;
+        Ok(report)
     }
     /// Cancel `child`'s run and its own subagents' runs.
     pub async fn cancel(&self, child: Id) -> Result<(), ErrorReport> {
