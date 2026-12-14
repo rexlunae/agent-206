@@ -35,9 +35,9 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, HubGgufFile,
-    HubModelSummary, JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
-    JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MAX_DEPLOY_LOG_LINES,
-    MIN_JOSHUA_PORT, UnknownJoshuaBackend,
+    HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend, JoshuaHost, JoshuaHostBackends,
+    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions,
+    MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,

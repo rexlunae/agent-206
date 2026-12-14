@@ -270,7 +270,7 @@ fn build_flags(backends: &[JoshuaBackend]) -> String {
 fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
     instance.installed_version.as_ref()?;
     let wanted = wanted_backends(&instance.config, instance.host_backends.as_ref())?;
-    match &instance.installed_backends {
+    match &instance.built_backends() {
         None if wanted.is_empty() => None,
         None => Some(format!(
             "This joshua was not built by Agent 206, so it may lack {} support. Reinstall to build it with {}.",
@@ -1120,7 +1120,7 @@ fn DeployTab(
     let id = instance.config.id;
     let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
-    let installed_build = match &instance.installed_backends {
+    let installed_build = match &instance.built_backends() {
         Some(backends) if backends.is_empty() => "CPU only".to_owned(),
         Some(backends) => format!("{} ({})", backend_names(backends), build_flags(backends)),
         None => "unknown (not built by Agent 206)".to_owned(),
@@ -1732,7 +1732,12 @@ mod tests {
         let reason = rebuild_reason(&instance).expect("the chosen set changed");
         assert!(reason.contains("--features cuda,vulkan"), "{reason}");
 
+        // Another instance's CUDA+Vulkan build on this account serves as is.
         instance.installed_backends = None;
+        instance.binary_path = Some("/home/u/.cargo/joshua-builds/cuda-vulkan/bin/joshua".into());
+        assert_eq!(rebuild_reason(&instance), None, "a matching shared build");
+
+        instance.binary_path = Some("/home/u/.cargo/bin/joshua".into());
         let reason = rebuild_reason(&instance).expect("built elsewhere");
         assert!(reason.contains("not built by Agent 206"), "{reason}");
 
