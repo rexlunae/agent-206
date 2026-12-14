@@ -55,9 +55,11 @@ pub enum EnvironmentsAction {
 }
 
 fn version(client: &Client) -> Result<()> {
-    if client.version() < a206_broker::ENVIRONMENTS_VERSION {
+    // Version 39 is the first that locks idle environments (ENV-021); an
+    // older broker would leave one open past its lock period.
+    if client.version() < a206_broker::INACTIVITY_VERSION {
         bail!(
-            "the running vault broker does not support environments; run `agent206 vault stop`, then retry"
+            "the running vault broker is too old for environments; run `agent206 vault stop`, then retry"
         );
     }
     Ok(())
@@ -86,13 +88,16 @@ fn print(environments: &[EnvironmentState]) {
     }
     for e in environments {
         let d = &e.record.draft;
+        let state = match (e.unlocked, e.locks_in) {
+            (false, _) => "locked".to_owned(),
+            (true, None) => "unlocked".to_owned(),
+            (true, Some(seconds)) => {
+                format!("unlocked, locks in {}:{:02}", seconds / 60, seconds % 60)
+            }
+        };
         println!(
-            "{}\t{}\ticon {}\tcolour {}\tlocks after {} min",
-            d.name,
-            if e.unlocked { "unlocked" } else { "locked" },
-            d.icon,
-            d.color,
-            d.lock_minutes
+            "{}\t{}\ticon {}\tcolour {}\tlocks after {} min without input",
+            d.name, state, d.icon, d.color, d.lock_minutes
         );
     }
 }
@@ -149,14 +154,31 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
             EnvironmentsAction::Unlock { name } => {
                 let found = find(&mut client, &name).await?;
                 step_up(&mut client).await?;
-                // The pairing is for the environment's gateway, which a
-                // later version starts; this command opens its vault only.
-                client
+                let Reply::EnvironmentPairing { token } = client
                     .call(Request::UnlockEnvironment {
                         id: found.record.id,
                     })
-                    .await?;
-                println!("Unlocked environment {}", found.record.draft.name);
+                    .await?
+                else {
+                    bail!("unexpected broker reply");
+                };
+                let inner = a206_broker::environment_root(root, found.record.id);
+                // The unlock replaced the environment's pairing: a gateway
+                // already serving takes the new one, or it would lose its
+                // broker; otherwise one starts with it.
+                if a206_runtime::service::connect(&inner, false, false)
+                    .await
+                    .is_ok()
+                {
+                    a206_runtime::vault::pair_running_gateway(&inner, token.expose()).await?;
+                } else {
+                    a206_runtime::service::start_sealed(&inner, token.expose()).await?;
+                }
+                println!(
+                    "Unlocked environment {}; its gateway serves {}",
+                    found.record.draft.name,
+                    inner.display()
+                );
             }
             EnvironmentsAction::Lock { name } => {
                 let found = find(&mut client, &name).await?;

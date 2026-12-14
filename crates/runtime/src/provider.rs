@@ -935,6 +935,29 @@ pub async fn verify_pairing(
             _connection: connection,
         })
 }
+/// A sealed environment's gateway, starting: prove `pairing` to the
+/// environment's own broker, then take its store key (ENV-013). The proven
+/// connection is the pairing's anchor, as after `verify_pairing`.
+#[cfg(unix)]
+pub async fn sealed_store_key(
+    root: &std::path::Path,
+    pairing: &a206_core::BrokerPairing,
+) -> Result<(zeroize::Zeroizing<String>, PairingAnchor), ProviderError> {
+    let mut connection = paired_client(root, Some(pairing)).await?;
+    match connection
+        .call(a206_broker::Request::StoreKey)
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::StoreKey { key } => Ok((
+            zeroize::Zeroizing::new(key.expose().to_owned()),
+            PairingAnchor {
+                _connection: connection,
+            },
+        )),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
 #[cfg(not(unix))]
 pub async fn verify_pairing(
     _: &std::path::Path,

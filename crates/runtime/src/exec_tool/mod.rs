@@ -3,8 +3,9 @@
 //! Landlock on Linux, Seatbelt on macOS).
 //!
 //! The tool declares only [`Capability::Execute`], and its host policy is
-//! `Ask`, so every call waits for the user's approval of that exact command
-//! and runs only in a conversation granted Execute. Inside the sandbox the
+//! `Ask`, so every call waits for the user's approval of that exact command,
+//! unless the conversation's approval mode runs commands (D-21), and runs
+//! only in a conversation granted Execute. Inside the sandbox the
 //! command holds nothing beyond the conversation's scope: the project is
 //! readable with `ReadWorkspace` and writable with `WriteWorkspace`, the host
 //! network is shared only with `Network`, and gateway state and the
@@ -48,6 +49,11 @@ pub const NAME: &str = "execute_command";
 pub const PROCESS: &str = "process";
 /// Gives a background session input.
 pub const PROCESS_WRITE: &str = "process_write";
+/// The tools that run or drive a sandboxed command. Their host policy is
+/// Ask so that the user's own per-tool Allow never lifts it; only the
+/// conversation's approval mode may (D-21, AUTH-036), and a call it lets run
+/// reaches this host approved.
+pub const COMMANDS: [&str; 2] = [NAME, PROCESS_WRITE];
 pub use sessions::{MAX_INPUT, MAX_PER_THREAD, MAX_SESSIONS};
 /// The source named when the tool is unavailable.
 pub const SOURCE: &str = "native exec";
@@ -452,7 +458,7 @@ impl ExecHost {
                  directory, or a private empty one without project access. It can read the \
                  project only with read access, change it only with write access and use the \
                  network only with network access. Nothing else on the computer is visible, \
-                 and the environment is empty. Every call needs the user's approval. With \
+                 and the environment is empty. Each call may wait for the user's approval. With \
                  `background` it returns a session id at once and the command keeps running: \
                  follow it with `{PROCESS}` and give it input with `{PROCESS_WRITE}`. Add \
                  `terminal` for a program that needs a terminal: it then runs on a pseudo-terminal \
@@ -506,6 +512,9 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
+            // Every call asks, whatever the user's own setting, unless the
+            // conversation's approval mode runs commands (D-21): the gateway
+            // lifts this host's Ask only for that ([`COMMANDS`]).
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
@@ -562,7 +571,7 @@ impl ExecHost {
                  `terminal` takes `keys` too, sent after the text: Enter, Tab, Escape, Space, \
                  Backspace, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown, \
                  F1 to F12 and Ctrl-A to Ctrl-Z (Ctrl-C interrupts, Ctrl-D ends input); its \
-                 input cannot be closed. Every call needs the user's approval, like a command. \
+                 input cannot be closed. Each call may wait for the user's approval, like a command. \
                  If the command does not take the input within a few seconds the call fails \
                  and the rest of the input is withdrawn."
                     .into(),
@@ -583,6 +592,9 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
+            // Every call asks, whatever the user's own setting, unless the
+            // conversation's approval mode runs commands (D-21): the gateway
+            // lifts this host's Ask only for that ([`COMMANDS`]).
             permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
@@ -1379,6 +1391,8 @@ mod tests {
             let [exec, process, write] = listing.tools.as_slice() else {
                 panic!("{listing:?}")
             };
+            // Only an approval mode lifts these Asks (D-21); the host still
+            // refuses an unapproved command below.
             assert_eq!(
                 [exec.permission, process.permission, write.permission],
                 [
