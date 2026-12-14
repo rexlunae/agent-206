@@ -1277,6 +1277,13 @@ impl Gateway {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
             let prev_auto = existing.config.auto_register_provider;
+            if !crate::joshua::same_account(&existing.config.host, &config.host) {
+                // What was installed and probed belongs to the old account.
+                existing.installed_backends = None;
+                existing.installed_version = None;
+                existing.binary_path = None;
+                existing.host_backends = None;
+            }
             existing.config = config.clone();
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
@@ -1429,20 +1436,26 @@ impl Gateway {
     }
 
     async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
-        let (config, root) = {
+        let (config, build, root) = {
             let store = self.lock()?;
             let instance = store
                 .state
                 .joshua_instance(id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
-            (instance.config.clone(), store.root.clone())
+            (
+                instance.config.clone(),
+                joshua_launch_build(instance),
+                store.root.clone(),
+            )
         };
 
         let auth = self.joshua_auth(&config)?;
 
         let (pid, generation) = {
             let mut manager = self.joshua.lock().await;
-            manager.start_instance(&config, &root).await?
+            manager
+                .start_instance(&config, build.as_deref(), &root)
+                .await?
         };
 
         // Mark Starting immediately so the process stays controllable even if interrupted.
@@ -1518,7 +1531,7 @@ impl Gateway {
                     return Err(err.into());
                 }
             };
-        let detection = crate::joshua::detect_binary(&config.host)
+        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
             .await
             .unwrap_or_default();
 
@@ -1651,14 +1664,13 @@ impl Gateway {
     }
 
     async fn refresh_joshua_instance(&self, id: Id) -> Result<Reply> {
-        let config = {
+        let (config, build) = {
             let store = self.lock()?;
-            store
+            let instance = store
                 .state
                 .joshua_instance(id)
-                .ok_or(crate::joshua::JoshuaError::NotFound)?
-                .config
-                .clone()
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            (instance.config.clone(), joshua_launch_build(instance))
         };
         let managed_pid = {
             let mut manager = self.joshua.lock().await;
@@ -1666,9 +1678,17 @@ impl Gateway {
         };
         let auth = self.joshua_auth(&config)?;
         let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
-        let detection = crate::joshua::detect_binary(&config.host)
+        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
             .await
             .unwrap_or_default();
+        // Shown as a recommendation only; a failed probe leaves the last one.
+        let host_backends = match crate::joshua::detect_backends(&config.host).await {
+            Ok(found) => Some(found),
+            Err(err) => {
+                crate::error::handle("detect_joshua_backends", &err);
+                None
+            }
+        };
 
         let provider_id = if run_state.is_running() {
             self.ensure_joshua_provider(id)?
@@ -1691,6 +1711,9 @@ impl Gateway {
             instance.models = models;
             instance.installed_version = detection.installed_version;
             instance.binary_path = detection.binary_path;
+            if host_backends.is_some() {
+                instance.host_backends = host_backends;
+            }
             let copy = instance.clone();
             store.persist(Some(EventKind::JoshuaChanged { id }))?;
             copy
@@ -1728,6 +1751,18 @@ impl Gateway {
         let auth = self.joshua_auth(&config)?;
         let (probed_state, probed_models) =
             crate::joshua::probe_instance(&config, managed_pid, auth).await?;
+        // An instance that chose no backends builds what this host supports
+        // now; the probe runs before the deploy is marked running.
+        let host_backends = match &config.build_backends {
+            Some(_) => None,
+            None => Some(crate::joshua::detect_backends(&config.host).await?),
+        };
+        let backends = config.build_backends.clone().unwrap_or_else(|| {
+            host_backends
+                .as_ref()
+                .map(a206_core::JoshuaHostBackends::recommended)
+                .unwrap_or_default()
+        });
 
         let host = {
             let mut store = self.lock()?;
@@ -1753,10 +1788,19 @@ impl Gateway {
             instance.models = probed_models;
             instance.deploy_running = true;
             instance.deploy_log.clear();
+            if host_backends.is_some() {
+                instance.host_backends = host_backends;
+            }
             instance.push_deploy_line(if update {
                 "Starting joshua update…".to_owned()
             } else {
                 "Starting joshua install…".to_owned()
+            });
+            instance.push_deploy_line(if backends.is_empty() {
+                "Building for CPU only.".to_owned()
+            } else {
+                let names: Vec<&str> = backends.iter().map(|b| b.label()).collect();
+                format!("Building with GPU backends: {}.", names.join(", "))
             });
             let host = instance.config.host.clone();
             store.persist(Some(EventKind::JoshuaChanged { id }))?;
@@ -1766,9 +1810,10 @@ impl Gateway {
         // Detached background install/update job; streams output lines into `deploy_log`
         // and updates `deploy_running` + `installed_version` on completion.
         let gateway = self.clone();
+        let installed = backends.clone();
         tokio::spawn(async move {
             let gw_line = gateway.clone();
-            let result = crate::joshua::install_or_update(&host, update, move |line| {
+            let result = crate::joshua::install_or_update(&host, update, &backends, move |line| {
                 if let Ok(mut store) = gw_line.lock()
                     && let Some(inst) = store
                         .state
@@ -1792,10 +1837,20 @@ impl Gateway {
                     .find(|i| i.config.id == id)
             {
                 inst.deploy_running = false;
+                // An install for an account the instance has since left
+                // says nothing about where it runs now.
+                let moved = !crate::joshua::same_account(&inst.config.host, &host);
                 match result {
+                    Ok(_) if moved => {
+                        inst.push_deploy_line(
+                            "Install finished for the instance's previous host; install again for the new one."
+                                .to_owned(),
+                        );
+                    }
                     Ok(detection) => {
                         inst.installed_version = detection.installed_version;
                         inst.binary_path = detection.binary_path;
+                        inst.installed_backends = Some(installed);
                         inst.push_deploy_line("Install complete.".to_owned());
                     }
                     Err(err) => {
@@ -4496,6 +4551,21 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
         .into())
 }
 
+/// The build a Joshua instance launches; see [`crate::joshua::launch_build`].
+fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::JoshuaBackend>> {
+    let preferred = instance.config.build_backends.clone().or_else(|| {
+        instance
+            .host_backends
+            .as_ref()
+            .map(a206_core::JoshuaHostBackends::recommended)
+    });
+    crate::joshua::launch_build(
+        &instance.config.host,
+        instance.installed_backends.as_deref(),
+        preferred,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5404,6 +5474,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let reply = g
             .request(Request {
@@ -5429,6 +5500,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let err = g
             .request(Request {
@@ -5459,6 +5531,7 @@ mod tests {
             },
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let reply = g
             .request(Request {
@@ -5500,6 +5573,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -5613,6 +5687,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -5697,6 +5772,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -5800,6 +5876,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         g.request(Request {
             id: Id::new_v4(),
@@ -5880,6 +5957,7 @@ mod tests {
             options: JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         g.request(Request {
             id: Id::new_v4(),
@@ -5970,6 +6048,7 @@ mod tests {
                     options: JoshuaServeOptions::default(),
                     credential: None,
                     auto_register_provider: false,
+                    build_backends: None,
                 },
             },
         })
@@ -6395,6 +6474,7 @@ mod tests {
             options: Default::default(),
             credential: Some("joshua-token".into()),
             auto_register_provider: false,
+            build_backends: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
