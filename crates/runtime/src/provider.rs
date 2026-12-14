@@ -38,9 +38,13 @@ pub enum ProviderError {
     Client(#[source] reqwest::Error),
     #[error("provider request failed")]
     Transport(#[source] reqwest::Error),
-    #[error("provider returned HTTP {status}")]
+    #[error("provider returned HTTP {status}{}", .code.as_deref().map(|code| format!(" (code: {code})")).unwrap_or_default())]
     Status {
         status: u16,
+        /// The short machine code in the error body (`error.code`, else
+        /// `error.type`), when the provider sent one. The rest of the body
+        /// is never kept: it can echo prompts or credentials.
+        code: Option<String>,
         /// How long the provider asked the client to wait, when it said.
         retry_after: Option<Duration>,
     },
@@ -221,14 +225,13 @@ pub fn validate_presets(library: &ProviderPresetList) -> Result<(), PresetError>
 }
 async fn response_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
-    // Do not surface upstream error bodies: they can echo credentials or prompts.
-    check(
-        status.is_success(),
-        ProviderError::Status {
+    if !status.is_success() {
+        return Err(ProviderError::Status {
             status: status.as_u16(),
+            code: error_code(response).await,
             retry_after: None,
-        },
-    )?;
+        });
+    }
     let mut stream = response.bytes_stream();
     let mut bytes = vec![];
     while let Some(part) = stream.next().await {
@@ -477,6 +480,7 @@ async fn brokered(
         (200..300).contains(&status),
         ProviderError::Status {
             status,
+            code: body_error_code(&body),
             retry_after: None,
         },
     )?;
@@ -1739,14 +1743,14 @@ async fn stream_direct(
     }
     let response = request.send().await.map_err(transport)?;
     let status = response.status();
-    // Do not surface upstream error bodies: they can echo credentials or prompts.
-    check(
-        status.is_success(),
-        ProviderError::Status {
+    if !status.is_success() {
+        let retry_after = crate::retry::retry_after(response.headers());
+        return Err(ProviderError::Status {
             status: status.as_u16(),
-            retry_after: crate::retry::retry_after(response.headers()),
-        },
-    )?;
+            code: error_code(response).await,
+            retry_after,
+        });
+    }
     let mut stream = response.bytes_stream();
     let mut total = 0;
     while let Some(part) = stream.next().await {
@@ -1784,6 +1788,7 @@ async fn stream_brokered(
             (200..300).contains(&status),
             ProviderError::Status {
                 status,
+                code: body_error_code(&body),
                 retry_after: None,
             },
         )?;
@@ -1798,6 +1803,7 @@ async fn stream_brokered(
         (200..300).contains(&status),
         ProviderError::Status {
             status,
+            code: None,
             retry_after: None,
         },
     )?;
@@ -2141,24 +2147,61 @@ impl StreamedReply {
         })
     }
 }
+/// The most of an error body read for its code.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+/// The machine code of a failed response's body, read up to
+/// [`MAX_ERROR_BODY`]. Nothing else of the body is kept.
+async fn error_code(response: reqwest::Response) -> Option<String> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(Ok(part)) = stream.next().await {
+        body.extend_from_slice(&part);
+        if body.len() > MAX_ERROR_BODY {
+            return None;
+        }
+    }
+    body_error_code(&body)
+}
+/// `error.code`, else `error.type`, of an OpenAI- or Anthropic-style error
+/// body, when it is a short machine code.
+fn body_error_code(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    short_code(value.get("error")?, &["code", "type"])
+}
 /// An in-stream error event. Only a short machine code is kept: messages can
 /// echo prompts or credentials.
 fn upstream_error(error: &Value, fields: &[&str]) -> ProviderError {
-    let code = fields
-        .iter()
-        .find_map(|field| match error.get(field)? {
-            Value::String(code) => Some(code.clone()),
-            Value::Number(code) => Some(code.to_string()),
-            _ => None,
+    ProviderError::Upstream {
+        code: short_code(error, fields),
+    }
+}
+/// The first of `fields` in `error` that is a machine code, as
+/// [`machine_code`] decides; a field that is not one is skipped.
+fn short_code(error: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|field| {
+        let code = match error.get(field)? {
+            Value::String(code) => code.clone(),
+            Value::Number(code) => code.to_string(),
+            _ => return None,
+        };
+        machine_code(&code).then_some(code)
+    })
+}
+/// Whether `code` reads as a provider's machine code (`model_load_failed`,
+/// `INVALID_ARGUMENT`, `429`) rather than something a provider echoed back,
+/// such as a key: at most 64 bytes of words joined by `_`, `-` or `.`, each
+/// word at most 24 bytes and either all letters or all digits. Credentials
+/// and ids mix letters with digits, so they never pass and never reach an
+/// error report or log.
+fn machine_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= 64
+        && code.split(['_', '-', '.']).all(|word| {
+            !word.is_empty()
+                && word.len() <= 24
+                && (word.bytes().all(|b| b.is_ascii_alphabetic())
+                    || word.bytes().all(|b| b.is_ascii_digit()))
         })
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 64
-                && code
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        });
-    ProviderError::Upstream { code }
 }
 /// Text and reasoning one stream event appended.
 #[derive(Debug, Default)]
@@ -2210,6 +2253,61 @@ pub(crate) fn message_content(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_response_keeps_only_its_short_error_code() {
+        let code = "model_load_failed".to_owned();
+        let secret = Id::new_v4().to_string();
+        let body = serde_json::json!({
+            "error": { "message": secret, "type": "invalid_request_error", "code": code }
+        });
+        let found = body_error_code(body.to_string().as_bytes());
+        assert_eq!(found.as_deref(), Some(code.as_str()));
+        let error = ProviderError::Status {
+            status: 422,
+            code: found,
+            retry_after: None,
+        };
+        let shown = error.to_string();
+        assert!(shown.contains(&code) && shown.contains("422"));
+        assert!(!shown.contains(&secret));
+
+        // A null code falls back to the type; prose or non-JSON gives none.
+        let typed = serde_json::json!({ "error": { "type": "server_error", "code": null } });
+        assert_eq!(
+            body_error_code(typed.to_string().as_bytes()).as_deref(),
+            Some("server_error")
+        );
+        // An unusable code is skipped for a usable type, and a key-shaped
+        // value is never kept.
+        for unusable in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(65)),
+            serde_json::json!("sk-proj-Ab3dEf9hIjK2mN"),
+            serde_json::json!(Id::new_v4().to_string()),
+        ] {
+            let body = serde_json::json!({
+                "error": { "code": unusable, "type": "model_load_failed" }
+            });
+            assert_eq!(
+                body_error_code(body.to_string().as_bytes()).as_deref(),
+                Some("model_load_failed"),
+                "{unusable}"
+            );
+        }
+        let keyed = serde_json::json!({ "error": { "code": "key-a1b2c3d4e5" } });
+        assert_eq!(body_error_code(keyed.to_string().as_bytes()), None);
+        for code in [
+            "INVALID_ARGUMENT",
+            "429",
+            "rate_limit_exceeded",
+            "overloaded.error",
+        ] {
+            assert!(machine_code(code), "{code}");
+        }
+        let prose = serde_json::json!({ "error": { "code": "not a code: has spaces" } });
+        assert_eq!(body_error_code(prose.to_string().as_bytes()), None);
+        assert_eq!(body_error_code(b"<html>bad gateway</html>"), None);
+    }
     fn attached(size: usize) -> (ImageAttachment, Vec<u8>) {
         let bytes: Vec<u8> = Id::new_v4()
             .as_bytes()
