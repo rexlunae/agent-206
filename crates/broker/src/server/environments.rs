@@ -12,6 +12,10 @@ use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
+/// A file every environment's directory holds, so that an ordinary
+/// (unsealed) gateway refuses to start there (ENV-003). It is empty.
+pub const ENVIRONMENT_MARKER: &str = "environment";
+
 /// Where an environment's profile lives: named by its id alone (ENV-002),
 /// kept short so its sockets fit the platform's path limit.
 pub fn environment_root(main_root: &Path, id: uuid::Uuid) -> std::path::PathBuf {
@@ -382,7 +386,16 @@ pub async fn serve_environment(
             "the main broker did not send the environment's key first",
         ));
     };
-    let (lock, listener, shared) = match super::bind(root, true) {
+    let marked = std::fs::create_dir_all(root).and_then(|()| {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(root.join(ENVIRONMENT_MARKER))
+            .map(drop)
+    });
+    let (lock, listener, shared) = match marked.and_then(|()| super::bind(root, true)) {
         Ok(bound) => bound,
         Err(error) => {
             tell(

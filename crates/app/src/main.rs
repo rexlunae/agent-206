@@ -110,6 +110,10 @@ mod native {
             stdio: bool,
             #[arg(long, hide = true)]
             daemon: bool,
+            /// Serve a sealed environment's gateway; its pairing arrives on
+            /// standard input.
+            #[arg(long, hide = true, requires = "daemon")]
+            sealed: bool,
             #[arg(long, hide = true, conflicts_with = "start")]
             no_start: bool,
             #[arg(long, hide = true)]
@@ -1318,6 +1322,7 @@ mod native {
                     command,
                     stdio,
                     daemon,
+                    sealed,
                     no_start,
                     start,
                 } = action
@@ -1377,7 +1382,9 @@ mod native {
                         }
                         return Ok(());
                     }
-                    return if daemon {
+                    return if daemon && sealed {
+                        Ok(a206_runtime::service::sealed_daemon(&root).await?)
+                    } else if daemon {
                         Ok(a206_runtime::service::daemon(&root, start).await?)
                     } else if stdio {
                         Ok(a206_runtime::service::stdio(&root, !no_start, start).await?)

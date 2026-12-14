@@ -170,3 +170,83 @@ async fn environment_brokers_run_as_their_own_processes() -> Result<()> {
     tokio::time::timeout(support::TIMEOUT, broker.wait()).await??;
     Ok(())
 }
+
+/// ENV-003, ENV-013, ENV-022: a sealed gateway takes its store key from its
+/// environment's broker, keeps its state encrypted, and stops when the
+/// environment locks.
+#[tokio::test]
+async fn a_sealed_gateway_encrypts_its_state_and_stops_on_lock() -> Result<()> {
+    use a206_broker::{Client, Reply, Request, Role, WireSecret, environment_root};
+    use tokio::io::AsyncWriteExt;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().to_owned();
+    let mut broker = vault(&root, &["broker"])?
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut user = tokio::time::timeout(support::TIMEOUT, async {
+        loop {
+            if let Ok(client) = Client::connect(&root, Role::User).await {
+                break client;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    user.call(Request::Unlock {
+        password: WireSecret::new(uuid::Uuid::new_v4().to_string()),
+        totp: None,
+        create: true,
+    })
+    .await?;
+    let Reply::Environment(record) = user
+        .call(Request::CreateEnvironment {
+            draft: a206_vault::EnvironmentDraft::new("Sealed", "lock", "violet"),
+        })
+        .await?
+    else {
+        anyhow::bail!("unexpected reply");
+    };
+    let Reply::EnvironmentPairing { token } = user
+        .call(Request::UnlockEnvironment { id: record.id })
+        .await?
+    else {
+        anyhow::bail!("unexpected reply");
+    };
+    let inner = environment_root(&root, record.id);
+    let mut gateway = Command::new(support::binary()?)
+        .arg("--data-dir")
+        .arg(&inner)
+        .args(["gateway", "--daemon", "--sealed"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = gateway.stdin.take().expect("piped");
+    stdin
+        .write_all(format!("{}\n", token.expose()).as_bytes())
+        .await?;
+    drop(stdin);
+    let socket = inner.join("gateway.sock");
+    tokio::time::timeout(support::TIMEOUT, async {
+        while tokio::net::UnixStream::connect(&socket).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    // Its state is encrypted: no SQLite header, no readable schema.
+    let state = std::fs::read(inner.join("state.sqlite3"))?;
+    assert!(!state.is_empty());
+    assert!(!state.starts_with(b"SQLite format 3"));
+    assert!(!state.windows(8).any(|w| w == b"snapshot"));
+    // Locking the environment stops its gateway.
+    user.call(Request::LockEnvironment { id: record.id })
+        .await?;
+    tokio::time::timeout(support::TIMEOUT, gateway.wait()).await??;
+    assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+    user.call(Request::Shutdown).await?;
+    tokio::time::timeout(support::TIMEOUT, broker.wait()).await??;
+    Ok(())
+}

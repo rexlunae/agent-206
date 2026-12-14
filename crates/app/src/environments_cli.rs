@@ -149,14 +149,27 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
             EnvironmentsAction::Unlock { name } => {
                 let found = find(&mut client, &name).await?;
                 step_up(&mut client).await?;
-                // The pairing is for the environment's gateway, which a
-                // later version starts; this command opens its vault only.
-                client
+                let Reply::EnvironmentPairing { token } = client
                     .call(Request::UnlockEnvironment {
                         id: found.record.id,
                     })
-                    .await?;
-                println!("Unlocked environment {}", found.record.draft.name);
+                    .await?
+                else {
+                    bail!("unexpected broker reply");
+                };
+                let inner = a206_broker::environment_root(root, found.record.id);
+                // A gateway already serving keeps its own pairing.
+                if a206_runtime::service::connect(&inner, false, false)
+                    .await
+                    .is_err()
+                {
+                    a206_runtime::service::start_sealed(&inner, token.expose()).await?;
+                }
+                println!(
+                    "Unlocked environment {}; its gateway serves {}",
+                    found.record.draft.name,
+                    inner.display()
+                );
             }
             EnvironmentsAction::Lock { name } => {
                 let found = find(&mut client, &name).await?;

@@ -22,7 +22,8 @@ use zeroize::Zeroizing;
 mod credentials;
 mod environments;
 pub use environments::{
-    InProcessLauncher, Launched, Launcher, ProcessLauncher, environment_root, serve_environment,
+    ENVIRONMENT_MARKER, InProcessLauncher, Launched, Launcher, ProcessLauncher, environment_root,
+    serve_environment,
 };
 mod import;
 mod irc;

@@ -42,14 +42,25 @@ pub enum ServiceError {
     Task(#[from] tokio::task::JoinError),
     #[error("Windows named-pipe gateway transport is not implemented")]
     Unsupported,
+    #[error("the environment's vault did not give this gateway its store key")]
+    StoreKey(#[source] crate::provider::ProviderError),
+    #[error("the environment's pairing did not arrive on standard input")]
+    NoPairing,
+    #[error(
+        "the environment's gateway did not become ready; it keeps no log, so start it with `agent206 environments unlock` again"
+    )]
+    SealedNotReady,
 }
 impl crate::error::Classified for ServiceError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::Stopped | Self::NotRunning | Self::NotReady { .. } | Self::Unsupported => {
-                ErrorKind::Unavailable
-            }
+            Self::Stopped
+            | Self::NotRunning
+            | Self::NotReady { .. }
+            | Self::SealedNotReady
+            | Self::Unsupported => ErrorKind::Unavailable,
             Self::MarkStopped(_) => ErrorKind::Storage,
+            Self::StoreKey(_) | Self::NoPairing => ErrorKind::PermissionDenied,
             Self::CurrentExe(_) | Self::Task(_) => ErrorKind::Internal,
             // `transparent` hides the store error from the chain.
             Self::Store(error) => return crate::error::classify(error),
@@ -140,13 +151,56 @@ pub enum SocketPathError {
 }
 #[cfg(unix)]
 pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
+    daemon_with(root, explicit, None).await
+}
+
+/// Serve a sealed environment's gateway (ENV-003, ENV-013): its pairing
+/// arrives as one line on standard input; with it the gateway takes its
+/// store key from the environment's broker, keeps it only in memory, and
+/// opens its encrypted state. Started only explicitly, by a client that has
+/// just unlocked the environment.
+#[cfg(unix)]
+pub async fn sealed_daemon(root: &Path) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = zeroize::Zeroizing::new(String::new());
+    tokio::io::BufReader::new(tokio::io::stdin())
+        .read_line(&mut line)
+        .await
+        .map_err(ServiceError::Stdin)?;
+    let token = line.trim();
+    crate::error::check(!token.is_empty(), ServiceError::NoPairing)?;
+    let pairing = a206_core::BrokerPairing::new(token.to_owned());
+    daemon_with(root, true, Some(pairing)).await
+}
+
+#[cfg(unix)]
+async fn daemon_with(
+    root: &Path,
+    explicit: bool,
+    sealed: Option<a206_core::BrokerPairing>,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::net::UnixListener;
     let lifecycle = lifecycle_guard(root).await?;
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
     let path = root.join("gateway.sock");
     validate_socket_path(&path).map_err(ServiceError::SocketPath)?;
-    let gateway = crate::gateway::Gateway::open(root)?;
+    let sealed_watch = sealed.is_some();
+    let gateway = match sealed {
+        None => crate::gateway::Gateway::open(root)?,
+        Some(pairing) => {
+            let (key, anchor) = crate::provider::sealed_store_key(root, &pairing)
+                .await
+                .map_err(ServiceError::StoreKey)?;
+            let key = crate::store::StoreKey::new(key.to_string())?;
+            let gateway = crate::gateway::Gateway::open_sealed(root, &key)?;
+            drop(key);
+            gateway.adopt_pairing(pairing, anchor);
+            gateway
+        }
+    };
+    let sealed =
+        sealed_watch.then(|| tokio::spawn(stop_when_locked(root.to_owned(), gateway.clone())));
     // Repeat under the acquired store lock: an automatic starter can race stop.
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
     let refresh = tokio::spawn(refresh_catalogs(gateway.clone()));
@@ -241,7 +295,37 @@ pub async fn daemon(root: &Path, explicit: bool) -> Result<()> {
     if let Err(error) = tickets.await {
         crate::error::handle("ticket_work", &error);
     }
+    if let Some(watch) = sealed {
+        watch.abort();
+    }
     Ok(())
+}
+
+/// A sealed gateway lives only while its environment's broker does: that
+/// broker ends when the environment locks, and then this gateway stops, so
+/// no process keeps the store key (ENV-022, ENV-024).
+#[cfg(unix)]
+async fn stop_when_locked(root: PathBuf, gateway: crate::gateway::Gateway) {
+    use tokio::io::AsyncReadExt;
+    // An idle connection the broker closes when it stops; it never greets.
+    if let Ok(mut watch) = tokio::net::UnixStream::connect(a206_broker::socket_path(&root)).await {
+        let mut byte = [0u8; 1];
+        // Any outcome, end or error, means the broker went away.
+        watch.read(&mut byte).await.ignore();
+    }
+    let response = gateway
+        .request(a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body: a206_core::Command::Shutdown,
+        })
+        .await;
+    if let a206_core::Reply::Error(report) = &response.body {
+        tracing::warn!(
+            error = report as &dyn std::error::Error,
+            "a sealed gateway could not drain before stopping"
+        );
+    }
+    gateway.stop_signal().cancel();
 }
 #[cfg(unix)]
 pub async fn connect(root: &Path, start: bool, explicit: bool) -> Result<tokio::net::UnixStream> {
@@ -302,6 +386,50 @@ pub async fn connect(root: &Path, start: bool, explicit: bool) -> Result<tokio::
         log: root.join("gateway.log"),
     })
 }
+/// Start a sealed environment's gateway with the pairing its main broker
+/// just returned, and wait until it serves (ENV-001). Its standard error is
+/// discarded: an unsealed log would hold what the environment seals
+/// (ENV-004).
+#[cfg(unix)]
+pub async fn start_sealed(root: &Path, pairing: &str) -> Result<tokio::net::UnixStream> {
+    use tokio::io::AsyncWriteExt;
+    let path = root.join("gateway.sock");
+    validate_socket_path(&path).map_err(ServiceError::SocketPath)?;
+    let mut child =
+        tokio::process::Command::new(std::env::current_exe().map_err(ServiceError::CurrentExe)?)
+            .arg("--data-dir")
+            .arg(root)
+            .args(["gateway", "--daemon", "--sealed"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(ServiceError::Spawn)?;
+    let line = zeroize::Zeroizing::new(format!("{pairing}\n"));
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(ServiceError::Spawn)?;
+    }
+    for _ in 0..200 {
+        if let Ok(stream) = tokio::net::UnixStream::connect(&path).await {
+            tokio::spawn(async move {
+                // Reaps the detached daemon.
+                child.wait().await.ignore();
+            });
+            return Ok(stream);
+        }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The readiness failure below is the error reported; the kill is cleanup.
+    child.kill().await.ignore();
+    Err(ServiceError::SealedNotReady)
+}
+
 #[cfg(unix)]
 pub async fn stdio(root: &Path, start: bool, explicit: bool) -> Result<()> {
     let stream = connect(root, start, explicit).await?;

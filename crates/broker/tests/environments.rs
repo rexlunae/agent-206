@@ -177,6 +177,8 @@ async fn unlocking_starts_a_sealed_broker_for_that_environment() {
     assert!(states.iter().any(|e| e.record.id == b.id && !e.unlocked));
     // The environment's directory is named by its id alone (ENV-002).
     assert!(a_root.join("vault").join("secrets.json").exists());
+    // It is marked, so an unsealed gateway refuses to start there (ENV-003).
+    assert!(a_root.join(a206_broker::ENVIRONMENT_MARKER).exists());
     assert!(!environment_root(&root, b.id).exists());
 
     let mut inside = Client::connect(&a_root, Role::User).await.unwrap();

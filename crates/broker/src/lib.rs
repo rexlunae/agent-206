@@ -18,8 +18,8 @@ pub use client::{
 pub use proto::*;
 #[cfg(unix)]
 pub use server::{
-    InProcessLauncher, Launched, Launcher, ProcessLauncher, environment_root, serve,
-    serve_environment, serve_with,
+    ENVIRONMENT_MARKER, InProcessLauncher, Launched, Launcher, ProcessLauncher, environment_root,
+    serve, serve_environment, serve_with,
 };
 
 pub fn socket_path(root: &std::path::Path) -> std::path::PathBuf {

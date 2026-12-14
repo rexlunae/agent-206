@@ -167,6 +167,12 @@ impl PartialReply {
 /// match the variant; every wrapped failure keeps its cause in `source()`.
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
+    /// The command would write files a sealed environment cannot seal yet
+    /// (ENV-004).
+    #[error(
+        "{0} is not available in a sealed environment yet: it would write files the environment cannot seal"
+    )]
+    Sealed(&'static str),
     /// The command failed validation.
     #[error("{0}")]
     Invalid(&'static str),
@@ -336,6 +342,7 @@ impl crate::error::Classified for GatewayError {
     fn kind(&self) -> Option<ErrorKind> {
         use crate::error::classify;
         Some(match self {
+            Self::Sealed(_) => ErrorKind::Unavailable,
             Self::Invalid(_)
             | Self::DownloadUrl(_)
             | Self::Search(_)
@@ -549,6 +556,8 @@ pub struct Gateway {
     pauses: Arc<tokio::sync::watch::Sender<u64>>,
     /// Held only in memory: a restart needs a fresh pairing from the user.
     pairing: Arc<Mutex<Option<Paired>>>,
+    /// This gateway serves a sealed environment (ENV-003).
+    sealed: bool,
     /// Orders PairBroker commands, so a slow older verification never
     /// replaces a newer pairing.
     pair_requests: Arc<std::sync::atomic::AtomicU64>,
@@ -743,10 +752,77 @@ fn journal_form(command: &Command) -> std::borrow::Cow<'_, Command> {
     }
 }
 
+/// What a command would write beside the database, unsealed, if a sealed
+/// environment ran it (ENV-004): agent, profile and team files, installed
+/// extensions, downloads, local models, imports and coding backends' homes.
+/// Sealing these is later work; until then the environment refuses them.
+fn unsealed_writes(command: &Command) -> Option<&'static str> {
+    Some(match command {
+        Command::SaveAgent { .. }
+        | Command::DeleteAgent { .. }
+        | Command::PersonalityProposal { .. }
+        | Command::ApplyMigration { .. }
+        | Command::ConfirmMigration { .. } => "Saving agents",
+        Command::SaveAgentProfile { .. } | Command::SaveAgentTeam { .. } => {
+            "Saving agent profiles and teams"
+        }
+        Command::InstallExtension { .. }
+        | Command::UninstallExtension { .. }
+        | Command::InstallProposal { .. } => "Installing extensions",
+        Command::Download { .. } | Command::DownloadHubModel { .. } => "Downloading",
+        Command::StartJoshua { .. }
+        | Command::SaveJoshuaInstance { .. }
+        | Command::DeleteJoshuaInstance { .. }
+        | Command::StartJoshuaInstance { .. }
+        | Command::InstallJoshua { .. }
+        | Command::LoadJoshuaModel { .. }
+        | Command::DeleteJoshuaModel { .. } => "Running local models",
+        Command::PreviewImport { .. }
+        | Command::PreviewSourceImport { .. }
+        | Command::ApplyImport { .. } => "Importing",
+        Command::SetBackend { .. } | Command::SetAcpAgent { .. } => "Using coding backends",
+        _ => return None,
+    })
+}
+
 impl Gateway {
     pub fn open(root: &Path) -> Result<Self, StoreError> {
-        let mut store = Store::open(root)?;
-        let images = crate::images::Images::new(root);
+        Self::open_store(root, Store::open(root)?)
+    }
+
+    /// Open a sealed environment's gateway with its store key (ENV-003).
+    pub fn open_sealed(root: &Path, key: &crate::store::StoreKey) -> Result<Self, StoreError> {
+        Self::open_store(root, Store::open_sealed(root, key)?)
+    }
+
+    /// Keep a pairing the gateway already proved while it started, as a
+    /// sealed environment's gateway does before it can open its state.
+    pub fn adopt_pairing(
+        &self,
+        pairing: a206_core::BrokerPairing,
+        anchor: provider::PairingAnchor,
+    ) {
+        let order = self
+            .pair_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Nothing else has run yet, so the lock cannot be poisoned; if it
+        // were, the value it guards is replaced whole.
+        *self.pairing.lock().unwrap_or_else(|e| e.into_inner()) = Some(Paired {
+            pairing,
+            _anchor: anchor,
+            order,
+        });
+        self.paired.notify_one();
+        self.pairings
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    fn open_store(root: &Path, mut store: Store) -> Result<Self, StoreError> {
+        let sealed = store.sealer.is_some();
+        let images = match &store.sealer {
+            Some(sealer) => crate::images::Images::sealed(root, sealer.clone()),
+            None => crate::images::Images::new(root),
+        };
         // Images staged but never sent, and partial writes, are not kept
         // across a restart. A failure leaves unused files only.
         let referenced: BTreeSet<&str> = store
@@ -845,6 +921,7 @@ impl Gateway {
             }
         };
         let mut gateway = Self {
+            sealed,
             admission: Arc::new(Mutex::new(Admission::default())),
             identity,
             shutdown_committed: Arc::new(tokio::sync::Mutex::new(false)),
@@ -2093,6 +2170,11 @@ impl Gateway {
     ) -> (Result<Reply>, bool) {
         let id = request.id;
         let operation = request.body.name();
+        if self.sealed
+            && let Some(feature) = unsealed_writes(&request.body)
+        {
+            return (Err(GatewayError::Sealed(feature)), false);
+        }
         let is_shutdown = matches!(request.body, Command::Shutdown);
         let _active = if !matches!(
             request.body,
@@ -4562,6 +4644,46 @@ mod tests {
         };
         assert_eq!(message.reasoning, kept);
         assert!(message.reasoning_shortened);
+    }
+
+    /// ENV-004: a sealed gateway refuses commands that would write files it
+    /// cannot seal yet, and serves the rest.
+    #[tokio::test]
+    async fn a_sealed_gateway_refuses_unsealed_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = crate::store::StoreKey::new(format!(
+            "{}{}",
+            Id::new_v4().simple(),
+            Id::new_v4().simple()
+        ))
+        .unwrap();
+        let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
+        let reply = gateway
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StartJoshua {
+                    label: Id::new_v4().to_string(),
+                    model_file: Id::new_v4().to_string(),
+                    port: 1,
+                    remote: None,
+                },
+            })
+            .await;
+        let Reply::Error(report) = reply.body else {
+            panic!("a sealed gateway ran a command that writes unsealed files");
+        };
+        assert_eq!(report.kind, ErrorKind::Unavailable);
+        assert!(report.message.contains("sealed environment"));
+        let reply = gateway
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::Snapshot,
+            })
+            .await;
+        assert!(matches!(reply.body, Reply::Snapshot(_)));
+        // An ordinary gateway does not refuse it for being sealed.
+        let plain = tempfile::tempdir().unwrap();
+        assert!(!Gateway::open(plain.path()).unwrap().sealed);
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ structure:
 | Gateways, clients | 11 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 4 | 7 | 19 | 0 |
+| Environments | 9 | 8 | 13 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
@@ -311,20 +311,27 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Environment records, keys and brokers exist; sealed gateways, locking on
-inactivity and windows do not. The order to build the rest is step 13 below.
+Environment records, keys, brokers and sealed gateways exist; sealing the
+files the gateway keeps beside its database, locking on inactivity and windows
+do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
-| ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
+| ENV-001 | Conforms | Unlocking starts the environment's own broker, then its own gateway (`agent206 gateway --daemon --sealed`, pairing token on stdin), each in the environment's directory (`a_sealed_gateway_encrypts_its_state_and_stops_on_lock` in `crates/app/tests/vault.rs`) |
+| ENV-002 | Conforms | Directories are `env/<16 hex of a random id>` (`environment_directory`); names, icons and colours live only in the main vault |
+| ENV-003 | Partial | The database (SQLCipher, keyed by the store key, temporary tables in memory) and staged images (`Images::sealed`, keyed file names) are sealed, and the sealed gateway discards its log output; an environment's directory carries a marker (`ENVIRONMENT_MARKER`) so an unsealed gateway refuses to open there (`StoreError::Environment`); agent, profile and team files, extensions, coding backends, imports, downloads and local models are refused in a sealed gateway (`unsealed_writes`) until they are sealed too; the environment broker's own log is not sealed |
+| ENV-004 | Partial | A sealed gateway refuses every command that would write those files in the clear; `$EDITOR` hand-offs are not yet refused, since no CLI command targets an environment yet |
+| ENV-005 | Missing | No client adds projects to an environment yet |
+| ENV-006 | Conforms | SQLCipher pages and XChaCha20-Poly1305 files with fresh random nonces; a wrong key or a damaged file is reported (`StoreError::Sealed`, `SealError::Corrupted`), never read as empty (`sealed_state_is_encrypted_and_opens_only_with_its_key`, `sealed::tests`) |
+| ENV-007 | Conforms | `agent206 environments` refuses `--gateway` and `--remote`; environments start only beside the local main broker, and the web client reaches only the main gateway |
 | ENV-010, ENV-011, ENV-012 | Conforms | `Vault::create_environment` keeps records and 256-bit keys under reserved `__a206_` keys (`a206-vault` environments tests); the main broker writes the key only to the environment's own broker on its stdin pipe (`server/environments.rs`; `crates/broker/tests/environments.rs`, `crates/app/tests/vault.rs` with real processes) |
-| ENV-013 | Partial | The store key is made in the environment's vault on first open and given only to that environment's paired gateway (`Request::StoreKey`, refused by the main broker and to users); no gateway asks for it yet |
+| ENV-013 | Conforms | The store key is made in the environment's vault on first open and given only to that environment's paired gateway (`Request::StoreKey`, refused by the main broker and to users); the sealed gateway asks for it at start and holds it only in memory (`provider::sealed_store_key`) |
 | ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
 | ENV-015 | Partial | The environment broker serves its own vault, but its user connections cannot step up yet, so its credentials cannot be added; copying from the main vault is missing |
 | ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
 | ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
 | ENV-021 – ENV-023 | Missing | No inactivity lock or pausing on lock |
-| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it; lock one or all from the CLI; no window controls yet |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI; no window controls yet |
 | ENV-025 | Missing | No sleep or screen-lock hook |
 | ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
 | ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
