@@ -239,10 +239,11 @@ pub(super) fn set_helper_models_once(thread: &mut Thread, agents: &std::path::Pa
     let Ok(definition) = crate::agents::find(agents, &agent.id) else {
         return;
     };
-    if definition.definition.helper_models.is_empty()
-        && thread.subagent_models.is_empty()
-        && let Some(model) = thread.model.clone()
-    {
+    if definition.definition.helper_models.is_empty() && thread.subagent_models.is_empty() {
+        // No model yet: wait for the user to choose one (a later run).
+        let Some(model) = thread.model.clone() else {
+            return;
+        };
         thread.subagent_models.insert(model.clone());
         thread.grant.models.insert(model);
     }
@@ -864,12 +865,13 @@ pub(super) fn agent_thread(
     thread.grant.models.extend(model.clone());
     // Every agent may start helpers (RUN-058); without helper models of its
     // own they use its model, which the user already chose for it. Set
-    // once: a model the user removes later stays removed.
+    // once: a model the user removes later stays removed. An agent with no
+    // model yet gets its default at its first run after the user picks one.
     if definition.starts_helpers() {
         if helpers.is_empty() {
             helpers.extend(model.clone());
         }
-        thread.helper_models_set = true;
+        thread.helper_models_set = !helpers.is_empty();
     }
     thread.subagent_models = helpers;
     thread.model = model;
@@ -1014,11 +1016,16 @@ mod tests {
         thread.model = Some(own.clone());
         set_helper_models_once(&mut thread, dir.path());
         assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
-        // Turned on, its next run sets its own model for its helpers.
         thread
             .grant
             .capabilities
             .insert(a206_core::Capability::SpawnAgent);
+        // No model chosen yet: it waits for one.
+        thread.model = None;
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+        // Turned on with a model, its next run sets it for its helpers.
+        thread.model = Some(own.clone());
         set_helper_models_once(&mut thread, dir.path());
         assert_eq!(thread.subagent_models, [own.clone()].into());
         assert!(thread.grant.models.contains(&own) && thread.helper_models_set);

@@ -2421,6 +2421,46 @@ async fn an_agent_without_helper_models_lends_its_own_model_until_removed() {
 }
 
 #[tokio::test]
+async fn an_agent_without_a_model_waits_for_one_and_the_users_choice_sticks() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // No model chosen yet: no default is fixed until it has one (RUN-058).
+    let agent = desk
+        .add_agent_with(vec![], vec![], None, vec![], 8, Function::Chat)
+        .await;
+    let conversation = desk.conversation(&agent).await;
+    let stored = || {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == conversation)
+            .unwrap()
+    };
+    let thread = stored();
+    assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+    // The user permits and then removes a helper model: their choice is
+    // kept, so no later run puts a default back.
+    for allowed in [true, false] {
+        let reply = request(
+            &desk.gateway,
+            Command::SetSubagentModel {
+                id: conversation,
+                model: model.clone(),
+                allowed,
+            },
+        )
+        .await;
+        assert!(!matches!(reply, Reply::Error(_)), "{reply:?}");
+    }
+    let thread = stored();
+    assert!(thread.subagent_models.is_empty() && thread.helper_models_set);
+}
+
+#[tokio::test]
 async fn an_agent_opens_a_bounded_number_of_tickets() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();

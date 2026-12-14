@@ -3278,6 +3278,9 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
+                // The user chose its helper models: no default replaces
+                // their choice later (RUN-058).
+                thread.helper_models_set = true;
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -3341,6 +3344,10 @@ impl Gateway {
                 }
                 thread.mode = mode;
                 switch_model(thread, model);
+                if thread.subagent_models != subagent_models {
+                    // The user chose its helper models (RUN-058).
+                    thread.helper_models_set = true;
+                }
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {

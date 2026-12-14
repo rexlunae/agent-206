@@ -449,7 +449,7 @@ get confined to memory files, and saving only with the separate write grant.
 to conversations with subagent models; an agent's conversation also needs
 SpawnAgent, which every agent holds unless its own `capabilities` leave it out;
 without helper models its helpers use its own model, set once per
-conversation (at its start, or at the first run that may start helpers), so a
+conversation (at its start, or at the first run that may start helpers and has a model; a change the user makes to its helper models also fixes it), so a
 model the user removes stays removed (RUN-058). Starting,
 steering, pausing, resuming and cancelling ask by default.
 
