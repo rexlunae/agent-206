@@ -60,10 +60,9 @@ impl Gateway {
         // Only an agent that exists keeps graphs, checked under the lock an
         // agent's deletion holds: graphs under an absent agent's id are only
         // ever a deleted one's, which its successor never gets (GRF-010).
-        if let (GraphOwner::Agent { agent }, Some(agents)) = (&owner, &agents)
-            && crate::agents::find(agents, agent).is_err()
-        {
-            return Err(GatewayError::NotFound("no usable agent with that id"));
+        // A missing agent is NotFound; an unreadable one keeps its cause.
+        if let (GraphOwner::Agent { agent }, Some(agents)) = (&owner, &agents) {
+            crate::agents::find(agents, agent)?;
         }
         let previous = store.graph(&owner, &draft.name)?;
         if previous.is_none() && store.graph_count(&owner)? >= MAX_GRAPHS {

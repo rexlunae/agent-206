@@ -3448,6 +3448,28 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         matches!(absent, Reply::Error(ref r) if r.kind == ErrorKind::NotFound),
         "{absent:?}"
     );
+    // An agent whose file does not parse is refused with that cause.
+    let directory = rig._state.path().join(a206_core::agents::DIRECTORY);
+    std::fs::write(directory.join("draft.toml"), b"name =").unwrap();
+    let unusable = rig
+        .run(Command::SaveGraph {
+            owner: graphs::GraphOwner::Agent {
+                agent: "draft".into(),
+            },
+            draft: serde_json::from_value(json!({
+                "name": "close",
+                "start": "done",
+                "nodes": {"done": {"kind": "finish", "result": "closed"}}
+            }))
+            .unwrap(),
+        })
+        .await;
+    let Reply::Error(report) = unusable else {
+        panic!("saved for an unusable agent: {unusable:?}");
+    };
+    assert_ne!(report.kind, ErrorKind::NotFound, "{report:?}");
+    assert!(report.source.is_some(), "{report:?}");
+    std::fs::remove_file(directory.join("draft.toml")).unwrap();
     std::fs::write(&vault, b"{}").unwrap();
     // Creating an agent with the deleted one's id first asks the vault
     // whether any list still names it; while the broker cannot answer, the
