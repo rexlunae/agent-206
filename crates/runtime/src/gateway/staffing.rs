@@ -809,7 +809,7 @@ impl Gateway {
             }
         }
         // Its folder grants go with it, so an agent later created with the
-        // same id starts without them (FILE-011).
+        // same id starts without them (FILE-004).
         let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(
             &mut store.state.settings.folder_grants,
         )
