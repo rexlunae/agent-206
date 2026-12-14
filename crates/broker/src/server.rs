@@ -629,7 +629,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::DisableOwned { .. }
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
-            | Request::AgentNamed { .. },
+            | Request::AgentNamed { .. }
+            | Request::StoreKey,
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
         (Role::Gateway, _)
@@ -654,7 +655,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::DisableOwned { .. }
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
-            | Request::AgentNamed { .. },
+            | Request::AgentNamed { .. }
+            | Request::StoreKey,
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -775,6 +777,18 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             environments_version(session)?;
             shared.environments.lock_all();
             ok()
+        }
+        Request::StoreKey => {
+            environments_version(session)?;
+            // The main vault holds no store key; only an environment's does.
+            if !shared.sealed {
+                return Err(BrokerError::Forbidden);
+            }
+            let (mut vault, _) = paired(shared, session)?;
+            let key = vault.store_key().map_err(vault_error)?;
+            Ok(Outcome::Reply(Reply::StoreKey {
+                key: WireSecret::new(key.expose(str::to_owned)),
+            }))
         }
         Request::CredentialPage {
             version,

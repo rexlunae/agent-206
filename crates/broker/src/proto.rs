@@ -809,6 +809,10 @@ pub enum Request {
     /// User role, version 38: lock every environment (ENV-024). Answered
     /// `Ok`.
     LockEnvironments,
+    /// Gateway role, version 38, paired, and only on an environment's own
+    /// broker: the key that seals the environment's state (ENV-013), held
+    /// only in the gateway's memory. Answered `StoreKey`.
+    StoreKey,
 }
 
 // Native authentication codes retain their existing string wire representation.
@@ -838,6 +842,7 @@ impl std::fmt::Debug for Request {
             Self::UnlockEnvironment { .. } => "UnlockEnvironment",
             Self::LockEnvironment { .. } => "LockEnvironment",
             Self::LockEnvironments => "LockEnvironments",
+            Self::StoreKey => "StoreKey",
             Self::Shutdown => "Shutdown",
             Self::StepUp { .. } => "StepUp",
             Self::BeginTotp { .. } => "BeginTotp",
@@ -1180,6 +1185,11 @@ pub enum Reply {
     /// The pairing for an unlocked environment's gateway, since version 38.
     EnvironmentPairing {
         token: WireSecret,
+    },
+    /// An environment's store key, to its own paired gateway, since
+    /// version 38.
+    StoreKey {
+        key: WireSecret,
     },
     Provider {
         status: u16,

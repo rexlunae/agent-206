@@ -219,7 +219,25 @@ async fn unlocking_starts_a_sealed_broker_for_that_environment() {
         BrokerError::GatewayNotPaired
     );
     let mut gateway = Client::connect(&a_root, Role::Gateway).await.unwrap();
+    // ENV-013: the store key goes only to the environment's paired gateway.
+    assert_eq!(
+        denied(gateway.call(Request::StoreKey).await),
+        BrokerError::GatewayNotPaired
+    );
+    assert_eq!(
+        denied(inside.call(Request::StoreKey).await),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(main_gateway.call(Request::StoreKey).await),
+        BrokerError::Forbidden
+    );
     gateway.call(Request::GatewayAuth { token }).await.unwrap();
+    let store_key = match gateway.call(Request::StoreKey).await.unwrap() {
+        Reply::StoreKey { key } => key.expose().to_owned(),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(store_key.len(), 64);
     // Asking again while unlocked gives a new pairing, from the same broker.
     let again = unlock_environment(&mut user, a.id).await;
     let mut second = Client::connect(&a_root, Role::Gateway).await.unwrap();
@@ -228,6 +246,11 @@ async fn unlocking_starts_a_sealed_broker_for_that_environment() {
         .call(Request::GatewayAuth { token: again })
         .await
         .unwrap();
+    // The same key every time: it is kept in the environment's vault.
+    match second.call(Request::StoreKey).await.unwrap() {
+        Reply::StoreKey { key } => assert_eq!(key.expose(), store_key),
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 /// ENV-022, ENV-024: locking one environment, or the main vault, ends the

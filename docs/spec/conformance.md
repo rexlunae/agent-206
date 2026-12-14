@@ -314,7 +314,7 @@ inactivity and windows do not. The order to build the rest is step 13 below.
 | --- | --- | --- |
 | ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
 | ENV-010, ENV-011, ENV-012 | Conforms | `Vault::create_environment` keeps records and 256-bit keys under reserved `__a206_` keys (`a206-vault` environments tests); the main broker writes the key only to the environment's own broker on its stdin pipe (`server/environments.rs`; `crates/broker/tests/environments.rs`, `crates/app/tests/vault.rs` with real processes) |
-| ENV-013 | Partial | The store key is made in the environment's vault on first open; no gateway receives it yet |
+| ENV-013 | Partial | The store key is made in the environment's vault on first open and given only to that environment's paired gateway (`Request::StoreKey`, refused by the main broker and to users); no gateway asks for it yet |
 | ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
 | ENV-015 | Partial | The environment broker serves its own vault, but its user connections cannot step up yet, so its credentials cannot be added; copying from the main vault is missing |
 | ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
