@@ -262,7 +262,8 @@ fn ProjectPicker(project: Option<Uuid>) -> Element {
 #[component]
 fn SearchNotes(tools: Tools, drafts: Drafts, ready: bool) -> Element {
     let Drafts { mut query, .. } = drafts;
-    rsx! { Card {
+    // Enter in the search terms searches (keyboard.js).
+    rsx! { Card { "data-a206-default-scope": "true",
         CardHeader {
             CardTitle { "Search notes" }
             CardSubtitle { "Searches MEMORY.md and Markdown files under memory/." }

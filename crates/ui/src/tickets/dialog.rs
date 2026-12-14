@@ -290,13 +290,17 @@ fn Loaded(
             }
         }
         if cancelling() {
-            Field { label: rsx! { "Why cancel it" },
-                Input { value: ReadSignal::from(reason), oninput: move |value| reason.set(value) } }
-            Cluster {
-                Button { variant: ButtonVariant::Ghost, onclick: move |_| cancelling.set(false), "Keep it" }
-                Button { variant: ButtonVariant::Danger, availability: Availability::enabled_when(ready && !reason.read().trim().is_empty()),
-                    onclick: move |_| change(TicketChange::Status(StatusChange::Cancel { reason: reason.peek().trim().to_owned() }), revision, Some(reason)),
-                    "Cancel ticket" }
+            // Enter in the reason cancels the ticket (keyboard.js).
+            Stack { "data-a206-default-scope": "true",
+                Field { label: rsx! { "Why cancel it" },
+                    Input { value: ReadSignal::from(reason), oninput: move |value| reason.set(value) } }
+                Cluster {
+                    Button { variant: ButtonVariant::Ghost, onclick: move |_| cancelling.set(false), "Keep it" }
+                    Button { variant: ButtonVariant::Danger, availability: Availability::enabled_when(ready && !reason.read().trim().is_empty()),
+                        onclick: move |_| change(TicketChange::Status(StatusChange::Cancel { reason: reason.peek().trim().to_owned() }), revision, Some(reason)),
+                        "data-a206-default-action": "true",
+                        "Cancel ticket" }
+                }
             }
         }
         Disclosure { open: true, summary: rsx! { "Trail" },

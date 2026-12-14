@@ -26,6 +26,9 @@ mod health;
 mod imports;
 mod inbox;
 mod joshua;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 mod mcp;
 mod memory;
 mod menu;
@@ -134,6 +137,7 @@ pub fn App() -> Element {
         }
     });
     overlays::use_navigation();
+    keyboard::use_defaults();
     let theme = use_signal(|| ThemeChoice::from_design(Design::Helix));
     use_context_provider(|| theme);
     let picked = theme();

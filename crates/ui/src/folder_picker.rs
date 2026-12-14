@@ -148,7 +148,8 @@ pub(crate) fn GatewayFolders(
                 }
                 if current.truncated { Text { tone: TextTone::Muted, "Only the first folders are listed; type the path above to go deeper." } }
             }
-            Cluster { gap: ClusterGap::S2,
+            // Enter in the name makes the folder (keyboard.js).
+            Cluster { gap: ClusterGap::S2, "data-a206-default-scope": "true",
                 Input { aria_label: "New folder name", value: ReadSignal::from(new_name), oninput: move |v| new_name.set(v), placeholder: "New folder name" }
                 Button { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, aria_label: "New folder", availability: Availability::enabled_when(can_make), onclick: make,
                     Icon { name: IconName::Plus, size: IconSize::Sm } "New folder" }

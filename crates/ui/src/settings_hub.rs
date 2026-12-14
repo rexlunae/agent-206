@@ -261,7 +261,8 @@ fn ConversationDefaultsCard() -> Element {
                     },
                 }
             }
-            Cluster {
+            // Enter in a budget field saves the budget (keyboard.js).
+            Cluster { "data-a206-default-scope": "true",
                 Field {
                     label: rsx! { "Default rounds per reply" },
                     error: rounds_error,
