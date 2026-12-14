@@ -31,7 +31,7 @@ structure:
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 14 | 12 | 4 | 0 |
-| The application as agents see it | 12 | 1 | 0 | 0 |
+| The application as agents see it | 13 | 0 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
@@ -378,7 +378,7 @@ credentials in do not. The order to build the rest is step 13 below.
 | --- | --- | --- |
 | APP-001 | Conforms | `a206_core::app::Place`; `Route::of_place` and `Route::place` match every place and route exhaustively (UI test `every_place_opens_its_route`, which also checks each place's heading is its route's) |
 | APP-002 | Conforms | `app_read` (`crates/runtime/src/app_tool.rs`); `Setting::read` shows credential names and an MCP server's environment names only (core test `reading_leaves_out_program_environment_values`) |
-| APP-003 | Partial | Conversations, the inbox, running work, projects, staffing, extensions, downloads, Joshua instances and messenger status are read; Activity, Files & git and agent definitions are not, and tickets, schedules and memory point to their own tools |
+| APP-003 | Conforms | `app_read` reads conversations, the inbox (with open change requests), running work, projects, staffing, extensions, downloads, Joshua instances and messenger status from the snapshot; Activity's newest events (`AppDesk::activity`), agents and an agent's definition (`AppDesk::agents`/`agent`, leaving out personality and instructions), and Files & git's projects with a pointer to the file and git tools (runtime test `reading_covers_activity_agents_and_files`); tickets, schedules and memory point to their own tools |
 | APP-010 | Conforms | `app_change` needs ChangeSettings (in Chat, Operate and Manage ceilings, no default grant) and declares side effects (runtime test `only_changing_needs_change_settings_and_asks`); only `Guard::Agent` settings change (core test `agents_change_only_their_users_view`). Design and palette names are those the toolkit offers (`THEME_DESIGNS`/`THEME_PALETTES`, UI test `agent_theme_names_are_the_toolkits`), and the app applies a saved theme whenever it changes, not only on its first snapshot |
 | APP-011 | Conforms | `AppDesk::change` applies one setting to a copy at the revision it read and saves it through `save_settings`, the user's path |
 | APP-020 | Conforms | `app_change` refuses every other setting with `PermissionDenied` and nothing changes (runtime test `an_agent_cannot_change_what_only_the_user_changes`); no app tool reaches the vault, agents, staffing or permissions |
@@ -464,8 +464,8 @@ replacement works. Each step is one or more pull requests.
     unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
 14. **The application as agents see it** (APP-001–APP-033, decision D-17):
     places, `app_read`, `app_open`, `app_change` and `app_request`; requests
-    kept until the user settles them, listed on their page and in the Inbox
-    (done); then reading Activity, files and agent definitions (APP-003).
+    kept until the user settles them, listed on their page and in the Inbox;
+    reading Activity, files and agent definitions (done).
 15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
     tools, the runner, the CLI and the app's Graphs page (done); then
     triggers that run a graph (GRF-070).

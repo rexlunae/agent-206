@@ -85,6 +85,34 @@ impl AppDesk {
         }
     }
 
+    /// The newest `limit` events of the Activity page, newest first.
+    pub fn activity(&self, limit: u32) -> std::result::Result<Vec<a206_core::Event>, ErrorReport> {
+        let report = |error: GatewayError| crate::error::report(&error);
+        let store = self.base.lock().map_err(report)?;
+        let page = store
+            .activity(None, limit)
+            .map_err(|error| report(error.into()))?;
+        Ok(page.events)
+    }
+
+    /// Every agent this gateway defines, and the files it could not read.
+    pub fn agents(&self) -> std::result::Result<a206_core::Agents, ErrorReport> {
+        let dir = self
+            .base
+            .state_dir(a206_core::agents::DIRECTORY)
+            .map_err(|error| crate::error::report(&error))?;
+        crate::agents::load(&dir).map_err(|error| crate::error::report(&error))
+    }
+
+    /// The agent `id` as its file defines it.
+    pub fn agent(&self, id: &str) -> std::result::Result<a206_core::Agent, ErrorReport> {
+        let dir = self
+            .base
+            .state_dir(a206_core::agents::DIRECTORY)
+            .map_err(|error| crate::error::report(&error))?;
+        crate::agents::find(&dir, id).map_err(|error| crate::error::report(&error))
+    }
+
     /// Keep `request`, made by tool call `call`, on `thread` until the user
     /// settles it (APP-022). Refused while the conversation already has
     /// [`MAX_OPEN_REQUESTS`] open.

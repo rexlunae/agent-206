@@ -27,8 +27,10 @@ names a place can have it opened on whatever client the user is using.
   needs ReadHarness.
 - **APP-003** For a place that is not a settings section, `app_read` SHOULD
   return what the gateway knows about it: conversations and their state,
-  what waits on the user, what runs, projects, staffing, extensions,
-  downloads, local model engines and messenger status. Pages served by their
+  what waits on the user (change requests included), what runs, projects,
+  staffing, agent definitions (what each is for and may do, not its
+  personality or instructions), recent activity, extensions, downloads,
+  local model engines and messenger status. Pages served by their
   own tools (tickets, schedules, memory) MAY point to those tools instead.
 
 ## What agents may change

@@ -205,6 +205,69 @@ impl AppHost {
 
     /// The place `name` and `id` name, checked against the state, and for
     /// an agent against its definitions, read outside the state lock.
+    /// What `place` holds beyond the snapshot: the journal for Activity
+    /// and agent definitions for Agents and an agent's page (APP-003).
+    fn read_beyond(
+        &self,
+        value: &mut Value,
+        place: Place,
+        id: Option<&str>,
+    ) -> Result<(), ErrorReport> {
+        match place {
+            Place::Activity => {
+                let events = self.desk.activity(MAX_LISTED as u32)?;
+                value["recent"] = Value::Array(
+                    events
+                        .iter()
+                        .map(|event| {
+                            json!({
+                                "at": event.at,
+                                // Events name things by ID only; no values.
+                                "event": serde_json::to_value(&event.kind).unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            Place::Agents => {
+                let agents = self.desk.agents()?;
+                value["agents"] = Value::Array(
+                    agents
+                        .agents
+                        .iter()
+                        .map(|agent| {
+                            json!({
+                                "id": agent.id,
+                                "name": agent.name,
+                                "function": agent.function.label(),
+                                "disabled": agent.disabled,
+                            })
+                        })
+                        .collect(),
+                );
+                if !agents.problems.is_empty() {
+                    value["unreadable_files"] = json!(
+                        agents
+                            .problems
+                            .iter()
+                            .map(|p| p.file.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+            Place::Agent => {
+                if let Some(id) = id {
+                    value["agent"] = match self.desk.agent(id) {
+                        Ok(agent) => described(&agent),
+                        Err(report) => json!({"id": id, "unusable": report.message}),
+                    };
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn locate(&self, name: &str, id: Option<&str>) -> Result<(Place, Option<String>), ErrorReport> {
         let (place, id) = self.desk.read(|state| target(state, name, id))??;
         if place.takes() == Takes::Agent
@@ -228,14 +291,16 @@ impl AppHost {
                     None => Ok(places()),
                     Some(place) => {
                         let (place, id) = self.locate(&place, id.as_deref())?;
-                        self.desk.read(|state| {
+                        let mut value = self.desk.read(|state| {
                             let mut value = read(state, place, id.as_deref());
                             let mine = your_requests(state, scope.thread, place);
                             if !mine.is_empty() {
                                 value["your_requests"] = Value::Array(mine);
                             }
                             value
-                        })
+                        })?;
+                        self.read_beyond(&mut value, place, id.as_deref())?;
+                        Ok(value)
                     }
                 }
             }
@@ -454,6 +519,26 @@ fn your_requests(state: &Snapshot, thread: Id, place: Place) -> Vec<Value> {
         .collect()
 }
 
+/// An agent as its page shows it: what it is for and what it may do. Its
+/// personality and instructions stay its own.
+fn described(agent: &a206_core::Agent) -> Value {
+    let d = &agent.definition;
+    let labels = |caps: &BTreeSet<Capability>| caps.iter().map(|c| c.label()).collect::<Vec<_>>();
+    json!({
+        "id": d.id,
+        "name": d.name,
+        "role": d.role,
+        "function": d.function.label(),
+        "disabled": d.disabled,
+        "most_it_may_hold": labels(&agent.ceiling()),
+        "on_every_project": labels(&d.everywhere),
+        "hands_tickets_to": d.routes,
+        "reviewers": d.reviewers,
+        "skills": d.skills,
+        "tickets_at_once": d.max_active,
+    })
+}
+
 /// Every place, for an agent choosing one.
 fn places() -> Value {
     Value::Array(
@@ -549,13 +634,24 @@ fn read(state: &Snapshot, place: Place, id: Option<&str>) -> Value {
                 state
                     .threads
                     .iter()
-                    .filter(|t| !t.approvals.is_empty() || !t.prompts.is_empty())
                     .map(|t| {
+                        let requests = t
+                            .app_requests
+                            .iter()
+                            .filter(|r| r.state == app::AppRequestState::Open)
+                            .count();
+                        (t, requests)
+                    })
+                    .filter(|(t, requests)| {
+                        !t.approvals.is_empty() || !t.prompts.is_empty() || *requests > 0
+                    })
+                    .map(|(t, requests)| {
                         json!({
                             "conversation": t.id,
                             "title": t.title,
                             "approvals": t.approvals.len(),
                             "questions": t.prompts.len(),
+                            "change_requests": requests,
                         })
                     })
                     .collect(),
@@ -655,9 +751,18 @@ fn read(state: &Snapshot, place: Place, id: Option<&str>) -> Value {
         }
         Place::Work => value["see_also"] = json!("ticket tools, where offered"),
         Place::Graphs => value["see_also"] = json!("graph tools, where offered"),
+        Place::Documents => {
+            value["projects"] = Value::Array(
+                state
+                    .projects
+                    .iter()
+                    .map(|p| json!({"id": p.id, "name": p.name, "folder": p.root}))
+                    .collect(),
+            );
+            value["see_also"] = json!("file and git tools, where offered");
+        }
         Place::Memory => value["see_also"] = json!("memory tools, where offered"),
         Place::Activity
-        | Place::Documents
         | Place::General
         | Place::Connections
         | Place::Tools
