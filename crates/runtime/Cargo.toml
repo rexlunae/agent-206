@@ -34,6 +34,10 @@ futures-util.workspace = true
 url.workspace = true
 uuid.workspace = true
 sha2.workspace = true
+# Sealed environments: per-file authenticated encryption and keyed names (ENV-006).
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+hkdf = "0.12"
+hmac = "0.12"
 base64 = "0.22"
 thiserror.workspace = true
 zeroize.workspace = true
@@ -55,7 +59,7 @@ jiff = "0.2"
 tower-http = { version = "0.6", features = ["fs", "set-header"] }
 tower = { version = "0.5", features = ["util"] }
 rmcp = { version = "3.5", features = ["transport-io"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher-vendored-openssl"] }
 agent-client-protocol = { version = "3.3", features = ["stdio"] }
 tempfile.workspace = true
 serde_bytes = "0.11"

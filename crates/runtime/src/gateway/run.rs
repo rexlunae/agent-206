@@ -291,6 +291,9 @@ enum Answer {
     Revoked,
     /// The run was cancelled first.
     Cancelled,
+    /// The user's approval mode or the tool's permission stopped asking
+    /// for it while the request waited (AUTH-037).
+    NoLongerAsked,
 }
 
 impl Gateway {
@@ -383,6 +386,22 @@ impl Gateway {
             Some(permission) => thread.tool_permissions.insert(tool, permission),
             None => thread.tool_permissions.remove(&tool),
         };
+        store.persist(Some(EventKind::ThreadChanged { id }))?;
+        drop(store);
+        self.policy_changed();
+        Ok(Reply::Ok)
+    }
+    /// Choose how often `id` asks before tool calls the user has not set
+    /// (D-21, AUTH-035). It changes no grant and no tool's setting, so an
+    /// agent's conversation takes it too. Calls waiting for approval look
+    /// again: one the new mode no longer asks for runs (AUTH-037).
+    pub(super) fn set_approval_mode(&self, id: Id, mode: ApprovalMode) -> Result<Reply> {
+        let mut store = self.lock()?;
+        let thread = store.thread_mut(id)?;
+        if thread.approval_mode == mode {
+            return Ok(Reply::Ok);
+        }
+        thread.approval_mode = mode;
         store.persist(Some(EventKind::ThreadChanged { id }))?;
         drop(store);
         self.policy_changed();
@@ -482,7 +501,7 @@ impl Gateway {
         digest: &str,
         decision: ApprovalDecision,
     ) -> Result<Reply> {
-        let waiter = {
+        {
             let mut approvals = self.approvals.lock().map_err(poisoned("approval"))?;
             let pending = approvals
                 .get(&approval)
@@ -494,14 +513,17 @@ impl Gateway {
                     "the approval does not match the pending tool call; review it again",
                 ),
             )?;
-            approvals
+            let waiter = approvals
                 .remove(&approval)
-                .ok_or(GatewayError::NotFound("this approval is no longer pending"))?
-        };
-        waiter
-            .decision
-            .send(decision)
-            .map_err(|_| GatewayError::NotFound("this approval expired with its run"))?;
+                .ok_or(GatewayError::NotFound("this approval is no longer pending"))?;
+            // Sent under the lock, so a run that takes the request back
+            // (under the same lock) either finds it here first or finds
+            // this decision waiting for it (AUTH-037).
+            waiter
+                .decision
+                .send(decision)
+                .map_err(|_| GatewayError::NotFound("this approval expired with its run"))?;
+        }
         Ok(Reply::Ok)
     }
 
@@ -1205,7 +1227,7 @@ impl Gateway {
             }
             ToolPermission::Allow => false,
             ToolPermission::Ask => {
-                match self
+                let answered = match self
                     .ask(run, message, &record, &routed.spec, &mut policy)
                     .await?
                 {
@@ -1218,14 +1240,16 @@ impl Gateway {
                         refuse(ToolError::Rejected)?;
                         return Ok(true);
                     }
-                    Answer::Decided(ApprovalDecision::Approve) => {}
-                }
+                    Answer::Decided(ApprovalDecision::Approve) => true,
+                    // The user's new choice lets it run unasked (AUTH-037).
+                    Answer::NoLongerAsked => false,
+                };
                 // The user may have revoked the tool while deciding.
-                if !self.permits(id, &routed.spec, true)? {
+                if !self.permits(id, &routed.spec, answered)? {
                     refuse(ToolError::Denied(record.tool.clone()))?;
                     return Ok(true);
                 }
-                true
+                answered
             }
         };
         self.update_call(id, message, &call, changed.clone(), |_, record, _| {
@@ -1240,11 +1264,17 @@ impl Gateway {
         // What the model sent, so a value it supplied is never taken for one
         // the tool obtained (AUTH-099).
         let sent = serde_json::Value::Object(arguments.object.clone());
+        // A command the approval mode lets run without asking counts as
+        // approved by the command host (AUTH-036). `approved` alone keeps
+        // meaning the user answered this call: narrowing the mode stops a
+        // command nobody answered.
+        let chosen =
+            !approved && tools::lifted_by_mode(self.view(id)?.decide(&routed.spec).0, &routed.spec);
         let request = ToolRequest {
             call: call.clone(),
             name: record.tool.clone(),
             arguments: arguments.object,
-            approved,
+            approved: approved || chosen,
         };
         // The scope as of now, after any approval wait.
         let scope = self.view(id)?.scope;
@@ -1442,23 +1472,37 @@ impl Gateway {
                 },
                 _ = run.cancel.cancelled() => break Answer::Cancelled,
                 Ok(()) = policy.changed() => {
-                    // The request keeps waiting while Ask or Allow applies;
-                    // only a denial withdraws it.
+                    // The request keeps waiting while Ask applies; a denial
+                    // withdraws it, and a choice of the user's that no
+                    // longer asks (an approval mode or an Allow) runs it
+                    // (AUTH-037).
                     if !self.still_permits(id, &record.tool, spec, true).await? {
                         break Answer::Revoked;
+                    }
+                    if self.permits(id, spec, false)? {
+                        break Answer::NoLongerAsked;
                     }
                 }
             }
         };
         // Expire the request whatever happened: a late answer finds nothing.
-        self.approvals
-            .lock()
-            .map_err(poisoned("approval"))?
-            .remove(&approval);
+        // An answer the user gave before that wins over the mode releasing
+        // the call: a denial they sent is never overridden (AUTH-037).
+        let answer = {
+            let mut approvals = self.approvals.lock().map_err(poisoned("approval"))?;
+            approvals.remove(&approval);
+            match (answer, receiver.try_recv()) {
+                (Answer::NoLongerAsked, Ok(decision)) => Answer::Decided(decision),
+                (answer, _) => answer,
+            }
+        };
         let outcome = match answer {
             Answer::Decided(ApprovalDecision::Approve) => ApprovalOutcome::Approved,
             Answer::Decided(ApprovalDecision::Deny) => ApprovalOutcome::Denied,
             Answer::Revoked => ApprovalOutcome::Revoked,
+            // Journaled as approved: the user approved such calls by
+            // choosing the mode, and older clients know no other outcome.
+            Answer::NoLongerAsked => ApprovalOutcome::Approved,
             Answer::Cancelled => ApprovalOutcome::Expired,
         };
         let cancelled = matches!(answer, Answer::Cancelled);

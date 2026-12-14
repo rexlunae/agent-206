@@ -2,7 +2,9 @@
 //! attachments, run settings, usage widgets and send controls.
 use super::{Draft, Drafts, Selected};
 use crate::{State, dispatch, route::Route};
-use a206_core::{CodingBackend, Command, ErrorKind, ErrorReport, Reply, RunState, Thread};
+use a206_core::{
+    ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Reply, RunState, Thread,
+};
 use fc_dioxus::prelude::*;
 mod attach;
 mod model_selector;
@@ -376,6 +378,10 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
             .chain(efforts.into_iter().map(|v| SelectChoice::new(v.clone(), v)))
             .collect()
     };
+    // Approval modes shape the native run engine's asking; other backends
+    // decide within the grants themselves.
+    let native = crate::use_thread(id, |t| t.backend == CodingBackend::Native)().unwrap_or(false);
+    let approval_value = crate::use_thread(id, |t| t.approval_mode.label().to_owned());
     let availability = Availability::enabled_when(!running);
     let selected_model = thread.model.clone();
     let allowed_for_mode = thread.subagent_models.clone();
@@ -391,6 +397,15 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
             agents_offered: thread.parent.is_none() && thread.chat.is_none(),
             backend_fixed: thread.parent.is_some(),
             availability: availability.clone(), switching }
+        if native {
+            // Changing it during a run is fine: waiting requests the new mode
+            // no longer asks for run at once (AUTH-037).
+            Select { class: "a206-compose-select a206-approval-select", label: name!("Approvals"), value: ReadSignal::from(approval_value),
+                title: "How often this conversation asks before using tools",
+                options: ApprovalMode::ALL.into_iter().map(|m| SelectChoice::new(m.label(), m.label()).describe(m.describe())).collect(),
+                onchange: move |value: String| { if let Some(mode) = ApprovalMode::ALL.into_iter().find(|m| m.label() == value) { dispatch(state, Command::SetApprovalMode { thread: id, mode }); } }
+            }
+        }
         if !effort_options.is_empty() {
             Select { class: "a206-compose-select a206-effort-select", label: name!("Reasoning effort"), value: ReadSignal::from(effort_value),
                 options: effort_options, placeholder: "Reasoning effort", title: "Reasoning effort", availability,
@@ -449,6 +464,27 @@ mod tests {
         assert_eq!(primary(true, false), Primary::Stop);
         assert_eq!(primary(false, true), Primary::Run);
         assert_eq!(primary(false, false), Primary::Send);
+    }
+
+    #[test]
+    fn the_composer_offers_approval_modes_for_native_runs_only() {
+        let mut snapshot = crate::empty_snapshot();
+        let mut thread = Thread::new("Approvals".into(), Mode::Code);
+        thread.approval_mode = ApprovalMode::AutoCommands;
+        let id = thread.id;
+        snapshot.threads.push(thread.clone());
+        let html = crate::route::tests::Live::app(&format!("/conversations/{id}"), snapshot).html();
+        assert!(html.contains("a206-approval-select"), "{html}");
+        assert!(html.contains(ApprovalMode::AutoCommands.label()));
+        // Other backends decide within the grants themselves.
+        let mut snapshot = crate::empty_snapshot();
+        thread.backend = CodingBackend::ALL
+            .into_iter()
+            .find(|b| *b != CodingBackend::Native)
+            .unwrap();
+        snapshot.threads.push(thread);
+        let html = crate::route::tests::Live::app(&format!("/conversations/{id}"), snapshot).html();
+        assert!(!html.contains("a206-approval-select"));
     }
 
     #[test]

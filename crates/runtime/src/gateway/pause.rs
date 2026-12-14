@@ -7,6 +7,28 @@ use super::{Gateway, GatewayError, Result, check, run};
 use a206_core::{CodingBackend, EventKind, Id, Reply, RunState};
 
 impl Gateway {
+    /// The sealed environment is locking (ENV-022): record every
+    /// conversation whose run is in progress as stopped by the lock, before
+    /// the gateway stops, so its client can offer to resume it after unlock.
+    /// A compaction is not a run and is not marked. Returns how many.
+    /// From here on the gateway answers nothing but its shutdown, so no
+    /// client reads the environment's content after it locked.
+    pub fn record_lock(&self) -> Result<usize> {
+        self.locked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut store = self.lock()?;
+        let mut kinds = vec![];
+        for thread in &mut store.state.threads {
+            if thread.state == RunState::Running && thread.compacting.is_none() {
+                thread.stopped_by_lock = true;
+                kinds.push(EventKind::ThreadChanged { id: thread.id });
+            }
+        }
+        let marked = kinds.len();
+        if marked > 0 {
+            store.persist_all(kinds)?;
+        }
+        Ok(marked)
+    }
     /// Pause or resume `thread`'s work.
     pub(super) fn set_paused(&self, thread: Id, paused: bool) -> Result<Reply> {
         let mut store = self.lock()?;
