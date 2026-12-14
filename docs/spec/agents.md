@@ -69,11 +69,11 @@ Manage, and Operate for business work outside code (D-10).
 
 | Function | For | Ceiling |
 | --- | --- | --- |
-| Chat | Talking with the user, answering, light tasks | ReadHarness |
-| Plan | Turning a goal into tickets and plans; no edits | ReadHarness, ReadWorkspace, GitRead |
+| Chat | Talking with the user, answering, light tasks | ReadHarness, SpawnAgent |
+| Plan | Turning a goal into tickets and plans; no edits | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
 | Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, SpawnAgent |
-| Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests |
-| Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser |
+| Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests, SpawnAgent |
+| Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser, SpawnAgent |
 | Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent |
 | Manage | Breaking work into tickets, handing them to its team, starting helpers, managing and lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent, ManageCredentials |
 
@@ -84,7 +84,9 @@ Manage, and Operate for business work outside code (D-10).
   intersection of its function's ceiling and its `capabilities` with: for
   capabilities toward a project (ReadWorkspace, WriteWorkspace, Execute,
   GitRead, GitWrite, ReviewPullRequests), the grant the user gave it on that
-  project (AGT-030); for every other capability, its own `everywhere` (D-14).
+  project (AGT-030); for every other capability, its own `everywhere` (D-14),
+  except SpawnAgent, which it holds whenever its ceiling and `capabilities`
+  include it (RUN-058, D-18).
   A project's grant of a capability beyond the project MUST count for nothing,
   and the definition MUST NOT list a capability toward a project in
   `everywhere`.

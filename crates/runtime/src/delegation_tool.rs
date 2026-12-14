@@ -45,8 +45,16 @@ pub const STATUS: &str = "helper_status";
 pub const WAIT: &str = "helper_wait";
 /// Cancels a subagent's run.
 pub const CANCEL: &str = "helper_cancel";
-/// Every subagent tool; a subagent does not inherit permission for them.
-pub const ALL: [&str; 6] = [SPAWN, SEND, LIST, STATUS, WAIT, CANCEL];
+/// Pauses a subagent's run before its next model request.
+pub const PAUSE: &str = "helper_pause";
+/// Resumes a paused subagent.
+pub const RESUME: &str = "helper_resume";
+/// Every tool that starts or controls subagents; a subagent does not
+/// inherit permission for them.
+pub const ALL: [&str; 8] = [SPAWN, SEND, LIST, STATUS, WAIT, CANCEL, PAUSE, RESUME];
+/// Reports a helper's status to the conversation that started it. Offered
+/// to every helper and named for each one a model starts (RUN-059).
+pub const REPORT: &str = "helper_report";
 /// The source named when subagents cannot be listed.
 pub const SOURCE: &str = "helpers";
 /// Most conversations a delegating conversation may itself descend from.
@@ -58,7 +66,7 @@ pub const MAX_WAIT: u64 = 600;
 const DEFAULT_WAIT: u64 = 60;
 /// How often `helper_wait` re-reads a run this host did not start.
 const POLL: Duration = Duration::from_millis(250);
-/// Longest title derived from a task.
+/// Longest helper title.
 const TITLE: usize = 80;
 /// Most tools one subagent may be given.
 pub const MAX_TOOLS: usize = 64;
@@ -108,6 +116,22 @@ pub enum DelegationToolError {
     Busy,
     #[error("`seconds` must be 1–{MAX_WAIT}")]
     WaitRange,
+    #[error("`until` must be `end` or `report`")]
+    Until,
+    #[error("`title` must say what the helper is for, in 1–{TITLE} bytes")]
+    Title,
+    #[error(
+        "`status` must be 1–{} bytes and `detail` at most {} bytes",
+        a206_core::MAX_REPORT_STATUS,
+        a206_core::MAX_REPORT_DETAIL
+    )]
+    ReportSize,
+    #[error("`progress` must be 0–100")]
+    Progress,
+    #[error("this agent may not start helpers; the user can allow it on the agent")]
+    NoSpawn,
+    #[error("only a helper reports its status")]
+    NotAHelper,
 }
 impl crate::error::Classified for DelegationToolError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -121,11 +145,18 @@ impl crate::error::Classified for DelegationToolError {
             | Self::Tools
             | Self::ChooseModel
             | Self::AmbiguousModel(_)
-            | Self::WaitRange => ErrorKind::InvalidRequest,
+            | Self::WaitRange
+            | Self::Until
+            | Self::Title
+            | Self::ReportSize
+            | Self::Progress
+            | Self::NotAHelper => ErrorKind::InvalidRequest,
             Self::UnknownTool(_) | Self::NotAChild => ErrorKind::NotFound,
-            Self::NoModels | Self::ModelDenied(_) | Self::Withheld(_) | Self::TooDeep { .. } => {
-                ErrorKind::PermissionDenied
-            }
+            Self::NoModels
+            | Self::ModelDenied(_)
+            | Self::Withheld(_)
+            | Self::TooDeep { .. }
+            | Self::NoSpawn => ErrorKind::PermissionDenied,
             Self::TooMany { .. } | Self::Busy => ErrorKind::Conflict,
         })
     }
@@ -258,7 +289,7 @@ impl DelegationHost {
             .collect();
         let mut spawn = json!({
             "task": {"type": "string", "description": "Complete instructions for the helper."},
-            "title": {"type": "string", "description": "A short name for the helper's conversation."},
+            "title": {"type": "string", "maxLength": TITLE, "description": "A short title saying what the helper is for, such as \"Find the flaky test\". The user sees it on the helper's card and in its conversation."},
             "mode": {"type": "string", "enum": modes, "description": "The helper's mode; defaults to the profile's, else yours."},
             "model": {"type": "string", "enum": models, "description": "Defaults to the profile's model, else your model when it is permitted for helpers."},
             "capabilities": {"type": "array", "items": {"type": "string", "enum": capabilities}, "description": "Only the capabilities the task needs. Omitted means none: it gets nothing of yours by default."},
@@ -314,19 +345,20 @@ impl DelegationHost {
             capabilities: Default::default(),
             permission: ToolPermission::Allow,
             whole_output: false,
-            // Starting, steering or stopping a helper spends the user's
-            // budget; listing and waiting only read.
-            side_effects: matches!(name, SPAWN | SEND | CANCEL),
+            // Starting, steering, pausing or stopping a helper spends or
+            // holds the user's budget; listing, waiting and a helper's own
+            // report only read or describe its own work.
+            side_effects: matches!(name, SPAWN | SEND | CANCEL | PAUSE | RESUME),
             waits_for_user: false,
         };
         vec![
             spec(
                 SPAWN,
-                "Start a helper: a separate conversation that works on `task` in the background while you continue. It sees only the task, not this conversation, so include everything it needs. Give it the least it needs: name only the capabilities and tools the task requires, because it gets none by default and never more than you have. Check on it with helper_wait or helper_status.",
+                "Start a helper: a separate conversation that works on `task` in the background while you continue. Give it a `title` saying what it is for. It sees only the task, not this conversation, so include everything it needs. Give it the least it needs: name only the capabilities and tools the task requires, because it gets none by default and never more than you have. It reports its status with helper_report; read it with helper_status or helper_wait, steer it with helper_send, and pause, resume or cancel it.",
                 json!({
                     "type": "object",
                     "properties": spawn,
-                    "required": if team.is_some() { json!(["task", "profile"]) } else { json!(["task"]) },
+                    "required": if team.is_some() { json!(["task", "title", "profile"]) } else { json!(["task", "title"]) },
                     "additionalProperties": false
                 }),
             ),
@@ -357,12 +389,13 @@ impl DelegationHost {
             ),
             spec(
                 WAIT,
-                "Wait until a helper's run ends, or `seconds` pass, then show its status.",
+                "Wait until a helper's run ends (or, with `until` set to `report`, until it reports a new status), or `seconds` pass, then show its status.",
                 json!({
                     "type": "object",
                     "properties": {
                         "thread": thread,
-                        "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT, "description": format!("Defaults to {DEFAULT_WAIT}.")}
+                        "seconds": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT, "description": format!("Defaults to {DEFAULT_WAIT}.")},
+                        "until": {"type": "string", "enum": ["end", "report"], "description": "`end` (the default) waits for its run to end; `report` returns as soon as it reports a new status too."}
                     },
                     "required": ["thread"],
                     "additionalProperties": false
@@ -373,6 +406,26 @@ impl DelegationHost {
                 "Cancel a helper's run, and its own helpers' runs.",
                 json!({
                     "type": "object",
+                    "properties": {"thread": thread.clone()},
+                    "required": ["thread"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
+                PAUSE,
+                "Pause a running helper, and its own helpers, before their next model request, until helper_resume.",
+                json!({
+                    "type": "object",
+                    "properties": {"thread": thread.clone()},
+                    "required": ["thread"],
+                    "additionalProperties": false
+                }),
+            ),
+            spec(
+                RESUME,
+                "Resume a helper you paused.",
+                json!({
+                    "type": "object",
                     "properties": {"thread": thread},
                     "required": ["thread"],
                     "additionalProperties": false
@@ -381,9 +434,39 @@ impl DelegationHost {
         ]
     }
 
+    /// The tool a helper reports its status with (RUN-059).
+    fn report_spec() -> ToolSpec {
+        ToolSpec {
+            name: REPORT.into(),
+            description: "Report where your task stands to the conversation that started you: it and the user see your latest report. Report when you start a distinct step, find something it should know, or are blocked; your final answer still goes in your reply.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "maxLength": a206_core::MAX_REPORT_STATUS, "description": "One line on where your work stands."},
+                    "detail": {"type": "string", "maxLength": a206_core::MAX_REPORT_DETAIL, "description": "Findings so far, or what you are blocked on."},
+                    "progress": {"type": "integer", "minimum": 0, "maximum": 100, "description": "How far through the task you think you are, in percent."}
+                },
+                "required": ["status"],
+                "additionalProperties": false
+            }),
+            capabilities: Default::default(),
+            permission: ToolPermission::Allow,
+            whole_output: false,
+            // It changes only the helper's own conversation.
+            side_effects: false,
+            waits_for_user: false,
+        }
+    }
+
     async fn run(&self, scope: &ToolScope, request: &ToolRequest) -> Result<Value, ErrorReport> {
         let arguments = &request.arguments;
         let (caller, children) = self.delegator.family(scope.thread)?;
+        if request.name == REPORT {
+            return self.report(scope, &caller, arguments);
+        }
+        if !caller.may_spawn {
+            return Err(fail(DelegationToolError::NoSpawn));
+        }
         match request.name.as_str() {
             SPAWN if caller.works_as_agent() => {
                 check_keys(
@@ -394,12 +477,11 @@ impl DelegationHost {
                 let task = text(arguments, "task")
                     .and_then(|t| t.ok_or(DelegationToolError::Missing("task")))
                     .map_err(fail)?;
-                let title = match text(arguments, "title").map_err(fail)? {
-                    Some(title) => title,
-                    None => title_of(&task),
-                };
+                let title = title(arguments).map_err(fail)?;
                 let requested = requested(arguments).map_err(fail)?;
-                let tools = named_tools(arguments).map_err(fail)?;
+                let mut tools = named_tools(arguments).map_err(fail)?;
+                // Every helper may report to its parent (RUN-059).
+                tools.insert(REPORT.to_owned());
                 let borrow = text(arguments, "agent").map_err(fail)?;
                 let model =
                     choose_model(&caller, text(arguments, "model").map_err(fail)?).map_err(fail)?;
@@ -442,10 +524,7 @@ impl DelegationHost {
                 let task = text(arguments, "task")
                     .and_then(|t| t.ok_or(DelegationToolError::Missing("task")))
                     .map_err(fail)?;
-                let title = match text(arguments, "title").map_err(fail)? {
-                    Some(title) => title,
-                    None => title_of(&task),
-                };
+                let title = title(arguments).map_err(fail)?;
                 let profile = match text(arguments, "profile").map_err(fail)? {
                     Some(id) => Some(self.delegator.profile(id).await?),
                     None if caller.coordinates() => {
@@ -461,7 +540,9 @@ impl DelegationHost {
                 }
                 .map_err(fail)?;
                 let requested = requested(arguments).map_err(fail)?;
-                let tools = named_tools(arguments).map_err(fail)?;
+                let mut tools = named_tools(arguments).map_err(fail)?;
+                // Every helper may report to its parent (RUN-059).
+                tools.insert(REPORT.to_owned());
                 let named = text(arguments, "model").map_err(fail)?;
                 let from_profile = match (&named, &profile) {
                     (None, Some(profile)) => self
@@ -538,6 +619,8 @@ impl DelegationHost {
                                 "profile": child.profile,
                                 "works_as": child.works_as,
                                 "state": self.state(child),
+                                "paused": child.paused,
+                                "report": child.report.as_ref().map(|r| &r.status),
                             })
                         })
                         .collect(),
@@ -549,7 +632,7 @@ impl DelegationHost {
                 Ok(self.status(child))
             }
             WAIT => {
-                check_keys(arguments, &["thread", "seconds"]).map_err(fail)?;
+                check_keys(arguments, &["thread", "seconds", "until"]).map_err(fail)?;
                 let child = find(&children, arguments).map_err(fail)?;
                 let seconds = match arguments.get("seconds") {
                     None | Some(Value::Null) => Ok(DEFAULT_WAIT),
@@ -560,10 +643,26 @@ impl DelegationHost {
                     Some(_) => Err(DelegationToolError::Type("seconds")),
                 }
                 .map_err(fail)?;
+                let on_report = match text(arguments, "until").map_err(fail)?.as_deref() {
+                    None | Some("end") => false,
+                    Some("report") => true,
+                    Some(_) => return Err(fail(DelegationToolError::Until)),
+                };
                 let id = child.id;
+                let seen = child.report.as_ref().map_or(0, |r| r.number);
                 // Waiting is cancel-safe: dropping this call stops only the wait.
                 let limit = Duration::from_secs(seconds);
-                let ended = match tokio::time::timeout(limit, self.ended(scope.thread, id)).await {
+                let wait = async {
+                    if on_report {
+                        tokio::select! {
+                            ended = self.ended(scope.thread, id) => ended,
+                            reported = self.reported(scope.thread, id, seen) => reported,
+                        }
+                    } else {
+                        self.ended(scope.thread, id).await
+                    }
+                };
+                let ended = match tokio::time::timeout(limit, wait).await {
                     Ok(result) => {
                         result?;
                         true
@@ -587,10 +686,77 @@ impl DelegationHost {
                 self.delegator.cancel(child.id).await?;
                 Ok(json!({"thread": child.id, "state": "cancelling"}))
             }
+            PAUSE | RESUME => {
+                check_keys(arguments, &["thread"]).map_err(fail)?;
+                let child = find(&children, arguments).map_err(fail)?;
+                let pause = request.name == PAUSE;
+                self.delegator.pause(child.id, pause).await?;
+                Ok(json!({"thread": child.id, "paused": pause}))
+            }
             other => Err(fail(DelegationToolError::UnknownTool(other.into()))),
         }
     }
 
+    /// Record a helper's report to its parent (RUN-059).
+    fn report(
+        &self,
+        scope: &ToolScope,
+        caller: &Caller,
+        arguments: &Map<String, Value>,
+    ) -> Result<Value, ErrorReport> {
+        check_keys(arguments, &["status", "detail", "progress"]).map_err(fail)?;
+        if !caller.has_parent {
+            return Err(fail(DelegationToolError::NotAHelper));
+        }
+        let status = text(arguments, "status")
+            .and_then(|t| t.ok_or(DelegationToolError::Missing("status")))
+            .map_err(fail)?;
+        let status = status.trim().to_owned();
+        let detail = text(arguments, "detail")
+            .map_err(fail)?
+            .map(|d| d.trim().to_owned())
+            .filter(|d| !d.is_empty());
+        if status.is_empty()
+            || status.len() > a206_core::MAX_REPORT_STATUS
+            || detail
+                .as_ref()
+                .is_some_and(|d| d.len() > a206_core::MAX_REPORT_DETAIL)
+        {
+            return Err(fail(DelegationToolError::ReportSize));
+        }
+        let progress = match arguments.get("progress") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => Some(
+                n.as_u64()
+                    .filter(|p| *p <= 100)
+                    .and_then(|p| u8::try_from(p).ok())
+                    .ok_or(DelegationToolError::Progress)
+                    .map_err(fail)?,
+            ),
+            Some(_) => return Err(fail(DelegationToolError::Type("progress"))),
+        };
+        let report = self
+            .delegator
+            .report(scope.thread, status, detail, progress)?;
+        Ok(json!({"reported": report.number}))
+    }
+    /// Returns once `child` has reported a status numbered above `seen`.
+    async fn reported(&self, caller: Id, child: Id, seen: u64) -> Result<(), ErrorReport> {
+        loop {
+            let (_, children) = self.delegator.family(caller)?;
+            let newer = children
+                .iter()
+                .find(|c| c.id == child)
+                .ok_or_else(|| fail(DelegationToolError::NotAChild))?
+                .report
+                .as_ref()
+                .is_some_and(|r| r.number > seen);
+            if newer {
+                return Ok(());
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
     /// Subagents running, or started here and about to run.
     fn running(&self, children: &[Child]) -> usize {
         children
@@ -664,6 +830,13 @@ impl DelegationHost {
             "reply": reply,
             "error": error.map(|e| &e.message),
             "waiting_for_approval": child.approvals,
+            "paused": child.paused,
+            "report": child.report.as_ref().map(|r| json!({
+                "status": r.status,
+                "detail": r.detail,
+                "progress": r.progress,
+                "number": r.number,
+            })),
         })
     }
 }
@@ -732,9 +905,16 @@ fn find<'a>(
 fn parse<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_value(Value::String(name.into())).ok()
 }
-fn title_of(task: &str) -> String {
-    let line = task.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-    truncate(line.trim(), TITLE)
+/// The helper's title: required, saying what it is for (RUN-058).
+fn title(arguments: &Map<String, Value>) -> Result<String, DelegationToolError> {
+    let title = text(arguments, "title")?
+        .ok_or(DelegationToolError::Missing("title"))?
+        .trim()
+        .to_owned();
+    if title.is_empty() || title.len() > TITLE || title.contains('\n') {
+        return Err(DelegationToolError::Title);
+    }
+    Ok(title)
 }
 fn truncate(text: &str, limit: usize) -> String {
     if text.len() <= limit {
@@ -806,11 +986,23 @@ fn text(
 }
 
 impl ToolHost for DelegationHost {
-    /// The tools are offered only to conversations with subagent models.
+    /// The tools that start and control helpers are offered only to
+    /// conversations that may start them: with subagent models and, for an
+    /// agent's own conversation, holding [`Capability::SpawnAgent`]. A
+    /// helper is offered `helper_report`.
     fn list<'a>(&'a self, scope: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
         Box::pin(async move {
             match self.delegator.family(scope.thread) {
-                Ok((caller, _)) if caller.subagent_models.is_empty() => ToolListing::default(),
+                Ok((caller, _)) if caller.subagent_models.is_empty() || !caller.may_spawn => {
+                    ToolListing {
+                        tools: if caller.has_parent {
+                            vec![Self::report_spec()]
+                        } else {
+                            vec![]
+                        },
+                        unavailable: vec![],
+                    }
+                }
                 Ok((caller, _)) => {
                     // Without its profiles the tools still work; the model
                     // and the user see why no profile is offered.
@@ -827,10 +1019,11 @@ impl ToolHost for DelegationHost {
                             )
                         }
                     };
-                    ToolListing {
-                        tools: Self::specs(&caller, &profiles),
-                        unavailable,
+                    let mut tools = Self::specs(&caller, &profiles);
+                    if caller.has_parent {
+                        tools.push(Self::report_spec());
                     }
+                    ToolListing { tools, unavailable }
                 }
                 Err(report) => {
                     crate::error::record("list_subagent_tools", &report);
