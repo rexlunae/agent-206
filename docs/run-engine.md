@@ -169,17 +169,21 @@ scope, or the grant:
 
 Tools that wait for the user (`ask_user`, folder requests) keep their default
 under every mode, and tools with `side_effects` are lifted only by `dont_ask`.
-Pushing, fetching, forge writes and `send_message` have host policy Ask, so
-they ask under every mode. Each level of a conversation's ancestry is decided
+Pushing, fetching, forge writes, `send_message` and MCP `ask` tools have
+host policy Ask, so they ask under every mode. The native command tools
+(`exec_tool::COMMANDS`: `execute_command`, `process_write`) keep host policy
+Ask too, which caps the user's own Allow for them as before; only a mode that
+runs commands lifts it (`tools::mode_lifts_host`). Each level of a conversation's ancestry is decided
 under its own mode and the strictest wins, so a helper (which starts with its
 parent's mode) never asks less than its parent. `SetApprovalMode` is sent
 only by the user's clients (chat window dropdown, `agent206 approvals mode`);
 agents have no tool for it. It wakes every run: a pending approval the new
-mode no longer asks for runs at once and resolves `NoLongerAsked`. A call
-that runs because of the user's choice (their Allow, or the mode) reaches its
-host with `ToolRequest::approved` set (`tools::allowed_by_user`), which is
-how `execute_command` now runs unasked; one that runs only by its own default
-never does. External backends (Codex, Claude Agent, ACP agents) decide within
+mode no longer asks for runs at once and is journaled `Approved` (older
+clients know no other outcome); a decision the user sent first wins, since
+`ResolveApproval` hands it over under the same lock the run takes the request
+back under. A command the mode lets run reaches the command host with
+`ToolRequest::approved` set (`tools::lifted_by_mode`); no other host's call
+is ever marked approved without the user's answer. External backends (Codex, Claude Agent, ACP agents) decide within
 the grants themselves and do not use the mode.
 
 Each round's system prompt ends with a note naming the tools a host offers
@@ -280,8 +284,7 @@ so its kind and causes survive the process boundary.
 
 `ToolScope` carries the thread ID, its project root and its effective
 capabilities. `ToolRequest::approved` is true only after the user approved that
-exact call, or when the user's own choice (their Allow for the tool, or the
-conversation's approval mode) let a call whose tool would otherwise ask run
+exact call, or for a command the conversation's approval mode lets run
 without asking.
 
 ### Native exec
@@ -290,12 +293,12 @@ without asking.
 and offers `execute_command`, plus `process` and `process_write` for
 background sessions.
 
-- **Policy.** The spec declares only `Execute`, so the tool is offered only
-  to conversations granted Execute and, unset, every call waits for the
-  user's approval of that exact command. The host policy is Allow, so the
-  user's Allow for the tool or an approval mode that lifts commands
-  (`auto_commands` without Network, `dont_ask`) runs it without asking;
-  every command still runs in the sandbox below. The host independently
+- **Policy.** The spec declares only `Execute` and the host policy is `Ask`, so
+  the tool is offered only to conversations granted Execute and every call
+  waits for the user's approval of that exact command, whatever the
+  conversation's own setting, unless its approval mode runs commands
+  (`auto_commands` without Network, `dont_ask`); every command still runs in
+  the sandbox below. The host independently
   checks approval (`ToolRequest::approved`) and Execute before starting
   anything, even on a direct call.
 - **Arguments.** `command` (run with `sh -c`, 1 byte to 16 KiB, no NUL),

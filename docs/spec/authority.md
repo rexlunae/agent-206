@@ -64,13 +64,14 @@ wildcards; empty means none.
   for a tool, a host's own policy, a helper's task scope and the grant
   (AUTH-002) still apply, so outward actions whose hosts ask (pushing,
   merging, posting, sending messages) ask under every mode, and commands
-  still run under isolation (AUTH-070). A call that runs without asking
-  because of the user's choice (their Allow, or the mode) counts as
-  approved for hosts that require approval; one that runs only by its own
-  default does not.
+  still run under isolation (AUTH-070). Commands are the one host Ask a mode
+  lifts; the user's own Allow for a command tool does not. A command the
+  mode lets run counts as approved for its host; no other call counts as
+  approved without the user's answer.
 - **AUTH-037** Changing the mode MUST re-decide pending approvals: a request
-  the new mode no longer asks for runs at once and resolves as no longer
-  asked; one it denies is withdrawn (AUTH-032).
+  the new mode no longer asks for runs at once and is recorded as approved;
+  one it denies is withdrawn (AUTH-032). A decision the user already sent
+  MUST win over that release.
 - **AUTH-038** A conversation's mode MUST NOT lower what its ancestors' modes
   ask for: each ancestor's level is decided under its own mode and the
   strictest applies, and a helper starts with its parent's mode. Only a

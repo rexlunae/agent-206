@@ -231,7 +231,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-002 | Partial | Intersection exists per conversation and ancestor; staffing and agent terms missing |
 | AUTH-003, AUTH-004 | Conforms | |
 | AUTH-030 – AUTH-032 | Conforms | Defaults since #214; withdrawal stops calls |
-| AUTH-035 – AUTH-038 | Conforms | `ApprovalMode` on each conversation (`Thread::approval_mode`), set by `SetApprovalMode` from the chat window's Approvals dropdown or `agent206 approvals mode`; applied to unset tools in `tools::unset_in`, every ancestor decided under its own mode; `ToolRequest::approved` set for a call the user's choice let run (`tools::allowed_by_user`), which is how `execute_command` runs unasked; pending approvals re-decided on change (`ApprovalOutcome::NoLongerAsked`). External backends decide within the grants and ignore the mode |
+| AUTH-035 – AUTH-038 | Conforms | `ApprovalMode` on each conversation (`Thread::approval_mode`), set by `SetApprovalMode` from the chat window's Approvals dropdown or `agent206 approvals mode`; applied to unset tools in `tools::unset_in`, every ancestor decided under its own mode; command tools' host Ask lifted only by a mode (`tools::mode_lifts_host`), and only such a command reaches its host approved (`tools::lifted_by_mode`); pending approvals re-decided on change and released as `Approved`, a decision already sent winning. External backends decide within the grants and ignore the mode |
 | AUTH-040, AUTH-041 | Conforms | |
 | AUTH-050 | Conforms | A staffing bounds rounds, calls and tokens per run and tokens per day (`Staffing::daily_tokens`); a helper's run budget is the smallest of its own and its ancestors', and its tokens count against its agent's day |
 | AUTH-051 | Conforms | |

@@ -501,7 +501,7 @@ impl Gateway {
         digest: &str,
         decision: ApprovalDecision,
     ) -> Result<Reply> {
-        let waiter = {
+        {
             let mut approvals = self.approvals.lock().map_err(poisoned("approval"))?;
             let pending = approvals
                 .get(&approval)
@@ -513,14 +513,17 @@ impl Gateway {
                     "the approval does not match the pending tool call; review it again",
                 ),
             )?;
-            approvals
+            let waiter = approvals
                 .remove(&approval)
-                .ok_or(GatewayError::NotFound("this approval is no longer pending"))?
-        };
-        waiter
-            .decision
-            .send(decision)
-            .map_err(|_| GatewayError::NotFound("this approval expired with its run"))?;
+                .ok_or(GatewayError::NotFound("this approval is no longer pending"))?;
+            // Sent under the lock, so a run that takes the request back
+            // (under the same lock) either finds it here first or finds
+            // this decision waiting for it (AUTH-037).
+            waiter
+                .decision
+                .send(decision)
+                .map_err(|_| GatewayError::NotFound("this approval expired with its run"))?;
+        }
         Ok(Reply::Ok)
     }
 
@@ -1261,17 +1264,12 @@ impl Gateway {
         // What the model sent, so a value it supplied is never taken for one
         // the tool obtained (AUTH-099).
         let sent = serde_json::Value::Object(arguments.object.clone());
-        // A call the user's own choice lets run without asking (their Allow,
-        // or the approval mode) counts as approved for hosts that require
-        // approval (AUTH-036). `approved` alone keeps meaning the user
-        // answered this call: narrowing the choice stops a call nobody
-        // answered, as before.
-        let chosen = !approved && {
-            let view = self.view(id)?;
-            let ancestors: Vec<_> = view.ancestors.iter().collect();
-            let (now, _) = view.decide(&routed.spec);
-            tools::allowed_by_user(now, &routed.spec, &view.thread, &ancestors)
-        };
+        // A command the approval mode lets run without asking counts as
+        // approved by the command host (AUTH-036). `approved` alone keeps
+        // meaning the user answered this call: narrowing the mode stops a
+        // command nobody answered.
+        let chosen =
+            !approved && tools::lifted_by_mode(self.view(id)?.decide(&routed.spec).0, &routed.spec);
         let request = ToolRequest {
             call: call.clone(),
             name: record.tool.clone(),
@@ -1488,15 +1486,23 @@ impl Gateway {
             }
         };
         // Expire the request whatever happened: a late answer finds nothing.
-        self.approvals
-            .lock()
-            .map_err(poisoned("approval"))?
-            .remove(&approval);
+        // An answer the user gave before that wins over the mode releasing
+        // the call: a denial they sent is never overridden (AUTH-037).
+        let answer = {
+            let mut approvals = self.approvals.lock().map_err(poisoned("approval"))?;
+            approvals.remove(&approval);
+            match (answer, receiver.try_recv()) {
+                (Answer::NoLongerAsked, Ok(decision)) => Answer::Decided(decision),
+                (answer, _) => answer,
+            }
+        };
         let outcome = match answer {
             Answer::Decided(ApprovalDecision::Approve) => ApprovalOutcome::Approved,
             Answer::Decided(ApprovalDecision::Deny) => ApprovalOutcome::Denied,
             Answer::Revoked => ApprovalOutcome::Revoked,
-            Answer::NoLongerAsked => ApprovalOutcome::NoLongerAsked,
+            // Journaled as approved: the user approved such calls by
+            // choosing the mode, and older clients know no other outcome.
+            Answer::NoLongerAsked => ApprovalOutcome::Approved,
             Answer::Cancelled => ApprovalOutcome::Expired,
         };
         let cancelled = matches!(answer, Answer::Cancelled);

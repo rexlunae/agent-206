@@ -554,7 +554,8 @@ async fn an_approval_mode_runs_unset_tools_without_asking_and_frees_waiting_call
     let thread = rig.thread;
     let mode = move |mode| Command::SetApprovalMode { thread, mode };
     // Under the default mode a call that changes something asks; choosing
-    // "Don't ask" while it waits runs it at once, counted as approved.
+    // "Don't ask" while it waits runs it at once, journaled as approved but
+    // never marked approved to the host, which only command hosts take.
     let task = rig.send();
     let first = rig.next_request().await;
     let call = Call::new(&acting, json!({}));
@@ -567,12 +568,12 @@ async fn an_approval_mode_runs_unset_tools_without_asking_and_frees_waiting_call
     let second = rig.next_request().await;
     let executed = rig.executed();
     assert_eq!(executed.len(), 1);
-    assert!(executed[0].approved);
+    assert!(!executed[0].approved);
     assert!(rig.thread().approvals.is_empty());
     assert!(rig.events().await.contains(&EventKind::ApprovalResolved {
         thread: rig.thread,
         approval: approval.id,
-        outcome: ApprovalOutcome::NoLongerAsked,
+        outcome: ApprovalOutcome::Approved,
     }));
     assert_eq!(rig.thread().approval_mode, ApprovalMode::DontAsk);
     // Now it runs without asking; a host's own Ask still asks.

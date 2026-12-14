@@ -41,7 +41,9 @@ impl ToolPermission {
 ///
 /// A mode only changes what a tool the user has not set does: the user's
 /// own Allow, Ask or Deny for a tool still wins, a host's own Ask (pushing,
-/// merging, sending a message, an MCP server's `ask` tools) still asks, and
+/// merging, sending a message, an MCP server's `ask` tools) still asks
+/// (only the native command tools' Ask gives way to a mode that runs
+/// commands), and
 /// a capability outside the conversation's grant is still denied. No mode
 /// widens what a conversation may do; it only lowers how often it asks.
 #[derive(
@@ -358,6 +360,8 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalOutcome {
+    /// The user approved the call, or chose an approval mode that no longer
+    /// asks for it while it waited (AUTH-037).
     Approved,
     Denied,
     /// The run was cancelled or ended before the user answered.
@@ -365,10 +369,6 @@ pub enum ApprovalOutcome {
     /// The tool's permission or the conversation's grant was withdrawn while
     /// the request was waiting; the call did not run.
     Revoked,
-    /// The user changed the conversation's approval mode or the tool's
-    /// permission while the request was waiting, so that the call no longer
-    /// asks; it ran (AUTH-037).
-    NoLongerAsked,
 }
 
 /// A tool a conversation could use, with how its permission was decided.

@@ -70,7 +70,6 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 ApprovalOutcome::Denied => "denied",
                 ApprovalOutcome::Expired => "expired unanswered",
                 ApprovalOutcome::Revoked => "withdrawn when its permission changed",
-                ApprovalOutcome::NoLongerAsked => "ran without asking after its permission changed",
             };
             (
                 IconName::Check,

@@ -116,13 +116,11 @@ pub struct ToolRequest {
     pub call: String,
     pub name: String,
     pub arguments: Map<String, Value>,
-    /// The user approved this exact call, or chose to let it run without
-    /// asking: their Allow for the tool, or the conversation's approval mode
-    /// (AUTH-036). Hosts with their own approval requirement (commands, MCP
-    /// `ask` tools) may rely on it; it is never set for a call that runs
-    /// only by the tool's own default. A host whose own policy is Ask is
-    /// never run without the user's answer, so for its tools this still
-    /// means approval of the exact call.
+    /// The user approved this exact call. Hosts with their own approval
+    /// requirement (MCP `ask` tools) may rely on it; it is never set for a
+    /// call the user did not approve, except a command the conversation's
+    /// approval mode lets run without asking (AUTH-036), which the user
+    /// chose for exactly such calls.
     pub approved: bool,
 }
 
@@ -333,7 +331,7 @@ fn unset_in(
 /// `default` for `spec` under `mode`, given the conversation's `granted`
 /// capabilities. A tool that itself waits for the user (a question) keeps
 /// its default: asking before asking adds nothing. The host's own policy
-/// still caps the result.
+/// still caps the result, except a command tool's ([`mode_lifts_host`]).
 fn under_mode(
     spec: &ToolSpec,
     mode: ApprovalMode,
@@ -343,23 +341,30 @@ fn under_mode(
     if spec.waits_for_user {
         return default;
     }
+    let host = if mode_lifts_host(spec) {
+        ToolPermission::Allow
+    } else {
+        spec.permission
+    };
     mode.unset(default, &spec.capabilities, spec.side_effects, granted)
-        .min(spec.permission)
+        .min(host)
 }
 
-/// Whether a call that runs without asking under `permission` runs because
-/// of a choice the user made (their Allow for the tool, or the
-/// conversation's approval mode), not the tool's own default. Hosts that
-/// require approval of the exact call ([`ToolRequest::approved`]) take
-/// that choice as approval (AUTH-036).
-pub(crate) fn allowed_by_user(
-    permission: ToolPermission,
-    spec: &ToolSpec,
-    thread: &Thread,
-    ancestors: &[&Thread],
-) -> bool {
-    permission == ToolPermission::Allow
-        && unset_permission(spec, thread, ancestors) == ToolPermission::Ask
+/// Whether `spec` is a native command tool whose host Ask only an approval
+/// mode may lift (D-21, AUTH-036): the user's own Allow for it stays capped
+/// at Ask, as before modes existed, and every other host's Ask (pushing,
+/// posting, an MCP server's `ask` tools) stands under every mode.
+pub(crate) fn mode_lifts_host(spec: &ToolSpec) -> bool {
+    spec.permission == ToolPermission::Ask
+        && crate::exec_tool::COMMANDS.contains(&spec.name.as_str())
+}
+
+/// Whether a call that runs without asking under `permission` runs only
+/// because the conversation's approval mode lifted a command tool's Ask.
+/// The command host takes that as approval of the call (AUTH-036); no other
+/// host's call is ever marked approved without the user's answer.
+pub(crate) fn lifted_by_mode(permission: ToolPermission, spec: &ToolSpec) -> bool {
+    permission == ToolPermission::Allow && mode_lifts_host(spec)
 }
 
 /// The permission the gateway enforces for `spec` in `thread`: the most
@@ -378,11 +383,20 @@ pub(crate) fn decide(
 ) -> (ToolPermission, BTreeSet<Capability>) {
     let granted = scope_capabilities(thread, ancestors);
     let missing: BTreeSet<_> = spec.capabilities.difference(&granted).copied().collect();
-    let setting = |t: &Thread| {
-        t.tool_setting(&spec.name, &spec.capabilities)
-            .unwrap_or_else(|| unset_in(spec, t, thread, ancestors, &granted))
+    // A command tool's host Ask caps the user's own settings, and only the
+    // mode may lift it (in `under_mode`).
+    let lifts = mode_lifts_host(spec);
+    let host = if lifts {
+        ToolPermission::Allow
+    } else {
+        spec.permission
     };
-    let mut effective = spec.permission.min(setting(thread));
+    let setting = |t: &Thread| match t.tool_setting(&spec.name, &spec.capabilities) {
+        Some(set) if lifts => set.min(spec.permission),
+        Some(set) => set,
+        None => unset_in(spec, t, thread, ancestors, &granted),
+    };
+    let mut effective = host.min(setting(thread));
     for ancestor in ancestors {
         effective = effective.min(setting(ancestor));
     }
@@ -676,10 +690,30 @@ mod tests {
         assert_eq!(decide(&command, &thread, &[&parent]).0, Ask);
         parent.approval_mode = ApprovalMode::DontAsk;
         assert_eq!(decide(&command, &thread, &[&parent]).0, Allow);
-        // Only a run the user's choice lifted counts as approved.
-        assert!(allowed_by_user(Allow, &command, &thread, &[]));
-        assert!(!allowed_by_user(Allow, &read, &thread, &[]));
-        assert!(!allowed_by_user(Ask, &command, &thread, &[]));
+        // The native command tools' host Ask caps the user's own Allow, as
+        // before modes; only a mode that runs commands lifts it, and only
+        // then does the call reach the host approved.
+        let exec = spec(crate::exec_tool::NAME, Ask, &[Execute]);
+        let mut coder = Thread::new(String::new(), Mode::Code);
+        coder.grant.capabilities = [ReadWorkspace, Execute].into();
+        assert_eq!(at(&coder, &exec), Ask);
+        coder.tool_permissions.insert(exec.name.clone(), Allow);
+        assert_eq!(at(&coder, &exec), Ask);
+        coder.tool_permissions.clear();
+        coder.approval_mode = ApprovalMode::AutoEdits;
+        assert_eq!(at(&coder, &exec), Ask);
+        coder.approval_mode = ApprovalMode::AutoCommands;
+        assert_eq!(at(&coder, &exec), Allow);
+        assert!(lifted_by_mode(Allow, &exec));
+        coder.tool_permissions.insert(exec.name.clone(), Ask);
+        assert_eq!(at(&coder, &exec), Ask);
+        coder.tool_permissions.clear();
+        coder.approval_mode = ApprovalMode::DontAsk;
+        assert_eq!(at(&coder, &exec), Allow);
+        // No other host's Ask is lifted, nor its calls marked approved.
+        assert!(!lifted_by_mode(Allow, &command));
+        assert!(!lifted_by_mode(Ask, &exec));
+        assert_eq!(at(&coder, &spec(&name, Ask, &[Execute])), Ask);
     }
     #[test]
     fn a_helper_gets_only_the_tools_its_delegator_named() {

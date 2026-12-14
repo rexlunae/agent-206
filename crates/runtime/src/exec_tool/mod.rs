@@ -2,10 +2,10 @@
 //! runs a shell command inside the OS sandbox (`a206_sandbox`: bubblewrap and
 //! Landlock on Linux, Seatbelt on macOS).
 //!
-//! The tool declares only [`Capability::Execute`], so a call asks for the
-//! user's approval of that exact command unless the user chose to let
-//! commands run without asking (their Allow for the tool, or an approval
-//! mode, D-21), and runs only in a conversation granted Execute. Inside the sandbox the
+//! The tool declares only [`Capability::Execute`], and its host policy is
+//! `Ask`, so every call waits for the user's approval of that exact command,
+//! unless the conversation's approval mode runs commands (D-21), and runs
+//! only in a conversation granted Execute. Inside the sandbox the
 //! command holds nothing beyond the conversation's scope: the project is
 //! readable with `ReadWorkspace` and writable with `WriteWorkspace`, the host
 //! network is shared only with `Network`, and gateway state and the
@@ -49,6 +49,11 @@ pub const NAME: &str = "execute_command";
 pub const PROCESS: &str = "process";
 /// Gives a background session input.
 pub const PROCESS_WRITE: &str = "process_write";
+/// The tools that run or drive a sandboxed command. Their host policy is
+/// Ask so that the user's own per-tool Allow never lifts it; only the
+/// conversation's approval mode may (D-21, AUTH-036), and a call it lets run
+/// reaches this host approved.
+pub const COMMANDS: [&str; 2] = [NAME, PROCESS_WRITE];
 pub use sessions::{MAX_INPUT, MAX_PER_THREAD, MAX_SESSIONS};
 /// The source named when the tool is unavailable.
 pub const SOURCE: &str = "native exec";
@@ -507,10 +512,10 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
-            // Execute changes things, so an unset tool asks; the user's
-            // Allow or approval mode may lift that (D-21), and the call
-            // then counts as approved (AUTH-036).
-            permission: ToolPermission::Allow,
+            // Every call asks, whatever the user's own setting, unless the
+            // conversation's approval mode runs commands (D-21): the gateway
+            // lifts this host's Ask only for that ([`COMMANDS`]).
+            permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
             waits_for_user: false,
@@ -587,10 +592,10 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
-            // Execute changes things, so an unset tool asks; the user's
-            // Allow or approval mode may lift that (D-21), and the call
-            // then counts as approved (AUTH-036).
-            permission: ToolPermission::Allow,
+            // Every call asks, whatever the user's own setting, unless the
+            // conversation's approval mode runs commands (D-21): the gateway
+            // lifts this host's Ask only for that ([`COMMANDS`]).
+            permission: ToolPermission::Ask,
             whole_output: false,
             side_effects: false,
             waits_for_user: false,
@@ -1386,12 +1391,15 @@ mod tests {
             let [exec, process, write] = listing.tools.as_slice() else {
                 panic!("{listing:?}")
             };
-            // The host leaves asking to the gateway's defaults (Execute
-            // asks unless the user lifts it, D-21) and still refuses an
-            // unapproved command below.
+            // Only an approval mode lifts these Asks (D-21); the host still
+            // refuses an unapproved command below.
             assert_eq!(
                 [exec.permission, process.permission, write.permission],
-                [ToolPermission::Allow; 3]
+                [
+                    ToolPermission::Ask,
+                    ToolPermission::Allow,
+                    ToolPermission::Ask
+                ]
             );
             for spec in [exec, process, write] {
                 assert_eq!(spec.capabilities, [Capability::Execute].into());
