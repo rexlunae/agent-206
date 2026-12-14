@@ -33,6 +33,10 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// Environment `id` of the profile at `main_root`.
+    pub(crate) fn new(main_root: PathBuf, id: uuid::Uuid) -> Self {
+        Self { main_root, id }
+    }
     /// The main profile's directory, which every CLI command for this
     /// environment names with `--data-dir`.
     pub(crate) fn main_root(&self) -> &std::path::Path {
@@ -79,7 +83,13 @@ pub(crate) struct Look {
 /// The window never starts one: it is running whenever an environment is
 /// unlocked, and a locked one waits for it.
 async fn main_broker(window: &Window) -> Result<Client, ErrorReport> {
-    let client = Client::connect(&window.main_root, Role::User)
+    main_broker_at(&window.main_root).await
+}
+
+/// The main vault broker of the profile at `main_root`, checked to be new
+/// enough for environments. Never started here.
+pub(crate) async fn main_broker_at(main_root: &std::path::Path) -> Result<Client, ErrorReport> {
+    let client = Client::connect(main_root, Role::User)
         .await
         .map_err(|error| a206_runtime::error::report(&error))?;
     // Version 39 is the first that locks idle environments (ENV-021).
@@ -132,7 +142,7 @@ async fn report_input(window: &Window) {
 }
 
 /// Lock this environment now (ENV-024).
-async fn lock(window: &Window) -> Result<(), ErrorReport> {
+pub(crate) async fn lock(window: &Window) -> Result<(), ErrorReport> {
     let mut client = main_broker(window).await?;
     client
         .call(Request::LockEnvironment { id: window.id })
@@ -145,8 +155,22 @@ async fn lock(window: &Window) -> Result<(), ErrorReport> {
 /// it has one (ENV-020), then start the environment's gateway or hand the
 /// running one its new pairing.
 async fn unlock(window: &Window, password: String, code: String) -> Result<(), ErrorReport> {
-    let report = |error: &(dyn std::error::Error + 'static)| a206_runtime::error::report(error);
     let mut client = main_broker(window).await?;
+    step_up(&mut client, password, code).await?;
+    unlock_stepped_up(&mut client, window).await
+}
+
+fn report(error: &(dyn std::error::Error + 'static)) -> ErrorReport {
+    a206_runtime::error::report(error)
+}
+
+/// Step up on the main vault with its password, or with its authenticator
+/// code when one is typed (ENV-020).
+pub(crate) async fn step_up(
+    client: &mut Client,
+    password: String,
+    code: String,
+) -> Result<(), ErrorReport> {
     let (password, totp) = if code.trim().is_empty() {
         (Some(WireSecret::new(password)), None)
     } else {
@@ -155,7 +179,16 @@ async fn unlock(window: &Window, password: String, code: String) -> Result<(), E
     client
         .call(Request::StepUp { password, totp })
         .await
-        .map_err(|e| report(&e))?;
+        .map(drop)
+        .map_err(|e| report(&e))
+}
+
+/// Unlock `window`'s environment within a step-up already made on
+/// `client`, then start its gateway or hand the running one its pairing.
+pub(crate) async fn unlock_stepped_up(
+    client: &mut Client,
+    window: &Window,
+) -> Result<(), ErrorReport> {
     let Reply::EnvironmentPairing { token } = client
         .call(Request::UnlockEnvironment { id: window.id })
         .await
@@ -180,6 +213,80 @@ async fn unlock(window: &Window, password: String, code: String) -> Result<(), E
             .map(drop)
             .map_err(|e| report(&e))
     }
+}
+
+/// Run broker and gateway I/O on a Tokio runtime of its own: the UI's
+/// executor is not necessarily Tokio. The worker thread is detached on
+/// purpose; its result, or its loss, comes back through the channel.
+pub(crate) async fn off_ui<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, ErrorReport>> + Send + 'static,
+) -> Result<T, ErrorReport> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let worker = std::thread::Builder::new().spawn(move || {
+        let result = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime.block_on(work),
+            Err(error) => Err(report(&error)),
+        };
+        // The caller stopped waiting: nothing is left to tell.
+        sender.send(result).ignore();
+    });
+    if let Err(error) = worker {
+        return Err(report(&error));
+    }
+    receiver.await.unwrap_or_else(|_| {
+        Err(ErrorReport::new(
+            a206_core::ErrorKind::Other,
+            "The vault broker connection ended without an answer.",
+        ))
+    })
+}
+
+/// Start environment `id`'s window as a process of its own (ENV-001,
+/// ENV-030): no process shows two environments, and none shows one beside
+/// the main profile. It runs on after the caller ends, and writes nothing
+/// to the caller's output (ENV-004).
+pub fn open_environment_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe()?;
+    let main_root = main_root.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The window outlives this call, and often this process, but while this
+    // process runs a closed window is its to collect, or it lingers as a
+    // zombie. So the thread that launches it stays to wait for it, and is
+    // made first: a launched window always has its waiter. Detached on
+    // purpose: it ends when the window does, and its status is not needed.
+    std::thread::Builder::new()
+        .name("environment-window".into())
+        .spawn(move || {
+            let launched = Command::new(exe)
+                .arg("--data-dir")
+                .arg(&main_root)
+                .arg("environment-window")
+                .arg(id.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            match launched {
+                Ok(mut child) => {
+                    // The caller may have stopped listening; the window
+                    // still runs and is still waited for.
+                    sender.send(Ok(())).ignore();
+                    child.wait().ignore();
+                }
+                Err(error) => sender.send(Err(error)).ignore(),
+            }
+        })?;
+    receiver.recv().unwrap_or_else(|_| {
+        Err(std::io::Error::other(
+            "the window launcher ended without saying whether it started",
+        ))
+    })
 }
 
 /// Start a fresh window process for this environment and end this one, so
@@ -272,11 +379,11 @@ pub(crate) fn EnvironmentChrome() -> Element {
             // Fail closed: when the main broker cannot say the environment
             // is unlocked (the main vault locked, the broker gone), the
             // window starts afresh at its unlock form, which shows why.
-            match self::look(window).await {
+            match off_ui(self::look(window)).await {
                 Ok(current) if current.unlocked => look.set(Some(current)),
                 Ok(_) | Err(_) => reopen_locked(),
             }
-            tokio::time::sleep(POLL).await;
+            futures_timer::Delay::new(POLL).await;
         }
     });
     // User input anywhere in the window restarts the lock period; agent
@@ -300,7 +407,12 @@ pub(crate) fn EnvironmentChrome() -> Element {
             every = INPUT_EVERY.as_millis()
         ));
         while listener.recv::<bool>().await.is_ok() {
-            report_input(window).await;
+            off_ui(async move {
+                report_input(window).await;
+                Ok(())
+            })
+            .await
+            .ignore();
         }
     });
     let title = look().map(|l| format!("{} — Agent 206", l.name));
@@ -308,8 +420,8 @@ pub(crate) fn EnvironmentChrome() -> Element {
         if let Some(title) = title { document::Title { "{title}" } }
         if let Some(current) = look() {
             EnvironmentBand { look: current,
-                onlock: move |_| { spawn(async move { if let Err(report) = lock(window).await { error.set(Some(report)); } }); },
-                onstay: move |_| { spawn(async move { report_input(window).await; }); },
+                onlock: move |_| { spawn(async move { if let Err(report) = off_ui(lock(window)).await { error.set(Some(report)); } }); },
+                onstay: move |_| { spawn(async move { off_ui(async move { report_input(window).await; Ok(()) }).await.ignore(); }); },
             }
         }
         if let Some(report) = error() { ErrorNotice { report, title: "Could not lock".to_owned() } }
@@ -331,7 +443,7 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
     let mut code = use_signal(String::new);
     use_future(move || async move {
         loop {
-            match self::look(window).await {
+            match off_ui(self::look(window)).await {
                 Ok(current) => {
                     if current.unlocked && !opened() {
                         opened.set(true);
@@ -343,7 +455,7 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
             if opened() {
                 return;
             }
-            tokio::time::sleep(POLL).await;
+            futures_timer::Delay::new(POLL).await;
         }
     });
     if opened() {
@@ -378,7 +490,7 @@ pub(crate) fn EnvironmentGate(children: Element) -> Element {
                                     code.set(String::new());
                                     busy.set(true);
                                     spawn(async move {
-                                        match unlock(window, typed, typed_code).await {
+                                        match off_ui(unlock(window, typed, typed_code)).await {
                                             Ok(()) => { error.set(None); opened.set(true); }
                                             Err(report) => error.set(Some(report)),
                                         }

@@ -572,6 +572,29 @@ mod infer_tests {
         assert_eq!(infer_url_filename("https://"), None);
     }
 }
+/// Sealed environments, listed only where this client's vault is the local
+/// profile's and the client can keep passwords private: never on the web
+/// (ENV-007), in the terminal, or inside an environment's own window.
+#[component]
+fn Environments() -> Element {
+    #[cfg(unix)]
+    {
+        if crate::terminal_mode() || crate::environment_window() {
+            return rsx! {};
+        }
+        match crate::vault::placement() {
+            crate::vault::Placement::Local(main_root) => {
+                rsx! { crate::environments::EnvironmentsCard { main_root } }
+            }
+            _ => rsx! {},
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        rsx! {}
+    }
+}
+
 #[component]
 #[allow(dead_code)]
 pub(crate) fn SecurityContent() -> Element {
@@ -579,6 +602,7 @@ pub(crate) fn SecurityContent() -> Element {
     let navigator = use_navigator();
     rsx! { Stack {
         VaultControls { flows_in_dialog: true }
+        Environments {}
         Cluster {
             Button { variant: ButtonVariant::Secondary, onclick: move |_| {
                 if let Some(overlays) = overlays {
