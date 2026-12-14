@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod day_tokens;
+mod graphs;
 mod peers;
 mod tickets;
 /// A ticket for tests outside the store.
@@ -136,6 +137,23 @@ pub struct Store {
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
+/// Cancel every call a restart left unfinished, a graph run's steps
+/// (GRF-026) included.
+fn interrupted_calls(calls: &mut [a206_core::ToolCall]) {
+    for call in calls {
+        interrupted_calls(&mut call.steps);
+        if !call.state.is_final() {
+            let report = a206_core::ErrorReport::new(
+                a206_core::ErrorKind::Unavailable,
+                "The gateway restarted before this tool call finished.",
+            );
+            call.state = a206_core::ToolCallState::Cancelled;
+            call.output = Some(report.detail());
+            call.error = Some(report);
+        }
+    }
+}
+
 /// The key a sealed environment's state is encrypted with (ENV-003,
 /// ENV-006): 256 bits as 64 hex digits, from its own vault. Held only in
 /// memory and zeroized when dropped.
@@ -220,6 +238,8 @@ impl Store {
         triggers::unrecorded(&db)?;
         db.execute_batch(watchers::SCHEMA)?;
         watchers::unrecorded(&db)?;
+        db.execute_batch(graphs::SCHEMA)?;
+        graphs::interrupted(&db)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -307,16 +327,8 @@ impl Store {
             thread.held = false;
             // Nor any wait on a model; its timings stay unfinished.
             thread.model_started = None;
-            for call in thread.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
-                if !call.state.is_final() {
-                    let report = a206_core::ErrorReport::new(
-                        a206_core::ErrorKind::Unavailable,
-                        "The gateway restarted before this tool call finished.",
-                    );
-                    call.state = a206_core::ToolCallState::Cancelled;
-                    call.output = Some(report.detail());
-                    call.error = Some(report);
-                }
+            for message in &mut thread.messages {
+                interrupted_calls(&mut message.tool_calls);
             }
             // An interrupted compaction is not a run: the previous run's
             // outcome stays.
@@ -1056,11 +1068,19 @@ mod tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            steps: Vec::new(),
             timing: None,
         };
+        // A graph run whose step waited for approval (GRF-026).
+        let mut graph = call(ToolCallState::Running);
+        graph.steps = vec![
+            call(ToolCallState::Succeeded),
+            call(ToolCallState::AwaitingApproval),
+        ];
         message.tool_calls = vec![
             call(ToolCallState::AwaitingApproval),
             call(ToolCallState::Succeeded),
+            graph,
         ];
         let pending = &message.tool_calls[0];
         thread.approvals.push(ApprovalRequest {
@@ -1098,9 +1118,23 @@ mod tests {
             .collect();
         assert_eq!(
             states,
-            vec![ToolCallState::Cancelled, ToolCallState::Succeeded]
+            vec![
+                ToolCallState::Cancelled,
+                ToolCallState::Succeeded,
+                ToolCallState::Cancelled
+            ]
         );
         assert!(thread.messages[0].tool_calls[0].error.is_some());
+        let steps: Vec<_> = thread.messages[0].tool_calls[2]
+            .steps
+            .iter()
+            .map(|c| c.state)
+            .collect();
+        assert_eq!(
+            steps,
+            vec![ToolCallState::Succeeded, ToolCallState::Cancelled]
+        );
+        assert!(thread.messages[0].tool_calls[2].steps[1].error.is_some());
     }
     #[test]
     fn restart_during_a_compaction_restores_the_previous_run_state() {

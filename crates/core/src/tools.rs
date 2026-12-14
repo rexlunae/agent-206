@@ -306,6 +306,11 @@ pub struct ToolCall {
     /// result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeated: Option<u32>,
+    /// For a `graph_run` call: the graph's steps, in order, each decided
+    /// as a call of its own (GRF-026). Providers see only this call's
+    /// output, never its steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ToolCall>,
     /// When the call started running and when it ended (RUN-081). `None`
     /// for a call that never ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]

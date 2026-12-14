@@ -32,6 +32,7 @@ structure:
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 14 | 12 | 4 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
+| Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
 
@@ -375,6 +376,32 @@ credentials in do not. The order to build the rest is step 13 below.
 | APP-032 | Missing | The opened page does not yet carry the proposed values |
 | APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
 
+## Decision graphs
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| GRF-001 | Conforms | `a206_core::graphs` (`GraphDraft`, `Node`, `Condition`, `valid_name`); core test `a_graph_round_trips_through_messagepack_and_json` |
+| GRF-002 | Conforms | `graph::validate` (`crates/runtime/src/graph.rs`); runtime tests `targets_reachability_nesting_and_patterns_are_checked`, `placeholders_must_name_declared_inputs_and_captures` |
+| GRF-003 | Conforms | Bounds in `a206_core::graphs` (`MAX_NODES` … `MAX_STEPS`), checked by `graph::validate`, `GatewayError::Conflict` at 64 graphs and `HandBack::StepLimit` |
+| GRF-004 | Conforms | `graph::holds` evaluated on the step record's output after redaction, injection marking and output rules (runtime test `conditions_all_hold_or_the_branch_is_not_taken`) |
+| GRF-010 | Conforms | `graphs`/`graph_runs` tables (`store/graphs.rs`), reached only through `GraphDesk` and `Command::*Graph*`; owner from `Gateway::graph_owner` (scope agent, else project, else gateway) |
+| GRF-011 | Conforms | `Gateway::save_graph` raises the revision and keeps `enabled` and counts; runs are kept |
+| GRF-012 | Conforms | `SetGraphEnabled`/`DeleteGraph` commands and `agent206 graph enable\|disable\|delete`; `start_graph` refuses a disabled graph (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-020 | Conforms | `graph_run` (`graph_tool.rs`) is decided like any call, then run by `run::graph_run` from `decide_call`; it declares no side effects |
+| GRF-021 | Conforms | Each step goes through `decide_call` with the run's catalog and output rules and counts against the tool-call budget (tool-loop tests `a_graph_runs_its_steps_without_asking_the_model_in_between`, `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-022 | Conforms | Both steps run before the next provider request (tool-loop test `a_graph_runs_its_steps_without_asking_the_model_in_between`) |
+| GRF-023 | Conforms | A Denied step hands back with `HandBack::Refused`, even with a branch that always holds (tool-loop test `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-024 | Conforms | `{{NODE.output}}` is refused in arguments at save (runtime test `a_step_output_never_reaches_later_arguments_except_through_a_capture`); arguments are parsed and coerced as a model's |
+| GRF-025 | Conforms | `graph::capture` (runtime test `captures_come_only_from_successful_steps_and_are_bounded`) |
+| GRF-026 | Conforms | Steps are `ToolCall::steps` of the `graph_run` call; providers replay only the parent (tool-loop test checks the step is not replayed) |
+| GRF-027 | Conforms | `graph_run::report` names where and why, lists the steps and quotes the last output with its injection marks (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-028 | Conforms | Refused at save (`GraphError::Nested`) and treated as unavailable at run time |
+| GRF-040 | Conforms | `put_graph_run` keeps 50 runs and the counts; a restart settles running ones as cancelled (store test `only_the_newest_runs_are_kept_and_a_restart_cancels_running_ones`); `graph_show` reports them |
+| GRF-050 | Conforms | `graph_save`/`graph_delete` declare side effects and ask by default; `graph_list`/`graph_show` read |
+| GRF-060 | Conforms | The Graphs page (`crates/ui/src/graphs.rs`, place `graphs`) lists graphs by owner with state, revision and run counts, opens each one's steps, branches and runs, and disables, enables and deletes (UI test `graphs_show_by_owner_with_their_steps_and_runs`, readable in light and dark); `agent206 graph list\|show\|save\|enable\|disable\|delete` |
+| GRF-061 | Conforms | `ToolTrace` nests the steps, open while one waits, each with its own approval card from `thread.approvals` (UI test `a_graph_run_shows_its_steps_and_its_report`) |
+| GRF-070 | Missing | Triggers do not name graphs yet |
+
 ## Path to conformance
 
 Ordered so each step builds on the last and nothing is removed before its
@@ -426,3 +453,6 @@ replacement works. Each step is one or more pull requests.
     then the opened page carrying a request's proposed values for the user to
     confirm (APP-032), requests listed in the Inbox (APP-031), and reading
     Activity, files and agent definitions (APP-003).
+15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
+    tools, the runner, the CLI and the app's Graphs page (done); then
+    triggers that run a graph (GRF-070).

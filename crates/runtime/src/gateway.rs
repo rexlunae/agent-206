@@ -30,6 +30,7 @@ pub(crate) use mcp_servers::McpClient;
 pub use mcp_servers::{McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
+mod graphs;
 mod held;
 mod identity;
 mod lending;
@@ -52,6 +53,7 @@ mod steering;
 mod ticket_work;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
+pub use graphs::GraphDesk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};
 mod tickets;
@@ -323,6 +325,8 @@ pub enum GatewayError {
     Browse(#[from] browse::BrowseError),
     #[error(transparent)]
     Schedule(#[from] crate::schedule::ScheduleError),
+    #[error(transparent)]
+    Graph(#[from] crate::graph::GraphError),
     #[error("HEARTBEAT.md could not be read")]
     Heartbeat(#[source] crate::instructions::InstructionError),
     #[error("the project's SOUL.md and IDENTITY.md could not be offered as a personality")]
@@ -528,6 +532,7 @@ impl crate::error::Classified for GatewayError {
             Self::Programs(error) => return classify(error),
             Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
+            Self::Graph(error) => return classify(error),
             Self::Heartbeat(error) => return classify(error),
             Self::Personality(error) => return classify(error),
             Self::Frame(error) => return classify(error),
@@ -1153,6 +1158,10 @@ impl Gateway {
         // and changing the user's own view with ChangeSettings (APP-001).
         let app_tools = Arc::new(crate::app_tool::AppHost::new(gateway.app_desk()));
         Arc::make_mut(&mut gateway.tool_hosts).push(app_tools);
+        // Decision graph tools (GRF-050); `graph_run` itself is run by the
+        // run engine, each step decided as a call of its own (GRF-021).
+        let graph_tools = Arc::new(crate::graph_tool::GraphHost::new(gateway.graph_desk()));
+        Arc::make_mut(&mut gateway.tool_hosts).push(graph_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();
@@ -4131,6 +4140,28 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::TriggerFirings { id } => Ok(Reply::TriggerFirings(self.trigger_firings(id)?)),
+            Command::Graphs { owner } => Ok(Reply::Graphs(self.graph_summaries(owner.as_ref())?)),
+            Command::Graph { owner, name } => {
+                Ok(Reply::Graph(Box::new(self.graph_for_user(&owner, &name)?)))
+            }
+            Command::SaveGraph { owner, draft } => {
+                let graph = self.save_graph_as_user(owner, draft)?;
+                Ok(Reply::Graph(Box::new(
+                    self.graph_for_user(&graph.owner, &graph.draft.name)?,
+                )))
+            }
+            Command::SetGraphEnabled {
+                owner,
+                name,
+                enabled,
+            } => {
+                self.set_graph_enabled(&owner, &name, enabled)?;
+                Ok(Reply::Graph(Box::new(self.graph_for_user(&owner, &name)?)))
+            }
+            Command::DeleteGraph { owner, name } => {
+                self.delete_graph(&owner, &name)?;
+                Ok(Reply::Ok)
+            }
             Command::Peers => Ok(Reply::Peers(self.list_peers()?)),
             Command::PairPeer {
                 name,

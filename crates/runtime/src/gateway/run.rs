@@ -30,6 +30,8 @@ use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 pub const OUTPUT_RULES: &str = "output-rules";
 use tokio_util::sync::CancellationToken;
 
+mod graph_run;
+
 /// A run that stopped because it used up the conversation's budget.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum RunError {
@@ -89,6 +91,17 @@ pub enum ToolError {
     Reported(String),
     #[error("permission for tool `{0}` was withdrawn before this call finished; it was stopped")]
     Revoked(String),
+    /// A graph run ended before its finish, and the model continues
+    /// from where it stopped (GRF-027).
+    #[error("the graph handed back: {0}")]
+    HandedBack(a206_core::graphs::HandBack),
+    /// A graph could not start.
+    #[error("graph `{name}` could not run")]
+    Graph {
+        name: String,
+        #[source]
+        cause: Box<GatewayError>,
+    },
     #[error(
         "this call's {bytes} bytes of arguments do not fit in the conversation's remaining storage; it did not run"
     )]
@@ -112,8 +125,10 @@ impl crate::error::Classified for ToolError {
             Self::Capacity { .. } | Self::CompleteOutput { .. } => ErrorKind::Storage,
             Self::Cancelled => ErrorKind::Cancelled,
             Self::Duplicate => ErrorKind::Conflict,
-            Self::Reported(_) => ErrorKind::Other,
-            Self::Budget(_) | Self::Arguments(_) | Self::Host { .. } => return None,
+            Self::Reported(_) | Self::HandedBack(_) => ErrorKind::Other,
+            Self::Budget(_) | Self::Graph { .. } | Self::Arguments(_) | Self::Host { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -796,6 +811,8 @@ impl Gateway {
                 )?;
                 return Ok(Ended::Failed(error.into()));
             }
+            // Whether a graph's steps spent calls in this response.
+            let mut graph_ran = false;
             for (call, arguments) in parsed {
                 let Some(arguments) = arguments else { continue };
                 let budget = effective_budget(&*self.lock()?, run.thread)?;
@@ -806,16 +823,34 @@ impl Gateway {
                         message,
                         &ToolError::Budget(RunError::ToolCalls { calls }),
                     )?;
+                    // A graph that spent the budget handed back what it did:
+                    // the model reads that next round, and any call it then
+                    // asks for ends the run here.
+                    if graph_ran {
+                        break;
+                    }
                     return Ok(Ended::Failed(RunError::ToolCalls { calls }.into()));
                 }
+                let before = calls_used;
                 calls_used += 1;
                 if !self
-                    .decide_call(run, &catalog, &rules, message, call, arguments)
+                    .decide_call(
+                        run,
+                        &catalog,
+                        &rules,
+                        message,
+                        call,
+                        arguments,
+                        &mut calls_used,
+                    )
                     .await?
                 {
                     self.stop_calls(run.thread, message, &ToolError::Cancelled)?;
                     return Ok(Ended::Cancelled);
                 }
+                // Only a graph that was the last call to spend calls: one
+                // earlier in the response masks no later call's budget.
+                graph_ran = calls_used > before + 1;
             }
         }
     }
@@ -1168,6 +1203,7 @@ impl Gateway {
                 redactions: Vec::new(),
                 injection: Vec::new(),
                 repeated: None,
+                steps: Vec::new(),
                 timing: None,
             };
             let duplicate = !seen_calls.insert(record.digest.clone());
@@ -1220,12 +1256,7 @@ impl Gateway {
     /// Settle every call of `message` that has not finished.
     fn stop_calls(&self, id: Id, message: Id, why: &ToolError) -> Result<()> {
         let mut store = self.lock()?;
-        for call in &mut message_mut(&mut store, id, message)?.tool_calls {
-            if !call.state.is_final() {
-                settle(call, ToolCallState::Cancelled, why);
-                stamp(call);
-            }
-        }
+        settle_open(&mut message_mut(&mut store, id, message)?.tool_calls, why);
         store.persist(Some(EventKind::ThreadChanged { id }))?;
         Ok(())
     }
@@ -1245,7 +1276,7 @@ impl Gateway {
             .messages
             .iter()
             .find(|m| m.id == message)
-            .and_then(|m| m.tool_calls.iter().find(|c| c.id == call))
+            .and_then(|m| find_call(&m.tool_calls, call))
             .cloned()
             .ok_or(GatewayError::NotFound("tool call not found"))?;
         update(thread, &mut record, room);
@@ -1254,15 +1285,21 @@ impl Gateway {
             .messages
             .iter_mut()
             .find(|m| m.id == message)
-            .and_then(|m| m.tool_calls.iter_mut().find(|c| c.id == call))
+            .and_then(|m| find_call_mut(&mut m.tool_calls, call))
         {
+            // A graph run's steps are kept by the step records themselves.
+            let steps = std::mem::take(&mut slot.steps);
             *slot = record;
+            if slot.steps.is_empty() {
+                slot.steps = steps;
+            }
         }
         store.persist(Some(event))?;
         Ok(())
     }
     /// Decide and, if permitted, run one call. `false` when the run was
     /// cancelled meanwhile.
+    #[allow(clippy::too_many_arguments)]
     async fn decide_call(
         &self,
         run: &Native,
@@ -1271,6 +1308,7 @@ impl Gateway {
         message: Id,
         call: String,
         arguments: tool_calls::Arguments,
+        calls_used: &mut u32,
     ) -> Result<bool> {
         let id = run.thread;
         let changed = EventKind::ThreadChanged { id };
@@ -1283,7 +1321,7 @@ impl Gateway {
                 .messages
                 .iter()
                 .find(|m| m.id == message)
-                .and_then(|m| m.tool_calls.iter().find(|c| c.id == call))
+                .and_then(|m| find_call(&m.tool_calls, &call))
                 .cloned()
                 .ok_or(GatewayError::NotFound("tool call not found"))?
         };
@@ -1337,6 +1375,18 @@ impl Gateway {
                 answered
             }
         };
+        // A graph runs its steps here, each decided as a call of its own
+        // (GRF-021); the box breaks the cycle with the steps' decisions.
+        if record.tool == graph_run::TOOL {
+            let allowed = graph_run::Allowed {
+                spec: &routed.spec,
+                approved,
+            };
+            return Box::pin(
+                self.graph_run(run, rules, message, &call, arguments, allowed, calls_used),
+            )
+            .await;
+        }
         self.update_call(id, message, &call, changed.clone(), |_, record, _| {
             record.state = ToolCallState::Running;
         })?;
@@ -1626,13 +1676,40 @@ impl Gateway {
 pub(crate) fn settle_unfinished(thread: &mut Thread) {
     thread.approvals.clear();
     for message in &mut thread.messages {
-        for call in &mut message.tool_calls {
-            if !call.state.is_final() {
-                settle(call, ToolCallState::Cancelled, &ToolError::Cancelled);
-                stamp(call);
-            }
+        settle_open(&mut message.tool_calls, &ToolError::Cancelled);
+    }
+}
+/// Cancel every call in `calls`, and every graph step under them, that
+/// has not finished.
+fn settle_open(calls: &mut [ToolCall], why: &ToolError) {
+    for call in calls {
+        settle_open(&mut call.steps, why);
+        if !call.state.is_final() {
+            settle(call, ToolCallState::Cancelled, why);
+            stamp(call);
         }
     }
+}
+/// The call `id` in `calls`, or among a graph run's steps (GRF-026).
+fn find_call<'a>(calls: &'a [ToolCall], id: &str) -> Option<&'a ToolCall> {
+    calls.iter().find_map(|call| {
+        if call.id == id {
+            Some(call)
+        } else {
+            find_call(&call.steps, id)
+        }
+    })
+}
+fn find_call_mut<'a>(calls: &'a mut [ToolCall], id: &str) -> Option<&'a mut ToolCall> {
+    for call in calls {
+        if call.id == id {
+            return Some(call);
+        }
+        if let Some(found) = find_call_mut(&mut call.steps, id) {
+            return Some(found);
+        }
+    }
+    None
 }
 /// Record when a call started running and when it ended (RUN-081). A call
 /// that never ran keeps no timing.
@@ -2117,6 +2194,7 @@ mod output_tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            steps: Vec::new(),
             timing: None,
         }
     }

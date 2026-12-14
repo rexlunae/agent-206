@@ -1,6 +1,9 @@
 //! Journal events in words, each with the page or settings dialog section that shows what changed.
 use crate::{overlays::SettingsSection, route::Route};
-use a206_core::{ApprovalOutcome, DownloadState, EventKind, Id, PromptOutcome, RunState, Snapshot};
+use a206_core::{
+    ApprovalOutcome, DownloadState, EventKind, Id, PromptOutcome, RunState, Snapshot,
+    graphs::GraphOwner,
+};
 use fc_dioxus::prelude::*;
 
 /// Where an activity row leads when clicked.
@@ -229,6 +232,27 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                     format!("Scheduled message {} changed in {c}", job.name)
                 }),
                 None => ("A removed scheduled message changed".to_owned(), None),
+            },
+        ),
+        EventKind::GraphChanged { owner, name } => (
+            IconName::GitBranch,
+            match owner {
+                GraphOwner::Agent { agent } => (
+                    format!("Decision graph {name} of agent {agent} changed"),
+                    Some(Link::Page(Route::Agent {
+                        id: agent.clone(),
+                        gateway: None,
+                    })),
+                ),
+                GraphOwner::Project { project } => {
+                    let project = snapshot
+                        .projects
+                        .iter()
+                        .find(|p| p.id == *project)
+                        .map_or("a removed project", |p| p.name.as_str());
+                    (format!("Decision graph {name} of {project} changed"), None)
+                }
+                GraphOwner::Gateway => (format!("Decision graph {name} changed"), None),
             },
         ),
     };
