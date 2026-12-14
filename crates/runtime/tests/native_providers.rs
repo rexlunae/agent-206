@@ -636,6 +636,24 @@ fn closing_events(api: ProviderApi, input: u64, output: u64) -> String {
         ),
     }
 }
+/// A random provider error code shaped like a real one (letter words only):
+/// codes that mix letters with digits are dropped as possibly echoed keys.
+fn error_code() -> String {
+    let letters: String = Id::new_v4()
+        .simple()
+        .to_string()
+        .bytes()
+        .take(20)
+        .map(|b| {
+            if b.is_ascii_digit() {
+                (b - b'0' + b'g') as char
+            } else {
+                b as char
+            }
+        })
+        .collect();
+    format!("code_{letters}")
+}
 fn error_event(api: ProviderApi, code: &str, message: &str) -> String {
     match api {
         ProviderApi::OpenAi => event(None, json!({"error": {"code": code, "message": message}})),
@@ -1106,7 +1124,7 @@ async fn malformed_failed_and_truncated_streams_are_typed_errors() {
         for api in PROTOCOLS {
             let mut rig = Rig::new(api, brokered).await;
             let info = model_info(api, rig.config.id);
-            let code = Id::new_v4().simple().to_string();
+            let code = error_code();
             let secret = Id::new_v4().to_string();
             let cases: [(Vec<u8>, &str); 5] = [
                 (b"data: {not json\n\n".to_vec(), "json"),
@@ -1391,7 +1409,7 @@ async fn the_gateway_journals_streamed_text_and_reports_partial_failures() {
     // Text that arrives just before the failure, possibly before it was
     // published, still belongs to the failed reply.
     let late = Id::new_v4().to_string();
-    let code = Id::new_v4().simple().to_string();
+    let code = error_code();
     let tail = [
         text_event(api, &late),
         error_event(api, &code, &Id::new_v4().to_string()),

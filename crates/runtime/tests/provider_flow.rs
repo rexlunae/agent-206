@@ -633,6 +633,7 @@ async fn document_reads_use_the_project_capability_even_through_symlinks() {
         Command::CreateProject {
             name: "Workspace".into(),
             root: root.to_string_lossy().into_owned(),
+            create: false,
         },
     )
     .await

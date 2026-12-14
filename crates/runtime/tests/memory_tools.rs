@@ -130,6 +130,7 @@ async fn rig() -> Rig {
         Command::CreateProject {
             name: nonce(),
             root: root.display().to_string(),
+            create: false,
         },
     )
     .await

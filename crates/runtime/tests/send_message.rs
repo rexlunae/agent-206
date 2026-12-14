@@ -968,6 +968,7 @@ async fn a_watcher_posts_ticket_events_and_records_each_delivery() {
         Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_string_lossy().into_owned(),
+            create: false,
         },
     )
     .await
