@@ -13,6 +13,16 @@ pub const MAX_LOCK_MINUTES: u16 = 240;
 pub const DEFAULT_LOCK_MINUTES: u16 = 10;
 /// How many environments one main vault may hold.
 pub const MAX_ENVIRONMENTS: usize = 64;
+
+/// The name of an environment's directory under the main profile (ENV-002):
+/// the first 16 hex digits of its random id. Short, because Unix socket
+/// paths inside it are limited (104 bytes on macOS); creation never gives
+/// two environments the same name.
+pub fn environment_directory(id: Uuid) -> String {
+    let mut name = id.simple().to_string();
+    name.truncate(16);
+    name
+}
 /// Longest icon or colour name: both name entries of the app's own sets.
 pub const MAX_LOOK_NAME: usize = 32;
 
@@ -107,6 +117,17 @@ pub fn same_name(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directories_are_short_hex_from_the_id_alone() {
+        let id = Uuid::parse_str("0123abcd-4567-89ef-0123-456789abcdef").unwrap();
+        assert_eq!(environment_directory(id), "0123abcd456789ef");
+        // A long macOS temp root still leaves the broker socket under 104
+        // bytes: `<root>/env/<16>/vault/broker.sock`.
+        let root = "/var/folders/7x/abcdefghijklmnopqrstuvwxyz12/T/.tmpABCDEF";
+        let socket = format!("{root}/env/{}/vault/broker.sock", environment_directory(id));
+        assert!(socket.len() < 104, "{}", socket.len());
+    }
 
     fn draft() -> EnvironmentDraft {
         EnvironmentDraft::new("Research", "lock", "violet")

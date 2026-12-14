@@ -15,7 +15,8 @@ mod totp;
 
 pub use a206_vault_types::{
     DEFAULT_LOCK_MINUTES, DraftDefect, EnvironmentDraft, EnvironmentRecord, EnvironmentState,
-    MAX_ENVIRONMENT_NAME, MAX_ENVIRONMENTS, MAX_LOCK_MINUTES, MIN_LOCK_MINUTES, same_name,
+    MAX_ENVIRONMENT_NAME, MAX_ENVIRONMENTS, MAX_LOCK_MINUTES, MIN_LOCK_MINUTES,
+    environment_directory, same_name,
 };
 pub use auth::{AuthThrottle, Lockout, StepUpWindow};
 pub use credential::CredentialValue;

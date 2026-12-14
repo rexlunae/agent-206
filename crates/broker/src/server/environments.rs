@@ -12,9 +12,12 @@ use std::collections::HashMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 
-/// Where an environment's profile lives: named by its id alone (ENV-002).
+/// Where an environment's profile lives: named by its id alone (ENV-002),
+/// kept short so its sockets fit the platform's path limit.
 pub fn environment_root(main_root: &Path, id: uuid::Uuid) -> std::path::PathBuf {
-    main_root.join("environments").join(id.to_string())
+    main_root
+        .join("env")
+        .join(a206_vault::environment_directory(id))
 }
 
 #[derive(Serialize, Deserialize)]

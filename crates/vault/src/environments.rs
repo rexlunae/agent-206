@@ -7,7 +7,8 @@
 //! leaves the broker only through the pipe the broker writes it to.
 use crate::{Error, Secret, Vault};
 use a206_vault_types::{
-    DraftDefect, EnvironmentDraft, EnvironmentRecord, MAX_ENVIRONMENTS, same_name,
+    DraftDefect, EnvironmentDraft, EnvironmentRecord, MAX_ENVIRONMENTS, environment_directory,
+    same_name,
 };
 use ssh_key::rand_core::{OsRng, RngCore};
 use uuid::Uuid;
@@ -80,8 +81,15 @@ impl Vault {
         if all.iter().any(|e| same_name(&e.draft.name, &draft.name)) {
             return Err(EnvironmentError::NameTaken.into());
         }
+        let id = loop {
+            let id = Uuid::new_v4();
+            let directory = environment_directory(id);
+            if !all.iter().any(|e| environment_directory(e.id) == directory) {
+                break id;
+            }
+        };
         let record = EnvironmentRecord {
-            id: Uuid::new_v4(),
+            id,
             draft,
             created: now,
         };
