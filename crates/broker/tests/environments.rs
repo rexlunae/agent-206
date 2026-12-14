@@ -177,6 +177,8 @@ async fn unlocking_starts_a_sealed_broker_for_that_environment() {
     assert!(states.iter().any(|e| e.record.id == b.id && !e.unlocked));
     // The environment's directory is named by its id alone (ENV-002).
     assert!(a_root.join("vault").join("secrets.json").exists());
+    // It is marked, so an unsealed gateway refuses to start there (ENV-003).
+    assert!(a_root.join(a206_broker::ENVIRONMENT_MARKER).exists());
     assert!(!environment_root(&root, b.id).exists());
 
     let mut inside = Client::connect(&a_root, Role::User).await.unwrap();
@@ -376,4 +378,193 @@ async fn drafts_names_and_versions() {
             InvalidRequest::UnsupportedVersion
         ))]
     ));
+}
+
+/// ENV-021, ENV-023: an unlocked environment reports when it will lock;
+/// input restarts the period, a locked one refuses input, and older
+/// greetings neither see the time nor send input.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_restarts_the_lock_period() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    let state = |states: Vec<a206_vault::EnvironmentState>| {
+        states.into_iter().find(|e| e.record.id == id).unwrap()
+    };
+    assert_eq!(state(list(&mut user).await).locks_in, None);
+    assert_eq!(
+        denied(user.call(Request::EnvironmentInput { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+    unlock_environment(&mut user, id).await;
+    let period = u32::from(record.draft.lock_minutes) * 60;
+    let left = state(list(&mut user).await).locks_in.unwrap();
+    assert!(left <= period && left + 5 >= period, "{left}");
+    user.call(Request::EnvironmentInput { id }).await.unwrap();
+
+    // A shorter period applies at once.
+    let mut shorter = record.draft.clone();
+    shorter.lock_minutes = 1;
+    user.call(Request::UpdateEnvironment { id, draft: shorter })
+        .await
+        .unwrap();
+    assert!(state(list(&mut user).await).locks_in.unwrap() <= 60);
+
+    let older = user_at(
+        &root,
+        INACTIVITY_VERSION - 1,
+        vec![Request::Environments, Request::EnvironmentInput { id }],
+    )
+    .await;
+    match older.as_slice() {
+        [Reply::Environments(states), Reply::Error(error)] => {
+            assert!(states.iter().all(|e| e.locks_in.is_none()));
+            assert_eq!(
+                *error,
+                BrokerError::Invalid(InvalidRequest::UnsupportedVersion)
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    user.call(Request::LockEnvironment { id }).await.unwrap();
+    assert_eq!(
+        denied(user.call(Request::EnvironmentInput { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+}
+
+/// ENV-015: the main broker vouches, once and briefly, for a user step-up
+/// on an environment's own broker, so its own credentials can be added;
+/// a token works once, only there, and only while the environment is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vouched_step_up_lets_an_environment_hold_its_own_keys() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    assert_eq!(
+        denied(user.call(Request::VouchEnvironment { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+    unlock_environment(&mut user, id).await;
+    let mut plain = Client::connect(&root, Role::User).await.unwrap();
+    assert_eq!(
+        denied(plain.call(Request::VouchEnvironment { id }).await),
+        BrokerError::StepUpRequired
+    );
+    let vouch = |reply: Reply| match reply {
+        Reply::EnvironmentVouch { token } => token,
+        other => panic!("unexpected {other:?}"),
+    };
+    let token = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    let again = || WireSecret::new(token.expose().to_owned());
+    // The main broker never takes a vouched token.
+    assert_eq!(
+        denied(user.call(Request::VouchedStepUp { token: again() }).await),
+        BrokerError::Forbidden
+    );
+
+    let inner = environment_root(&root, id);
+    let mut inside = Client::connect(&inner, Role::User).await.unwrap();
+    let key = |name: &str| {
+        Request::AddApiKey(ApiKeyInput {
+            version: a206_vault_channel::CREDENTIALS_SCHEMA_VERSION,
+            name: name.into(),
+            label: random(),
+            destinations: vec!["https://example.invalid".into()],
+            value: WireSecret::new(random()),
+        })
+    };
+    assert_eq!(
+        denied(inside.call(key("before")).await),
+        BrokerError::StepUpRequired
+    );
+    inside
+        .call(Request::VouchedStepUp { token: again() })
+        .await
+        .unwrap();
+    inside.call(key("inside")).await.unwrap();
+    // Used once.
+    let mut other = Client::connect(&inner, Role::User).await.unwrap();
+    assert_eq!(
+        denied(other.call(Request::VouchedStepUp { token: again() }).await),
+        BrokerError::AuthenticationFailed
+    );
+    // A newer token replaces an unused older one.
+    let older = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    let newer = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    assert_eq!(
+        denied(other.call(Request::VouchedStepUp { token: older }).await),
+        BrokerError::AuthenticationFailed
+    );
+    // A failed try spends the slot, so the newer token is gone too, and
+    // failures count against the throttle.
+    assert!(matches!(
+        denied(other.call(Request::VouchedStepUp { token: newer }).await),
+        BrokerError::AuthenticationFailed | BrokerError::LockedOut { .. }
+    ));
+}
+
+/// An environment's directory is never served by an ordinary broker, which
+/// would hold its lock and ask for a password nobody knows.
+#[tokio::test]
+async fn an_ordinary_broker_refuses_an_environment_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(ENVIRONMENT_MARKER), b"").unwrap();
+    let error = serve(dir.path()).await.unwrap_err();
+    assert!(error.to_string().contains("sealed environment"), "{error}");
+    assert!(!socket_path(dir.path()).exists());
+}
+
+/// Starts environments in process, but only once `gate` opens.
+struct Gated {
+    gate: std::sync::Arc<std::sync::Barrier>,
+}
+
+impl Launcher for Gated {
+    fn launch(&self, root: &Path) -> std::io::Result<Launched> {
+        self.gate.wait();
+        InProcessLauncher.launch(root)
+    }
+}
+
+/// ENV-024: a main vault lock that comes while an environment is still
+/// starting voids the unlock, so the environment never stays open past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locking_while_an_environment_starts_voids_the_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let serving = root.clone();
+    let launcher = Gated { gate: gate.clone() };
+    tokio::spawn(async move { serve_with(&serving, Box::new(launcher)).await.unwrap() });
+    ready(&root).await;
+    let (mut user, password) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    let unlocking = tokio::spawn(async move {
+        let result = user.call(Request::UnlockEnvironment { id }).await;
+        (user, result)
+    });
+    // The unlock is under way, held at the launcher: lock the main vault.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut other = Client::connect(&root, Role::User).await.unwrap();
+    other.call(Request::Lock).await.unwrap();
+    tokio::task::spawn_blocking(move || gate.wait())
+        .await
+        .unwrap();
+    let (_, result) = unlocking.await.unwrap();
+    assert_eq!(denied(result), BrokerError::Locked);
+    ended(&environment_root(&root, id)).await;
+    other
+        .call(Request::Unlock {
+            password: WireSecret::new(password),
+            totp: None,
+            create: false,
+        })
+        .await
+        .unwrap();
+    assert!(list(&mut other).await.iter().all(|e| !e.unlocked));
 }

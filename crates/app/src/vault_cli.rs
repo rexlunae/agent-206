@@ -453,7 +453,16 @@ pub(crate) async fn unlock(client: &mut Client, create: bool) -> Result<()> {
     Ok(())
 }
 
+/// A step-up token the main broker vouched for, for the one environment
+/// broker this command talks to (`vault --environment`).
+static VOUCHED: std::sync::Mutex<Option<WireSecret>> = std::sync::Mutex::new(None);
+
 pub(crate) async fn step_up(client: &mut Client) -> Result<()> {
+    let vouched = VOUCHED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(token) = vouched {
+        client.call(Request::VouchedStepUp { token }).await?;
+        return Ok(());
+    }
     let state = status(client).await?;
     if !state.unlocked {
         bail!("the vault is locked; run `agent206 vault unlock`");
@@ -627,8 +636,64 @@ pub(crate) async fn enroll_totp(client: &mut Client, account: String) -> Result<
     Ok(())
 }
 
-pub fn run(root: &Path, action: VaultAction) -> Result<()> {
+/// Step up on the main vault and have it vouch for one step-up inside the
+/// unlocked environment `name`; returns that environment's directory.
+async fn vouched_environment(root: &Path, name: &str) -> Result<std::path::PathBuf> {
+    let mut main = connect(root).await?;
+    if main.version() < a206_broker::INACTIVITY_VERSION {
+        bail!(
+            "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+        );
+    }
+    let Reply::Environments(all) = main.call(Request::Environments).await? else {
+        bail!("unexpected broker reply");
+    };
+    let Some(found) = all
+        .into_iter()
+        .find(|e| a206_vault::same_name(&e.record.draft.name, name))
+    else {
+        bail!("no environment is named {name}");
+    };
+    if !found.unlocked {
+        bail!("{name} is locked; run `agent206 environments unlock {name}` first");
+    }
+    step_up(&mut main).await?;
+    let Reply::EnvironmentVouch { token } = main
+        .call(Request::VouchEnvironment {
+            id: found.record.id,
+        })
+        .await?
+    else {
+        bail!("unexpected broker reply");
+    };
+    *VOUCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+    Ok(a206_broker::environment_root(root, found.record.id))
+}
+
+pub fn run(root: &Path, environment: Option<String>, action: VaultAction) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
+        if let Some(name) = environment {
+            if matches!(
+                action,
+                VaultAction::Broker { .. }
+                    | VaultAction::Stop
+                    | VaultAction::Init
+                    | VaultAction::Unlock
+                    | VaultAction::Import { .. }
+                    | VaultAction::Pair
+                    | VaultAction::ChannelKey
+            ) {
+                bail!(
+                    "an environment's vault opens, locks and pairs only through `agent206 environments`"
+                );
+            }
+            let inner = vouched_environment(root, &name).await?;
+            // Never starts a broker there: only the main broker does.
+            let Some(client) = vault::connect_running(&inner).await? else {
+                bail!("{name} is locked; run `agent206 environments unlock {name}` first");
+            };
+            return act(&inner, client, action).await;
+        }
         match action {
             VaultAction::Broker { environment: false } => return Ok(a206_broker::serve(root).await?),
             VaultAction::Broker { environment: true } => {
@@ -660,369 +725,378 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
             }
             _ => {}
         }
-        let mut client = connect(root).await?;
-        match action {
-            VaultAction::Import { source, apply } => import_reviewed(&mut client, root, &source, apply).await?,
-            VaultAction::Broker { .. } | VaultAction::Stop => unreachable!(),
-            VaultAction::ChannelKey => {
-                if client.version() < a206_broker::SETUP_CHANNEL_VERSION {
-                    bail!("the running vault broker does not support encrypted web setup; run `agent206 vault stop`, then retry");
-                }
-                let Reply::ChannelKey(key) = client.call(Request::ChannelKey).await? else {
-                    bail!("broker does not support encrypted browser setup; stop it and retry");
-                };
-                for byte in key {
-                    print!("{byte:02x}");
-                }
-                println!();
-            }
-            VaultAction::Init => {
-                if status(&mut client).await?.exists {
-                    bail!("a vault already exists; use `agent206 vault unlock`");
-                }
-                unlock(&mut client, true).await?;
-                println!("Vault created and unlocked");
-                pair_if_running(&mut client, root).await?;
-            }
-            VaultAction::Unlock => {
-                unlock(&mut client, false).await?;
-                println!("Vault unlocked");
-                pair_if_running(&mut client, root).await?;
-            }
-            VaultAction::Pair => {
-                if !vault::gateway_running(root).await {
-                    bail!("the gateway is not running; start it with `agent206 gateway start`");
-                }
-                step_up(&mut client).await?;
-                vault::pair_gateway(&mut client, root).await?;
-                println!("Gateway paired with the vault");
-            }
-            VaultAction::Lock => {
-                client.call(Request::Lock).await?;
-                println!("Vault locked");
-            }
-            VaultAction::Status => {
-                let s = status(&mut client).await?;
-                let known = |v: Option<bool>| match v {
-                    Some(true) => "yes",
-                    Some(false) => "no",
-                    None => "unknown while locked",
-                };
-                println!("exists\t{}", if s.exists { "yes" } else { "no" });
-                println!("unlocked\t{}", if s.unlocked { "yes" } else { "no" });
-                println!("two-factor\t{}", known(s.totp_enrolled));
-                println!("agent access\t{}", known(s.agent_access));
-            }
-            VaultAction::List => match client.call(Request::Credentials).await? {
-                Reply::Credentials { typed, legacy } => {
-                    let owners = owners(&mut client).await?;
-                    let stored = stored_by(&mut client).await?;
-                    for name in legacy {
-                        println!("{name}\tuntyped (convert with `agent206 vault adopt`)");
-                    }
-                    for (name, meta) in typed {
-                        let state = if meta.disabled { "\tdisabled" } else { "" };
-                        let owner = owners
-                            .get(&name)
-                            .map(|agent| format!("\towned by {agent}"))
-                            .unwrap_or_default();
-                        let stored = stored
-                            .get(&name)
-                            .map(|agent| format!("\tstored by {agent}"))
-                            .unwrap_or_default();
-                        println!(
-                            "{name}\t{:?}\t{:?}\t{}{state}{owner}{stored}",
-                            meta.kind,
-                            meta.policy,
-                            meta.destinations.join(",")
-                        );
-                    }
-                }
-                _ => bail!("unexpected broker reply"),
-            },
-            VaultAction::Owner { name, agent, user } => {
-                if client.version() < a206_broker::OWNER_VERSION {
-                    bail!(
-                        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
-                    );
-                }
-                // Owners name only agent-owned credentials: a name it does
-                // not list is the user's only if the credential exists.
-                if !credentials(&mut client)
-                    .await?
-                    .iter()
-                    .any(|(known, _)| *known == name)
-                {
-                    bail!("no credential is named {name}");
-                }
-                if agent.is_none() && !user {
-                    match owners(&mut client).await?.get(&name) {
-                        Some(agent) => println!("{agent}"),
-                        None => println!("you"),
-                    }
-                } else {
-                    step_up(&mut client).await?;
-                    client
-                        .call(Request::SetOwner {
-                            name,
-                            owner: agent.clone(),
-                        })
-                        .await?;
-                    match agent {
-                        Some(agent) => println!("Credential given to {agent}"),
-                        None => println!("Credential is yours"),
-                    }
-                }
-            }
-            VaultAction::Add {
-                name,
-                kind,
-                label,
-                policy: chosen,
-                skills,
-                triggers,
-                destinations,
-                key_file,
-            } => {
-                if key_file.is_some() && !matches!(kind, Kind::SshKey) {
-                    bail!("--key-file is only for --kind ssh-key");
-                }
-                if credentials(&mut client)
-                    .await?
-                    .iter()
-                    .any(|(existing, _)| *existing == name)
-                {
-                    bail!("{name} already exists; delete it first or use policy/bind");
-                }
-                step_up(&mut client).await?;
-                let mut public = None;
-                let (kind, value) = match kind {
-                    Kind::SshKey => {
-                        let (private_key, public_key) = ssh_key(key_file.as_deref(), &name)?;
-                        public = Some(public_key.clone());
-                        (
-                            CredentialKind::SshKey,
-                            WireValue::SshKeyPair {
-                                private_key: WireSecret::new(private_key.to_string()),
-                                public_key: WireSecret::new(public_key),
-                            },
-                        )
-                    }
-                    Kind::Login => (
-                        CredentialKind::UsernamePassword,
-                        WireValue::UserPass {
-                            username: hidden("Username: ")?,
-                            password: hidden("Password: ")?,
-                        },
-                    ),
-                    single => (
-                        match single {
-                            Kind::ApiKey => CredentialKind::ApiKey,
-                            Kind::Token => CredentialKind::Token,
-                            Kind::Passkey => CredentialKind::HttpPasskey,
-                            Kind::Note => CredentialKind::SecureNote,
-                            _ => CredentialKind::Other,
-                        },
-                        WireValue::Single(hidden("Secret value: ")?),
-                    ),
-                };
-                let meta = CredentialMeta {
-                    label: label.unwrap_or_else(|| name.clone()),
-                    kind,
-                    policy: policy(chosen, skills, triggers),
-                    description: None,
-                    disabled: false,
-                    destinations,
-                };
-                client
-                    .call(Request::PutCredential {
-                        name,
-                        meta,
-                        value,
-                        replace: false,
-                    })
-                    .await?;
-                println!("Credential stored");
-                if let Some(public) = public {
-                    println!(
-                        "Add this public key to the server's authorized keys or the forge account:\n{public}"
-                    );
-                }
-            }
-            VaultAction::Adopt {
-                name: legacy,
-                rename,
-                kind,
-                policy: chosen,
-                skills,
-                triggers,
-                destinations,
-            } => {
-                let kind = match kind {
-                    Kind::ApiKey => CredentialKind::ApiKey,
-                    Kind::Token => CredentialKind::Token,
-                    Kind::Passkey => CredentialKind::HttpPasskey,
-                    Kind::Note => CredentialKind::SecureNote,
-                    Kind::Other => CredentialKind::Other,
-                    Kind::Login | Kind::SshKey => {
-                        bail!("an untyped entry holds one value; choose a single-value kind")
-                    }
-                };
-                let name = rename.unwrap_or_else(|| legacy.clone());
-                step_up(&mut client).await?;
-                client
-                    .call(Request::AdoptLegacy {
-                        legacy,
-                        meta: CredentialMeta {
-                            label: name.clone(),
-                            kind,
-                            policy: policy(chosen, skills, triggers),
-                            description: None,
-                            disabled: false,
-                            destinations,
-                        },
-                        name,
-                    })
-                    .await?;
-                println!("Credential converted");
-            }
-            VaultAction::Policy {
-                name,
-                policy: chosen,
-                skills,
-                triggers,
-            } => {
-                step_up(&mut client).await?;
-                client
-                    .call(Request::UpdateCredential {
-                        name,
-                        policy: Some(policy(chosen, skills, triggers)),
-                        disabled: None,
-                        destinations: None,
-                    })
-                    .await?;
-                println!("Policy updated");
-            }
-            VaultAction::Bind { name, destinations } => {
-                step_up(&mut client).await?;
-                client
-                    .call(Request::UpdateCredential {
-                        name,
-                        policy: None,
-                        disabled: None,
-                        destinations: Some(destinations),
-                    })
-                    .await?;
-                println!("Destinations updated");
-            }
-            VaultAction::Disable { name } => set_disabled(&mut client, name, true).await?,
-            VaultAction::Enable { name } => set_disabled(&mut client, name, false).await?,
-            VaultAction::Delete { name } => {
-                step_up(&mut client).await?;
-                client.call(Request::DeleteCredential { name }).await?;
-                println!("Credential deleted");
-            }
-            VaultAction::AgentAccess { state } => {
-                step_up(&mut client).await?;
-                client
-                    .call(Request::SetAgentAccess {
-                        enabled: state == Switch::On,
-                    })
-                    .await?;
-                println!(
-                    "Agent access {}",
-                    if state == Switch::On { "on" } else { "off" }
-                );
-            }
-            VaultAction::Agents { name } => {
-                let (_, agents) = agent_list(&mut client, name).await?;
-                print!("{}", agents_toml(agents)?);
-            }
-            VaultAction::Agent {
-                name,
-                agent,
-                change,
-            } => {
-                let (incarnation, expected) = agent_list(&mut client, name.clone()).await?;
-                let agents = changed_list(expected.clone(), &agent, change)?;
-                step_up(&mut client).await?;
-                client
-                    .call(Request::SetAgentList {
-                        name,
-                        incarnation,
-                        expected,
-                        agents,
-                    })
-                    .await?;
-                println!("Access list updated");
-            }
-            VaultAction::Leases {
-                credential,
-                agent,
-                ticket,
-            } => {
-                lease_version(&client)?;
-                let Reply::Leases(mut leases) = client.call(Request::Leases).await? else {
-                    bail!("unexpected broker reply");
-                };
-                leases.retain(|l| {
-                    credential.as_ref().is_none_or(|c| *c == l.terms.credential)
-                        && agent
-                            .as_ref()
-                            .is_none_or(|a| *a == l.lender || *a == l.terms.recipient)
-                        && ticket.is_none_or(|t| t == l.terms.ticket)
-                });
-                print!("{}", leases_toml(leases, a206_vault::unix_now())?);
-            }
-            VaultAction::Lease { decision, id } => {
-                lease_version(&client)?;
-                let request = match decision {
-                    LeaseDecision::Approve => {
-                        step_up(&mut client).await?;
-                        Request::DecideLease { id, approve: true }
-                    }
-                    LeaseDecision::Refuse => Request::DecideLease { id, approve: false },
-                    LeaseDecision::Revoke => Request::RevokeLease { id, lender: None },
-                };
-                client.call(request).await?;
-                println!(
-                    "{}",
-                    match decision {
-                        LeaseDecision::Approve => "Lease approved",
-                        LeaseDecision::Refuse => "Lease refused",
-                        LeaseDecision::Revoke => "Lease revoked",
-                    }
-                );
-            }
-            VaultAction::ForgetAgent { agent } => {
-                if client.version() < a206_broker::AGENT_USE_VERSION {
-                    bail!(
-                        "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
-                    );
-                }
-                step_up(&mut client).await?;
-                client.call(Request::ForgetAgent { agent }).await?;
-                println!("Agent taken off every access list");
-            }
-            VaultAction::Reveal { name } => {
-                step_up(&mut client).await?;
-                match client.call(Request::Reveal { name }).await? {
-                    Reply::Value(value) => print_value(&value),
-                    _ => bail!("unexpected broker reply"),
-                }
-            }
-            VaultAction::Totp { command } => match command {
-                TotpAction::Enroll { account } => enroll_totp(&mut client, account).await?,
-                TotpAction::Remove => {
-                    let password = hidden("Vault password: ")?;
-                    let code = rpassword::prompt_password("Authenticator code: ")?;
-                    client.call(Request::RemoveTotp { password, code }).await?;
-                    println!("Two-factor authentication removed");
-                }
-            },
-        }
-        Ok(())
+        let client = connect(root).await?;
+        act(root, client, action).await
     })
+}
+
+/// One vault action on `client`, the broker of `root`.
+async fn act(root: &Path, mut client: Client, action: VaultAction) -> Result<()> {
+    match action {
+        VaultAction::Import { source, apply } => {
+            import_reviewed(&mut client, root, &source, apply).await?
+        }
+        VaultAction::Broker { .. } | VaultAction::Stop => unreachable!(),
+        VaultAction::ChannelKey => {
+            if client.version() < a206_broker::SETUP_CHANNEL_VERSION {
+                bail!(
+                    "the running vault broker does not support encrypted web setup; run `agent206 vault stop`, then retry"
+                );
+            }
+            let Reply::ChannelKey(key) = client.call(Request::ChannelKey).await? else {
+                bail!("broker does not support encrypted browser setup; stop it and retry");
+            };
+            for byte in key {
+                print!("{byte:02x}");
+            }
+            println!();
+        }
+        VaultAction::Init => {
+            if status(&mut client).await?.exists {
+                bail!("a vault already exists; use `agent206 vault unlock`");
+            }
+            unlock(&mut client, true).await?;
+            println!("Vault created and unlocked");
+            pair_if_running(&mut client, root).await?;
+        }
+        VaultAction::Unlock => {
+            unlock(&mut client, false).await?;
+            println!("Vault unlocked");
+            pair_if_running(&mut client, root).await?;
+        }
+        VaultAction::Pair => {
+            if !vault::gateway_running(root).await {
+                bail!("the gateway is not running; start it with `agent206 gateway start`");
+            }
+            step_up(&mut client).await?;
+            vault::pair_gateway(&mut client, root).await?;
+            println!("Gateway paired with the vault");
+        }
+        VaultAction::Lock => {
+            client.call(Request::Lock).await?;
+            println!("Vault locked");
+        }
+        VaultAction::Status => {
+            let s = status(&mut client).await?;
+            let known = |v: Option<bool>| match v {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "unknown while locked",
+            };
+            println!("exists\t{}", if s.exists { "yes" } else { "no" });
+            println!("unlocked\t{}", if s.unlocked { "yes" } else { "no" });
+            println!("two-factor\t{}", known(s.totp_enrolled));
+            println!("agent access\t{}", known(s.agent_access));
+        }
+        VaultAction::List => match client.call(Request::Credentials).await? {
+            Reply::Credentials { typed, legacy } => {
+                let owners = owners(&mut client).await?;
+                let stored = stored_by(&mut client).await?;
+                for name in legacy {
+                    println!("{name}\tuntyped (convert with `agent206 vault adopt`)");
+                }
+                for (name, meta) in typed {
+                    let state = if meta.disabled { "\tdisabled" } else { "" };
+                    let owner = owners
+                        .get(&name)
+                        .map(|agent| format!("\towned by {agent}"))
+                        .unwrap_or_default();
+                    let stored = stored
+                        .get(&name)
+                        .map(|agent| format!("\tstored by {agent}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{name}\t{:?}\t{:?}\t{}{state}{owner}{stored}",
+                        meta.kind,
+                        meta.policy,
+                        meta.destinations.join(",")
+                    );
+                }
+            }
+            _ => bail!("unexpected broker reply"),
+        },
+        VaultAction::Owner { name, agent, user } => {
+            if client.version() < a206_broker::OWNER_VERSION {
+                bail!(
+                    "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+                );
+            }
+            // Owners name only agent-owned credentials: a name it does
+            // not list is the user's only if the credential exists.
+            if !credentials(&mut client)
+                .await?
+                .iter()
+                .any(|(known, _)| *known == name)
+            {
+                bail!("no credential is named {name}");
+            }
+            if agent.is_none() && !user {
+                match owners(&mut client).await?.get(&name) {
+                    Some(agent) => println!("{agent}"),
+                    None => println!("you"),
+                }
+            } else {
+                step_up(&mut client).await?;
+                client
+                    .call(Request::SetOwner {
+                        name,
+                        owner: agent.clone(),
+                    })
+                    .await?;
+                match agent {
+                    Some(agent) => println!("Credential given to {agent}"),
+                    None => println!("Credential is yours"),
+                }
+            }
+        }
+        VaultAction::Add {
+            name,
+            kind,
+            label,
+            policy: chosen,
+            skills,
+            triggers,
+            destinations,
+            key_file,
+        } => {
+            if key_file.is_some() && !matches!(kind, Kind::SshKey) {
+                bail!("--key-file is only for --kind ssh-key");
+            }
+            if credentials(&mut client)
+                .await?
+                .iter()
+                .any(|(existing, _)| *existing == name)
+            {
+                bail!("{name} already exists; delete it first or use policy/bind");
+            }
+            step_up(&mut client).await?;
+            let mut public = None;
+            let (kind, value) = match kind {
+                Kind::SshKey => {
+                    let (private_key, public_key) = ssh_key(key_file.as_deref(), &name)?;
+                    public = Some(public_key.clone());
+                    (
+                        CredentialKind::SshKey,
+                        WireValue::SshKeyPair {
+                            private_key: WireSecret::new(private_key.to_string()),
+                            public_key: WireSecret::new(public_key),
+                        },
+                    )
+                }
+                Kind::Login => (
+                    CredentialKind::UsernamePassword,
+                    WireValue::UserPass {
+                        username: hidden("Username: ")?,
+                        password: hidden("Password: ")?,
+                    },
+                ),
+                single => (
+                    match single {
+                        Kind::ApiKey => CredentialKind::ApiKey,
+                        Kind::Token => CredentialKind::Token,
+                        Kind::Passkey => CredentialKind::HttpPasskey,
+                        Kind::Note => CredentialKind::SecureNote,
+                        _ => CredentialKind::Other,
+                    },
+                    WireValue::Single(hidden("Secret value: ")?),
+                ),
+            };
+            let meta = CredentialMeta {
+                label: label.unwrap_or_else(|| name.clone()),
+                kind,
+                policy: policy(chosen, skills, triggers),
+                description: None,
+                disabled: false,
+                destinations,
+            };
+            client
+                .call(Request::PutCredential {
+                    name,
+                    meta,
+                    value,
+                    replace: false,
+                })
+                .await?;
+            println!("Credential stored");
+            if let Some(public) = public {
+                println!(
+                    "Add this public key to the server's authorized keys or the forge account:\n{public}"
+                );
+            }
+        }
+        VaultAction::Adopt {
+            name: legacy,
+            rename,
+            kind,
+            policy: chosen,
+            skills,
+            triggers,
+            destinations,
+        } => {
+            let kind = match kind {
+                Kind::ApiKey => CredentialKind::ApiKey,
+                Kind::Token => CredentialKind::Token,
+                Kind::Passkey => CredentialKind::HttpPasskey,
+                Kind::Note => CredentialKind::SecureNote,
+                Kind::Other => CredentialKind::Other,
+                Kind::Login | Kind::SshKey => {
+                    bail!("an untyped entry holds one value; choose a single-value kind")
+                }
+            };
+            let name = rename.unwrap_or_else(|| legacy.clone());
+            step_up(&mut client).await?;
+            client
+                .call(Request::AdoptLegacy {
+                    legacy,
+                    meta: CredentialMeta {
+                        label: name.clone(),
+                        kind,
+                        policy: policy(chosen, skills, triggers),
+                        description: None,
+                        disabled: false,
+                        destinations,
+                    },
+                    name,
+                })
+                .await?;
+            println!("Credential converted");
+        }
+        VaultAction::Policy {
+            name,
+            policy: chosen,
+            skills,
+            triggers,
+        } => {
+            step_up(&mut client).await?;
+            client
+                .call(Request::UpdateCredential {
+                    name,
+                    policy: Some(policy(chosen, skills, triggers)),
+                    disabled: None,
+                    destinations: None,
+                })
+                .await?;
+            println!("Policy updated");
+        }
+        VaultAction::Bind { name, destinations } => {
+            step_up(&mut client).await?;
+            client
+                .call(Request::UpdateCredential {
+                    name,
+                    policy: None,
+                    disabled: None,
+                    destinations: Some(destinations),
+                })
+                .await?;
+            println!("Destinations updated");
+        }
+        VaultAction::Disable { name } => set_disabled(&mut client, name, true).await?,
+        VaultAction::Enable { name } => set_disabled(&mut client, name, false).await?,
+        VaultAction::Delete { name } => {
+            step_up(&mut client).await?;
+            client.call(Request::DeleteCredential { name }).await?;
+            println!("Credential deleted");
+        }
+        VaultAction::AgentAccess { state } => {
+            step_up(&mut client).await?;
+            client
+                .call(Request::SetAgentAccess {
+                    enabled: state == Switch::On,
+                })
+                .await?;
+            println!(
+                "Agent access {}",
+                if state == Switch::On { "on" } else { "off" }
+            );
+        }
+        VaultAction::Agents { name } => {
+            let (_, agents) = agent_list(&mut client, name).await?;
+            print!("{}", agents_toml(agents)?);
+        }
+        VaultAction::Agent {
+            name,
+            agent,
+            change,
+        } => {
+            let (incarnation, expected) = agent_list(&mut client, name.clone()).await?;
+            let agents = changed_list(expected.clone(), &agent, change)?;
+            step_up(&mut client).await?;
+            client
+                .call(Request::SetAgentList {
+                    name,
+                    incarnation,
+                    expected,
+                    agents,
+                })
+                .await?;
+            println!("Access list updated");
+        }
+        VaultAction::Leases {
+            credential,
+            agent,
+            ticket,
+        } => {
+            lease_version(&client)?;
+            let Reply::Leases(mut leases) = client.call(Request::Leases).await? else {
+                bail!("unexpected broker reply");
+            };
+            leases.retain(|l| {
+                credential.as_ref().is_none_or(|c| *c == l.terms.credential)
+                    && agent
+                        .as_ref()
+                        .is_none_or(|a| *a == l.lender || *a == l.terms.recipient)
+                    && ticket.is_none_or(|t| t == l.terms.ticket)
+            });
+            print!("{}", leases_toml(leases, a206_vault::unix_now())?);
+        }
+        VaultAction::Lease { decision, id } => {
+            lease_version(&client)?;
+            let request = match decision {
+                LeaseDecision::Approve => {
+                    step_up(&mut client).await?;
+                    Request::DecideLease { id, approve: true }
+                }
+                LeaseDecision::Refuse => Request::DecideLease { id, approve: false },
+                LeaseDecision::Revoke => Request::RevokeLease { id, lender: None },
+            };
+            client.call(request).await?;
+            println!(
+                "{}",
+                match decision {
+                    LeaseDecision::Approve => "Lease approved",
+                    LeaseDecision::Refuse => "Lease refused",
+                    LeaseDecision::Revoke => "Lease revoked",
+                }
+            );
+        }
+        VaultAction::ForgetAgent { agent } => {
+            if client.version() < a206_broker::AGENT_USE_VERSION {
+                bail!(
+                    "the running vault broker is too old for this; run `agent206 vault stop` and unlock again"
+                );
+            }
+            step_up(&mut client).await?;
+            client.call(Request::ForgetAgent { agent }).await?;
+            println!("Agent taken off every access list");
+        }
+        VaultAction::Reveal { name } => {
+            step_up(&mut client).await?;
+            match client.call(Request::Reveal { name }).await? {
+                Reply::Value(value) => print_value(&value),
+                _ => bail!("unexpected broker reply"),
+            }
+        }
+        VaultAction::Totp { command } => match command {
+            TotpAction::Enroll { account } => enroll_totp(&mut client, account).await?,
+            TotpAction::Remove => {
+                let password = hidden("Vault password: ")?;
+                let code = rpassword::prompt_password("Authenticator code: ")?;
+                client.call(Request::RemoveTotp { password, code }).await?;
+                println!("Two-factor authentication removed");
+            }
+        },
+    }
+    Ok(())
 }
 
 pub(crate) async fn import_reviewed(

@@ -151,6 +151,41 @@ mode ceiling or outside any ancestor's current grant within that ancestor's
 ceiling. A delegated conversation cannot be set above its parent, and a parent
 narrowed later narrows its descendants at their next decision.
 
+### Approval modes
+
+`Thread::approval_mode` (`ApprovalMode`, spec D-21 and AUTH-035 to AUTH-038)
+says how often a conversation asks. It changes only what a tool the user has
+not set gets (`ApprovalMode::unset`, applied in `tools::unset_in`), never a
+user's own Allow, Ask or Deny for a tool, a host's own Ask, a helper's task
+scope, or the grant:
+
+| Mode | Label | Tools the user has not set |
+| --- | --- | --- |
+| `ask_always` | Ask every time | every call asks, reading ones too |
+| `ask_changes` (default) | Ask before changes | reads run, changes ask |
+| `auto_edits` | Auto-approve edits | also runs tools declaring only ReadWorkspace/WriteWorkspace |
+| `auto_commands` | Auto-approve edits and commands | also runs tools declaring only ReadWorkspace, WriteWorkspace, Execute and GitRead (`execute_command`, `process_write`), unless the conversation grants Network, where a command's sandbox shares the host network |
+| `dont_ask` | Don't ask | runs every unset tool, except tools using `UseSecret` or `ManageCredentials` |
+
+Tools that wait for the user (`ask_user`, folder requests) keep their default
+under every mode, and tools with `side_effects` are lifted only by `dont_ask`.
+Pushing, fetching, forge writes, `send_message` and MCP `ask` tools have
+host policy Ask, so they ask under every mode. The native command tools
+(`exec_tool::COMMANDS`: `execute_command`, `process_write`) keep host policy
+Ask too, which caps the user's own Allow for them as before; only a mode that
+runs commands lifts it (`tools::mode_lifts_host`). Each level of a conversation's ancestry is decided
+under its own mode and the strictest wins, so a helper (which starts with its
+parent's mode) never asks less than its parent. `SetApprovalMode` is sent
+only by the user's clients (chat window dropdown, `agent206 approvals mode`);
+agents have no tool for it. It wakes every run: a pending approval the new
+mode no longer asks for runs at once and is journaled `Approved` (older
+clients know no other outcome); a decision the user sent first wins, since
+`ResolveApproval` hands it over under the same lock the run takes the request
+back under. A command the mode lets run reaches the command host with
+`ToolRequest::approved` set (`tools::lifted_by_mode`); no other host's call
+is ever marked approved without the user's answer. External backends (Codex, Claude Agent, ACP agents) decide within
+the grants themselves and do not use the mode.
+
 Each round's system prompt ends with a note naming the tools a host offers
 that the conversation may not use only for want of a user setting or grant
 (`tools::withheld`; tools a user or ancestor set to Deny, and tools the host
@@ -199,7 +234,7 @@ reply, which is kept, instead of letting it run or end unmeasured. CLI: `tools b
 [--tokens T]`.
 
 Commands: `ListTools`, `SetToolPermission` (`None` stores Deny, which is what clients from before defaults meant by it), `ResetToolPermission` (back to the default), `SetToolBudget`, `UpdateToolBudget`, `ResolveApproval`.
-CLI: `agent206 tools list|permit|budget` and `agent206 approvals list|approve|deny`.
+CLI: `agent206 tools list|permit|budget` and `agent206 approvals list|approve|deny|mode`.
 
 ## Approvals
 
@@ -249,7 +284,8 @@ so its kind and causes survive the process boundary.
 
 `ToolScope` carries the thread ID, its project root and its effective
 capabilities. `ToolRequest::approved` is true only after the user approved that
-exact call.
+exact call, or for a command the conversation's approval mode lets run
+without asking.
 
 ### Native exec
 
@@ -260,8 +296,11 @@ background sessions.
 - **Policy.** The spec declares only `Execute` and the host policy is `Ask`, so
   the tool is offered only to conversations granted Execute and every call
   waits for the user's approval of that exact command, whatever the
-  conversation's own setting. The host independently checks both approval
-  and Execute before starting anything, even on a direct call.
+  conversation's own setting, unless its approval mode runs commands
+  (`auto_commands` without Network, `dont_ask`); every command still runs in
+  the sandbox below. The host independently
+  checks approval (`ToolRequest::approved`) and Execute before starting
+  anything, even on a direct call.
 - **Arguments.** `command` (run with `sh -c`, 1 byte to 16 KiB, no NUL),
   optional `working_dir` relative to the project root (no `..`, absolute paths
   or symlinks leading out), `timeout_secs` (1–600, default 30) and
