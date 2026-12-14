@@ -11,6 +11,7 @@ mod doctor_cli;
 mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod extension_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
