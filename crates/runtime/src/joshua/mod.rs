@@ -86,6 +86,15 @@ pub enum JoshuaError {
         /// the loader naming a missing CUDA library.
         detail: String,
     },
+    #[error(
+        "could not check the new joshua build over SSH (exit status {}): {detail}",
+        .status.map_or_else(|| "none".to_owned(), |code| code.to_string())
+    )]
+    VerifyInconclusive {
+        status: Option<i32>,
+        /// The end of what ssh and the check printed, such as ssh's reason.
+        detail: String,
+    },
     #[error("Joshua API error")]
     Api(#[from] client::JoshuaApiError),
     #[error("install or update command failed with exit status {status}")]
@@ -121,6 +130,7 @@ impl crate::error::Classified for JoshuaError {
             | Self::StartupExited { .. }
             | Self::DeployFailed { .. }
             | Self::InstalledUnusable { .. }
+            | Self::VerifyInconclusive { .. }
             | Self::CommandIo(_) => ErrorKind::Unavailable,
         })
     }
@@ -1323,9 +1333,15 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
         // lost connection, proves nothing about the build.
         JoshuaHost::Ssh { .. } => out.status.code() == Some(REMOTE_BUILD_FAILED),
     };
+    let output = || {
+        let mut text = stdout.clone().into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        text
+    };
     if !out.status.success() && !ran_and_failed {
-        return Err(JoshuaError::DeployFailed {
-            status: out.status.code().unwrap_or(-1),
+        return Err(JoshuaError::VerifyInconclusive {
+            status: out.status.code(),
+            detail: diagnostic_tail(&output()),
         });
     }
     if ran_and_failed {
@@ -1339,18 +1355,14 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
                 "could not remove a joshua build that failed its check"
             );
         }
-        let mut text = stdout.into_owned();
-        text.push_str(&String::from_utf8_lossy(&out.stderr));
-        let text = text.trim();
-        let start = text
-            .char_indices()
-            .map(|(at, _)| at)
-            .find(|at| text.len() - at <= MAX_DIAGNOSTIC)
-            .unwrap_or(text.len());
+        let (status, text) = match host {
+            JoshuaHost::Local => (out.status.code(), output()),
+            JoshuaHost::Ssh { .. } => split_remote_status(&output()),
+        };
         return Err(JoshuaError::InstalledUnusable {
             build: build_key(backends),
-            status: out.status.code(),
-            detail: text[start..].to_owned(),
+            status,
+            detail: diagnostic_tail(&text),
         });
     }
     let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -1366,6 +1378,38 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
     })
 }
 
+/// The last [`MAX_DIAGNOSTIC`] bytes of `text`, trimmed, on a char boundary.
+fn diagnostic_tail(text: &str) -> String {
+    let text = text.trim();
+    let start = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .find(|at| text.len() - at <= MAX_DIAGNOSTIC)
+        .unwrap_or(text.len());
+    text[start..].to_owned()
+}
+
+/// The line [`remote_verify_command`] prints with the build's own exit code.
+const REMOTE_STATUS_PREFIX: &str = "a206-joshua-status=";
+
+/// Take the build's exit code line out of the remote check's output.
+fn split_remote_status(text: &str) -> (Option<i32>, String) {
+    let mut status = None;
+    let rest: Vec<&str> = text
+        .lines()
+        .filter(
+            |line| match line.trim().strip_prefix(REMOTE_STATUS_PREFIX) {
+                Some(code) => {
+                    status = code.trim().parse().ok();
+                    false
+                }
+                None => true,
+            },
+        )
+        .collect();
+    (status, rest.join("\n"))
+}
+
 /// The exit code [`remote_verify_command`] uses for "the build ran and
 /// failed"; ssh itself exits 255 and a missing shell 126/127.
 const REMOTE_BUILD_FAILED: i32 = 3;
@@ -1379,7 +1423,7 @@ fn remote_verify_command(backends: &[JoshuaBackend]) -> String {
     format!(
         "sh -c '{env}b=\"$HOME/{root}/bin/joshua\"; \
          if out=$(\"$b\" --version 2>&1); then echo \"$b\"; echo \"$out\"; \
-         else st=$?; rm -f \"$b\"; echo \"$out\"; echo \"exit status $st\"; exit {REMOTE_BUILD_FAILED}; fi'"
+         else st=$?; rm -f \"$b\"; echo \"$out\"; echo \"{REMOTE_STATUS_PREFIX}$st\"; exit {REMOTE_BUILD_FAILED}; fi'"
     )
 }
 
@@ -1614,6 +1658,16 @@ mod tests {
         assert!(check.find("else").unwrap() < removes);
         assert!(check.contains(&format!("exit {REMOTE_BUILD_FAILED}")));
         assert_ne!(REMOTE_BUILD_FAILED, 255);
+
+        // The build's own code is reported, not the wrapper's.
+        let printed = format!(
+            "error while loading shared libraries: libcudart.so.12\n{REMOTE_STATUS_PREFIX}127\n"
+        );
+        let (status, rest) = split_remote_status(&printed);
+        assert_eq!(status, Some(127));
+        assert!(rest.contains("libcudart") && !rest.contains(REMOTE_STATUS_PREFIX));
+        let long = "x".repeat(MAX_DIAGNOSTIC * 2);
+        assert_eq!(diagnostic_tail(&long).len(), MAX_DIAGNOSTIC);
     }
 
     #[test]
