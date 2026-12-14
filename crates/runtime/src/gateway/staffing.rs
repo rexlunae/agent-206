@@ -814,9 +814,10 @@ impl Gateway {
         // grants gone, never the reverse.
         store.persist_all(events)?;
         if let Err(error) = crate::agents::delete(&agents, &id, &expected_digest) {
-            // The agent stays, so its folder grants come back; still under
-            // the state lock, so no agent with its id can take them.
-            if !removed.is_empty() {
+            // Only an agent still there gets its folder grants back (a
+            // failure after its file went keeps them gone); still under the
+            // state lock, so no agent with its id can take them meanwhile.
+            if !removed.is_empty() && crate::agents::find(&agents, &id).is_ok() {
                 store.state.settings.folder_grants.extend(removed);
                 if let Err(restoring) = store.persist(Some(EventKind::SettingsChanged)) {
                     tracing::error!(error = %restoring, agent = %id, "the folder grants of an agent whose deletion failed could not be saved again");
