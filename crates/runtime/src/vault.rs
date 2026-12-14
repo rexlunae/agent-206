@@ -190,7 +190,7 @@ mod imp {
     /// disk. The gateway is reached first, so a stopped gateway does not void
     /// an earlier pairing.
     pub async fn pair_gateway(client: &mut Client, root: &Path) -> Result<()> {
-        use a206_core::{BrokerPairing, Command, Reply as GatewayReply};
+        use a206_core::BrokerPairing;
         let stream = crate::service::connect(root, false, false)
             .await
             .map_err(VaultError::Gateway)?;
@@ -199,6 +199,23 @@ mod imp {
         };
         let pairing = BrokerPairing::new(token.expose().to_owned());
         drop(token);
+        hand_pairing(stream, pairing).await
+    }
+
+    /// Hand the local gateway serving `root` a pairing its broker minted:
+    /// the main vault's, or an environment's after a repeated unlock.
+    pub async fn pair_running_gateway(root: &Path, token: &str) -> Result<()> {
+        let stream = crate::service::connect(root, false, false)
+            .await
+            .map_err(VaultError::Gateway)?;
+        hand_pairing(stream, a206_core::BrokerPairing::new(token.to_owned())).await
+    }
+
+    async fn hand_pairing(
+        stream: tokio::net::UnixStream,
+        pairing: a206_core::BrokerPairing,
+    ) -> Result<()> {
+        use a206_core::{Command, Reply as GatewayReply};
         let (mut read, mut write) = stream.into_split();
         let id = uuid::Uuid::new_v4();
         let exchange = async {

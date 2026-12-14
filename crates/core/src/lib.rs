@@ -50,8 +50,8 @@ pub use tickets::{
     TicketTrail, TicketView,
 };
 pub use tools::{
-    ApprovalDecision, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction, ToolBudget,
-    ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
+    ApprovalDecision, ApprovalMode, ApprovalOutcome, ApprovalRequest, OutputCount, OutputReduction,
+    ToolBudget, ToolCall, ToolCallState, ToolList, ToolOffer, ToolPermission, UnavailableTools,
 };
 
 pub type Id = Uuid;
@@ -1062,6 +1062,12 @@ pub struct Thread {
     /// conversation or an ancestor is paused.
     #[serde(default)]
     pub held: bool,
+    /// The sealed environment this conversation lives in locked while its
+    /// run was in progress, which stopped the run (ENV-022). Clients offer
+    /// to resume it after unlock, never resume it unasked; cleared when the
+    /// conversation's next run starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_lock: bool,
     /// The checklist the conversation's models keep with `plan_update`,
     /// shown to the user beside the conversation. Empty when there is none.
     #[serde(default)]
@@ -1084,6 +1090,11 @@ pub struct Thread {
     /// stays removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub helper_models_set: bool,
+    /// How often this conversation's native runs ask before a tool call the
+    /// user has not set (D-21, AUTH-035). Set only by the user; a helper
+    /// starts with its parent's.
+    #[serde(default, skip_serializing_if = "is_default_approval")]
+    pub approval_mode: ApprovalMode,
     /// The latest status this helper reported to the conversation that
     /// started it, with `helper_report` (RUN-059).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1158,6 +1169,10 @@ pub struct MemoryFlush {
     /// The latest compaction summary when the flush was offered.
     pub after: Option<Id>,
 }
+fn is_default_approval(mode: &ApprovalMode) -> bool {
+    *mode == ApprovalMode::default()
+}
+
 impl Thread {
     /// The user's setting of tool `name`, which uses `capabilities`: in an
     /// agent's conversation, its staffing's for a tool that acts on the
@@ -1245,11 +1260,13 @@ impl Thread {
             steering: vec![],
             paused: false,
             held: false,
+            stopped_by_lock: false,
             plan: vec![],
             profile: None,
             team: None,
             named_tools: None,
             helper_models_set: false,
+            approval_mode: ApprovalMode::default(),
             report: None,
             agent: None,
             works_as: None,
@@ -1870,6 +1887,13 @@ pub enum Command {
         tool: String,
         permission: Option<ToolPermission>,
     },
+    /// Choose how often the conversation asks before tool calls the user
+    /// has not set (D-21, AUTH-035). Only a trusted client sends it; it
+    /// changes no grant and no tool's own setting.
+    SetApprovalMode {
+        thread: Id,
+        mode: ApprovalMode,
+    },
     /// Clear the conversation's setting for one tool, so it takes its
     /// default (`ToolOffer::default`).
     ResetToolPermission {
@@ -2361,6 +2385,7 @@ impl Command {
             Self::CompactThread { .. } => "compact_thread",
             Self::ListTools { .. } => "list_tools",
             Self::SetToolPermission { .. } => "set_tool_permission",
+            Self::SetApprovalMode { .. } => "set_approval_mode",
             Self::ResetToolPermission { .. } => "reset_tool_permission",
             Self::SetToolBudget { .. } => "set_tool_budget",
             Self::UpdateToolBudget { .. } => "update_tool_budget",

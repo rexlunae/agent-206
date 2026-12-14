@@ -151,6 +151,7 @@ impl Gateway {
         let mut thread = Thread::new(title, mode);
         thread.project = parent_thread.project;
         thread.parent = Some(parent);
+        thread.approval_mode = parent_thread.approval_mode;
         thread.model = Some(model.clone());
         thread.grant = parent_thread.grant.attenuate(
             mode,
@@ -248,6 +249,9 @@ pub(super) fn subagent(
     let mut thread = Thread::new(title, mode);
     thread.project = parent_thread.project;
     thread.parent = Some(parent);
+    // A helper asks as often as its parent (D-21); the parent's mode keeps
+    // capping it at every call anyway.
+    thread.approval_mode = parent_thread.approval_mode;
     thread.model = Some(model.clone());
     thread.profile = profile.map(|p| Box::new(p.into()));
     thread.team = team.map(Box::new);
