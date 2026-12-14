@@ -30,7 +30,7 @@ structure:
 | Gateways, clients | 15 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 9 | 11 | 10 | 0 |
+| Environments | 13 | 11 | 6 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
@@ -323,9 +323,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Environment records, keys, brokers, sealed gateways and the inactivity lock
-exist; sealing the files the gateway keeps beside its database, step-up inside
-an environment and windows do not. The order to build the rest is step 13 below.
+Environment records, keys, brokers, sealed gateways, the inactivity lock and
+each environment's own window exist; sealing the files the gateway keeps
+beside its database, the main window's environment list and the creation
+wizard do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
@@ -342,14 +343,20 @@ an environment and windows do not. The order to build the rest is step 13 below.
 | ENV-015 | Partial | An environment holds its own credentials: the main broker, after a step-up there, vouches for one step-up on the environment's broker (`VouchEnvironment`, `VouchedStepUp`, one use, 60 seconds, failures throttled; `a_vouched_step_up_lets_an_environment_hold_its_own_keys`), so `agent206 vault --environment NAME add …` works; copying a credential from the main vault is missing |
 | ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
 | ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
-| ENV-021 | Partial | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); no window sends input yet |
+| ENV-021 | Conforms | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); an environment's window reports only key, pointer, wheel and touch input, at most every 5 seconds (`EnvironmentChrome` in `crates/ui/src/environment.rs`) |
 | ENV-022 | Partial | On lock the sealed gateway records each conversation whose run was in progress (`Thread::stopped_by_lock`, `Gateway::record_lock`), then stops, and the environment's vault locks; the flag survives the restart and clears only when the conversation's next run starts (`a_lock_records_the_runs_it_stops`). Runs stop at once rather than at their next round, since the broker their rounds need is gone; no client offers to resume yet |
-| ENV-023 | Partial | `Environments` reports seconds until each unlocked environment locks (`locks_in`, shown by `environments list`); no window warns yet |
-| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI; no window controls yet |
+| ENV-023 | Conforms | `Environments` reports seconds until each unlocked environment locks (`locks_in`, shown by `environments list`); the window's band warns in the last 30 seconds with a Stay unlocked button that counts as input, and the lock still happens if it is ignored (`the_band_warns_only_near_the_lock`, `the_band_shows_name_lock_and_warning`) |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI, or one from its own window's band; the main window has no controls yet |
 | ENV-025 | Missing | No sleep or screen-lock hook |
 | ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
-| ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
-| ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
+| ENV-030 | Conforms | `agent206 environments open NAME` starts a desktop process of its own for that environment (`agent206 environment-window ID`, hidden), whose client attaches only to that environment's gateway and never starts one (`configure_environment`); it writes no log (D-16: Dioxus desktop for now) |
+| ENV-031 | Partial | Every page of an environment's window carries its band (`EnvironmentBand`: lock icon, name, Lock button, in a feedback tone chosen from the environment's colour), drawn by the shell, never by extension or model content; the window cannot start, stop or restart its gateway, which only an unlock starts (`sealed_may`); the window title shows the name but not the icon, the band shows the lock icon rather than the environment's own, and a modal dialog may cover the band |
+| ENV-032 | Partial | `environments create` and `change` take name, icon and colour; names are 1 to 64 characters and unique ignoring case (`EnvironmentDraft::check`, `same_name`); icon and colour names are not yet checked against the icon set and accent set, and an unknown colour paints a neutral band |
+| ENV-033 | Conforms | While its environment is locked, a window renders only the band and an unlock form, before the router, and never reads content (`EnvironmentGate`); once an unlocked window sees its environment lock, or cannot learn from the main broker that it is unlocked (the main vault locked), it starts a fresh window process and exits, so nothing it read stays in memory (`reopen_locked`); its dialogs stay inside the window rather than in native secondary windows (`desktop_windows::secondary`) |
+| ENV-034 | Missing | Windows do not ask to be excluded from capture |
+| ENV-035 | Missing | The main window does not list environments yet |
+| ENV-036 | Missing | No creation wizard yet; `environments create` makes one from the CLI |
+| ENV-040 | Partial | `agent206 environments list/create/change/unlock/open/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
 | ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`) and v39 (`INACTIVITY_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`, `input_restarts_the_lock_period`) and the CLI names the recovery |
 
 ## The application as agents see it

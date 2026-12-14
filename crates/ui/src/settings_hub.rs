@@ -73,7 +73,7 @@ pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
 pub(crate) fn SettingsDialog() -> Element {
     let overlays = Overlays::listener();
     let active = overlays.and_then(|o| o.settings());
-    let native = use_hook(crate::desktop_windows::active);
+    let native = use_hook(crate::desktop_windows::secondary);
     use_effect(move || {
         if !native {
             return;

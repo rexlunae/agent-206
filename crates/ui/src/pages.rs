@@ -852,6 +852,13 @@ pub(crate) fn Gateway() -> Element {
 #[component]
 fn GatewayControls() -> Element {
     use a206_core::{GatewayAction, GatewayPhase};
+    if crate::environment_window() {
+        // See `control_gateway_with`: only an unlock starts a sealed gateway.
+        return rsx! { Card { variant: CardVariant::Feature,
+            CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Lock, size: IconSize::Sm } "Gateway controls" } } }
+            CardBody { p { class: "a206-gateway-copy", "This environment's gateway starts when the environment unlocks and stops when it locks. To restart it, lock the environment with the band's Lock button, then unlock it again." } }
+        } };
+    }
     let state = use_context::<State>();
     let busy = (state.gateway_busy)();
     crate::overlays::DialogBusy::use_guard(busy.is_some());
