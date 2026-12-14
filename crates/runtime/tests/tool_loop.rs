@@ -2178,11 +2178,11 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
     let instructions = nonce();
     let delegating = Call::new(
         subagents::SPAWN,
-        json!({"task": nonce(), "tools": [subagents::SPAWN]}),
+        json!({"title": nonce(), "task": nonce(), "tools": [subagents::SPAWN]}),
     );
     let spawn = Call::new(
         subagents::SPAWN,
-        json!({"task": instructions, "tools": [name]}),
+        json!({"title": nonce(), "task": instructions, "tools": [name]}),
     );
     first
         .respond(calls_response(
@@ -2193,16 +2193,24 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
         .await;
 
     let (parent, child) = parent_and_child(&mut rig, api, &spawn.id).await;
-    // The subagent sees its task and only the tool named for it: not the
-    // parent's other tools, and not delegation (INV-011, RUN-056).
+    // The subagent sees its task and only the tool named for it and its
+    // report to its parent: not the parent's other tools, and not
+    // delegation (INV-011, RUN-056, RUN-059).
     assert!(child.body.to_string().contains(&instructions));
-    assert_eq!(offered(api, &child.body), vec![name.clone()]);
+    let mut child_tools = offered(api, &child.body);
+    child_tools.sort();
+    let mut named = vec![name.clone(), subagents::REPORT.to_owned()];
+    named.sort();
+    assert_eq!(child_tools, named);
     let answer = nonce();
     child.respond(text_response(api, &answer)).await;
     let spawned = result_json(api, &parent.body, &spawn.id);
     let id: Id = spawned["thread"].as_str().unwrap().parse().unwrap();
     assert_eq!(spawned["state"], "running");
-    assert_eq!(spawned["tools"], json!([name]));
+    // Its delegator named one tool; reporting to it comes with every helper.
+    let mut tools = vec![name.clone(), subagents::REPORT.to_owned()];
+    tools.sort();
+    assert_eq!(spawned["tools"], json!(tools));
     // No capabilities were named, so it has none.
     assert_eq!(spawned["capabilities"], json!([]));
 
@@ -2230,7 +2238,10 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
     let child = thread_of(&rig, id);
     assert_eq!(child.parent, Some(rig.thread));
     assert_eq!(child.model.as_ref(), Some(&rig.model));
-    assert_eq!(child.named_tools, Some([name.clone()].into()));
+    assert_eq!(
+        child.named_tools,
+        Some([name.clone(), subagents::REPORT.to_owned()].into())
+    );
     // The named tool keeps the parent's setting; the other is not copied,
     // and delegation is withheld by an explicit Deny.
     assert_eq!(
@@ -2324,13 +2335,16 @@ async fn a_subagent_started_from_a_profile_takes_its_mode_model_and_instructions
     assert!(!offered.contains("broken"));
     let conflicting = Call::new(
         subagents::SPAWN,
-        json!({"task": nonce(), "profile": id, "mode": "code"}),
+        json!({"title": nonce(), "task": nonce(), "profile": id, "mode": "code"}),
     );
     let unknown = Call::new(
         subagents::SPAWN,
-        json!({"task": nonce(), "profile": "broken"}),
+        json!({"title": nonce(), "task": nonce(), "profile": "broken"}),
     );
-    let spawn = Call::new(subagents::SPAWN, json!({"task": nonce(), "profile": id}));
+    let spawn = Call::new(
+        subagents::SPAWN,
+        json!({"title": nonce(), "task": nonce(), "profile": id}),
+    );
     first
         .respond(calls_response(
             api,
@@ -2478,14 +2492,14 @@ async fn a_team_coordinator_delegates_only_to_its_member_profiles() {
         !offered.contains(&outsider),
         "only members are offered: {offered}"
     );
-    let unnamed = Call::new(subagents::SPAWN, json!({"task": nonce()}));
+    let unnamed = Call::new(subagents::SPAWN, json!({"title": nonce(), "task": nonce()}));
     let foreign = Call::new(
         subagents::SPAWN,
-        json!({"task": nonce(), "profile": "outsider"}),
+        json!({"title": nonce(), "task": nonce(), "profile": "outsider"}),
     );
     let member = Call::new(
         subagents::SPAWN,
-        json!({"task": nonce(), "profile": "reader"}),
+        json!({"title": nonce(), "task": nonce(), "profile": "reader"}),
     );
     first
         .respond(calls_response(
@@ -2537,7 +2551,7 @@ async fn cancelling_a_run_cancels_its_subagents() {
     }
     let task = rig.send();
     let first = rig.next_request().await;
-    let spawn = Call::new(subagents::SPAWN, json!({"task": nonce()}));
+    let spawn = Call::new(subagents::SPAWN, json!({"title": nonce(), "task": nonce()}));
     first
         .respond(calls_response(api, std::slice::from_ref(&spawn), &nonce()))
         .await;
@@ -2589,7 +2603,10 @@ async fn subagent_tools_stay_within_permitted_models_and_the_callers_own_subagen
     let task = rig.send();
     let first = rig.next_request().await;
     let stranger = Call::new(subagents::STATUS, json!({"thread": Id::new_v4()}));
-    let unpermitted = Call::new(subagents::SPAWN, json!({"task": nonce(), "model": nonce()}));
+    let unpermitted = Call::new(
+        subagents::SPAWN,
+        json!({"title": nonce(), "task": nonce(), "model": nonce()}),
+    );
     first
         .respond(calls_response(
             api,
@@ -2836,7 +2853,7 @@ async fn subagent_send_steers_a_running_subagent() {
     }
     let task = rig.send();
     let first = rig.next_request().await;
-    let spawn = Call::new(subagents::SPAWN, json!({"task": nonce()}));
+    let spawn = Call::new(subagents::SPAWN, json!({"title": nonce(), "task": nonce()}));
     first
         .respond(calls_response(api, std::slice::from_ref(&spawn), &nonce()))
         .await;
@@ -2870,6 +2887,111 @@ async fn subagent_send_steers_a_running_subagent() {
     .await
     .unwrap_or_else(wait("the subagent to finish"));
     assert!(thread_of(&rig, id).steering.is_empty());
+}
+
+#[tokio::test]
+async fn a_helper_reports_its_status_and_its_parent_pauses_and_resumes_it() {
+    let api = ProviderApi::OpenAi;
+    let mut rig = rig(api, vec![], None).await;
+    for tool in [
+        subagents::SPAWN,
+        subagents::WAIT,
+        subagents::PAUSE,
+        subagents::RESUME,
+    ] {
+        rig.permit(tool, ToolPermission::Allow).await;
+    }
+    let task = rig.send();
+    let first = rig.next_request().await;
+    // Only a helper is offered a report to a parent.
+    assert!(!offered(api, &first.body).contains(&subagents::REPORT.to_owned()));
+    // Every subagent has a title saying what it is for (RUN-058).
+    let untitled = Call::new(subagents::SPAWN, json!({"task": nonce()}));
+    let title = nonce();
+    let spawn = Call::new(subagents::SPAWN, json!({"title": title, "task": nonce()}));
+    first
+        .respond(calls_response(
+            api,
+            &[untitled.clone(), spawn.clone()],
+            &nonce(),
+        ))
+        .await;
+    let (parent, child) = parent_and_child(&mut rig, api, &spawn.id).await;
+    assert!(
+        result_for(api, &parent.body, &untitled.id)
+            .unwrap()
+            .contains("title")
+    );
+    let id: Id = result_json(api, &parent.body, &spawn.id)["thread"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(thread_of(&rig, id).title, title);
+    // The helper may report to its parent; it was not named, yet offered.
+    assert!(offered(api, &child.body).contains(&subagents::REPORT.to_owned()));
+
+    // The parent waits for a report, and the helper reports (RUN-059).
+    let waiting = Call::new(
+        subagents::WAIT,
+        json!({"thread": id, "until": "report", "seconds": 30}),
+    );
+    parent
+        .respond(calls_response(
+            api,
+            std::slice::from_ref(&waiting),
+            &nonce(),
+        ))
+        .await;
+    let status = nonce();
+    let report = Call::new(
+        subagents::REPORT,
+        json!({"status": status, "detail": "half done", "progress": 50}),
+    );
+    child
+        .respond(calls_response(api, std::slice::from_ref(&report), &nonce()))
+        .await;
+    let (parent, child) = parent_and_child(&mut rig, api, &waiting.id).await;
+    let waited = result_json(api, &parent.body, &waiting.id);
+    assert_eq!(waited["report"]["status"], json!(status), "{waited}");
+    assert_eq!(waited["report"]["progress"], json!(50));
+    assert_eq!(waited["state"], "running");
+    let stored = thread_of(&rig, id).report.unwrap();
+    assert_eq!(
+        (stored.status.as_str(), stored.number),
+        (status.as_str(), 1)
+    );
+
+    // The parent pauses it while its model is answering: its next round
+    // waits until the parent resumes it.
+    let pause = Call::new(subagents::PAUSE, json!({"thread": id}));
+    parent
+        .respond(calls_response(api, std::slice::from_ref(&pause), &nonce()))
+        .await;
+    let parent = rig.next_request().await;
+    assert_eq!(result_json(api, &parent.body, &pause.id)["paused"], true);
+    assert!(thread_of(&rig, id).paused);
+    let again = Call::new(subagents::REPORT, json!({"status": nonce()}));
+    child
+        .respond(calls_response(api, std::slice::from_ref(&again), &nonce()))
+        .await;
+    tokio::time::timeout(PATIENCE, async {
+        while !thread_of(&rig, id).held {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(wait("the paused helper to be held"));
+    let resume = Call::new(subagents::RESUME, json!({"thread": id}));
+    parent
+        .respond(calls_response(api, std::slice::from_ref(&resume), &nonce()))
+        .await;
+    let (parent, child) = parent_and_child(&mut rig, api, &resume.id).await;
+    assert_eq!(result_json(api, &parent.body, &resume.id)["paused"], false);
+    assert_eq!(thread_of(&rig, id).report.unwrap().number, 2);
+    child.respond(text_response(api, &nonce())).await;
+    parent.respond(text_response(api, &nonce())).await;
+    assert_eq!(finished(task).await.state, RunState::Complete);
 }
 
 // ── Token budgets ───────────────────────────────────────────────────────────
@@ -3163,7 +3285,7 @@ async fn pausing_a_conversation_holds_its_subagents_until_resumed() {
     rig.permit(subagents::SPAWN, ToolPermission::Allow).await;
     let task = rig.send();
     let first = rig.next_request().await;
-    let spawn = Call::new(subagents::SPAWN, json!({"task": nonce()}));
+    let spawn = Call::new(subagents::SPAWN, json!({"title": nonce(), "task": nonce()}));
     first
         .respond(calls_response(api, std::slice::from_ref(&spawn), &nonce()))
         .await;
@@ -3704,9 +3826,15 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     };
     assert_eq!(thread.mode, Mode::Code);
     assert_eq!(thread.project, Some(project.id));
+    // Starting helpers needs no grant: every agent may (RUN-058).
     assert_eq!(
         thread.grant.capabilities,
-        [Capability::ReadWorkspace, Capability::WriteWorkspace].into()
+        [
+            Capability::ReadWorkspace,
+            Capability::WriteWorkspace,
+            Capability::SpawnAgent
+        ]
+        .into()
     );
     assert_eq!(
         thread.tool_permissions.get(&tool),
@@ -3844,7 +3972,10 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
         .await;
     assert_eq!(set, Reply::Ok);
     let now = thread_of(&rig, thread.id);
-    assert_eq!(now.grant.capabilities, [Capability::ReadWorkspace].into());
+    assert_eq!(
+        now.grant.capabilities,
+        [Capability::ReadWorkspace, Capability::SpawnAgent].into()
+    );
     assert!(now.tool_permissions.is_empty());
 
     // A helper of the conversation is bounded by its grant.

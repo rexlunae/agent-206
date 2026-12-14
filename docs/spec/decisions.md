@@ -20,6 +20,7 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-12 | How much authority does a spawned helper get? | The least its task needs: the spawner names capabilities and tools, and nothing is inherited by default. | 2026-12-08 |
 | D-14 | Which permissions are tied to a project? | Only permissions toward that project: reading and writing its files, running its commands, its git and its pull requests, with the settings of tools that use them, are granted on the agent's staffing there. Everything else (network, downloads, browser, credentials, managing credentials, starting helpers, reading harness state, and other tools' settings) is granted once, on the agent. Budgets stay per project. | 2026-12-12 |
 | D-13 | Should ACP agents run under the vendor's own sign-in, kept outside the vault? | Offer both, per agent: an ACP agent may run under its vendor's own sign-in, completed in the vendor's flow and kept in a private profile the application never reads (vendor terms forbid apps from holding those tokens); agents that accept a custom endpoint may also run on an application provider. | 2026-12-08 |
+| D-18 | Which agents may start helpers? | Every agent, whatever its function, unless its own capabilities turn it off; SpawnAgent joins every function's ceiling. A helper never holds more than its parent, so this widens no authority; it spends budget, and starting one asks by default. Without helper models, an agent's helpers use its own model. | 2026-12-14 |
 
 ## Choices made while drafting
 

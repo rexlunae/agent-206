@@ -297,12 +297,20 @@ pub(crate) fn AgentDialog(
         .map(|chosen| format!("{} (not listed now)", super::page::model_label(&chosen)));
     let ceiling = function().ceiling();
     // What may be granted on the agent: beyond any project, within its
-    // function and its own set.
+    // function and its own set. Starting helpers needs no grant: it is on
+    // unless its own set leaves it out (RUN-058).
     let beyond: Vec<Capability> = ceiling
         .iter()
         .copied()
-        .filter(|c| !c.toward_project() && own().as_ref().is_none_or(|own| own.contains(c)))
+        .filter(|c| {
+            !c.toward_project()
+                && *c != Capability::SpawnAgent
+                && own().as_ref().is_none_or(|own| own.contains(c))
+        })
         .collect();
+    let helpers = own()
+        .as_ref()
+        .is_none_or(|own| own.contains(&Capability::SpawnAgent));
     let teammates: Vec<MultiOption> = others
         .value
         .read()
@@ -414,9 +422,13 @@ pub(crate) fn AgentDialog(
                         }
                       }
                     }
-                    Field { label: rsx! { "What it may do on every project" }, hint: rsx! { "These act beyond any one project, so they are granted here, once. Each project's staffing grants what acts on that project." },
+                    Field { label: rsx! { "What it may do on every project" }, hint: rsx! { "These act beyond any one project, so they are granted here, once. Each project's staffing grants what acts on that project. Starting subagents is on for every agent; a subagent never holds more than the agent that starts it." },
                       Stack {
-                        if beyond.is_empty() { Text { tone: TextTone::Muted, "Its function allows nothing beyond a project." } }
+                        Toggle { label: rsx! { "{Capability::SpawnAgent.label()}" }, selected: helpers,
+                            onchange: move |on: bool| own.with_mut(|own| {
+                                if own.is_none() && !on { *own = Some(function.peek().ceiling()); }
+                                choose(own, Capability::SpawnAgent, on);
+                            }) }
                         for capability in beyond.iter().copied() {
                             Toggle { key: "everywhere-{capability:?}", label: rsx! { "{capability.label()}" }, selected: everywhere.read().contains(&capability),
                                 onchange: move |on: bool| everywhere.with_mut(|set| if on { set.insert(capability); } else { set.remove(&capability); }) }
@@ -467,6 +479,7 @@ fn everywhere_within(
         .copied()
         .filter(|c| {
             !c.toward_project()
+                && *c != Capability::SpawnAgent
                 && ceiling.contains(c)
                 && own.as_ref().is_none_or(|own| own.contains(c))
         })
@@ -653,19 +666,22 @@ mod tests {
     fn narrowing_keeps_only_what_is_chosen() {
         let mut own = Some(Function::Code.ceiling());
         // Granted on the agent: only what acts beyond a project and is
-        // still within its function and own set.
+        // still within its function and own set. Starting helpers is never
+        // granted there: its own set turns it off (RUN-058).
         let chosen = [
             Capability::SpawnAgent,
             Capability::Network,
+            Capability::Download,
             Capability::Execute,
         ]
         .into();
         assert_eq!(
-            everywhere_within(&chosen, Function::Code, &own),
-            [Capability::SpawnAgent].into()
+            everywhere_within(&chosen, Function::Research, &None),
+            [Capability::Network, Capability::Download].into()
         );
-        choose(&mut own, Capability::SpawnAgent, false);
         assert!(everywhere_within(&chosen, Function::Code, &own).is_empty());
+        choose(&mut own, Capability::SpawnAgent, false);
+        assert!(!own.as_ref().unwrap().contains(&Capability::SpawnAgent));
         choose(&mut own, Capability::SpawnAgent, true);
         choose(&mut own, Capability::Execute, false);
         assert!(!own.as_ref().unwrap().contains(&Capability::Execute));

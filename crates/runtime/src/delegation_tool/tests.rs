@@ -21,6 +21,8 @@ fn caller(model: Option<ModelKey>, subagent_models: &[ModelKey]) -> Caller {
         team: None,
         agent: None,
         routes: vec![],
+        may_spawn: true,
+        has_parent: false,
     }
 }
 
@@ -72,13 +74,24 @@ fn models_resolve_only_within_the_permitted_set() {
 }
 
 #[test]
-fn titles_come_from_the_tasks_first_line_within_bounds() {
-    let line = name();
-    assert_eq!(title_of(&format!("\n  {line}  \nmore")), line);
-    let long = "é".repeat(TITLE);
-    let title = title_of(&long);
-    assert!(title.len() <= TITLE + '…'.len_utf8());
-    assert!(title.ends_with('…'));
+fn a_title_is_required_and_says_what_the_helper_is_for() {
+    let args = |title: Value| -> Map<String, Value> {
+        json!({"task": "t", "title": title})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        title(&args(json!("  Find the flaky test "))).unwrap(),
+        "Find the flaky test"
+    );
+    assert!(matches!(
+        title(&json!({"task": "t"}).as_object().unwrap().clone()),
+        Err(DelegationToolError::Missing("title"))
+    ));
+    for bad in [json!(" "), json!("a\nb"), json!("é".repeat(TITLE))] {
+        assert!(matches!(title(&args(bad)), Err(DelegationToolError::Title)));
+    }
 }
 
 struct Flagged(Arc<AtomicBool>);
@@ -144,14 +157,17 @@ fn a_coordinator_is_offered_its_recorded_members_even_without_their_files() {
             .unwrap()
             .contains(&member.name)
     );
-    assert_eq!(spawn.parameters["required"], json!(["task", "profile"]));
+    assert_eq!(
+        spawn.parameters["required"],
+        json!(["task", "title", "profile"])
+    );
 
     // Outside a team, the profile is optional and offered only when listed.
     let plain = caller(None, &[key(Id::new_v4(), &name())]);
     let specs = DelegationHost::specs(&plain, &AgentProfiles::default());
     let spawn = specs.iter().find(|s| s.name == SPAWN).unwrap();
     assert!(spawn.parameters["properties"].get("profile").is_none());
-    assert_eq!(spawn.parameters["required"], json!(["task"]));
+    assert_eq!(spawn.parameters["required"], json!(["task", "title"]));
 }
 
 #[test]

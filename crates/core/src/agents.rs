@@ -169,6 +169,8 @@ impl Agent {
     /// its ceiling, the capabilities toward that project the staffing
     /// grants and the others its own `everywhere` grants (AGT-011). A
     /// capability beyond the project in `project` counts for nothing.
+    /// Starting helpers is on unless its own `capabilities` leave it out
+    /// (RUN-058): it needs no grant in `everywhere`.
     pub fn holds(&self, project: &BTreeSet<Capability>) -> BTreeSet<Capability> {
         self.ceiling()
             .into_iter()
@@ -176,10 +178,15 @@ impl Agent {
                 if c.toward_project() {
                     project.contains(c)
                 } else {
-                    self.definition.everywhere.contains(c)
+                    *c == Capability::SpawnAgent || self.definition.everywhere.contains(c)
                 }
             })
             .collect()
+    }
+    /// Whether it may start helpers: on unless its own `capabilities`
+    /// leave [`Capability::SpawnAgent`] out (RUN-058).
+    pub fn starts_helpers(&self) -> bool {
+        self.ceiling().contains(&Capability::SpawnAgent)
     }
 }
 
@@ -348,23 +355,32 @@ mod tests {
         // A project's grant of the network counts for nothing; reading the
         // project comes only from the project's grant.
         let project: BTreeSet<_> = [Capability::ReadWorkspace, Capability::Download].into();
+        // Starting helpers is on without a grant (RUN-058).
         assert_eq!(
             networked.holds(&project),
-            [Capability::ReadWorkspace, Capability::Network].into()
+            [
+                Capability::ReadWorkspace,
+                Capability::Network,
+                Capability::SpawnAgent
+            ]
+            .into()
         );
         assert_eq!(
             networked.holds(&BTreeSet::new()),
-            [Capability::Network].into()
+            [Capability::Network, Capability::SpawnAgent].into()
         );
+        assert!(networked.starts_helpers());
         // Its own capabilities and its function's ceiling bound both.
         let narrowed = agent(
             Some([Capability::Network].into()),
             [Capability::Network, Capability::Execute].into(),
         );
+        // Its own capabilities leave out starting helpers: that turns it off.
         assert_eq!(
             narrowed.holds(&[Capability::ReadWorkspace, Capability::Execute].into()),
             [Capability::Network].into()
         );
+        assert!(!narrowed.starts_helpers());
         for capability in [
             Capability::ReadWorkspace,
             Capability::WriteWorkspace,
