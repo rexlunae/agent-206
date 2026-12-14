@@ -52,6 +52,29 @@ impl crate::error::Classified for BrowseError {
     }
 }
 
+/// `path` with its deepest existing ancestor canonical and the missing rest
+/// appended, so a folder that does not exist yet compares like one that does
+/// (a missing `Library/Keychains` under a linked `Library`, say).
+fn resolve(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(existing) {
+            return rest
+                .iter()
+                .rev()
+                .fold(resolved, |path, name| path.join(name));
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                existing = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
 /// The folders no picker shows and no workspace may be inside.
 pub(crate) struct Fence {
     protected: Vec<PathBuf>,
@@ -61,7 +84,6 @@ impl Fence {
     /// The fence of a gateway keeping its state in `state_root`, for a user
     /// whose home folder is `home`.
     pub(crate) fn new(state_root: &Path, home: Option<PathBuf>) -> Self {
-        let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let mut protected: Vec<PathBuf> = a206_sandbox::hidden_home_paths();
         protected.push(state_root.to_owned());
         protected.push(PathBuf::from("/proc"));
@@ -77,16 +99,20 @@ impl Fence {
         self.protected.iter().any(|inner| path.starts_with(inner))
     }
 
-    /// `text` as an absolute path, with a leading `~` meaning home.
-    fn absolute(&self, text: &str) -> Result<PathBuf, BrowseError> {
-        let text = text.trim();
-        let path = match (text.strip_prefix('~'), &self.home) {
+    /// `text` as a path, with a leading `~` meaning home.
+    fn expand(&self, text: &str) -> PathBuf {
+        match (text.strip_prefix('~'), &self.home) {
             (Some(""), Some(home)) => home.clone(),
             (Some(rest), Some(home)) if rest.starts_with('/') => {
                 home.join(rest.trim_start_matches('/'))
             }
             _ => PathBuf::from(text),
-        };
+        }
+    }
+
+    /// `text` as an absolute path, with a leading `~` meaning home.
+    fn absolute(&self, text: &str) -> Result<PathBuf, BrowseError> {
+        let path = self.expand(text);
         if path.is_absolute() {
             Ok(path)
         } else {
@@ -96,7 +122,11 @@ impl Fence {
 
     /// The canonical folder `text` names, unless it is protected.
     fn folder(&self, text: &str) -> Result<PathBuf, BrowseError> {
-        let path = self.absolute(text)?;
+        self.folder_at(self.absolute(text)?)
+    }
+
+    /// The canonical folder `path` names, unless it is protected.
+    fn folder_at(&self, path: PathBuf) -> Result<PathBuf, BrowseError> {
         let resolved = std::fs::canonicalize(&path).map_err(|source| BrowseError::Unreadable {
             path: path.clone(),
             source,
@@ -112,11 +142,16 @@ impl Fence {
 
     /// The folders inside `path`, or inside home when `path` is `None`.
     pub(crate) fn list(&self, path: Option<&str>) -> Result<FolderListing, BrowseError> {
-        let folder = match (path.map(str::trim).filter(|p| !p.is_empty()), &self.home) {
+        let folder = match (path.filter(|p| !p.trim().is_empty()), &self.home) {
             (Some(path), _) => self.folder(path)?,
-            (None, Some(home)) => self.folder(&home.to_string_lossy())?,
-            (None, None) => self.folder("/")?,
+            (None, Some(home)) => self.folder_at(home.clone())?,
+            (None, None) => self.folder_at(PathBuf::from("/"))?,
         };
+        self.listing(folder)
+    }
+
+    /// The folders inside the canonical, unprotected `folder`.
+    fn listing(&self, folder: PathBuf) -> Result<FolderListing, BrowseError> {
         let unreadable = |source| BrowseError::Unreadable {
             path: folder.clone(),
             source,
@@ -167,6 +202,10 @@ impl Fence {
             return Err(BrowseError::BadName);
         }
         let path = self.folder(parent)?.join(name);
+        // A name like `.ssh` in home names a protected folder before it exists.
+        if self.guards(&path) {
+            return Err(BrowseError::Protected { path });
+        }
         match std::fs::create_dir(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -174,15 +213,20 @@ impl Fence {
             }
             Err(source) => return Err(BrowseError::Create { path, source }),
         }
-        self.list(Some(&path.to_string_lossy()))
+        self.listing(self.folder_at(path)?)
     }
 
     /// The canonical workspace folder `text` names. With `create`, a folder
     /// that is missing is made first, with its missing parents; nothing is
     /// made inside a protected folder.
+    /// Without `create`, a relative path still resolves from the gateway's
+    /// working directory, as it always has for existing folders.
     pub(crate) fn workspace(&self, text: &str, create: bool) -> Result<PathBuf, BrowseError> {
+        if !create {
+            return self.folder_at(self.expand(text));
+        }
         let path = self.absolute(text)?;
-        if create && std::fs::symlink_metadata(&path).is_err() {
+        if std::fs::symlink_metadata(&path).is_err() {
             // The deepest folder that exists decides where the rest goes.
             let mut existing = path.as_path();
             let mut rest = Vec::new();
@@ -199,7 +243,7 @@ impl Fence {
             {
                 return Err(BrowseError::BadName);
             }
-            let base = self.folder(&existing.to_string_lossy())?;
+            let base = self.folder_at(existing.to_owned())?;
             let target = rest.iter().rev().fold(base, |path, name| path.join(name));
             if self.guards(&target) {
                 return Err(BrowseError::Protected { path });
@@ -209,7 +253,7 @@ impl Fence {
                 source,
             })?;
         }
-        self.folder(&path.to_string_lossy())
+        self.folder_at(path)
     }
 }
 
@@ -366,5 +410,46 @@ mod tests {
                 .workspace(&layout.state.to_string_lossy(), false),
             Err(BrowseError::Protected { .. })
         ));
+        // A folder whose name ends in a space is used as named, not trimmed.
+        let spaced = layout.home.join("Client ");
+        std::fs::create_dir(&spaced).unwrap();
+        let text = format!("{} ", layout.home.join("Client").display());
+        assert_eq!(layout.fence.workspace(&text, true).unwrap(), spaced);
+        assert!(!layout.home.join("Client").exists());
+        // Without create, a relative path resolves from the working directory.
+        let here = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        assert_eq!(layout.fence.workspace(".", false).unwrap(), here);
+        assert!(matches!(
+            layout.fence.workspace("relative/new", true),
+            Err(BrowseError::NotAbsolute { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protected_folders_that_do_not_exist_yet_are_never_made() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(directory.path()).unwrap();
+        let state = base.join("state");
+        let real = base.join("real");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, base.join("Library")).unwrap();
+        let mut fence = Fence::new(&state, Some(base.clone()));
+        // Credential folders not made yet, one under a linked parent.
+        fence
+            .protected
+            .push(resolve(&base.join("Library/Keychains")));
+        fence.protected.push(resolve(&base.join(".ssh")));
+        assert!(matches!(
+            fence.create(&base.to_string_lossy(), ".ssh"),
+            Err(BrowseError::Protected { .. })
+        ));
+        assert!(!base.join(".ssh").exists());
+        assert!(matches!(
+            fence.workspace(&real.join("Keychains/p").to_string_lossy(), true),
+            Err(BrowseError::Protected { .. })
+        ));
+        assert!(!real.join("Keychains").exists());
     }
 }

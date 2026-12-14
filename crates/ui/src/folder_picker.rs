@@ -26,7 +26,7 @@ pub(crate) async fn pick_native(start: String) -> Option<String> {
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Choose the project folder")
         .set_can_create_directories(true);
-    let start = std::path::PathBuf::from(start.trim());
+    let start = std::path::PathBuf::from(start);
     if start.is_absolute() && start.is_dir() {
         dialog = dialog.set_directory(&start);
     }
@@ -71,8 +71,8 @@ pub(crate) fn GatewayFolders(
         });
     };
     use_hook(move || {
-        let start = start.trim();
-        open((!start.is_empty()).then(|| start.to_owned()), true);
+        // Whitespace is kept: a folder's name may end in a space.
+        open((!start.trim().is_empty()).then_some(start), true);
     });
     let make = move |_| {
         let Some(parent) = listing.peek().as_ref().map(|l| l.path.clone()) else {

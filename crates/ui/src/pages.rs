@@ -292,7 +292,7 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
     let native = crate::folder_picker::native_available();
     rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
         description: "The coordinator conversation starts in the project folder.",
-        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root().trim().to_owned(), create: true }, saving),
+        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root(), create: true }, saving),
         Field { label: rsx! { "Project folder" }, hint: rsx! { "A folder on the gateway host. A folder that does not exist yet is created." },
             Cluster { gap: ClusterGap::S2,
                 Input { value: ReadSignal::from(root), oninput: move |v: String| choose(v), placeholder: "~/projects/new-project" }
