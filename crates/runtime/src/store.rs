@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
 pub(crate) mod day_tokens;
+mod graphs;
 mod peers;
 mod tickets;
 /// A ticket for tests outside the store.
@@ -144,6 +145,8 @@ impl Store {
         triggers::unrecorded(&db)?;
         db.execute_batch(watchers::SCHEMA)?;
         watchers::unrecorded(&db)?;
+        db.execute_batch(graphs::SCHEMA)?;
+        graphs::interrupted(&db)?;
         let data: Option<Vec<u8>> = db
             .query_row("SELECT payload FROM snapshot WHERE id=1", [], |row| {
                 row.get(0)
@@ -971,6 +974,7 @@ mod tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            steps: Vec::new(),
         };
         message.tool_calls = vec![
             call(ToolCallState::AwaitingApproval),

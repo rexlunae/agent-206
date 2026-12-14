@@ -83,6 +83,7 @@ fn update(state: ToolCallState) -> Message {
         redactions: Vec::new(),
         injection: Vec::new(),
         repeated: None,
+        steps: Vec::new(),
     });
     message
 }

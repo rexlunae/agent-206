@@ -11,6 +11,7 @@ mod doctor_cli;
 mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod extension_cli;
+mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -205,6 +206,13 @@ mod native {
         Trigger {
             #[command(subcommand)]
             command: crate::trigger_cli::TriggerCommand,
+        },
+        /// List, show, save, enable, disable and delete decision graphs:
+        /// procedures agents run step by step without a model request
+        /// between steps.
+        Graph {
+            #[command(subcommand)]
+            command: crate::graph_cli::GraphAction,
         },
         /// Agents' ticket queues.
         Agent {
@@ -1455,6 +1463,9 @@ mod native {
                 }
                 if let Action::Trigger { command } = action {
                     return crate::trigger_cli::run(&client, command).await;
+                }
+                if let Action::Graph { command } = action {
+                    return crate::graph_cli::run(&client, command).await;
                 }
                 if let Action::Agent { command } = action {
                     return crate::tickets_cli::agent(&client, command).await;

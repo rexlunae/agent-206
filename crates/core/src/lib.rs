@@ -10,6 +10,7 @@ pub mod audit;
 pub mod doctor;
 pub mod error;
 pub mod extension;
+pub mod graphs;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
@@ -1638,6 +1639,12 @@ pub enum EventKind {
     JoshuaRemoved {
         id: Id,
     },
+    /// A decision graph was saved, enabled, disabled, run or deleted
+    /// (GRF-010).
+    GraphChanged {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
 }
 
 impl EventKind {
@@ -2294,6 +2301,33 @@ pub enum Command {
     RemoveWatcher {
         id: Id,
     },
+    /// Every decision graph, or `owner`'s (GRF-060).
+    Graphs {
+        #[serde(default)]
+        owner: Option<graphs::GraphOwner>,
+    },
+    /// One graph with its latest runs (GRF-060).
+    Graph {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
+    /// Save a graph for `owner` as the user, through the checks a model's
+    /// save meets (GRF-002, GRF-011).
+    SaveGraph {
+        owner: graphs::GraphOwner,
+        draft: graphs::GraphDraft,
+    },
+    /// Enable or disable a graph; only the user does (GRF-012).
+    SetGraphEnabled {
+        owner: graphs::GraphOwner,
+        name: String,
+        enabled: bool,
+    },
+    /// Delete a graph and its runs (GRF-012).
+    DeleteGraph {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
     /// The gateways paired with this one (FED-001).
     Peers,
     /// Pair with another gateway: record `key` (an OpenSSH `ssh-ed25519`
@@ -2436,6 +2470,11 @@ impl Command {
             Self::Watchers => "watchers",
             Self::AddWatcher { .. } => "add_watcher",
             Self::RemoveWatcher { .. } => "remove_watcher",
+            Self::Graphs { .. } => "graphs",
+            Self::Graph { .. } => "graph",
+            Self::SaveGraph { .. } => "save_graph",
+            Self::SetGraphEnabled { .. } => "set_graph_enabled",
+            Self::DeleteGraph { .. } => "delete_graph",
             Self::Peers => "peers",
             Self::PairPeer { .. } => "pair_peer",
             Self::UnpairPeer { .. } => "unpair_peer",
@@ -2491,6 +2530,8 @@ pub enum Reply {
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),
     Peer(Box<peers::Peer>),
+    Graphs(Vec<graphs::GraphSummary>),
+    Graph(Box<graphs::GraphDetail>),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.
