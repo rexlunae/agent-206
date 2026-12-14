@@ -77,25 +77,44 @@ async fn lock_all(main_root: PathBuf) -> Result<(), ErrorReport> {
         .map_err(|error| report(&error))
 }
 
-/// Step up, create the environment, unlock it and open its window.
+/// How far creating got before it failed.
+#[derive(Debug)]
+struct NotOpened {
+    /// The environment, once the main vault saved it: a retry unlocks and
+    /// opens this one rather than creating another.
+    saved: Option<uuid::Uuid>,
+    report: ErrorReport,
+}
+
+/// Step up, create the environment (unless `saved` already holds it),
+/// unlock it and open its window.
 async fn create(
     main_root: PathBuf,
     draft: EnvironmentDraft,
+    saved: Option<uuid::Uuid>,
     password: String,
     code: String,
-) -> Result<(), ErrorReport> {
-    let mut client = main_broker_at(&main_root).await?;
-    step_up(&mut client, password, code).await?;
-    let Reply::Environment(record) = client
-        .call(Request::CreateEnvironment { draft })
+) -> Result<(), NotOpened> {
+    let failed = |saved, report| NotOpened { saved, report };
+    let mut client = main_broker_at(&main_root)
         .await
-        .map_err(|error| report(&error))?
-    else {
-        return Err(unexpected());
+        .map_err(|r| failed(saved, r))?;
+    step_up(&mut client, password, code)
+        .await
+        .map_err(|r| failed(saved, r))?;
+    let id = match saved {
+        Some(id) => id,
+        None => match client.call(Request::CreateEnvironment { draft }).await {
+            Ok(Reply::Environment(record)) => record.id,
+            Ok(_) => return Err(failed(None, unexpected())),
+            Err(error) => return Err(failed(None, report(&error))),
+        },
     };
-    let window = Window::new(main_root.clone(), record.id);
-    unlock_stepped_up(&mut client, &window).await?;
-    open_environment_window(&main_root, record.id).map_err(|error| report(&error))
+    let window = Window::new(main_root.clone(), id);
+    unlock_stepped_up(&mut client, &window)
+        .await
+        .map_err(|r| failed(Some(id), r))?;
+    open_environment_window(&main_root, id).map_err(|error| failed(Some(id), report(&error)))
 }
 
 /// What a row says of an environment's lock.
@@ -284,6 +303,9 @@ fn CreateEnvironment(main_root: PathBuf, onclose: EventHandler<()>) -> Element {
     let mut code = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut failure = use_signal(|| None::<ErrorReport>);
+    // Set once the main vault has saved the environment, so a retry after a
+    // failed unlock or launch never creates a second one.
+    let mut saved = use_signal(|| None::<uuid::Uuid>);
     let draft = draft_from(
         &name(),
         icon().as_deref().unwrap_or_default(),
@@ -325,7 +347,9 @@ fn CreateEnvironment(main_root: PathBuf, onclose: EventHandler<()>) -> Element {
                     Button { variant: ButtonVariant::Primary, availability: Availability::enabled_when(draft.is_ok()), onclick: move |_| at.set(Part::Confirm), "Next" }
                 },
                 Part::Confirm => rsx! {
-                    Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| at.set(Part::Lock), "Back" }
+                    if saved().is_none() {
+                        Button { variant: ButtonVariant::Ghost, availability: Availability::enabled_when(!busy()), onclick: move |_| at.set(Part::Lock), "Back" }
+                    }
                     Button { variant: ButtonVariant::Primary, busy: busy(), availability: Availability::enabled_when(can_submit && !busy()),
                         onclick: {
                             let main_root = main_root.clone();
@@ -337,16 +361,27 @@ fn CreateEnvironment(main_root: PathBuf, onclose: EventHandler<()>) -> Element {
                                 code.set(String::new());
                                 busy.set(true);
                                 let root = main_root.clone();
+                                let already = *saved.peek();
                                 spawn(async move {
-                                    match off_ui(create(root, draft, typed, typed_code)).await {
-                                        Ok(()) => onclose.call(()),
+                                    let outcome = off_ui(async move {
+                                        Ok(create(root, draft, already, typed, typed_code).await)
+                                    })
+                                    .await;
+                                    match outcome {
+                                        Ok(Ok(())) => onclose.call(()),
+                                        Ok(Err(not)) => {
+                                            if not.saved.is_some() {
+                                                saved.set(not.saved);
+                                            }
+                                            failure.set(Some(not.report));
+                                        }
                                         Err(report) => failure.set(Some(report)),
                                     }
                                     busy.set(false);
                                 });
                             }
                         },
-                        Icon { name: IconName::Lock, size: IconSize::Sm } "Create and open"
+                        Icon { name: IconName::Lock, size: IconSize::Sm } if saved().is_some() { "Unlock and open" } else { "Create and open" }
                     }
                 },
             }
@@ -385,7 +420,9 @@ fn CreateEnvironment(main_root: PathBuf, onclose: EventHandler<()>) -> Element {
                 },
             }
             if let Some(text) = problem { Text { tone: TextTone::Muted, "{text}" } }
-            if let Some(report) = failure() { ErrorNotice { report, title: "The environment was not created".to_owned() } }
+            if let Some(report) = failure() {
+                ErrorNotice { report, title: if saved().is_some() { "The environment was created, but did not open".to_owned() } else { "The environment was not created".to_owned() } }
+            }
         }
     } }
 }

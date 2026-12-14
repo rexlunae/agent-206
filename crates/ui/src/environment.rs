@@ -248,7 +248,7 @@ pub(crate) async fn off_ui<T: Send + 'static>(
 pub fn open_environment_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    Command::new(std::env::current_exe()?)
+    let mut child = Command::new(std::env::current_exe()?)
         .arg("--data-dir")
         .arg(main_root)
         .arg("environment-window")
@@ -257,8 +257,13 @@ pub fn open_environment_window(main_root: &std::path::Path, id: uuid::Uuid) -> s
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
-        .spawn()
-        .map(drop)
+        .spawn()?;
+    // The window outlives this call, and often this process. Its exit is
+    // still this process's to collect while it runs, or every closed
+    // window would linger as a zombie: a thread waits for it. Detached on
+    // purpose: it ends when the window does, and its status is not needed.
+    std::thread::spawn(move || child.wait().ignore());
+    Ok(())
 }
 
 /// Start a fresh window process for this environment and end this one, so
