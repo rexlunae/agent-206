@@ -751,6 +751,11 @@ mod native {
             device: Option<String>,
             #[arg(long)]
             n_ctx: Option<u32>,
+            /// Where a MoE model's routed experts live on a GPU: `host` (the
+            /// default when omitted), `auto`, or `device`. Host keeps experts
+            /// in RAM so a model larger than VRAM runs with the GPU dense set.
+            #[arg(long)]
+            expert_placement: Option<String>,
             #[arg(long)]
             tool_call_parser: Option<String>,
             #[arg(long = "worker")]
@@ -1909,6 +1914,7 @@ mod native {
                             remote_port,
                             device,
                             n_ctx,
+                            expert_placement,
                             tool_call_parser,
                             workers,
                             credential,
@@ -1933,6 +1939,7 @@ mod native {
                                     options: a206_core::JoshuaServeOptions {
                                         device,
                                         n_ctx,
+                                        expert_placement,
                                         tool_call_parser,
                                         workers,
                                     },
