@@ -84,7 +84,9 @@ impl crate::error::Classified for SettingError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::UserOnly(_) => ErrorKind::PermissionDenied,
-            Self::Unknown(_) | Self::Value { .. } => ErrorKind::InvalidRequest,
+            Self::Unknown(_) | Self::Value { .. } | Self::NotApplied(_) => {
+                ErrorKind::InvalidRequest
+            }
         })
     }
 }
@@ -214,7 +216,7 @@ impl AppHost {
         Ok((place, id))
     }
 
-    fn run(&self, request: &ToolRequest) -> Result<Value, ErrorReport> {
+    fn run(&self, scope: &ToolScope, request: &ToolRequest) -> Result<Value, ErrorReport> {
         let args = Value::Object(request.arguments.clone());
         match request.name.as_str() {
             app::READ => {
@@ -226,7 +228,14 @@ impl AppHost {
                     None => Ok(places()),
                     Some(place) => {
                         let (place, id) = self.locate(&place, id.as_deref())?;
-                        self.desk.read(|state| read(state, place, id.as_deref()))
+                        self.desk.read(|state| {
+                            let mut value = read(state, place, id.as_deref());
+                            let mine = your_requests(state, scope.thread, place);
+                            if !mine.is_empty() {
+                                value["your_requests"] = Value::Array(mine);
+                            }
+                            value
+                        })
                     }
                 }
             }
@@ -261,8 +270,19 @@ impl AppHost {
                 why(&asked.why)?;
                 self.locate(&asked.place, asked.id.as_deref())?;
                 let place = self.desk.read(|state| check_request(state, &asked))??;
+                let applies = asked.applies();
+                let id = self.desk.record(scope.thread, &request.call, asked)?;
                 Ok(json!({
-                    "shown": format!("The user sees your request with a button that opens {}. Only the user makes this change; read the place again later to see what they did.", place.label()),
+                    "request": id,
+                    "shown": format!(
+                        "The user sees your request here, in their Inbox and on {}. {} Read the place again later: its `your_requests` say what they did.",
+                        place.label(),
+                        if applies {
+                            "They can apply your values with one confirmation, change them, or turn it down."
+                        } else {
+                            "Only the user makes this change, on that page."
+                        }
+                    ),
                 }))
             }
             other => Err(fail(AppToolError::UnknownTool(other.into()))),
@@ -281,11 +301,11 @@ impl ToolHost for AppHost {
     }
     fn call<'a>(
         &'a self,
-        _scope: &'a ToolScope,
+        scope: &'a ToolScope,
         request: ToolRequest,
     ) -> BoxFuture<'a, Result<ToolOutput, ErrorReport>> {
         Box::pin(async move {
-            self.run(&request).map(|value| ToolOutput {
+            self.run(scope, &request).map(|value| ToolOutput {
                 text: value.to_string(),
                 is_error: false,
             })
@@ -410,6 +430,28 @@ fn check_request(state: &Snapshot, asked: &ChangeRequest) -> Result<Place, Error
         }
     }
     Ok(place)
+}
+
+/// The requests `thread` made at `place`, newest first, with what the user
+/// did with each.
+fn your_requests(state: &Snapshot, thread: Id, place: Place) -> Vec<Value> {
+    let Some(thread) = state.thread(thread) else {
+        return vec![];
+    };
+    thread
+        .app_requests
+        .iter()
+        .rev()
+        .filter(|r| Place::parse(&r.request.place) == Some(place))
+        .map(|r| {
+            json!({
+                "request": r.id,
+                "state": r.state.name(),
+                "why": r.request.why,
+                "settings": r.request.changes.iter().map(|c| c.setting.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
 }
 
 /// Every place, for an agent choosing one.

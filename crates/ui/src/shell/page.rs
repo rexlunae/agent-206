@@ -58,6 +58,7 @@ pub(crate) fn PageFrame(
     rsx! { View { icon, title, actions,
         PageColumn {
             PageLead { "{description}" }
+            crate::app_requests::RequestsOnPage {}
             {children}
         }
     } }

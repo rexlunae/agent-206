@@ -7,6 +7,7 @@
 mod activity;
 mod agent_files;
 mod agents;
+mod app_requests;
 mod audit;
 mod budgets;
 mod catalogs;

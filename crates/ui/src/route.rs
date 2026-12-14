@@ -165,7 +165,6 @@ impl Route {
     /// The place this route shows; `None` for routes that are not places.
     /// Its exhaustive match makes a new route choose a place (or none) before
     /// the tests build, so agents can name every page.
-    #[cfg(test)]
     pub(crate) fn place(&self) -> Option<Place> {
         Some(match self {
             Self::Workspace {} => Place::Home,
@@ -195,6 +194,17 @@ impl Route {
             // First-run setup and unknown addresses are not places.
             Self::Welcome {} | Self::NotFound { .. } => return None,
         })
+    }
+    /// The place this route shows, with the conversation, agent or project
+    /// it names, as an agent's request names them.
+    pub(crate) fn place_and_id(&self) -> Option<(Place, Option<String>)> {
+        let id = match self {
+            Self::Chat { id, .. } => Some(id.to_string()),
+            Self::Agent { id, .. } => Some(id.clone()),
+            Self::Work { project } | Self::Memory { project } => project.map(|p| p.to_string()),
+            _ => None,
+        };
+        Some((self.place()?, id))
     }
 }
 impl Route {

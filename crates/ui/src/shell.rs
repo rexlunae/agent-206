@@ -215,6 +215,15 @@ pub(crate) fn Shell() -> Element {
     use_context_provider(NavWidths::new);
     let route = use_route::<Route>();
     details.use_closed_when_hidden(&route);
+    // Pages list the agents' requests that concern them (APP-031).
+    let crate::app_requests::PlaceHere(mut here) =
+        use_context_provider(|| crate::app_requests::PlaceHere(Signal::new(None)));
+    use_effect(use_reactive!(|route| {
+        let shown = route.place_and_id();
+        if *here.peek() != shown {
+            here.set(shown);
+        }
+    }));
     let appearance_page = matches!(route, Route::Appearance {});
     // The palette reaches workspace pages, which sign-in and setup replace.
     let navigable = !signing_in && !setup;

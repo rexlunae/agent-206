@@ -225,6 +225,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Setting(#[from] a206_core::app::SettingError),
+    #[error(transparent)]
     Joshua(#[from] crate::joshua::JoshuaError),
     #[error(transparent)]
     Hub(#[from] crate::hub::HubError),
@@ -367,6 +369,7 @@ impl crate::error::Classified for GatewayError {
             Self::Integrity | Self::Length { .. } => ErrorKind::Provider,
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
+            Self::Setting(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
             Self::Hub(error) => return classify(error),
             Self::Provider(error) => return classify(error),
@@ -3449,6 +3452,11 @@ impl Gateway {
                 self.prompts.answer(thread, prompt, answer)?;
                 Ok(Reply::Ok)
             }
+            Command::SettleAppRequest {
+                thread,
+                request,
+                settle,
+            } => self.settle_app_request(thread, request, settle),
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)

@@ -93,6 +93,16 @@ pub(super) fn describe(kind: &EventKind, snapshot: &Snapshot) -> Entry {
                 conversation(thread, &|c| format!("Question {outcome} in {c}")),
             )
         }
+        EventKind::AppRequested { thread, .. } => (
+            IconName::Help,
+            conversation(thread, &|c| format!("The agent asked for a change in {c}")),
+        ),
+        EventKind::AppRequestSettled { thread, state, .. } => (
+            IconName::Check,
+            conversation(thread, &|c| {
+                format!("Change request {} in {c}", state.name())
+            }),
+        ),
         EventKind::CatalogChanged { provider } => {
             let name = snapshot
                 .settings
