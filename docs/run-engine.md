@@ -1201,7 +1201,10 @@ effort, through `provider::complete` like any request: same broker, credential
 binding and stream checks, no tools offered. The summarizing model gets a text
 transcript (each message at most 8 KiB, tool arguments and results 2 KiB, the whole
 transcript 256 KiB with the earliest messages left out first and said so), with the
-previous summary first.
+previous summary first. When the model's context limit is known the whole-transcript
+cap is sized from it instead: the transcript, the summary prompts and a template
+margin stay below the window in bytes, which bounds the request's token count
+whatever tokenizer the model uses; the per-item caps shrink with it.
 
 - **Automatic.** Before each model request of a native run, if the previous
   request's provider-reported input tokens exceed `COMPACTION_THRESHOLD_PERCENT`
@@ -1216,7 +1219,15 @@ previous summary first.
   which stays verbatim. After such a cut, the rest of that turn counts as a turn of
   its own, so a later whole-turn cut can summarize it. With
   two rounds or fewer there is nothing to compact and the request is sent as it
-  is, so a single round larger than the window is not reduced.
+  is, so a single round larger than the window is not reduced by the threshold rule.
+  A provider that refuses a request before streaming with HTTP 400 or 413 and the
+  machine code `context_length_exceeded` (`prompt_too_long`,
+  `exceed_context_size_error` too) means the request cannot fit the context window:
+  if the history is compactable and this round has not already recovered, the run
+  compacts it and retries the same round once. This also covers an unknown last
+  input count (after a model switch or a just-committed summary) and a round that
+  grew past the window before the provider reported its tokens. A retry that still
+  overflows fails the run.
 - **Manual.** `Command::CompactThread { thread }` compacts a native conversation
   that is not running, keeping its latest turn (or, when that turn is all
   there is, its request and last two rounds, as above), whatever its context usage
@@ -1242,7 +1253,8 @@ previous summary first.
   until the next request reports it.
 - **Accounting.** Every summary request is counted in `Thread::usage_total`,
   including one whose summary is then discarded. An automatic compaction's usage is added to `Thread::run_usage`;
-  it does not count against the round budget.
+  it does not count against the round budget. A request refused for its context
+  length is counted as an incomplete request, not in the run's reported usage.
 - **Failure and cancellation.** Nothing changes until the summary is complete. A
   failed summary (`CompactionError::Summary`, with the provider failure as its
   cause), an empty one, or a conversation that changed meanwhile leaves the history

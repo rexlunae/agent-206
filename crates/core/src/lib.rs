@@ -11,6 +11,7 @@ pub mod browse;
 pub mod doctor;
 pub mod error;
 pub mod extension;
+pub mod graphs;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
@@ -692,6 +693,60 @@ pub enum RunState {
 pub struct TextAttachment {
     pub name: String,
     pub text: String,
+    /// Set when the gateway read the text from a file or folder on its own
+    /// host that the user named ([`Command::AttachPaths`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<AttachedPath>,
+    /// Kinds of credential-shaped text the gateway removed from `text`, in
+    /// name order, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+impl TextAttachment {
+    /// A text document a client read itself.
+    pub fn new(name: String, text: String) -> Self {
+        Self {
+            name,
+            text,
+            path: None,
+            redacted: Vec::new(),
+        }
+    }
+}
+/// Whether an attached path is a file or a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    File,
+    Directory,
+}
+/// Where the gateway read an attachment from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedPath {
+    /// The canonical path on the gateway's host.
+    pub path: String,
+    pub kind: PathKind,
+    /// Files whose contents the attachment includes.
+    pub included: u32,
+    /// Files listed whose contents were left out: binary files, images and
+    /// files that did not fit the message's budget.
+    pub omitted: u32,
+    /// The listing stopped before the end of the folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+/// One completion for a path the user is typing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSuggestion {
+    /// The path as the user would type it, a folder ending in `/`.
+    pub path: String,
+    pub kind: PathKind,
+}
+/// What [`Command::AttachPaths`] read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttachedPaths {
+    pub attachments: Vec<TextAttachment>,
+    pub images: Vec<ImageAttachment>,
 }
 /// The largest image the gateway stores, in bytes: base64-encoded, one image
 /// and its message still fit in a provider request the vault broker carries.
@@ -1744,6 +1799,12 @@ pub enum EventKind {
     JoshuaRemoved {
         id: Id,
     },
+    /// A decision graph was saved, enabled, disabled, run or deleted
+    /// (GRF-010).
+    GraphChanged {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
 }
 
 impl EventKind {
@@ -1926,6 +1987,22 @@ pub enum Command {
     /// The bytes of a stored image, for display.
     ReadImage {
         digest: String,
+    },
+    /// Read files and folders on the gateway's host for a later `Send` to
+    /// `thread`: a relative path is in the conversation's project. A file
+    /// becomes a text document or a staged image; a folder becomes its
+    /// listing and the text of its files, leaving out what git ignores, in
+    /// at most `room` bytes in all. Replies with [`Reply::AttachedPaths`].
+    AttachPaths {
+        thread: Id,
+        paths: Vec<String>,
+        room: u32,
+    },
+    /// Completions for a path being typed in `thread`'s composer. Replies
+    /// with [`Reply::PathSuggestions`].
+    SuggestPaths {
+        thread: Id,
+        partial: String,
     },
     CancelRun {
         thread: Id,
@@ -2432,6 +2509,33 @@ pub enum Command {
     RemoveWatcher {
         id: Id,
     },
+    /// Every decision graph, or `owner`'s (GRF-060).
+    Graphs {
+        #[serde(default)]
+        owner: Option<graphs::GraphOwner>,
+    },
+    /// One graph with its latest runs (GRF-060).
+    Graph {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
+    /// Save a graph for `owner` as the user, through the checks a model's
+    /// save meets (GRF-002, GRF-011).
+    SaveGraph {
+        owner: graphs::GraphOwner,
+        draft: graphs::GraphDraft,
+    },
+    /// Enable or disable a graph; only the user does (GRF-012).
+    SetGraphEnabled {
+        owner: graphs::GraphOwner,
+        name: String,
+        enabled: bool,
+    },
+    /// Delete a graph and its runs (GRF-012).
+    DeleteGraph {
+        owner: graphs::GraphOwner,
+        name: String,
+    },
     /// The gateways paired with this one (FED-001).
     Peers,
     /// Pair with another gateway: record `key` (an OpenSSH `ssh-ed25519`
@@ -2484,6 +2588,8 @@ impl Command {
             Self::Send { .. } => "send",
             Self::StageImage { .. } => "stage_image",
             Self::ReadImage { .. } => "read_image",
+            Self::AttachPaths { .. } => "attach_paths",
+            Self::SuggestPaths { .. } => "suggest_paths",
             Self::CancelRun { .. } => "cancel_run",
             Self::CancelRunOf { .. } => "cancel_run_of",
             Self::SearchMessages { .. } => "search_messages",
@@ -2578,6 +2684,11 @@ impl Command {
             Self::Watchers => "watchers",
             Self::AddWatcher { .. } => "add_watcher",
             Self::RemoveWatcher { .. } => "remove_watcher",
+            Self::Graphs { .. } => "graphs",
+            Self::Graph { .. } => "graph",
+            Self::SaveGraph { .. } => "save_graph",
+            Self::SetGraphEnabled { .. } => "set_graph_enabled",
+            Self::DeleteGraph { .. } => "delete_graph",
             Self::Peers => "peers",
             Self::PairPeer { .. } => "pair_peer",
             Self::UnpairPeer { .. } => "unpair_peer",
@@ -2615,6 +2726,8 @@ pub enum Reply {
     Job(Box<Job>),
     Image(ImageAttachment),
     ImageData(#[serde(with = "serde_bytes")] Vec<u8>),
+    AttachedPaths(AttachedPaths),
+    PathSuggestions(Vec<PathSuggestion>),
     JobRuns(Vec<JobRun>),
     Goal(Goal),
     WorkItem(Box<WorkItem>),
@@ -2633,6 +2746,8 @@ pub enum Reply {
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),
     Peer(Box<peers::Peer>),
+    Graphs(Vec<graphs::GraphSummary>),
+    Graph(Box<graphs::GraphDetail>),
     Folders(browse::FolderListing),
 }
 impl Reply {

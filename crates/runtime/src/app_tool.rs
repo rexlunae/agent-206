@@ -654,6 +654,7 @@ fn read(state: &Snapshot, place: Place, id: Option<&str>) -> Value {
             value["palettes"] = json!(app::THEME_PALETTES);
         }
         Place::Work => value["see_also"] = json!("ticket tools, where offered"),
+        Place::Graphs => value["see_also"] = json!("graph tools, where offered"),
         Place::Memory => value["see_also"] = json!("memory tools, where offered"),
         Place::Activity
         | Place::Documents

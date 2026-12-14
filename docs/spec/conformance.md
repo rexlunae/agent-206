@@ -27,11 +27,12 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
 | Authority | 33 | 9 | 1 | 0 |
-| Gateways, clients | 15 | 8 | 0 | 0 |
+| Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 13 | 11 | 6 | 0 |
+| Environments | 14 | 12 | 4 | 0 |
 | The application as agents see it | 12 | 1 | 0 | 0 |
+| Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
 
@@ -224,6 +225,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
+| RUN-072 | Conforms | `AttachPaths`, read in `runtime/src/attach.rs`; composer `@` completion, `/attach PATH`, and on a desktop whose gateway runs on the same computer a folder picker and drop by path (elsewhere dropped files are read by the client as before) |
+| RUN-073, RUN-074 | Conforms | `attach::read`; folders walk with the extension host's confined, ignore-aware walk (`walk_attached`) |
+| RUN-074a | Conforms | `attach::redact` with `a206-leak-scan`, on path reads and again in `Send` for every attachment; chips say "credentials removed". The request journal still records a client's `Send` before it is cleaned, as it records every request |
+| RUN-075, RUN-076 | Conforms | `attach::Rules::check`, `attach::suggest` |
+| RUN-077 | Conforms | `provider::text_content`; folder chips in the composer and on sent messages |
+| RUN-078 | Missing | Waits on the folder grants of D-19; until then attaching grants nothing, and the agent sees only what was read into the message |
 | RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
 | RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
 | RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
@@ -285,7 +292,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on: its name in the profile and the id the gateway made once for its data directory (`?gateway=NAME~ID`, `GatewayInfo::identity`). A link for another gateway in the profile shows what it is for and offers to switch there; one for a gateway the profile lacks says so; one whose name now points at a different gateway (another id, or a gateway too old to report one) is not opened. None opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
-| GW-027 | Partial | Chat details list each helper with its state and what it was given (`subagents.rs`); no card in the parent's conversation yet |
+| GW-027 | Conforms | A finished `helper_spawn` call shows the helper's card in the parent's conversation (`subagents::HelperCard`, from `tools::views::ToolView`): title, state (paused and waiting on you outrank running), latest report with detail and progress, and a disclosure with its last four messages and a field to steer a running helper or send a finished one more; Pause/Resume/Stop and Open conversation below. Read through a memo of the snapshot. Tests: `subagents::tests::a_helper_shows_a_card_where_its_parent_started_it`; the readable fixture's chat carries one, so every design's readability checks cover it |
 | FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
 | FED-002 | Missing | No peer connection or peer role yet |
 | FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
@@ -324,9 +331,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 ## Environments
 
 Environment records, keys, brokers, sealed gateways, the inactivity lock and
-each environment's own window exist; sealing the files the gateway keeps
-beside its database, the main window's environment list and the creation
-wizard do not. The order to build the rest is step 13 below.
+each environment's own window, and the main window's list and creation dialog
+exist; sealing the files the gateway keeps beside its database and copying
+credentials in do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
@@ -346,16 +353,16 @@ wizard do not. The order to build the rest is step 13 below.
 | ENV-021 | Conforms | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); an environment's window reports only key, pointer, wheel and touch input, at most every 5 seconds (`EnvironmentChrome` in `crates/ui/src/environment.rs`) |
 | ENV-022 | Partial | On lock the sealed gateway records each conversation whose run was in progress (`Thread::stopped_by_lock`, `Gateway::record_lock`), then stops, and the environment's vault locks; the flag survives the restart and clears only when the conversation's next run starts (`a_lock_records_the_runs_it_stops`). Runs stop at once rather than at their next round, since the broker their rounds need is gone; no client offers to resume yet |
 | ENV-023 | Conforms | `Environments` reports seconds until each unlocked environment locks (`locks_in`, shown by `environments list`); the window's band warns in the last 30 seconds with a Stay unlocked button that counts as input, and the lock still happens if it is ignored (`the_band_warns_only_near_the_lock`, `the_band_shows_name_lock_and_warning`) |
-| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI, or one from its own window's band; the main window has no controls yet |
+| ENV-024 | Conforms | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI, from its own window's band, or one or all from the main window's Security page (`EnvironmentsCard`) |
 | ENV-025 | Missing | No sleep or screen-lock hook |
 | ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
 | ENV-030 | Conforms | `agent206 environments open NAME` starts a desktop process of its own for that environment (`agent206 environment-window ID`, hidden), whose client attaches only to that environment's gateway and never starts one (`configure_environment`); it writes no log (D-16: Dioxus desktop for now) |
 | ENV-031 | Partial | Every page of an environment's window carries its band (`EnvironmentBand`: lock icon, name, Lock button, in a feedback tone chosen from the environment's colour), drawn by the shell, never by extension or model content; the window cannot start, stop or restart its gateway, which only an unlock starts (`sealed_may`); the window title shows the name but not the icon, the band shows the lock icon rather than the environment's own, and a modal dialog may cover the band |
-| ENV-032 | Partial | `environments create` and `change` take name, icon and colour; names are 1 to 64 characters and unique ignoring case (`EnvironmentDraft::check`, `same_name`); icon and colour names are not yet checked against the icon set and accent set, and an unknown colour paints a neutral band |
+| ENV-032 | Partial | `environments create` and `change` take name, icon and colour; names are 1 to 64 characters and unique ignoring case (`EnvironmentDraft::check`, `same_name`); the main window's dialog offers only icons from the app's icon set and colours the band paints (`offered_icons_and_colours_are_real`); the CLI does not yet check icon and colour names against those sets, and an unknown colour paints a neutral band |
 | ENV-033 | Conforms | While its environment is locked, a window renders only the band and an unlock form, before the router, and never reads content (`EnvironmentGate`); once an unlocked window sees its environment lock, or cannot learn from the main broker that it is unlocked (the main vault locked), it starts a fresh window process and exits, so nothing it read stays in memory (`reopen_locked`); its dialogs stay inside the window rather than in native secondary windows (`desktop_windows::secondary`) |
 | ENV-034 | Missing | Windows do not ask to be excluded from capture |
-| ENV-035 | Missing | The main window does not list environments yet |
-| ENV-036 | Missing | No creation wizard yet; `environments create` makes one from the CLI |
+| ENV-035 | Partial | Security lists each environment by icon, name, colour and lock state with the time left, read from the main broker only (`EnvironmentsCard`, `rows_say_how_long_until_the_lock`), never on the web or in the terminal; Open starts its window process, but a second Open starts a second window rather than focusing the first |
+| ENV-036 | Partial | New environment is a step-by-step dialog: name, icon and colour; lock period; then a step-up on the main vault, which creates, unlocks and opens it (`CreateEnvironment`, `the_dialog_makes_a_checked_draft`); copying credentials in is missing |
 | ENV-040 | Partial | `agent206 environments list/create/change/unlock/open/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
 | ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`) and v39 (`INACTIVITY_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`, `input_restarts_the_lock_period`) and the CLI names the recovery |
 
@@ -376,6 +383,32 @@ wizard do not. The order to build the rest is step 13 below.
 | APP-031 | Conforms | The conversation's card links to the place and settles nothing (UI test `a_request_shows_the_proposal_and_opens_the_place`); `app_requests::RequestCard` lists open requests in the Inbox, on pages (`PageFrame`) and in Settings sections, offers Apply only when the gateway can apply every value, with a confirming step and whole values (UI tests `a_page_lists_only_its_own_open_requests_oldest_first`, `only_values_the_app_can_apply_are_offered_for_applying`, `inbox::tests::a_change_request_waits_in_the_inbox`) |
 | APP-032 | Conforms | `RequestsAt` shows the place's open requests above its controls: pages through `PageFrame` or `RequestsOnPage` and the shell's `PlaceHere` (Home, Chat, agent pages included), the work board for the project it shows, Settings sections, Appearance and the Import dialog directly (UI tests `home_lists_its_requests`, `the_default_work_board_lists_its_projects_requests`) |
 | APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
+
+## Decision graphs
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| GRF-001 | Conforms | `a206_core::graphs` (`GraphDraft`, `Node`, `Condition`, `valid_name`); core test `a_graph_round_trips_through_messagepack_and_json` |
+| GRF-002 | Conforms | `graph::validate` (`crates/runtime/src/graph.rs`); runtime tests `targets_reachability_nesting_and_patterns_are_checked`, `placeholders_must_name_declared_inputs_and_captures` |
+| GRF-003 | Conforms | Bounds in `a206_core::graphs` (`MAX_NODES` … `MAX_STEPS`), checked by `graph::validate`, `GatewayError::Conflict` at 64 graphs and `HandBack::StepLimit` |
+| GRF-004 | Conforms | `graph::holds` evaluated on the step record's output after redaction, injection marking and output rules (runtime test `conditions_all_hold_or_the_branch_is_not_taken`) |
+| GRF-010 | Conforms | `graphs`/`graph_runs` tables (`store/graphs.rs`), reached only through `GraphDesk` and `Command::*Graph*`; owner from `Gateway::graph_owner` (scope agent, else project, else gateway) |
+| GRF-011 | Conforms | `Gateway::save_graph` raises the revision and keeps `enabled` and counts; runs are kept |
+| GRF-012 | Conforms | `SetGraphEnabled`/`DeleteGraph` commands and `agent206 graph enable\|disable\|delete`; `start_graph` refuses a disabled graph (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-020 | Conforms | `graph_run` (`graph_tool.rs`) is decided like any call, then run by `run::graph_run` from `decide_call`; it declares no side effects |
+| GRF-021 | Conforms | Each step goes through `decide_call` with the run's catalog and output rules and counts against the tool-call budget (tool-loop tests `a_graph_runs_its_steps_without_asking_the_model_in_between`, `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-022 | Conforms | Both steps run before the next provider request (tool-loop test `a_graph_runs_its_steps_without_asking_the_model_in_between`) |
+| GRF-023 | Conforms | A Denied step hands back with `HandBack::Refused`, even with a branch that always holds (tool-loop test `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-024 | Conforms | `{{NODE.output}}` is refused in arguments at save (runtime test `a_step_output_never_reaches_later_arguments_except_through_a_capture`); arguments are parsed and coerced as a model's |
+| GRF-025 | Conforms | `graph::capture` (runtime test `captures_come_only_from_successful_steps_and_are_bounded`) |
+| GRF-026 | Conforms | Steps are `ToolCall::steps` of the `graph_run` call; providers replay only the parent (tool-loop test checks the step is not replayed) |
+| GRF-027 | Conforms | `graph_run::report` names where and why, lists the steps and quotes the last output with its injection marks (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-028 | Conforms | Refused at save (`GraphError::Nested`) and treated as unavailable at run time |
+| GRF-040 | Conforms | `put_graph_run` keeps 50 runs and the counts; a restart settles running ones as cancelled (store test `only_the_newest_runs_are_kept_and_a_restart_cancels_running_ones`); `graph_show` reports them |
+| GRF-050 | Conforms | `graph_save`/`graph_delete` declare side effects and ask by default; `graph_list`/`graph_show` read |
+| GRF-060 | Conforms | The Graphs page (`crates/ui/src/graphs.rs`, place `graphs`) lists graphs by owner with state, revision and run counts, opens each one's steps, branches and runs, and disables, enables and deletes (UI test `graphs_show_by_owner_with_their_steps_and_runs`, readable in light and dark); `agent206 graph list\|show\|save\|enable\|disable\|delete` |
+| GRF-061 | Conforms | `ToolTrace` nests the steps, open while one waits, each with its own approval card from `thread.approvals` (UI test `a_graph_run_shows_its_steps_and_its_report`) |
+| GRF-070 | Missing | Triggers do not name graphs yet |
 
 ## Path to conformance
 
@@ -403,8 +436,8 @@ replacement works. Each step is one or more pull requests.
 8. **Helpers** (RUN-050–RUN-059, GW-027, INV-011): rename subagent tools, helper
    models on the agent, borrowing limited to routes, and each helper's grant
    shown beside its parent's. Least-privilege spawning, helpers for every
-   agent, titles, reports and parent control are done; the helper card in the
-   parent's conversation (GW-027) is next.
+   agent, titles, reports, parent control and the helper card in the
+   parent's conversation (GW-027) are done.
 9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
    lists and enable flags in the vault, agent identity on brokered requests,
    agent-generated keys, then leases and managers switching access.
@@ -427,3 +460,6 @@ replacement works. Each step is one or more pull requests.
     places, `app_read`, `app_open`, `app_change` and `app_request`; requests
     kept until the user settles them, listed on their page and in the Inbox
     (done); then reading Activity, files and agent definitions (APP-003).
+15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
+    tools, the runner, the CLI and the app's Graphs page (done); then
+    triggers that run a graph (GRF-070).

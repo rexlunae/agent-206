@@ -7,6 +7,7 @@ use crate::{
     activity::Activity,
     agents::Agent,
     conversation::{Area as ChatArea, Start as Conversations, Workspace as Chat},
+    graphs::Graphs,
     imports::Imports,
     inbox::Inbox,
     memory::Memory,
@@ -64,6 +65,9 @@ pub(crate) enum Route {
     Memory { project: Option<Uuid> },
     #[route("/schedules")]
     Schedules {},
+    /// Decision graphs agents saved, with their runs (GRF-060).
+    #[route("/graphs")]
+    Graphs {},
     /// Where this page lived as "Agent modes"; saved links still open it.
     #[redirect("/settings/modes", || Route::Prompts {})]
     #[route("/agents")]
@@ -145,6 +149,7 @@ impl Route {
             Place::Agents => Self::Prompts {},
             Place::Agent => Self::agent(id?),
             Place::Schedules => Self::Schedules {},
+            Place::Graphs => Self::Graphs {},
             Place::Extensions => Self::Extensions {},
             Place::Memory => Self::Memory {
                 project: project()?,
@@ -178,6 +183,7 @@ impl Route {
             Self::Prompts {} => Place::Agents,
             Self::Agent { .. } => Place::Agent,
             Self::Schedules {} => Place::Schedules,
+            Self::Graphs {} => Place::Graphs,
             Self::Extensions {} => Place::Extensions,
             Self::Memory { .. } => Place::Memory,
             Self::Documents {} => Place::Documents,
@@ -232,6 +238,7 @@ impl Route {
             Self::Documents {} => IconName::File,
             Self::Memory { .. } => IconName::Bookmark,
             Self::Schedules {} => IconName::Calendar,
+            Self::Graphs {} => IconName::GitBranch,
             Self::Settings {} | Self::Appearance {} => IconName::Settings,
             Self::Prompts {} | Self::Agent { .. } => IconName::User,
             Self::Security {} => IconName::Lock,
@@ -262,7 +269,10 @@ impl Route {
                     Self::Activity {},
                 ],
             ),
-            section(Some("Agents"), vec![Self::Prompts {}, Self::Schedules {}]),
+            section(
+                Some("Agents"),
+                vec![Self::Prompts {}, Self::Schedules {}, Self::Graphs {}],
+            ),
             section(
                 Some("Library"),
                 vec![
@@ -313,6 +323,7 @@ impl Route {
             Self::Documents {} => "Files & git",
             Self::Memory { .. } => "Memory",
             Self::Schedules {} => "Schedules",
+            Self::Graphs {} => "Graphs",
             Self::Settings {} => "Settings",
             Self::Appearance {} => "Appearance",
             Self::Prompts {} => "Agents",

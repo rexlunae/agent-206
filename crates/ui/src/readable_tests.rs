@@ -107,6 +107,40 @@ fn snapshot() -> (Snapshot, Uuid) {
     chat.usage_total.output_tokens.sum = 1_930;
     let mut child = Thread::new("Delegated check".to_string(), Mode::Chat);
     child.parent = Some(chat.id);
+    // The helper's card in the conversation that started it (GW-027): a
+    // report and recent messages to show when it is expanded.
+    child.state = RunState::Running;
+    child.report = Some(Box::new(a206_core::HelperReport {
+        status: "Reading the CI logs of the three open pull requests".to_string(),
+        detail: Some("Two pass; the third times out in the browser suite.".to_string()),
+        progress: Some(60),
+        at: 1,
+        number: 2,
+    }));
+    child.messages = vec![
+        Message::new(
+            Role::User,
+            "Check CI on the open pull requests and say which need a rerun.".to_string(),
+            1,
+            CodingBackend::default(),
+        ),
+        Message::new(
+            Role::Assistant,
+            "Starting with the newest pull request.".to_string(),
+            2,
+            CodingBackend::default(),
+        ),
+    ];
+    let mut spawn: a206_core::ToolCall = serde_json::from_value(serde_json::json!({
+        "id": Uuid::new_v4().to_string(),
+        "tool": crate::tools::HELPER_SPAWN,
+        "arguments": serde_json::json!({"title": child.title, "task": "Check CI"}).to_string(),
+        "digest": Uuid::new_v4().to_string(),
+        "state": "succeeded",
+    }))
+    .unwrap();
+    spawn.output = Some(serde_json::json!({"thread": child.id, "state": "running"}).to_string());
+    chat.messages[1].tool_calls.push(spawn);
     let id = chat.id;
     snapshot.projects = vec![project];
     // One conversation in each other state, so every state's badge in the
@@ -279,9 +313,16 @@ fn render(path: &str, page: Page, details: Details) -> String {
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     // Pages that ask the gateway, such as an agent's, get its agents and queue.
     let project = page.snapshot.projects.first().map(|project| project.id);
-    let answers = crate::state::Answers(Rc::new(crate::agents::tests::answers(
-        project.unwrap_or_default(),
-    )));
+    let agents = crate::agents::tests::answers(project.unwrap_or_default());
+    let thread = page
+        .snapshot
+        .threads
+        .first()
+        .map(|t| t.id)
+        .unwrap_or_default();
+    let answers = crate::state::Answers(Rc::new(move |command: &a206_core::Command| {
+        agents(command).or_else(|| crate::graphs::tests::answer(command, thread))
+    }));
     dom.provide_root_context(answers.clone());
     dom.provide_root_context(page);
     dom.rebuild_in_place();
@@ -290,7 +331,7 @@ fn render(path: &str, page: Page, details: Details) -> String {
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
-    let asks_gateway = ["/agents", "/work", "/schedules"]
+    let asks_gateway = ["/agents", "/work", "/schedules", "/graphs"]
         .iter()
         .any(|page| path.starts_with(page));
     if asks_gateway {
@@ -571,6 +612,7 @@ fn page_paths() -> Vec<String> {
         "/documents",
         "/memory",
         "/schedules",
+        "/graphs",
         "/settings/appearance",
         "/agents",
         "/agents/rae",

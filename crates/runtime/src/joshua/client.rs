@@ -54,6 +54,8 @@ pub type Result<T, E = JoshuaApiError> = std::result::Result<T, E>;
 pub struct ApiModelEntry {
     pub id: String,
     pub context_length: Option<u32>,
+    /// The context the model was trained with (`max_context_length`).
+    pub max_context_length: Option<u32>,
 }
 
 /// Summary of one loaded model returned by `GET /status`.
@@ -169,6 +171,7 @@ impl JoshuaClient {
             .map(|entry| ApiModelEntry {
                 id: entry.id,
                 context_length: entry.context_length.or(entry.max_model_len),
+                max_context_length: entry.max_context_length,
             })
             .collect())
     }
@@ -304,6 +307,8 @@ struct RawModelEntry {
     #[serde(default)]
     context_length: Option<u32>,
     #[serde(default)]
+    max_context_length: Option<u32>,
+    #[serde(default)]
     max_model_len: Option<u32>,
 }
 
@@ -371,13 +376,21 @@ mod tests {
         let loaded_for_status = loaded.clone();
         let loaded_for_load = loaded.clone();
         let loaded_for_unload = loaded.clone();
+        let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let requests_for_load = requests.clone();
 
         let app = Router::new()
             .route(
                 "/v1/models",
                 get(move || {
                     let id = model_for_list.clone();
-                    async move { Json(json!({ "data": [{ "id": id, "context_length": 8192 }] })) }
+                    async move {
+                        Json(json!({ "data": [{
+                            "id": id,
+                            "context_length": 8192,
+                            "max_context_length": 40960
+                        }] }))
+                    }
                 }),
             )
             .route(
@@ -405,8 +418,10 @@ mod tests {
                 "/v1/models/load",
                 post(move |Json(body): Json<serde_json::Value>| {
                     let loaded = loaded_for_load.clone();
+                    let requests = requests_for_load.clone();
                     async move {
                         let id = body["model"].as_str().unwrap_or_default().to_owned();
+                        requests.lock().unwrap().push(body);
                         loaded.lock().unwrap().push(id);
                         (StatusCode::OK, Json(json!({ "ok": true })))
                     }
@@ -431,10 +446,12 @@ mod tests {
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, model_id);
         assert_eq!(models[0].context_length, Some(8192));
+        assert_eq!(models[0].max_context_length, Some(40960));
 
         assert!(client.status().await.unwrap().models.is_empty());
 
         client.load_model(&model_id, Some(4096)).await.unwrap();
+        assert_eq!(requests.lock().unwrap()[0]["n_ctx"], json!(4096));
         let st = client.status().await.unwrap();
         assert_eq!(st.version.as_deref(), Some("0.9.0-test"));
         assert_eq!(st.models.len(), 1);

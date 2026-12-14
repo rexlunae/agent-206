@@ -150,15 +150,29 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
         .iter()
         .find(|c| c.provider == provider_id)
         .context("Joshua provider catalog missing after start")?;
+    let default_model = catalog
+        .models
+        .iter()
+        .find(|m| m.key.model == model_stem)
+        .with_context(|| format!("discovered model {model_stem} missing from catalog"))?;
     ensure!(
-        catalog.models.iter().any(|m| m.key.model == model_stem),
-        "discovered model {model_stem} missing from catalog: {:?}",
-        catalog.models
+        default_model.context_limit == Some(u64::from(a206_core::DEFAULT_JOSHUA_N_CTX)),
+        "expected the default context window in the catalog, got {:?}",
+        default_model.context_limit
     );
 
-    // Explicitly load the model through the management API and verify live status.
-    app.cli(&["joshua", "load", &instance_name, &model_stem])
-        .await?;
+    // Explicitly load the model through the management API with its own context
+    // window and verify both live status and the provider catalog see it.
+    let load_ctx = 2048u64;
+    app.cli(&[
+        "joshua",
+        "load",
+        &instance_name,
+        &model_stem,
+        "--n-ctx",
+        &load_ctx.to_string(),
+    ])
+    .await?;
     let loaded_snapshot = app.snapshot().await?;
     let loaded_inst = loaded_snapshot
         .joshua_instances
@@ -166,12 +180,25 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
         .find(|i| i.config.id == inst.config.id)
         .context("Joshua instance missing after load")?;
     ensure!(
-        loaded_inst
-            .models
-            .iter()
-            .any(|m| m.id == model_stem && m.loaded),
-        "expected model {model_stem} to be loaded: {:?}",
+        loaded_inst.models.iter().any(|m| {
+            m.id == model_stem
+                && m.loaded
+                && m.n_ctx == Some(load_ctx as u32)
+                && m.max_context_length.is_some()
+        }),
+        "expected model {model_stem} at n_ctx={load_ctx} with its trained limit: {:?}",
         loaded_inst.models
+    );
+    let loaded_model = loaded_snapshot
+        .catalogs
+        .iter()
+        .find(|c| c.provider == provider_id)
+        .and_then(|c| c.models.iter().find(|m| m.key.model == model_stem))
+        .context("loaded Joshua model missing from provider catalog")?;
+    ensure!(
+        loaded_model.context_limit == Some(load_ctx),
+        "expected provider catalog context_limit {load_ctx}, got {:?}",
+        loaded_model.context_limit
     );
 
     // Create a chat conversation, select the Joshua model via the gateway

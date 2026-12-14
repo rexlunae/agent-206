@@ -173,6 +173,8 @@ pub enum Place {
     /// One agent: what it is, where it works and its queue; needs its ID.
     Agent,
     Schedules,
+    /// Decision graphs agents saved, with their runs.
+    Graphs,
     Extensions,
     /// Project memory, of one project when an ID is given.
     Memory,
@@ -202,7 +204,7 @@ pub enum Takes {
 }
 
 impl Place {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Home,
         Self::Conversations,
         Self::Conversation,
@@ -214,6 +216,7 @@ impl Place {
         Self::Agents,
         Self::Agent,
         Self::Schedules,
+        Self::Graphs,
         Self::Extensions,
         Self::Memory,
         Self::Documents,
@@ -243,6 +246,7 @@ impl Place {
             Self::Agents => "agents",
             Self::Agent => "agent",
             Self::Schedules => "schedules",
+            Self::Graphs => "graphs",
             Self::Extensions => "extensions",
             Self::Memory => "memory",
             Self::Documents => "documents",
@@ -278,6 +282,7 @@ impl Place {
             Self::Agents => "Agents",
             Self::Agent => "Agent",
             Self::Schedules => "Schedules",
+            Self::Graphs => "Graphs",
             Self::Extensions => "Extensions",
             Self::Memory => "Memory",
             Self::Documents => "Files & git",
@@ -312,6 +317,9 @@ impl Place {
                 "One agent: its definition, where it is staffed, its grants and its queue."
             }
             Self::Schedules => "Scheduled messages and triggers, with their run history.",
+            Self::Graphs => {
+                "Decision graphs agents saved, by owner, with their steps and recent runs; disable or delete them."
+            }
             Self::Extensions => {
                 "Installed extensions and their permissions, proposals, MCP servers and skills."
             }
@@ -364,6 +372,7 @@ impl Place {
             | Self::Tools
             | Self::Security
             | Self::Gateway
+            | Self::Graphs
             | Self::Import => true,
             Self::Home
             | Self::Conversations
