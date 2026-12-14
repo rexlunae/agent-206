@@ -20,6 +20,8 @@ decision needs the project owner's agreement, recorded here with the date.
 | D-12 | How much authority does a spawned helper get? | The least its task needs: the spawner names capabilities and tools, and nothing is inherited by default. | 2026-12-08 |
 | D-14 | Which permissions are tied to a project? | Only permissions toward that project: reading and writing its files, running its commands, its git and its pull requests, with the settings of tools that use them, are granted on the agent's staffing there. Everything else (network, downloads, browser, credentials, managing credentials, starting helpers, reading harness state, and other tools' settings) is granted once, on the agent. Budgets stay per project. | 2026-12-12 |
 | D-13 | Should ACP agents run under the vendor's own sign-in, kept outside the vault? | Offer both, per agent: an ACP agent may run under its vendor's own sign-in, completed in the vendor's flow and kept in a private profile the application never reads (vendor terms forbid apps from holding those tokens); agents that accept a custom endpoint may also run on an application provider. | 2026-12-08 |
+| D-15 | How should a secure (incognito) mode keep its work apart? | Each environment is a sealed profile with its own encrypted vault holding its chats, skills, artifacts and other state, and optionally its own API keys. Its keys are held in the main vault, and no environment can read another's. Each opens in its own window with its own name, icon and visual indicators, and locks after inactivity with a prompt to unlock. | 2026-12-14 |
+| D-16 | Which renderer draws environment windows? | The Dioxus desktop renderer for now, as extra windows of the desktop app. They move to the gpui renderer in fc-dioxus (future-css-gpui) once it has text input, dialogs and chat; today it has only its theme and a divider. | 2026-12-14 |
 | D-18 | Which agents may start helpers? | Every agent, whatever its function, unless its own capabilities turn it off; SpawnAgent joins every function's ceiling. A helper never holds more than its parent, so this widens no authority; it spends budget, and starting one asks by default. Without helper models, an agent's helpers use its own model. | 2026-12-14 |
 
 ## Choices made while drafting
@@ -40,3 +42,10 @@ later decision can change.
 | Stored values come only from redacted tool output, through an opaque handle | AUTH-099 | Keeps the value out of model context (INV-004); a value a model saw is entered by the user instead |
 | Deleting an agent transfers its credentials to the user | AUTH-095 | Keys registered with outside services stay recoverable |
 | Gateway-to-gateway transport is SSH with a peer role | FED-002 | Keeps the SSH-based gateway protocol chosen 2026-10-16 |
+| Each environment is its own profile, gateway and broker | ENV-001 | The gateway and broker already isolate one profile; no process ever holds two environments' state |
+| Lock period 1 to 240 minutes, default 10; only user input counts | ENV-021 | Agent activity must not keep a sealed environment open while nobody is at it |
+| Locking pauses running work, resuming is offered on unlock | ENV-022 | The store key must leave memory, so work cannot continue; pausing keeps it recoverable |
+| Credentials are copied into an environment, never shared live | ENV-015 | A live share would link an environment's use to the main profile and to other environments |
+| Unlock needs the main vault unlocked plus a step-up | ENV-020 | Keys live in the main vault; a step-up keeps an unattended unlocked main window from opening environments |
+| Environments are local only; the web client never shows them | ENV-007 | The browser never handles vault passwords; remote hosting would put keys on another machine |
+| Project workspaces are not sealed | ENV-005 | Tools and builds need ordinary files; encrypted volumes are platform-specific and left for later |
