@@ -1500,33 +1500,54 @@ pub async fn upload_verified_file_to_ssh(
     Ok(())
 }
 
+/// The longest model folder name; filesystems allow 255 bytes.
+const MAX_MODEL_FOLDER: usize = 128;
+
 /// The folder a GGUF at `gguf_path` in Hub repository `repo_id` goes in
 /// under `models_dir`: `namespace--name`, plus `--dir--sub` for a GGUF in a
 /// subdirectory, since each directory may ship its own tokenizer. Every model
 /// keeps its own tokenizer beside it, and two namespaces' same-named repos
-/// never share one. The Hub forbids `--` and `..` inside either part of a
-/// repo id, and a directory containing `--` is refused, which keeps the
-/// mapping one-to-one.
+/// never share one (the Hub forbids `--` and `..` inside either part of a
+/// repo id). A directory path that would be ambiguous (a segment containing
+/// `--`), unsafe as a name, or too long becomes `namespace--name--` plus a
+/// hash of the repo and directory instead.
 pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
+    use sha2::Digest as _;
     let repo = repo_id.trim().trim_matches('/');
     if !crate::hub::valid_repo_id(repo) {
         return None;
     }
     let (namespace, name) = repo.split_once('/')?;
-    let dirs: Vec<&str> = match gguf_path.trim_matches('/').rsplit_once('/') {
-        Some((dir, _)) => dir.split('/').collect(),
-        None => Vec::new(),
-    };
-    if [namespace, name].iter().chain(&dirs).any(|part| {
-        part.is_empty() || part.contains("--") || part.contains("..") || part.starts_with('.')
-    }) {
+    if [namespace, name]
+        .iter()
+        .any(|part| part.contains("--") || part.contains("..") || part.starts_with('.'))
+    {
         return None;
     }
-    let folder = std::iter::once(namespace)
-        .chain(std::iter::once(name))
-        .chain(dirs)
-        .collect::<Vec<_>>()
-        .join("--");
+    let base = format!("{namespace}--{name}");
+    let dir = gguf_path
+        .trim_matches('/')
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty());
+    let readable = match dir {
+        None => base.clone(),
+        Some(dir) => format!("{base}--{}", dir.replace('/', "--")),
+    };
+    let unambiguous = dir.is_none_or(|dir| {
+        dir.split('/')
+            .all(|seg| !seg.is_empty() && !seg.contains("--"))
+    });
+    if unambiguous && readable.len() <= MAX_MODEL_FOLDER && valid_filename(&readable) {
+        return Some(readable);
+    }
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(format!("{repo}/{}", dir.unwrap_or("")))
+    );
+    // `base` is ASCII (checked by `valid_repo_id`), so any byte is a boundary.
+    let kept = base.len().min(MAX_MODEL_FOLDER - 18);
+    let folder = format!("{}--{}", &base[..kept], &digest[..16]);
     valid_filename(&folder).then_some(folder)
 }
 
@@ -1957,7 +1978,29 @@ mod tests {
             hub_model_folder("team/models", "v2/q/beta.gguf").as_deref(),
             Some("team--models--v2--q")
         );
-        assert_eq!(hub_model_folder("team/models", "a--b/c.gguf"), None);
+        // Dotted, ambiguous or long directories get a stable hashed name.
+        for dir in [".variants", "v1..v2", "a--b", &"d".repeat(200)] {
+            let path = format!("{dir}/m.gguf");
+            let folder = hub_model_folder("team/models", &path).expect(dir);
+            assert!(
+                folder.starts_with("team--models--") && folder.len() <= 128,
+                "{folder}"
+            );
+            assert!(valid_filename(&folder));
+            assert_eq!(
+                hub_model_folder("team/models", &path).as_deref(),
+                Some(folder.as_str())
+            );
+        }
+        assert_ne!(
+            hub_model_folder("team/models", &format!("{}x/m.gguf", "d".repeat(200))),
+            hub_model_folder("team/models", &format!("{}y/m.gguf", "d".repeat(200))),
+            "distinct long paths sharing a prefix stay apart"
+        );
+        assert_ne!(
+            hub_model_folder("team/models", "a--b/m.gguf"),
+            hub_model_folder("team/models", "a/b/m.gguf")
+        );
         for bad in [
             "ns/...",
             "ns/.hidden",
