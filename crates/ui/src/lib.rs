@@ -21,6 +21,7 @@ mod files;
 mod forms;
 mod fresh;
 mod gateway_link;
+mod graphs;
 mod health;
 mod imports;
 mod inbox;

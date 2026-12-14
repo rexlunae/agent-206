@@ -279,9 +279,16 @@ fn render(path: &str, page: Page, details: Details) -> String {
     dom.provide_root_context(Preloaded(page.snapshot.clone()));
     // Pages that ask the gateway, such as an agent's, get its agents and queue.
     let project = page.snapshot.projects.first().map(|project| project.id);
-    let answers = crate::state::Answers(Rc::new(crate::agents::tests::answers(
-        project.unwrap_or_default(),
-    )));
+    let agents = crate::agents::tests::answers(project.unwrap_or_default());
+    let thread = page
+        .snapshot
+        .threads
+        .first()
+        .map(|t| t.id)
+        .unwrap_or_default();
+    let answers = crate::state::Answers(Rc::new(move |command: &a206_core::Command| {
+        agents(command).or_else(|| crate::graphs::tests::answer(command, thread))
+    }));
     dom.provide_root_context(answers.clone());
     dom.provide_root_context(page);
     dom.rebuild_in_place();
@@ -290,7 +297,7 @@ fn render(path: &str, page: Page, details: Details) -> String {
     for _ in 0..4 {
         dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
-    let asks_gateway = ["/agents", "/work", "/schedules"]
+    let asks_gateway = ["/agents", "/work", "/schedules", "/graphs"]
         .iter()
         .any(|page| path.starts_with(page));
     if asks_gateway {
@@ -565,6 +572,7 @@ fn page_paths() -> Vec<String> {
         "/documents",
         "/memory",
         "/schedules",
+        "/graphs",
         "/settings/appearance",
         "/agents",
         "/agents/rae",

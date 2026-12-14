@@ -32,7 +32,7 @@ structure:
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 4 | 7 | 19 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
-| Decision graphs | 19 | 1 | 1 | 0 |
+| Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
 
@@ -370,7 +370,7 @@ inactivity and windows do not. The order to build the rest is step 13 below.
 | GRF-028 | Conforms | Refused at save (`GraphError::Nested`) and treated as unavailable at run time |
 | GRF-040 | Conforms | `put_graph_run` keeps 50 runs and the counts; a restart settles running ones as cancelled (store test `only_the_newest_runs_are_kept_and_a_restart_cancels_running_ones`); `graph_show` reports them |
 | GRF-050 | Conforms | `graph_save`/`graph_delete` declare side effects and ask by default; `graph_list`/`graph_show` read |
-| GRF-060 | Partial | `agent206 graph list\|show\|save\|enable\|disable\|delete`; the app has no Graphs page yet, and its Activity rows name the change |
+| GRF-060 | Conforms | The Graphs page (`crates/ui/src/graphs.rs`, place `graphs`) lists graphs by owner with state, revision and run counts, opens each one's steps, branches and runs, and disables, enables and deletes (UI test `graphs_show_by_owner_with_their_steps_and_runs`, readable in light and dark); `agent206 graph list\|show\|save\|enable\|disable\|delete` |
 | GRF-061 | Conforms | `ToolTrace` nests the steps, open while one waits, each with its own approval card from `thread.approvals` (UI test `a_graph_run_shows_its_steps_and_its_report`) |
 | GRF-070 | Missing | Triggers do not name graphs yet |
 
@@ -426,5 +426,5 @@ replacement works. Each step is one or more pull requests.
     confirm (APP-032), requests listed in the Inbox (APP-031), and reading
     Activity, files and agent definitions (APP-003).
 15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
-    tools, the runner and the CLI (done); then the app's Graphs page
-    (GRF-060) and triggers that run a graph (GRF-070).
+    tools, the runner, the CLI and the app's Graphs page (done); then
+    triggers that run a graph (GRF-070).
