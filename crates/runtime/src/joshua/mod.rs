@@ -7,8 +7,8 @@
 pub mod client;
 
 use a206_core::{
-    ErrorKind, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState,
-    JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
+    DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaModelInfo,
+    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
 };
 use client::JoshuaClient;
 use std::{
@@ -289,10 +289,13 @@ fn build_serve_args(
         args.push("--device".to_owned());
         args.push(device.to_owned());
     }
-    if let Some(n_ctx) = options.n_ctx.filter(|v| *v > 0) {
-        args.push("--n-ctx".to_owned());
-        args.push(n_ctx.to_string());
-    }
+    // Always explicit: Joshua's own default window cannot hold a run's prompt.
+    let n_ctx = options
+        .n_ctx
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_JOSHUA_N_CTX);
+    args.push("--n-ctx".to_owned());
+    args.push(n_ctx.to_string());
     if let Some(parser) = options
         .tool_call_parser
         .as_deref()
@@ -1174,6 +1177,23 @@ mod tests {
                 "10.0.0.5:9001",
             ]
         );
+    }
+
+    #[test]
+    fn build_serve_args_defaults_the_context_window_when_unset() {
+        // Joshua's own 4096-token default fails every run with "Prompt too long".
+        for n_ctx in [None, Some(0)] {
+            let args = build_serve_args(
+                "/srv/models",
+                8331,
+                &JoshuaServeOptions {
+                    n_ctx,
+                    ..Default::default()
+                },
+            );
+            let at = args.iter().position(|arg| arg == "--n-ctx").unwrap();
+            assert_eq!(args[at + 1], DEFAULT_JOSHUA_N_CTX.to_string());
+        }
     }
 
     #[test]
