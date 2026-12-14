@@ -1,0 +1,456 @@
+//! Sealed environments (ENV-010 – ENV-024): the main broker keeps each
+//! environment's record and key, and starts that environment's own broker
+//! with the key on a private pipe. The environment's broker serves its own
+//! vault on its own socket, and locks and exits when the pipe closes, so
+//! locking the main vault, or the main broker exiting, locks every
+//! environment.
+//!
+//! Messages on the pipe are the same bounded MessagePack frames as the
+//! socket's. The environment key crosses it once, in [`ToEnvironment::Open`].
+use super::*;
+use std::collections::HashMap;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{mpsc, oneshot};
+
+/// Where an environment's profile lives: named by its id alone (ENV-002).
+pub fn environment_root(main_root: &Path, id: uuid::Uuid) -> std::path::PathBuf {
+    main_root.join("environments").join(id.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+enum ToEnvironment {
+    /// The environment key; sent once, first.
+    Open { key: WireSecret },
+    /// Replace the environment gateway's pairing and return the new one.
+    Pair,
+}
+
+#[derive(Serialize, Deserialize)]
+enum FromEnvironment {
+    Paired { token: WireSecret },
+    Failed(BrokerError),
+}
+
+use serde::{Deserialize, Serialize};
+
+/// A started environment broker: the pipe to it and, when it is a child
+/// process, the process to reap.
+pub struct Launched {
+    pub to_child: Box<dyn AsyncWrite + Send + Unpin>,
+    pub from_child: Box<dyn AsyncRead + Send + Unpin>,
+    pub process: Option<tokio::process::Child>,
+}
+
+/// How the main broker starts an environment's broker.
+pub trait Launcher: Send + Sync + 'static {
+    fn launch(&self, root: &Path) -> std::io::Result<Launched>;
+}
+
+/// Runs this executable as `agent206 --data-dir <root> vault broker
+/// --environment`, with the pipe on its standard input and output.
+pub struct ProcessLauncher;
+
+impl Launcher for ProcessLauncher {
+    fn launch(&self, root: &Path) -> std::io::Result<Launched> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = root.join("vault");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(dir.join("broker.log"))?;
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .arg("--data-dir")
+            .arg(root)
+            .args(["vault", "broker", "--environment"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(log)
+            .spawn()?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(std::io::Error::other("the environment broker has no pipe"));
+        };
+        Ok(Launched {
+            to_child: Box::new(stdin),
+            from_child: Box::new(stdout),
+            process: Some(child),
+        })
+    }
+}
+
+/// Runs the environment's broker as a task of this process. For tests: it
+/// shares the process, so it is no isolation boundary.
+pub struct InProcessLauncher;
+
+impl Launcher for InProcessLauncher {
+    fn launch(&self, root: &Path) -> std::io::Result<Launched> {
+        let (to_child, child_in) = tokio::io::duplex(64 * 1024);
+        let (child_out, from_child) = tokio::io::duplex(64 * 1024);
+        let root = root.to_owned();
+        // Detached: it ends when its pipe closes, which the main broker owns.
+        tokio::spawn(async move {
+            if let Err(error) = serve_environment(&root, child_in, child_out).await {
+                let error: &(dyn std::error::Error + 'static) = &error;
+                tracing::warn!(error, "an in-process environment broker failed");
+            }
+        });
+        Ok(Launched {
+            to_child: Box::new(to_child),
+            from_child: Box::new(from_child),
+            process: None,
+        })
+    }
+}
+
+/// The environments this main broker has unlocked.
+pub(super) struct Environments {
+    launcher: Box<dyn Launcher>,
+    running: Mutex<HashMap<uuid::Uuid, Running>>,
+    serials: std::sync::atomic::AtomicU64,
+}
+
+struct Running {
+    serial: u64,
+    pair: mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>,
+}
+
+impl Environments {
+    pub(super) fn new(launcher: Box<dyn Launcher>) -> Self {
+        Self {
+            launcher,
+            running: Mutex::default(),
+            serials: Default::default(),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, HashMap<uuid::Uuid, Running>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn is_unlocked(&self, id: uuid::Uuid) -> bool {
+        self.running()
+            .get(&id)
+            .is_some_and(|running| !running.pair.is_closed())
+    }
+
+    /// Close one environment's pipe: its broker locks and exits (ENV-024).
+    pub(super) fn lock(&self, id: uuid::Uuid) {
+        self.running().remove(&id);
+    }
+
+    /// Close every environment's pipe (ENV-024).
+    pub(super) fn lock_all(&self) {
+        self.running().clear();
+    }
+
+    pub(super) fn any(&self) -> bool {
+        !self.running().is_empty()
+    }
+}
+
+/// What the connection does, off the blocking handler, to unlock one.
+pub(super) struct Unlock {
+    pub(super) id: uuid::Uuid,
+    pub(super) root: std::path::PathBuf,
+    /// Taken under the vault lock; `None` when the environment is already
+    /// running and only needs a new pairing.
+    pub(super) key: Option<Secret>,
+}
+
+/// Unlock `job.id`: start its broker with the key, or ask the running one
+/// for a new pairing (ENV-012, ENV-020).
+pub(super) async fn unlock(shared: &Arc<Shared>, job: Unlock) -> Result<Reply, BrokerError> {
+    let environments = &shared.environments;
+    let pair = match job.key {
+        None => environments
+            .running()
+            .get(&job.id)
+            .map(|running| running.pair.clone()),
+        Some(key) => Some(start(shared, job.id, &job.root, key).await?),
+    };
+    let pair = pair.ok_or(BrokerError::Environment(EnvironmentFailure::Start))?;
+    let (answer, answered) = oneshot::channel();
+    pair.send(answer)
+        .await
+        .map_err(|_| BrokerError::Environment(EnvironmentFailure::Start))?;
+    let token = answered
+        .await
+        .map_err(|_| BrokerError::Environment(EnvironmentFailure::Start))??;
+    Ok(Reply::EnvironmentPairing { token })
+}
+
+/// Start the environment's broker and open its vault; the task that owns
+/// its pipe answers pairing requests until the pipe is dropped.
+async fn start(
+    shared: &Arc<Shared>,
+    id: uuid::Uuid,
+    root: &Path,
+    key: Secret,
+) -> Result<mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>, BrokerError> {
+    let start_failed = |error: std::io::Error| {
+        let error: &(dyn std::error::Error + 'static) = &error;
+        tracing::warn!(error, "could not start an environment broker");
+        BrokerError::Environment(EnvironmentFailure::Start)
+    };
+    let mut launched = shared
+        .environments
+        .launcher
+        .launch(root)
+        .map_err(start_failed)?;
+    let open = key.expose(|key| {
+        a206_protocol::encode(&ToEnvironment::Open {
+            key: WireSecret::new(key.to_owned()),
+        })
+    });
+    drop(key);
+    let open = open.map_err(std::io::Error::other).map_err(start_failed)?;
+    launched
+        .to_child
+        .write_all(&open)
+        .await
+        .map_err(start_failed)?;
+    let mut from_child = Frames::new(launched.from_child);
+    match tokio::time::timeout(Duration::from_secs(30), from_child.next()).await {
+        Ok(Ok(Some(FromEnvironment::Paired { token }))) => {
+            let (pair, requests) = mpsc::channel(4);
+            let serial = shared
+                .environments
+                .serials
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A pairing asked for now is answered with the one the
+            // environment minted as it opened.
+            let first = Some(token);
+            // Owns the pipe; detached, it ends when the pipe is dropped
+            // (lock) or the environment's broker exits.
+            tokio::spawn(own_pipe(
+                Arc::downgrade(shared),
+                id,
+                serial,
+                launched.to_child,
+                from_child,
+                launched.process,
+                requests,
+                first,
+            ));
+            shared.environments.running().insert(
+                id,
+                Running {
+                    serial,
+                    pair: pair.clone(),
+                },
+            );
+            Ok(pair)
+        }
+        Ok(Ok(Some(FromEnvironment::Failed(error)))) => Err(error),
+        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            if let Some(mut process) = launched.process {
+                // It failed to answer; it holds no key we gave it beyond
+                // its own memory, which ends with it.
+                process.start_kill().ignore();
+            }
+            Err(BrokerError::Environment(EnvironmentFailure::Start))
+        }
+    }
+}
+
+use a206_core::Ignore;
+
+#[allow(clippy::too_many_arguments)]
+async fn own_pipe(
+    shared: std::sync::Weak<Shared>,
+    id: uuid::Uuid,
+    serial: u64,
+    mut to_child: Box<dyn AsyncWrite + Send + Unpin>,
+    mut from_child: Frames<FromEnvironment>,
+    process: Option<tokio::process::Child>,
+    mut requests: mpsc::Receiver<oneshot::Sender<Result<WireSecret, BrokerError>>>,
+    mut first: Option<WireSecret>,
+) {
+    loop {
+        let answer = tokio::select! {
+            request = requests.recv() => match request {
+                Some(answer) => answer,
+                None => break,
+            },
+            // The environment's broker exited or wrote out of turn.
+            _ = from_child.next() => break,
+        };
+        if let Some(token) = first.take() {
+            answer.send(Ok(token)).ignore();
+            continue;
+        }
+        let pair = match a206_protocol::encode(&ToEnvironment::Pair) {
+            Ok(frame) => frame,
+            Err(_) => break,
+        };
+        if to_child.write_all(&pair).await.is_err() {
+            break;
+        }
+        match from_child.next().await {
+            Ok(Some(FromEnvironment::Paired { token })) => answer.send(Ok(token)).ignore(),
+            Ok(Some(FromEnvironment::Failed(error))) => answer.send(Err(error)).ignore(),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    // Closing the pipe locks the environment.
+    drop(to_child);
+    drop(from_child);
+    if let Some(shared) = shared.upgrade() {
+        let mut running = shared.environments.running();
+        if running.get(&id).is_some_and(|r| r.serial == serial) {
+            running.remove(&id);
+        }
+    }
+    if let Some(mut process) = process {
+        // Give it time to lock and exit; a broker that hangs is ended.
+        if tokio::time::timeout(Duration::from_secs(10), process.wait())
+            .await
+            .is_err()
+        {
+            process.start_kill().ignore();
+            process.wait().await.ignore();
+        }
+    }
+}
+
+/// Bounded MessagePack frames read from a pipe.
+struct Frames<T> {
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    decoder: Decoder,
+    queue: VecDeque<T>,
+    bytes: Vec<u8>,
+}
+
+impl<T: serde::de::DeserializeOwned> Frames<T> {
+    fn new(reader: Box<dyn AsyncRead + Send + Unpin>) -> Self {
+        Self {
+            reader,
+            decoder: Decoder::default(),
+            queue: VecDeque::new(),
+            bytes: vec![0; 8192],
+        }
+    }
+
+    /// The next frame; `None` at the end of the pipe. Cancel-safe: a frame
+    /// read in part stays in the decoder.
+    async fn next(&mut self) -> std::io::Result<Option<T>> {
+        loop {
+            if let Some(frame) = self.queue.pop_front() {
+                return Ok(Some(frame));
+            }
+            let count = self.reader.read(&mut self.bytes).await?;
+            if count == 0 {
+                self.decoder.finish().map_err(std::io::Error::other)?;
+                return Ok(None);
+            }
+            let frames: Vec<T> = self
+                .decoder
+                .feed(self.bytes.get(..count).unwrap_or_default())
+                .map_err(std::io::Error::other)?;
+            self.queue.extend(frames);
+        }
+    }
+}
+
+async fn tell(
+    to_parent: &mut (impl AsyncWrite + Unpin),
+    message: &FromEnvironment,
+) -> std::io::Result<()> {
+    let frame = a206_protocol::encode(message).map_err(std::io::Error::other)?;
+    to_parent.write_all(&frame).await?;
+    to_parent.flush().await
+}
+
+/// Serve an environment's own broker (ENV-001, ENV-012): wait for its key
+/// on `from_parent`, open (or create) its vault and store key, answer with
+/// its gateway's pairing, then serve its socket until `from_parent` closes,
+/// which locks the vault and ends it.
+pub async fn serve_environment(
+    root: &Path,
+    from_parent: impl AsyncRead + Send + Unpin + 'static,
+    mut to_parent: impl AsyncWrite + Send + Unpin + 'static,
+) -> std::io::Result<()> {
+    let mut parent = Frames::<ToEnvironment>::new(Box::new(from_parent));
+    let Some(ToEnvironment::Open { key }) = parent.next().await? else {
+        return Err(std::io::Error::other(
+            "the main broker did not send the environment's key first",
+        ));
+    };
+    let (lock, listener, shared) = match super::bind(root, true) {
+        Ok(bound) => bound,
+        Err(error) => {
+            tell(
+                &mut to_parent,
+                &FromEnvironment::Failed(BrokerError::Environment(EnvironmentFailure::Start)),
+            )
+            .await
+            .ignore();
+            return Err(error);
+        }
+    };
+    let opened = {
+        let mut vault = shared.vault();
+        let key = Secret::new(key.expose().to_owned());
+        vault
+            .unlock(&key)
+            .and_then(|()| vault.store_key().map(drop))
+            .map(|()| mint_pairing(&shared, vault.generation()))
+    };
+    drop(key);
+    let token = match opened {
+        Ok(token) => token,
+        Err(error) => {
+            shared.vault().lock();
+            {
+                let error: &(dyn std::error::Error + 'static) = &error;
+                tracing::warn!(error, "could not open the environment's vault");
+            }
+            tell(
+                &mut to_parent,
+                &FromEnvironment::Failed(BrokerError::Environment(EnvironmentFailure::Open)),
+            )
+            .await
+            .ignore();
+            return Ok(());
+        }
+    };
+    tell(&mut to_parent, &FromEnvironment::Paired { token }).await?;
+    let (pairs, mut pair_requests) = mpsc::channel::<()>(4);
+    // Reads the pipe; detached, it ends with the pipe. Its end stops the
+    // broker: the main broker locked this environment or went away.
+    let watcher = shared.clone();
+    tokio::spawn(async move {
+        while let Ok(Some(ToEnvironment::Pair)) = parent.next().await {
+            if pairs.send(()).await.is_err() {
+                break;
+            }
+        }
+        watcher.vault().lock();
+        watcher.stop.cancel();
+    });
+    let paired = shared.clone();
+    let answering = tokio::spawn(async move {
+        while pair_requests.recv().await.is_some() {
+            let message = {
+                let vault = paired.vault();
+                if vault.is_locked() {
+                    FromEnvironment::Failed(BrokerError::Locked)
+                } else {
+                    FromEnvironment::Paired {
+                        token: mint_pairing(&paired, vault.generation()),
+                    }
+                }
+            };
+            if tell(&mut to_parent, &message).await.is_err() {
+                break;
+            }
+        }
+    });
+    let served = super::accept(&shared, listener, root, lock).await;
+    shared.vault().lock();
+    answering.abort();
+    served
+}

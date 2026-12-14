@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 mod auth;
 mod credential;
+mod environments;
 mod import;
 mod leases;
 mod owned;
@@ -12,8 +13,13 @@ mod policy;
 mod ssh;
 mod totp;
 
+pub use a206_vault_types::{
+    DEFAULT_LOCK_MINUTES, DraftDefect, EnvironmentDraft, EnvironmentRecord, EnvironmentState,
+    MAX_ENVIRONMENT_NAME, MAX_ENVIRONMENTS, MAX_LOCK_MINUTES, MIN_LOCK_MINUTES, same_name,
+};
 pub use auth::{AuthThrottle, Lockout, StepUpWindow};
 pub use credential::CredentialValue;
+pub use environments::EnvironmentError;
 pub use import::{ImportCheck, ImportIdentity, MAX_IMPORT_BYTES, ReviewedImportError};
 pub use policy::{
     AccessContext, AccessPolicy, AgentCredential, AgentEntry, AgentLevel, AgentList, Alphabet,
@@ -68,6 +74,8 @@ pub enum Error {
     Lease(#[from] LeaseRefusal),
     #[error("SSH key: {0}")]
     SshKey(#[from] SshKeyError),
+    #[error("environment: {0}")]
+    Environment(#[from] EnvironmentError),
     #[error("credential value does not match its kind")]
     KindMismatch,
     #[error("the agent already owns the most credentials an agent may own")]

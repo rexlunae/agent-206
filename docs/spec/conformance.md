@@ -30,7 +30,7 @@ structure:
 | Gateways, clients | 11 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 0 | 0 | 30 | 0 |
+| Environments | 4 | 7 | 19 | 0 |
 
 ## Restructuring
 
@@ -307,15 +307,25 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Nothing implements environments yet. The order to build them is step 13 below.
+Environment records, keys and brokers exist; sealed gateways, locking on
+inactivity and windows do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
 | ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
-| ENV-010 – ENV-016 | Missing | No environment records, keys or broker requests |
-| ENV-020 – ENV-026 | Missing | No environment unlock, inactivity lock or lock cascade |
+| ENV-010, ENV-011, ENV-012 | Conforms | `Vault::create_environment` keeps records and 256-bit keys under reserved `__a206_` keys (`a206-vault` environments tests); the main broker writes the key only to the environment's own broker on its stdin pipe (`server/environments.rs`; `crates/broker/tests/environments.rs`, `crates/app/tests/vault.rs` with real processes) |
+| ENV-013 | Partial | The store key is made in the environment's vault on first open; no gateway receives it yet |
+| ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
+| ENV-015 | Partial | The environment broker serves its own vault, but its user connections cannot step up yet, so its credentials cannot be added; copying from the main vault is missing |
+| ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
+| ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
+| ENV-021 – ENV-023 | Missing | No inactivity lock or pausing on lock |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it; lock one or all from the CLI; no window controls yet |
+| ENV-025 | Missing | No sleep or screen-lock hook |
+| ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
 | ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
-| ENV-040, ENV-041 | Missing | No `agent206 environments` command or broker requests |
+| ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
+| ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`) and the CLI names the recovery |
 
 ## Path to conformance
 

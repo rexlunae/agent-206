@@ -20,6 +20,10 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 mod credentials;
+mod environments;
+pub use environments::{
+    InProcessLauncher, Launched, Launcher, ProcessLauncher, environment_root, serve_environment,
+};
 mod import;
 mod irc;
 mod socket;
@@ -29,6 +33,11 @@ const MAX_DESTINATIONS: usize = 16;
 
 struct Shared {
     root: std::path::PathBuf,
+    /// This broker serves an environment's vault, opened with its key by
+    /// the main broker; user unlock, step-up and environment requests are
+    /// refused (ENV-012).
+    sealed: bool,
+    environments: environments::Environments,
     identity: a206_vault_channel::Identity,
     vault: Mutex<Vault>,
     throttle: AuthThrottle<()>,
@@ -179,6 +188,8 @@ enum Outcome {
     Reply(Reply),
     Send(Box<Outbound>),
     Socket(Box<SocketOut>),
+    /// Start or re-pair an environment's broker, which awaits its pipe.
+    Environment(Box<environments::Unlock>),
 }
 
 type Handled = Result<Outcome, BrokerError>;
@@ -290,6 +301,13 @@ fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
     Ok(())
 }
 
+fn environments_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::ENVIRONMENTS_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
 fn owner_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::OWNER_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
@@ -332,6 +350,12 @@ fn vault_error(error: VaultError) -> BrokerError {
         VaultError::Exists => BrokerError::VaultExists,
         VaultError::ImportSource(_) => BrokerError::Invalid(I::ImportSource),
         VaultError::SshKey(error) => BrokerError::SshKey(error),
+        VaultError::Environment(error) => BrokerError::Environment(match error {
+            a206_vault::EnvironmentError::Draft(defect) => EnvironmentFailure::Draft(defect),
+            a206_vault::EnvironmentError::NameTaken => EnvironmentFailure::NameTaken,
+            a206_vault::EnvironmentError::TooMany => EnvironmentFailure::TooMany,
+            a206_vault::EnvironmentError::NotFound => EnvironmentFailure::NotFound,
+        }),
     }
 }
 
@@ -425,6 +449,31 @@ fn check_name(name: &str) -> Result<(), BrokerError> {
     Ok(())
 }
 
+/// Replace the gateway pairing with a new one for vault `generation`; the
+/// caller holds the vault lock and has checked the vault is unlocked.
+fn mint_pairing(shared: &Shared, generation: u64) -> WireSecret {
+    // Two v4 UUIDs: 244 bits from the OS CSPRNG.
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let reply = WireSecret::new(token.clone());
+    let mut pairing = shared.pairing();
+    if pairing.is_some() {
+        shared.revoke();
+    }
+    *pairing = Some(Pairing {
+        serial: shared
+            .serials
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        token: Zeroizing::new(token),
+        generation,
+        holder: None,
+    });
+    reply
+}
+
 fn require_step_up(session: &Session, generation: u64, now: Instant) -> Result<(), BrokerError> {
     if session.step_up.is_active(now, generation) {
         Ok(())
@@ -496,6 +545,10 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             shared.identity.public.clone(),
         )));
     }
+    if role == Role::Relay && shared.sealed {
+        // The web panel never reaches an environment (ENV-007).
+        return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
+    }
     if role == Role::Relay {
         return match request {
             Request::OpenChannel { first } => open_channel(shared, session, &first, false),
@@ -537,7 +590,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 let reply = crate::channel::reply(outcome.map(|outcome| match outcome {
                     Outcome::Reply(reply) => reply,
                     // The typed setup surface cannot send or open provider sockets.
-                    Outcome::Send(_) | Outcome::Socket(_) => Reply::Error(BrokerError::Forbidden),
+                    Outcome::Send(_) | Outcome::Socket(_) | Outcome::Environment(_) => {
+                        Reply::Error(BrokerError::Forbidden)
+                    }
                 }));
                 let bytes = channel
                     .seal(&reply)
@@ -605,10 +660,122 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         }
         _ => {}
     }
+    if shared.sealed {
+        match request {
+            // Opened only with its key, by the main broker (ENV-012); the
+            // user steps up and pairs through the main broker.
+            Request::Unlock { .. }
+            | Request::ImportVault { .. }
+            | Request::ReviewVaultImport { .. }
+            | Request::ApplyVaultImport { .. }
+            | Request::StepUp { .. }
+            | Request::BeginTotp { .. }
+            | Request::ConfirmTotp { .. }
+            | Request::RemoveTotp { .. }
+            | Request::PairGateway
+            | Request::Environments
+            | Request::CreateEnvironment { .. }
+            | Request::UpdateEnvironment { .. }
+            | Request::DeleteEnvironment { .. }
+            | Request::UnlockEnvironment { .. }
+            | Request::LockEnvironment { .. }
+            | Request::LockEnvironments => {
+                return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
+            }
+            // A locked environment cannot be unlocked here: it ends.
+            Request::Lock => {
+                shared.vault().lock();
+                shared.stop.cancel();
+                return ok();
+            }
+            _ => {}
+        }
+    }
     // Step-ups are bound to the vault generation, so any lock voids them.
     let require_step_up =
         |session: &Session, generation: u64| require_step_up(session, generation, now);
     match request {
+        Request::Environments => {
+            environments_version(session)?;
+            let vault = shared.vault();
+            let records = vault.environments().map_err(vault_error)?;
+            drop(vault);
+            Ok(Outcome::Reply(Reply::Environments(
+                records
+                    .into_iter()
+                    .map(|record| a206_vault::EnvironmentState {
+                        unlocked: shared.environments.is_unlocked(record.id),
+                        record,
+                    })
+                    .collect(),
+            )))
+        }
+        Request::CreateEnvironment { draft } => {
+            environments_version(session)?;
+            let mut vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            let record = vault
+                .create_environment(draft, unix_now())
+                .map_err(vault_error)?;
+            Ok(Outcome::Reply(Reply::Environment(record)))
+        }
+        Request::UpdateEnvironment { id, draft } => {
+            environments_version(session)?;
+            let record = shared
+                .vault()
+                .update_environment(id, draft)
+                .map_err(vault_error)?;
+            Ok(Outcome::Reply(Reply::Environment(record)))
+        }
+        Request::DeleteEnvironment { id } => {
+            environments_version(session)?;
+            let mut vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            vault.environment(id).map_err(vault_error)?;
+            shared.environments.lock(id);
+            // The keys go first: what is left of the directory can never be
+            // opened again (ENV-016).
+            vault.remove_environment(id).map_err(vault_error)?;
+            drop(vault);
+            match std::fs::remove_dir_all(environments::environment_root(&shared.root, id)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    let error: &(dyn std::error::Error + 'static) = &error;
+                    tracing::warn!(error, "could not remove a deleted environment's directory");
+                    Err(BrokerError::Environment(EnvironmentFailure::Remove))
+                }
+                _ => ok(),
+            }
+        }
+        Request::UnlockEnvironment { id } => {
+            environments_version(session)?;
+            let vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            vault.environment(id).map_err(vault_error)?;
+            let key = if shared.environments.is_unlocked(id) {
+                None
+            } else {
+                Some(
+                    vault
+                        .with_environment_key(id, |key| Secret::new(key.expose(str::to_owned)))
+                        .map_err(vault_error)?,
+                )
+            };
+            Ok(Outcome::Environment(Box::new(environments::Unlock {
+                id,
+                root: environments::environment_root(&shared.root, id),
+                key,
+            })))
+        }
+        Request::LockEnvironment { id } => {
+            environments_version(session)?;
+            shared.environments.lock(id);
+            ok()
+        }
+        Request::LockEnvironments => {
+            environments_version(session)?;
+            shared.environments.lock_all();
+            ok()
+        }
         Request::CredentialPage {
             version,
             after,
@@ -1337,28 +1504,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             if vault.is_locked() {
                 return Err(BrokerError::Locked);
             }
-            // Two v4 UUIDs: 244 bits from the OS CSPRNG.
-            let token = format!(
-                "{}{}",
-                uuid::Uuid::new_v4().simple(),
-                uuid::Uuid::new_v4().simple()
-            );
-            let reply = Reply::GatewayPairing {
-                token: WireSecret::new(token.clone()),
-            };
-            let mut pairing = shared.pairing();
-            if pairing.is_some() {
-                shared.revoke();
-            }
-            *pairing = Some(Pairing {
-                serial: shared
-                    .serials
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                token: Zeroizing::new(token),
-                generation,
-                holder: None,
-            });
-            Ok(Outcome::Reply(reply))
+            Ok(Outcome::Reply(Reply::GatewayPairing {
+                token: mint_pairing(shared, generation),
+            }))
         }
         Request::GatewayAuth { token } => {
             let vault = shared.vault();
@@ -2160,9 +2308,13 @@ async fn session(
         .map_err(std::io::Error::other)?;
         session = returned;
         *anchor = anchor.or(session.anchor);
-        // Any lock or unlock during this request cancels older sends.
+        // Any lock or unlock during this request cancels older sends, and a
+        // locked main vault locks every environment (ENV-024).
         {
             let vault = shared.vault();
+            if vault.is_locked() && shared.environments.any() {
+                shared.environments.lock_all();
+            }
             let _pairing = shared.pairing();
             shared.in_flight(shared.epoch(vault.generation()));
         }
@@ -2175,6 +2327,9 @@ async fn session(
                 return Ok(());
             }
             Ok(Outcome::Send(out)) => send(shared, *out).await.unwrap_or_else(Reply::Error),
+            Ok(Outcome::Environment(job)) => environments::unlock(shared, *job)
+                .await
+                .unwrap_or_else(Reply::Error),
             Ok(Outcome::Socket(out)) => {
                 // The session is the rest of this connection.
                 socket::tunnel(shared, *out, request.id, &mut writer, &mut inbox).await?;
@@ -2193,8 +2348,34 @@ async fn session(
 }
 
 /// Serve the broker for one profile until a user Shutdown. Holds an exclusive
-/// lock so a profile has at most one broker.
+/// lock so a profile has at most one broker. Environments are started as
+/// child processes of this executable ([`ProcessLauncher`]).
 pub async fn serve(root: &Path) -> std::io::Result<()> {
+    serve_with(root, Box::new(ProcessLauncher)).await
+}
+
+/// [`serve`], starting environments' brokers with `launcher`.
+pub async fn serve_with(root: &Path, launcher: Box<dyn Launcher>) -> std::io::Result<()> {
+    let (lock, listener, shared) = bind_with(root, false, launcher)?;
+    let served = accept(&shared, listener, root, lock).await;
+    shared.vault().lock();
+    shared.environments.lock_all();
+    served
+}
+
+fn bind(
+    root: &Path,
+    sealed: bool,
+) -> std::io::Result<(std::fs::File, tokio::net::UnixListener, Arc<Shared>)> {
+    bind_with(root, sealed, Box::new(ProcessLauncher))
+}
+
+/// Take the profile's broker lock and bind its socket.
+fn bind_with(
+    root: &Path,
+    sealed: bool,
+    launcher: Box<dyn Launcher>,
+) -> std::io::Result<(std::fs::File, tokio::net::UnixListener, Arc<Shared>)> {
     use std::os::unix::fs::PermissionsExt;
     let path = crate::socket_path(root);
     validate_socket_path(&path)?;
@@ -2215,6 +2396,8 @@ pub async fn serve(root: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let shared = Arc::new(Shared {
         root: root.to_owned(),
+        sealed,
+        environments: environments::Environments::new(launcher),
         identity: a206_vault_channel::Identity::generate().map_err(std::io::Error::other)?,
         vault: Mutex::new(Vault::locked(crate::vault_path(root))),
         throttle: AuthThrottle::default(),
@@ -2235,6 +2418,17 @@ pub async fn serve(root: &Path) -> std::io::Result<()> {
         revocations: std::sync::atomic::AtomicU64::new(0),
         withdrawn: Mutex::default(),
     });
+    Ok((lock, listener, shared))
+}
+
+/// Accept connections until the broker stops, then clean up its socket.
+async fn accept(
+    shared: &Arc<Shared>,
+    listener: tokio::net::UnixListener,
+    root: &Path,
+    lock: std::fs::File,
+) -> std::io::Result<()> {
+    let path = crate::socket_path(root);
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {

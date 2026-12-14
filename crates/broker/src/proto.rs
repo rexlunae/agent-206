@@ -40,12 +40,13 @@ use zeroize::Zeroizing;
 /// [`Request::StoredBy`]; 36 refuses a second open lease of one credential to
 /// one agent for one ticket with [`a206_vault::LeaseRefusal::AlreadyLent`];
 /// 37 shows and replaces agent access lists through the encrypted panel
-/// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]).
+/// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]); 38 adds sealed
+/// environments ([`Request::Environments`] and the requests after it).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 37;
+pub const BROKER_VERSION: u16 = 38;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -119,6 +120,9 @@ pub const STORED_BY_VERSION: u16 = 35;
 /// [`a206_vault::LeaseRefusal::AlreadyLent`] (AGT-093); older clients get
 /// [`BrokerError::AlreadyExists`] for it.
 pub const ALREADY_LENT_VERSION: u16 = 36;
+/// First version with sealed environments (ENV-010 – ENV-016, ENV-041):
+/// [`Request::Environments`] and the requests after it.
+pub const ENVIRONMENTS_VERSION: u16 = 38;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -767,6 +771,44 @@ pub enum Request {
     /// destination, and a signature of an authentication request. Answered
     /// with `SshAgent`; the private key never leaves the broker.
     SshAgent(SshAgentCall),
+    /// User role, version 38: every environment the main vault holds, with
+    /// whether its broker is running unlocked (ENV-035). Answered
+    /// `Environments`.
+    Environments,
+    /// User role, version 38, after step-up: record a new environment and
+    /// make its keys (ENV-010, ENV-011). Answered `Environment`.
+    CreateEnvironment {
+        draft: a206_vault::EnvironmentDraft,
+    },
+    /// User role, version 38: change an environment's name, look or lock
+    /// period (ENV-032). Answered `Environment`.
+    UpdateEnvironment {
+        id: uuid::Uuid,
+        draft: a206_vault::EnvironmentDraft,
+    },
+    /// User role, version 38, after step-up: lock the environment, forget
+    /// its record and keys, then remove its directory (ENV-016). Answered
+    /// `Ok`.
+    DeleteEnvironment {
+        id: uuid::Uuid,
+    },
+    /// User role, version 38, after step-up: start the environment's own
+    /// broker, hand it the environment key over a private pipe (ENV-012,
+    /// ENV-020), and return a pairing for the environment's gateway, which
+    /// the client hands to that gateway. Asked again while the environment
+    /// is unlocked, it returns a fresh pairing. Answered
+    /// `EnvironmentPairing`.
+    UnlockEnvironment {
+        id: uuid::Uuid,
+    },
+    /// User role, version 38: lock one environment (ENV-024). Answered `Ok`,
+    /// also when it was already locked.
+    LockEnvironment {
+        id: uuid::Uuid,
+    },
+    /// User role, version 38: lock every environment (ENV-024). Answered
+    /// `Ok`.
+    LockEnvironments,
 }
 
 // Native authentication codes retain their existing string wire representation.
@@ -789,6 +831,13 @@ impl std::fmt::Debug for Request {
             Self::ImportVault { .. } => "ImportVault",
             Self::Unlock { .. } => "Unlock",
             Self::Lock => "Lock",
+            Self::Environments => "Environments",
+            Self::CreateEnvironment { .. } => "CreateEnvironment",
+            Self::UpdateEnvironment { .. } => "UpdateEnvironment",
+            Self::DeleteEnvironment { .. } => "DeleteEnvironment",
+            Self::UnlockEnvironment { .. } => "UnlockEnvironment",
+            Self::LockEnvironment { .. } => "LockEnvironment",
+            Self::LockEnvironments => "LockEnvironments",
             Self::Shutdown => "Shutdown",
             Self::StepUp { .. } => "StepUp",
             Self::BeginTotp { .. } => "BeginTotp",
@@ -855,6 +904,8 @@ pub struct BrokerStatus {
 /// is flattened to a string before it reaches the client or tracing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum BrokerError {
+    #[error("environment: {0}")]
+    Environment(#[source] EnvironmentFailure),
     #[error("vault import failed")]
     ImportFailure(#[source] a206_core::ErrorReport),
     #[error("vault import review is unavailable; preview the source again")]
@@ -1011,6 +1062,27 @@ pub enum VaultFailure {
     Storage,
 }
 
+/// Why an environment request failed, since version 38.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum EnvironmentFailure {
+    #[error(transparent)]
+    Draft(a206_vault::DraftDefect),
+    #[error("another environment already has that name")]
+    NameTaken,
+    #[error("the vault already holds the most environments it may")]
+    TooMany,
+    #[error("no such environment")]
+    NotFound,
+    #[error("the environment's vault broker did not start; see its broker.log")]
+    Start,
+    #[error("the environment's vault could not be opened with its key")]
+    Open,
+    #[error("this request is not available inside an environment")]
+    Sealed,
+    #[error("the environment's directory could not be removed")]
+    Remove,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum UpstreamFailure {
     #[error("the provider did not respond in time")]
@@ -1100,6 +1172,14 @@ pub enum Reply {
     /// SSH key's public key, never a secret.
     OwnedChanged {
         public_key: Option<String>,
+    },
+    /// Every environment, since version 38.
+    Environments(Vec<a206_vault::EnvironmentState>),
+    /// One environment's record, since version 38.
+    Environment(a206_vault::EnvironmentRecord),
+    /// The pairing for an unlocked environment's gateway, since version 38.
+    EnvironmentPairing {
+        token: WireSecret,
     },
     Provider {
         status: u16,

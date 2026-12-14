@@ -1,0 +1,356 @@
+#![cfg(unix)]
+//! Sealed environments through the real main broker, with each
+//! environment's broker started in process on its private pipe.
+use a206_broker::*;
+use a206_vault::EnvironmentDraft;
+use std::{path::Path, time::Duration};
+
+fn random() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+async fn ready(root: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if Client::connect(root, Role::User).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("broker did not become ready");
+}
+
+async fn start() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let serving = root.clone();
+    tokio::spawn(async move {
+        serve_with(&serving, Box::new(InProcessLauncher))
+            .await
+            .unwrap()
+    });
+    ready(&root).await;
+    (dir, root)
+}
+
+/// A user connection on a new, unlocked main vault, stepped up.
+async fn unlocked(root: &Path) -> (Client, String) {
+    let password = random();
+    let mut user = Client::connect(root, Role::User).await.unwrap();
+    user.call(Request::Unlock {
+        password: WireSecret::new(password.clone()),
+        totp: None,
+        create: true,
+    })
+    .await
+    .unwrap();
+    (user, password)
+}
+
+fn denied(result: Result<Reply, ClientError>) -> BrokerError {
+    match result {
+        Err(ClientError::Broker(error)) => error,
+        other => panic!("expected a broker error, got {other:?}"),
+    }
+}
+
+/// The replies to `bodies` from a user connection greeting at `version`.
+async fn user_at(root: &Path, version: u16, bodies: Vec<Request>) -> Vec<Reply> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(socket_path(root))
+        .await
+        .unwrap();
+    let mut decoder = a206_protocol::Decoder::default();
+    let mut bytes = vec![0; 8192];
+    let mut replies = vec![];
+    let hello = Request::Hello {
+        role: Role::User,
+        version,
+    };
+    for body in std::iter::once(hello).chain(bodies) {
+        let frame = a206_protocol::encode(&a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        })
+        .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        let reply = loop {
+            let count = stream.read(&mut bytes).await.unwrap();
+            assert_ne!(count, 0);
+            let decoded: Vec<a206_protocol::Response<Reply>> =
+                decoder.feed(&bytes[..count]).unwrap();
+            if let Some(reply) = decoded.into_iter().next() {
+                break reply.body;
+            }
+        };
+        replies.push(reply);
+    }
+    replies.remove(0);
+    replies
+}
+
+fn draft(name: &str) -> EnvironmentDraft {
+    EnvironmentDraft::new(name, "lock", "violet")
+}
+
+async fn create(user: &mut Client, name: &str) -> a206_vault::EnvironmentRecord {
+    match user
+        .call(Request::CreateEnvironment { draft: draft(name) })
+        .await
+        .unwrap()
+    {
+        Reply::Environment(record) => record,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+async fn list(user: &mut Client) -> Vec<a206_vault::EnvironmentState> {
+    match user.call(Request::Environments).await.unwrap() {
+        Reply::Environments(list) => list,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+async fn unlock_environment(user: &mut Client, id: uuid::Uuid) -> WireSecret {
+    match user.call(Request::UnlockEnvironment { id }).await.unwrap() {
+        Reply::EnvironmentPairing { token } => token,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Wait until the environment's broker has ended (its socket is gone or
+/// refuses), as it must once its pipe closes.
+async fn ended(root: &Path) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match Client::connect(root, Role::User).await {
+                Err(_) => break,
+                Ok(mut client) => {
+                    if client.call(Request::Status).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the environment's broker kept serving after it was locked");
+}
+
+/// ENV-010, ENV-011, ENV-012, ENV-013, ENV-020: environments are created
+/// and unlocked only after step-up; the unlock starts the environment's own
+/// broker, opened with its key, whose pairing lets only its gateway in.
+#[tokio::test(flavor = "multi_thread")]
+async fn unlocking_starts_a_sealed_broker_for_that_environment() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    // A fresh connection has no step-up.
+    let mut plain = Client::connect(&root, Role::User).await.unwrap();
+    assert_eq!(
+        denied(
+            plain
+                .call(Request::CreateEnvironment { draft: draft("A") })
+                .await
+        ),
+        BrokerError::StepUpRequired
+    );
+    let a = create(&mut user, "Alpha").await;
+    let b = create(&mut user, "Beta").await;
+    assert_eq!(
+        denied(plain.call(Request::UnlockEnvironment { id: a.id }).await),
+        BrokerError::StepUpRequired
+    );
+    let names: Vec<_> = list(&mut plain)
+        .await
+        .into_iter()
+        .map(|e| (e.record.draft.name, e.unlocked))
+        .collect();
+    assert_eq!(names, [("Alpha".into(), false), ("Beta".into(), false)]);
+
+    let token = unlock_environment(&mut user, a.id).await;
+    let a_root = environment_root(&root, a.id);
+    let states = list(&mut user).await;
+    assert!(states.iter().any(|e| e.record.id == a.id && e.unlocked));
+    assert!(states.iter().any(|e| e.record.id == b.id && !e.unlocked));
+    // The environment's directory is named by its id alone (ENV-002).
+    assert!(a_root.join("vault").join("secrets.json").exists());
+    assert!(!environment_root(&root, b.id).exists());
+
+    let mut inside = Client::connect(&a_root, Role::User).await.unwrap();
+    match inside.call(Request::Status).await.unwrap() {
+        Reply::Status(status) => assert!(status.exists && status.unlocked),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Only the main broker opens or pairs it, and environments do not nest.
+    for request in [
+        Request::Unlock {
+            password: WireSecret::new(random()),
+            totp: None,
+            create: true,
+        },
+        Request::StepUp {
+            password: Some(WireSecret::new(random())),
+            totp: None,
+        },
+        Request::PairGateway,
+        Request::Environments,
+        Request::CreateEnvironment {
+            draft: draft("Nested"),
+        },
+    ] {
+        assert_eq!(
+            denied(inside.call(request).await),
+            BrokerError::Environment(EnvironmentFailure::Sealed)
+        );
+    }
+    // The pairing works on the environment's broker, not the main one.
+    let mut main_gateway = Client::connect(&root, Role::Gateway).await.unwrap();
+    assert_eq!(
+        denied(
+            main_gateway
+                .call(Request::GatewayAuth {
+                    token: WireSecret::new(token.expose().to_owned())
+                })
+                .await
+        ),
+        BrokerError::GatewayNotPaired
+    );
+    let mut gateway = Client::connect(&a_root, Role::Gateway).await.unwrap();
+    gateway.call(Request::GatewayAuth { token }).await.unwrap();
+    // Asking again while unlocked gives a new pairing, from the same broker.
+    let again = unlock_environment(&mut user, a.id).await;
+    let mut second = Client::connect(&a_root, Role::Gateway).await.unwrap();
+    drop(gateway);
+    second
+        .call(Request::GatewayAuth { token: again })
+        .await
+        .unwrap();
+}
+
+/// ENV-022, ENV-024: locking one environment, or the main vault, ends the
+/// environment's broker; it unlocks again with the same vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn locking_ends_environment_brokers() {
+    let (_dir, root) = start().await;
+    let (mut user, password) = unlocked(&root).await;
+    let a = create(&mut user, "Alpha").await;
+    let b = create(&mut user, "Beta").await;
+    let a_root = environment_root(&root, a.id);
+    let b_root = environment_root(&root, b.id);
+    unlock_environment(&mut user, a.id).await;
+    unlock_environment(&mut user, b.id).await;
+    user.call(Request::LockEnvironment { id: a.id })
+        .await
+        .unwrap();
+    ended(&a_root).await;
+    assert!(Client::connect(&b_root, Role::User).await.is_ok());
+    let states = list(&mut user).await;
+    assert!(states.iter().any(|e| e.record.id == a.id && !e.unlocked));
+    assert!(states.iter().any(|e| e.record.id == b.id && e.unlocked));
+
+    // It opens again with its key, and its vault is the same one.
+    let created = std::fs::metadata(a_root.join("vault").join("secrets.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    unlock_environment(&mut user, a.id).await;
+    assert_eq!(
+        std::fs::metadata(a_root.join("vault").join("secrets.json"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        created
+    );
+
+    // Locking the main vault locks every environment.
+    user.call(Request::Lock).await.unwrap();
+    ended(&a_root).await;
+    ended(&b_root).await;
+    user.call(Request::Unlock {
+        password: WireSecret::new(password),
+        totp: None,
+        create: false,
+    })
+    .await
+    .unwrap();
+    assert!(list(&mut user).await.iter().all(|e| !e.unlocked));
+
+    // So does locking them all at once.
+    unlock_environment(&mut user, a.id).await;
+    user.call(Request::LockEnvironments).await.unwrap();
+    ended(&a_root).await;
+}
+
+/// ENV-016: deleting an environment needs step-up, locks it and forgets its
+/// record and key before removing its directory.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_forgets_keys_and_removes_the_directory() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let a = create(&mut user, "Alpha").await;
+    let a_root = environment_root(&root, a.id);
+    unlock_environment(&mut user, a.id).await;
+    let mut plain = Client::connect(&root, Role::User).await.unwrap();
+    assert_eq!(
+        denied(plain.call(Request::DeleteEnvironment { id: a.id }).await),
+        BrokerError::StepUpRequired
+    );
+    user.call(Request::DeleteEnvironment { id: a.id })
+        .await
+        .unwrap();
+    ended(&a_root).await;
+    assert!(list(&mut user).await.is_empty());
+    assert!(!a_root.exists());
+    assert_eq!(
+        denied(user.call(Request::UnlockEnvironment { id: a.id }).await),
+        BrokerError::Environment(EnvironmentFailure::NotFound)
+    );
+}
+
+/// ENV-032, ENV-041: drafts are checked, names are unique, and a client
+/// greeting below version 38 is refused the requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn drafts_names_and_versions() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let a = create(&mut user, "Alpha").await;
+    assert_eq!(
+        denied(
+            user.call(Request::CreateEnvironment {
+                draft: draft("alpha")
+            })
+            .await
+        ),
+        BrokerError::Environment(EnvironmentFailure::NameTaken)
+    );
+    assert_eq!(
+        denied(
+            user.call(Request::CreateEnvironment { draft: draft("") })
+                .await
+        ),
+        BrokerError::Environment(EnvironmentFailure::Draft(a206_vault::DraftDefect::Name))
+    );
+    let mut renamed = draft("Gamma");
+    renamed.lock_minutes = 30;
+    match user
+        .call(Request::UpdateEnvironment {
+            id: a.id,
+            draft: renamed.clone(),
+        })
+        .await
+        .unwrap()
+    {
+        Reply::Environment(record) => assert_eq!(record.draft, renamed),
+        other => panic!("unexpected {other:?}"),
+    }
+    let replies = user_at(&root, ENVIRONMENTS_VERSION - 1, vec![Request::Environments]).await;
+    assert!(matches!(
+        replies.as_slice(),
+        [Reply::Error(BrokerError::Invalid(
+            InvalidRequest::UnsupportedVersion
+        ))]
+    ));
+}
