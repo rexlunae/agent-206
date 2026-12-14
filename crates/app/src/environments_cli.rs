@@ -126,6 +126,11 @@ fn open_window(root: &Path, id: uuid::Uuid) -> Result<()> {
 }
 
 pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
+    // The window is a desktop process: a headless build's would exit at
+    // once. Refuse before anything reaches (or starts) the vault broker.
+    if matches!(action, EnvironmentsAction::Open { .. }) && !cfg!(feature = "desktop") {
+        bail!("environment windows need the desktop app; build with --features desktop");
+    }
     tokio::runtime::Runtime::new()?.block_on(async move {
         let mut client = connect(root).await?;
         version(&client)?;
@@ -204,12 +209,6 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                 );
             }
             EnvironmentsAction::Open { name } => {
-                // The window is a desktop process: a headless build's would
-                // exit at once, so refuse here rather than claim it opened.
-                anyhow::ensure!(
-                    cfg!(feature = "desktop"),
-                    "environment windows need the desktop app; build with --features desktop"
-                );
                 let found = find(&mut client, &name).await?;
                 open_window(root, found.record.id)?;
                 println!(
