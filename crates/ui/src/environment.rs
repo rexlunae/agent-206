@@ -222,7 +222,7 @@ pub(crate) async fn off_ui<T: Send + 'static>(
     work: impl std::future::Future<Output = Result<T, ErrorReport>> + Send + 'static,
 ) -> Result<T, ErrorReport> {
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
+    let worker = std::thread::Builder::new().spawn(move || {
         let result = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -233,6 +233,9 @@ pub(crate) async fn off_ui<T: Send + 'static>(
         // The caller stopped waiting: nothing is left to tell.
         sender.send(result).ignore();
     });
+    if let Err(error) = worker {
+        return Err(report(&error));
+    }
     receiver.await.unwrap_or_else(|_| {
         Err(ErrorReport::new(
             a206_core::ErrorKind::Other,
@@ -248,22 +251,42 @@ pub(crate) async fn off_ui<T: Send + 'static>(
 pub fn open_environment_window(main_root: &std::path::Path, id: uuid::Uuid) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("--data-dir")
-        .arg(main_root)
-        .arg("environment-window")
-        .arg(id.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()?;
-    // The window outlives this call, and often this process. Its exit is
-    // still this process's to collect while it runs, or every closed
-    // window would linger as a zombie: a thread waits for it. Detached on
+    let exe = std::env::current_exe()?;
+    let main_root = main_root.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The window outlives this call, and often this process, but while this
+    // process runs a closed window is its to collect, or it lingers as a
+    // zombie. So the thread that launches it stays to wait for it, and is
+    // made first: a launched window always has its waiter. Detached on
     // purpose: it ends when the window does, and its status is not needed.
-    std::thread::spawn(move || child.wait().ignore());
-    Ok(())
+    std::thread::Builder::new()
+        .name("environment-window".into())
+        .spawn(move || {
+            let launched = Command::new(exe)
+                .arg("--data-dir")
+                .arg(&main_root)
+                .arg("environment-window")
+                .arg(id.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            match launched {
+                Ok(mut child) => {
+                    // The caller may have stopped listening; the window
+                    // still runs and is still waited for.
+                    sender.send(Ok(())).ignore();
+                    child.wait().ignore();
+                }
+                Err(error) => sender.send(Err(error)).ignore(),
+            }
+        })?;
+    receiver.recv().unwrap_or_else(|_| {
+        Err(std::io::Error::other(
+            "the window launcher ended without saying whether it started",
+        ))
+    })
 }
 
 /// Start a fresh window process for this environment and end this one, so
