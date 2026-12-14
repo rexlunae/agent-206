@@ -28,9 +28,10 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 pub struct Opened {
     pub body: Value,
     pub feed: mpsc::Sender<Vec<u8>>,
-    /// A refusing status and `Retry-After` seconds; dropped unsent, the
-    /// response is a `200` stream of what `feed` carries.
-    pub refusal: tokio::sync::oneshot::Sender<(u16, Option<u64>)>,
+    /// A refusing status, `Retry-After` seconds, and an optional JSON error
+    /// body; dropped unsent, the response is a `200` stream of what `feed`
+    /// carries.
+    pub refusal: tokio::sync::oneshot::Sender<(u16, Option<u64>, Option<Value>)>,
 }
 impl Opened {
     pub async fn respond(self, events: String) {
@@ -44,7 +45,14 @@ impl Opened {
     }
     /// Answer with `status` and no body.
     pub fn refuse(self, status: u16, retry_after: Option<u64>) {
-        self.refusal.send((status, retry_after)).unwrap();
+        self.refusal.send((status, retry_after, None)).unwrap();
+    }
+    /// Answer with `status` and a JSON error body carrying `code`, as an
+    /// OpenAI-style provider does for a context-window refusal.
+    pub fn refuse_code(self, status: u16, code: &str) {
+        self.refusal
+            .send((status, None, Some(json!({"error": {"code": code}}))))
+            .unwrap();
     }
 }
 #[derive(Clone)]
@@ -69,10 +77,17 @@ pub async fn handle(
         refusal,
     };
     api.opened.send(opened).await.unwrap();
-    if let Ok((status, retry_after)) = refused.await {
-        let mut response = axum::http::StatusCode::from_u16(status)
-            .unwrap()
-            .into_response();
+    if let Ok((status, retry_after, body)) = refused.await {
+        let mut response = match body {
+            Some(body) => (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                Json(body),
+            )
+                .into_response(),
+            None => axum::http::StatusCode::from_u16(status)
+                .unwrap()
+                .into_response(),
+        };
         if let Some(seconds) = retry_after {
             response
                 .headers_mut()

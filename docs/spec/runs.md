@@ -157,6 +157,42 @@ today's subagents, kept separate from tickets (decision D-05).
 - **RUN-071** PDF and audio attachments SHOULD be supported where a provider
   API accepts them, through format adapters; until then they MUST be refused
   with a structured reason.
+- **RUN-072** The user MUST be able to attach files and folders on the
+  gateway's computer by path (D-20): a relative path is in the conversation's
+  project, `~` is the gateway's home directory. The gateway reads them when they
+  are attached, not the client, so a browser or a remote client never handles
+  their contents first.
+- **RUN-073** An attached file MUST become a text document (UTF-8 without NUL)
+  or, when its bytes are a PNG, JPEG, GIF or WebP image, a staged image under
+  RUN-070's limits; anything else MUST be refused with a structured reason.
+- **RUN-074** An attached folder MUST become one text document: its listing in
+  path order, leaving out `.git` and what git ignores (the rules of the git work
+  tree holding it, even above the project, never above the home directory), then the text of as many of
+  its files as fit what the message leaves of RUN-070's 128 KiB, in path order.
+  Each file left out (binary, image, too large, over the budget) MUST be marked
+  as such in the listing, and a listing cut to fit MUST end saying so. The
+  document MUST record its canonical path, how many files it includes and leaves
+  out, and whether the listing was cut short. A folder whose listing heading
+  does not fit MUST be refused.
+- **RUN-074a** Credential-shaped text (the kinds tool results are cleaned of)
+  MUST be removed from every text attachment before it is stored or sent,
+  whether the gateway read it from a path or a client read it, and the
+  attachment MUST record the kinds removed; clients MUST say so. A path's text
+  MUST still fit its room after removal.
+- **RUN-075** Attaching MUST refuse the gateway's state directory, the
+  credential paths sandboxes hide and `/proc`, whatever symlink names them, and
+  a folder that holds the home directory, the state directory or one of those
+  paths.
+- **RUN-076** Path completion offered to the composer MUST list only entries
+  RUN-075 allows, MUST NOT list `.git`, and SHOULD hide dot entries unless the
+  typed name starts with a dot.
+- **RUN-077** The model MUST see each attached document under its kind and
+  canonical path (`Attached file "…"`, `Attached folder "…"`), and clients MUST
+  show attached folders apart from files, with what they include and leave out.
+- **RUN-078** Attaching a folder outside the conversation's project MUST grant
+  the conversation read access to it, as the user's own answer "this
+  conversation" to a folder request would (FILE spec, D-19); attaching a single
+  file MUST NOT grant anything, its parent included.
 
 ## Reasoning
 

@@ -677,6 +677,11 @@ impl Gateway {
         staffing_fits(&store.state, &draft)?;
         let id = draft.id.clone();
         let created = expected_digest.is_none();
+        // A deleted agent's graphs never pass to one created with its id
+        // (GRF-010), even if its delete stopped before removing them.
+        if created && checked.is_some() {
+            forget_graphs(&mut store, &id)?;
+        }
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
         if created {
             crate::agents::unretire(&agents, &id)?;
@@ -788,7 +793,8 @@ impl Gateway {
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between. Its conversations are marked deleted
     /// first, so staffing a new agent with the same id never revives them
-    /// on the models the deleted one named (AGT-031). The vault is not
+    /// on the models the deleted one named (AGT-031), and its graphs are
+    /// deleted with it (GRF-010). The vault is not
     /// touched: the id stays retired until the vault no longer names it
     /// ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
@@ -812,8 +818,30 @@ impl Gateway {
                 .collect(),
         )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
+        // Its graphs go once it has (GRF-010), so a failed delete keeps
+        // them; any a failure here leaves are removed before the id is
+        // used again ([`Self::save_agent`]).
+        forget_graphs(&mut store, &id)?;
         Ok(())
     }
+}
+
+/// Delete agent `id`'s graphs and their runs, publishing each.
+fn forget_graphs(store: &mut Store, id: &str) -> Result<()> {
+    let owner = a206_core::graphs::GraphOwner::Agent { agent: id.into() };
+    let graphs = store.delete_owner_graphs(&owner)?;
+    if !graphs.is_empty() {
+        store.persist_all(
+            graphs
+                .into_iter()
+                .map(|name| EventKind::GraphChanged {
+                    owner: owner.clone(),
+                    name,
+                })
+                .collect(),
+        )?;
+    }
+    Ok(())
 }
 
 /// A new conversation of `agent` on `project`, not yet stored: staffed

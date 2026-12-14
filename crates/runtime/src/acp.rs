@@ -427,7 +427,7 @@ async fn message<G: Gateway>(
     let attachments = resources
         .into_iter()
         .zip(names)
-        .map(|((_, text), name)| TextAttachment { name, text })
+        .map(|((_, text), name)| TextAttachment::new(name, text))
         .collect();
     Ok((text.join("\n"), attachments, images))
 }

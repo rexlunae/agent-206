@@ -27,11 +27,12 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
 | Authority | 33 | 9 | 1 | 0 |
-| Gateways, clients | 15 | 8 | 0 | 0 |
+| Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 14 | 12 | 4 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
+| Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
 
@@ -224,17 +225,23 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
+| RUN-072 | Conforms | `AttachPaths`, read in `runtime/src/attach.rs`; composer `@` completion, `/attach PATH`, and on a desktop whose gateway runs on the same computer a folder picker and drop by path (elsewhere dropped files are read by the client as before) |
+| RUN-073, RUN-074 | Conforms | `attach::read`; folders walk with the extension host's confined, ignore-aware walk (`walk_attached`) |
+| RUN-074a | Conforms | `attach::redact` with `a206-leak-scan`, on path reads and again in `Send` for every attachment; chips say "credentials removed". The request journal still records a client's `Send` before it is cleaned, as it records every request |
+| RUN-075, RUN-076 | Conforms | `attach::Rules::check`, `attach::suggest` |
+| RUN-077 | Conforms | `provider::text_content`; folder chips in the composer and on sent messages |
+| RUN-078 | Missing | Waits on the folder grants of D-19; until then attaching grants nothing, and the agent sees only what was read into the message |
+| RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
+| RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
+| RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
+| RUN-083 | Conforms | The run's first message gets `Timing` at `Send` and its end in `finish_turn` |
+| RUN-084 | Conforms | Message times with dates, `AgentStatus` step and run clocks, "Responded in … · N tokens/s" and "Ran for" lines, tool call durations and the composer's latest speed (`ui/src/conversation/timing.rs`). Live times use the client's clock, so a skewed clock skews them; finished times do not |
 | RUN-090 | Conforms | Composer effort selector and `/effort`; `switch_model` clears `Thread::effort` |
 | RUN-091 | Conforms | `provider::parse_model`; `validate_effort` refuses an unlisted level (provider test `catalogs_report_reasoning_controls_the_way_each_api_takes_them`) |
 | RUN-092 | Conforms | `provider::openai_effort`, `gemini_thinking`, Anthropic `output_config`; Codex and Claude backends pass `effort`. Not tested against real Gemini or OpenRouter |
 | RUN-093 | Conforms | "No reasoning" label in the composer; slash test `off_asks_for_none_unless_the_listing_has_its_own_off` |
 | RUN-094 | Missing | Agents and profiles name a model but no effort |
 | RUN-095 | Conforms | Joshua's `/v1/models` reports `supports_reasoning` and `supported_reasoning_efforts` for loaded models (joshua#302); a model not yet loaded reports none |
-| RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
-| RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
-| RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
-| RUN-083 | Conforms | The run's first message gets `Timing` at `Send` and its end in `finish_turn` |
-| RUN-084 | Conforms | Message times with dates, `AgentStatus` step and run clocks, "Responded in … · N tokens/s" and "Ran for" lines, tool call durations and the composer's latest speed (`ui/src/conversation/timing.rs`). Live times use the client's clock, so a skewed clock skews them; finished times do not |
 
 ## Authority
 
@@ -291,7 +298,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on: its name in the profile and the id the gateway made once for its data directory (`?gateway=NAME~ID`, `GatewayInfo::identity`). A link for another gateway in the profile shows what it is for and offers to switch there; one for a gateway the profile lacks says so; one whose name now points at a different gateway (another id, or a gateway too old to report one) is not opened. None opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
-| GW-027 | Partial | Chat details list each helper with its state and what it was given (`subagents.rs`); no card in the parent's conversation yet |
+| GW-027 | Conforms | A finished `helper_spawn` call shows the helper's card in the parent's conversation (`subagents::HelperCard`, from `tools::views::ToolView`): title, state (paused and waiting on you outrank running), latest report with detail and progress, and a disclosure with its last four messages and a field to steer a running helper or send a finished one more; Pause/Resume/Stop and Open conversation below. Read through a memo of the snapshot. Tests: `subagents::tests::a_helper_shows_a_card_where_its_parent_started_it`; the readable fixture's chat carries one, so every design's readability checks cover it |
 | FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
 | FED-002 | Missing | No peer connection or peer role yet |
 | FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
@@ -381,6 +388,32 @@ credentials in do not. The order to build the rest is step 13 below.
 | APP-032 | Missing | The opened page does not yet carry the proposed values |
 | APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
 
+## Decision graphs
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| GRF-001 | Conforms | `a206_core::graphs` (`GraphDraft`, `Node`, `Condition`, `valid_name`); core test `a_graph_round_trips_through_messagepack_and_json` |
+| GRF-002 | Conforms | `graph::validate` (`crates/runtime/src/graph.rs`); runtime tests `targets_reachability_nesting_and_patterns_are_checked`, `placeholders_must_name_declared_inputs_and_captures` |
+| GRF-003 | Conforms | Bounds in `a206_core::graphs` (`MAX_NODES` … `MAX_STEPS`), checked by `graph::validate`, `GatewayError::Conflict` at 64 graphs and `HandBack::StepLimit` |
+| GRF-004 | Conforms | `graph::holds` evaluated on the step record's output after redaction, injection marking and output rules (runtime test `conditions_all_hold_or_the_branch_is_not_taken`) |
+| GRF-010 | Conforms | `graphs`/`graph_runs` tables (`store/graphs.rs`), reached only through `GraphDesk` and `Command::*Graph*`; owner from `Gateway::graph_owner` (scope agent, else project, else gateway) |
+| GRF-011 | Conforms | `Gateway::save_graph` raises the revision and keeps `enabled` and counts; runs are kept |
+| GRF-012 | Conforms | `SetGraphEnabled`/`DeleteGraph` commands and `agent206 graph enable\|disable\|delete`; `start_graph` refuses a disabled graph (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-020 | Conforms | `graph_run` (`graph_tool.rs`) is decided like any call, then run by `run::graph_run` from `decide_call`; it declares no side effects |
+| GRF-021 | Conforms | Each step goes through `decide_call` with the run's catalog and output rules and counts against the tool-call budget (tool-loop tests `a_graph_runs_its_steps_without_asking_the_model_in_between`, `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-022 | Conforms | Both steps run before the next provider request (tool-loop test `a_graph_runs_its_steps_without_asking_the_model_in_between`) |
+| GRF-023 | Conforms | A Denied step hands back with `HandBack::Refused`, even with a branch that always holds (tool-loop test `a_graph_step_asks_like_a_call_and_a_refusal_hands_back`) |
+| GRF-024 | Conforms | `{{NODE.output}}` is refused in arguments at save (runtime test `a_step_output_never_reaches_later_arguments_except_through_a_capture`); arguments are parsed and coerced as a model's |
+| GRF-025 | Conforms | `graph::capture` (runtime test `captures_come_only_from_successful_steps_and_are_bounded`) |
+| GRF-026 | Conforms | Steps are `ToolCall::steps` of the `graph_run` call; providers replay only the parent (tool-loop test checks the step is not replayed) |
+| GRF-027 | Conforms | `graph_run::report` names where and why, lists the steps and quotes the last output with its injection marks (tool-loop test `denied_tools_unplanned_results_and_disabled_graphs_hand_back`) |
+| GRF-028 | Conforms | Refused at save (`GraphError::Nested`) and treated as unavailable at run time |
+| GRF-040 | Conforms | `put_graph_run` keeps 50 runs and the counts; a restart settles running ones as cancelled (store test `only_the_newest_runs_are_kept_and_a_restart_cancels_running_ones`); `graph_show` reports them |
+| GRF-050 | Conforms | `graph_save`/`graph_delete` declare side effects and ask by default; `graph_list`/`graph_show` read |
+| GRF-060 | Conforms | The Graphs page (`crates/ui/src/graphs.rs`, place `graphs`) lists graphs by owner with state, revision and run counts, opens each one's steps, branches and runs, and disables, enables and deletes (UI test `graphs_show_by_owner_with_their_steps_and_runs`, readable in light and dark); `agent206 graph list\|show\|save\|enable\|disable\|delete` |
+| GRF-061 | Conforms | `ToolTrace` nests the steps, open while one waits, each with its own approval card from `thread.approvals` (UI test `a_graph_run_shows_its_steps_and_its_report`) |
+| GRF-070 | Missing | Triggers do not name graphs yet |
+
 ## Path to conformance
 
 Ordered so each step builds on the last and nothing is removed before its
@@ -407,8 +440,8 @@ replacement works. Each step is one or more pull requests.
 8. **Helpers** (RUN-050–RUN-059, GW-027, INV-011): rename subagent tools, helper
    models on the agent, borrowing limited to routes, and each helper's grant
    shown beside its parent's. Least-privilege spawning, helpers for every
-   agent, titles, reports and parent control are done; the helper card in the
-   parent's conversation (GW-027) is next.
+   agent, titles, reports, parent control and the helper card in the
+   parent's conversation (GW-027) are done.
 9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
    lists and enable flags in the vault, agent identity on brokered requests,
    agent-generated keys, then leases and managers switching access.
@@ -432,3 +465,6 @@ replacement works. Each step is one or more pull requests.
     then the opened page carrying a request's proposed values for the user to
     confirm (APP-032), requests listed in the Inbox (APP-031), and reading
     Activity, files and agent definitions (APP-003).
+15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
+    tools, the runner, the CLI and the app's Graphs page (done); then
+    triggers that run a graph (GRF-070).

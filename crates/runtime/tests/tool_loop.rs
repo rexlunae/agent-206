@@ -3481,8 +3481,69 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
     // never touched by a delete, so it cannot strip an agent that a
     // concurrent edit or staffing keeps.
     std::fs::remove_file(&vault).unwrap();
+    // Its graphs go with it (GRF-010).
+    let owner = graphs::GraphOwner::Agent {
+        agent: "books".into(),
+    };
+    let draft_graph: graphs::GraphDraft = serde_json::from_value(json!({
+        "name": "close",
+        "start": "done",
+        "nodes": {"done": {"kind": "finish", "result": "closed"}}
+    }))
+    .unwrap();
+    let kept = rig
+        .run(Command::SaveGraph {
+            owner: owner.clone(),
+            draft: draft_graph,
+        })
+        .await;
+    assert!(matches!(kept, Reply::Graph(_)), "{kept:?}");
     assert_eq!(delete(updated.digest).await, Reply::Ok);
     assert!(list().await.agents.is_empty());
+    let Reply::Graphs(left) = rig.run(Command::Graphs { owner: Some(owner) }).await else {
+        panic!("graphs unavailable");
+    };
+    assert!(left.is_empty(), "{left:?}");
+    // Nor can graphs be saved for it while it does not exist.
+    let absent = rig
+        .run(Command::SaveGraph {
+            owner: graphs::GraphOwner::Agent {
+                agent: "books".into(),
+            },
+            draft: serde_json::from_value(json!({
+                "name": "close",
+                "start": "done",
+                "nodes": {"done": {"kind": "finish", "result": "closed"}}
+            }))
+            .unwrap(),
+        })
+        .await;
+    assert!(
+        matches!(absent, Reply::Error(ref r) if r.kind == ErrorKind::NotFound),
+        "{absent:?}"
+    );
+    // An agent whose file does not parse is refused with that cause.
+    let directory = rig._state.path().join(a206_core::agents::DIRECTORY);
+    std::fs::write(directory.join("draft.toml"), b"name =").unwrap();
+    let unusable = rig
+        .run(Command::SaveGraph {
+            owner: graphs::GraphOwner::Agent {
+                agent: "draft".into(),
+            },
+            draft: serde_json::from_value(json!({
+                "name": "close",
+                "start": "done",
+                "nodes": {"done": {"kind": "finish", "result": "closed"}}
+            }))
+            .unwrap(),
+        })
+        .await;
+    let Reply::Error(report) = unusable else {
+        panic!("saved for an unusable agent: {unusable:?}");
+    };
+    assert_ne!(report.kind, ErrorKind::NotFound, "{report:?}");
+    assert!(report.source.is_some(), "{report:?}");
+    std::fs::remove_file(directory.join("draft.toml")).unwrap();
     std::fs::write(&vault, b"{}").unwrap();
     // Creating an agent with the deleted one's id first asks the vault
     // whether any list still names it; while the broker cannot answer, the
@@ -4376,6 +4437,571 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     assert!(system.find(&instructions).unwrap() < system.find("## Offered skills").unwrap());
     first.respond(text_response(api, &nonce())).await;
     finished(task).await;
+}
+
+// ── Decision graphs (docs/spec/graphs.md) ───────────────────────────────────
+
+/// A graph of two steps: `first` (a `lines_` tool that returns its `value`)
+/// captures a hex word and branches on `marker` in its output to `second`,
+/// which gets the capture and an input; then a finish quoting `second`.
+fn two_step_graph(name: &str, first: &str, second: &str, marker: &str) -> graphs::GraphDraft {
+    serde_json::from_value(json!({
+        "name": name,
+        "inputs": [{"name": "who", "required": true}],
+        "start": "first",
+        "nodes": {
+            "first": {
+                "kind": "tool",
+                "tool": first,
+                "arguments": {"value": format!("{marker} sha=abc123 for {{{{input.who}}}}")},
+                "captures": [{"name": "sha", "pattern": "sha=([0-9a-f]+)"}],
+                "branches": [{"when": [{"if": "succeeded"}, {"if": "output_contains", "text": marker}], "to": "second"}],
+                "otherwise": "stuck"
+            },
+            "second": {
+                "kind": "tool",
+                "tool": second,
+                "arguments": {"value": "{{first.sha}}/{{input.who}}"},
+                "branches": [{"when": [{"if": "succeeded"}], "to": "done"}]
+            },
+            "done": {"kind": "finish", "result": "all done: {{second.output}}"},
+            "stuck": {"kind": "hand_back", "note": "no marker"}
+        }
+    }))
+    .unwrap()
+}
+
+async fn save_graph(rig: &Rig, draft: graphs::GraphDraft) {
+    let reply = rig
+        .run(Command::SaveGraph {
+            owner: graphs::GraphOwner::Gateway,
+            draft,
+        })
+        .await;
+    assert!(matches!(reply, Reply::Graph(_)), "{reply:?}");
+}
+
+async fn graph_detail(rig: &Rig, name: &str) -> graphs::GraphDetail {
+    let Reply::Graph(detail) = rig
+        .run(Command::Graph {
+            owner: graphs::GraphOwner::Gateway,
+            name: name.into(),
+        })
+        .await
+    else {
+        panic!("graph unavailable");
+    };
+    *detail
+}
+
+/// GRF-021, GRF-022, GRF-024 – GRF-026: the steps run one after another with
+/// no model request between them, branch on what the first returned, pass a
+/// capture (never raw output) into the second, and the model sees only the
+/// `graph_run` result.
+#[tokio::test]
+async fn a_graph_runs_its_steps_without_asking_the_model_in_between() {
+    let api = ProviderApi::Anthropic;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let who = nonce();
+    let call = Call::new("graph_run", json!({"name": name, "inputs": {"who": who}}));
+    opening
+        .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
+        .await;
+    let next = rig.next_request().await;
+    let executed = rig.executed();
+    assert_eq!(executed.len(), 2, "both steps ran before the next request");
+    assert_eq!(executed[0].name, first);
+    assert_eq!(
+        executed[0].arguments["value"],
+        format!("{marker} sha=abc123 for {who}")
+    );
+    assert_eq!(executed[1].arguments["value"], format!("abc123/{who}"));
+    let result = result_for(api, &next.body, &call.id).unwrap();
+    assert!(
+        result.contains(&format!("all done: abc123/{who}")),
+        "{result}"
+    );
+    let body = next.body.clone();
+    next.respond(text_response(api, &nonce())).await;
+
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+    let calls = calls_of(&thread);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].state, ToolCallState::Succeeded);
+    // Providers see the graph's result, never its steps as calls; a step's
+    // id is its parent's and an unguessable suffix.
+    for step in &calls[0].steps {
+        assert!(step.id.starts_with(&format!("{}.", call.id)), "{}", step.id);
+        assert!(step.id.len() > call.id.len() + 30, "{}", step.id);
+        assert!(replayed_arguments(api, &body, &step.id).is_none());
+    }
+    let states: Vec<_> = calls[0]
+        .steps
+        .iter()
+        .map(|s| (s.tool.clone(), s.state))
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            (first.clone(), ToolCallState::Succeeded),
+            (second.clone(), ToolCallState::Succeeded)
+        ]
+    );
+    let detail = graph_detail(&rig, &name).await;
+    assert_eq!(detail.graph.counts.completed, 1);
+    assert_eq!(detail.runs[0].path, vec!["first", "second"]);
+    assert!(matches!(
+        detail.runs[0].outcome,
+        graphs::GraphOutcome::Completed { ref node } if node == "done"
+    ));
+}
+
+/// GRF-021, GRF-023: a step whose tool asks waits for the user's approval of
+/// that exact step; refusing it hands back rather than taking a branch, and
+/// no later step runs.
+#[tokio::test]
+async fn a_graph_step_asks_like_a_call_and_a_refusal_hands_back() {
+    let api = ProviderApi::OpenAi;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Ask).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    let mut draft = two_step_graph(&name, &first, &second, &marker);
+    // A failure branch the refusal must not take.
+    if let Some(graphs::Node::Tool { branches, .. }) = draft.nodes.get_mut("first") {
+        branches.push(graphs::Branch {
+            when: vec![],
+            to: "second".into(),
+        });
+    }
+    save_graph(&rig, draft).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let who = nonce();
+    let call = Call::new("graph_run", json!({"name": name, "inputs": {"who": who}}));
+    opening
+        .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
+        .await;
+    let approval = rig.pending_approval().await;
+    assert!(approval.call.starts_with(&format!("{}.", call.id)));
+    assert_eq!(approval.tool, first);
+    assert!(approval.arguments.contains(&who));
+    assert!(rig.executed().is_empty(), "ran before approval");
+    assert_eq!(
+        rig.resolve(&approval, &approval.digest, ApprovalDecision::Deny)
+            .await,
+        Reply::Ok
+    );
+    let next = rig.next_request().await;
+    assert!(rig.executed().is_empty(), "a refused graph ran a step");
+    let result = result_for(api, &next.body, &call.id).unwrap();
+    assert!(result.contains("handed back"), "{result}");
+    assert!(result.contains("refused"), "{result}");
+    next.respond(text_response(api, &nonce())).await;
+    let thread = finished(task).await;
+    let recorded = &calls_of(&thread)[0];
+    assert_eq!(recorded.state, ToolCallState::Failed);
+    assert_eq!(recorded.steps.len(), 1);
+    assert_eq!(recorded.steps[0].state, ToolCallState::Denied);
+    let detail = graph_detail(&rig, &name).await;
+    assert_eq!(detail.graph.counts.handed_back, 1);
+    assert!(matches!(
+        detail.runs[0].outcome,
+        graphs::GraphOutcome::HandedBack {
+            why: graphs::HandBack::Refused { ref node }
+        } if node == "first"
+    ));
+}
+
+/// GRF-021, GRF-027: a step whose tool the conversation denies does not
+/// run, and an output no branch expects hands back with that output; a
+/// disabled graph does not start (GRF-012).
+#[tokio::test]
+async fn denied_tools_unplanned_results_and_disabled_graphs_hand_back() {
+    let api = ProviderApi::Gemini;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Deny).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+    let unplanned = format!("g{}", &nonce()[..12]);
+    let mut draft = two_step_graph(&unplanned, &first, &second, &marker);
+    if let Some(graphs::Node::Tool { otherwise, .. }) = draft.nodes.get_mut("first") {
+        *otherwise = None;
+    }
+    draft.nodes.remove("stuck");
+    if let Some(graphs::Node::Tool { arguments, .. }) = draft.nodes.get_mut("first") {
+        arguments.insert("value".into(), json!("nothing expected here"));
+    }
+    save_graph(&rig, draft).await;
+    let disabled = format!("g{}", &nonce()[..12]);
+    save_graph(&rig, two_step_graph(&disabled, &first, &second, &marker)).await;
+    let reply = rig
+        .run(Command::SetGraphEnabled {
+            owner: graphs::GraphOwner::Gateway,
+            name: disabled.clone(),
+            enabled: false,
+        })
+        .await;
+    assert!(matches!(reply, Reply::Graph(_)), "{reply:?}");
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let calls = [
+        Call::new(
+            "graph_run",
+            json!({"name": name, "inputs": {"who": nonce()}}),
+        ),
+        Call::new(
+            "graph_run",
+            json!({"name": unplanned, "inputs": {"who": nonce()}}),
+        ),
+        Call::new(
+            "graph_run",
+            json!({"name": disabled, "inputs": {"who": nonce()}}),
+        ),
+    ];
+    opening.respond(calls_response(api, &calls, &nonce())).await;
+    let next = rig.next_request().await;
+    let executed = rig.executed();
+    // Only each graph's first step ran: the denied second never did.
+    assert_eq!(executed.len(), 2);
+    assert!(executed.iter().all(|call| call.name == first));
+    let denied = result_for(api, &next.body, &calls[0].id).unwrap();
+    assert!(denied.contains("refused"), "{denied}");
+    let unexpected = result_for(api, &next.body, &calls[1].id).unwrap();
+    assert!(unexpected.contains("no branch of `first`"), "{unexpected}");
+    assert!(unexpected.contains("nothing expected here"), "{unexpected}");
+    let off = result_for(api, &next.body, &calls[2].id).unwrap();
+    assert!(off.contains("disabled"), "{off}");
+    next.respond(text_response(api, &nonce())).await;
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+    assert!(calls_of(&thread)[2].steps.is_empty());
+}
+
+/// GRF-024: a capture holding shell syntax never reaches a later step's
+/// arguments; the graph hands back instead.
+#[tokio::test]
+async fn a_capture_with_shell_syntax_hands_back() {
+    let api = ProviderApi::Anthropic;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let draft = serde_json::from_value(json!({
+        "name": name,
+        "start": "first",
+        "nodes": {
+            "first": {
+                "kind": "tool",
+                "tool": first,
+                "arguments": {"value": "branch=main; touch pwned"},
+                "captures": [{"name": "branch", "pattern": "branch=(.*)"}],
+                "otherwise": "second"
+            },
+            "second": {
+                "kind": "tool",
+                "tool": second,
+                "arguments": {"value": "git switch {{first.branch}}"},
+                "otherwise": "done"
+            },
+            "done": {"kind": "finish", "result": "switched"}
+        }
+    }))
+    .unwrap();
+    save_graph(&rig, draft).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let call = Call::new("graph_run", json!({"name": name}));
+    opening
+        .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
+        .await;
+    let next = rig.next_request().await;
+    let executed = rig.executed();
+    assert_eq!(executed.len(), 1, "the second step ran");
+    let result = result_for(api, &next.body, &call.id).unwrap();
+    assert!(result.contains("may not carry"), "{result}");
+    next.respond(text_response(api, &nonce())).await;
+    let thread = finished(task).await;
+    assert_eq!(calls_of(&thread)[0].steps.len(), 1);
+}
+
+/// GRF-021: denying `graph_run` while one of its steps waits for approval
+/// stops the graph before its next step.
+#[tokio::test]
+async fn denying_graph_run_mid_run_stops_later_steps() {
+    let api = ProviderApi::OpenAi;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Ask).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let call = Call::new(
+        "graph_run",
+        json!({"name": name, "inputs": {"who": nonce()}}),
+    );
+    opening
+        .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
+        .await;
+    let approval = rig.pending_approval().await;
+    rig.permit("graph_run", ToolPermission::Deny).await;
+    assert_eq!(
+        rig.resolve(&approval, &approval.digest, ApprovalDecision::Approve)
+            .await,
+        Reply::Ok
+    );
+    let next = rig.next_request().await;
+    let executed = rig.executed();
+    assert_eq!(executed.len(), 1, "a step ran after graph_run was denied");
+    assert_eq!(executed[0].name, first);
+    next.respond(text_response(api, &nonce())).await;
+    let thread = finished(task).await;
+    let recorded = &calls_of(&thread)[0];
+    assert_eq!(recorded.state, ToolCallState::Denied);
+    assert_eq!(recorded.steps.len(), 1);
+}
+
+/// GRF-040: a graph deleted and saved again while its run waits keeps none
+/// of that run's history.
+#[tokio::test]
+async fn a_recreated_graph_keeps_no_history_of_the_deleted_one() {
+    let api = ProviderApi::Anthropic;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Ask).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let call = Call::new(
+        "graph_run",
+        json!({"name": name, "inputs": {"who": nonce()}}),
+    );
+    opening
+        .respond(calls_response(api, std::slice::from_ref(&call), &nonce()))
+        .await;
+    let approval = rig.pending_approval().await;
+    let reply = rig
+        .run(Command::DeleteGraph {
+            owner: graphs::GraphOwner::Gateway,
+            name: name.clone(),
+        })
+        .await;
+    assert_eq!(reply, Reply::Ok);
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+    assert_eq!(
+        rig.resolve(&approval, &approval.digest, ApprovalDecision::Deny)
+            .await,
+        Reply::Ok
+    );
+    let next = rig.next_request().await;
+    next.respond(text_response(api, &nonce())).await;
+    finished(task).await;
+    let detail = graph_detail(&rig, &name).await;
+    assert!(detail.runs.is_empty(), "{:?}", detail.runs);
+    assert_eq!(detail.graph.counts, graphs::GraphCounts::default());
+}
+
+/// A graph that spends the tool-call budget hands back, and a call queued
+/// after it in the same response is settled unrun rather than ending the
+/// run before the model reads the hand-back.
+#[tokio::test]
+async fn a_graph_spending_the_budget_still_reports_back() {
+    let api = ProviderApi::Gemini;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let budget = ToolBudget {
+        tokens: None,
+        rounds: 8,
+        tool_calls: 2,
+    };
+    assert_eq!(
+        rig.run(Command::SetToolBudget {
+            thread: rig.thread,
+            budget
+        })
+        .await,
+        Reply::Ok
+    );
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let calls = [
+        Call::new(
+            "graph_run",
+            json!({"name": name, "inputs": {"who": nonce()}}),
+        ),
+        Call::new(&second, json!({"value": nonce()})),
+    ];
+    opening.respond(calls_response(api, &calls, &nonce())).await;
+    let next = rig.next_request().await;
+    assert_eq!(rig.executed().len(), 1, "only the graph's first step ran");
+    let result = result_for(api, &next.body, &calls[0].id).unwrap();
+    assert!(result.contains("budget"), "{result}");
+    next.respond(text_response(api, &nonce())).await;
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Complete, "{:?}", thread.error);
+    let recorded = calls_of(&thread);
+    assert_eq!(recorded[0].state, ToolCallState::Failed);
+    assert!(recorded[1].state.is_final());
+    assert_ne!(recorded[1].state, ToolCallState::Succeeded);
+}
+
+/// A graph that completed earlier in a response does not excuse a later
+/// call that meets the spent budget: the run fails as it would without it.
+#[tokio::test]
+async fn an_earlier_graph_does_not_mask_a_later_budget_failure() {
+    let api = ProviderApi::Anthropic;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let budget = ToolBudget {
+        tokens: None,
+        rounds: 8,
+        tool_calls: 4,
+    };
+    assert_eq!(
+        rig.run(Command::SetToolBudget {
+            thread: rig.thread,
+            budget
+        })
+        .await,
+        Reply::Ok
+    );
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let calls = [
+        Call::new(
+            "graph_run",
+            json!({"name": name, "inputs": {"who": nonce()}}),
+        ),
+        Call::new(&second, json!({"value": nonce()})),
+        Call::new(&second, json!({"value": nonce()})),
+    ];
+    opening.respond(calls_response(api, &calls, &nonce())).await;
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Failed);
+    assert_eq!(rig.executed().len(), 3);
+    let recorded = calls_of(&thread);
+    assert_eq!(recorded[0].state, ToolCallState::Succeeded);
+    assert_eq!(recorded[1].state, ToolCallState::Succeeded);
+    assert_ne!(recorded[2].state, ToolCallState::Succeeded);
 }
 
 #[tokio::test]

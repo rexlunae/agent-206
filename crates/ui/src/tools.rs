@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 mod views;
 #[cfg(test)]
-pub(crate) use views::{EDIT_FILE, WEB_SEARCH};
+pub(crate) use views::{EDIT_FILE, HELPER_SPAWN, WEB_SEARCH};
 
 fn capability_list(capabilities: &std::collections::BTreeSet<a206_core::Capability>) -> String {
     capabilities
@@ -62,7 +62,35 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
         if let Some(reduction) = call.reduction.as_ref() {
             Text { tone: TextTone::Muted, {reduction_note(reduction)} }
         }
+        // A graph that handed back reports where and why to the model,
+        // which continues from there (GRF-027).
+        if call.state == ToolCallState::Failed && !call.steps.is_empty() && let Some(output) = call.output.clone() {
+            Disclosure { summary: rsx! { "What the graph told the model" },
+                pre { class: "a206-tool-output", "{output}" }
+            }
+        }
+        // A graph run's steps, each decided as a call of its own (GRF-061);
+        // open while one is still running or waiting for the user.
+        if !call.steps.is_empty() {
+            Disclosure {
+                summary: rsx! { {graph_steps_summary(&call.steps)} },
+                open: call.steps.iter().any(|step| !step.state.is_final()),
+                for step in call.steps.iter() {
+                    ToolTrace { key: "{step.id}", call: step.clone() }
+                }
+            }
+        }
     }
+}
+
+/// How many steps a graph run took, and how many succeeded.
+fn graph_steps_summary(steps: &[ToolCall]) -> String {
+    let done = steps
+        .iter()
+        .filter(|step| step.state == ToolCallState::Succeeded)
+        .count();
+    let noun = if steps.len() == 1 { "step" } else { "steps" };
+    format!("Graph {noun}: {} run, {done} succeeded", steps.len())
 }
 
 /// Which kinds of credential were removed before the model saw a result.
@@ -276,6 +304,7 @@ mod tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            steps: Vec::new(),
             timing: None,
         }
     }
@@ -324,6 +353,31 @@ mod tests {
         parent.mode = Mode::Chat;
         threads[1] = parent;
         assert_ne!(policy_revision(&threads, child_id), after_grant);
+    }
+    /// GRF-061: a graph run shows each of its steps under it, open while a
+    /// step waits, and what it told the model when it handed back.
+    #[test]
+    fn a_graph_run_shows_its_steps_and_its_report() {
+        let mut first = call(ToolCallState::Succeeded);
+        first.output = Some(Uuid::new_v4().to_string());
+        let waiting = call(ToolCallState::AwaitingApproval);
+        let mut graph = call(ToolCallState::Running);
+        graph.steps = vec![first.clone(), waiting.clone()];
+        let html = render(graph.clone());
+        assert!(
+            html.contains(&first.tool) && html.contains(&waiting.tool),
+            "{html}"
+        );
+        assert!(html.contains("Graph steps: 2 run, 1 succeeded"), "{html}");
+        assert!(html.contains("open"), "{html}");
+
+        graph.steps = vec![first];
+        graph.state = ToolCallState::Failed;
+        let report = Uuid::new_v4().to_string();
+        graph.output = Some(report.clone());
+        let html = render(graph);
+        assert!(html.contains("What the graph told the model"), "{html}");
+        assert!(html.contains(&report), "{html}");
     }
     #[test]
     fn a_tool_reported_failure_shows_its_explanation() {
