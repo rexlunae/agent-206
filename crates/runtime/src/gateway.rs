@@ -335,6 +335,28 @@ pub enum GatewayError {
     #[error("the web search services cannot be saved")]
     SearchServices(#[from] a206_core::web_search::SearchConfigError),
 }
+/// The folder `folder` in local `models_dir`, created if missing. It must be
+/// a real directory: a symlink planted there by another user of a shared
+/// models directory could otherwise send the download anywhere.
+fn model_folder(models_dir: &Path, folder: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(models_dir).map_err(GatewayError::DownloadDirectory)?;
+    let dir = models_dir.join(folder);
+    match std::fs::create_dir(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(GatewayError::DownloadDirectory(error));
+        }
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(GatewayError::DownloadDirectory)?;
+    check(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        GatewayError::Invalid(
+            "the model's folder in the models directory is not a plain directory",
+        ),
+    )?;
+    Ok(dir)
+}
+
 /// Download a Hub model's tokenizer beside it, unless one is already there.
 /// Locally it lands in `target_dir`, the model's folder; for an SSH instance
 /// it is staged in `target_dir` and uploaded into the model's `folder`.
@@ -2135,14 +2157,14 @@ impl Gateway {
             .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
                 path: file_path.clone(),
             })?;
-        let folder = crate::joshua::hub_model_folder(&repo_id)
-            .ok_or_else(|| crate::hub::HubError::InvalidRepoId {
+        let folder = crate::joshua::hub_model_folder(&repo_id).ok_or_else(|| {
+            crate::hub::HubError::InvalidRepoId {
                 repo: repo_id.clone(),
-            })?
-            .to_owned();
+            }
+        })?;
         // Joshua cannot load a GGUF without its tokenizer beside it, and GGUF
         // repos often leave it to the base model's repo.
-        let tokenizer = hub.find_tokenizer(&repo_id).await?;
+        let tokenizer = hub.find_tokenizer(&repo_id, &file.path).await?;
         if tokenizer.is_none() {
             tracing::warn!(repo = %repo_id, "no tokenizer.json found for this model or its base model");
         }
@@ -2179,16 +2201,21 @@ impl Gateway {
             let mut store = self.lock()?;
             let (dir, remote) = match &instance_config.host {
                 JoshuaHost::Local => (
-                    crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?
-                        .join(&folder),
+                    model_folder(
+                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                        &folder,
+                    )?,
                     None,
                 ),
-                JoshuaHost::Ssh { endpoint, .. } => (
-                    store.root.join("joshua-staging"),
-                    Some((endpoint.clone(), instance_config.models_dir.clone())),
-                ),
+                JoshuaHost::Ssh { endpoint, .. } => {
+                    let staging = store.root.join("joshua-staging");
+                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
+                    (
+                        staging,
+                        Some((endpoint.clone(), instance_config.models_dir.clone())),
+                    )
+                }
             };
-            std::fs::create_dir_all(&dir).map_err(GatewayError::DownloadDirectory)?;
             if remote.is_none() {
                 check(
                     !dir.join(&download.name).exists(),
@@ -4683,6 +4710,23 @@ fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_model_folder_must_be_a_plain_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let made = model_folder(&models, "ns--name").unwrap();
+        assert!(made.is_dir());
+        assert_eq!(model_folder(&models, "ns--name").unwrap(), made, "reused");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, models.join("planted")).unwrap();
+        assert!(matches!(
+            model_folder(&models, "planted"),
+            Err(GatewayError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn a_helper_is_told_the_agent_it_works_as() {

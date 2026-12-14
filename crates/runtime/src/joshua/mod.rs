@@ -1430,11 +1430,14 @@ fn remote_verify_command(backends: &[JoshuaBackend]) -> String {
 /// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
 /// and non-clobbering atomic rename into `models_dir/folder`. With
 /// `existing_ok`, a regular file already at the destination counts as done.
+/// Publication waits for exactly `size` bytes: if the SSH client dies, the
+/// remote `cat` sees end of input early and the short file is discarded.
 fn build_remote_upload_command(
     remote_dir: &str,
     folder: &str,
     file_name: &str,
     existing_ok: bool,
+    size: u64,
 ) -> String {
     let keep = if existing_ok {
         "{ [ -f \"$dest\" ] && [ ! -L \"$dest\" ] && cat >/dev/null && exit 0; true; } && "
@@ -1442,13 +1445,15 @@ fn build_remote_upload_command(
         ""
     };
     format!(
-        "mkdir -p \"{remote_dir}/{folder}\" && \
-         [ ! -L \"{remote_dir}\" ] && [ ! -L \"{remote_dir}/{folder}\" ] && \
+        "mkdir -p \"{remote_dir}\" && [ ! -L \"{remote_dir}\" ] && \
+         {{ [ -d \"{remote_dir}/{folder}\" ] || mkdir \"{remote_dir}/{folder}\"; }} && \
+         [ ! -L \"{remote_dir}/{folder}\" ] && [ -d \"{remote_dir}/{folder}\" ] && \
          dest=\"{remote_dir}/{folder}/{file_name}\" && \
          {keep}[ ! -e \"$dest\" ] && [ ! -L \"$dest\" ] && \
          tmp=$(mktemp \"{remote_dir}/{folder}/.a206-upload.XXXXXX\") && \
          trap 'rm -f -- \"$tmp\"' EXIT && \
          cat > \"$tmp\" && \
+         [ \"$(wc -c < \"$tmp\" | tr -d ' ')\" = {size} ] && \
          mv -n -- \"$tmp\" \"$dest\" && \
          [ -f \"$dest\" ] && [ ! -L \"$dest\" ] && \
          trap - EXIT"
@@ -1477,9 +1482,12 @@ pub async fn upload_verified_file_to_ssh(
         return Err(JoshuaError::ModelEscapes);
     }
     let remote_dir = remote_models_dir_expr(models_dir);
-    let remote_cmd = build_remote_upload_command(&remote_dir, folder, file_name, tokenizer);
     let file = std::fs::File::open(local_file).map_err(JoshuaError::MissingModel)?;
+    let size = file.metadata().map_err(JoshuaError::MissingModel)?.len();
+    let remote_cmd = build_remote_upload_command(&remote_dir, folder, file_name, tokenizer, size);
+    // A cancelled download drops this future; the SSH client must die with it.
     let out = build_ssh_command(endpoint, None, &remote_cmd)?
+        .kill_on_drop(true)
         .stdin(Stdio::from(file))
         .output()
         .await
@@ -1493,11 +1501,23 @@ pub async fn upload_verified_file_to_ssh(
 }
 
 /// The folder a model downloaded from Hub repository `repo_id` goes in under
-/// `models_dir`: the repository's name, so each model keeps its tokenizer
-/// beside it and two repos' tokenizers never collide.
-pub fn hub_model_folder(repo_id: &str) -> Option<&str> {
-    let name = repo_id.trim().trim_matches('/').rsplit('/').next()?;
-    valid_filename(name).then_some(name)
+/// `models_dir`: `namespace--name`, so each model keeps its tokenizer beside
+/// it and two namespaces' same-named repos never share one. The Hub forbids
+/// `--` and `..` inside either part, which keeps the mapping one-to-one.
+pub fn hub_model_folder(repo_id: &str) -> Option<String> {
+    let repo = repo_id.trim().trim_matches('/');
+    if !crate::hub::valid_repo_id(repo) {
+        return None;
+    }
+    let (namespace, name) = repo.split_once('/')?;
+    if [namespace, name]
+        .iter()
+        .any(|part| part.contains("--") || part.contains("..") || part.starts_with('.'))
+    {
+        return None;
+    }
+    let folder = format!("{namespace}--{name}");
+    valid_filename(&folder).then_some(folder)
 }
 
 #[cfg(test)]
@@ -1837,7 +1857,7 @@ mod tests {
         assert!(del.contains("pwd -P"));
         assert!(del.contains("case \"$parent\""));
 
-        let up = build_remote_upload_command("$HOME/models", "repo", "a.gguf", false);
+        let up = build_remote_upload_command("$HOME/models", "repo", "a.gguf", false, 5);
         assert!(up.contains("mktemp"));
         assert!(up.contains("[ ! -L \"$dest\" ]"));
         assert!(up.contains("mv -n"));
@@ -1853,6 +1873,7 @@ mod tests {
                 "Repo-GGUF",
                 file,
                 existing_ok,
+                body.len() as u64 + u64::from(body.ends_with('!')),
             );
             let mut child = Command::new("sh")
                 .arg("-c")
@@ -1869,6 +1890,9 @@ mod tests {
         let root = dir.path().join("models");
         let folder = root.join("Repo-GGUF");
 
+        // A transfer cut short (fewer bytes than expected) publishes nothing.
+        assert!(!upload(&root, "m.gguf", false, "short!").await);
+        assert!(!folder.join("m.gguf").exists());
         assert!(upload(&root, "m.gguf", false, "model").await);
         assert_eq!(
             std::fs::read_to_string(folder.join("m.gguf")).unwrap(),
@@ -1903,13 +1927,25 @@ mod tests {
     #[test]
     fn hub_models_get_a_folder_named_after_their_repository() {
         assert_eq!(
-            hub_model_folder("Qwen/Qwen4-35B-A3B-GGUF"),
-            Some("Qwen4-35B-A3B-GGUF")
+            hub_model_folder("Qwen/Qwen4-35B-A3B-GGUF").as_deref(),
+            Some("Qwen--Qwen4-35B-A3B-GGUF")
         );
-        assert_eq!(hub_model_folder("/ns/name/"), Some("name"));
-        assert_eq!(hub_model_folder("ns/..."), None);
-        assert_eq!(hub_model_folder("ns/.hidden"), None);
-        assert_eq!(hub_model_folder("ns/a b"), None);
+        assert_eq!(hub_model_folder("/ns/name/").as_deref(), Some("ns--name"));
+        assert_ne!(
+            hub_model_folder("alice/Models"),
+            hub_model_folder("bob/Models")
+        );
+        for bad in [
+            "ns/...",
+            "ns/.hidden",
+            "ns/a b",
+            "a--b/c",
+            "a/b--c",
+            ".ns/x",
+            "name",
+        ] {
+            assert_eq!(hub_model_folder(bad), None, "{bad}");
+        }
     }
 
     #[cfg(unix)]

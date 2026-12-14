@@ -252,18 +252,34 @@ impl HubClient {
         .collect())
     }
 
-    /// The `tokenizer.json` Joshua needs beside a GGUF from `repo_id`: the
-    /// repo's own, else its base model's. GGUF repos often ship without one.
-    /// A `tokenizer-compat/tokenizer.json` is preferred where a repo has both,
-    /// since it exists for loaders that cannot read the newer format.
-    pub async fn find_tokenizer(&self, repo_id: &str) -> Result<Option<HubTokenizer>> {
+    /// The `tokenizer.json` Joshua needs beside the GGUF at `gguf_path` in
+    /// `repo_id`: one in the GGUF's own directory, else the repo root's, else
+    /// its base model's. GGUF repos often ship without one. A
+    /// `tokenizer-compat/tokenizer.json` is preferred where a directory has
+    /// both, since it exists for loaders that cannot read the newer format.
+    pub async fn find_tokenizer(
+        &self,
+        repo_id: &str,
+        gguf_path: &str,
+    ) -> Result<Option<HubTokenizer>> {
         let repo = repo_id.trim().trim_matches('/');
         if !valid_repo_id(repo) {
             return Err(HubError::InvalidRepoId {
                 repo: repo.to_owned(),
             });
         }
-        if let Some(found) = self.tokenizer_in(repo, self.tree(repo).await?) {
+        let entries = self.tree(repo).await?;
+        let beside = gguf_path
+            .trim_start_matches('/')
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .filter(|dir| !dir.is_empty());
+        if let Some(dir) = beside
+            && let Some(found) = self.tokenizer_in(repo, dir, &entries)
+        {
+            return Ok(Some(found));
+        }
+        if let Some(found) = self.tokenizer_in(repo, "", &entries) {
             return Ok(Some(found));
         }
         for base in self.base_models(repo).await? {
@@ -271,7 +287,7 @@ impl HubClient {
             // next one may still serve a tokenizer.
             match self.tree(&base).await {
                 Ok(entries) => {
-                    if let Some(found) = self.tokenizer_in(&base, entries) {
+                    if let Some(found) = self.tokenizer_in(&base, "", &entries) {
                         return Ok(Some(found));
                     }
                 }
@@ -285,11 +301,17 @@ impl HubClient {
         Ok(None)
     }
 
-    fn tokenizer_in(&self, repo: &str, entries: Vec<TreeEntry>) -> Option<HubTokenizer> {
+    /// The preferred tokenizer in directory `dir` (`""` for the root) of `repo`.
+    fn tokenizer_in(&self, repo: &str, dir: &str, entries: &[TreeEntry]) -> Option<HubTokenizer> {
         TOKENIZER_PATHS.iter().find_map(|wanted| {
+            let wanted = if dir.is_empty() {
+                (*wanted).to_owned()
+            } else {
+                format!("{dir}/{wanted}")
+            };
             let entry = entries
                 .iter()
-                .find(|entry| entry.kind == "file" && entry.path == *wanted)?;
+                .find(|entry| entry.kind == "file" && entry.path == wanted)?;
             let lfs = entry.lfs.as_ref();
             let digest = match lfs.and_then(|lfs| lfs.oid.as_deref()) {
                 Some(oid) if is_sha256_hex(oid) => HubDigest::Sha256(oid.to_ascii_lowercase()),
@@ -673,6 +695,11 @@ mod tests {
                                     {"type": "file", "path": "tokenizer-compat/tokenizer.json", "size": 1,
                                      "oid": "c".repeat(40), "lfs": {"oid": sha, "size": 7}}
                                 ]),
+                                ("nested", _) => json!([
+                                    {"type": "file", "path": "tokenizer.json", "size": 6, "oid": blob},
+                                    {"type": "file", "path": "v2/m.gguf", "size": 1},
+                                    {"type": "file", "path": "v2/tokenizer.json", "size": 9, "oid": "d".repeat(40)}
+                                ]),
                                 ("quant" | "gated" | "lone", _) => json!([
                                     {"type": "file", "path": "m.gguf", "size": 1}
                                 ]),
@@ -699,7 +726,11 @@ mod tests {
         let origin = spawn_mock_hub(app).await;
         let client = HubClient::with_origin(&origin).unwrap();
 
-        let own = client.find_tokenizer("own/m-GGUF").await.unwrap().unwrap();
+        let own = client
+            .find_tokenizer("own/m-GGUF", "m.gguf")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(own.repo, "own/m-GGUF");
         assert_eq!(
             own.path, "tokenizer-compat/tokenizer.json",
@@ -709,7 +740,7 @@ mod tests {
         assert_eq!(own.digest, HubDigest::Sha256(sha));
 
         let base = client
-            .find_tokenizer("quant/m-GGUF")
+            .find_tokenizer("quant/m-GGUF", "m.gguf")
             .await
             .unwrap()
             .unwrap();
@@ -720,8 +751,33 @@ mod tests {
                 .ends_with("/org/base/resolve/main/tokenizer.json")
         );
 
-        let lone = client.find_tokenizer("lone/m-GGUF").await.unwrap();
+        let nested = client
+            .find_tokenizer("nested/m-GGUF", "v2/m.gguf")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            nested.path, "v2/tokenizer.json",
+            "the GGUF's own directory comes first"
+        );
+        let top = client
+            .find_tokenizer("nested/m-GGUF", "v1/m.gguf")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(top.path, "tokenizer.json", "else the root's");
+
+        let lone = client
+            .find_tokenizer("lone/m-GGUF", "m.gguf")
+            .await
+            .unwrap();
         assert!(lone.is_none(), "an unusual base_model shape names nothing");
-        assert!(client.find_tokenizer("gated/m").await.unwrap().is_none());
+        assert!(
+            client
+                .find_tokenizer("gated/m", "m.gguf")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }
