@@ -74,7 +74,7 @@ pub const MAX_OPEN_REQUESTS: usize = 8;
 pub const MAX_SETTLED_REQUESTS: usize = 16;
 
 /// A request an agent made with [`REQUEST`], kept on its conversation until
-/// the user settles it (APP-034).
+/// the user settles it (APP-022).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppRequest {
     /// The gateway's ID for it.
@@ -134,10 +134,12 @@ impl ChangeRequest {
             })
             .collect()
     }
-    /// The gateway can apply it for the user: it proposes values, and the
-    /// gateway can apply each from a value.
+    /// The gateway can apply it for the user: it proposes values, the
+    /// gateway can apply each from a value, and it asks for nothing else in
+    /// words, which applying would leave undone.
     pub fn applies(&self) -> bool {
         !self.changes.is_empty()
+            && self.details.as_deref().is_none_or(|d| d.trim().is_empty())
             && self.changes.len() == self.proposed().len()
             && self
                 .proposed()
@@ -733,7 +735,7 @@ impl Setting {
     }
 
     /// The gateway can apply a proposed value of it when the user asks
-    /// (APP-035): the settings agents may change, the default tool budget
+    /// (APP-023): the settings agents may change, the default tool budget
     /// and program directories. Lists of connections, messengers, servers,
     /// credentials, prompts and skills are changed by the user on the page.
     pub fn user_applies(self) -> bool {

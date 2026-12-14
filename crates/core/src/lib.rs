@@ -1033,7 +1033,7 @@ pub struct Thread {
     pub prompts: Vec<UserPrompt>,
     /// Changes the conversation's agent asked the user for with
     /// `app_request`: open ones until the user settles them, then the
-    /// newest settled ones (docs/spec/app.md, APP-034).
+    /// newest settled ones (docs/spec/app.md, APP-022).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub app_requests: Vec<app::AppRequest>,
     /// The messenger chat this thread converses with, if any.
@@ -1909,7 +1909,7 @@ pub enum Command {
         prompt: Id,
         answer: PromptAnswer,
     },
-    /// Settle a change an agent asked for in `thread` (APP-034): apply its
+    /// Settle a change an agent asked for in `thread` (APP-022): apply its
     /// proposed values, mark it done or dismiss it. Only a client sends it.
     SettleAppRequest {
         thread: Id,

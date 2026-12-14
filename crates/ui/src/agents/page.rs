@@ -99,6 +99,7 @@ fn AgentPage(id: String) -> Element {
             }
         },
         PageColumn {
+            crate::app_requests::RequestsOnPage {}
             Breadcrumb { label: name!("Agent navigation"),
                 Crumb { href: Route::Prompts {}.to_string(), "Agents" }
                 Crumb { "{definition.name}" }

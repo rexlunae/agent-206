@@ -71,6 +71,7 @@ pub(crate) fn Overview() -> Element {
     let line = at_a_glance(summary.waiting, summary.running);
     rsx! { View { icon: Route::Workspace {}.icon(), title: Route::Workspace {}.label().to_string(),
         PageColumn {
+            crate::app_requests::RequestsOnPage {}
             // The theme's own surface leads the page, so the chosen design
             // and palette color it at once.
             Card { variant: CardVariant::Feature,

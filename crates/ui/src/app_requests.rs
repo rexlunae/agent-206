@@ -382,4 +382,49 @@ mod tests {
             "{html}"
         );
     }
+
+    fn asking(requests: Vec<AppRequest>) -> Thread {
+        let mut thread = Thread::new(text(), Mode::Chat);
+        thread.app_requests = requests;
+        thread
+    }
+
+    /// The work board opened without a project shows the first project's
+    /// requests, as it shows that project's board.
+    #[test]
+    fn the_default_work_board_lists_its_projects_requests() {
+        let mut snapshot = crate::empty_snapshot();
+        let project = |name: String| a206_core::Project {
+            id: Uuid::new_v4(),
+            name,
+            root: text(),
+            manager: Uuid::new_v4(),
+        };
+        let (first, second) = (project(text()), project(text()));
+        let shown = request(Place::Work, Some(first.id.to_string()), 1, vec![]);
+        let other = request(Place::Work, Some(second.id.to_string()), 2, vec![]);
+        snapshot.projects = vec![first, second];
+        snapshot.threads = vec![asking(vec![shown.clone(), other.clone()])];
+        let html = crate::route::tests::render_page(
+            snapshot,
+            || rsx! { crate::operations::Work { project: None } },
+        );
+        assert!(html.contains(&shown.request.why), "{html}");
+        assert!(!html.contains(&other.request.why));
+    }
+
+    /// Pages that are not a `PageFrame` list their requests too, from the
+    /// place the shell names.
+    #[test]
+    fn home_lists_its_requests() {
+        let mut snapshot = crate::empty_snapshot();
+        let home = request(Place::Home, None, 1, vec![]);
+        snapshot.threads = vec![asking(vec![home.clone()])];
+        let html = crate::route::tests::render_page(snapshot, || {
+            use_context_provider(|| PlaceHere(Signal::new(Some((Place::Home, None)))));
+            rsx! { crate::pages::Overview {} }
+        });
+        assert!(html.contains(&home.request.why), "{html}");
+        assert!(!html.contains("Open Home"));
+    }
 }

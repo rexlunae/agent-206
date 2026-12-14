@@ -205,7 +205,7 @@ async fn settle(
     .await
 }
 
-/// APP-021, APP-034: a request is checked, kept on its conversation and
+/// APP-021, APP-022: a request is checked, kept on its conversation and
 /// changes nothing until the user settles it.
 #[tokio::test]
 async fn a_request_is_checked_kept_and_changes_nothing() {
@@ -286,7 +286,7 @@ async fn a_request_is_checked_kept_and_changes_nothing() {
     assert_eq!(full.kind, ErrorKind::Conflict);
 }
 
-/// APP-035: the user applies what the gateway can apply, marks the rest
+/// APP-023: the user applies what the gateway can apply, marks the rest
 /// done or dismisses it; each request settles once.
 #[tokio::test]
 async fn the_user_settles_a_request() {
@@ -374,6 +374,57 @@ async fn the_user_settles_a_request() {
         matches!(unknown, Reply::Error(ref e) if e.kind == ErrorKind::NotFound),
         "{unknown:?}"
     );
+}
+
+/// APP-023: a request that also asks for something in words is not
+/// applied, since applying would settle what it leaves undone.
+#[tokio::test]
+async fn a_request_with_words_is_not_applied() {
+    use a206_core::app::Settle;
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let before = gateway.snapshot().unwrap().settings;
+    call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "settings.general", "why": word(), "details": word(), "changes": [
+            {"setting": "default_tool_budget", "value": {"rounds": before.default_tool_budget.rounds % 200 + 3}}]}),
+    )
+    .unwrap();
+    let [both] = <[_; 1]>::try_from(requests(&gateway, thread)).unwrap();
+    assert!(!both.request.applies());
+    let refused = settle(&gateway, thread, both.id, Settle::Apply).await;
+    assert!(
+        matches!(refused, Reply::Error(ref e) if e.kind == ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    assert_eq!(gateway.snapshot().unwrap().settings, before);
+}
+
+/// APP-022: the conversation keeps the requests settled most recently,
+/// whenever they were made.
+#[tokio::test]
+async fn the_latest_settled_requests_are_kept() {
+    use a206_core::app::{AppRequestState, Settle};
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let ask = || json!({"place": "home", "why": word(), "details": word()});
+    call_in(&host, thread, app::REQUEST, ask()).unwrap();
+    let old = requests(&gateway, thread)[0].id;
+    for _ in 0..app::MAX_SETTLED_REQUESTS {
+        call_in(&host, thread, app::REQUEST, ask()).unwrap();
+        let newest = requests(&gateway, thread).last().unwrap().id;
+        assert_eq!(
+            settle(&gateway, thread, newest, Settle::Dismiss).await,
+            Reply::Ok
+        );
+    }
+    assert_eq!(settle(&gateway, thread, old, Settle::Done).await, Reply::Ok);
+    let kept = requests(&gateway, thread);
+    assert_eq!(kept.len(), app::MAX_SETTLED_REQUESTS);
+    let last = kept.last().unwrap();
+    assert_eq!((last.id, last.state), (old, AppRequestState::Done));
 }
 
 #[test]

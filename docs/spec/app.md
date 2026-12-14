@@ -65,14 +65,16 @@ names a place can have it opened on whatever client the user is using.
 - **APP-022** The gateway MUST keep each request on its conversation until the
   user settles it: applied, marked done, or dismissed. A conversation holds at
   most 8 open requests; past that a new request is refused until the user
-  settles one. The agent reads the place again to see its requests and what
+  settles one. It keeps the 16 most recently settled. The agent reads the place again to see its requests and what
   the user did with each.
 - **APP-023** The user MAY settle a request by applying its proposed values
   only when every proposed value is of a setting the gateway can apply from a
-  value: the settings an agent may change itself, the default tool budget and
-  program directories. The gateway MUST validate and save them exactly as the
-  user's own edit (APP-011). Any other request the user carries out on the
-  page and then marks done.
+  value (the settings an agent may change itself, the default tool budget and
+  program directories) and the request asks for nothing else in words. The
+  gateway MUST validate and save them exactly as the user's own edit
+  (APP-011), and MUST settle the request in the same step, so a request
+  settled meanwhile applies nothing. Any other request the user carries out
+  on the page and then marks done.
 
 ## Opening the app for the user
 

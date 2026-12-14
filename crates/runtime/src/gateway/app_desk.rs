@@ -1,6 +1,7 @@
 //! The gateway as the app tools (`crate::app_tool`) reach it: the state as
 //! it stands, and changes to the settings agents may change (APP-010).
 use super::{Gateway, GatewayError, Result};
+use crate::store::Store;
 use a206_core::{
     ErrorReport, EventKind, Id, Reply, Snapshot,
     app::{
@@ -85,7 +86,7 @@ impl AppDesk {
     }
 
     /// Keep `request`, made by tool call `call`, on `thread` until the user
-    /// settles it (APP-034). Refused while the conversation already has
+    /// settles it (APP-022). Refused while the conversation already has
     /// [`MAX_OPEN_REQUESTS`] open.
     pub fn record(
         &self,
@@ -130,82 +131,163 @@ impl AppDesk {
 }
 
 impl Gateway {
-    /// Settle an agent's request for the user (APP-034, APP-035). Applying
+    /// Settle an agent's request for the user (APP-022, APP-023). Applying
     /// saves the proposed values through [`Gateway::save_settings`], at the
-    /// revision they were applied to, then marks the request applied; a
-    /// request with any value the gateway cannot apply is refused whole.
+    /// revision they were applied to, and marks the request applied in the
+    /// same transaction; a request with any value the gateway cannot apply,
+    /// or with details in words, is refused whole.
     pub(super) fn settle_app_request(
         &self,
         thread: Id,
         request: Id,
         settle: Settle,
     ) -> Result<Reply> {
-        let pending = {
-            let store = self.lock()?;
-            let found = store
-                .state
-                .thread(thread)
-                .ok_or(GatewayError::NotFound("conversation"))?
-                .app_requests
-                .iter()
-                .find(|r| r.id == request)
-                .ok_or(GatewayError::NotFound("request"))?;
-            if found.state != AppRequestState::Open {
-                return Err(GatewayError::Conflict("this request is already settled"));
-            }
-            match settle {
-                Settle::Apply => {
-                    if !found.request.applies() {
-                        return Err(GatewayError::Denied(
-                            "the app does not apply these values; make the change on the page and mark the request done",
-                        ));
-                    }
-                    let mut settings = store.state.settings.clone();
-                    let listed = |key: &a206_core::ModelKey| store.state.model(key).is_some();
-                    for (setting, value) in found.request.proposed() {
-                        setting.apply_for_user(&mut settings, &value, listed)?;
-                    }
-                    Some(settings)
-                }
-                Settle::Done | Settle::Dismiss => None,
-            }
-        };
-        if let Some(settings) = pending {
-            self.save_settings(Box::new(settings))?;
-        }
         let outcome = match settle {
             Settle::Apply => AppRequestState::Applied,
             Settle::Done => AppRequestState::Done,
             Settle::Dismiss => AppRequestState::Dismissed,
         };
-        let mut store = self.lock()?;
-        let state = store.thread_mut(thread)?;
-        let Some(found) = state.app_requests.iter_mut().find(|r| r.id == request) else {
-            return Err(GatewayError::NotFound("request"));
-        };
-        if found.state != AppRequestState::Open {
-            return Err(GatewayError::Conflict("this request is already settled"));
-        }
-        found.state = outcome;
-        // Keep every open request and the newest settled ones.
-        let settled = state
-            .app_requests
-            .iter()
-            .filter(|r| r.state != AppRequestState::Open)
-            .count();
-        let mut drop = settled.saturating_sub(MAX_SETTLED_REQUESTS);
-        state.app_requests.retain(|r| {
-            if drop > 0 && r.state != AppRequestState::Open {
-                drop -= 1;
-                return false;
-            }
-            true
-        });
-        store.persist(Some(EventKind::AppRequestSettled {
+        let event = EventKind::AppRequestSettled {
             thread,
             request,
             state: outcome,
-        }))?;
-        Ok(Reply::Ok)
+        };
+        if settle != Settle::Apply {
+            let mut store = self.lock()?;
+            open_request(&store, thread, request)?;
+            settle_in(&mut store, thread, request, outcome);
+            store.persist(Some(event))?;
+            return Ok(Reply::Ok);
+        }
+        let settings = {
+            let store = self.lock()?;
+            let found = open_request(&store, thread, request)?;
+            if !found.request.applies() {
+                return Err(GatewayError::Denied(
+                    "the app does not apply this request; make the change on the page and mark the request done",
+                ));
+            }
+            let mut settings = store.state.settings.clone();
+            let listed = |key: &a206_core::ModelKey| store.state.model(key).is_some();
+            for (setting, value) in found.request.proposed() {
+                setting.apply_for_user(&mut settings, &value, listed)?;
+            }
+            settings
+        };
+        // The request is checked again under the lock the settings are saved
+        // under, and settled in their transaction: a request settled
+        // meanwhile (say, dismissed in another window) applies nothing.
+        self.save_settings_with(Box::new(settings), |store| {
+            open_request(store, thread, request)?;
+            Ok(move |store: &mut Store| {
+                settle_in(store, thread, request, outcome);
+                vec![event]
+            })
+        })
+    }
+}
+
+/// The open request `request` of `thread`.
+fn open_request(store: &Store, thread: Id, request: Id) -> Result<&AppRequest> {
+    let found = store
+        .state
+        .thread(thread)
+        .ok_or(GatewayError::NotFound("conversation"))?
+        .app_requests
+        .iter()
+        .find(|r| r.id == request)
+        .ok_or(GatewayError::NotFound("request"))?;
+    if found.state != AppRequestState::Open {
+        return Err(GatewayError::Conflict("this request is already settled"));
+    }
+    Ok(found)
+}
+
+/// Mark a checked open request settled and move it after every other, so
+/// settled requests stay in the order they were settled; then keep only the
+/// newest [`MAX_SETTLED_REQUESTS`] settled ones.
+fn settle_in(store: &mut Store, thread: Id, request: Id, outcome: AppRequestState) {
+    let Ok(state) = store.thread_mut(thread) else {
+        return;
+    };
+    let Some(at) = state.app_requests.iter().position(|r| r.id == request) else {
+        return;
+    };
+    let mut settled = state.app_requests.remove(at);
+    settled.state = outcome;
+    state.app_requests.push(settled);
+    let count = state
+        .app_requests
+        .iter()
+        .filter(|r| r.state != AppRequestState::Open)
+        .count();
+    let mut drop = count.saturating_sub(MAX_SETTLED_REQUESTS);
+    state.app_requests.retain(|r| {
+        if drop > 0 && r.state != AppRequestState::Open {
+            drop -= 1;
+            return false;
+        }
+        true
+    });
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::app::ChangeRequest;
+
+    /// APP-023: applying checks the request again under the lock the
+    /// settings are saved under, so a request settled after Apply read it
+    /// (say, dismissed in another window) applies nothing.
+    #[test]
+    fn a_request_settled_meanwhile_applies_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        let thread = {
+            let mut store = gateway.lock().unwrap();
+            let created = a206_core::Thread::new("asking".into(), a206_core::Mode::Chat);
+            let id = created.id;
+            store.state.threads.push(created);
+            store.persist(None).unwrap();
+            id
+        };
+        let request = gateway
+            .app_desk()
+            .record(
+                thread,
+                "call",
+                ChangeRequest {
+                    place: "settings.general".into(),
+                    id: None,
+                    why: "why".into(),
+                    changes: vec![],
+                    details: Some("details".into()),
+                },
+            )
+            .unwrap();
+        let before = gateway.snapshot().unwrap().settings;
+        let mut changed = before.clone();
+        changed.default_tool_budget.rounds = before.default_tool_budget.rounds % 200 + 3;
+        // Dismissed after Apply read it open, before the save.
+        gateway
+            .settle_app_request(thread, request, Settle::Dismiss)
+            .unwrap();
+        let refused = gateway.save_settings_with(Box::new(changed), |store| {
+            open_request(store, thread, request)?;
+            Ok(|_: &mut Store| Vec::new())
+        });
+        assert!(
+            matches!(refused, Err(GatewayError::Conflict(_))),
+            "{refused:?}"
+        );
+        let after = gateway.snapshot().unwrap();
+        assert_eq!(after.settings, before);
+        let states: Vec<_> = after
+            .thread(thread)
+            .unwrap()
+            .app_requests
+            .iter()
+            .map(|r| r.state)
+            .collect();
+        assert_eq!(states, [AppRequestState::Dismissed]);
     }
 }

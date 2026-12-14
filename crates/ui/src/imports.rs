@@ -136,6 +136,7 @@ pub(crate) fn ImportDialog(onclose: EventHandler<()>) -> Element {
                 });
             } } },
             Stack {
+                crate::app_requests::RequestsAt { place: a206_core::app::Place::Import }
                 Steps { label: name!("Import steps"),
                     for part in Part::ALL {
                         ImportStep { key: "{part:?}", part, current: part == shown, state: part.state(has_review, outcome()),
