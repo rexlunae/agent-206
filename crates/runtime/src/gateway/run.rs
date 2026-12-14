@@ -135,6 +135,32 @@ pub(super) enum Ended {
     Cancelled,
     Failed(GatewayError),
 }
+/// What an automatic compaction did to the run's history before a round.
+enum AutoCompaction {
+    /// A summary replaced the earlier turns; the history is smaller.
+    Compacted,
+    /// Nothing was summarized (only recent turns, or no reduction).
+    Unchanged,
+    /// The run ends now.
+    Ended(Ended),
+}
+/// Whether a provider refused a request before streaming because the
+/// history does not fit its context window. Only the short machine code is
+/// matched; the rest of an error body may echo the prompt and is never read.
+fn context_length_exceeded(error: &provider::ProviderError) -> bool {
+    matches!(
+        error,
+        provider::ProviderError::Status {
+            status,
+            code: Some(code),
+            ..
+        } if (*status == 400 || *status == 413)
+            && matches!(
+                code.as_str(),
+                "context_length_exceeded" | "prompt_too_long" | "exceed_context_size_error"
+            )
+    )
+}
 /// What a native run needs that does not change between rounds.
 pub(super) struct Native {
     pub thread: Id,
@@ -549,6 +575,9 @@ impl Gateway {
         let mut calls_used = 0;
         let mut repeats = tool_calls::Repeats::default();
         let mut round = 0;
+        // Set after a context-overflow compaction until a request succeeds, so
+        // a provider that keeps refusing cannot loop the run forever.
+        let mut recovered_overflow = false;
         // The previous request's input tokens: before the first round, the
         // last request of the previous run.
         let mut last_input = self
@@ -617,50 +646,12 @@ impl Gateway {
                 continue;
             }
             if over && !flush {
-                let compacted = self
-                    .compact(compaction::Request {
-                        thread: run.thread,
-                        config: &run.config,
-                        info: &run.info,
-                        root: &run.root,
-                        cancel: &run.cancel,
-                        trigger: CompactionTrigger::Automatic,
-                        keep_turns: compaction::KEEP_DURING_RUN,
-                        input_tokens: last_input,
-                    })
-                    .await;
-                match compacted {
-                    // The summary request is part of what this run cost.
-                    Ok(usage) => {
-                        total = Some(match total.take() {
-                            None => usage,
-                            Some(sum) => add_usage(sum, &usage),
-                        });
-                        let budget = effective_budget(&*self.lock()?, run.thread)?;
-                        if let Err(error) =
-                            self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
-                        {
-                            return Ok(Ended::Failed(error.into()));
-                        }
-                    }
-                    // Only the current turns are in context; send them as they are.
-                    Err(GatewayError::Compaction(CompactionError::NothingToCompact)) => {}
-                    Err(GatewayError::Compaction(CompactionError::NoReduction(usage))) => {
-                        total = Some(match total.take() {
-                            None => usage,
-                            Some(sum) => add_usage(sum, &usage),
-                        });
-                        let budget = effective_budget(&*self.lock()?, run.thread)?;
-                        if let Err(error) =
-                            self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
-                        {
-                            return Ok(Ended::Failed(error.into()));
-                        }
-                    }
-                    Err(GatewayError::Compaction(CompactionError::Cancelled)) => {
-                        return Ok(Ended::Cancelled);
-                    }
-                    Err(error) => return Ok(Ended::Failed(error)),
+                match self
+                    .compact_run_history(run, &mut total, last_input)
+                    .await?
+                {
+                    AutoCompaction::Ended(ended) => return Ok(ended),
+                    AutoCompaction::Compacted | AutoCompaction::Unchanged => {}
                 }
                 // Send what the compaction left, with the tools offered now.
                 view = self.view(run.thread)?;
@@ -711,8 +702,34 @@ impl Gateway {
                 .stream_round(run, &round_prompt, &view.thread, broker, &offered)
                 .await?
             {
-                Some(Ok(turn)) => turn,
-                Some(Err(error)) => return Ok(Ended::Failed(error.into())),
+                Some(Ok(turn)) => {
+                    recovered_overflow = false;
+                    turn
+                }
+                Some(Err(error)) => {
+                    // The context usage was unknown (a model switch, or after
+                    // a compaction) or a round grew past the window before the
+                    // provider reported it: summarize what the window cannot
+                    // hold and retry this round once.
+                    if context_length_exceeded(&error)
+                        && !recovered_overflow
+                        && compaction::compactable(&view.thread, compaction::KEEP_DURING_RUN)
+                    {
+                        match self
+                            .compact_run_history(run, &mut total, last_input)
+                            .await?
+                        {
+                            AutoCompaction::Compacted => {
+                                recovered_overflow = true;
+                                round -= 1;
+                                continue;
+                            }
+                            AutoCompaction::Unchanged => {}
+                            AutoCompaction::Ended(ended) => return Ok(ended),
+                        }
+                    }
+                    return Ok(Ended::Failed(error.into()));
+                }
                 None => return Ok(Ended::Cancelled),
             };
             // Only a flush round the model completed counts as offered.
@@ -800,6 +817,64 @@ impl Gateway {
                     return Ok(Ended::Cancelled);
                 }
             }
+        }
+    }
+    /// Compact the run's history for an automatic compaction, folding the
+    /// summary request's usage into `total` and checking the token budget.
+    async fn compact_run_history(
+        &self,
+        run: &Native,
+        total: &mut Option<Usage>,
+        input_tokens: Option<u64>,
+    ) -> Result<AutoCompaction> {
+        match self
+            .compact(compaction::Request {
+                thread: run.thread,
+                config: &run.config,
+                info: &run.info,
+                root: &run.root,
+                cancel: &run.cancel,
+                trigger: CompactionTrigger::Automatic,
+                keep_turns: compaction::KEEP_DURING_RUN,
+                input_tokens,
+            })
+            .await
+        {
+            // The summary request is part of what this run cost.
+            Ok(usage) => {
+                *total = Some(match total.take() {
+                    None => usage,
+                    Some(sum) => add_usage(sum, &usage),
+                });
+                let budget = effective_budget(&*self.lock()?, run.thread)?;
+                if let Err(error) =
+                    self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+                {
+                    return Ok(AutoCompaction::Ended(Ended::Failed(error.into())));
+                }
+                Ok(AutoCompaction::Compacted)
+            }
+            // Only the current turns are in context; send them as they are.
+            Err(GatewayError::Compaction(CompactionError::NothingToCompact)) => {
+                Ok(AutoCompaction::Unchanged)
+            }
+            Err(GatewayError::Compaction(CompactionError::NoReduction(usage))) => {
+                *total = Some(match total.take() {
+                    None => usage,
+                    Some(sum) => add_usage(sum, &usage),
+                });
+                let budget = effective_budget(&*self.lock()?, run.thread)?;
+                if let Err(error) =
+                    self.within_tokens_today(run.thread, total.as_ref(), budget.tokens)?
+                {
+                    return Ok(AutoCompaction::Ended(Ended::Failed(error.into())));
+                }
+                Ok(AutoCompaction::Unchanged)
+            }
+            Err(GatewayError::Compaction(CompactionError::Cancelled)) => {
+                Ok(AutoCompaction::Ended(Ended::Cancelled))
+            }
+            Err(error) => Ok(AutoCompaction::Ended(Ended::Failed(error))),
         }
     }
     /// List the tools a round may offer: every tool not denied to the
