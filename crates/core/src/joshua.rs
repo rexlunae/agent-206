@@ -300,6 +300,11 @@ pub struct JoshuaInstanceState {
     /// GPU backends found on this host by the last refresh or install.
     #[serde(default)]
     pub host_backends: Option<JoshuaHostBackends>,
+    /// The backends of the build this instance installed and launches, each
+    /// build in its own root; `None` for an instance installed before builds
+    /// had their own roots, which launches any `joshua` on the host account.
+    #[serde(default)]
+    pub installed_backends: Option<Vec<JoshuaBackend>>,
 }
 
 impl JoshuaInstanceState {
@@ -314,6 +319,7 @@ impl JoshuaInstanceState {
             deploy_running: false,
             deploy_log: Vec::new(),
             host_backends: None,
+            installed_backends: None,
         }
     }
 

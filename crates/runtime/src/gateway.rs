@@ -1420,20 +1420,26 @@ impl Gateway {
     }
 
     async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
-        let (config, root) = {
+        let (config, build, root) = {
             let store = self.lock()?;
             let instance = store
                 .state
                 .joshua_instance(id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
-            (instance.config.clone(), store.root.clone())
+            (
+                instance.config.clone(),
+                instance.installed_backends.clone(),
+                store.root.clone(),
+            )
         };
 
         let auth = self.joshua_auth(&config)?;
 
         let (pid, generation) = {
             let mut manager = self.joshua.lock().await;
-            manager.start_instance(&config, &root).await?
+            manager
+                .start_instance(&config, build.as_deref(), &root)
+                .await?
         };
 
         // Mark Starting immediately so the process stays controllable even if interrupted.
@@ -1509,7 +1515,7 @@ impl Gateway {
                     return Err(err.into());
                 }
             };
-        let detection = crate::joshua::detect_binary(&config.host)
+        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
             .await
             .unwrap_or_default();
 
@@ -1642,14 +1648,13 @@ impl Gateway {
     }
 
     async fn refresh_joshua_instance(&self, id: Id) -> Result<Reply> {
-        let config = {
+        let (config, build) = {
             let store = self.lock()?;
-            store
+            let instance = store
                 .state
                 .joshua_instance(id)
-                .ok_or(crate::joshua::JoshuaError::NotFound)?
-                .config
-                .clone()
+                .ok_or(crate::joshua::JoshuaError::NotFound)?;
+            (instance.config.clone(), instance.installed_backends.clone())
         };
         let managed_pid = {
             let mut manager = self.joshua.lock().await;
@@ -1657,7 +1662,7 @@ impl Gateway {
         };
         let auth = self.joshua_auth(&config)?;
         let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
-        let detection = crate::joshua::detect_binary(&config.host)
+        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
             .await
             .unwrap_or_default();
         // Shown as a recommendation only; a failed probe leaves the last one.
@@ -1789,6 +1794,7 @@ impl Gateway {
         // Detached background install/update job; streams output lines into `deploy_log`
         // and updates `deploy_running` + `installed_version` on completion.
         let gateway = self.clone();
+        let installed = backends.clone();
         tokio::spawn(async move {
             let gw_line = gateway.clone();
             let result = crate::joshua::install_or_update(&host, update, &backends, move |line| {
@@ -1819,6 +1825,7 @@ impl Gateway {
                     Ok(detection) => {
                         inst.installed_version = detection.installed_version;
                         inst.binary_path = detection.binary_path;
+                        inst.installed_backends = Some(installed);
                         inst.push_deploy_line("Install complete.".to_owned());
                     }
                     Err(err) => {

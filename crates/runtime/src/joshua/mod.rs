@@ -73,6 +73,12 @@ pub enum JoshuaError {
     StartupExited { detail: String },
     #[error("Joshua did not answer /v1/models before the startup deadline")]
     StartupTimeout,
+    #[error("the GPU probe did not finish in time")]
+    ProbeTimeout,
+    #[error(
+        "the new joshua build ({build}) does not run; for CUDA, check that the CUDA runtime libraries are on the host's loader path"
+    )]
+    InstalledUnusable { build: String },
     #[error("Joshua API error")]
     Api(#[from] client::JoshuaApiError),
     #[error("install or update command failed with exit status {status}")]
@@ -98,7 +104,7 @@ impl crate::error::Classified for JoshuaError {
             | Self::ModelEscapes => ErrorKind::InvalidRequest,
             Self::MissingModel(_) => return None,
             Self::Api(err) => return crate::error::classify(err),
-            Self::StartupTimeout => ErrorKind::Timeout,
+            Self::StartupTimeout | Self::ProbeTimeout => ErrorKind::Timeout,
             Self::NoHome
             | Self::ModelsDirectory(_)
             | Self::Log(_)
@@ -107,6 +113,7 @@ impl crate::error::Classified for JoshuaError {
             | Self::Stop(_)
             | Self::StartupExited { .. }
             | Self::DeployFailed { .. }
+            | Self::InstalledUnusable { .. }
             | Self::CommandIo(_) => ErrorKind::Unavailable,
         })
     }
@@ -316,8 +323,69 @@ fn build_serve_args(
     args
 }
 
-/// Resolve the local `joshua` executable, checking both `PATH` and `$HOME/.cargo/bin/joshua`.
-fn resolve_local_joshua_binary() -> PathBuf {
+/// Where the CUDA toolkit's compiler usually lives when it is not on `PATH`.
+const CUDA_BIN: &str = "/usr/local/cuda/bin:/opt/cuda/bin";
+/// Where the CUDA runtime libraries a CUDA build links usually live when the
+/// host's loader is not configured for them.
+const CUDA_LIB: &str = "/usr/local/cuda/lib64:/opt/cuda/lib64";
+
+/// The name of a build with `backends`: its sorted feature names, or `cpu`.
+fn build_key(backends: &[JoshuaBackend]) -> String {
+    let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
+    features.sort_unstable();
+    features.dedup();
+    if features.is_empty() {
+        "cpu".to_owned()
+    } else {
+        features.join("-")
+    }
+}
+
+/// Each build installs under its own Cargo root, relative to `$HOME`, so two
+/// instances on one host account never replace each other's executable.
+fn build_root(backends: &[JoshuaBackend]) -> String {
+    format!(".cargo/joshua-builds/{}", build_key(backends))
+}
+
+/// The shell lines that set up `PATH` (and, for CUDA, the loader path) for a
+/// remote command running `build`, or any `joshua` on the account when the
+/// instance was installed before builds had their own roots.
+fn remote_env(build: Option<&[JoshuaBackend]>) -> String {
+    let Some(backends) = build else {
+        return "export PATH=\"$HOME/.cargo/bin:$PATH\"; ".to_owned();
+    };
+    let mut env = format!(
+        "export PATH=\"$HOME/{}/bin:$HOME/.cargo/bin:$PATH\"; ",
+        build_root(backends)
+    );
+    if backends.contains(&JoshuaBackend::Cuda) {
+        env.push_str(&format!(
+            "export LD_LIBRARY_PATH=\"${{LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}}{CUDA_LIB}\"; "
+        ));
+    }
+    env
+}
+
+/// Give a local command running `build` the CUDA loader path it may need.
+fn local_env(command: &mut Command, build: Option<&[JoshuaBackend]>) {
+    if build.is_some_and(|b| b.contains(&JoshuaBackend::Cuda)) {
+        let path = match std::env::var("LD_LIBRARY_PATH") {
+            Ok(existing) if !existing.is_empty() => format!("{existing}:{CUDA_LIB}"),
+            _ => CUDA_LIB.to_owned(),
+        };
+        command.env("LD_LIBRARY_PATH", path);
+    }
+}
+
+/// Resolve the local `joshua` executable: the instance's own build when it
+/// has one, otherwise `PATH` or `$HOME/.cargo/bin/joshua`.
+fn resolve_local_joshua_binary(build: Option<&[JoshuaBackend]>) -> PathBuf {
+    if let (Some(backends), Some(home)) = (build, std::env::var_os("HOME")) {
+        return PathBuf::from(home)
+            .join(build_root(backends))
+            .join("bin")
+            .join("joshua");
+    }
     if let Some(found) = find_in_path("joshua") {
         return PathBuf::from(found);
     }
@@ -339,10 +407,12 @@ fn build_local_serve_command(
     bind_port: u16,
     options: &JoshuaServeOptions,
     clear_api_key: bool,
+    build: Option<&[JoshuaBackend]>,
 ) -> Command {
     let args = build_serve_args(models_dir_arg, bind_port, options);
-    let mut cmd = Command::new(resolve_local_joshua_binary());
+    let mut cmd = Command::new(resolve_local_joshua_binary(build));
     cmd.args(args);
+    local_env(&mut cmd, build);
     if clear_api_key {
         // Prevent an ambient JOSHUA_API_KEY in the gateway's environment from
         // enabling auth on an unauthenticated managed server.
@@ -353,10 +423,15 @@ fn build_local_serve_command(
 
 /// Build the remote POSIX shell supervisor for SSH `joshua serve`.
 ///
-/// Prepends `$HOME/.cargo/bin` to `PATH` (matching `detect_binary` and `install_or_update`),
+/// Sets `PATH` to the instance's build (matching `detect_binary` and `install_or_update`),
 /// runs `joshua` in the background, and waits for stdin EOF so closing the SSH control
 /// channel (or a dropped connection) sends `SIGTERM` to this exact owned PID.
-fn build_remote_serve_command(remote_dir: &str, args: &[String], clear_api_key: bool) -> String {
+fn build_remote_serve_command(
+    remote_dir: &str,
+    args: &[String],
+    clear_api_key: bool,
+    build: Option<&[JoshuaBackend]>,
+) -> String {
     let joined = args
         .iter()
         .map(|a| format!("\"{a}\""))
@@ -367,9 +442,10 @@ fn build_remote_serve_command(remote_dir: &str, args: &[String], clear_api_key: 
     } else {
         ""
     };
+    let env = remote_env(build);
     format!(
-        "PATH=\"$HOME/.cargo/bin:$PATH\" sh -c '\
-         {env_prefix}mkdir -p \"{remote_dir}\" || exit; \
+        "sh -c '\
+         {env}{env_prefix}mkdir -p \"{remote_dir}\" || exit; \
          joshua {joined} </dev/null & \
          pid=$!; \
          trap \"kill $pid 2>/dev/null; wait $pid 2>/dev/null\" INT TERM HUP EXIT; \
@@ -447,6 +523,7 @@ impl Manager {
     pub async fn start_instance(
         &mut self,
         config: &JoshuaInstanceConfig,
+        build: Option<&[JoshuaBackend]>,
         root: &Path,
     ) -> Result<(u32, u64)> {
         validate_instance_config(config)?;
@@ -472,6 +549,7 @@ impl Manager {
                     config.local_port,
                     &config.options,
                     clear_api_key,
+                    build,
                 )
             }
             JoshuaHost::Ssh {
@@ -480,7 +558,8 @@ impl Manager {
             } => {
                 let remote_dir = remote_models_dir_expr(&config.models_dir);
                 let args = build_serve_args(&remote_dir, *remote_port, &config.options);
-                let remote_cmd = build_remote_serve_command(&remote_dir, &args, clear_api_key);
+                let remote_cmd =
+                    build_remote_serve_command(&remote_dir, &args, clear_api_key, build);
                 build_ssh_command(
                     endpoint,
                     Some((config.local_port, *remote_port)),
@@ -834,11 +913,18 @@ pub async fn probe_instance(
 }
 
 /// Detect whether `joshua` is installed on `host` and read its version and path.
-pub async fn detect_binary(host: &JoshuaHost) -> Result<BinaryDetection> {
+/// `build` is the instance's installed build, if it has its own root.
+pub async fn detect_binary(
+    host: &JoshuaHost,
+    build: Option<&[JoshuaBackend]>,
+) -> Result<BinaryDetection> {
     match host {
         JoshuaHost::Local => {
-            let bin = resolve_local_joshua_binary();
-            let version_out = Command::new(&bin).arg("--version").output().await;
+            let bin = resolve_local_joshua_binary(build);
+            let mut version = Command::new(&bin);
+            version.arg("--version");
+            local_env(&mut version, build);
+            let version_out = version.output().await;
             let Ok(out) = version_out else {
                 return Ok(BinaryDetection::default());
             };
@@ -862,8 +948,11 @@ pub async fn detect_binary(host: &JoshuaHost) -> Result<BinaryDetection> {
             })
         }
         JoshuaHost::Ssh { endpoint, .. } => {
-            let remote_cmd = "PATH=\"$HOME/.cargo/bin:$PATH\" command -v joshua && PATH=\"$HOME/.cargo/bin:$PATH\" joshua --version";
-            let out = build_ssh_command(endpoint, None, remote_cmd)?
+            let remote_cmd = format!(
+                "sh -c '{}command -v joshua && joshua --version'",
+                remote_env(build)
+            );
+            let out = build_ssh_command(endpoint, None, &remote_cmd)?
                 .output()
                 .await
                 .map_err(JoshuaError::CommandIo)?;
@@ -980,6 +1069,9 @@ const BACKEND_PROBE: &str = "\
     command -v sycl-ls >/dev/null 2>&1 && command -v icpx >/dev/null 2>&1 && echo sycl; \
     exit 0";
 
+/// How long the GPU probe may take, including an SSH connection.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Read [`BACKEND_PROBE`]'s output. Unknown tokens are ignored.
 fn parse_backend_probe(output: &str) -> JoshuaHostBackends {
     let found: std::collections::BTreeSet<&str> = output.split_whitespace().collect();
@@ -1012,12 +1104,15 @@ pub async fn detect_backends(host: &JoshuaHost) -> Result<JoshuaHostBackends> {
             c.args(["-c", BACKEND_PROBE]);
             c
         }
-        JoshuaHost::Ssh { endpoint, .. } => build_ssh_command(endpoint, None, BACKEND_PROBE)?,
+        // The login shell may not be POSIX (fish); the probe runs in `sh`.
+        JoshuaHost::Ssh { endpoint, .. } => {
+            build_ssh_command(endpoint, None, &format!("sh -c '{BACKEND_PROBE}'"))?
+        }
     };
-    let out = command
-        .stdin(Stdio::null())
-        .output()
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(PROBE_TIMEOUT, command.output())
         .await
+        .map_err(|_| JoshuaError::ProbeTimeout)?
         .map_err(JoshuaError::CommandIo)?;
     if !out.status.success() {
         return Err(JoshuaError::DeployFailed {
@@ -1027,7 +1122,8 @@ pub async fn detect_backends(host: &JoshuaHost) -> Result<JoshuaHostBackends> {
     Ok(parse_backend_probe(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The `cargo install` arguments for `joshua` with `backends` enabled.
+/// The `cargo install` arguments for `joshua` with `backends` enabled; the
+/// caller adds `--root` for the host.
 fn install_args(update: bool, backends: &[JoshuaBackend]) -> Vec<String> {
     let mut args: Vec<String> = ["install", "--git", JOSHUA_REPO_URL, "joshua"]
         .map(str::to_owned)
@@ -1046,7 +1142,8 @@ fn install_args(update: bool, backends: &[JoshuaBackend]) -> Vec<String> {
 }
 
 /// Install or update `joshua` on `host` via `cargo install`, with the Cargo
-/// features of `backends`, streaming output lines.
+/// features of `backends`, under that build's own root, streaming output
+/// lines. The installed executable must then run, or the install fails.
 pub async fn install_or_update<F>(
     host: &JoshuaHost,
     update: bool,
@@ -1058,29 +1155,35 @@ where
 {
     let args = install_args(update, backends);
     // A CUDA build needs `nvcc`, which often lives outside `PATH`.
-    let cuda_path = if backends.contains(&JoshuaBackend::Cuda) {
-        ":/usr/local/cuda/bin:/opt/cuda/bin"
-    } else {
-        ""
-    };
+    let cuda = backends.contains(&JoshuaBackend::Cuda);
+    let root = build_root(backends);
     let mut cmd = match host {
         JoshuaHost::Local => {
+            let home = std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?;
             let mut c = Command::new("cargo");
-            c.args(&args);
-            if !cuda_path.is_empty()
-                && let Some(path) = std::env::var_os("PATH")
-            {
+            c.args(&args)
+                .arg("--root")
+                .arg(PathBuf::from(home).join(&root));
+            if cuda && let Some(path) = std::env::var_os("PATH") {
                 let mut path = path;
-                path.push(cuda_path);
+                path.push(":");
+                path.push(CUDA_BIN);
                 c.env("PATH", path);
             }
             c
         }
         JoshuaHost::Ssh { endpoint, .. } => {
             // Every argument is a fixed word or a feature name from
-            // `JoshuaBackend::feature`, so none needs quoting.
+            // `JoshuaBackend::feature`, so none needs quoting; the script
+            // runs in `sh` whatever the login shell.
+            let cuda_path = if cuda {
+                format!(":{CUDA_BIN}")
+            } else {
+                String::new()
+            };
             let remote_cmd = format!(
-                "PATH=\"$HOME/.cargo/bin:$PATH{cuda_path}\" cargo {} 2>&1",
+                "sh -c 'export PATH=\"$HOME/.cargo/bin:$PATH{cuda_path}\"; \
+                 cargo {} --root \"$HOME/{root}\" 2>&1'",
                 args.join(" ")
             );
             build_ssh_command(endpoint, None, &remote_cmd)?
@@ -1133,7 +1236,13 @@ where
             status: status.code().unwrap_or(-1),
         });
     }
-    detect_binary(host).await
+    let detection = detect_binary(host, Some(backends)).await?;
+    if detection.installed_version.is_none() {
+        return Err(JoshuaError::InstalledUnusable {
+            build: build_key(backends),
+        });
+    }
+    Ok(detection)
 }
 
 /// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
@@ -1295,6 +1404,34 @@ mod tests {
     }
 
     #[test]
+    fn each_build_launches_from_its_own_root() {
+        let cuda = [JoshuaBackend::Vulkan, JoshuaBackend::Cuda];
+        assert_eq!(build_root(&cuda), ".cargo/joshua-builds/cuda-vulkan");
+        assert_eq!(build_root(&[]), ".cargo/joshua-builds/cpu");
+        assert_ne!(build_root(&cuda), build_root(&[JoshuaBackend::Cuda]));
+
+        // Two local instances with different builds run different executables.
+        if std::env::var_os("HOME").is_some() {
+            assert_ne!(
+                resolve_local_joshua_binary(Some(&cuda)),
+                resolve_local_joshua_binary(Some(&[]))
+            );
+        }
+
+        // Remote: the build's bin comes first, and CUDA gets its loader path.
+        let serve =
+            build_remote_serve_command("$HOME/models", &["serve".into()], true, Some(&cuda));
+        assert!(serve.starts_with("sh -c '"));
+        assert!(serve.contains("export PATH=\"$HOME/.cargo/joshua-builds/cuda-vulkan/bin:"));
+        assert!(serve.contains(CUDA_LIB));
+        let cpu = build_remote_serve_command("$HOME/models", &["serve".into()], true, Some(&[]));
+        assert!(cpu.contains("joshua-builds/cpu/bin") && !cpu.contains(CUDA_LIB));
+        // An instance installed before per-build roots keeps the old lookup.
+        let legacy = build_remote_serve_command("$HOME/models", &["serve".into()], true, None);
+        assert!(!legacy.contains("joshua-builds"));
+    }
+
+    #[test]
     fn install_args_enable_each_chosen_backend_once() {
         assert!(!install_args(false, &[]).contains(&"--features".to_owned()));
         let args = install_args(
@@ -1388,18 +1525,24 @@ mod tests {
 
     #[test]
     fn remote_commands_include_cargo_path_supervision_and_symlink_guards() {
-        let serve = build_remote_serve_command("$HOME/models", &["serve".into()], true);
+        let serve = build_remote_serve_command("$HOME/models", &["serve".into()], true, None);
         assert!(serve.contains("PATH=\"$HOME/.cargo/bin:$PATH\""));
         assert!(serve.contains("unset JOSHUA_API_KEY;"));
         assert!(serve.contains("mkdir -p \"$HOME/models\" || exit;"));
         assert!(serve.contains("cat >/dev/null"));
         assert!(serve.contains("kill $pid"));
 
-        let serve_with_cred = build_remote_serve_command("$HOME/models", &["serve".into()], false);
+        let serve_with_cred =
+            build_remote_serve_command("$HOME/models", &["serve".into()], false, None);
         assert!(!serve_with_cred.contains("unset JOSHUA_API_KEY"));
 
-        let local_unauth =
-            build_local_serve_command("/srv/models", 8331, &JoshuaServeOptions::default(), true);
+        let local_unauth = build_local_serve_command(
+            "/srv/models",
+            8331,
+            &JoshuaServeOptions::default(),
+            true,
+            None,
+        );
         assert!(
             local_unauth
                 .as_std()
@@ -1407,8 +1550,13 @@ mod tests {
                 .any(|(k, v)| k == "JOSHUA_API_KEY" && v.is_none()),
             "unauthenticated local Joshua must remove inherited JOSHUA_API_KEY"
         );
-        let local_auth =
-            build_local_serve_command("/srv/models", 8331, &JoshuaServeOptions::default(), false);
+        let local_auth = build_local_serve_command(
+            "/srv/models",
+            8331,
+            &JoshuaServeOptions::default(),
+            false,
+            None,
+        );
         assert!(
             !local_auth
                 .as_std()
@@ -1448,8 +1596,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fake_joshua, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let cmd_str =
-            build_remote_serve_command(&models_dir.to_string_lossy(), &["serve".into()], true);
+        let cmd_str = build_remote_serve_command(
+            &models_dir.to_string_lossy(),
+            &["serve".into()],
+            true,
+            None,
+        );
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(&cmd_str)
