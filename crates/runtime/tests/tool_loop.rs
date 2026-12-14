@@ -2285,10 +2285,7 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
     let spawned = result_json(api, &parent.body, &spawn.id);
     let id: Id = spawned["thread"].as_str().unwrap().parse().unwrap();
     assert_eq!(spawned["state"], "running");
-    // Its delegator named one tool; reporting to it comes with every helper.
-    let mut tools = vec![name.clone(), subagents::REPORT.to_owned()];
-    tools.sort();
-    assert_eq!(spawned["tools"], json!(tools));
+    assert_eq!(spawned["tools"], json!([name]));
     // No capabilities were named, so it has none.
     assert_eq!(spawned["capabilities"], json!([]));
 
@@ -2316,10 +2313,8 @@ async fn subagents_run_their_task_with_only_the_tools_named_for_it() {
     let child = thread_of(&rig, id);
     assert_eq!(child.parent, Some(rig.thread));
     assert_eq!(child.model.as_ref(), Some(&rig.model));
-    assert_eq!(
-        child.named_tools,
-        Some([name.clone(), subagents::REPORT.to_owned()].into())
-    );
+    // Reporting to its parent is allowed without being named (RUN-059).
+    assert_eq!(child.named_tools, Some([name.clone()].into()));
     // The named tool keeps the parent's setting; the other is not copied,
     // and delegation is withheld by an explicit Deny.
     assert_eq!(
@@ -3006,7 +3001,8 @@ async fn a_helper_reports_its_status_and_its_parent_pauses_and_resumes_it() {
         .parse()
         .unwrap();
     assert_eq!(thread_of(&rig, id).title, title);
-    // The helper may report to its parent; it was not named, yet offered.
+    // The helper may report to its parent; it was not named, yet offered
+    // and allowed.
     assert!(offered(api, &child.body).contains(&subagents::REPORT.to_owned()));
 
     // The parent waits for a report, and the helper reports (RUN-059).

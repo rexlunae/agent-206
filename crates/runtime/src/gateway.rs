@@ -1000,20 +1000,10 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let mut narrowed = staffing::narrow_agent_conversations(
+        let narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
-        // One started before every agent could start helpers uses its own
-        // model for them, as a new one does (RUN-058).
-        for id in staffing::default_helper_models(
-            &mut store.state,
-            &root.join(a206_core::agents::DIRECTORY),
-        ) {
-            if !narrowed.contains(&id) {
-                narrowed.push(id);
-            }
-        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed
@@ -3016,6 +3006,12 @@ impl Gateway {
             // The previous run's cost is not this run's.
             thread.run_usage = None;
             let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
+            // An agent that may start helpers now and never had its helper
+            // models set gets them once, as a new conversation does
+            // (RUN-058): turned on since, or started before helpers.
+            if replaced_grant.is_some() {
+                staffing::set_helper_models_once(thread, &root.join(a206_core::agents::DIRECTORY));
+            }
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -3601,6 +3597,9 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
+                // The user chose its helper models: no default replaces
+                // their choice later (RUN-058).
+                thread.helper_models_set = true;
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -3664,6 +3663,10 @@ impl Gateway {
                 }
                 thread.mode = mode;
                 switch_model(thread, model);
+                if thread.subagent_models != subagent_models {
+                    // The user chose its helper models (RUN-058).
+                    thread.helper_models_set = true;
+                }
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {

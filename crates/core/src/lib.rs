@@ -1147,6 +1147,12 @@ pub struct Thread {
     /// delegates to, instead of taking its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_tools: Option<BTreeSet<String>>,
+    /// This agent conversation's helper models were set from its agent
+    /// once (RUN-058): the ones it names, or its own model when it names
+    /// none. They are not set again, so a model the user removes later
+    /// stays removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub helper_models_set: bool,
     /// How often this conversation's native runs ask before a tool call the
     /// user has not set (D-21, AUTH-035). Set only by the user; a helper
     /// starts with its parent's.
@@ -1323,6 +1329,7 @@ impl Thread {
             profile: None,
             team: None,
             named_tools: None,
+            helper_models_set: false,
             approval_mode: ApprovalMode::default(),
             report: None,
             agent: None,
