@@ -378,7 +378,19 @@ fn remote_env(build: Option<&[JoshuaBackend]>) -> String {
 pub fn same_account(a: &JoshuaHost, b: &JoshuaHost) -> bool {
     match (a, b) {
         (JoshuaHost::Local, JoshuaHost::Local) => true,
-        (JoshuaHost::Ssh { endpoint: x, .. }, JoshuaHost::Ssh { endpoint: y, .. }) => x == y,
+        (JoshuaHost::Ssh { endpoint: x, .. }, JoshuaHost::Ssh { endpoint: y, .. }) => {
+            // Compare what SSH connects to, not the spelling: a trailing
+            // slash names the same account. Unparsable ones compare as text.
+            let parse = |e: &str| {
+                crate::transport::parse_ssh_endpoint(e)
+                    .ok()
+                    .map(|p| (p.user, p.host.to_ascii_lowercase(), p.port))
+            };
+            match (parse(x), parse(y)) {
+                (Some(a), Some(b)) => a == b,
+                _ => x == y,
+            }
+        }
         _ => false,
     }
 }
@@ -1278,6 +1290,41 @@ where
     verify_build(host, backends).await
 }
 
+/// Remove a build's executable after it failed its check. Best effort: the
+/// install already reports the failure.
+async fn discard_build(host: &JoshuaHost, backends: &[JoshuaBackend]) {
+    let result = match host {
+        JoshuaHost::Local => {
+            match std::fs::remove_file(resolve_local_joshua_binary(Some(backends))) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(JoshuaError::CommandIo(err)),
+            }
+        }
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let remote_cmd = format!(
+                "sh -c 'rm -f \"$HOME/{}/bin/joshua\"'",
+                build_root(backends)
+            );
+            match build_ssh_command(endpoint, None, &remote_cmd) {
+                Ok(mut command) => command
+                    .stdin(Stdio::null())
+                    .output()
+                    .await
+                    .map(drop)
+                    .map_err(JoshuaError::CommandIo),
+                Err(err) => Err(err),
+            }
+        }
+    };
+    if let Err(err) = result {
+        tracing::warn!(
+            error = &err as &dyn std::error::Error,
+            "could not remove a joshua build that failed its check"
+        );
+    }
+}
+
 /// The most of a failed version check's output kept for the error.
 const MAX_DIAGNOSTIC: usize = 600;
 
@@ -1307,6 +1354,8 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
         .map_err(JoshuaError::CommandIo)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
+        // A build that does not run must not stay where launches find it.
+        discard_build(host, backends).await;
         let mut text = stdout.into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         let text = text.trim();
@@ -1533,6 +1582,12 @@ mod tests {
         assert!(same_account(&JoshuaHost::Local, &JoshuaHost::Local));
         assert!(same_account(&ssh("a@h", 1), &ssh("a@h", 2)));
         assert!(!same_account(&ssh("a@h", 1), &ssh("b@h", 1)));
+        assert!(same_account(&ssh("ssh://a@h", 1), &ssh("ssh://a@h/", 2)));
+        assert!(!same_account(
+            &ssh("ssh://a@h", 1),
+            &ssh("ssh://a@h:2222", 1)
+        ));
+        assert!(!same_account(&ssh("ssh://a@h", 1), &ssh("ssh://b@h/", 1)));
         assert!(!same_account(&JoshuaHost::Local, &ssh("a@h", 1)));
 
         let cuda = vec![JoshuaBackend::Cuda];
