@@ -245,28 +245,32 @@ fn grant(
     lifetime: FolderLifetime,
     at: u64,
 ) -> FolderGrant {
-    let (holder, expires_at) = match lifetime {
-        FolderLifetime::For { seconds } => (
-            FolderHolder::Conversation { id: thread },
+    let reason = Some(asked.reason.clone());
+    let path = asked.path.clone();
+    match lifetime {
+        FolderLifetime::For { seconds } => crate::folders::for_conversation(
+            thread,
+            path,
+            write,
             Some(at.saturating_add(seconds)),
+            reason,
+            at,
         ),
-        FolderLifetime::Conversation => (FolderHolder::Conversation { id: thread }, None),
-        FolderLifetime::Always => (
-            match &asked.agent {
+        FolderLifetime::Conversation => {
+            crate::folders::for_conversation(thread, path, write, None, reason, at)
+        }
+        FolderLifetime::Always => FolderGrant {
+            id: Id::new_v4(),
+            path,
+            write,
+            holder: match &asked.agent {
                 Some(agent) => FolderHolder::Agent { id: agent.clone() },
                 None => FolderHolder::Conversations,
             },
-            None,
-        ),
-    };
-    FolderGrant {
-        id: Id::new_v4(),
-        path: asked.path.clone(),
-        write,
-        holder,
-        expires_at,
-        reason: Some(asked.reason.clone()),
-        granted_at: at,
+            expires_at: None,
+            reason,
+            granted_at: at,
+        },
     }
 }
 

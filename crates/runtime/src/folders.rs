@@ -217,6 +217,28 @@ pub(crate) fn prune(state: &mut Snapshot, now: u64) {
     });
 }
 
+/// A grant held by conversation `thread` alone, as a "this conversation"
+/// answer gives (or, with `expires_at`, a timed one). Store it with [`add`]
+/// under the state lock, after checking `path` with [`Protected::folder`].
+pub(crate) fn for_conversation(
+    thread: Id,
+    path: PathBuf,
+    write: bool,
+    expires_at: Option<u64>,
+    reason: Option<String>,
+    at: u64,
+) -> FolderGrant {
+    FolderGrant {
+        id: Id::new_v4(),
+        path,
+        write,
+        holder: FolderHolder::Conversation { id: thread },
+        expires_at,
+        reason,
+        granted_at: at,
+    }
+}
+
 /// Add `grant`, replacing one with the same path and holder. Refused past
 /// [`a206_core::folders::MAX_GRANTS`].
 pub(crate) fn add(state: &mut Snapshot, grant: FolderGrant, now: u64) -> Result<(), FolderError> {
