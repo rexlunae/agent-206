@@ -371,7 +371,7 @@ pub(crate) fn VaultPairingDialog() -> Element {
             }
             super::Placement::NoProfile
             | super::Placement::Unreadable(_)
-            | super::Placement::Environment => {
+            | super::Placement::Environment(_) => {
                 checked_pid.set(Some(pid));
                 probing_pid.set(None);
             }

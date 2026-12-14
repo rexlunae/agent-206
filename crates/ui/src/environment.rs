@@ -33,6 +33,11 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    /// The main profile's directory, which every CLI command for this
+    /// environment names with `--data-dir`.
+    pub(crate) fn main_root(&self) -> &std::path::Path {
+        &self.main_root
+    }
     fn root(&self) -> PathBuf {
         a206_broker::environment_root(&self.main_root, self.id)
     }
