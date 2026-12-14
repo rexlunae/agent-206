@@ -223,8 +223,10 @@ today's subagents, kept separate from tickets (decision D-05).
 - **RUN-091** Effort choices MUST come from the provider's model listing:
   `supported_reasoning_efforts`, `effort.supported_levels` or
   `reasoning.supported_efforts` on an OpenAI-compatible API, and the effort
-  capabilities on Anthropic's. A listing that says only that a model reasons
-  (a `reasoning` entry in `supported_parameters`, or Gemini's `thinking`)
+  capabilities on Anthropic's. OpenRouter's `reasoning` object with
+  `supported_efforts: null` offers every level it maps, and one without the
+  list offers none. A listing that says only that a model reasons (a
+  `reasoning` entry in `supported_parameters` alone, or Gemini's `thinking`)
   MUST offer the levels that API documents for it: `low`, `medium` and `high`
   on an OpenAI-compatible API and on Gemini 2 models, `low` and `high` on
   later Gemini models. A model whose listing says neither offers no choice,
@@ -234,7 +236,8 @@ today's subagents, kept separate from tickets (decision D-05).
   when its listing described reasoning as an object (OpenRouter);
   `output_config.effort` on Anthropic's; on Gemini, a thinking budget for
   Gemini 2 models (1024, 8192 or 24576 tokens for `low`, `medium`, `high`) and
-  `thinkingLevel` otherwise, always asking for thought summaries. A coding
+  `thinkingLevel` otherwise, always asking for thought summaries, and its
+  thought tokens MUST count as output for budgets and usage. A coding
   backend MUST pass the effort to its runtime.
 - **RUN-093** Where a listing offers `none`, clients MUST show it as turning
   reasoning off, and `/effort off` MUST choose it unless the listing has its

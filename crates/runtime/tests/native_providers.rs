@@ -12,6 +12,8 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+/// Thought tokens the scripted Gemini stream reports beside its answer.
+const THOUGHTS: u64 = 7;
 #[derive(Clone)]
 struct Api {
     id: String,
@@ -151,7 +153,7 @@ async fn generate(
     let (head, tail) = api.text.split_at(api.text.len() / 2);
     sse([
         event(None, json!({"candidates": [{"content": {"parts": [{"thought": true, "text": Id::new_v4().to_string()}, {"text": head}]}}]})),
-        event(None, json!({"candidates": [{"content": {"parts": [{"text": tail}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": api.limit, "candidatesTokenCount": api.output}})),
+        event(None, json!({"candidates": [{"content": {"parts": [{"text": tail}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": api.limit, "candidatesTokenCount": api.output, "thoughtsTokenCount": THOUGHTS}})),
     ].concat())
 }
 #[tokio::test]
@@ -264,7 +266,13 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
         let (streamed, ..) = drain(&mut deltas);
         assert_eq!(streamed, api.text);
         assert_eq!(usage.input_tokens, Some(api.limit));
-        assert_eq!(usage.output_tokens, Some(api.output));
+        // Gemini counts thought tokens apart; they are output too.
+        let thoughts = if protocol == ProviderApi::Gemini {
+            THOUGHTS
+        } else {
+            0
+        };
+        assert_eq!(usage.output_tokens, Some(api.output + thoughts));
         let request = api.requests.lock().unwrap()[0].clone();
         match protocol {
             ProviderApi::Anthropic => {

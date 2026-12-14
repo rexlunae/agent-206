@@ -1178,9 +1178,23 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
     }
     let object = config.api == ProviderApi::OpenAi && reasoning_object(item);
     if object && efforts.is_empty() {
-        // A catalog that says only that the model reasons: the levels every
-        // reasoning API takes.
-        efforts = ["low", "medium", "high"].map(String::from).to_vec();
+        efforts = match item.get("reasoning") {
+            // OpenRouter's own metadata: `supported_efforts: null` takes
+            // every level it maps; an omitted list offers no choice.
+            Some(reasoning) if reasoning.is_object() => {
+                if reasoning
+                    .get("supported_efforts")
+                    .is_some_and(Value::is_null)
+                {
+                    OPENROUTER_EFFORTS.map(String::from).to_vec()
+                } else {
+                    Vec::new()
+                }
+            }
+            // Only the older `supported_parameters` marker: the levels every
+            // reasoning API takes.
+            _ => ["low", "medium", "high"].map(String::from).to_vec(),
+        };
     }
     if config.api == ProviderApi::Anthropic
         && let Some(advertised) = item
@@ -1260,6 +1274,9 @@ fn openai_effort(body: &mut Value, info: &ModelInfo, effort: Option<&str>) {
         }
     }
 }
+/// The efforts OpenRouter maps for a model whose listing says it takes
+/// them all (`supported_efforts: null`).
+const OPENROUTER_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 /// Whether an OpenAI-compatible catalog entry describes reasoning the way
 /// OpenRouter does: a `reasoning` object, or `reasoning` among its
 /// `supported_parameters`. Such an API takes the effort as
@@ -2111,7 +2128,14 @@ impl StreamedReply {
                 }
                 if value.get("usageMetadata").is_some() {
                     self.usage.input_tokens = tokens("/usageMetadata/promptTokenCount");
-                    self.usage.output_tokens = tokens("/usageMetadata/candidatesTokenCount");
+                    // Thought tokens are output too, as OpenAI's and
+                    // Anthropic's counts include them; Gemini counts them apart.
+                    let answer = tokens("/usageMetadata/candidatesTokenCount");
+                    let thoughts = tokens("/usageMetadata/thoughtsTokenCount");
+                    self.usage.output_tokens = match (answer, thoughts) {
+                        (None, None) => None,
+                        (a, t) => Some(a.unwrap_or(0).saturating_add(t.unwrap_or(0))),
+                    };
                 }
                 if value
                     .pointer("/candidates/0/finishReason")
@@ -2377,6 +2401,22 @@ mod tests {
         let mut body = json!({});
         openai_effort(&mut body, &routed, Some("high"));
         assert_eq!(body, json!({"reasoning": {"effort": "high"}}));
+        // A `reasoning` object without a list offers no choice; with a null
+        // list, every level OpenRouter maps.
+        let fixed = parse_model(
+            &openai,
+            &json!({"id": "a/d", "reasoning": {"mandatory": true},
+                "supported_parameters": ["reasoning"]}),
+        )
+        .unwrap();
+        assert_eq!(fixed.reasoning, Some(true));
+        assert!(fixed.reasoning_efforts.is_empty());
+        let any = parse_model(
+            &openai,
+            &json!({"id": "a/e", "reasoning": {"supported_efforts": null}}),
+        )
+        .unwrap();
+        assert_eq!(any.reasoning_efforts, OPENROUTER_EFFORTS);
         // Only `supported_parameters` names it: the common levels.
         let older = parse_model(
             &openai,
