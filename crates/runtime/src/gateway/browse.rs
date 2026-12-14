@@ -324,6 +324,8 @@ mod tests {
             layout.fence.list(Some(&layout.state.to_string_lossy())),
             Err(BrowseError::Protected { .. })
         ));
+        // Only Linux has /proc; elsewhere it is simply missing.
+        #[cfg(target_os = "linux")]
         assert!(matches!(
             layout.fence.list(Some("/proc")),
             Err(BrowseError::Protected { .. })
