@@ -2224,11 +2224,17 @@ mod native {
                     Action::RefreshModels { provider } => Command::RefreshCatalog { provider },
                     Action::Search { query, limit } => Command::SearchMessages { query, limit },
                     Action::Activity { before, limit } => Command::Activity { before, limit },
-                    Action::Project { name, root, create } => Command::CreateProject {
-                        name,
-                        root: root.to_string_lossy().into_owned(),
-                        create,
-                    },
+                    Action::Project { name, root, create } => {
+                        // Paths travel as text; say so here rather than lose
+                        // the connection when the request cannot be encoded.
+                        if root.to_str().is_none() {
+                            anyhow::bail!(
+                                "{} is not UTF-8; project folders must have UTF-8 paths",
+                                root.display()
+                            );
+                        }
+                        Command::CreateProject { name, root, create }
+                    }
                     Action::GitStatus { project } => Command::GitStatus { project },
                     Action::Document { project, path } => Command::ReadDocument { project, path },
                     Action::Download {

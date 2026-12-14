@@ -469,7 +469,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
                 &gateway,
                 Command::CreateProject {
                     name: Id::new_v4().to_string(),
-                    root: project_root.to_string_lossy().into(),
+                    root: project_root.to_path_buf(),
                     create: false,
                 },
             )
@@ -660,7 +660,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
             &gateway,
             Command::CreateProject {
                 name: Id::new_v4().to_string(),
-                root: project_root.to_string_lossy().into(),
+                root: project_root.to_path_buf(),
                 create: false,
             },
         )
@@ -722,7 +722,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
             &gateway,
             Command::CreateProject {
                 name: Id::new_v4().to_string(),
-                root: project_root.to_string_lossy().into(),
+                root: project_root.to_path_buf(),
                 create: false,
             },
         )
@@ -782,7 +782,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
         &gateway,
         Command::CreateProject {
             name: Id::new_v4().to_string(),
-            root: project_root.to_string_lossy().into(),
+            root: project_root.to_path_buf(),
             create: false,
         },
     )

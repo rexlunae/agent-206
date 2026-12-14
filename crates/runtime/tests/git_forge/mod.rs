@@ -631,7 +631,7 @@ pub async fn rig_over(transport: Transport) -> Rig {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: workspace.path().display().to_string(),
+            root: workspace.path().to_path_buf(),
             create: false,
         },
     )

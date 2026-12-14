@@ -2,16 +2,17 @@
 //! cannot open the system's own picker on the gateway's disk (the web client,
 //! and a desktop app whose gateway is on another computer) browse with these.
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// One folder and the folders inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderListing {
     /// The folder's canonical absolute path on the gateway host.
-    pub path: String,
+    pub path: PathBuf,
     /// The folder above it, or `None` at the filesystem root.
-    pub parent: Option<String>,
+    pub parent: Option<PathBuf>,
     /// The gateway user's home folder, a starting place to offer.
-    pub home: Option<String>,
+    pub home: Option<PathBuf>,
     /// The folders inside, sorted by name. Protected folders (gateway state,
     /// credential stores, `/proc`) and names that are not UTF-8 are left out.
     pub entries: Vec<FolderEntry>,
@@ -30,11 +31,7 @@ pub struct FolderEntry {
 
 impl FolderListing {
     /// The absolute path of the entry `name` inside this folder.
-    pub fn child(&self, name: &str) -> String {
-        if self.path.ends_with('/') || self.path.ends_with('\\') {
-            format!("{}{name}", self.path)
-        } else {
-            format!("{}/{name}", self.path)
-        }
+    pub fn child(&self, name: &str) -> PathBuf {
+        self.path.join(name)
     }
 }

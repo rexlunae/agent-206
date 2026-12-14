@@ -1986,18 +1986,21 @@ pub enum Command {
     /// that does not exist yet is made, with any missing parents.
     CreateProject {
         name: String,
-        root: String,
+        /// Sent as text on the wire, as it always was; a path that is not
+        /// UTF-8 cannot be encoded.
+        root: std::path::PathBuf,
         #[serde(default)]
         create: bool,
     },
     /// The folders inside `path` on the gateway host, or inside the home
     /// folder when `path` is `None`, for a folder picker. Read-only.
     ListFolders {
-        path: Option<String>,
+        path: Option<std::path::PathBuf>,
     },
-    /// Make the folder `name` inside `parent` on the gateway host and list it.
+    /// Make the folder `name`, one path component, inside `parent` on the
+    /// gateway host and list it.
     CreateFolder {
-        parent: String,
+        parent: std::path::PathBuf,
         name: String,
     },
     CreateSubagent {

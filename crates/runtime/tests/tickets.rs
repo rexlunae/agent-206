@@ -52,7 +52,7 @@ async fn board(profile: &std::path::Path, workspace: &std::path::Path) -> Board 
         &gateway,
         Command::CreateProject {
             name: "Books 2".into(),
-            root: workspace.to_string_lossy().into_owned(),
+            root: workspace.to_path_buf(),
             create: false,
         },
     )
