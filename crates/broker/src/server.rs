@@ -68,6 +68,9 @@ struct Shared {
     /// makes its lease. Kept in memory: a lend only outlives its session
     /// within one broker process.
     withdrawn: Mutex<std::collections::VecDeque<uuid::Uuid>>,
+    /// On an environment's broker: the one step-up token the main broker
+    /// vouched for, with when it expires (ENV-015).
+    vouch: Mutex<Option<(Zeroizing<String>, Instant)>>,
 }
 
 /// How many withdrawn lease IDs the broker remembers. A withdrawal follows
@@ -191,6 +194,8 @@ enum Outcome {
     Socket(Box<SocketOut>),
     /// Start or re-pair an environment's broker, which awaits its pipe.
     Environment(Box<environments::Unlock>),
+    /// A vouched step-up token from the unlocked environment's broker.
+    Vouch(uuid::Uuid),
 }
 
 type Handled = Result<Outcome, BrokerError>;
@@ -304,6 +309,13 @@ fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
 
 fn environments_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::ENVIRONMENTS_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
+fn inactivity_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::INACTIVITY_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
     }
     Ok(())
@@ -452,14 +464,18 @@ fn check_name(name: &str) -> Result<(), BrokerError> {
 
 /// Replace the gateway pairing with a new one for vault `generation`; the
 /// caller holds the vault lock and has checked the vault is unlocked.
-fn mint_pairing(shared: &Shared, generation: u64) -> WireSecret {
-    // Two v4 UUIDs: 244 bits from the OS CSPRNG.
-    let token = format!(
+/// Two v4 UUIDs: 244 bits from the OS CSPRNG.
+fn random_token() -> WireSecret {
+    WireSecret::new(format!(
         "{}{}",
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
-    );
-    let reply = WireSecret::new(token.clone());
+    ))
+}
+
+fn mint_pairing(shared: &Shared, generation: u64) -> WireSecret {
+    let reply = random_token();
+    let token = reply.expose().to_owned();
     let mut pairing = shared.pairing();
     if pairing.is_some() {
         shared.revoke();
@@ -591,9 +607,10 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 let reply = crate::channel::reply(outcome.map(|outcome| match outcome {
                     Outcome::Reply(reply) => reply,
                     // The typed setup surface cannot send or open provider sockets.
-                    Outcome::Send(_) | Outcome::Socket(_) | Outcome::Environment(_) => {
-                        Reply::Error(BrokerError::Forbidden)
-                    }
+                    Outcome::Send(_)
+                    | Outcome::Socket(_)
+                    | Outcome::Environment(_)
+                    | Outcome::Vouch(_) => Reply::Error(BrokerError::Forbidden),
                 }));
                 let bytes = channel
                     .seal(&reply)
@@ -683,7 +700,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::UnlockEnvironment { .. }
             | Request::LockEnvironment { .. }
             | Request::LockEnvironments
-            | Request::EnvironmentInput { .. } => {
+            | Request::EnvironmentInput { .. }
+            | Request::VouchEnvironment { .. } => {
                 return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
             }
             // A locked environment cannot be unlocked here: it ends.
@@ -791,10 +809,48 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             shared.environments.lock_all();
             ok()
         }
-        Request::EnvironmentInput { id } => {
-            if session.version < crate::proto::INACTIVITY_VERSION {
-                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+        Request::VouchEnvironment { id } => {
+            inactivity_version(session)?;
+            let vault = shared.vault();
+            require_step_up(session, vault.generation())?;
+            vault.environment(id).map_err(vault_error)?;
+            Ok(Outcome::Vouch(id))
+        }
+        Request::VouchedStepUp { token } => {
+            inactivity_version(session)?;
+            // Only an environment's broker takes the main broker's word.
+            if !shared.sealed {
+                return Err(BrokerError::Forbidden);
             }
+            shared
+                .throttle
+                .check(&(), now)
+                .map_err(|l| BrokerError::LockedOut {
+                    retry_after_secs: l.retry_after.as_secs().max(1),
+                })?;
+            let vault = shared.vault();
+            if vault.is_locked() {
+                return Err(BrokerError::Locked);
+            }
+            // One use: taken whether or not it matches.
+            let held = shared
+                .vouch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let good = held
+                .is_some_and(|(held, expires)| now < expires && same_secret(&held, token.expose()));
+            if !good {
+                return Err(failed(shared, now, BrokerError::AuthenticationFailed));
+            }
+            let generation = vault.generation();
+            drop(vault);
+            shared.throttle.success(&());
+            session.step_up.grant(now, generation);
+            ok()
+        }
+        Request::EnvironmentInput { id } => {
+            inactivity_version(session)?;
             if !shared.environments.input(id, environments::Moment::now()) {
                 return Err(BrokerError::Environment(EnvironmentFailure::Locked));
             }
@@ -2366,6 +2422,9 @@ async fn session(
             Ok(Outcome::Environment(job)) => environments::unlock(shared, *job)
                 .await
                 .unwrap_or_else(Reply::Error),
+            Ok(Outcome::Vouch(id)) => environments::vouch(shared, id)
+                .await
+                .unwrap_or_else(Reply::Error),
             Ok(Outcome::Socket(out)) => {
                 // The session is the rest of this connection.
                 socket::tunnel(shared, *out, request.id, &mut writer, &mut inbox).await?;
@@ -2415,6 +2474,13 @@ fn bind_with(
     launcher: Box<dyn Launcher>,
 ) -> std::io::Result<(std::fs::File, tokio::net::UnixListener, Arc<Shared>)> {
     use std::os::unix::fs::PermissionsExt;
+    // An environment's directory is served only by its own sealed broker,
+    // which the main broker starts with its key.
+    if !sealed && root.join(ENVIRONMENT_MARKER).exists() {
+        return Err(std::io::Error::other(
+            "this data directory belongs to a sealed environment; unlock it with `agent206 environments unlock`",
+        ));
+    }
     let path = crate::socket_path(root);
     validate_socket_path(&path)?;
     let dir = root.join("vault");
@@ -2455,6 +2521,7 @@ fn bind_with(
         serials: std::sync::atomic::AtomicU64::new(0),
         revocations: std::sync::atomic::AtomicU64::new(0),
         withdrawn: Mutex::default(),
+        vouch: Mutex::default(),
     });
     Ok((lock, listener, shared))
 }

@@ -42,7 +42,8 @@ use zeroize::Zeroizing;
 /// 37 shows and replaces agent access lists through the encrypted panel
 /// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]); 38 adds sealed
 /// environments ([`Request::Environments`] and the requests after it); 39
-/// locks idle environments and adds [`Request::EnvironmentInput`].
+/// locks idle environments and adds [`Request::EnvironmentInput`],
+/// [`Request::VouchEnvironment`] and [`Request::VouchedStepUp`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
@@ -821,6 +822,20 @@ pub enum Request {
     EnvironmentInput {
         id: uuid::Uuid,
     },
+    /// User role, version 39, after step-up on the main broker: a one-use
+    /// token, good for 60 seconds, that steps up one user connection on the
+    /// unlocked environment's own broker ([`Request::VouchedStepUp`]), whose
+    /// vault has no password the user knows (ENV-015). Answered
+    /// `EnvironmentVouch`.
+    VouchEnvironment {
+        id: uuid::Uuid,
+    },
+    /// User role, version 39, only on an environment's own broker: step up
+    /// with a token from [`Request::VouchEnvironment`]. Failures count
+    /// against the throttle like a wrong password. Answered `Ok`.
+    VouchedStepUp {
+        token: WireSecret,
+    },
     /// Gateway role, version 38, paired, and only on an environment's own
     /// broker: the key that seals the environment's state (ENV-013), held
     /// only in the gateway's memory. Answered `StoreKey`.
@@ -855,6 +870,8 @@ impl std::fmt::Debug for Request {
             Self::LockEnvironment { .. } => "LockEnvironment",
             Self::LockEnvironments => "LockEnvironments",
             Self::EnvironmentInput { .. } => "EnvironmentInput",
+            Self::VouchEnvironment { .. } => "VouchEnvironment",
+            Self::VouchedStepUp { .. } => "VouchedStepUp",
             Self::StoreKey => "StoreKey",
             Self::Shutdown => "Shutdown",
             Self::StepUp { .. } => "StepUp",
@@ -1200,6 +1217,11 @@ pub enum Reply {
     Environment(a206_vault::EnvironmentRecord),
     /// The pairing for an unlocked environment's gateway, since version 38.
     EnvironmentPairing {
+        token: WireSecret,
+    },
+    /// A token that steps up on the environment's own broker, since
+    /// version 39.
+    EnvironmentVouch {
         token: WireSecret,
     },
     /// An environment's store key, to its own paired gateway, since

@@ -250,3 +250,25 @@ async fn a_sealed_gateway_encrypts_its_state_and_stops_on_lock() -> Result<()> {
     tokio::time::timeout(support::TIMEOUT, broker.wait()).await??;
     Ok(())
 }
+
+/// `vault --environment` never opens, pairs or starts an environment's
+/// vault itself: those go through `agent206 environments`.
+#[tokio::test]
+async fn vault_commands_inside_an_environment_never_open_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    for action in ["init", "unlock", "pair", "stop"] {
+        let mut command = Command::new(binary()?);
+        command
+            .arg("--data-dir")
+            .arg(root)
+            .args(["vault", "--environment", "Sealed", action]);
+        let out = capture(command).await?;
+        assert!(!out.status.success(), "{action}: {out:?}");
+        let text = String::from_utf8(out.stderr)?;
+        assert!(text.contains("only through `agent206 environments`"), "{text}");
+    }
+    // Nothing was started.
+    assert!(!root.join("vault").join("broker.sock").exists());
+    Ok(())
+}

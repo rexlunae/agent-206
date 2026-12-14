@@ -30,12 +30,25 @@ enum ToEnvironment {
     Open { key: WireSecret },
     /// Replace the environment gateway's pairing and return the new one.
     Pair,
+    /// Accept `token` once, within [`VOUCH_LIFETIME`], as a user step-up
+    /// (ENV-015); it replaces any earlier one.
+    Vouch { token: WireSecret },
 }
 
 #[derive(Serialize, Deserialize)]
 enum FromEnvironment {
     Paired { token: WireSecret },
+    Vouched,
     Failed(BrokerError),
+}
+
+/// How long a vouched step-up token stays good.
+pub(super) const VOUCH_LIFETIME: Duration = Duration::from_secs(60);
+
+/// What the main broker asks of an environment over its pipe.
+enum PipeJob {
+    Pair(oneshot::Sender<Result<WireSecret, BrokerError>>),
+    Vouch(oneshot::Sender<Result<WireSecret, BrokerError>>),
 }
 
 use serde::{Deserialize, Serialize};
@@ -121,7 +134,7 @@ pub(super) struct Environments {
 
 struct Running {
     serial: u64,
-    pair: mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>,
+    pair: mpsc::Sender<PipeJob>,
     /// The user's last input in one of its windows, or its unlock.
     input: Moment,
     /// Its lock period (ENV-021).
@@ -278,14 +291,34 @@ pub(super) async fn unlock(shared: &Arc<Shared>, job: Unlock) -> Result<Reply, B
         Some(key) => Some(start(shared, job.id, &job.root, key, job.lock_after).await?),
     };
     let pair = pair.ok_or(BrokerError::Environment(EnvironmentFailure::Start))?;
-    let (answer, answered) = oneshot::channel();
-    pair.send(answer)
-        .await
-        .map_err(|_| BrokerError::Environment(EnvironmentFailure::Start))?;
-    let token = answered
-        .await
-        .map_err(|_| BrokerError::Environment(EnvironmentFailure::Start))??;
+    let token = ask(&pair, PipeJob::Pair, EnvironmentFailure::Start).await?;
     Ok(Reply::EnvironmentPairing { token })
+}
+
+/// A one-use step-up token for the unlocked environment `id`'s own broker
+/// (ENV-015).
+pub(super) async fn vouch(shared: &Arc<Shared>, id: uuid::Uuid) -> Result<Reply, BrokerError> {
+    let pipe = shared
+        .environments
+        .running()
+        .get(&id)
+        .map(|running| running.pair.clone())
+        .ok_or(BrokerError::Environment(EnvironmentFailure::Locked))?;
+    let token = ask(&pipe, PipeJob::Vouch, EnvironmentFailure::Locked).await?;
+    Ok(Reply::EnvironmentVouch { token })
+}
+
+/// Ask the task that owns an environment's pipe; a closed pipe is `gone`.
+async fn ask(
+    pipe: &mpsc::Sender<PipeJob>,
+    job: fn(oneshot::Sender<Result<WireSecret, BrokerError>>) -> PipeJob,
+    gone: EnvironmentFailure,
+) -> Result<WireSecret, BrokerError> {
+    let (answer, answered) = oneshot::channel();
+    pipe.send(job(answer))
+        .await
+        .map_err(|_| BrokerError::Environment(gone))?;
+    answered.await.map_err(|_| BrokerError::Environment(gone))?
 }
 
 /// Start the environment's broker and open its vault; the task that owns
@@ -296,7 +329,7 @@ async fn start(
     root: &Path,
     key: Secret,
     lock_after: Duration,
-) -> Result<mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>, BrokerError> {
+) -> Result<mpsc::Sender<PipeJob>, BrokerError> {
     let start_failed = |error: std::io::Error| {
         let error: &(dyn std::error::Error + 'static) = &error;
         tracing::warn!(error, "could not start an environment broker");
@@ -313,7 +346,10 @@ async fn start(
         })
     });
     drop(key);
-    let open = open.map_err(std::io::Error::other).map_err(start_failed)?;
+    let open = open
+        .map(Zeroizing::new)
+        .map_err(std::io::Error::other)
+        .map_err(start_failed)?;
     launched
         .to_child
         .write_all(&open)
@@ -354,7 +390,7 @@ async fn start(
             Ok(pair)
         }
         Ok(Ok(Some(FromEnvironment::Failed(error)))) => Err(error),
-        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+        Ok(Ok(None | Some(FromEnvironment::Vouched))) | Ok(Err(_)) | Err(_) => {
             if let Some(mut process) = launched.process {
                 // It failed to answer; it holds no key we gave it beyond
                 // its own memory, which ends with it.
@@ -375,33 +411,49 @@ async fn own_pipe(
     mut to_child: Box<dyn AsyncWrite + Send + Unpin>,
     mut from_child: Frames<FromEnvironment>,
     process: Option<tokio::process::Child>,
-    mut requests: mpsc::Receiver<oneshot::Sender<Result<WireSecret, BrokerError>>>,
+    mut requests: mpsc::Receiver<PipeJob>,
     mut first: Option<WireSecret>,
 ) {
     loop {
-        let answer = tokio::select! {
+        let job = tokio::select! {
             request = requests.recv() => match request {
-                Some(answer) => answer,
+                Some(job) => job,
                 None => break,
             },
             // The environment's broker exited or wrote out of turn.
             _ = from_child.next() => break,
         };
-        if let Some(token) = first.take() {
-            answer.send(Ok(token)).ignore();
-            continue;
-        }
-        let pair = match a206_protocol::encode(&ToEnvironment::Pair) {
-            Ok(frame) => frame,
-            Err(_) => break,
+        let (message, answer, vouched) = match job {
+            PipeJob::Pair(answer) => {
+                if let Some(token) = first.take() {
+                    answer.send(Ok(token)).ignore();
+                    continue;
+                }
+                (ToEnvironment::Pair, answer, None)
+            }
+            PipeJob::Vouch(answer) => {
+                let token = random_token();
+                (
+                    ToEnvironment::Vouch {
+                        token: WireSecret::new(token.expose().to_owned()),
+                    },
+                    answer,
+                    Some(token),
+                )
+            }
         };
-        if to_child.write_all(&pair).await.is_err() {
+        let Ok(frame) = a206_protocol::encode(&message).map(Zeroizing::new) else {
+            break;
+        };
+        drop(message);
+        if to_child.write_all(&frame).await.is_err() {
             break;
         }
-        match from_child.next().await {
-            Ok(Some(FromEnvironment::Paired { token })) => answer.send(Ok(token)).ignore(),
-            Ok(Some(FromEnvironment::Failed(error))) => answer.send(Err(error)).ignore(),
-            Ok(None) | Err(_) => break,
+        match (from_child.next().await, vouched) {
+            (Ok(Some(FromEnvironment::Paired { token })), None) => answer.send(Ok(token)).ignore(),
+            (Ok(Some(FromEnvironment::Vouched)), Some(token)) => answer.send(Ok(token)).ignore(),
+            (Ok(Some(FromEnvironment::Failed(error))), _) => answer.send(Err(error)).ignore(),
+            _ => break,
         }
     }
     // Closing the pipe locks the environment.
@@ -536,13 +588,15 @@ pub async fn serve_environment(
         }
     };
     tell(&mut to_parent, &FromEnvironment::Paired { token }).await?;
-    let (pairs, mut pair_requests) = mpsc::channel::<()>(4);
+    let (asked, mut asks) = mpsc::channel::<ToEnvironment>(4);
     // Reads the pipe; detached, it ends with the pipe. Its end stops the
     // broker: the main broker locked this environment or went away.
     let watcher = shared.clone();
     tokio::spawn(async move {
-        while let Ok(Some(ToEnvironment::Pair)) = parent.next().await {
-            if pairs.send(()).await.is_err() {
+        while let Ok(Some(ask @ (ToEnvironment::Pair | ToEnvironment::Vouch { .. }))) =
+            parent.next().await
+        {
+            if asked.send(ask).await.is_err() {
                 break;
             }
         }
@@ -551,11 +605,17 @@ pub async fn serve_environment(
     });
     let paired = shared.clone();
     let answering = tokio::spawn(async move {
-        while pair_requests.recv().await.is_some() {
+        while let Some(ask) = asks.recv().await {
             let message = {
                 let vault = paired.vault();
                 if vault.is_locked() {
                     FromEnvironment::Failed(BrokerError::Locked)
+                } else if let ToEnvironment::Vouch { token } = ask {
+                    *paired.vouch.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                        Zeroizing::new(token.expose().to_owned()),
+                        Instant::now() + VOUCH_LIFETIME,
+                    ));
+                    FromEnvironment::Vouched
                 } else {
                     FromEnvironment::Paired {
                         token: mint_pairing(&paired, vault.generation()),
@@ -582,7 +642,7 @@ mod idle_tests {
         id: uuid::Uuid,
         input: Moment,
         minutes: u16,
-    ) -> mpsc::Receiver<oneshot::Sender<Result<WireSecret, BrokerError>>> {
+    ) -> mpsc::Receiver<PipeJob> {
         let (pair, requests) = mpsc::channel(1);
         environments.running().insert(
             id,

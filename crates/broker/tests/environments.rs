@@ -434,3 +434,86 @@ async fn input_restarts_the_lock_period() {
         BrokerError::Environment(EnvironmentFailure::Locked)
     );
 }
+
+/// ENV-015: the main broker vouches, once and briefly, for a user step-up
+/// on an environment's own broker, so its own credentials can be added;
+/// a token works once, only there, and only while the environment is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vouched_step_up_lets_an_environment_hold_its_own_keys() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    assert_eq!(
+        denied(user.call(Request::VouchEnvironment { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+    unlock_environment(&mut user, id).await;
+    let mut plain = Client::connect(&root, Role::User).await.unwrap();
+    assert_eq!(
+        denied(plain.call(Request::VouchEnvironment { id }).await),
+        BrokerError::StepUpRequired
+    );
+    let vouch = |reply: Reply| match reply {
+        Reply::EnvironmentVouch { token } => token,
+        other => panic!("unexpected {other:?}"),
+    };
+    let token = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    let again = || WireSecret::new(token.expose().to_owned());
+    // The main broker never takes a vouched token.
+    assert_eq!(
+        denied(user.call(Request::VouchedStepUp { token: again() }).await),
+        BrokerError::Forbidden
+    );
+
+    let inner = environment_root(&root, id);
+    let mut inside = Client::connect(&inner, Role::User).await.unwrap();
+    let key = |name: &str| {
+        Request::AddApiKey(ApiKeyInput {
+            version: a206_vault_channel::CREDENTIALS_SCHEMA_VERSION,
+            name: name.into(),
+            label: random(),
+            destinations: vec!["https://example.invalid".into()],
+            value: WireSecret::new(random()),
+        })
+    };
+    assert_eq!(
+        denied(inside.call(key("before")).await),
+        BrokerError::StepUpRequired
+    );
+    inside
+        .call(Request::VouchedStepUp { token: again() })
+        .await
+        .unwrap();
+    inside.call(key("inside")).await.unwrap();
+    // Used once.
+    let mut other = Client::connect(&inner, Role::User).await.unwrap();
+    assert_eq!(
+        denied(other.call(Request::VouchedStepUp { token: again() }).await),
+        BrokerError::AuthenticationFailed
+    );
+    // A newer token replaces an unused older one.
+    let older = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    let newer = vouch(user.call(Request::VouchEnvironment { id }).await.unwrap());
+    assert_eq!(
+        denied(other.call(Request::VouchedStepUp { token: older }).await),
+        BrokerError::AuthenticationFailed
+    );
+    // A failed try spends the slot, so the newer token is gone too, and
+    // failures count against the throttle.
+    assert!(matches!(
+        denied(other.call(Request::VouchedStepUp { token: newer }).await),
+        BrokerError::AuthenticationFailed | BrokerError::LockedOut { .. }
+    ));
+}
+
+/// An environment's directory is never served by an ordinary broker, which
+/// would hold its lock and ask for a password nobody knows.
+#[tokio::test]
+async fn an_ordinary_broker_refuses_an_environment_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(ENVIRONMENT_MARKER), b"").unwrap();
+    let error = serve(dir.path()).await.unwrap_err();
+    assert!(error.to_string().contains("sealed environment"), "{error}");
+    assert!(!socket_path(dir.path()).exists());
+}
