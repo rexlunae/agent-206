@@ -231,7 +231,7 @@ pub(crate) fn AddFolder(onclose: EventHandler<()>) -> Element {
         Field { label: rsx! { "Who may use it" },
             NativeSelect { value: holder(), onchange: move |v| holder.set(v),
                 option { value: "", "My conversations without an agent" }
-                for (id, name) in agents.read().iter() { option { key: "{id}", value: "{id}", "Agent {name}" } }
+                for (id, name) in agents.read().iter() { option { key: "{id}", value: "{id}", "Agent {name} ({id})" } }
             } }
         if let Some(failure) = unlisted {
             Text { tone: TextTone::Danger, "Agents could not be listed: {failure}" }

@@ -794,23 +794,36 @@ impl Gateway {
         }
         // Its folder grants go with it, so an agent later created with the
         // same id starts without them (FILE-011).
-        let grants = &mut store.state.settings.folder_grants;
-        let before = grants.len();
-        grants.retain(|grant| {
-            !matches!(&grant.holder, a206_core::folders::FolderHolder::Agent { id: holder } if *holder == id)
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(
+            &mut store.state.settings.folder_grants,
+        )
+        .into_iter()
+        .partition(|grant| {
+            matches!(&grant.holder, a206_core::folders::FolderHolder::Agent { id: holder } if *holder == id)
         });
+        store.state.settings.folder_grants = kept;
         let mut events: Vec<EventKind> = changed
             .into_iter()
             .map(|id| EventKind::ThreadChanged { id })
             .collect();
-        if grants.len() != before {
+        if !removed.is_empty() {
             events.push(EventKind::SettingsChanged);
         }
         // Persisted before the file goes: a failure in between leaves the
         // agent in place with its conversations already stopped and its
         // grants gone, never the reverse.
         store.persist_all(events)?;
-        crate::agents::delete(&agents, &id, &expected_digest)?;
+        if let Err(error) = crate::agents::delete(&agents, &id, &expected_digest) {
+            // The agent stays, so its folder grants come back; still under
+            // the state lock, so no agent with its id can take them.
+            if !removed.is_empty() {
+                store.state.settings.folder_grants.extend(removed);
+                if let Err(restoring) = store.persist(Some(EventKind::SettingsChanged)) {
+                    tracing::error!(error = %restoring, agent = %id, "the folder grants of an agent whose deletion failed could not be saved again");
+                }
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 }
