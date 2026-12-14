@@ -40,7 +40,7 @@ fn listing(snapshot: Snapshot) -> Listing {
                 paused: t.paused,
                 held: t.held,
                 approvals: t.approvals.len(),
-                questions: t.prompts.len(),
+                questions: t.prompts.len() + t.folder_requests.len(),
                 activity: t.backend_activity,
             })
             .collect(),

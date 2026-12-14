@@ -91,6 +91,13 @@ fn asks(thread: &Thread) -> String {
     if !thread.prompts.is_empty() {
         parts.push(plural(thread.prompts.len(), "question", "questions"));
     }
+    if !thread.folder_requests.is_empty() {
+        parts.push(plural(
+            thread.folder_requests.len(),
+            "folder request",
+            "folder requests",
+        ));
+    }
     parts.join(" and ")
 }
 

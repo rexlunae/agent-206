@@ -181,6 +181,10 @@ pub struct Scope {
     /// The project whose approved skills the skills builtin may read for
     /// this call; `None` for every other caller.
     pub project_skills: Option<crate::skill_tool::ProjectSkills>,
+    /// The conversation whose folder grants absolute file paths may reach
+    /// (FILE-040); read again for every call, so a revoked grant stops the
+    /// next one. `None` for callers that are not a conversation.
+    pub folders: Option<Id>,
 }
 
 /// Reads a caller's current ceiling; `None` once the caller is gone.
@@ -631,6 +635,24 @@ impl ExtensionHost {
         if !plugin.enabled {
             return Err(ExtensionError::Disabled(manifest.id.clone()));
         }
+        // A file tool may run without the project's capabilities when the
+        // conversation holds folders: its calls then reach only those
+        // folders, checked path by path (FILE-040).
+        let files_only = !declared.is_empty()
+            && declared
+                .iter()
+                .all(|c| matches!(c, Capability::ReadWorkspace | Capability::WriteWorkspace));
+        let by_folders = match scope.folders {
+            Some(thread) if files_only => {
+                let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
+                crate::tools::folder_capabilities(&crate::folders::current(
+                    &store.state,
+                    thread,
+                    crate::provider::now(),
+                ))
+            }
+            _ => BTreeSet::new(),
+        };
         for capability in declared {
             if !plugin.granted.contains(capability) {
                 return Err(ExtensionError::NotGranted {
@@ -642,21 +664,33 @@ impl ExtensionHost {
                 .ceiling
                 .as_ref()
                 .is_some_and(|c| !c.contains(capability))
+                && !by_folders.contains(capability)
             {
                 return Err(ExtensionError::OutOfScope {
                     capability: *capability,
                 });
             }
         }
-        if scope.workspace.is_none() && PROJECT_CAPABILITIES.iter().any(|c| declared.contains(c)) {
+        if scope.workspace.is_none()
+            && by_folders.is_empty()
+            && PROJECT_CAPABILITIES.iter().any(|c| declared.contains(c))
+        {
             return Err(ExtensionError::NoProject);
         }
+        // What the call may use on the project itself: only what the
+        // caller's own ceiling allows, never what folders added.
+        let effective = match &scope.ceiling {
+            Some(ceiling) => declared.intersection(ceiling).copied().collect(),
+            None => declared.clone(),
+        };
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         let host = HostCalls {
             extension: manifest.id.clone(),
-            effective: declared.clone(),
+            effective,
             current: scope.current,
             workspace: scope.workspace,
+            folders: scope.folders,
+            folder: None,
             skills_root: self.data_dir.join("skills"),
             project_skills: scope.project_skills,
             store: Arc::clone(&self.store),
@@ -831,6 +865,10 @@ struct HostCalls {
     /// The caller's current ceiling, read again for every call.
     current: Option<CurrentCeiling>,
     workspace: Option<PathBuf>,
+    /// The conversation whose folder grants absolute paths may reach.
+    folders: Option<Id>,
+    /// The granted folder the call being executed is confined to.
+    folder: Option<PathBuf>,
     store: Arc<Mutex<Store>>,
     /// The manifest's network destinations.
     hosts: Vec<String>,
@@ -867,9 +905,22 @@ impl HostCalls {
         }
         Ok(budget)
     }
-    async fn handle(&mut self, request: HostRequest) -> HostReply {
-        match self.execute(request).await {
-            Ok(reply) => {
+    async fn handle(&mut self, mut request: HostRequest) -> HostReply {
+        let routed = match self.route(&mut request) {
+            Ok(routed) => routed,
+            Err(failure) => {
+                self.last_failure = Some(failure.clone());
+                return HostReply::Failed(failure);
+            }
+        };
+        self.folder = routed.folder;
+        let result = self.execute(request).await;
+        self.folder = None;
+        match result {
+            Ok(mut reply) => {
+                if let Some(shown) = &routed.shown {
+                    folders::show(&mut reply, shown);
+                }
                 // A patch reports a file's failure inside its reply, which
                 // the guest turns into its own failure: keep the cause.
                 if let HostReply::Patched(PatchResult {
@@ -969,6 +1020,26 @@ impl HostCalls {
         }
         Ok(HostReply::File(text.into_bytes().into()))
     }
+    /// Where a file call goes: the project, or a granted folder.
+    fn route(&self, request: &mut HostRequest) -> Result<folders::Routed, HostFailure> {
+        let write =
+            a206_extensions::required_capabilities(request).contains(&Capability::WriteWorkspace);
+        let home = crate::folders::home();
+        let held = || match self.folders {
+            Some(thread) => match self.store.lock() {
+                Ok(store) => crate::folders::current(&store.state, thread, crate::provider::now()),
+                Err(_) => vec![],
+            },
+            None => vec![],
+        };
+        folders::route(
+            request,
+            write,
+            self.workspace.as_deref(),
+            home.as_deref(),
+            held,
+        )
+    }
     /// Whether the caller's conversation may read its project now.
     fn may_read_project(&self) -> bool {
         self.current
@@ -989,9 +1060,15 @@ impl HostCalls {
                 .find(|p| p.id == self.extension && p.source == self.source && p.enabled)
             {
                 None => Some("this extension is not enabled".to_owned()),
+                // In a granted folder, routing already found the grant
+                // under the store lock; the user's grant to the extension
+                // still applies.
                 Some(plugin) => required
                     .iter()
-                    .find(|c| !(plugin.granted.contains(c) && self.effective.contains(c)))
+                    .find(|c| {
+                        !(plugin.granted.contains(c)
+                            && (self.folder.is_some() || self.effective.contains(c)))
+                    })
                     .map(|missing| format!("this call is not granted \"{}\"", missing.label())),
             }
         };
@@ -999,7 +1076,7 @@ impl HostCalls {
             return Err(failure(HostErrorCode::Denied, &message));
         }
         // Read outside the store lock: the caller's ceiling may take it.
-        if let Some(current) = &self.current {
+        if let Some(current) = self.current.as_ref().filter(|_| self.folder.is_none()) {
             let message = match current.read() {
                 None => Some("the conversation this runs for is gone".to_owned()),
                 Some(ceiling) => required
@@ -1260,9 +1337,15 @@ impl HostCalls {
         }
     }
     fn workspace(&self) -> Result<PathBuf, HostFailure> {
-        self.workspace
+        self.folder
             .clone()
-            .ok_or_else(|| failure(HostErrorCode::NoWorkspace, "this call has no workspace"))
+            .or_else(|| self.workspace.clone())
+            .ok_or_else(|| {
+                failure(
+                    HostErrorCode::NoWorkspace,
+                    "this conversation has no project: give an absolute path in a folder granted to it, or ask for one with `request_folder_access`",
+                )
+            })
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Store>, HostFailure> {
         self.store
@@ -1387,6 +1470,7 @@ impl Drop for Interrupt {
     }
 }
 mod fetch;
+mod folders;
 mod git;
 mod git_branch;
 mod git_commit;

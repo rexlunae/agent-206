@@ -9,6 +9,7 @@ pub mod audit;
 pub mod doctor;
 pub mod error;
 pub mod extension;
+pub mod folders;
 pub mod ignore;
 pub mod imports;
 pub mod joshua;
@@ -592,6 +593,11 @@ pub struct Settings {
     /// whose conversation is gone is ignored.
     #[serde(default)]
     pub pinned_threads: Vec<Id>,
+    /// Folders agents may use outside a project (FILE-001). Changed only by
+    /// the user's own grant, answer and revoke commands, never a settings
+    /// save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_grants: Vec<folders::FolderGrant>,
     pub prompts: Vec<ModePrompt>,
     /// Optional user-selected default model for new conversations (API-discovered, never hardcoded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,6 +625,7 @@ impl Default for Settings {
             program_directories: vec![],
             git_credentials: vec![],
             pinned_threads: vec![],
+            folder_grants: vec![],
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
@@ -1006,6 +1013,9 @@ pub struct Thread {
     /// Questions the current run asked the user and is waiting on.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+    /// Folders the current run asked the user for and is waiting on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_requests: Vec<folders::FolderRequest>,
     /// The messenger chat this thread converses with, if any.
     #[serde(default)]
     pub chat: Option<Box<ChatBinding>>,
@@ -1182,6 +1192,7 @@ impl Thread {
             tool_budget: ToolBudget::default(),
             approvals: vec![],
             prompts: vec![],
+            folder_requests: vec![],
             chat: None,
             instructions: vec![],
             compacting: None,
@@ -1842,6 +1853,20 @@ pub enum Command {
         prompt: Id,
         answer: PromptAnswer,
     },
+    /// Answer an agent's request for a folder in `thread` (FILE-020).
+    AnswerFolderRequest {
+        thread: Id,
+        request: Id,
+        answer: folders::FolderAnswer,
+    },
+    /// Let agents use a folder outside a project (FILE-030).
+    GrantFolder {
+        grant: folders::FolderGrantDraft,
+    },
+    /// Withdraw a folder grant (FILE-031).
+    RevokeFolder {
+        id: Id,
+    },
     CreateProject {
         name: String,
         root: String,
@@ -2308,6 +2333,9 @@ impl Command {
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",
             Self::AnswerPrompt { .. } => "answer_prompt",
+            Self::AnswerFolderRequest { .. } => "answer_folder_request",
+            Self::GrantFolder { .. } => "grant_folder",
+            Self::RevokeFolder { .. } => "revoke_folder",
             Self::CreateProject { .. } => "create_project",
             Self::CreateSubagent { .. } => "create_subagent",
             Self::CreateProfileSubagent { .. } => "create_profile_subagent",

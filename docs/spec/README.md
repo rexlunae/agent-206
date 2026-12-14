@@ -49,7 +49,8 @@ statement:
   number, marked *Withdrawn* with the reason.
 - Areas: `INV` invariants, `CON` concepts, `AGT` agents, `TKT` tickets, `TRG`
   triggers, `RUN` runs, `AUTH` authority, `GW` gateways and clients, `FED`
-  events between gateways, `INT` integrations, `ENV` environments.
+  events between gateways, `INT` integrations, `ENV` environments, `FILE`
+  folders outside projects.
 - Text outside a requirement explains it. Explanations are not requirements;
   if something must hold, it is a numbered requirement.
 - A requirement that depends on a design question still open names it, for

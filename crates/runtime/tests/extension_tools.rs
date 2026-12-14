@@ -86,6 +86,12 @@ const TESTS: &[(&str, Test)] = &[
         "an_extension_check_trigger_acts_on_its_report_under_the_staffing",
         || Box::pin(an_extension_check_trigger_acts_on_its_report_under_the_staffing()),
     ),
+    ("a_granted_folder_is_reachable_without_the_project", || {
+        Box::pin(a_granted_folder_is_reachable_without_the_project())
+    }),
+    ("an_agent_asks_for_a_folder_and_the_user_grants_it", || {
+        Box::pin(an_agent_asks_for_a_folder_and_the_user_grants_it())
+    }),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -1847,4 +1853,141 @@ async fn an_extension_check_trigger_acts_on_its_report_under_the_staffing() {
         panic!("the trigger was not edited");
     };
     assert_eq!(edited.cursor, None);
+}
+
+/// A folder the user granted the conversation, holding one generated file.
+fn granted_folder() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let folder = tempfile::tempdir().unwrap();
+    let text = nonce();
+    let file = std::fs::canonicalize(folder.path())
+        .unwrap()
+        .join(format!("{}.txt", nonce()));
+    std::fs::write(&file, &text).unwrap();
+    (folder, file, text)
+}
+
+async fn a_granted_folder_is_reachable_without_the_project() {
+    let mut rig = rig().await;
+    // The conversation may not read its project at all.
+    rig.grant_thread(&[]).await;
+    assert_eq!(rig.offer().await.unwrap().effective, ToolPermission::Deny);
+    let (folder, file, text) = granted_folder();
+    rig.ok(Command::GrantFolder {
+        grant: folders::FolderGrantDraft {
+            path: folder.path().to_owned(),
+            write: false,
+            holder: folders::FolderHolder::Conversation { id: rig.thread },
+            seconds: None,
+        },
+    })
+    .await;
+    let offer = rig.offer().await.unwrap();
+    assert_eq!(offer.effective, ToolPermission::Allow, "{offer:?}");
+    let inside = Call::new(&rig.tool, json!({"path": file.display().to_string()}));
+    let project = Call::new(&rig.tool, json!({"path": rig.file.0}));
+    let absolute_project = Call::new(
+        &rig.tool,
+        json!({"path": rig.workspace.path().join(&rig.file.0).display().to_string()}),
+    );
+    let (thread, results) = rig.round_trip(&[inside, project, absolute_project]).await;
+    assert!(results[0].as_ref().unwrap().contains(&text), "{results:?}");
+    for result in &results[1..] {
+        assert!(
+            !result.as_ref().unwrap().contains(&rig.file.1),
+            "the project leaked: {result:?}"
+        );
+    }
+    let calls = calls_of(&thread);
+    assert_eq!(calls[0].state, ToolCallState::Succeeded);
+    assert!(
+        calls[1..]
+            .iter()
+            .all(|c| c.state != ToolCallState::Succeeded)
+    );
+
+    // Revoked: the tool is no longer offered or run.
+    let grant = rig.gateway.snapshot().unwrap().settings.folder_grants[0].id;
+    rig.ok(Command::RevokeFolder { id: grant }).await;
+    assert_eq!(rig.offer().await.unwrap().effective, ToolPermission::Deny);
+    assert!(
+        rig.gateway
+            .snapshot()
+            .unwrap()
+            .settings
+            .folder_grants
+            .is_empty()
+    );
+}
+
+async fn an_agent_asks_for_a_folder_and_the_user_grants_it() {
+    let mut rig = rig().await;
+    rig.grant_thread(&[]).await;
+    let (folder, file, text) = granted_folder();
+    let ask = Call::new(
+        "request_folder_access",
+        json!({"path": file.display().to_string(), "reason": nonce()}),
+    );
+    let task = rig.send();
+    let first = rig.next_request().await;
+    assert!(offered(API, &first.body).contains(&"request_folder_access".to_owned()));
+    first
+        .respond(calls_response(API, std::slice::from_ref(&ask), ""))
+        .await;
+    // The request waits in the conversation, naming the file's folder.
+    let pending = loop {
+        if let Some(pending) = rig.thread().folder_requests.first().cloned() {
+            break pending;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(pending.path, std::fs::canonicalize(folder.path()).unwrap());
+    assert!(!pending.write);
+    // Write access was not asked for, so it cannot be given.
+    let wider = rig
+        .run(Command::AnswerFolderRequest {
+            thread: rig.thread,
+            request: pending.id,
+            answer: folders::FolderAnswer::Grant {
+                write: true,
+                lifetime: folders::FolderLifetime::Conversation,
+            },
+        })
+        .await;
+    assert!(
+        matches!(&wider, Reply::Error(e) if e.kind == ErrorKind::InvalidRequest),
+        "{wider:?}"
+    );
+    rig.ok(Command::AnswerFolderRequest {
+        thread: rig.thread,
+        request: pending.id,
+        answer: folders::FolderAnswer::Grant {
+            write: false,
+            lifetime: folders::FolderLifetime::Conversation,
+        },
+    })
+    .await;
+    let second = rig.next_request().await;
+    let answer = result_for(API, &second.body, &ask.id).unwrap();
+    assert!(answer.contains("\"granted\":true"), "{answer}");
+    // The next round offers the file tool and names the folder.
+    assert!(offered(API, &second.body).contains(&rig.tool));
+    let read = Call::new(&rig.tool, json!({"path": file.display().to_string()}));
+    second
+        .respond(calls_response(API, std::slice::from_ref(&read), ""))
+        .await;
+    let third = rig.next_request().await;
+    assert!(
+        result_for(API, &third.body, &read.id)
+            .unwrap()
+            .contains(&text)
+    );
+    third.respond(text_response(API, &nonce())).await;
+    let thread = finished(task).await;
+    assert!(thread.folder_requests.is_empty());
+    let grants = rig.gateway.snapshot().unwrap().settings.folder_grants;
+    assert_eq!(grants.len(), 1);
+    assert_eq!(
+        grants[0].holder,
+        folders::FolderHolder::Conversation { id: rig.thread }
+    );
 }

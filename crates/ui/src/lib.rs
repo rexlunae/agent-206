@@ -18,6 +18,7 @@ mod elsewhere;
 mod error;
 mod extensions;
 mod files;
+mod folders;
 mod forms;
 mod fresh;
 mod gateway_link;

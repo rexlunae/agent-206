@@ -73,7 +73,10 @@ impl Status {
 }
 
 fn status(thread: &a206_core::Thread) -> Status {
-    if !thread.approvals.is_empty() || !thread.prompts.is_empty() {
+    if !thread.approvals.is_empty()
+        || !thread.prompts.is_empty()
+        || !thread.folder_requests.is_empty()
+    {
         Status::Waiting
     } else {
         match thread.state {

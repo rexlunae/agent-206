@@ -17,7 +17,7 @@
 //! schedule, plan and `send_message` (`crate::message_tool`) tools.
 use a206_core::{
     Capability, ErrorKind, ErrorReport, Id, Thread, ToolList, ToolOffer, ToolPermission,
-    UnavailableTools,
+    UnavailableTools, folders::FolderAccess,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
@@ -323,12 +323,43 @@ fn unset_in(spec: &ToolSpec, t: &Thread, thread: &Thread, ancestors: &[&Thread])
 /// except in a helper (or under one) whose delegator named its tools: there
 /// an unset tool it did not name is denied. Capabilities still have to be
 /// granted, so an unset tool never reaches beyond the conversation's grants.
+#[cfg(test)]
 pub(crate) fn decide(
     spec: &ToolSpec,
     thread: &Thread,
     ancestors: &[&Thread],
 ) -> (ToolPermission, BTreeSet<Capability>) {
-    let granted = scope_capabilities(thread, ancestors);
+    decide_with(spec, thread, ancestors, &[])
+}
+
+/// The workspace capabilities granted folders give a file tool outside the
+/// project: reading when any folder is granted, writing when one allows it
+/// (FILE-040). They count only for a tool that declares nothing else, and
+/// they reach only the granted folders: the extension host checks each
+/// path against the grants, never against the project's own capabilities.
+pub(crate) fn folder_capabilities(folders: &[FolderAccess]) -> BTreeSet<Capability> {
+    let mut granted = BTreeSet::new();
+    if !folders.is_empty() {
+        granted.insert(Capability::ReadWorkspace);
+    }
+    if folders.iter().any(|folder| folder.write) {
+        granted.insert(Capability::WriteWorkspace);
+    }
+    granted
+}
+
+/// [`decide`] for a conversation that holds `folders`.
+pub(crate) fn decide_with(
+    spec: &ToolSpec,
+    thread: &Thread,
+    ancestors: &[&Thread],
+    folders: &[FolderAccess],
+) -> (ToolPermission, BTreeSet<Capability>) {
+    let mut granted = scope_capabilities(thread, ancestors);
+    let files = [Capability::ReadWorkspace, Capability::WriteWorkspace];
+    if !spec.capabilities.is_empty() && spec.capabilities.iter().all(|c| files.contains(c)) {
+        granted.extend(folder_capabilities(folders));
+    }
     let missing: BTreeSet<_> = spec.capabilities.difference(&granted).copied().collect();
     let setting = |t: &Thread| {
         t.tool_setting(&spec.name, &spec.capabilities)
@@ -345,13 +376,18 @@ pub(crate) fn decide(
 }
 
 /// The user-facing listing of a catalog for one thread.
-pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) -> ToolList {
+pub(crate) fn offers(
+    catalog: &Catalog,
+    thread: &Thread,
+    ancestors: &[&Thread],
+    folders: &[FolderAccess],
+) -> ToolList {
     ToolList {
         tools: catalog
             .tools
             .values()
             .map(|routed| {
-                let (effective, missing) = decide(&routed.spec, thread, ancestors);
+                let (effective, missing) = decide_with(&routed.spec, thread, ancestors, folders);
                 ToolOffer {
                     name: routed.spec.name.clone(),
                     description: routed.spec.description.clone(),
@@ -381,7 +417,12 @@ const WITHHELD_NAMES: usize = 48;
 /// invited to ask again. Only names and the gateway's own capability labels
 /// are included, never host-written descriptions. Empty when nothing is
 /// withheld.
-pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) -> String {
+pub(crate) fn withheld(
+    catalog: &Catalog,
+    thread: &Thread,
+    ancestors: &[&Thread],
+    folders: &[FolderAccess],
+) -> String {
     let denied_by_user = |spec: &ToolSpec| {
         std::iter::once(thread)
             .chain(ancestors.iter().copied())
@@ -396,7 +437,7 @@ pub(crate) fn withheld(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]
         if spec.permission == ToolPermission::Deny || denied_by_user(spec) {
             continue;
         }
-        let (effective, missing) = decide(spec, thread, ancestors);
+        let (effective, missing) = decide_with(spec, thread, ancestors, folders);
         if effective != ToolPermission::Deny {
             continue;
         }
@@ -560,13 +601,15 @@ mod tests {
                 host,
             },
         );
-        assert!(withheld(&catalog, &Thread::new(String::new(), Mode::Plan), &[]).contains(&other));
-        assert_eq!(withheld(&catalog, &helper, &[]), "");
+        assert!(
+            withheld(&catalog, &Thread::new(String::new(), Mode::Plan), &[], &[]).contains(&other)
+        );
+        assert_eq!(withheld(&catalog, &helper, &[], &[]), "");
         // The user's own setting on the helper still decides there.
         helper.tool_permissions.insert(other.clone(), Allow);
         assert_eq!(decide(&reads(&other), &helper, &[]).0, Allow);
         // Clearing that setting denies it again, and the listing says so.
-        let offer = &offers(&catalog, &helper, &[]).tools[0];
+        let offer = &offers(&catalog, &helper, &[], &[]).tools[0];
         assert_eq!((offer.permission, offer.default), (Some(Allow), Some(Deny)));
         assert_eq!(task_scope(&helper, &other), Some(Deny));
         assert_eq!(task_scope(&helper, &named), None);
@@ -689,7 +732,7 @@ mod tests {
         let mut parent = Thread::new(String::new(), Mode::Research);
         parent.tool_permissions.insert(allowed.clone(), Allow);
         parent.tool_permissions.insert(parent_denied.clone(), Deny);
-        let note = withheld(&catalog, &thread, &[&parent]);
+        let note = withheld(&catalog, &thread, &[&parent], &[]);
         let line = |name: &str| {
             note.lines()
                 .find(|line| line.contains(&format!("`{name}`")))
@@ -713,7 +756,7 @@ mod tests {
         let mut open = Catalog::default();
         open.tools
             .insert(allowed.clone(), catalog.tools[&allowed].clone());
-        assert_eq!(withheld(&open, &thread, &[&parent]), "");
+        assert_eq!(withheld(&open, &thread, &[&parent], &[]), "");
     }
     struct Fixed(Vec<ToolSpec>);
     impl ToolHost for Fixed {

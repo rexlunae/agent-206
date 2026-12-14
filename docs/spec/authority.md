@@ -204,6 +204,56 @@ replace it.
   destinations, or re-enable an entry the user disabled. The user's enable or
   disable always wins and is shown as the user's.
 
+## Folders outside projects
+
+Without a project an agent had no file access at all. The user can let agents
+use folders on the gateway's machine outside any project, and agents can ask
+for one (D-19). A folder grant names one directory, whether files there may
+also be changed, who holds it and until when.
+
+- **FILE-001** A folder grant MUST name a canonical directory, read or read
+  and write, a holder (one conversation; one agent's conversations; or the
+  user's own conversations that no agent carries) and an end (a time, or until
+  revoked). Grants MUST change only through the user's own grant, answer and
+  revoke commands; saving settings MUST NOT change them.
+- **FILE-002** A grant MUST NOT cover the gateway's own data, the user's
+  credential folders (such as `~/.ssh`) or `/proc`, and MUST NOT contain the
+  home folder or the gateway's data. The same check applies before an agent's
+  request is shown.
+- **FILE-003** A helper MUST hold only grants made to it by name; it inherits
+  no grant from the conversation or agent that started it (D-12).
+- **FILE-004** A grant past its end, or held by a conversation that no longer
+  exists, MUST NOT apply.
+- **FILE-010** Agents MUST be able to ask with `request_folder_access`: a path
+  (absolute or starting with `~/`; a file's path asks for its folder), whether
+  it must write, and a reason. The tool uses no capability, only waits for the
+  user (so it is denied where a messenger chat drives the conversation) and
+  answers at once when the conversation already holds what it asks.
+- **FILE-011** A request MUST be published in its conversation with a
+  gateway-generated ID, the folder, read or write and the reason, and answered
+  only by a trusted client's `AnswerFolderRequest`, never by an agent, an
+  extension, a messenger chat or a remote gateway. It MUST expire with its
+  call, its run or a gateway restart.
+- **FILE-020** The user MUST be able to deny, or allow for a time (1 minute to
+  30 days) or for the conversation, both held by the conversation, or always,
+  held by the agent that carries the conversation or, without one, by the
+  user's own conversations. An answer MAY narrow write to read and MUST NOT
+  widen read to write; a helper MUST NOT be answered with always.
+- **FILE-030** Every client and the CLI MUST list the grants with holder, access
+  and end, grant a folder directly and revoke one.
+- **FILE-031** A revoked or ended grant MUST stop the next file access of calls
+  already running, which read the grants again for every access.
+- **FILE-040** File tools MUST reach a granted folder by an absolute path below
+  it, and the project by a relative path or an absolute one below its root.
+  The project's capabilities MUST NOT open a granted folder, and a grant MUST
+  NOT open the project; all paths of one call MUST be in one of them. The user's
+  grant to the extension still applies. A grant counts as the workspace
+  capability it allows only for tools that declare nothing else.
+- **FILE-041** A granted folder MUST be confined like a project: `..` and
+  symbolic links that leave it are refused.
+- **FILE-042** Each model request MUST name the folders the conversation holds
+  and their access, so the model knows its file tools reach them.
+
 ## Isolation
 
 - **AUTH-070** Commands agents run, extension workers, MCP servers and coding

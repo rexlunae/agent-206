@@ -219,6 +219,7 @@ impl Store {
             // questions or calls.
             thread.approvals.clear();
             thread.prompts.clear();
+            thread.folder_requests.clear();
             // Messages steered to the interrupted run stay in the
             // conversation, after it.
             let mut steered = std::mem::take(&mut thread.steering);

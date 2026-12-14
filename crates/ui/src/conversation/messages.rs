@@ -77,6 +77,7 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
         }
         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
+        for request in &thread.folder_requests { crate::folders::PendingFolderRequest { key: "{request.id}", thread: id, request: request.clone() } }
         if !thread.plan.is_empty() { ThreadPlan { plan: thread.plan.clone() } }
         if running { {let (state, label) = run_status(&thread); rsx! { AgentStatus { state, label: rsx! { "{label}" } } }} }
         if let Some(report) = thread.error.clone().filter(|_| !running && thread.state == RunState::Failed) {
@@ -171,7 +172,7 @@ impl Growth {
                         .filter(|call| call.output.is_some())
                         .count()
             }),
-            waiting: thread.approvals.len() + thread.prompts.len(),
+            waiting: thread.approvals.len() + thread.prompts.len() + thread.folder_requests.len(),
             plan: thread.plan.len(),
             running,
         }
@@ -517,6 +518,7 @@ fn streaming(thread: &Thread, message: &Message, running: bool) -> bool {
         && message.tool_calls.is_empty()
         && thread.approvals.is_empty()
         && thread.prompts.is_empty()
+        && thread.folder_requests.is_empty()
         && thread
             .messages
             .last()

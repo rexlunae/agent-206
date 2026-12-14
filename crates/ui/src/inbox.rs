@@ -11,7 +11,9 @@ pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
     let mut waiting: Vec<_> = snapshot
         .threads
         .iter()
-        .filter(|t| !t.approvals.is_empty() || !t.prompts.is_empty())
+        .filter(|t| {
+            !t.approvals.is_empty() || !t.prompts.is_empty() || !t.folder_requests.is_empty()
+        })
         .collect();
     waiting.sort_by_key(|t| oldest(t));
     waiting
@@ -20,7 +22,12 @@ pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
 fn oldest(thread: &Thread) -> u64 {
     let approvals = thread.approvals.iter().map(|a| a.requested_at);
     let prompts = thread.prompts.iter().map(|p| p.requested_at);
-    approvals.chain(prompts).min().unwrap_or(u64::MAX)
+    let folders = thread.folder_requests.iter().map(|r| r.requested_at);
+    approvals
+        .chain(prompts)
+        .chain(folders)
+        .min()
+        .unwrap_or(u64::MAX)
 }
 
 /// How many approvals and questions are waiting, for the sidebar.
@@ -28,7 +35,7 @@ pub(crate) fn count(snapshot: &Snapshot) -> usize {
     snapshot
         .threads
         .iter()
-        .map(|t| t.approvals.len() + t.prompts.len())
+        .map(|t| t.approvals.len() + t.prompts.len() + t.folder_requests.len())
         .sum()
 }
 
@@ -82,6 +89,7 @@ pub(crate) fn Inbox() -> Element {
                     CardBody {
                         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
                         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
+                        for request in &thread.folder_requests { crate::folders::PendingFolderRequest { key: "{request.id}", thread: id, request: request.clone() } }
                     }
                 } } }
             }

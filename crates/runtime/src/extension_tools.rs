@@ -327,6 +327,7 @@ impl ToolHost for ExtensionToolHost {
                 current: None,
                 // The skills builtin is offered by its own host, never here.
                 project_skills: None,
+                folders: Some(scope.thread),
             };
             let output = self
                 .extensions
