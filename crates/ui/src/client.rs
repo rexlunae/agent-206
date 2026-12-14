@@ -69,6 +69,21 @@ pub(crate) fn connect(root: std::path::PathBuf, target: &a206_core::GatewayTarge
         *active = Some((target.clone(), pinned));
     }
 }
+/// Whether the gateway in use runs on this computer, so a path the user
+/// picks here names the same file there. Never on the web.
+pub(crate) fn gateway_is_local() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        TARGET
+            .lock()
+            .ok()
+            .is_some_and(|target| matches!(*target, Some((a206_core::GatewayTarget::Local, _))))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
 /// The id the gateway in use last reported (GW-024), which links carry so
 /// they never open on another gateway that took over its name. Kept while
 /// the gateway is stopped; forgotten when the window turns to another.

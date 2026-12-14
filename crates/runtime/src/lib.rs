@@ -4,6 +4,7 @@ pub mod agent_profiles;
 pub mod agent_teams;
 pub mod agents;
 pub mod app_tool;
+pub mod attach;
 pub mod backends;
 pub mod client;
 pub mod connection;

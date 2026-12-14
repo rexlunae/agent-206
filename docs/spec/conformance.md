@@ -222,6 +222,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
+| RUN-072 | Conforms | `AttachPaths`, read in `runtime/src/attach.rs`; composer `@` completion, `/attach PATH`, and on a desktop whose gateway runs on the same computer a folder picker and drop by path (elsewhere dropped files are read by the client as before) |
+| RUN-073, RUN-074 | Conforms | `attach::read`; folders walk with the extension host's confined, ignore-aware walk (`walk_attached`) |
+| RUN-075, RUN-076 | Conforms | `attach::Rules::check`, `attach::suggest` |
+| RUN-077 | Conforms | `provider::text_content`; folder chips in the composer and on sent messages |
+| RUN-078 | Missing | Waits on the folder grants of D-19; until then attaching grants nothing, and the agent sees only what was read into the message |
 
 ## Authority
 

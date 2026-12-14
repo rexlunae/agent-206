@@ -2168,10 +2168,14 @@ fn text_parts(parts: Option<&Value>, key: &str, skip_thought: bool) -> Option<St
 fn text_content(message: &Message) -> String {
     let mut content = message.text.clone();
     for attachment in &message.attachments {
-        content.push_str(&format!(
-            "\n\nAttached text document ({:?}):\n{}",
-            attachment.name, attachment.text
-        ));
+        let heading = match &attachment.path {
+            None => format!("Attached text document ({:?})", attachment.name),
+            Some(path) if path.kind == a206_core::PathKind::File => {
+                format!("Attached file {:?}", path.path)
+            }
+            Some(path) => format!("Attached folder {:?}", path.path),
+        };
+        content.push_str(&format!("\n\n{heading}:\n{}", attachment.text));
     }
     content
 }

@@ -419,10 +419,10 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
             Command::Send {
                 thread: thread.id,
                 text: String::new(),
-                attachments: vec![TextAttachment {
-                    name: Id::new_v4().to_string(),
-                    text: "x".repeat(128 * 1024 + 1)
-                }],
+                attachments: vec![TextAttachment::new(
+                    Id::new_v4().to_string(),
+                    "x".repeat(128 * 1024 + 1)
+                )],
                 images: vec![],
             }
         )
@@ -430,10 +430,7 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
         Reply::Error { .. }
     ));
     assert!(gateway.snapshot().unwrap().threads[0].messages.is_empty());
-    let attached = TextAttachment {
-        name: Id::new_v4().to_string(),
-        text: Id::new_v4().to_string(),
-    };
+    let attached = TextAttachment::new(Id::new_v4().to_string(), Id::new_v4().to_string());
     let message = Id::new_v4().to_string();
     let Reply::Thread(thread) = run(
         &gateway,
@@ -459,6 +456,70 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     assert!(sent.contains(&attached.name) && sent.contains(&attached.text));
     assert_eq!(thread.messages.last().unwrap().text, sent);
     assert!(thread.usage.unwrap().input_tokens.is_none());
+    // A folder the user names on the gateway's computer is read there and
+    // reaches the model with its path; a relative path needs a project.
+    let folder = tempfile::tempdir().unwrap();
+    let (file, body) = (Id::new_v4().to_string(), Id::new_v4().to_string());
+    std::fs::write(folder.path().join(&file), &body).unwrap();
+    let relative = run(
+        &gateway,
+        Command::AttachPaths {
+            thread: thread.id,
+            paths: vec![file.clone()],
+            room: 4096,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&relative, Reply::Error(error) if error.kind == a206_core::ErrorKind::InvalidRequest),
+        "{relative:?}"
+    );
+    let Reply::AttachedPaths(read) = run(
+        &gateway,
+        Command::AttachPaths {
+            thread: thread.id,
+            paths: vec![folder.path().display().to_string()],
+            room: 4096,
+        },
+    )
+    .await
+    else {
+        panic!("attach the folder")
+    };
+    let canonical = std::fs::canonicalize(folder.path()).unwrap();
+    let path = read.attachments[0].path.clone().unwrap();
+    assert_eq!(path.path, canonical.display().to_string());
+    assert_eq!(
+        (path.kind, path.included),
+        (a206_core::PathKind::Directory, 1)
+    );
+    let Reply::Thread(with_folder) = run(
+        &gateway,
+        Command::Send {
+            thread: thread.id,
+            text: Id::new_v4().to_string(),
+            attachments: read.attachments.clone(),
+            images: vec![],
+        },
+    )
+    .await
+    else {
+        panic!("send with the folder")
+    };
+    assert_eq!(
+        with_folder.messages[with_folder.messages.len() - 2].attachments,
+        read.attachments
+    );
+    let request = api.request.lock().unwrap().clone().unwrap();
+    let sent = request["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(sent.contains(&format!(
+        "Attached folder {:?}",
+        canonical.display().to_string()
+    )));
+    assert!(sent.contains(&format!("==> {file} <==\n{body}")));
     let Reply::Thread(unchanged) = run(
         &gateway,
         Command::ConfigureThread {
@@ -563,9 +624,14 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     );
     drop(gateway);
     let restored = Gateway::open(dir.path()).unwrap().snapshot().unwrap();
-    assert_eq!(restored.threads[0].messages.len(), 2);
+    // The folder's message keeps where it was read from.
+    assert_eq!(restored.threads[0].messages.len(), 4);
     assert!(restored.threads[0].effort.is_none());
     assert_eq!(restored.threads[0].messages[0].attachments, vec![attached]);
+    assert_eq!(
+        restored.threads[0].messages[2].attachments,
+        read.attachments
+    );
     server.abort();
 }
 #[tokio::test]

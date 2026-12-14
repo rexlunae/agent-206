@@ -84,6 +84,7 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         crate::agent_teams::TeamError,
         crate::agents::AgentError,
         crate::app_tool::AppToolError,
+        crate::attach::AttachError,
         a206_core::app::SettingError,
         crate::backends::BackendError,
         crate::backends::proxy::ProxyError,

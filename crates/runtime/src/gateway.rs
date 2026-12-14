@@ -277,6 +277,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Image(#[from] crate::images::ImageError),
     #[error(transparent)]
+    Attach(#[from] crate::attach::AttachError),
+    #[error(transparent)]
     Frame(#[from] transport::FrameError),
     #[error(transparent)]
     Run(#[from] run::RunError),
@@ -393,6 +395,7 @@ impl crate::error::Classified for GatewayError {
             Self::Run(error) => return classify(error),
             Self::Compaction(error) => return classify(error),
             Self::Image(error) => return classify(error),
+            Self::Attach(error) => return classify(error),
             // The cause's own kind (missing, denied, invalid data) is the useful one.
             Self::Receipt(_)
             | Self::Workspace(_)
@@ -2153,6 +2156,10 @@ impl Gateway {
                 // could outlive the image it describes: images never sent
                 // are removed.
                 | Command::StageImage { .. }
+                // Reading attached paths changes nothing until they are
+                // sent, and their contents must not enter the journal.
+                | Command::AttachPaths { .. }
+                | Command::SuggestPaths { .. }
                 // Extension output can carry workspace content, so it is
                 // never persisted in the request journal.
                 | Command::OpenPanel { .. }
@@ -3625,6 +3632,18 @@ impl Gateway {
                 .await??;
                 Ok(Reply::Image(image))
             }
+            Command::AttachPaths {
+                thread,
+                paths,
+                room,
+            } => self.attach_paths(thread, paths, room as usize).await,
+            Command::SuggestPaths { thread, partial } => {
+                let rules = self.attach_rules(thread)?;
+                let found =
+                    tokio::task::spawn_blocking(move || crate::attach::suggest(&rules, &partial))
+                        .await??;
+                Ok(Reply::PathSuggestions(found))
+            }
             Command::ReadImage { digest } => {
                 let images = self.images.clone();
                 let data =
@@ -4030,6 +4049,53 @@ impl Gateway {
     }
     fn project_root(&self, id: Id) -> Result<PathBuf> {
         project_root(&*self.lock()?, id)
+    }
+    /// Where paths attached in conversation `thread` resolve, and what may
+    /// not be attached.
+    fn attach_rules(&self, thread: Id) -> Result<crate::attach::Rules> {
+        let store = self.lock()?;
+        let project = store.thread(thread)?.project;
+        let mut hidden = a206_sandbox::hidden_home_paths();
+        hidden.push(store.root.clone());
+        Ok(crate::attach::Rules {
+            project: project.map(|id| project_root(&store, id)).transpose()?,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            state_root: store.root.clone(),
+            hidden,
+        })
+    }
+    /// Read `paths` for a message to `thread`, text within `room` bytes;
+    /// images are staged as `StageImage` stages them.
+    async fn attach_paths(&self, thread: Id, paths: Vec<String>, room: usize) -> Result<Reply> {
+        check(
+            !paths.is_empty() && paths.len() <= crate::attach::MAX_PATHS,
+            crate::attach::AttachError::TooMany,
+        )?;
+        let rules = self.attach_rules(thread)?;
+        let (store, staged, images) =
+            (self.store.clone(), self.staged.clone(), self.images.clone());
+        tokio::task::spawn_blocking(move || -> Result<Reply> {
+            let mut room = room.min(crate::attach::MAX_ROOM);
+            let mut read = a206_core::AttachedPaths::default();
+            for path in &paths {
+                match crate::attach::read(&rules, path, room)? {
+                    crate::attach::Attached::Text(attachment) => {
+                        room -= attachment.text.len().min(room);
+                        read.attachments.push(attachment);
+                    }
+                    crate::attach::Attached::Image { name, data } => {
+                        check(
+                            read.images.len() < MAX_IMAGES,
+                            GatewayError::Invalid("attach at most four images"),
+                        )?;
+                        read.images
+                            .push(stage_unsent(&store, &staged, &images, &name, &data)?);
+                    }
+                }
+            }
+            Ok(Reply::AttachedPaths(read))
+        })
+        .await?
     }
     async fn start_download(
         &self,

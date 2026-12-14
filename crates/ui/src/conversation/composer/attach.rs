@@ -77,10 +77,7 @@ async fn stage(
                     return Err(rejected("Attach at most eight text documents"));
                 }
                 total += text.len();
-                pending.push(TextAttachment {
-                    name: file.name(),
-                    text,
-                });
+                pending.push(TextAttachment::new(file.name(), text));
             }
             Read::Image(data) => {
                 if pictures.len() == MAX_IMAGES {
@@ -139,8 +136,8 @@ pub(super) fn StagedAttachments(draft: Draft, running: bool, image_input: Option
         .read()
         .iter()
         .map(|file| Staged {
-            icon: IconName::File,
-            label: format!("{} · {} B", file.name, file.text.len()),
+            icon: attachment_icon(file),
+            label: attachment_label(file),
             remove: format!("Remove attachment {}", file.name),
             title: "Remove attachment",
         })
@@ -148,6 +145,32 @@ pub(super) fn StagedAttachments(draft: Draft, running: bool, image_input: Option
     rsx! {
         StagedList { label: "Attached images", items: pictures, running, onremove: move |index| { images.write().remove(index); } }
         StagedList { label: "Attached text documents", items: documents, running, onremove: move |index| { attachments.write().remove(index); } }
+    }
+}
+
+/// A folder's icon for an attached folder, a file's for anything else.
+pub(crate) fn attachment_icon(file: &TextAttachment) -> IconName {
+    match &file.path {
+        Some(path) if path.kind == a206_core::PathKind::Directory => IconName::Folder,
+        _ => IconName::File,
+    }
+}
+/// What a chip says of a text attachment: its name and size, and for a
+/// folder how many files it includes and leaves out.
+pub(crate) fn attachment_label(file: &TextAttachment) -> String {
+    let size = size_label(file.text.len() as u64);
+    match &file.path {
+        Some(path) if path.kind == a206_core::PathKind::Directory => {
+            let mut label = format!("{} · {} files · {size}", file.name, path.included);
+            if path.omitted > 0 {
+                label.push_str(&format!(" · {} left out", path.omitted));
+            }
+            if path.truncated {
+                label.push_str(" · listing cut short");
+            }
+            label
+        }
+        _ => format!("{} · {size}", file.name),
     }
 }
 
@@ -222,4 +245,249 @@ pub(super) fn rejected(message: &str) -> ErrorReport {
 fn unreadable(error: dioxus::CapturedError) -> ErrorReport {
     ErrorReport::new(ErrorKind::Other, "Could not read the attachment")
         .caused_by(ErrorReport::capture(&**error, |_| None))
+}
+
+/// Attach `paths` on the gateway's computer to conversation `thread`'s
+/// draft: the gateway reads them, text within what the draft leaves of
+/// [`TEXT_LIMIT`], and stages images.
+pub(super) async fn attach_paths(
+    thread: uuid::Uuid,
+    draft: Draft,
+    paths: Vec<String>,
+) -> Result<(), ErrorReport> {
+    let Draft {
+        mut attachments,
+        mut images,
+        text,
+        ..
+    } = draft;
+    let used = text.peek().len()
+        + attachments
+            .peek()
+            .iter()
+            .map(|a| a.text.len())
+            .sum::<usize>();
+    let room = TEXT_LIMIT.saturating_sub(used);
+    if room == 0 {
+        return Err(rejected("Message and attachments already fill 128 KiB"));
+    }
+    let read = match crate::call(Command::AttachPaths {
+        thread,
+        paths,
+        room: u32::try_from(room).unwrap_or(u32::MAX),
+    })
+    .await?
+    {
+        Reply::AttachedPaths(read) => read,
+        _ => {
+            return Err(ErrorReport::new(
+                ErrorKind::Protocol,
+                "Unexpected response to attached paths",
+            ));
+        }
+    };
+    if attachments.peek().len() + read.attachments.len() > MAX_TEXT_ATTACHMENTS {
+        return Err(rejected("Attach at most eight text documents and folders"));
+    }
+    if images.peek().len() + read.images.len() > MAX_IMAGES {
+        return Err(rejected("Attach at most four images"));
+    }
+    attachments.write().extend(read.attachments);
+    images.write().extend(read.images);
+    Ok(())
+}
+
+/// Attach what was dropped on the composer: by path when the gateway runs
+/// on this computer, which reads folders too, otherwise read here as the
+/// attach control reads chosen files.
+pub(super) async fn attach_dropped(
+    thread: uuid::Uuid,
+    draft: Draft,
+    files: Vec<dioxus::html::FileData>,
+    image_input: Option<bool>,
+) -> Result<(), ErrorReport> {
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.path())
+        .filter(|path| path.is_absolute())
+        .map(|path| path.display().to_string())
+        .collect();
+    if crate::client::gateway_is_local() && paths.len() == files.len() {
+        return attach_paths(thread, draft, paths).await;
+    }
+    let Draft {
+        mut attachments,
+        mut images,
+        ..
+    } = draft;
+    let mut pending = attachments();
+    let mut pictures = images();
+    let result = stage(files, &mut pending, &mut pictures, image_input).await;
+    attachments.set(pending);
+    images.set(pictures);
+    result
+}
+
+/// Choose folders to attach, offered only where the gateway runs on this
+/// computer: elsewhere a folder picked here is not on the gateway's.
+#[component]
+pub(super) fn FolderButton(
+    thread: uuid::Uuid,
+    draft: Draft,
+    running: bool,
+    reading: Signal<bool>,
+    error: Signal<Option<ErrorReport>>,
+) -> Element {
+    let mut version = use_signal(|| 0_u64);
+    if !crate::client::gateway_is_local() {
+        return rsx! {};
+    }
+    let look = ButtonLook {
+        variant: ButtonVariant::Ghost,
+        size: ButtonSize::Sm,
+        icon_only: true,
+    }
+    .class();
+    rsx! { label { class: "a206-attach {look}", title: "Attach folders: their listing and text files, leaving out what git ignores, within 128 KiB",
+        Icon { name: IconName::Folder }
+        for current in [version()] {
+            input { key: "{current}", r#type: "file", directory: true, multiple: true, aria_label: "Attach folders", disabled: running || reading(),
+                onchange: move |event: FormEvent| {
+                    let paths: Vec<String> = event.files().iter().map(|file| file.path().display().to_string()).collect();
+                    if paths.is_empty() { return; }
+                    reading.set(true);
+                    error.set(None);
+                    spawn(async move {
+                        if let Err(report) = attach_paths(thread, draft, paths).await { crate::error::record("attach", &report); error.set(Some(report)) }
+                        reading.set(false);
+                        version.set(version().wrapping_add(1));
+                    });
+                }
+            }
+        }
+    } }
+}
+
+/// The path an `@` at the end of the draft is completing, if any.
+pub(crate) fn mentioned(draft: &str) -> Option<&str> {
+    if draft.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let word = draft.rsplit(char::is_whitespace).next()?;
+    word.strip_prefix('@')
+}
+
+/// The draft with its trailing `@` word replaced by `with`.
+pub(crate) fn replace_mention(draft: &str, with: &str) -> String {
+    let start = draft.rfind(char::is_whitespace).map_or(0, |space| {
+        space + draft[space..].chars().next().map_or(1, char::len_utf8)
+    });
+    format!("{}{with}", &draft[..start])
+}
+
+/// Files and folders completing an `@` typed at the end of the draft:
+/// choosing a file attaches it, choosing a folder opens it, and a folder
+/// already typed can be attached whole.
+#[component]
+pub(super) fn PathSuggestions(
+    thread: uuid::Uuid,
+    draft: Draft,
+    running: bool,
+    reading: Signal<bool>,
+    error: Signal<Option<ErrorReport>>,
+) -> Element {
+    let mut text = draft.text;
+    let partial = mentioned(&text.read()).map(str::to_owned);
+    let found = use_resource(use_reactive!(|partial| async move {
+        let partial = partial?;
+        match crate::call(Command::SuggestPaths { thread, partial }).await {
+            Ok(Reply::PathSuggestions(found)) => Some(found),
+            _ => None,
+        }
+    }));
+    let Some(partial) = partial else {
+        return rsx! {};
+    };
+    let found = found.read().clone().flatten().unwrap_or_default();
+    let whole = partial.ends_with('/').then(|| partial.clone());
+    if found.is_empty() && whole.is_none() {
+        return rsx! {};
+    }
+    let mut attach = move |path: String| {
+        let rest = replace_mention(&text.peek(), "").trim_end().to_owned();
+        text.set(rest);
+        reading.set(true);
+        error.set(None);
+        spawn(async move {
+            if let Err(report) = attach_paths(thread, draft, vec![path]).await {
+                crate::error::record("attach", &report);
+                error.set(Some(report));
+            }
+            reading.set(false);
+        });
+    };
+    rsx! { List { class: "a206-slash-commands", aria_label: "Files and folders · choose a file to attach it",
+        if let Some(folder) = whole {
+            ListItem { key: "attach-{folder}", headline: rsx! { "Attach {folder}" }, supporting: rsx! { "The folder's listing and text files, leaving out what git ignores" },
+                action: ListAction::Button(EventHandler::new(move |_| if !running { attach(folder.clone()) })) }
+        }
+        for suggestion in found {
+            ListItem { key: "{suggestion.path}", headline: rsx! { "{suggestion.path}" },
+                supporting: rsx! { if suggestion.kind == a206_core::PathKind::Directory { "Folder · open" } else { "File · attach" } },
+                action: ListAction::Button(EventHandler::new(move |_| {
+                    if suggestion.kind == a206_core::PathKind::Directory {
+                        let opened = replace_mention(&text.peek(), &format!("@{}", suggestion.path));
+                        text.set(opened);
+                    } else if !running {
+                        attach(suggestion.path.clone());
+                    }
+                })) }
+        }
+    } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{AttachedPath, PathKind};
+
+    #[test]
+    fn only_an_at_word_ending_the_draft_is_a_path_being_typed() {
+        assert_eq!(mentioned("look at @src/ma"), Some("src/ma"));
+        assert_eq!(mentioned("@"), Some(""));
+        assert_eq!(mentioned("look at @src "), None);
+        assert_eq!(mentioned("mail me@example"), None);
+        assert_eq!(mentioned("no mention"), None);
+        assert_eq!(
+            replace_mention("look at @src/ma", "@src/main/"),
+            "look at @src/main/"
+        );
+        assert_eq!(replace_mention("@src", ""), "");
+        // A multi-byte space before the word is kept whole.
+        assert_eq!(replace_mention("a\u{3000}@b", "@c"), "a\u{3000}@c");
+    }
+
+    #[test]
+    fn a_folder_chip_says_what_it_includes_and_leaves_out() {
+        let name = uuid::Uuid::new_v4().to_string();
+        let mut file = TextAttachment::new(format!("{name}/"), "x".repeat(10));
+        assert_eq!(attachment_icon(&file), IconName::File);
+        file.path = Some(AttachedPath {
+            path: format!("/{name}"),
+            kind: PathKind::Directory,
+            included: 3,
+            omitted: 2,
+            truncated: true,
+        });
+        assert_eq!(attachment_icon(&file), IconName::Folder);
+        let label = attachment_label(&file);
+        assert!(
+            label.starts_with(&format!("{name}/ · 3 files · ")),
+            "{label}"
+        );
+        assert!(
+            label.ends_with(" · 2 left out · listing cut short"),
+            "{label}"
+        );
+    }
 }
