@@ -59,11 +59,17 @@ impl Gateway {
                 "this owner already keeps 64 graphs; delete one first",
             ));
         }
-        let (revision, enabled, counts) = match previous {
-            Some(previous) => (previous.revision + 1, previous.enabled, previous.counts),
-            None => (1, true, GraphCounts::default()),
+        let (id, revision, enabled, counts) = match previous {
+            Some(previous) => (
+                previous.id,
+                previous.revision + 1,
+                previous.enabled,
+                previous.counts,
+            ),
+            None => (Id::new_v4(), 1, true, GraphCounts::default()),
         };
         let graph = Graph {
+            id,
             owner,
             draft,
             revision,

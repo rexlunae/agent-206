@@ -6,7 +6,7 @@
 use crate::{
     gateway::GraphDesk,
     schedule_tool::allow,
-    tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
+    tools::{MAX_OUTPUT, ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{
     ErrorKind, ErrorReport, ToolPermission,
@@ -42,11 +42,15 @@ pub enum GraphToolError {
     Draft(#[source] serde_json::Error),
     #[error("`{RUN_TOOL}` runs only in this application's own run engine")]
     NotNative,
+    #[error("`runs` is a whole number from 0 to {SHOWN_RUNS}")]
+    Runs,
+    #[error("the graph has no node `{0}`")]
+    Node(String),
 }
 impl crate::error::Classified for GraphToolError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
-            Self::UnknownTool(_) => ErrorKind::NotFound,
+            Self::UnknownTool(_) | Self::Node(_) => ErrorKind::NotFound,
             Self::NotNative => ErrorKind::Unavailable,
             _ => ErrorKind::InvalidRequest,
         })
@@ -112,8 +116,17 @@ impl GraphHost {
             ),
             spec(
                 SHOW,
-                format!("Show one of your decision graphs in full, with its latest {SHOWN_RUNS} runs and where any handed back, so you can fix a graph that keeps handing back."),
-                named.clone(),
+                format!("Show one of your decision graphs in full, with its latest runs (up to {SHOWN_RUNS}) and where any handed back, so you can fix a graph that keeps handing back. A graph too large to show whole lists its nodes; ask for one with `node`."),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "The graph's name."},
+                        "node": {"type": "string", "description": "Show only this node."},
+                        "runs": {"type": "integer", "description": "How many of the latest runs to show, 0 to 10 (default 10)."}
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }),
             ),
             spec(DELETE, "Delete one of your decision graphs and its run history.".into(), named),
             spec(
@@ -183,9 +196,29 @@ impl GraphHost {
                 ))
             }
             SHOW => {
-                allow(args, &["name"])?;
+                allow(args, &["name", "node", "runs"])?;
                 let detail = self.desk.show(scope.thread, &name(args)?).map_err(report)?;
-                Ok(show(&detail))
+                let runs = match args.get("runs") {
+                    None | Some(Value::Null) => SHOWN_RUNS,
+                    Some(value) => value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n <= SHOWN_RUNS)
+                        .ok_or_else(|| fail(GraphToolError::Runs))?,
+                };
+                match args.get("node") {
+                    None | Some(Value::Null) => Ok(show(&detail, runs)),
+                    Some(Value::String(node)) => {
+                        let found = detail
+                            .graph
+                            .draft
+                            .nodes
+                            .get(node)
+                            .ok_or_else(|| fail(GraphToolError::Node(node.clone())))?;
+                        Ok(show_node(node, found))
+                    }
+                    Some(_) => Err(fail(GraphToolError::Missing("node"))),
+                }
             }
             DELETE => {
                 allow(args, &["name"])?;
@@ -199,13 +232,52 @@ impl GraphHost {
     }
 }
 
-/// A graph as `graph_show` reports it.
-fn show(detail: &GraphDetail) -> Value {
+/// Whether `value` fits whole in a tool result.
+fn fits(value: &Value) -> bool {
+    value.to_string().len() <= MAX_OUTPUT
+}
+
+/// One node as `graph_show` reports it with `node`; a node too large to
+/// show whole loses its arguments.
+fn show_node(name: &str, node: &Node) -> Value {
+    let value = json!({"node": name, "definition": node});
+    if fits(&value) {
+        return value;
+    }
+    let mut cut = node.clone();
+    if let Node::Tool { arguments, .. } = &mut cut {
+        arguments.clear();
+    }
+    json!({
+        "node": name,
+        "definition": cut,
+        "note": "The node's arguments are too large to show.",
+    })
+}
+
+/// A graph as `graph_show` reports it, with at most `shown` runs. A graph
+/// too large to show whole (GRF-050) drops runs first, then shows its
+/// nodes by name and kind only.
+fn show(detail: &GraphDetail, shown: usize) -> Value {
+    let mut shown = shown.min(SHOWN_RUNS);
+    loop {
+        let value = show_with(detail, shown, true);
+        if fits(&value) {
+            return value;
+        }
+        if shown == 0 {
+            return show_with(detail, 0, false);
+        }
+        shown /= 2;
+    }
+}
+
+fn show_with(detail: &GraphDetail, shown: usize, whole: bool) -> Value {
     let graph = &detail.graph;
     let runs: Vec<Value> = detail
         .runs
         .iter()
-        .take(SHOWN_RUNS)
+        .take(shown)
         .map(|run| {
             let (outcome, why) = match &run.outcome {
                 GraphOutcome::Running => ("running", None),
@@ -230,8 +302,33 @@ fn show(detail: &GraphDetail) -> Value {
             _ => None,
         })
         .collect();
+    let definition = if whole {
+        serde_json::to_value(&graph.draft).unwrap_or(Value::Null)
+    } else {
+        let nodes: Map<String, Value> = graph
+            .draft
+            .nodes
+            .iter()
+            .map(|(name, node)| {
+                let kind = match node {
+                    Node::Tool { tool, .. } => json!({"kind": "tool", "tool": tool}),
+                    Node::Finish { .. } => json!({"kind": "finish"}),
+                    Node::HandBack { .. } => json!({"kind": "hand_back"}),
+                };
+                (name.clone(), kind)
+            })
+            .collect();
+        json!({
+            "name": graph.draft.name,
+            "description": graph.draft.description,
+            "inputs": graph.draft.inputs.iter().map(|i| &i.name).collect::<Vec<_>>(),
+            "start": graph.draft.start,
+            "nodes": nodes,
+            "note": "Too large to show whole: ask for one node at a time with `node`.",
+        })
+    };
     json!({
-        "graph": serde_json::to_value(&graph.draft).unwrap_or(Value::Null),
+        "graph": definition,
         "revision": graph.revision,
         "enabled": graph.enabled,
         "tools": tools,
@@ -264,5 +361,85 @@ impl ToolHost for GraphHost {
                 is_error: false,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use a206_core::{
+        Id,
+        graphs::{Graph, GraphAuthor, GraphCounts, GraphOwner, GraphRun, HandBack},
+    };
+
+    fn detail(text: usize, notes: usize) -> GraphDetail {
+        let draft: GraphDraft = serde_json::from_value(json!({
+            "name": "big",
+            "start": "step",
+            "nodes": {
+                "step": {"kind": "tool", "tool": "t", "arguments": {"value": "x".repeat(text)}, "otherwise": "done"},
+                "done": {"kind": "finish", "result": "ok"}
+            }
+        }))
+        .unwrap();
+        let runs = (0..SHOWN_RUNS)
+            .map(|_| GraphRun {
+                id: Id::new_v4(),
+                thread: Id::new_v4(),
+                revision: 1,
+                started_at: 0,
+                ended_at: Some(1),
+                outcome: GraphOutcome::HandedBack {
+                    why: HandBack::Node {
+                        node: "done".into(),
+                        note: "n".repeat(notes),
+                    },
+                },
+                path: vec!["step".into()],
+            })
+            .collect();
+        GraphDetail {
+            graph: Graph {
+                id: Id::new_v4(),
+                owner: GraphOwner::Gateway,
+                draft,
+                revision: 1,
+                enabled: true,
+                author: GraphAuthor::User,
+                saved_at: 0,
+                counts: GraphCounts::default(),
+            },
+            runs,
+        }
+    }
+
+    #[test]
+    fn graph_show_fits_a_tool_result() {
+        let small = show(&detail(10, 10), SHOWN_RUNS);
+        assert_eq!(
+            small["runs"]["latest"].as_array().unwrap().len(),
+            SHOWN_RUNS
+        );
+        assert_eq!(
+            show(&detail(10, 10), 2)["runs"]["latest"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        // Long notes: fewer runs, the whole definition.
+        let noted = show(&detail(10, 8 * 1024), SHOWN_RUNS);
+        assert!(fits(&noted));
+        assert!(noted["runs"]["latest"].as_array().unwrap().len() < SHOWN_RUNS);
+        assert!(noted["graph"]["nodes"]["step"]["arguments"].is_object());
+        // A definition too large: node names only, and one node on request.
+        let large = detail(MAX_OUTPUT, 10);
+        let shown = show(&large, SHOWN_RUNS);
+        assert!(fits(&shown));
+        assert_eq!(shown["graph"]["nodes"]["step"]["tool"], "t");
+        assert!(shown["graph"]["note"].is_string());
+        let node = show_node("step", &large.graph.draft.nodes["step"]);
+        assert!(fits(&node));
+        assert!(node["note"].is_string());
     }
 }

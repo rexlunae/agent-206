@@ -6,21 +6,33 @@
 //! for hands back to the model with what happened so far (GRF-027).
 use super::{
     Gateway, GatewayError, Native, RESERVE, Result, ToolError, bounded_output, effective_budget,
-    find_call, finish_success, message_mut, settle,
+    find_call, finish_success, message_mut, redact_output, settle,
 };
-use crate::{graph, tool_calls, tools};
+use crate::{
+    graph, tool_calls,
+    tools::{self, ToolSpec},
+};
 use a206_core::{
     EventKind, Id, OutputCount, ToolCall, ToolCallState,
-    graphs::{Graph, GraphOutcome, GraphOwner, GraphRun, HandBack, MAX_STEPS, Node, RUN_TOOL},
+    graphs::{Graph, GraphOutcome, GraphRun, HandBack, MAX_STEPS, Node, RUN_TOOL},
 };
 use a206_output_rules::Rules;
 use serde_json::{Map, Value};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 /// The tool the run engine runs itself.
 pub(super) const TOOL: &str = RUN_TOOL;
 /// Most bytes of one step's output a report or finish result quotes.
 const QUOTED: usize = 8 * 1024;
+
+/// `graph_run`'s spec as the run decided it, and whether the user approved
+/// it, so each step can check it is still permitted.
+#[derive(Clone, Copy)]
+pub(super) struct Allowed<'a> {
+    pub(super) spec: &'a ToolSpec,
+    pub(super) approved: bool,
+}
 
 /// How a walk ended.
 enum Walked {
@@ -43,7 +55,7 @@ impl Trail {
     /// A placeholder's value; step outputs only where `outputs` allows them
     /// (a finish result: GRF-024).
     fn value(&self, placeholder: &graph::Placeholder, outputs: bool) -> Option<String> {
-        if placeholder.scope == "input" {
+        if placeholder.scope == graph::INPUT_SCOPE {
             return self.inputs.get(&placeholder.name).cloned();
         }
         if placeholder.name == "output" {
@@ -98,16 +110,19 @@ impl Gateway {
     }
 
     /// Record `run` with `count` applied to the graph as it is now; a
-    /// graph deleted meanwhile keeps nothing.
+    /// graph deleted meanwhile keeps nothing, even once one of the same
+    /// name is saved again (its `id` differs).
     fn record_graph_run(
         &self,
-        owner: &GraphOwner,
-        name: &str,
+        started: &Graph,
         run: &GraphRun,
         count: impl FnOnce(&mut Graph),
     ) -> Result<()> {
         let mut store = self.lock()?;
-        let Some(mut graph) = store.graph(owner, name)? else {
+        let Some(mut graph) = store
+            .graph(&started.owner, &started.draft.name)?
+            .filter(|now| now.id == started.id)
+        else {
             return Ok(());
         };
         count(&mut graph);
@@ -144,11 +159,11 @@ impl Gateway {
     pub(super) async fn graph_run(
         &self,
         run: &Native,
-        catalog: &tools::Catalog,
         rules: &Rules,
         message: Id,
         call: &str,
         arguments: tool_calls::Arguments,
+        allowed: Allowed<'_>,
         calls_used: &mut u32,
     ) -> Result<bool> {
         let id = run.thread;
@@ -175,7 +190,6 @@ impl Gateway {
                 return Ok(true);
             }
         };
-        let owner = graph.owner.clone();
         let name = graph.draft.name.clone();
         let mut record = GraphRun {
             id: Id::new_v4(),
@@ -186,7 +200,7 @@ impl Gateway {
             outcome: GraphOutcome::Running,
             path: vec![],
         };
-        self.record_graph_run(&owner, &name, &record, |_| {})?;
+        self.record_graph_run(&graph, &record, |_| {})?;
         let mut trail = Trail {
             inputs,
             ..Trail::default()
@@ -194,11 +208,11 @@ impl Gateway {
         let walked = self
             .walk(
                 run,
-                catalog,
                 rules,
                 message,
                 call,
                 &graph,
+                allowed,
                 &mut trail,
                 &mut record,
                 calls_used,
@@ -211,7 +225,7 @@ impl Gateway {
                 record.outcome = GraphOutcome::Cancelled;
                 record.ended_at = Some(crate::provider::now());
                 if let Err(also) =
-                    self.record_graph_run(&owner, &name, &record, |g| g.counts.cancelled += 1)
+                    self.record_graph_run(&graph, &record, |g| g.counts.cancelled += 1)
                 {
                     tracing::warn!(error = &also as &dyn std::error::Error, graph = %name, "graph run could not be recorded");
                 }
@@ -219,11 +233,14 @@ impl Gateway {
             }
         };
         record.ended_at = Some(crate::provider::now());
-        let report = report(&graph, &trail, &walked);
+        // The graph's own text (a finish result, a hand-back note) reaches
+        // the model and the logs only without credentials, like a tool's.
+        let (report, redactions) =
+            redact_output(TOOL, report(&graph, &trail, &walked), &mut |_, _| None);
         match walked {
             Walked::Cancelled => {
                 record.outcome = GraphOutcome::Cancelled;
-                self.record_graph_run(&owner, &name, &record, |g| g.counts.cancelled += 1)?;
+                self.record_graph_run(&graph, &record, |g| g.counts.cancelled += 1)?;
                 self.update_call(id, message, call, changed, |_, record, _| {
                     if !record.state.is_final() {
                         settle(record, ToolCallState::Cancelled, &ToolError::Cancelled);
@@ -235,16 +252,17 @@ impl Gateway {
                 // Step outputs the result quotes keep their marks (GRF-024).
                 let quoted = quoted_marks(&graph, &trail, &node);
                 record.outcome = GraphOutcome::Completed { node };
-                self.record_graph_run(&owner, &name, &record, |g| g.counts.completed += 1)?;
+                self.record_graph_run(&graph, &record, |g| g.counts.completed += 1)?;
                 self.update_call(id, message, call, changed, |_, record, room| {
                     finish_success(record, report, room, false);
+                    record.redactions = redactions;
                     record.injection = quoted;
                 })?;
                 Ok(true)
             }
             Walked::HandedBack(why) => {
                 record.outcome = GraphOutcome::HandedBack { why: why.clone() };
-                self.record_graph_run(&owner, &name, &record, |g| g.counts.handed_back += 1)?;
+                self.record_graph_run(&graph, &record, |g| g.counts.handed_back += 1)?;
                 // The report quotes the last step's output, with its marks.
                 let quoted = trail
                     .steps
@@ -253,8 +271,19 @@ impl Gateway {
                     .map(|(_, marks)| marks.clone())
                     .unwrap_or_default();
                 self.update_call(id, message, call, changed, |_, record, room| {
-                    settle(record, ToolCallState::Failed, &ToolError::HandedBack(why));
+                    // Withdrawn permission ends the graph as it would any
+                    // other call (GRF-021).
+                    if why == HandBack::Revoked {
+                        settle(
+                            record,
+                            ToolCallState::Denied,
+                            &ToolError::Revoked(TOOL.into()),
+                        );
+                    } else {
+                        settle(record, ToolCallState::Failed, &ToolError::HandedBack(why));
+                    }
                     record.output = Some(bounded_output(report, room));
+                    record.redactions = redactions;
                     record.injection = quoted;
                 })?;
                 Ok(true)
@@ -268,11 +297,11 @@ impl Gateway {
     async fn walk(
         &self,
         run: &Native,
-        catalog: &tools::Catalog,
         rules: &Rules,
         message: Id,
         call: &str,
         graph: &Graph,
+        allowed: Allowed<'_>,
         trail: &mut Trail,
         record: &mut GraphRun,
         calls_used: &mut u32,
@@ -295,10 +324,11 @@ impl Gateway {
                     });
                 }
                 Node::HandBack { note } => {
-                    return Ok(Walked::HandedBack(HandBack::Node {
-                        node: at,
-                        note: note.clone(),
-                    }));
+                    // Kept in the run's history and logged: without
+                    // credentials.
+                    let note =
+                        a206_leak_scan::redact(note).map_or_else(|| note.clone(), |r| r.text);
+                    return Ok(Walked::HandedBack(HandBack::Node { node: at, note }));
                 }
                 Node::Tool {
                     tool,
@@ -320,15 +350,62 @@ impl Gateway {
             if *calls_used >= budget.tool_calls {
                 return Ok(Walked::HandedBack(HandBack::Budget));
             }
-            let filled = match graph::fill_arguments(arguments, &|p| trail.value(p, false)) {
+            // The tools as offered now, not when the model asked: a host
+            // withdrawn during an earlier step's wait is unavailable here,
+            // not a step that failed. `graph_run` itself must still be
+            // permitted, as a running call's tool must be (GRF-021).
+            let scope = self.view(id)?.scope;
+            let catalog = tokio::select! {
+                catalog = tools::catalog(&self.tool_hosts, &scope) => catalog,
+                _ = run.cancel.cancelled() => return Ok(Walked::Cancelled),
+            };
+            let permitted = match catalog.tools.get(TOOL) {
+                Some(now) if now.spec.capabilities == allowed.spec.capabilities => {
+                    self.permits(id, allowed.spec, allowed.approved)?
+                        && self.permits(id, &now.spec, allowed.approved)?
+                }
+                _ => false,
+            };
+            if !permitted {
+                return Ok(Walked::HandedBack(HandBack::Revoked));
+            }
+            // Captures carry only text that cannot change a command around
+            // them (GRF-024); inputs come from the model, as its own
+            // arguments do.
+            let filled = {
+                let unsafe_capture = RefCell::new(None);
+                let value = |p: &graph::Placeholder| {
+                    let found = trail.value(p, false)?;
+                    if p.scope != graph::INPUT_SCOPE && !graph::safe_capture(&found) {
+                        *unsafe_capture.borrow_mut() = Some(p.text());
+                        return None;
+                    }
+                    Some(found)
+                };
+                graph::fill_arguments(arguments, &value)
+                    .map_err(|missing| (missing, unsafe_capture.borrow_mut().take()))
+            };
+            let filled = match filled {
                 Ok(filled) => filled,
-                Err(missing) => {
-                    return Ok(Walked::HandedBack(HandBack::NoValue {
-                        node: at,
-                        placeholder: missing.text(),
-                    }));
+                Err((missing, unsafe_capture)) => {
+                    let why = match unsafe_capture {
+                        Some(placeholder) => HandBack::Unsafe {
+                            node: at,
+                            placeholder,
+                        },
+                        None => HandBack::NoValue {
+                            node: at,
+                            placeholder: missing.text(),
+                        },
+                    };
+                    return Ok(Walked::HandedBack(why));
                 }
             };
+            // No larger than a model's call may be (GRF-024).
+            let filled = Value::Object(filled).to_string();
+            if filled.len() > tool_calls::MAX_ARGUMENTS {
+                return Ok(Walked::HandedBack(HandBack::TooLarge { node: at }));
+            }
             // A graph never runs another (GRF-028), whatever it was saved as.
             let routed = catalog.tools.get(tool).filter(|_| tool != TOOL);
             let Some(routed) = routed else {
@@ -338,9 +415,11 @@ impl Gateway {
                 }));
             };
             // The same parsing and conversion a model's arguments get.
-            let parsed = tool_calls::parse_arguments(&Value::Object(filled).to_string())
+            let parsed = tool_calls::parse_arguments(&filled)
                 .map(|parsed| tool_calls::coerce(parsed, &routed.spec.parameters));
-            let step_id = format!("{call}.{}", trail.steps.len() + 1);
+            // Unguessable, so no call the model's response named (all
+            // recorded before any step) can share it.
+            let step_id = format!("{call}.{}", Id::new_v4().simple());
             let text = match &parsed {
                 Ok(parsed) => parsed.text.clone(),
                 Err(_) => String::new(),
@@ -385,7 +464,7 @@ impl Gateway {
                 if !self
                     .decide_call(
                         run,
-                        catalog,
+                        &catalog,
                         rules,
                         message,
                         step_id.clone(),

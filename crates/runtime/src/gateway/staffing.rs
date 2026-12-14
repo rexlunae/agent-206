@@ -778,7 +778,8 @@ impl Gateway {
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between. Its conversations are marked deleted
     /// first, so staffing a new agent with the same id never revives them
-    /// on the models the deleted one named (AGT-031). The vault is not
+    /// on the models the deleted one named (AGT-031), and its graphs are
+    /// deleted with it (GRF-010). The vault is not
     /// touched: the id stays retired until the vault no longer names it
     /// ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
@@ -792,13 +793,21 @@ impl Gateway {
                 changed.push(thread.id);
             }
         }
+        // Its graphs go with it, so an agent created later with the same id
+        // never reads or runs them (GRF-010).
+        let owner = a206_core::graphs::GraphOwner::Agent { agent: id.clone() };
+        let graphs = store.delete_owner_graphs(&owner)?;
         // Persisted before the file goes: a failure in between leaves the
-        // agent in place with its conversations already stopped, never the
-        // reverse.
+        // agent in place with its conversations already stopped and its
+        // graphs gone, never the reverse.
         store.persist_all(
             changed
                 .into_iter()
                 .map(|id| EventKind::ThreadChanged { id })
+                .chain(graphs.into_iter().map(|name| EventKind::GraphChanged {
+                    owner: owner.clone(),
+                    name,
+                }))
                 .collect(),
         )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;

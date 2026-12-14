@@ -772,6 +772,8 @@ impl Gateway {
                 )?;
                 return Ok(Ended::Failed(error.into()));
             }
+            // Whether a graph's steps spent calls in this response.
+            let mut graph_ran = false;
             for (call, arguments) in parsed {
                 let Some(arguments) = arguments else { continue };
                 let budget = effective_budget(&*self.lock()?, run.thread)?;
@@ -782,8 +784,15 @@ impl Gateway {
                         message,
                         &ToolError::Budget(RunError::ToolCalls { calls }),
                     )?;
+                    // A graph that spent the budget handed back what it did:
+                    // the model reads that next round, and any call it then
+                    // asks for ends the run here.
+                    if graph_ran {
+                        break;
+                    }
                     return Ok(Ended::Failed(RunError::ToolCalls { calls }.into()));
                 }
+                let before = calls_used;
                 calls_used += 1;
                 if !self
                     .decide_call(
@@ -800,6 +809,7 @@ impl Gateway {
                     self.stop_calls(run.thread, message, &ToolError::Cancelled)?;
                     return Ok(Ended::Cancelled);
                 }
+                graph_ran |= calls_used > before + 1;
             }
         }
     }
@@ -1258,8 +1268,12 @@ impl Gateway {
         // A graph runs its steps here, each decided as a call of its own
         // (GRF-021); the box breaks the cycle with the steps' decisions.
         if record.tool == graph_run::TOOL {
+            let allowed = graph_run::Allowed {
+                spec: &routed.spec,
+                approved,
+            };
             return Box::pin(
-                self.graph_run(run, catalog, rules, message, &call, arguments, calls_used),
+                self.graph_run(run, rules, message, &call, arguments, allowed, calls_used),
             )
             .await;
         }

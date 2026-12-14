@@ -261,3 +261,50 @@ fn conditions_all_hold_or_the_branch_is_not_taken() {
         &result
     ));
 }
+
+#[test]
+fn input_is_reserved_as_a_node_name() {
+    let mut draft = draft();
+    let build = draft.nodes.remove("build").unwrap();
+    draft.nodes.insert("input".into(), build);
+    draft.start = "input".into();
+    assert!(matches!(validate(&draft), Err(GraphError::Reserved)));
+}
+
+#[test]
+fn only_plain_captures_go_into_arguments() {
+    for safe in [
+        "abc123",
+        "v1.2.3",
+        "feature/x-y_z",
+        "user@host:22",
+        "a=b,c%20",
+    ] {
+        assert!(safe_capture(safe), "{safe}");
+    }
+    for unsafe_value in [
+        "main; touch x",
+        "$(id)",
+        "`id`",
+        "a b",
+        "a'b",
+        "a\"b",
+        "a\nb",
+        "~/x",
+        "--upload-pack=x",
+        "a|b",
+        "a&b",
+        "a>b",
+        "*",
+    ] {
+        assert!(!safe_capture(unsafe_value), "{unsafe_value}");
+    }
+}
+
+#[test]
+fn graph_errors_are_classified_as_invalid_requests() {
+    let report = crate::error::report(&GraphError::Reserved);
+    assert_eq!(report.kind, ErrorKind::InvalidRequest);
+    let report = crate::error::report(&crate::graph_tool::GraphToolError::Node("x".into()));
+    assert_eq!(report.kind, ErrorKind::NotFound);
+}

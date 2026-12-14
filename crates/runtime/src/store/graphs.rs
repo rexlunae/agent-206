@@ -149,6 +149,22 @@ impl Store {
         Ok(true)
     }
 
+    /// Delete every graph of `owner` and their runs without publishing,
+    /// returning the names deleted, so a caller can publish them with its
+    /// own change (an agent's deletion, GRF-010).
+    pub fn delete_owner_graphs(&mut self, owner: &GraphOwner) -> Result<Vec<String>> {
+        let tx = self.db.transaction()?;
+        let names = {
+            let mut stmt = tx.prepare("SELECT name FROM graphs WHERE owner=?1 ORDER BY name")?;
+            stmt.query_map([owner.key()], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        tx.execute("DELETE FROM graphs WHERE owner=?1", [owner.key()])?;
+        tx.execute("DELETE FROM graph_runs WHERE owner=?1", [owner.key()])?;
+        tx.commit()?;
+        Ok(names)
+    }
+
     /// Record a run of `graph` as it is now, keeping the graph's newest
     /// [`MAX_RUNS`], and save `graph` (with its counts) in the same
     /// transaction.
@@ -207,6 +223,7 @@ mod tests {
 
     fn graph(owner: GraphOwner, name: &str) -> Graph {
         Graph {
+            id: a206_core::Id::new_v4(),
             owner,
             draft: GraphDraft {
                 name: name.into(),
@@ -269,6 +286,32 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn deleting_an_owners_graphs_leaves_other_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let coder = GraphOwner::Agent {
+            agent: "coder".into(),
+        };
+        for name in ["build", "test"] {
+            let saved = graph(coder.clone(), name);
+            store.put_graph(&saved).unwrap();
+            store
+                .put_graph_run(&saved, &run(a206_core::Id::new_v4()))
+                .unwrap();
+        }
+        store
+            .put_graph(&graph(GraphOwner::Gateway, "build"))
+            .unwrap();
+        assert_eq!(
+            store.delete_owner_graphs(&coder).unwrap(),
+            vec!["build".to_string(), "test".to_string()]
+        );
+        assert!(store.graphs(Some(&coder)).unwrap().is_empty());
+        assert!(store.graph_runs(&coder, "build").unwrap().is_empty());
+        assert_eq!(store.graphs(None).unwrap().len(), 1);
     }
 
     #[test]

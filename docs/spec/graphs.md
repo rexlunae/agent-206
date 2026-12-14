@@ -36,7 +36,8 @@ asked for is still asked.
 - **GRF-002** A graph MUST be refused when saved unless: its start and every
   branch target name a node; every node is reachable from the start; every
   placeholder names a declared input or a capture some tool node declares;
-  every pattern compiles; no tool node names `graph_run`. A tool a graph names
+  every pattern compiles; no tool node names `graph_run`; no node is named
+  `input`, which placeholders reserve for inputs. A tool a graph names
   need not be available when it is saved; at run time an unavailable tool hands
   back (GRF-027).
 - **GRF-003** Bounds: 32 nodes, 16 inputs, 8 branches and 4 captures per node,
@@ -58,7 +59,8 @@ asked for is still asked.
   conversation saved it (a helper's nearest agent, as for credentials), or for
   conversations without an agent their project, or else the gateway. A
   conversation sees and runs only its own owner's graphs. Names are unique per
-  owner.
+  owner. Deleting an agent MUST delete its graphs and their runs, so an agent
+  created later with the same id never inherits them.
 - **GRF-011** Saving a graph under a name its owner already uses MUST replace it
   and raise its revision. Its enabled state, its run history and its counts
   stay.
@@ -74,8 +76,14 @@ asked for is still asked.
   that tool at that moment: the conversation's current permission for the tool
   and its capabilities, an Ask approval bound to the step's exact arguments, a
   policy change during the step, the tool-call budget, credential redaction,
-  injection marking, output rules and size bounds. A step whose tool the
-  conversation is not offered does not run.
+  injection marking, output rules and size bounds. The tools offered are
+  listed again before each step, so a tool withdrawn while an earlier step
+  waited is unavailable (GRF-027) rather than a step that failed. `graph_run`
+  itself MUST still be permitted before each step: when the user stops
+  permitting it mid-run, no later step runs and the call ends as revoked.
+  When a graph spends the tool-call budget, calls the model asked for after
+  it in the same response are settled unrun, and the model reads the
+  hand-back before the budget ends the run.
 - **GRF-022** The gateway MUST NOT send a model request between a graph's steps.
 - **GRF-023** A step that was denied, rejected by the user, or revoked while it
   waited or ran MUST hand back, never take a failure branch: a graph does not
@@ -84,14 +92,23 @@ asked for is still asked.
   node's arguments and in a finish result, and `{{NODE.output}}` in a finish
   result only. A step's output MUST NOT be substituted into a later step's
   arguments except through a capture, so text a tool returned cannot become
-  part of a command the graph runs. After substitution, arguments are converted
-  to the tool's declared types as a model's are.
+  part of a command the graph runs. A capture placed in arguments MUST hold
+  only letters, digits and `. _ - / : @ + = , %`, and not start with `-`, so
+  even a value a tool chose cannot end a quoted string, start another
+  command, expand in a shell or read as an option; any other value hands back.
+  Filled-in arguments larger than a model's call may send (64 KiB) hand back.
+  After substitution, arguments are converted to the tool's declared types as
+  a model's are.
 - **GRF-025** A capture names a pattern with exactly one group, applied to a
   successful step's output; its value is the group's first match, at most 256
   bytes. A placeholder whose capture found no value hands back.
 - **GRF-026** Steps MUST be recorded under the `graph_run` call, each with its
   own state, arguments, output and approval, and shown there by clients.
-  Providers see only the `graph_run` result, never the steps.
+  Providers see only the `graph_run` result, never the steps. A step's id is
+  its parent's followed by an unguessable suffix, so no call a model names
+  can be taken for a step. A restart cancels unfinished steps with their
+  parent. The result, with any finish result or hand-back note, is redacted
+  for credentials as a tool's output is.
 - **GRF-027** The run hands back when no branch is taken, a step is refused
   (GRF-023), a tool is unavailable, a placeholder has no value, the step limit
   is reached or a hand-back node is reached. The `graph_run` result MUST then
@@ -105,12 +122,16 @@ asked for is still asked.
   revision, outcome (completed, handed back, cancelled), steps run, and where
   and why it handed back; and counts of runs by outcome since it was created.
   `graph_show` reports them so an agent can fix a graph that keeps handing
-  back.
+  back. Runs belong to one graph identity, kept by every save that replaces
+  it: a run whose graph was deleted keeps nothing, even after a graph of the
+  same name is saved again.
 
 ## Tools and clients
 
 - **GRF-050** Agents author graphs with `graph_save` and `graph_delete`, which
   declare side effects, and read them with `graph_list` and `graph_show`.
+  `graph_show` MUST fit one tool result: it shows fewer runs, then only node
+  names and kinds, and shows one node on request.
 - **GRF-060** The app MUST show the graphs of every owner with their nodes,
   branches, revision, enabled state and recent runs, and let the user disable,
   enable and delete them. The CLI MUST offer the same.

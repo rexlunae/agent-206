@@ -14,6 +14,9 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The placeholder scope that names the graph's inputs.
+pub const INPUT_SCOPE: &str = "input";
+
 /// Why a graph cannot be saved or run as given.
 #[derive(Debug, thiserror::Error)]
 pub enum GraphError {
@@ -63,6 +66,8 @@ pub enum GraphError {
     Text(String),
     #[error("the graph is larger than {MAX_GRAPH_BYTES} bytes")]
     TooLarge,
+    #[error("`input` is reserved for the graph's inputs and cannot name a node")]
+    Reserved,
     #[error("input `{0}` is required")]
     MissingInput(String),
     #[error("the graph has no input `{0}`")]
@@ -177,6 +182,18 @@ pub fn fill_arguments(
     }
 }
 
+/// Whether a captured value may go into a later step's arguments
+/// (GRF-024): letters, digits and `. _ - / : @ + = , %` only, not starting
+/// with `-`, so it cannot end a quoted string, start another command,
+/// expand into something else in a shell, or read as an option.
+pub fn safe_capture(value: &str) -> bool {
+    !value.starts_with('-')
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | '/' | ':' | '@' | '+' | '=' | ',' | '%')
+        })
+}
+
 fn compile(node: &str, pattern: &str) -> Result<Regex, GraphError> {
     if pattern.len() > MAX_PATTERN {
         return Err(GraphError::LongPattern { node: node.into() });
@@ -225,6 +242,10 @@ pub fn validate(draft: &GraphDraft) -> Result<(), GraphError> {
         if !valid_name(name) {
             return Err(GraphError::Name(name.clone()));
         }
+        // `{{input.x}}` always names an input, never a node's capture.
+        if name == INPUT_SCOPE {
+            return Err(GraphError::Reserved);
+        }
         if let Node::Tool {
             captures: declared, ..
         } = node
@@ -251,7 +272,7 @@ pub fn validate(draft: &GraphDraft) -> Result<(), GraphError> {
     target(&draft.start)?;
     // Placeholders: inputs, captures, and in a finish result outputs.
     let check = |node: &str, found: &Placeholder, finish: bool| -> Result<(), GraphError> {
-        let known = if found.scope == "input" {
+        let known = if found.scope == INPUT_SCOPE {
             inputs.contains(found.name.as_str())
         } else if found.name == "output" {
             finish

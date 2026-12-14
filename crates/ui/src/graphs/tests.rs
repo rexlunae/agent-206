@@ -37,6 +37,7 @@ pub(crate) fn detail(thread: Uuid) -> GraphDetail {
     };
     GraphDetail {
         graph: Graph {
+            id: a206_core::Id::nil(),
             owner: GraphOwner::Agent {
                 agent: "rae".into(),
             },

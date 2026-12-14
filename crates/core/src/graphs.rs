@@ -182,6 +182,10 @@ pub struct GraphCounts {
 /// A stored graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Graph {
+    /// Kept by every save that replaces the graph and new when a graph of
+    /// that name is created again after a delete, so a run started before
+    /// the delete never records itself on the new graph (GRF-040).
+    pub id: crate::Id,
     pub owner: GraphOwner,
     #[serde(flatten)]
     pub draft: GraphDraft,
@@ -250,6 +254,13 @@ pub enum HandBack {
     Budget,
     /// The graph reached hand-back node `node`.
     Node { node: String, note: String },
+    /// The arguments of `node`, filled in, exceed what one call may send.
+    TooLarge { node: String },
+    /// A capture `node` would place in its arguments holds a character
+    /// captures may not carry (GRF-024).
+    Unsafe { node: String, placeholder: String },
+    /// The user stopped permitting `graph_run` while the graph ran.
+    Revoked,
 }
 impl std::fmt::Display for HandBack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -277,6 +288,14 @@ impl std::fmt::Display for HandBack {
             Self::StepLimit => write!(f, "the run took {MAX_STEPS} steps"),
             Self::Budget => write!(f, "the run's tool-call budget is spent"),
             Self::Node { node, note } => write!(f, "the graph handed back at `{node}`: {note}"),
+            Self::TooLarge { node } => {
+                write!(f, "the arguments of `{node}`, filled in, are too large")
+            }
+            Self::Unsafe { node, placeholder } => write!(
+                f,
+                "`{node}` needs {{{{{placeholder}}}}}, whose captured value holds characters a capture may not carry"
+            ),
+            Self::Revoked => write!(f, "the user stopped permitting `graph_run`"),
         }
     }
 }
@@ -361,6 +380,7 @@ mod tests {
             },
         );
         let graph = Graph {
+            id: crate::Id::nil(),
             owner: GraphOwner::Agent {
                 agent: "coder".into(),
             },

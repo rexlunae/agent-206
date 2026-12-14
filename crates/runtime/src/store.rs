@@ -124,6 +124,23 @@ pub struct Store {
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
+/// Cancel every call a restart left unfinished, a graph run's steps
+/// (GRF-026) included.
+fn interrupted_calls(calls: &mut [a206_core::ToolCall]) {
+    for call in calls {
+        interrupted_calls(&mut call.steps);
+        if !call.state.is_final() {
+            let report = a206_core::ErrorReport::new(
+                a206_core::ErrorKind::Unavailable,
+                "The gateway restarted before this tool call finished.",
+            );
+            call.state = a206_core::ToolCallState::Cancelled;
+            call.output = Some(report.detail());
+            call.error = Some(report);
+        }
+    }
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
         let lock = Held::try_lock(profile_lock(root).map_err(StoreError::Directory)?)
@@ -229,16 +246,8 @@ impl Store {
             // Nor does a pause, which held a run.
             thread.paused = false;
             thread.held = false;
-            for call in thread.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
-                if !call.state.is_final() {
-                    let report = a206_core::ErrorReport::new(
-                        a206_core::ErrorKind::Unavailable,
-                        "The gateway restarted before this tool call finished.",
-                    );
-                    call.state = a206_core::ToolCallState::Cancelled;
-                    call.output = Some(report.detail());
-                    call.error = Some(report);
-                }
+            for message in &mut thread.messages {
+                interrupted_calls(&mut message.tool_calls);
             }
             // An interrupted compaction is not a run: the previous run's
             // outcome stays.
@@ -976,9 +985,16 @@ mod tests {
             repeated: None,
             steps: Vec::new(),
         };
+        // A graph run whose step waited for approval (GRF-026).
+        let mut graph = call(ToolCallState::Running);
+        graph.steps = vec![
+            call(ToolCallState::Succeeded),
+            call(ToolCallState::AwaitingApproval),
+        ];
         message.tool_calls = vec![
             call(ToolCallState::AwaitingApproval),
             call(ToolCallState::Succeeded),
+            graph,
         ];
         let pending = &message.tool_calls[0];
         thread.approvals.push(ApprovalRequest {
@@ -1016,9 +1032,23 @@ mod tests {
             .collect();
         assert_eq!(
             states,
-            vec![ToolCallState::Cancelled, ToolCallState::Succeeded]
+            vec![
+                ToolCallState::Cancelled,
+                ToolCallState::Succeeded,
+                ToolCallState::Cancelled
+            ]
         );
         assert!(thread.messages[0].tool_calls[0].error.is_some());
+        let steps: Vec<_> = thread.messages[0].tool_calls[2]
+            .steps
+            .iter()
+            .map(|c| c.state)
+            .collect();
+        assert_eq!(
+            steps,
+            vec![ToolCallState::Succeeded, ToolCallState::Cancelled]
+        );
+        assert!(thread.messages[0].tool_calls[2].steps[1].error.is_some());
     }
     #[test]
     fn restart_during_a_compaction_restores_the_previous_run_state() {
