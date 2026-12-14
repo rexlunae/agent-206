@@ -15,6 +15,8 @@ mod connections;
 mod conversation;
 mod desktop_windows;
 mod elsewhere;
+#[cfg(unix)]
+mod environment;
 mod error;
 mod extensions;
 mod files;
@@ -79,6 +81,8 @@ pub(crate) use client::{PROFILE, SETUP_ERROR, TARGET, connect};
 pub(crate) use client::{
     Saving, call, control_gateway, control_gateway_with, dispatch, refresh, send_from, submit,
 };
+#[cfg(unix)]
+pub use environment::configure_environment;
 use fc_dioxus::prelude::*;
 use route::Route;
 pub(crate) use shell::{PageColumn, PageFrame, Shell, View};
@@ -151,8 +155,22 @@ pub fn App() -> Element {
             stylesheets: if inline_css { Stylesheets::Inline } else { Stylesheets::Automatic },
             // The terminal paints a field from its value attribute alone.
             field_text: if terminal_mode() { FieldText::Echoed } else { FieldText::Host },
-            Router::<Route> {}
+            Sealed { Router::<Route> {} }
         }
+    }
+}
+
+/// In a sealed environment's window, nothing past the unlock form renders
+/// until the environment is unlocked (ENV-033); elsewhere, the app itself.
+#[component]
+fn Sealed(children: Element) -> Element {
+    #[cfg(unix)]
+    {
+        rsx! { environment::EnvironmentGate { {children} } }
+    }
+    #[cfg(not(unix))]
+    {
+        children
     }
 }
 
