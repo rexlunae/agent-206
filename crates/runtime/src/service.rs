@@ -313,6 +313,13 @@ async fn stop_when_locked(root: PathBuf, gateway: crate::gateway::Gateway) {
         // Any outcome, end or error, means the broker went away.
         watch.read(&mut byte).await.ignore();
     }
+    // Its runs stop with it; recorded first so they can be resumed.
+    if let Err(error) = gateway.record_lock() {
+        tracing::warn!(
+            error = &error as &dyn std::error::Error,
+            "a sealed gateway could not record the runs its lock stopped"
+        );
+    }
     let response = gateway
         .request(a206_protocol::Request {
             id: uuid::Uuid::new_v4(),

@@ -2783,6 +2783,7 @@ impl Gateway {
                 reasoning_shortened: false,
             });
             thread.state = RunState::Running;
+            thread.stopped_by_lock = false;
             thread.backend_activity = None;
             thread.error = None;
             // The previous run's cost is not this run's.
@@ -4684,6 +4685,43 @@ mod tests {
         // An ordinary gateway does not refuse it for being sealed.
         let plain = tempfile::tempdir().unwrap();
         assert!(!Gateway::open(plain.path()).unwrap().sealed);
+    }
+
+    /// ENV-022: runs in progress when an environment locks are recorded as
+    /// stopped by the lock, kept through the restart that follows unlock,
+    /// and cleared by the conversation's next run, never resumed unasked.
+    #[test]
+    fn a_lock_records_the_runs_it_stops() {
+        use a206_core::{Mode, Thread};
+        let directory = tempfile::tempdir().unwrap();
+        let key = crate::store::StoreKey::new("c".repeat(64)).unwrap();
+        let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
+        let (running, idle) = {
+            let mut store = gateway.lock().unwrap();
+            let mut running = Thread::new(Id::new_v4().to_string(), Mode::Chat);
+            running.state = RunState::Running;
+            let idle = Thread::new(Id::new_v4().to_string(), Mode::Chat);
+            let ids = (running.id, idle.id);
+            store.state.threads.extend([running, idle]);
+            store.persist(None).unwrap();
+            ids
+        };
+        assert_eq!(gateway.record_lock().unwrap(), 1);
+        drop(gateway);
+        let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
+        let store = gateway.lock().unwrap();
+        let stopped = store.thread(running).unwrap();
+        assert!(stopped.stopped_by_lock);
+        assert_eq!(stopped.state, RunState::Failed);
+        assert!(
+            stopped
+                .error
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("environment locked")
+        );
+        assert!(!store.thread(idle).unwrap().stopped_by_lock);
     }
 
     #[tokio::test]

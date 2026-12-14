@@ -323,7 +323,11 @@ impl Store {
                 thread.state = RunState::Failed;
                 thread.error = Some(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Unavailable,
-                    "The gateway restarted while this run was in progress.",
+                    if thread.stopped_by_lock {
+                        "The environment locked while this run was in progress."
+                    } else {
+                        "The gateway restarted while this run was in progress."
+                    },
                 ));
             }
         }

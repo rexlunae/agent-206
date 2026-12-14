@@ -1061,6 +1061,12 @@ pub struct Thread {
     /// conversation or an ancestor is paused.
     #[serde(default)]
     pub held: bool,
+    /// The sealed environment this conversation lives in locked while its
+    /// run was in progress, which stopped the run (ENV-022). Clients offer
+    /// to resume it after unlock, never resume it unasked; cleared when the
+    /// conversation's next run starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped_by_lock: bool,
     /// The checklist the conversation's models keep with `plan_update`,
     /// shown to the user beside the conversation. Empty when there is none.
     #[serde(default)]
@@ -1238,6 +1244,7 @@ impl Thread {
             steering: vec![],
             paused: false,
             held: false,
+            stopped_by_lock: false,
             plan: vec![],
             profile: None,
             team: None,
