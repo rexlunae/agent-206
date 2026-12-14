@@ -222,6 +222,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
+| RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
+| RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
+| RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
+| RUN-083 | Conforms | The run's first message gets `Timing` at `Send` and its end in `finish_turn` |
+| RUN-084 | Conforms | Message times with dates, `AgentStatus` step and run clocks, "Responded in … · N tokens/s" and "Ran for" lines, tool call durations and the composer's latest speed (`ui/src/conversation/timing.rs`). Live times use the client's clock, so a skewed clock skews them; finished times do not |
 
 ## Authority
 

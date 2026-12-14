@@ -16,6 +16,7 @@ mod inspector;
 mod list;
 pub(crate) mod markdown;
 mod messages;
+pub(crate) mod timing;
 #[cfg(test)]
 mod typing_tests;
 pub(crate) use list::{Area, Start};

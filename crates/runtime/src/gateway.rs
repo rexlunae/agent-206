@@ -80,8 +80,25 @@ struct PartialReply {
     /// Text or reasoning changed since it was last written to the thread.
     dirty: bool,
     published: Option<tokio::time::Instant>,
+    /// When the response's request was sent and its first output arrived,
+    /// in milliseconds since the Unix epoch (RUN-080).
+    started: u64,
+    first_output: Option<u64>,
 }
 impl PartialReply {
+    /// A response whose request is sent now.
+    fn starting() -> Self {
+        Self {
+            started: a206_core::now_millis(),
+            ..Self::default()
+        }
+    }
+    fn timing(&self) -> a206_core::Timing {
+        a206_core::Timing {
+            first_output: self.first_output,
+            ..a206_core::Timing::starting(self.started)
+        }
+    }
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     /// Apply streamed text; `true` when it should be published now.
     fn update(&mut self, update: crate::backends::Progress) -> bool {
@@ -93,6 +110,9 @@ impl PartialReply {
                 self.reasoning_shortened |= shortened;
             }
             crate::backends::Progress::Activity(_) => return false,
+        }
+        if self.first_output.is_none() {
+            self.first_output = Some(a206_core::now_millis());
         }
         self.dirty = true;
         self.due()
@@ -115,6 +135,8 @@ impl PartialReply {
             existing.text.clone_from(&self.text);
             existing.reasoning.clone_from(&self.reasoning);
             existing.reasoning_shortened = self.reasoning_shortened;
+            let timing = existing.timing.get_or_insert_with(|| self.timing());
+            timing.first_output = timing.first_output.or(self.first_output);
         } else if !self.text.is_empty() || !self.reasoning.is_empty() {
             let id = *self.message.get_or_insert_with(Id::new_v4);
             thread.messages.push(Message {
@@ -129,6 +151,7 @@ impl PartialReply {
                 compaction: None,
                 reasoning: self.reasoning.clone(),
                 reasoning_shortened: self.reasoning_shortened,
+                timing: Some(self.timing()),
             });
         }
     }
@@ -147,6 +170,7 @@ impl PartialReply {
         thread: &mut Thread,
         text: String,
         reasoning: Option<(String, bool)>,
+        output_tokens: Option<u64>,
     ) -> Id {
         self.text = text;
         if let Some((reasoning, shortened)) = reasoning {
@@ -157,10 +181,28 @@ impl PartialReply {
         if !thread.messages.iter().any(|m| m.id == id) {
             let mut message = Message::new(Role::Assistant, String::new(), now(), thread.backend);
             message.id = id;
+            message.timing = Some(self.timing());
             thread.messages.push(message);
         }
         self.apply(thread);
+        self.close(thread, output_tokens);
         id
+    }
+    /// Write what is left and mark the reply's response ended without a
+    /// finished response: failed or cancelled.
+    fn end(mut self, thread: &mut Thread) {
+        self.apply(thread);
+        self.close(thread, None);
+    }
+    fn close(&self, thread: &mut Thread, output_tokens: Option<u64>) {
+        let found = self
+            .message
+            .and_then(|id| thread.messages.iter_mut().find(|m| m.id == id));
+        if let Some(message) = found {
+            let timing = message.timing.get_or_insert_with(|| self.timing());
+            timing.finished = Some(a206_core::now_millis());
+            timing.output_tokens = output_tokens;
+        }
     }
 }
 /// Why a gateway command failed. Validation reasons are static so clients can
@@ -1071,7 +1113,8 @@ impl Gateway {
     }
     /// `id`'s run is over: it can no longer be cancelled, by its token or by
     /// the message that started it.
-    fn end_run(&self, id: Id) -> Result<()> {
+    /// Forget a run that ended; returns the message that started it.
+    fn end_run(&self, id: Id) -> Result<Option<Id>> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
         // Values held for the run go with it (AUTH-099).
         self.held.discard(id)?;
@@ -1084,7 +1127,7 @@ impl Gateway {
                 .map_err(poisoned("ticket runs"))?
                 .retain(|_, run| run.conversation != id || run.origin != origin);
         }
-        Ok(())
+        Ok(origin)
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
@@ -2849,6 +2892,8 @@ impl Gateway {
                 compaction: None,
                 reasoning: String::new(),
                 reasoning_shortened: false,
+                // The run this message starts (RUN-083).
+                timing: Some(a206_core::Timing::starting(a206_core::now_millis())),
             });
             thread.state = RunState::Running;
             thread.stopped_by_lock = false;
@@ -2960,11 +3005,12 @@ impl Gateway {
                     cancel: token.clone(),
                 })
                 .await;
-            self.end_run(id)?;
+            let origin = self.end_run(id)?;
             self.expire_approvals(id)?;
             let mut store = self.lock()?;
             let thread = store.thread_mut(id)?;
             run::settle_unfinished(thread);
+            finish_turn(thread, origin);
             match ended {
                 run::Ended::Complete { last, total } => {
                     thread.usage = Some(last);
@@ -3037,7 +3083,12 @@ impl Gateway {
         };
         let mut operation = Box::pin(operation);
         let mut progress_open = true;
-        let mut partial = PartialReply::default();
+        let mut partial = PartialReply::starting();
+        {
+            let mut store = self.lock()?;
+            store.thread_mut(id)?.model_started = Some(partial.started);
+            store.persist(Some(EventKind::ThreadChanged { id }))?;
+        }
         let mut activity_count = 0;
         let result = loop {
             let due = partial.due();
@@ -3070,7 +3121,7 @@ impl Gateway {
         while let Ok(update) = progress.try_recv() {
             partial.update(update);
         }
-        self.end_run(id)?;
+        let origin = self.end_run(id)?;
         let mut store = self.lock()?;
         // Tokens are counted against the agent's day whoever bills them.
         if let Some(Ok((_, usage))) = &result {
@@ -3091,9 +3142,12 @@ impl Gateway {
             }
             _ => {}
         }
+        thread.model_started = None;
         match result {
             Some(Ok((text, usage))) => {
-                partial.finish(thread, text, None);
+                // A backend's one total spans its tool use too, so it is
+                // no measure of output speed (RUN-084).
+                partial.finish(thread, text, None, None);
                 // A backend reports one total for its whole run.
                 thread.run_usage = Some(usage.clone());
                 thread.usage = Some(usage);
@@ -3102,14 +3156,15 @@ impl Gateway {
             Some(Err(e)) => {
                 // Partial text stays visible, followed by the failure;
                 // the run is Failed, never Complete.
-                partial.apply(thread);
+                partial.end(thread);
                 fail_run(thread, id, &e);
             }
             None => {
-                partial.apply(thread);
+                partial.end(thread);
                 thread.state = RunState::Cancelled;
             }
         }
+        finish_turn(thread, origin);
         let thread = thread.clone();
         store.persist(Some(EventKind::RunEnded {
             thread: id,
@@ -4414,6 +4469,22 @@ fn write_settings(store: &Store, settings: &Settings) -> Result<()> {
         .and_then(|()| std::fs::File::open(&temporary)?.sync_all())
         .and_then(|()| std::fs::rename(&temporary, root.join("settings.toml")))
         .map_err(GatewayError::WriteSettings)
+}
+/// Record when the run that `origin` started ended (RUN-083).
+fn finish_turn(thread: &mut Thread, origin: Option<Id>) {
+    thread.model_started = None;
+    let timing = origin.and_then(|origin| {
+        thread
+            .messages
+            .iter_mut()
+            .find(|message| message.id == origin)
+            .and_then(|message| message.timing.as_mut())
+    });
+    if let Some(timing) = timing
+        && timing.finished.is_none()
+    {
+        timing.finished = Some(a206_core::now_millis());
+    }
 }
 /// Mark a run Failed with its structured report, shown after any partial text.
 fn fail_run(thread: &mut Thread, id: Id, error: &(dyn std::error::Error + 'static)) {

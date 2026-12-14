@@ -305,6 +305,8 @@ impl Store {
             // Nor does a pause, which held a run.
             thread.paused = false;
             thread.held = false;
+            // Nor any wait on a model; its timings stay unfinished.
+            thread.model_started = None;
             for call in thread.messages.iter_mut().flat_map(|m| &mut m.tool_calls) {
                 if !call.state.is_final() {
                     let report = a206_core::ErrorReport::new(
@@ -1054,6 +1056,7 @@ mod tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            timing: None,
         };
         message.tool_calls = vec![
             call(ToolCallState::AwaitingApproval),

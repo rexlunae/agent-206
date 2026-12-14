@@ -771,6 +771,62 @@ pub struct Message {
     /// not recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reasoning_shortened: bool,
+    /// When the gateway measured this message's work (RUN-080): for a
+    /// reply, its model response; for a user message that started a run,
+    /// that run. `None` for messages recorded before timings were kept and
+    /// for messages that started no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
+}
+/// Milliseconds since the Unix epoch by the gateway's clock.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+/// When one step of a run began and ended, by the gateway's clock in
+/// milliseconds since the Unix epoch (RUN-080..084). Clients show the
+/// difference, never compare these with their own clock to measure a
+/// finished step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// When the step began: a model request was sent, a tool call started,
+    /// or a run was admitted.
+    pub started: u64,
+    /// For a model response, when its first text or reasoning arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output: Option<u64>,
+    /// When the step ended, however it ended. `None` while it runs, and
+    /// for a step a gateway restart interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<u64>,
+    /// For a model response, the output tokens its provider reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+impl Timing {
+    /// A step that began at `started`.
+    pub fn starting(started: u64) -> Self {
+        Self {
+            started,
+            ..Self::default()
+        }
+    }
+    /// How long the finished step took, in milliseconds.
+    pub fn duration(&self) -> Option<u64> {
+        self.finished.map(|end| end.saturating_sub(self.started))
+    }
+    /// A finished model response's output tokens per second, measured from
+    /// its first output (or its start, when nothing streamed) to its end.
+    /// `None` without a reported token count or a measurable span.
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        let tokens = self.output_tokens.filter(|tokens| *tokens > 0)?;
+        let from = self.first_output.unwrap_or(self.started);
+        let millis = self.finished?.checked_sub(from).filter(|ms| *ms > 0)?;
+        Some(tokens as f64 * 1000.0 / millis as f64)
+    }
 }
 impl Message {
     pub fn new(role: Role, text: String, at: u64, backend: CodingBackend) -> Self {
@@ -786,6 +842,7 @@ impl Message {
             compaction: None,
             reasoning: String::new(),
             reasoning_shortened: false,
+            timing: None,
         }
     }
 }
@@ -1003,6 +1060,11 @@ pub struct Thread {
     /// Every model request the conversation has made.
     #[serde(default)]
     pub usage_total: UsageTotal,
+    /// While the run waits on a model response, or on a coding backend's
+    /// run, when its request was sent (milliseconds since the Unix epoch,
+    /// RUN-082). Cleared when the response ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_started: Option<u64>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -1237,6 +1299,7 @@ impl Thread {
             usage: None,
             run_usage: None,
             usage_total: UsageTotal::started(),
+            model_started: None,
             effort: None,
             backend: CodingBackend::Native,
             acp_agent: None,
