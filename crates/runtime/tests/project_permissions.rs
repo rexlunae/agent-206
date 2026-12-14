@@ -58,6 +58,7 @@ async fn project(gateway: &Gateway, root: &tempfile::TempDir) -> Id {
         Command::CreateProject {
             name: nonce(),
             root: root.path().to_str().unwrap().into(),
+            create: false,
         },
     )
     .await

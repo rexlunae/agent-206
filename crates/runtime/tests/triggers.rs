@@ -82,6 +82,7 @@ async fn setup() -> Setup {
         Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_string_lossy().into_owned(),
+            create: false,
         },
     )
     .await

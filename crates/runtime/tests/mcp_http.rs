@@ -350,6 +350,7 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
         Command::CreateProject {
             name: nonce(),
             root: workspace.path().to_str().unwrap().into(),
+            create: false,
         },
     )
     .await

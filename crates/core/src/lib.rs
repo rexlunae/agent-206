@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub mod agents;
 pub mod app;
 pub mod audit;
+pub mod browse;
 pub mod doctor;
 pub mod error;
 pub mod extension;
@@ -1980,9 +1981,24 @@ pub enum Command {
         prompt: Id,
         answer: PromptAnswer,
     },
+    /// Create a project whose workspace is `root`, an absolute path (or
+    /// one starting with `~`) on the gateway host. With `create`, a folder
+    /// that does not exist yet is made, with any missing parents.
     CreateProject {
         name: String,
         root: String,
+        #[serde(default)]
+        create: bool,
+    },
+    /// The folders inside `path` on the gateway host, or inside the home
+    /// folder when `path` is `None`, for a folder picker. Read-only.
+    ListFolders {
+        path: Option<String>,
+    },
+    /// Make the folder `name` inside `parent` on the gateway host and list it.
+    CreateFolder {
+        parent: String,
+        name: String,
     },
     CreateSubagent {
         parent: Id,
@@ -2448,6 +2464,8 @@ impl Command {
             Self::ResolveApproval { .. } => "resolve_approval",
             Self::AnswerPrompt { .. } => "answer_prompt",
             Self::CreateProject { .. } => "create_project",
+            Self::ListFolders { .. } => "list_folders",
+            Self::CreateFolder { .. } => "create_folder",
             Self::CreateSubagent { .. } => "create_subagent",
             Self::CreateProfileSubagent { .. } => "create_profile_subagent",
             Self::CreateHelper { .. } => "create_helper",
@@ -2580,6 +2598,7 @@ pub enum Reply {
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),
     Peer(Box<peers::Peer>),
+    Folders(browse::FolderListing),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

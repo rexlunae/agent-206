@@ -56,6 +56,7 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
         Command::CreateProject {
             name: "Books".into(),
             root: workspace.path().to_string_lossy().into_owned(),
+            create: false,
         },
     )
     .await
