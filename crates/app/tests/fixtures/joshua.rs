@@ -5,7 +5,7 @@
 //! `/v1/chat/completions` (streaming SSE and JSON) with zero hardcoded models.
 #![forbid(unsafe_code)]
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
@@ -71,6 +71,16 @@ fn json_string_field(body: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extract a simple `"key":123` JSON number field from a small request body.
+fn json_u64_field(body: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = body[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
 fn authorized(headers: &[(String, String)], expected: &str) -> bool {
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("authorization") {
@@ -131,10 +141,14 @@ fn main() -> std::io::Result<()> {
         .unwrap()
         .as_nanos();
     let legacy_id = format!("{}-{seed}", std::process::id());
-    let context = (seed % 100_000) as u64 + 1024;
-    let mut loaded: BTreeSet<String> = BTreeSet::new();
+    let context = option("--n-ctx")
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or_else(|| (seed % 100_000) as u64 + 1024);
+    let max_context = context * 4;
+    let mut loaded: BTreeMap<String, u64> = BTreeMap::new();
     if legacy_model.is_some() {
-        loaded.insert(legacy_id.clone());
+        loaded.insert(legacy_id.clone(), context);
     }
 
     while Path::new(&lifetime).exists() {
@@ -211,9 +225,10 @@ fn main() -> std::io::Result<()> {
             let items: Vec<String> = available()
                 .into_iter()
                 .map(|id| {
-                    let is_loaded = loaded.contains(&id);
+                    let is_loaded = loaded.contains_key(&id);
+                    let active = loaded.get(&id).copied().unwrap_or(context);
                     format!(
-                        "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"joshua\",\"context_length\":{context},\"max_output_tokens\":2048,\"joshua\":{{\"loaded\":{is_loaded}}}}}",
+                        "{{\"id\":\"{}\",\"object\":\"model\",\"owned_by\":\"joshua\",\"context_length\":{active},\"max_context_length\":{max_context},\"max_output_tokens\":2048,\"joshua\":{{\"loaded\":{is_loaded}}}}}",
                         json_escape(&id)
                     )
                 })
@@ -227,9 +242,9 @@ fn main() -> std::io::Result<()> {
         } else if method == "GET" && path == "/status" {
             let items: Vec<String> = loaded
                 .iter()
-                .map(|id| {
+                .map(|(id, n_ctx)| {
                     format!(
-                        "{{\"id\":\"{}\",\"n_ctx\":{context},\"backend\":\"cpu\",\"in_flight\":0,\"max_concurrency\":4}}",
+                        "{{\"id\":\"{}\",\"n_ctx\":{n_ctx},\"backend\":\"cpu\",\"in_flight\":0,\"max_concurrency\":4}}",
                         json_escape(id)
                     )
                 })
@@ -253,10 +268,16 @@ fn main() -> std::io::Result<()> {
                         .is_some_and(|stem| stem.to_string_lossy() == id.as_str())
             });
             let (status, body) = if let Some(id) = matched {
-                loaded.insert(id.clone());
+                let requested_ctx = json_u64_field(&body_text, "n_ctx")
+                    .filter(|value| *value > 0)
+                    .unwrap_or(context);
+                loaded.insert(id.clone(), requested_ctx);
                 (
                     "200 OK",
-                    format!("{{\"id\":\"{}\",\"loaded\":true}}", json_escape(id)),
+                    format!(
+                        "{{\"id\":\"{}\",\"loaded\":true,\"context_length\":{requested_ctx}}}",
+                        json_escape(id)
+                    ),
                 )
             } else {
                 (
@@ -293,7 +314,7 @@ fn main() -> std::io::Result<()> {
                 );
                 continue;
             }
-            loaded.insert(requested.clone());
+            loaded.entry(requested.clone()).or_insert(context);
             let content = reply_text
                 .clone()
                 .unwrap_or_else(|| format!("twin-reply-{seed}"));

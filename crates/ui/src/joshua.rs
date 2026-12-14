@@ -5,7 +5,7 @@ use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, 
 use a206_core::{
     Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, Download,
     DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaBackend, JoshuaHost,
-    JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaRunState,
+    JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState,
     JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
 use fc_dioxus::prelude::*;
@@ -683,6 +683,7 @@ fn ModelsTab(
     let state = use_context::<State>();
     let instance_id = instance.config.id;
     let running = instance.run_state.is_running();
+    let mut load_target = use_signal(|| None::<JoshuaModelInfo>);
 
     let run_cmd = move |cmd: Command| oncommand.call(cmd);
 
@@ -758,6 +759,7 @@ fn ModelsTab(
                             {
                                 let model_id = model.id.clone();
                                 let model_path = model.path.clone();
+                                let model_to_load = model.clone();
                                 let is_loaded = model.loaded;
                                 rsx! {
                                     div { key: "{model_id}", class: "a206-joshua-row",
@@ -783,6 +785,9 @@ fn ModelsTab(
                                                 if let Some(ctx) = model.n_ctx {
                                                     Text { tag: HtmlTag::Span, tone: TextTone::Muted, "ctx {ctx}" }
                                                 }
+                                                if let Some(max) = model.max_context_length {
+                                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "max {max}" }
+                                                }
                                                 if let (Some(in_f), Some(max_c)) = (model.in_flight, model.max_concurrency) {
                                                     Text { tag: HtmlTag::Span, tone: TextTone::Muted, "active {in_f}/{max_c}" }
                                                 }
@@ -807,12 +812,8 @@ fn ModelsTab(
                                                     variant: ButtonVariant::Secondary,
                                                     availability: Availability::enabled_when(!busy()),
                                                     onclick: {
-                                                        let id = model_id.clone();
-                                                        move |_| run_cmd(Command::LoadJoshuaModel {
-                                                            instance_id,
-                                                            model: id.clone(),
-                                                            n_ctx: None,
-                                                        })
+                                                        let model = model_to_load.clone();
+                                                        move |_| load_target.set(Some(model.clone()))
                                                     },
                                                     "Load"
                                                 }
@@ -833,6 +834,106 @@ fn ModelsTab(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+        if let Some(model) = load_target() {
+            LoadModelDialog {
+                instance_id,
+                model,
+                default_n_ctx: instance
+                    .config
+                    .options
+                    .n_ctx
+                    .filter(|v| *v > 0)
+                    .unwrap_or(DEFAULT_JOSHUA_N_CTX),
+                oncommand: move |cmd| run_cmd(cmd),
+                onclose: move |()| load_target.set(None),
+            }
+        }
+    }
+}
+
+/// Parse the optional context window a model is loaded with; empty defers to
+/// the instance's `--n-ctx`.
+fn parse_load_context_window(raw: &str) -> Result<Option<u32>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .map(Some)
+        .ok_or("Enter a positive integer.")
+}
+
+#[component]
+fn LoadModelDialog(
+    instance_id: Id,
+    model: JoshuaModelInfo,
+    default_n_ctx: u32,
+    oncommand: EventHandler<Command>,
+    onclose: EventHandler<()>,
+) -> Element {
+    let model_id = model.id.clone();
+    let default_for_placeholder = model.n_ctx.filter(|v| *v > 0).unwrap_or(default_n_ctx);
+    let hint = match model.max_context_length {
+        Some(max) => format!(
+            "Context window in tokens (prompt + generated). Empty uses the instance default of {default_n_ctx} tokens; this model was trained with up to {max} tokens."
+        ),
+        None => format!(
+            "Context window in tokens (prompt + generated). Empty uses the instance default of {default_n_ctx} tokens."
+        ),
+    };
+    let mut context_window = use_signal(String::new);
+    let mut problem = use_signal(|| None::<&'static str>);
+    let submit = move |_| match parse_load_context_window(&context_window()) {
+        Ok(n_ctx) => {
+            oncommand.call(Command::LoadJoshuaModel {
+                instance_id,
+                model: model_id.clone(),
+                n_ctx,
+            });
+            onclose.call(());
+        }
+        Err(message) => problem.set(Some(message)),
+    };
+    rsx! {
+        Dialog {
+            open: true,
+            onclose: move |_| onclose.call(()),
+            size: DialogSize::Md,
+            title: rsx! { "Load {model.id}" },
+            description: rsx! { "Load this model with its own context window; it becomes a selectable chat model once loaded." },
+            footer: rsx! {
+                Button {
+                    variant: ButtonVariant::Ghost,
+                    onclick: move |_| onclose.call(()),
+                    "Cancel"
+                }
+                Button {
+                    variant: ButtonVariant::Primary,
+                    onclick: submit,
+                    "Load model"
+                }
+            },
+            Stack {
+                Field {
+                    label: rsx! { "Context window (n_ctx)" },
+                    hint: rsx! { "{hint}" },
+                    error: problem().map(|message| rsx! { "{message}" }),
+                    Input {
+                        value: ReadSignal::from(context_window),
+                        invalid: problem().is_some(),
+                        r#type: InputType::Number,
+                        placeholder: default_for_placeholder.to_string(),
+                        oninput: move |v| {
+                            context_window.set(v);
+                            problem.set(None);
+                        },
                     }
                 }
             }
@@ -1154,8 +1255,8 @@ fn DeployTab(
                             DescriptionItem { term: rsx! { "Device" }, "{device}" }
                         }
                         match instance.config.options.n_ctx.filter(|v| *v > 0) {
-                            Some(n_ctx) => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{n_ctx}" } },
-                            None => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{DEFAULT_JOSHUA_N_CTX} (default)" } },
+                            Some(n_ctx) => rsx! { DescriptionItem { term: rsx! { "Default context window (--n-ctx)" }, "{n_ctx}" } },
+                            None => rsx! { DescriptionItem { term: rsx! { "Default context window (--n-ctx)" }, "{DEFAULT_JOSHUA_N_CTX} (default)" } },
                         }
                         DescriptionItem { term: rsx! { "GPU backends (build)" }, "{build_summary(&instance.config, instance.host_backends.as_ref())}" }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
@@ -1432,8 +1533,8 @@ fn InstanceFormDialog(
                             }
                         }
                         Field {
-                            label: rsx! { "Context window (--n-ctx)" },
-                            hint: rsx! { "Optional; empty starts models with {DEFAULT_JOSHUA_N_CTX} tokens, because Joshua's own default is too small for Agent 206's prompt and tools." },
+                            label: rsx! { "Default context window (--n-ctx)" },
+                            hint: rsx! { "Optional; empty starts the instance with {DEFAULT_JOSHUA_N_CTX} tokens. Models loaded with an explicit context window from the Models tab override it." },
                             error: (problem() == Some(FormProblem::ContextLength)).then(|| rsx! { "Enter a positive integer." }),
                             Input {
                                 value: ReadSignal::from(n_ctx),
@@ -1632,6 +1733,58 @@ mod tests {
         dom.rebuild_in_place();
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("Start engine"));
+    }
+
+    #[test]
+    fn load_context_window_accepts_empty_or_positive_values() {
+        assert_eq!(parse_load_context_window("  "), Ok(None));
+        assert_eq!(parse_load_context_window("16384"), Ok(Some(16384)));
+        assert_eq!(parse_load_context_window(" 32768 "), Ok(Some(32768)));
+        for invalid in ["0", "-1", "many", "1.5"] {
+            assert_eq!(
+                parse_load_context_window(invalid),
+                Err("Enter a positive integer."),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_model_dialog_shows_the_context_window_and_trained_limit() {
+        #[component]
+        fn Host() -> Element {
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    LoadModelDialog {
+                        instance_id: uuid::Uuid::new_v4(),
+                        model: JoshuaModelInfo {
+                            id: "model".into(),
+                            path: None,
+                            size_bytes: None,
+                            quantization: None,
+                            loaded: false,
+                            n_ctx: Some(64),
+                            max_context_length: Some(512),
+                            backend: None,
+                            in_flight: None,
+                            max_concurrency: None,
+                        },
+                        default_n_ctx: DEFAULT_JOSHUA_N_CTX,
+                        oncommand: |_| {},
+                        onclose: |_| {},
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Context window (n_ctx)"), "{html}");
+        assert!(html.contains("16384"), "{html}");
+        assert!(html.contains("512"), "{html}");
+        assert!(html.contains("Load model"), "{html}");
     }
 
     #[test]
