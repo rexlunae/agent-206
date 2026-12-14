@@ -1290,41 +1290,6 @@ where
     verify_build(host, backends).await
 }
 
-/// Remove a build's executable after it failed its check. Best effort: the
-/// install already reports the failure.
-async fn discard_build(host: &JoshuaHost, backends: &[JoshuaBackend]) {
-    let result = match host {
-        JoshuaHost::Local => {
-            match std::fs::remove_file(resolve_local_joshua_binary(Some(backends))) {
-                Ok(()) => Ok(()),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(err) => Err(JoshuaError::CommandIo(err)),
-            }
-        }
-        JoshuaHost::Ssh { endpoint, .. } => {
-            let remote_cmd = format!(
-                "sh -c 'rm -f \"$HOME/{}/bin/joshua\"'",
-                build_root(backends)
-            );
-            match build_ssh_command(endpoint, None, &remote_cmd) {
-                Ok(mut command) => command
-                    .stdin(Stdio::null())
-                    .output()
-                    .await
-                    .map(drop)
-                    .map_err(JoshuaError::CommandIo),
-                Err(err) => Err(err),
-            }
-        }
-    };
-    if let Err(err) = result {
-        tracing::warn!(
-            error = &err as &dyn std::error::Error,
-            "could not remove a joshua build that failed its check"
-        );
-    }
-}
-
 /// The most of a failed version check's output kept for the error.
 const MAX_DIAGNOSTIC: usize = 600;
 
@@ -1332,19 +1297,16 @@ const MAX_DIAGNOSTIC: usize = 600;
 /// failing with the exit status and the tail of its output when it does not
 /// run (a missing shared library, say), unlike the tolerant [`detect_binary`].
 async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<BinaryDetection> {
+    let binary = resolve_local_joshua_binary(Some(backends));
     let mut command = match host {
         JoshuaHost::Local => {
-            let mut c = Command::new(resolve_local_joshua_binary(Some(backends)));
+            let mut c = Command::new(&binary);
             c.arg("--version");
             local_env(&mut c, Some(backends));
             c
         }
         JoshuaHost::Ssh { endpoint, .. } => {
-            let remote_cmd = format!(
-                "sh -c '{}command -v joshua && joshua --version 2>&1'",
-                remote_env(Some(backends))
-            );
-            build_ssh_command(endpoint, None, &remote_cmd)?
+            build_ssh_command(endpoint, None, &remote_verify_command(backends))?
         }
     };
     let out = command
@@ -1353,9 +1315,30 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
         .await
         .map_err(JoshuaError::CommandIo)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
-    if !out.status.success() {
+    let ran_and_failed = match host {
+        // A local check that ran at all reached the executable.
+        JoshuaHost::Local => !out.status.success(),
+        // Only the script's own code says the build ran and failed (it has
+        // already removed it); any other failure, such as ssh's 255 for a
+        // lost connection, proves nothing about the build.
+        JoshuaHost::Ssh { .. } => out.status.code() == Some(REMOTE_BUILD_FAILED),
+    };
+    if !out.status.success() && !ran_and_failed {
+        return Err(JoshuaError::DeployFailed {
+            status: out.status.code().unwrap_or(-1),
+        });
+    }
+    if ran_and_failed {
         // A build that does not run must not stay where launches find it.
-        discard_build(host, backends).await;
+        if matches!(host, JoshuaHost::Local)
+            && let Err(err) = std::fs::remove_file(&binary)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                error = &err as &dyn std::error::Error,
+                "could not remove a joshua build that failed its check"
+            );
+        }
         let mut text = stdout.into_owned();
         text.push_str(&String::from_utf8_lossy(&out.stderr));
         let text = text.trim();
@@ -1374,17 +1357,30 @@ async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<B
     Ok(match host {
         JoshuaHost::Local => BinaryDetection {
             installed_version: lines.next().map(ToOwned::to_owned),
-            binary_path: Some(
-                resolve_local_joshua_binary(Some(backends))
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
+            binary_path: Some(binary.to_string_lossy().into_owned()),
         },
         JoshuaHost::Ssh { .. } => BinaryDetection {
             binary_path: lines.next().map(ToOwned::to_owned),
             installed_version: lines.next().map(ToOwned::to_owned),
         },
     })
+}
+
+/// The exit code [`remote_verify_command`] uses for "the build ran and
+/// failed"; ssh itself exits 255 and a missing shell 126/127.
+const REMOTE_BUILD_FAILED: i32 = 3;
+
+/// One remote script that runs the build's exact executable and, only when it
+/// ran and failed, removes it in the same session, so a dropped connection
+/// can never be mistaken for a broken build.
+fn remote_verify_command(backends: &[JoshuaBackend]) -> String {
+    let env = remote_env(Some(backends));
+    let root = build_root(backends);
+    format!(
+        "sh -c '{env}b=\"$HOME/{root}/bin/joshua\"; \
+         if out=$(\"$b\" --version 2>&1); then echo \"$b\"; echo \"$out\"; \
+         else st=$?; rm -f \"$b\"; echo \"$out\"; echo \"exit status $st\"; exit {REMOTE_BUILD_FAILED}; fi'"
+    )
 }
 
 /// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
@@ -1607,6 +1603,17 @@ mod tests {
         if !resolve_local_joshua_binary(Some(&unbuilt)).is_file() {
             assert_eq!(launch_build(&JoshuaHost::Local, None, Some(unbuilt)), None);
         }
+    }
+
+    #[test]
+    fn the_remote_check_runs_the_exact_build_and_removes_it_only_after_it_ran() {
+        let check = remote_verify_command(&[JoshuaBackend::Cuda]);
+        assert!(check.starts_with("sh -c '") && check.ends_with('\''));
+        assert!(check.contains("b=\"$HOME/.cargo/joshua-builds/cuda/bin/joshua\""));
+        let removes = check.find("rm -f").unwrap();
+        assert!(check.find("else").unwrap() < removes);
+        assert!(check.contains(&format!("exit {REMOTE_BUILD_FAILED}")));
+        assert_ne!(REMOTE_BUILD_FAILED, 255);
     }
 
     #[test]
