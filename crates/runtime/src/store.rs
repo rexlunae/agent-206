@@ -46,6 +46,14 @@ pub enum StoreError {
     ReusedId,
     #[error("thread not found")]
     ThreadNotFound,
+    #[error(
+        "the state database does not open with this key: it is sealed with another, or not sealed"
+    )]
+    Sealed(#[source] rusqlite::Error),
+    #[error("a store key must be 64 hexadecimal digits")]
+    StoreKey,
+    #[error("this data directory belongs to a sealed environment; unlock the environment instead")]
+    Environment,
 }
 impl crate::error::Classified for StoreError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -54,6 +62,8 @@ impl crate::error::Classified for StoreError {
             Self::Settings(_) | Self::Presets(_) => ErrorKind::InvalidRequest,
             Self::Encode(_) | Self::Builtin(_) => ErrorKind::Internal,
             Self::ThreadNotFound => ErrorKind::NotFound,
+            Self::Sealed(_) | Self::Environment => ErrorKind::PermissionDenied,
+            Self::StoreKey => ErrorKind::InvalidRequest,
             Self::Directory(_)
             | Self::Database(_)
             | Self::Decode(_)
@@ -121,6 +131,9 @@ pub struct Store {
     db: Connection,
     pub state: Snapshot,
     pub root: PathBuf,
+    /// Seals the files a sealed environment keeps beside its database;
+    /// `None` in an ordinary profile.
+    pub sealer: Option<std::sync::Arc<crate::sealed::Sealer>>,
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
@@ -141,11 +154,74 @@ fn interrupted_calls(calls: &mut [a206_core::ToolCall]) {
     }
 }
 
+/// The key a sealed environment's state is encrypted with (ENV-003,
+/// ENV-006): 256 bits as 64 hex digits, from its own vault. Held only in
+/// memory and zeroized when dropped.
+pub struct StoreKey(zeroize::Zeroizing<String>);
+impl StoreKey {
+    pub fn new(hex: String) -> Result<Self> {
+        let hex = zeroize::Zeroizing::new(hex);
+        if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StoreError::StoreKey);
+        }
+        Ok(Self(hex))
+    }
+}
+impl std::fmt::Debug for StoreKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreKey([REDACTED])")
+    }
+}
+
+/// Open the state database, keyed with SQLCipher when sealed. SQLCipher
+/// encrypts every page, the write-ahead log and journals with AES-256 and
+/// authenticates each page with HMAC-SHA512; temporary tables stay in
+/// memory, so nothing of a sealed environment reaches disk in the clear.
+fn open_database(root: &Path, key: Option<&StoreKey>) -> Result<Connection> {
+    let db = Connection::open(root.join("state.sqlite3"))?;
+    if let Some(key) = key {
+        // SQLCipher would print decryption failures to stderr; the failure
+        // reaches the caller as `StoreError::Sealed` instead.
+        db.execute_batch("PRAGMA cipher_log_level = NONE;")?;
+        // A raw key, not a passphrase: it is already 256 random bits.
+        let pragma = zeroize::Zeroizing::new(format!("PRAGMA key = \"x'{}'\";", key.0.as_str()));
+        db.execute_batch(&pragma)?;
+        db.execute_batch("PRAGMA temp_store=MEMORY;")?;
+    }
+    // The first read checks the key: a wrong key, a sealed database opened
+    // without one, or a plain one opened with one, fails here.
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|error| match error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::NotADatabase =>
+        {
+            StoreError::Sealed(error)
+        }
+        error => StoreError::Database(error),
+    })?;
+    Ok(db)
+}
+
 impl Store {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with(root, None)
+    }
+
+    /// Open a sealed environment's state with its store key (ENV-003).
+    pub fn open_sealed(root: &Path, key: &StoreKey) -> Result<Self> {
+        Self::open_with(root, Some(key))
+    }
+
+    fn open_with(root: &Path, key: Option<&StoreKey>) -> Result<Self> {
+        crate::error::check(
+            key.is_some() || !root.join(a206_broker::ENVIRONMENT_MARKER).exists(),
+            StoreError::Environment,
+        )?;
         let lock = Held::try_lock(profile_lock(root).map_err(StoreError::Directory)?)
             .map_err(StoreError::Owned)?;
-        let db = Connection::open(root.join("state.sqlite3"))?;
+        let db = open_database(root, key)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS snapshot(id INTEGER PRIMARY KEY CHECK(id=1), payload BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, payload BLOB NOT NULL);
@@ -172,7 +248,8 @@ impl Store {
         let state = if let Some(data) = data {
             rmp_serde::from_slice(&data)?
         } else {
-            let settings = if root.join("settings.toml").exists() {
+            // A sealed store never reads settings left in the clear.
+            let settings = if key.is_none() && root.join("settings.toml").exists() {
                 toml::from_str(
                     &std::fs::read_to_string(root.join("settings.toml"))
                         .map_err(StoreError::ReadSettings)?,
@@ -204,6 +281,8 @@ impl Store {
             db,
             state,
             root: root.to_owned(),
+            sealer: key
+                .map(|key| std::sync::Arc::new(crate::sealed::Sealer::new(key.0.as_bytes()))),
             _lock: lock,
         };
         crate::provider::validate_presets(&store.state.settings.provider_presets)
@@ -257,7 +336,11 @@ impl Store {
                 thread.state = RunState::Failed;
                 thread.error = Some(a206_core::ErrorReport::new(
                     a206_core::ErrorKind::Unavailable,
-                    "The gateway restarted while this run was in progress.",
+                    if thread.stopped_by_lock {
+                        "The environment locked while this run was in progress."
+                    } else {
+                        "The gateway restarted while this run was in progress."
+                    },
                 ));
             }
         }
@@ -1143,6 +1226,105 @@ mod tests {
             "revoked grants stay revoked and out-of-manifest grants are clamped"
         );
     }
+    fn key() -> StoreKey {
+        StoreKey::new(format!(
+            "{}{}",
+            Id::new_v4().simple(),
+            Id::new_v4().simple()
+        ))
+        .unwrap()
+    }
+
+    /// Every byte the database, its write-ahead log and journal hold.
+    fn on_disk(root: &Path) -> Vec<u8> {
+        let mut bytes = vec![];
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("state.sqlite3")
+            {
+                bytes.extend(std::fs::read(path).unwrap());
+            }
+        }
+        bytes
+    }
+
+    /// ENV-003, ENV-006: a sealed store keeps its content encrypted on disk,
+    /// reopens with its key, and refuses another key, no key, or a plain
+    /// database.
+    #[test]
+    fn sealed_state_is_encrypted_and_opens_only_with_its_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sealed, other) = (key(), key());
+        let marker = Id::new_v4().to_string();
+        let quota = StateQuota {
+            entries: 4,
+            bytes: 1024,
+        };
+        {
+            let mut store = Store::open_sealed(dir.path(), &sealed).unwrap();
+            store
+                .put_extension_state("e", "k", Some(marker.as_bytes()), quota)
+                .unwrap();
+            store.persist(None).unwrap();
+            // Checked while the log is still open, then after it closes.
+            let bytes = on_disk(dir.path());
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+            assert!(!bytes.windows(15).any(|w| w == b"SQLite format 3"));
+        }
+        let bytes = on_disk(dir.path());
+        assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()));
+        let store = Store::open_sealed(dir.path(), &sealed).unwrap();
+        assert_eq!(
+            store.extension_state("e", "k").unwrap(),
+            Some(marker.clone().into_bytes())
+        );
+        drop(store);
+        assert!(matches!(
+            Store::open_sealed(dir.path(), &other),
+            Err(StoreError::Sealed(_))
+        ));
+        assert!(matches!(
+            Store::open(dir.path()),
+            Err(StoreError::Sealed(_))
+        ));
+        // An environment's directory never opens unsealed, even before its
+        // sealed gateway has made a database there.
+        let fresh = tempfile::tempdir().unwrap();
+        std::fs::write(fresh.path().join(a206_broker::ENVIRONMENT_MARKER), b"").unwrap();
+        assert!(matches!(
+            Store::open(fresh.path()),
+            Err(StoreError::Environment)
+        ));
+        // A plain profile cannot be opened as a sealed one.
+        let plain = tempfile::tempdir().unwrap();
+        drop(Store::open(plain.path()).unwrap());
+        assert!(matches!(
+            Store::open_sealed(plain.path(), &sealed),
+            Err(StoreError::Sealed(_))
+        ));
+    }
+
+    #[test]
+    fn store_keys_are_checked_and_never_printed() {
+        assert!(matches!(
+            StoreKey::new("ab".into()),
+            Err(StoreError::StoreKey)
+        ));
+        assert!(matches!(
+            StoreKey::new("g".repeat(64)),
+            Err(StoreError::StoreKey)
+        ));
+        let hex = "a".repeat(64);
+        assert_eq!(
+            format!("{:?}", StoreKey::new(hex).unwrap()),
+            "StoreKey([REDACTED])"
+        );
+    }
+
     #[test]
     fn extension_state_is_scoped_and_bounded() {
         let dir = tempfile::tempdir().unwrap();

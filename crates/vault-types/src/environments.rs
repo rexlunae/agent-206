@@ -54,6 +54,10 @@ pub struct EnvironmentState {
     #[serde(flatten)]
     pub record: EnvironmentRecord,
     pub unlocked: bool,
+    /// While unlocked: seconds until it locks without further input
+    /// (ENV-021, ENV-023). Brokers before version 39 leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locks_in: Option<u32>,
 }
 
 /// Why a draft was refused.

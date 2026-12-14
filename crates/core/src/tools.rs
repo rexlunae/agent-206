@@ -35,6 +35,116 @@ impl ToolPermission {
     }
 }
 
+/// How often a conversation's native runs stop to ask the user before a
+/// tool call (D-21, AUTH-035). Ordered from most to least asking, so that
+/// combining a conversation's mode with its ancestors' is [`Ord::min`].
+///
+/// A mode only changes what a tool the user has not set does: the user's
+/// own Allow, Ask or Deny for a tool still wins, a host's own Ask (pushing,
+/// merging, sending a message, an MCP server's `ask` tools) still asks
+/// (only the native command tools' Ask gives way to a mode that runs
+/// commands), and
+/// a capability outside the conversation's grant is still denied. No mode
+/// widens what a conversation may do; it only lowers how often it asks.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Every call asks, reading ones too.
+    AskAlways,
+    /// Calls that only read run; calls that change something ask.
+    #[default]
+    AskChanges,
+    /// Edits to the conversation's files run without asking too.
+    AutoEdits,
+    /// Edits and sandboxed commands run without asking, unless the sandbox
+    /// would share the host network.
+    AutoCommands,
+    /// Everything within the grant runs without asking, except tools that
+    /// use or manage vault credentials.
+    DontAsk,
+}
+impl ApprovalMode {
+    pub const ALL: [Self; 5] = [
+        Self::AskAlways,
+        Self::AskChanges,
+        Self::AutoEdits,
+        Self::AutoCommands,
+        Self::DontAsk,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AskAlways => "Ask every time",
+            Self::AskChanges => "Ask before changes",
+            Self::AutoEdits => "Auto-approve edits",
+            Self::AutoCommands => "Auto-approve edits and commands",
+            Self::DontAsk => "Don't ask",
+        }
+    }
+    /// One sentence on what the mode does, for a tooltip or a listing.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::AskAlways => "Every tool call waits for your approval, even one that only reads.",
+            Self::AskChanges => {
+                "Tools that only read run; anything that changes files, runs commands or acts elsewhere asks first."
+            }
+            Self::AutoEdits => {
+                "File edits run without asking; commands and anything that acts elsewhere ask first."
+            }
+            Self::AutoCommands => {
+                "File edits and sandboxed commands run without asking; commands with network access, pushes, messages and other outside actions ask first."
+            }
+            Self::DontAsk => {
+                "Everything the conversation is granted runs without asking, except pushes, merges, messages and credential use, which always ask."
+            }
+        }
+    }
+    /// What a tool the user has not set gets under this mode, given the
+    /// tool's own `default` (Allow if it only reads, Ask otherwise), the
+    /// `capabilities` and `side_effects` it declares, and the conversation's
+    /// `granted` capabilities. Never looser than Allow nor than the default
+    /// for a tool that waits for the user or uses vault credentials.
+    pub fn unset(
+        self,
+        default: ToolPermission,
+        capabilities: &BTreeSet<Capability>,
+        side_effects: bool,
+        granted: &BTreeSet<Capability>,
+    ) -> ToolPermission {
+        use Capability::*;
+        if default != ToolPermission::Ask {
+            return match self {
+                Self::AskAlways => default.min(ToolPermission::Ask),
+                _ => default,
+            };
+        }
+        let within = |allowed: &[Capability]| {
+            !side_effects
+                && !capabilities.is_empty()
+                && capabilities.iter().all(|c| allowed.contains(c))
+        };
+        let lifted = match self {
+            Self::AskAlways | Self::AskChanges => false,
+            Self::AutoEdits => within(&[ReadWorkspace, WriteWorkspace]),
+            // A command's sandbox shares the host network only with the
+            // Network grant (a206-sandbox); such a command still asks.
+            Self::AutoCommands => {
+                within(&[ReadWorkspace, WriteWorkspace, Execute, GitRead])
+                    && !(capabilities.contains(&Execute) && granted.contains(&Network))
+            }
+            Self::DontAsk => !capabilities
+                .iter()
+                .any(|c| matches!(c, UseSecret | ManageCredentials)),
+        };
+        if lifted {
+            ToolPermission::Allow
+        } else {
+            default
+        }
+    }
+}
+
 /// Tools that were renamed, old name to new (RUN-054): a permission the
 /// user saved under an old name keeps applying under the new one.
 pub const RENAMED_TOOLS: [(&str, &str); 6] = [
@@ -255,6 +365,8 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalOutcome {
+    /// The user approved the call, or chose an approval mode that no longer
+    /// asks for it while it waited (AUTH-037).
     Approved,
     Denied,
     /// The run was cancelled or ended before the user answered.
