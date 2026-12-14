@@ -902,6 +902,13 @@ pub(super) fn agent_thread(
         thread.helper_models_set = !helpers.is_empty();
     }
     thread.subagent_models = helpers;
+    thread.effort = model.as_ref().and_then(|key| {
+        super::offered_effort(
+            &state.catalogs,
+            key,
+            definition.definition.effort.as_deref(),
+        )
+    });
     thread.model = model;
     apply(&mut thread, &staffing, &definition);
     Ok(thread)
@@ -913,7 +920,12 @@ pub(super) fn agent_thread(
 pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.agent = fresh.agent;
     thread.mode = fresh.mode;
-    super::switch_model(thread, fresh.model);
+    // A new model starts at the agent's effort for it; the same model keeps
+    // whatever effort the conversation chose.
+    if thread.model != fresh.model {
+        super::switch_model(thread, fresh.model);
+        thread.effort = fresh.effort;
+    }
     thread.subagent_models = fresh.subagent_models;
     thread.grant = fresh.grant;
     thread.tool_permissions = fresh.tool_permissions;
@@ -1029,6 +1041,7 @@ mod tests {
             reviewers: vec![],
             skills: vec![],
             max_active: 1,
+            effort: None,
             accepts_from: vec![],
             avatar: None,
             disabled: false,
@@ -1092,6 +1105,7 @@ mod tests {
             reviewers: vec![],
             skills: vec![],
             max_active: 1,
+            effort: None,
             accepts_from: vec![],
             avatar: None,
             disabled: false,
@@ -1291,6 +1305,37 @@ mod tests {
         take_agent(&mut thread, fresh.clone());
         assert_eq!(thread.model, fresh.model);
         assert!(thread.effort.is_none() && thread.usage.is_none() && thread.run_usage.is_none());
+        // A new model takes the agent's effort for it (RUN-094), and the same
+        // model keeps the one the conversation chose.
+        thread.effort = Some("high".into());
+        let mut fresh = Thread::new("fresh".into(), a206_core::Mode::Code);
+        fresh.model = Some(key("newer"));
+        fresh.effort = Some("low".into());
+        take_agent(&mut thread, fresh.clone());
+        assert_eq!(thread.effort.as_deref(), Some("low"));
+        thread.effort = Some("high".into());
+        take_agent(&mut thread, fresh);
+        assert_eq!(thread.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn an_agents_effort_applies_only_where_its_model_offers_it() {
+        let provider = Id::new_v4();
+        let mut listing = catalog(provider, "m", 1);
+        listing.models[0].reasoning_efforts = vec!["low".into(), "high".into()];
+        let key = listing.models[0].key.clone();
+        let catalogs = [listing];
+        assert_eq!(
+            super::super::offered_effort(&catalogs, &key, Some("high")).as_deref(),
+            Some("high")
+        );
+        assert!(super::super::offered_effort(&catalogs, &key, Some("max")).is_none());
+        assert!(super::super::offered_effort(&catalogs, &key, None).is_none());
+        let other = ModelKey {
+            provider,
+            model: "other".into(),
+        };
+        assert!(super::super::offered_effort(&catalogs, &other, Some("high")).is_none());
     }
 
     #[test]

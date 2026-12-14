@@ -84,6 +84,7 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,

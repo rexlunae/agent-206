@@ -130,6 +130,29 @@ fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
         .collect()
 }
 
+/// The reasoning efforts the API listing of `chosen` offers: its first
+/// listing on a connection with its label (any, when it names none).
+fn model_efforts(snapshot: &Snapshot, chosen: Option<&AgentModel>) -> Vec<String> {
+    let Some(chosen) = chosen else {
+        return Vec::new();
+    };
+    snapshot
+        .settings
+        .providers
+        .iter()
+        .filter(|p| {
+            chosen
+                .connection
+                .as_ref()
+                .is_none_or(|label| p.label == *label)
+        })
+        .flat_map(|p| snapshot.catalogs.iter().filter(move |c| c.provider == p.id))
+        .flat_map(|c| &c.models)
+        .find(|m| m.key.model == chosen.model)
+        .map(|m| m.reasoning_efforts.clone())
+        .unwrap_or_default()
+}
+
 /// The model choices as a select offers them, by position. Two connections
 /// with the same label offering the same model cannot be told apart when the
 /// agent starts, so such a choice is shown but cannot be picked.
@@ -183,6 +206,7 @@ pub(crate) fn AgentDialog(
             reviewers: Vec::new(),
             skills: Vec::new(),
             max_active: 1,
+            effort: None,
             accepts_from: Vec::new(),
             avatar: None,
             disabled: false,
@@ -207,6 +231,9 @@ pub(crate) fn AgentDialog(
         start.model.clone()
     };
     let mut model = use_signal(|| initial_model);
+    let mut effort = use_signal(|| start.effort.clone());
+    let efforts =
+        crate::use_snapshot(move |snapshot| model_efforts(snapshot, model.read().as_ref()));
     let mut own = use_signal(|| start.capabilities.clone());
     let mut everywhere = use_signal(|| start.everywhere.clone());
     let mut routes = use_signal(|| start.routes.clone());
@@ -248,6 +275,8 @@ pub(crate) fn AgentDialog(
         reviewers: reviewers.peek().clone(),
         skills: kept.skills.clone(),
         max_active: *max_active.peek(),
+        // An effort is for the model; without one it is for nothing.
+        effort: model.peek().as_ref().and(effort.peek().clone()),
         accepts_from: kept.accepts_from.clone(),
         avatar: crate::agent_files::optional(&avatar.peek()),
         disabled: kept.disabled,
@@ -290,6 +319,7 @@ pub(crate) fn AgentDialog(
         )
     });
     let active_value = use_memo(move || Some(max_active().to_string()));
+    let effort_value = use_memo(move || Some(effort().unwrap_or_default()));
     // A model it names that no catalog lists now stays a choice of its own,
     // so the form never shows a chosen model as not chosen.
     let unlisted = model()
@@ -407,8 +437,24 @@ pub(crate) fn AgentDialog(
                                 .chain(model_options(&models.read()))
                                 .collect(),
                             onchange: move |value: String| if value != KEPT {
-                                model.set(value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone())))
+                                let chosen = value.parse::<usize>().ok().and_then(|at| models.peek().get(at).map(|(choice, _)| choice.clone()));
+                                // An effort the new model does not offer goes.
+                                let offered = model_efforts(&state.data.peek(), chosen.as_ref());
+                                if effort.peek().as_ref().is_some_and(|e| !offered.contains(e)) {
+                                    effort.set(None);
+                                }
+                                model.set(chosen)
                             } }
+                    }
+                    if !efforts.read().is_empty() || effort.read().is_some() {
+                        Field { label: rsx! { "Reasoning effort" }, hint: rsx! { "Its conversations start at this effort on its model. A conversation can still change it." },
+                            Select { label: name!("Agent reasoning effort"), value: ReadSignal::from(effort_value),
+                                options: std::iter::once(SelectChoice::new("", "Provider's default"))
+                                    .chain(effort().filter(|e| !efforts.read().contains(e)).map(|e| SelectChoice::new(e.clone(), format!("{e} (not offered now)"))))
+                                    .chain(efforts.read().iter().map(|e| SelectChoice::new(e.clone(), if e == "none" { "No reasoning".to_owned() } else { e.clone() })))
+                                    .collect(),
+                                onchange: move |value: String| effort.set((!value.is_empty()).then_some(value)) }
+                        }
                     }
                     Field { label: rsx! { "The most it may hold" }, hint: rsx! { "Its function allows these. Narrow them here; each project's staffing grants within what is left." },
                       Stack {
@@ -778,6 +824,60 @@ mod typing_tests {
     #[test]
     fn fast_typing_in_the_middle_of_the_name_keeps_every_key_and_the_caret() {
         types_into(Part::Who, "Rae Lindqvist", 3, "-Ann");
+    }
+
+    #[test]
+    fn an_agents_effort_choices_come_from_its_models_listing() {
+        use a206_core::{Catalog, ModelInfo, ModelKey, ProviderApi, ProviderConfig};
+        let mut snapshot = crate::empty_snapshot();
+        for (label, efforts) in [("work", vec!["none", "high"]), ("home", vec!["low"])] {
+            let id = uuid::Uuid::new_v4();
+            snapshot.settings.providers.push(ProviderConfig {
+                id,
+                label: label.into(),
+                base_url: "https://p.test/v1".into(),
+                credential: None,
+                api: ProviderApi::default(),
+            });
+            snapshot.catalogs.push(Catalog {
+                provider: id,
+                source: "api".into(),
+                fetched_at: 1,
+                expires_at: u64::MAX,
+                models: vec![ModelInfo {
+                    key: ModelKey {
+                        provider: id,
+                        model: "m".into(),
+                    },
+                    name: "m".into(),
+                    context_limit: None,
+                    output_limit: None,
+                    input_cost_per_token: None,
+                    output_cost_per_token: None,
+                    image_input: None,
+                    reasoning: Some(true),
+                    reasoning_efforts: efforts.into_iter().map(String::from).collect(),
+                    reasoning_object: false,
+                }],
+                balance: None,
+                balance_currency: None,
+                token_balance: None,
+            });
+        }
+        let named = |connection: Option<&str>| super::AgentModel {
+            model: "m".into(),
+            connection: connection.map(str::to_owned),
+        };
+        assert_eq!(
+            super::model_efforts(&snapshot, Some(&named(Some("home")))),
+            ["low"]
+        );
+        assert_eq!(
+            super::model_efforts(&snapshot, Some(&named(Some("work")))),
+            ["none", "high"]
+        );
+        assert!(super::model_efforts(&snapshot, Some(&named(Some("gone")))).is_empty());
+        assert!(super::model_efforts(&snapshot, None).is_empty());
     }
 
     #[test]

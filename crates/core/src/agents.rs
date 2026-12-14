@@ -37,6 +37,8 @@ pub const MAX_LISTED_NAME: usize = 128;
 pub const MAX_ACTIVE: u8 = 16;
 /// Longest avatar, in bytes.
 pub const MAX_AVATAR: usize = 16;
+/// Longest reasoning effort name, in bytes, as a provider's listing names it.
+pub const MAX_EFFORT: usize = 64;
 /// Largest agent file read or written, in bytes: room for every field at
 /// its limit (AGT-002) with TOML's quoting.
 pub const MAX_FILE: u64 = 128 * 1024;
@@ -113,6 +115,11 @@ pub struct AgentDraft {
     pub instructions: String,
     /// The model it uses; unset until the user chooses one (AGT-004).
     pub model: Option<AgentModel>,
+    /// The reasoning effort its conversations start with on that model,
+    /// when the model's API offers it (RUN-094); unset leaves the
+    /// provider's own default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// Models its helpers may use.
     pub helper_models: Vec<AgentModel>,
     /// The most it may hold anywhere; absent means its function's ceiling.
@@ -345,6 +352,7 @@ mod tests {
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,
