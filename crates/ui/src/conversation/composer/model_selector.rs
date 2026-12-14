@@ -823,6 +823,7 @@ mod tests {
             options: a206_core::JoshuaServeOptions::default(),
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         });
         instance.provider_id = Some(key.provider);
         snapshot.joshua_instances.push(instance);

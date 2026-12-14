@@ -7,8 +7,9 @@
 pub mod client;
 
 use a206_core::{
-    DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaModelInfo,
-    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
+    DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaBackend, JoshuaHost, JoshuaHostBackends,
+    JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT,
+    ProviderConfig,
 };
 use client::JoshuaClient;
 use std::{
@@ -965,28 +966,122 @@ pub async fn delete_model_file(
     }
 }
 
-/// Install or update `joshua` on `host` via `cargo install`, streaming output lines.
+/// A fixed POSIX shell probe (no interpolated input) that prints one token
+/// per finding; [`parse_backend_probe`] reads them. The CUDA toolkit is often
+/// installed outside `PATH`, so its usual directory is checked too.
+const BACKEND_PROBE: &str = "\
+    PATH=\"$PATH:/usr/local/cuda/bin:/opt/cuda/bin\"; \
+    [ \"$(uname -s)\" = Darwin ] && echo metal; \
+    command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1 && echo nvidia_gpu; \
+    command -v nvcc >/dev/null 2>&1 && echo nvcc; \
+    if command -v ldconfig >/dev/null 2>&1; then libs=$(ldconfig -p 2>/dev/null); \
+      case \"$libs\" in *libOpenCL.so*) echo opencl;; esac; \
+      case \"$libs\" in *libvulkan.so*) echo vulkan;; esac; fi; \
+    command -v sycl-ls >/dev/null 2>&1 && command -v icpx >/dev/null 2>&1 && echo sycl; \
+    exit 0";
+
+/// Read [`BACKEND_PROBE`]'s output. Unknown tokens are ignored.
+fn parse_backend_probe(output: &str) -> JoshuaHostBackends {
+    let found: std::collections::BTreeSet<&str> = output.split_whitespace().collect();
+    let mut backends = JoshuaHostBackends::default();
+    if found.contains("nvidia_gpu") {
+        if found.contains("nvcc") {
+            backends.ready.push(JoshuaBackend::Cuda);
+        } else {
+            backends.missing_toolkit.push(JoshuaBackend::Cuda);
+        }
+    }
+    for (token, backend) in [
+        ("metal", JoshuaBackend::Metal),
+        ("opencl", JoshuaBackend::Opencl),
+        ("vulkan", JoshuaBackend::Vulkan),
+        ("sycl", JoshuaBackend::Sycl),
+    ] {
+        if found.contains(token) {
+            backends.ready.push(backend);
+        }
+    }
+    backends
+}
+
+/// Probe `host` for the GPU backends `joshua` could be built with there.
+pub async fn detect_backends(host: &JoshuaHost) -> Result<JoshuaHostBackends> {
+    let mut command = match host {
+        JoshuaHost::Local => {
+            let mut c = Command::new("sh");
+            c.args(["-c", BACKEND_PROBE]);
+            c
+        }
+        JoshuaHost::Ssh { endpoint, .. } => build_ssh_command(endpoint, None, BACKEND_PROBE)?,
+    };
+    let out = command
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(JoshuaError::CommandIo)?;
+    if !out.status.success() {
+        return Err(JoshuaError::DeployFailed {
+            status: out.status.code().unwrap_or(-1),
+        });
+    }
+    Ok(parse_backend_probe(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The `cargo install` arguments for `joshua` with `backends` enabled.
+fn install_args(update: bool, backends: &[JoshuaBackend]) -> Vec<String> {
+    let mut args: Vec<String> = ["install", "--git", JOSHUA_REPO_URL, "joshua"]
+        .map(str::to_owned)
+        .into();
+    let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
+    features.sort_unstable();
+    features.dedup();
+    if !features.is_empty() {
+        args.push("--features".to_owned());
+        args.push(features.join(","));
+    }
+    if update {
+        args.push("--force".to_owned());
+    }
+    args
+}
+
+/// Install or update `joshua` on `host` via `cargo install`, with the Cargo
+/// features of `backends`, streaming output lines.
 pub async fn install_or_update<F>(
     host: &JoshuaHost,
     update: bool,
+    backends: &[JoshuaBackend],
     mut on_line: F,
 ) -> Result<BinaryDetection>
 where
     F: FnMut(String),
 {
+    let args = install_args(update, backends);
+    // A CUDA build needs `nvcc`, which often lives outside `PATH`.
+    let cuda_path = if backends.contains(&JoshuaBackend::Cuda) {
+        ":/usr/local/cuda/bin:/opt/cuda/bin"
+    } else {
+        ""
+    };
     let mut cmd = match host {
         JoshuaHost::Local => {
             let mut c = Command::new("cargo");
-            c.args(["install", "--git", JOSHUA_REPO_URL, "joshua"]);
-            if update {
-                c.arg("--force");
+            c.args(&args);
+            if !cuda_path.is_empty()
+                && let Some(path) = std::env::var_os("PATH")
+            {
+                let mut path = path;
+                path.push(cuda_path);
+                c.env("PATH", path);
             }
             c
         }
         JoshuaHost::Ssh { endpoint, .. } => {
-            let force = if update { " --force" } else { "" };
+            // Every argument is a fixed word or a feature name from
+            // `JoshuaBackend::feature`, so none needs quoting.
             let remote_cmd = format!(
-                "PATH=\"$HOME/.cargo/bin:$PATH\" cargo install --git {JOSHUA_REPO_URL} joshua{force} 2>&1"
+                "PATH=\"$HOME/.cargo/bin:$PATH{cuda_path}\" cargo {} 2>&1",
+                args.join(" ")
             );
             build_ssh_command(endpoint, None, &remote_cmd)?
         }
@@ -1134,6 +1229,7 @@ mod tests {
             },
             credential: None,
             auto_register_provider: true,
+            build_backends: None,
         };
         assert!(validate_instance_config(&cfg).is_ok());
 
@@ -1177,6 +1273,41 @@ mod tests {
                 "10.0.0.5:9001",
             ]
         );
+    }
+
+    #[test]
+    fn backend_probe_needs_the_cuda_toolkit_for_cuda() {
+        let gpu_only = parse_backend_probe("nvidia_gpu\nvulkan\n");
+        assert_eq!(gpu_only.ready, vec![JoshuaBackend::Vulkan]);
+        assert_eq!(gpu_only.missing_toolkit, vec![JoshuaBackend::Cuda]);
+        assert!(gpu_only.recommended().is_empty());
+
+        let cuda = parse_backend_probe("nvidia_gpu nvcc opencl");
+        assert_eq!(cuda.ready, vec![JoshuaBackend::Cuda, JoshuaBackend::Opencl]);
+        assert_eq!(cuda.recommended(), vec![JoshuaBackend::Cuda]);
+
+        // A toolkit without a GPU builds nothing; unknown tokens are ignored.
+        let none = parse_backend_probe("nvcc something-else");
+        assert_eq!(none, JoshuaHostBackends::default());
+
+        let mac = parse_backend_probe("metal");
+        assert_eq!(mac.recommended(), vec![JoshuaBackend::Metal]);
+    }
+
+    #[test]
+    fn install_args_enable_each_chosen_backend_once() {
+        assert!(!install_args(false, &[]).contains(&"--features".to_owned()));
+        let args = install_args(
+            true,
+            &[
+                JoshuaBackend::Vulkan,
+                JoshuaBackend::Cuda,
+                JoshuaBackend::Vulkan,
+            ],
+        );
+        let at = args.iter().position(|a| a == "--features").unwrap();
+        assert_eq!(args[at + 1], "cuda,vulkan");
+        assert_eq!(args.last().map(String::as_str), Some("--force"));
     }
 
     #[test]
