@@ -315,9 +315,13 @@ mod native {
             #[arg(long, default_value_t = 20)]
             limit: u32,
         },
+        /// Create project NAME with its workspace at ROOT on the gateway host.
         Project {
             name: String,
             root: PathBuf,
+            /// Make ROOT, and any missing folders above it, if it does not exist.
+            #[arg(long)]
+            create: bool,
         },
         GitStatus {
             project: uuid::Uuid,
@@ -2220,9 +2224,10 @@ mod native {
                     Action::RefreshModels { provider } => Command::RefreshCatalog { provider },
                     Action::Search { query, limit } => Command::SearchMessages { query, limit },
                     Action::Activity { before, limit } => Command::Activity { before, limit },
-                    Action::Project { name, root } => Command::CreateProject {
+                    Action::Project { name, root, create } => Command::CreateProject {
                         name,
                         root: root.to_string_lossy().into_owned(),
+                        create,
                     },
                     Action::GitStatus { project } => Command::GitStatus { project },
                     Action::Document { project, path } => Command::ReadDocument { project, path },

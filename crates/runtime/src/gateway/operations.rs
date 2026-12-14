@@ -611,6 +611,7 @@ mod tests {
             Command::CreateProject {
                 name: name.into(),
                 root: root.to_string_lossy().into_owned(),
+                create: false,
             },
         )
         .await

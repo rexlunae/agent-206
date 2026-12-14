@@ -53,6 +53,7 @@ async fn board(profile: &std::path::Path, workspace: &std::path::Path) -> Board 
         Command::CreateProject {
             name: "Books 2".into(),
             root: workspace.to_string_lossy().into_owned(),
+            create: false,
         },
     )
     .await

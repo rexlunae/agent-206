@@ -237,6 +237,7 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
         Command::CreateProject {
             name: Id::new_v4().to_string(),
             root: project_root.to_string_lossy().into(),
+            create: false,
         },
     )
     .await

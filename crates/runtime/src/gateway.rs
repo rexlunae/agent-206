@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 mod app_desk;
+pub(crate) mod browse;
 mod compaction;
 mod mcp_servers;
 mod memory_flush;
@@ -277,6 +278,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Programs(#[from] crate::exec_tool::programs::ProgramsError),
     #[error(transparent)]
+    Browse(#[from] browse::BrowseError),
+    #[error(transparent)]
     Schedule(#[from] crate::schedule::ScheduleError),
     #[error("HEARTBEAT.md could not be read")]
     Heartbeat(#[source] crate::instructions::InstructionError),
@@ -397,6 +400,7 @@ impl crate::error::Classified for GatewayError {
             Self::OutputRules(error) => return classify(error),
             Self::Prompt(error) => return classify(error),
             Self::Programs(error) => return classify(error),
+            Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
             Self::Heartbeat(error) => return classify(error),
             Self::Personality(error) => return classify(error),
@@ -2297,6 +2301,7 @@ impl Gateway {
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
                 | Command::GitStatus { .. }
+                | Command::ListFolders { .. }
                 | Command::ReadDocument { .. }
                 | Command::ReadImage { .. }
                 // Storing the same bytes again is harmless, and a receipt
@@ -3605,16 +3610,12 @@ impl Gateway {
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)
             }
-            Command::CreateProject { name, root } => {
+            Command::CreateProject { name, root, create } => {
                 check(
                     !name.trim().is_empty(),
                     GatewayError::Invalid("project name is required"),
                 )?;
-                let root = std::fs::canonicalize(root).map_err(GatewayError::Workspace)?;
-                check(
-                    root.is_dir(),
-                    GatewayError::Invalid("workspace must be a directory"),
-                )?;
+                let root = self.fence()?.workspace(&root, create)?;
                 let id = Id::new_v4();
                 let mut manager = Thread::new(format!("{name} · coordinator"), Mode::Plan);
                 manager.project = Some(id);
@@ -3629,6 +3630,12 @@ impl Gateway {
                 store.state.threads.push(manager);
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
                 Ok(Reply::Project(project))
+            }
+            Command::ListFolders { path } => {
+                Ok(Reply::Folders(self.fence()?.list(path.as_deref())?))
+            }
+            Command::CreateFolder { parent, name } => {
+                Ok(Reply::Folders(self.fence()?.create(&parent, &name)?))
             }
             Command::SaveGoal {
                 draft,
@@ -6263,6 +6270,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_projects_make_their_folder_only_when_asked_and_never_in_state() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let ask = |root: String, create: bool| Request {
+            id: Id::new_v4(),
+            body: Command::CreateProject {
+                name: "Fresh".into(),
+                root,
+                create,
+            },
+        };
+        let wanted = parent.path().join("fresh/app");
+        let missing = g
+            .request(ask(wanted.to_string_lossy().into(), false))
+            .await
+            .body;
+        let Reply::Error(report) = missing else {
+            panic!("a missing folder needs create: {missing:?}");
+        };
+        assert_eq!(report.kind, ErrorKind::NotFound);
+        assert!(!wanted.exists());
+        let Reply::Project(project) = g
+            .request(ask(wanted.to_string_lossy().into(), true))
+            .await
+            .body
+        else {
+            panic!("expected Project");
+        };
+        assert!(wanted.is_dir());
+        assert_eq!(
+            project.root,
+            std::fs::canonicalize(&wanted).unwrap().to_string_lossy()
+        );
+        let inside = root.path().join("projects/sneaky");
+        let refused = g
+            .request(ask(inside.to_string_lossy().into(), true))
+            .await
+            .body;
+        let Reply::Error(report) = refused else {
+            panic!("a workspace inside gateway state must be refused: {refused:?}");
+        };
+        assert_eq!(report.kind, ErrorKind::PermissionDenied);
+        assert!(!inside.exists());
+        // The picker lists what is there and makes folders on request.
+        let parent_text = parent.path().to_string_lossy().into_owned();
+        let Reply::Folders(listing) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateFolder {
+                    parent: parent_text.clone(),
+                    name: "other".into(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Folders");
+        };
+        assert!(listing.path.ends_with("/other"));
+        let Reply::Folders(listing) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::ListFolders {
+                    path: Some(parent_text),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Folders");
+        };
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["fresh", "other"]);
+    }
+
+    #[tokio::test]
     async fn create_thread_applies_mode_defaults_budget_model_and_sole_project() {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -6275,6 +6359,7 @@ mod tests {
                 body: Command::CreateProject {
                     name: "Solo".into(),
                     root: workspace.path().to_string_lossy().into_owned(),
+                    create: false,
                 },
             })
             .await
@@ -6368,6 +6453,7 @@ mod tests {
                 body: Command::CreateProject {
                     name: "Solo".into(),
                     root: workspace.path().to_string_lossy().into_owned(),
+                    create: false,
                 },
             })
             .await

@@ -669,6 +669,7 @@ mod tests {
             Command::CreateProject {
                 name: word(),
                 root: workspace.path().to_string_lossy().into_owned(),
+                create: false,
             },
         )
         .await
