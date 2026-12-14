@@ -65,6 +65,7 @@ fn use_polling(state: State) {
         #[cfg(target_arch = "wasm32")]
         let mut asked = false;
         let mut themed = false;
+        let mut applied = None;
         loop {
             #[cfg(target_arch = "wasm32")]
             let signing_in = {
@@ -95,18 +96,34 @@ fn use_polling(state: State) {
                 refresh(state).await;
                 // Apply each gateway's theme once its first snapshot arrives
                 // (switching gateways resets `loaded`).
+                // and again whenever the saved theme changes, such as by an
+                // agent (APP-010). The picker shows its choice at once and
+                // saves it; its unchanged snapshot meanwhile leaves it alone.
                 let loaded = *state.loaded.peek();
-                if loaded && !themed {
+                let saved = saved_theme(&state.data.peek().settings);
+                if loaded && (!themed || applied.as_ref() != Some(&saved)) {
                     theme.set(theme_from(&state.data.peek().settings));
+                    applied = Some(saved);
                 }
                 themed = loaded;
             } else {
                 // Whatever is chosen next gets its own theme on its first snapshot.
                 themed = false;
+                applied = None;
             }
             futures_timer::Delay::new(std::time::Duration::from_secs(2)).await;
         }
     });
+}
+
+/// The theme fields of `settings`, to notice when a save changed them.
+fn saved_theme(settings: &a206_core::Settings) -> [Option<String>; 4] {
+    [
+        Some(settings.theme_design.clone()),
+        settings.theme_palette.clone(),
+        Some(settings.theme_scheme.clone()),
+        Some(settings.theme_contrast.clone()),
+    ]
 }
 
 #[component]

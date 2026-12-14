@@ -637,6 +637,31 @@ every tool is denied until the user permits it. RustyClaw's lookup of another
 session by key is not ported: `helper_status` covers the conversations a
 model started.
 
+## The app itself (`app_read`, `app_open`, `app_change`, `app_request`)
+
+`runtime/src/app_tool.rs` lets a model see and help with the app the user
+works in ([spec/app.md](spec/app.md)). Every page and Settings section is a
+named place (`a206_core::app::Place`), which each client maps to its router's
+route (`ui/src/route.rs`, `Route::of_place`).
+
+- `app_read` (ReadHarness, Allow) lists the places, or reads one: the
+  settings shown there (`a206_core::app::Setting`) with their values and
+  whether the model may change each, plus what the gateway state says about
+  the page. Values hold credential names only, and an MCP server's
+  environment names without their values.
+- `app_open` (ReadHarness, Allow) checks a place and its ID; the conversation
+  shows the call as a card with a link that opens the place.
+- `app_change` (ChangeSettings, side effects, so Ask until the user allows
+  it) changes the theme, pins or default model only. The gateway applies the
+  one setting to the settings it read and saves them through the user's own
+  path (`save_settings`) at that revision. Everything else is refused with
+  `PermissionDenied`.
+- `app_request` (ReadHarness, Allow) asks the user for a change at a place:
+  proposed values for the settings shown there and `details` in words for
+  anything else, such as a credential's agent access list. It is checked and
+  shown as a card with the proposed values beside the current ones and a link
+  to the place; it changes nothing and does not wait.
+
 ## Messages out (`send_message`)
 
 `runtime/src/message_tool.rs` offers `send_message`, after RustyClaw's

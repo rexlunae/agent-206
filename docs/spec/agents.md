@@ -69,13 +69,13 @@ Manage, and Operate for business work outside code (D-10).
 
 | Function | For | Ceiling |
 | --- | --- | --- |
-| Chat | Talking with the user, answering, light tasks | ReadHarness, SpawnAgent |
+| Chat | Talking with the user, answering, light tasks | ReadHarness, SpawnAgent, ChangeSettings |
 | Plan | Turning a goal into tickets and plans; no edits | ReadHarness, ReadWorkspace, GitRead, SpawnAgent |
 | Code | Implementing changes | ReadHarness, ReadWorkspace, WriteWorkspace, Execute, GitRead, GitWrite, SpawnAgent |
 | Review | Checking others' work; no edits | ReadHarness, ReadWorkspace, GitRead, ReviewPullRequests, SpawnAgent |
 | Research | Finding and citing sources | ReadHarness, ReadWorkspace, Network, Download, Browser, SpawnAgent |
-| Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent |
-| Manage | Breaking work into tickets, handing them to its team, starting helpers, managing and lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent, ManageCredentials |
+| Operate | Business work: documents and spreadsheets in the project, outside services, credentials, messages; no commands or git | ReadHarness, ReadWorkspace, WriteWorkspace, Network, Download, Browser, UseSecret, SpawnAgent, ChangeSettings |
+| Manage | Breaking work into tickets, handing them to its team, starting helpers, managing and lending credentials, following work to done | ReadHarness, ReadWorkspace, GitRead, SpawnAgent, ManageCredentials, ChangeSettings |
 
 - **AGT-010** Each function MUST have a ceiling, fixed by the application as
   in the table, and an editable base prompt stored in the user's settings with

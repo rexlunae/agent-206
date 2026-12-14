@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub mod agents;
+pub mod app;
 pub mod audit;
 pub mod doctor;
 pub mod error;
@@ -76,6 +77,10 @@ pub enum Capability {
     ManageCredentials,
     SpawnAgent,
     ReadHarness,
+    /// Change the settings that shape only the user's own view of the app
+    /// (docs/spec/app.md, APP-010); never one that governs the vault or
+    /// what agents may do.
+    ChangeSettings,
 }
 impl Capability {
     /// A tool using it can change something outside the conversation: files,
@@ -91,7 +96,8 @@ impl Capability {
             | Self::Browser
             | Self::UseSecret
             | Self::ManageCredentials
-            | Self::SpawnAgent => true,
+            | Self::SpawnAgent
+            | Self::ChangeSettings => true,
             Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
         }
     }
@@ -113,7 +119,8 @@ impl Capability {
             | Self::UseSecret
             | Self::ManageCredentials
             | Self::SpawnAgent
-            | Self::ReadHarness => false,
+            | Self::ReadHarness
+            | Self::ChangeSettings => false,
         }
     }
     /// Grant or withdraw `self` in `capabilities`, preserving read/write
@@ -162,6 +169,7 @@ impl Capability {
             Self::ManageCredentials => "Lend and manage vault credentials",
             Self::SpawnAgent => "Start subagents",
             Self::ReadHarness => "Read harness state",
+            Self::ChangeSettings => "Change appearance, pins and the default model",
         }
     }
 }
@@ -213,7 +221,7 @@ impl Mode {
         // Every function may start helpers (RUN-058): a helper never holds
         // more than its parent, so the capability widens no authority.
         let grants: &[Capability] = match self {
-            Self::Chat => &[ReadHarness, SpawnAgent],
+            Self::Chat => &[ReadHarness, SpawnAgent, ChangeSettings],
             Self::Plan => &[ReadHarness, ReadWorkspace, GitRead, SpawnAgent],
             Self::Code => &[
                 ReadHarness,
@@ -248,6 +256,7 @@ impl Mode {
                 Browser,
                 UseSecret,
                 SpawnAgent,
+                ChangeSettings,
             ],
             Self::Manage => &[
                 ReadHarness,
@@ -255,6 +264,7 @@ impl Mode {
                 GitRead,
                 SpawnAgent,
                 ManageCredentials,
+                ChangeSettings,
             ],
         };
         grants.iter().copied().collect()

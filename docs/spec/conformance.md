@@ -31,6 +31,7 @@ structure:
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 4 | 7 | 19 | 0 |
+| The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
 
@@ -330,6 +331,22 @@ inactivity and windows do not. The order to build the rest is step 13 below.
 | ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
 | ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`) and the CLI names the recovery |
 
+## The application as agents see it
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| APP-001 | Conforms | `a206_core::app::Place`; `Route::of_place` and `Route::place` match every place and route exhaustively (UI test `every_place_opens_its_route`, which also checks each place's heading is its route's) |
+| APP-002 | Conforms | `app_read` (`crates/runtime/src/app_tool.rs`); `Setting::read` shows credential names and an MCP server's environment names only (core test `reading_leaves_out_program_environment_values`) |
+| APP-003 | Partial | Conversations, the inbox, running work, projects, staffing, extensions, downloads, Joshua instances and messenger status are read; Activity, Files & git and agent definitions are not, and tickets, schedules and memory point to their own tools |
+| APP-010 | Conforms | `app_change` needs ChangeSettings (in Chat, Operate and Manage ceilings, no default grant) and declares side effects (runtime test `only_changing_needs_change_settings_and_asks`); only `Guard::Agent` settings change (core test `agents_change_only_their_users_view`). Design and palette names are those the toolkit offers (`THEME_DESIGNS`/`THEME_PALETTES`, UI test `agent_theme_names_are_the_toolkits`), and the app applies a saved theme whenever it changes, not only on its first snapshot |
+| APP-011 | Conforms | `AppDesk::change` applies one setting to a copy at the revision it read and saves it through `save_settings`, the user's path |
+| APP-020 | Conforms | `app_change` refuses every other setting with `PermissionDenied` and nothing changes (runtime test `an_agent_cannot_change_what_only_the_user_changes`); no app tool reaches the vault, agents, staffing or permissions |
+| APP-021 | Conforms | `app_request` checks place, settings and shapes, changes nothing and returns at once (runtime test `a_request_is_checked_and_changes_nothing`) |
+| APP-030 | Conforms | `app_open`; the conversation shows a link that the router opens (UI test `an_opening_links_to_the_place`) |
+| APP-031 | Partial | The card shows each proposed value beside the value now, marks user-only places and links to the place, with no control that applies anything (UI test `a_request_shows_the_proposal_and_opens_the_place`). Not yet listed in the Inbox |
+| APP-032 | Missing | The opened page does not yet carry the proposed values |
+| APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
+
 ## Path to conformance
 
 Ordered so each step builds on the last and nothing is removed before its
@@ -376,3 +393,8 @@ replacement works. Each step is one or more pull requests.
     (ENV-001–ENV-007); unlock, inactivity lock and the main vault lock cascade
     (ENV-020–ENV-026); the CLI (ENV-040); then environment windows, band and
     unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
+14. **The application as agents see it** (APP-001–APP-033, decision D-17):
+    places, `app_read`, `app_open`, `app_change` and `app_request` (done);
+    then the opened page carrying a request's proposed values for the user to
+    confirm (APP-032), requests listed in the Inbox (APP-031), and reading
+    Activity, files and agent definitions (APP-003).

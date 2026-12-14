@@ -28,6 +28,7 @@ written, fix the requirement first (in its own pull request), then build.
 | [tickets.md](tickets.md) | The ticket system: how work is described, assigned, handed off, reviewed and closed |
 | [triggers.md](triggers.md) | Triggers: clock, heartbeat, extension checks, ticket events and remote events |
 | [runs.md](runs.md) | Conversations and runs: the model loop, tools, context, helpers, questions |
+| [app.md](app.md) | The application as agents see it: places, what they may change and what they ask the user for |
 | [authority.md](authority.md) | Capabilities, grants, tool permissions, approvals, budgets, the vault and sandboxing |
 | [gateways.md](gateways.md) | Gateways, clients, one client controlling many gateways, and events between gateways |
 | [integrations.md](integrations.md) | Providers, coding backends, extensions, MCP, skills, memory, messengers, git and forges |
@@ -49,7 +50,8 @@ statement:
   number, marked *Withdrawn* with the reason.
 - Areas: `INV` invariants, `CON` concepts, `AGT` agents, `TKT` tickets, `TRG`
   triggers, `RUN` runs, `AUTH` authority, `GW` gateways and clients, `FED`
-  events between gateways, `INT` integrations, `ENV` environments.
+  events between gateways, `INT` integrations, `ENV` environments, `APP`
+  the application as agents see it.
 - Text outside a requirement explains it. Explanations are not requirements;
   if something must hold, it is a numbered requirement.
 - A requirement that depends on a design question still open names it, for
