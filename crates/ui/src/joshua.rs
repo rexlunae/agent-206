@@ -848,7 +848,6 @@ fn ModelsTab(
                     .n_ctx
                     .filter(|v| *v > 0)
                     .unwrap_or(DEFAULT_JOSHUA_N_CTX),
-                oncommand: move |cmd| run_cmd(cmd),
                 onclose: move |()| load_target.set(None),
             }
         }
@@ -875,9 +874,10 @@ fn LoadModelDialog(
     instance_id: Id,
     model: JoshuaModelInfo,
     default_n_ctx: u32,
-    oncommand: EventHandler<Command>,
     onclose: EventHandler<()>,
 ) -> Element {
+    crate::overlays::DialogBusy::use_guard(true);
+    let state = try_consume_context::<State>();
     let model_id = model.id.clone();
     let default_for_placeholder = model.n_ctx.filter(|v| *v > 0).unwrap_or(default_n_ctx);
     let hint = match model.max_context_length {
@@ -890,32 +890,57 @@ fn LoadModelDialog(
     };
     let mut context_window = use_signal(String::new);
     let mut problem = use_signal(|| None::<&'static str>);
-    let submit = move |_| match parse_load_context_window(&context_window()) {
-        Ok(n_ctx) => {
-            oncommand.call(Command::LoadJoshuaModel {
-                instance_id,
-                model: model_id.clone(),
-                n_ctx,
-            });
-            onclose.call(());
+    let mut failure = use_signal(|| None::<ErrorReport>);
+    let mut saving = use_signal(|| false);
+    let submit = move |_| {
+        if saving() {
+            return;
         }
-        Err(message) => problem.set(Some(message)),
+        match parse_load_context_window(&context_window()) {
+            Ok(n_ctx) => {
+                problem.set(None);
+                failure.set(None);
+                saving.set(true);
+                let model_id = model_id.clone();
+                spawn(async move {
+                    match call(Command::LoadJoshuaModel {
+                        instance_id,
+                        model: model_id,
+                        n_ctx,
+                    })
+                    .await
+                    {
+                        Ok(_) => {
+                            if let Some(state) = state {
+                                crate::refresh(state).await;
+                            }
+                            onclose.call(());
+                        }
+                        Err(report) => failure.set(Some(report)),
+                    }
+                    saving.set(false);
+                });
+            }
+            Err(message) => problem.set(Some(message)),
+        }
     };
     rsx! {
         Dialog {
             open: true,
-            onclose: move |_| onclose.call(()),
+            onclose: move |_| if !saving() { onclose.call(()) },
             size: DialogSize::Md,
             title: rsx! { "Load {model.id}" },
             description: rsx! { "Load this model with its own context window; it becomes a selectable chat model once loaded." },
             footer: rsx! {
                 Button {
                     variant: ButtonVariant::Ghost,
+                    availability: Availability::enabled_when(!saving()),
                     onclick: move |_| onclose.call(()),
                     "Cancel"
                 }
                 Button {
                     variant: ButtonVariant::Primary,
+                    busy: saving(),
                     onclick: submit,
                     "Load model"
                 }
@@ -927,14 +952,17 @@ fn LoadModelDialog(
                     error: problem().map(|message| rsx! { "{message}" }),
                     Input {
                         value: ReadSignal::from(context_window),
-                        invalid: problem().is_some(),
-                        r#type: InputType::Number,
+                        invalid: problem().is_some() || failure().is_some(),
+                        r#type: InputType::Text,
                         placeholder: default_for_placeholder.to_string(),
                         oninput: move |v| {
                             context_window.set(v);
                             problem.set(None);
                         },
                     }
+                }
+                if let Some(report) = failure() {
+                    ErrorNotice { report, title: "Could not load the model".to_owned() }
                 }
             }
         }
@@ -1771,7 +1799,6 @@ mod tests {
                             max_concurrency: None,
                         },
                         default_n_ctx: DEFAULT_JOSHUA_N_CTX,
-                        oncommand: |_| {},
                         onclose: |_| {},
                     }
                 }
