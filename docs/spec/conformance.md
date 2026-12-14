@@ -27,7 +27,7 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
 | Authority | 33 | 9 | 1 | 0 |
-| Gateways, clients | 11 | 8 | 0 | 0 |
+| Gateways, clients | 15 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 9 | 11 | 10 | 0 |
@@ -267,6 +267,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-001 – GW-007 | Conforms | |
 | GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
 | GW-010 – GW-012 | Conforms | |
+| GW-013 | Conforms | Desktop and web: `crates/ui/src/keyboard.js`, installed once per window, focuses a dialog's first field (or its usable default action) after the dialog opens, and a field marked `autofocus` that appears while nothing has focus (the vault card's password, web sign-in's code). UI test `dialogs_and_groups_take_focus_and_run_their_default_action_on_enter`. The terminal client has no dialogs of its own |
+| GW-014 | Conforms | Same script: Enter in a one-line field presses the dialog's button marked `data-a206-default-action`, else its only primary button, or a page group's (`data-a206-default-scope`, e.g. messenger draft fields, the vault card); fields in a `<form>` use the form's own submission. Tested for a disabled action, two primaries, a field handling Enter itself and a multi-line field (`enter_in_a_multiline_field_submits_nothing`) |
+| GW-015 | Conforms | fc-dioxus `Dialog` opens with `showModal`; the native cancel event on Escape calls its `onclose`, the same handler as Cancel |
+| GW-016 | Conforms | The script acts on every dialog by its markup; the tests run in headless Chrome with real components. WebKit (the macOS desktop app) is not run in CI |
 | GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. The desktop and terminal clients switch between them on the Gateway page ("Gateways in this profile"), reading the chosen gateway afresh from Home; a window talks to one gateway at a time and reads the others for the Inbox and Running pages (GW-022), and the web bridge talks to its default |
 | GW-021 | Partial | Every command already targets the one connected gateway |
 | GW-022 | Partial | The Inbox and Running pages list, below the gateway in use, what waits on the user and what runs on each of the profile's other gateways, in a card per gateway with each entry labeled; opening one switches the window to its gateway (answering stays on the gateway that asked, GW-026). When the profile has several gateways, the gateway in use labels its own entries there too. Other gateways are read by attaching to them every 20 seconds while one of those pages is shown, never starting one. Every view's header names the gateway it shows ("Gateway NAME") when the profile has more than one, so each conversation, agent, ticket board and approval a window shows is labeled with its gateway; a ticket dialog sits over such a view. The sidebar's count is the gateway in use only, and the web client, which has one gateway, labels nothing |

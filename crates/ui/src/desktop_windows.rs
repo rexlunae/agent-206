@@ -264,6 +264,7 @@ mod imp {
             }
         });
         use_context_provider(|| kind);
+        crate::keyboard::use_defaults();
         rsx! { Router::<SecondaryRoute> {} }
     }
 
