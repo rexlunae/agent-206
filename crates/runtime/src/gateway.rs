@@ -2578,6 +2578,8 @@ impl Gateway {
             GatewayError::Invalid("attach at most eight text documents"),
         )?;
         let attachment_size: usize = attachments.iter().map(|a| a.text.len()).sum();
+        // What is stored besides the text: names and where each was read.
+        let attachment_metadata: usize = attachments.iter().map(crate::attach::metadata_size).sum();
         check(
             text.len() + attachment_size <= 128 * 1024,
             GatewayError::Invalid("message and attachments exceed 128 KiB"),
@@ -2593,6 +2595,16 @@ impl Gateway {
                 !attachment.text.contains('\0'),
                 GatewayError::Invalid("only UTF-8 text attachments are supported"),
             )?;
+            if let Some(path) = &attachment.path {
+                check(
+                    !path.path.is_empty()
+                        && path.path.len() <= crate::attach::MAX_PATH
+                        && !path.path.chars().any(char::is_control)
+                        && path.redacted.len() <= 64
+                        && path.redacted.iter().all(|kind| kind.len() <= 64),
+                    GatewayError::Invalid("invalid attachment path"),
+                )?;
+            }
         }
         check(
             (!text.trim().is_empty() || !attachments.is_empty() || !images.is_empty())
@@ -2609,6 +2621,7 @@ impl Gateway {
                 store.remaining()?
                     >= text.len()
                         + attachment_size
+                        + attachment_metadata
                         + image_size
                         + MESSAGE_OVERHEAD
                         + run::NEXT_ROUND,

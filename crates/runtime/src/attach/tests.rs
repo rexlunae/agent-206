@@ -223,3 +223,72 @@ fn suggestions_complete_the_last_part_and_hide_protected_and_hidden_entries() {
     let project = layout.project.file_name().unwrap().to_string_lossy();
     assert_eq!(home, vec![format!("~/{project}/")]);
 }
+
+#[test]
+fn credentials_in_attached_files_are_removed_and_named() {
+    let layout = layout();
+    let folder = layout.project.join(name());
+    std::fs::create_dir_all(&folder).unwrap();
+    let token = format!("ghp_{}{}", name(), &name()[..4]);
+    std::fs::write(folder.join("hosts.yml"), format!("oauth_token: {token}\n")).unwrap();
+    let typed = folder.display().to_string();
+    let attached = text(read(&layout.rules, &typed, MAX_ROOM).unwrap());
+    assert!(!attached.text.contains(&token));
+    assert_eq!(attached.path.unwrap().redacted, vec!["github_token".to_owned()]);
+    let file = text(read(&layout.rules, &format!("{typed}/hosts.yml"), MAX_ROOM).unwrap());
+    assert!(!file.text.contains(&token));
+    assert_eq!(file.path.unwrap().redacted, vec!["github_token".to_owned()]);
+}
+
+#[test]
+fn a_listing_cut_to_fit_says_so() {
+    let layout = layout();
+    let folder = layout.project.join(name());
+    std::fs::create_dir_all(&folder).unwrap();
+    for _ in 0..40 {
+        std::fs::write(folder.join(name()), "").unwrap();
+    }
+    let typed = folder.display().to_string();
+    let room = 600;
+    let attached = text(read(&layout.rules, &typed, room).unwrap());
+    assert!(attached.text.len() <= room);
+    assert!(attached.text.ends_with(CUT), "{}", attached.text);
+    assert!(attached.path.unwrap().truncated);
+    // Not even the heading fits: refused rather than sent empty.
+    assert!(matches!(
+        read(&layout.rules, &typed, 40),
+        Err(AttachError::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn a_project_inside_a_checkout_keeps_the_checkouts_ignore_rules() {
+    let mut layout = layout();
+    let checkout = layout.project.clone();
+    std::fs::create_dir_all(checkout.join(".git")).unwrap();
+    let ignored = name();
+    std::fs::write(checkout.join(".gitignore"), format!("*.{ignored}\n")).unwrap();
+    let app = checkout.join("packages").join("app");
+    std::fs::create_dir_all(app.join("docs")).unwrap();
+    std::fs::write(app.join("docs").join(format!("index.{ignored}")), "generated").unwrap();
+    std::fs::write(app.join("docs").join("kept.md"), "kept").unwrap();
+    layout.rules.project = Some(app);
+    let attached = text(read(&layout.rules, "docs", MAX_ROOM).unwrap());
+    assert!(attached.text.contains("kept.md"));
+    assert!(!attached.text.contains(&ignored), "{}", attached.text);
+}
+
+#[test]
+fn stored_metadata_counts_the_path() {
+    let short = TextAttachment::new(name(), String::new());
+    let mut long = short.clone();
+    long.path = Some(AttachedPath {
+        path: "/".repeat(600),
+        kind: PathKind::File,
+        included: 1,
+        omitted: 0,
+        truncated: false,
+        redacted: vec![],
+    });
+    assert!(metadata_size(&long) >= metadata_size(&short) + 600);
+}

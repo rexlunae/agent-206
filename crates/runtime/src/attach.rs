@@ -31,6 +31,23 @@ pub const MAX_SUGGESTIONS: usize = 50;
 /// The longest path accepted.
 pub const MAX_PATH: usize = 4096;
 
+/// What a stored text attachment takes beyond its text: its name and, for
+/// one read from a path, the path and what was removed from it. Admission
+/// counts it, so a long path cannot eat the room kept for the reply.
+pub fn metadata_size(attachment: &TextAttachment) -> usize {
+    const FIELDS: usize = 64;
+    attachment.name.len()
+        + attachment.path.as_ref().map_or(0, |path| {
+            FIELDS
+                + path.path.len()
+                + path
+                    .redacted
+                    .iter()
+                    .map(|kind| kind.len() + 8)
+                    .sum::<usize>()
+        })
+}
+
 /// Why a path could not be attached.
 #[derive(Debug, thiserror::Error)]
 pub enum AttachError {
@@ -200,9 +217,11 @@ impl Rules {
             kind,
         })
     }
-    /// The directory reads of `canonical` are confined to: the project when
-    /// it is inside it, otherwise the git work tree holding it, so its
-    /// ignore rules apply, otherwise the folder itself or the file's parent.
+    /// The directory reads of `canonical` are confined to: the git work tree
+    /// holding it below the home directory, so all of its ignore rules apply
+    /// even to a project rooted inside it, otherwise the project when it is
+    /// inside it, otherwise the folder itself or the file's parent. Reads
+    /// stay below `canonical` whichever root is chosen.
     fn confine(&self, canonical: &Path, kind: PathKind) -> (PathBuf, String) {
         let below = |root: &Path| {
             canonical
@@ -210,11 +229,6 @@ impl Rules {
                 .ok()
                 .map(|below| below.to_string_lossy().into_owned())
         };
-        if let Some(project) = self.project.as_deref().map(Self::canonical)
-            && let Some(rest) = below(&project)
-        {
-            return (project, rest);
-        }
         let start = match kind {
             PathKind::Directory => canonical,
             PathKind::File => canonical.parent().unwrap_or(canonical),
@@ -231,6 +245,12 @@ impl Rules {
             {
                 return (ancestor.to_owned(), rest);
             }
+        }
+        // Outside git, a project path is read as the project's.
+        if let Some(project) = self.project.as_deref().map(Self::canonical)
+            && let Some(rest) = below(&project)
+        {
+            return (project, rest);
         }
         (start.to_owned(), below(start).unwrap_or_default())
     }
@@ -272,6 +292,8 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
             let text = text(bytes).ok_or_else(|| AttachError::Binary {
                 path: typed.to_owned(),
             })?;
+            let mut redacted = Vec::new();
+            let text = redact(text, &mut redacted);
             Ok(Attached::Text(TextAttachment {
                 name,
                 text,
@@ -281,11 +303,16 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
                     included: 1,
                     omitted: 0,
                     truncated: false,
+                    redacted,
                 }),
             }))
         }
         PathKind::Directory => {
-            let folder = folder(&resolved, &shown, room).map_err(failed)?;
+            let folder = folder(&resolved, &shown, room)
+                .map_err(failed)?
+                .ok_or_else(|| AttachError::TooLarge {
+                    path: typed.to_owned(),
+                })?;
             Ok(Attached::Text(TextAttachment {
                 name: format!("{name}/"),
                 text: folder.text,
@@ -295,8 +322,27 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
                     included: folder.included,
                     omitted: folder.omitted,
                     truncated: folder.truncated,
+                    redacted: folder.redacted,
                 }),
             }))
+        }
+    }
+}
+
+/// `text` without credential-shaped values (API keys, tokens, private
+/// keys), adding the kinds removed to `kinds` once each: a folder the user
+/// attaches can hold a tool's sign-in file.
+fn redact(text: String, kinds: &mut Vec<String>) -> String {
+    match a206_leak_scan::redact(&text) {
+        None => text,
+        Some(redacted) => {
+            for found in redacted.found {
+                if !kinds.iter().any(|kind| kind == found.kind) {
+                    kinds.push(found.kind.to_owned());
+                }
+            }
+            kinds.sort();
+            redacted.text
         }
     }
 }
@@ -320,11 +366,16 @@ struct Folder {
     included: u32,
     omitted: u32,
     truncated: bool,
+    redacted: Vec<String>,
 }
+/// What ends a listing cut to fit the message.
+const CUT: &str = "The listing stops here: the rest did not fit the message.\n";
 
 /// A folder's listing and the text of as many of its files, in path order,
-/// as fit in `room` bytes with the listing.
-fn folder(resolved: &Resolved, shown: &str, room: usize) -> Result<Folder, HostFailure> {
+/// as fit in `room` bytes with the listing; `None` when not even the
+/// listing's heading fits.
+fn folder(resolved: &Resolved, shown: &str, room: usize) -> Result<Option<Folder>, HostFailure> {
+    let mut redacted = Vec::new();
     let mut listed: Vec<Listed> = Vec::new();
     let mut contents: Vec<(usize, String)> = Vec::new();
     let mut used = 0_usize;
@@ -348,6 +399,7 @@ fn folder(resolved: &Resolved, shown: &str, room: usize) -> Result<Folder, HostF
                     Ok(Some(bytes)) if ImageType::sniff(&bytes).is_some() => Some("image"),
                     Ok(Some(bytes)) => match text(bytes) {
                         Some(text) => {
+                            let text = redact(text, &mut redacted);
                             used += text.len();
                             contents.push((listed.len(), text));
                             None
@@ -406,21 +458,30 @@ fn folder(resolved: &Resolved, shown: &str, room: usize) -> Result<Folder, HostF
             text.push('\n');
         }
     }
-    // Even an empty listing must fit; cut it at a line if it does not.
+    // A listing too long for the room is cut at a line and says so.
+    let mut cut = false;
     if text.len() > room {
-        let mut end = room;
+        let heading = header(truncated).len();
+        if heading + CUT.len() > room {
+            return Ok(None);
+        }
+        let mut end = room - CUT.len();
         while !text.is_char_boundary(end) {
             end -= 1;
         }
-        text.truncate(text[..end].rfind('\n').map_or(0, |line| line + 1));
+        let line = text[..end].rfind('\n').map_or(0, |line| line + 1);
+        text.truncate(line.max(heading));
+        text.push_str(CUT);
+        cut = true;
     }
     let files = listed.iter().filter(|entry| !entry.directory).count();
-    Ok(Folder {
+    Ok(Some(Folder {
         text,
         included: contents.len() as u32,
         omitted: (files - contents.len()) as u32,
-        truncated: truncated || listed.len() == MAX_LISTED,
-    })
+        truncated: truncated || cut || listed.len() == MAX_LISTED,
+        redacted,
+    }))
 }
 
 /// Completions of `partial`: entries of the folder it names whose names

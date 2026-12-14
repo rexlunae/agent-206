@@ -168,7 +168,13 @@ pub(crate) fn attachment_label(file: &TextAttachment) -> String {
             if path.truncated {
                 label.push_str(" · listing cut short");
             }
+            if !path.redacted.is_empty() {
+                label.push_str(" · credentials removed");
+            }
             label
+        }
+        Some(path) if !path.redacted.is_empty() => {
+            format!("{} · {size} · credentials removed", file.name)
         }
         _ => format!("{} · {size}", file.name),
     }
@@ -254,6 +260,7 @@ pub(super) async fn attach_paths(
     thread: uuid::Uuid,
     draft: Draft,
     paths: Vec<String>,
+    image_input: Option<bool>,
 ) -> Result<(), ErrorReport> {
     let Draft {
         mut attachments,
@@ -292,6 +299,13 @@ pub(super) async fn attach_paths(
     if images.peek().len() + read.images.len() > MAX_IMAGES {
         return Err(rejected("Attach at most four images"));
     }
+    // As the attach control refuses them: staged images nothing sends are
+    // removed by the gateway in time.
+    if image_input == Some(false) && !read.images.is_empty() {
+        return Err(rejected(
+            "The selected model's API reports that it does not accept images",
+        ));
+    }
     attachments.write().extend(read.attachments);
     images.write().extend(read.images);
     Ok(())
@@ -313,7 +327,7 @@ pub(super) async fn attach_dropped(
         .map(|path| path.display().to_string())
         .collect();
     if crate::client::gateway_is_local() && paths.len() == files.len() {
-        return attach_paths(thread, draft, paths).await;
+        return attach_paths(thread, draft, paths, image_input).await;
     }
     let Draft {
         mut attachments,
@@ -334,6 +348,7 @@ pub(super) async fn attach_dropped(
 pub(super) fn FolderButton(
     thread: uuid::Uuid,
     draft: Draft,
+    image_input: Option<bool>,
     running: bool,
     reading: Signal<bool>,
     error: Signal<Option<ErrorReport>>,
@@ -358,7 +373,7 @@ pub(super) fn FolderButton(
                     reading.set(true);
                     error.set(None);
                     spawn(async move {
-                        if let Err(report) = attach_paths(thread, draft, paths).await { crate::error::record("attach", &report); error.set(Some(report)) }
+                        if let Err(report) = attach_paths(thread, draft, paths, image_input).await { crate::error::record("attach", &report); error.set(Some(report)) }
                         reading.set(false);
                         version.set(version().wrapping_add(1));
                     });
@@ -368,21 +383,51 @@ pub(super) fn FolderButton(
     } }
 }
 
-/// The path an `@` at the end of the draft is completing, if any.
-pub(crate) fn mentioned(draft: &str) -> Option<&str> {
+/// Where the `@` that ends the draft starts, and the path it holds so far.
+/// A path with spaces is written `@"Project Notes/`, its quote left open
+/// while it is being completed.
+fn mention(draft: &str) -> Option<(usize, &str)> {
+    let at_word = |index: usize| {
+        draft[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace)
+    };
+    if let Some(index) = draft.rfind("@\"")
+        && at_word(index)
+        && !draft[index + 2..].contains('"')
+    {
+        return Some((index, &draft[index + 2..]));
+    }
     if draft.ends_with(char::is_whitespace) {
         return None;
     }
-    let word = draft.rsplit(char::is_whitespace).next()?;
-    word.strip_prefix('@')
+    let start = draft
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(index, c)| index + c.len_utf8());
+    draft[start..].strip_prefix('@').map(|path| (start, path))
 }
 
-/// The draft with its trailing `@` word replaced by `with`.
+/// The path an `@` at the end of the draft is completing, if any.
+pub(crate) fn mentioned(draft: &str) -> Option<&str> {
+    mention(draft).map(|(_, path)| path)
+}
+
+/// The draft with its trailing `@` mention replaced by `with`.
 pub(crate) fn replace_mention(draft: &str, with: &str) -> String {
-    let start = draft.rfind(char::is_whitespace).map_or(0, |space| {
-        space + draft[space..].chars().next().map_or(1, char::len_utf8)
-    });
+    let start = mention(draft).map_or(draft.len(), |(start, _)| start);
     format!("{}{with}", &draft[..start])
+}
+
+/// `path` as a mention to keep completing: quoted when it holds spaces.
+pub(crate) fn mention_of(path: &str) -> String {
+    if path.contains(char::is_whitespace) {
+        format!("@\"{path}")
+    } else {
+        format!("@{path}")
+    }
 }
 
 /// Files and folders completing an `@` typed at the end of the draft:
@@ -392,6 +437,7 @@ pub(crate) fn replace_mention(draft: &str, with: &str) -> String {
 pub(super) fn PathSuggestions(
     thread: uuid::Uuid,
     draft: Draft,
+    image_input: Option<bool>,
     running: bool,
     reading: Signal<bool>,
     error: Signal<Option<ErrorReport>>,
@@ -419,7 +465,7 @@ pub(super) fn PathSuggestions(
         reading.set(true);
         error.set(None);
         spawn(async move {
-            if let Err(report) = attach_paths(thread, draft, vec![path]).await {
+            if let Err(report) = attach_paths(thread, draft, vec![path], image_input).await {
                 crate::error::record("attach", &report);
                 error.set(Some(report));
             }
@@ -436,7 +482,7 @@ pub(super) fn PathSuggestions(
                 supporting: rsx! { if suggestion.kind == a206_core::PathKind::Directory { "Folder · open" } else { "File · attach" } },
                 action: ListAction::Button(EventHandler::new(move |_| {
                     if suggestion.kind == a206_core::PathKind::Directory {
-                        let opened = replace_mention(&text.peek(), &format!("@{}", suggestion.path));
+                        let opened = replace_mention(&text.peek(), &mention_of(&suggestion.path));
                         text.set(opened);
                     } else if !running {
                         attach(suggestion.path.clone());
@@ -465,6 +511,17 @@ mod tests {
         assert_eq!(replace_mention("@src", ""), "");
         // A multi-byte space before the word is kept whole.
         assert_eq!(replace_mention("a\u{3000}@b", "@c"), "a\u{3000}@c");
+        // A folder with spaces stays one mention, quoted until it is done.
+        let opened = replace_mention("Review @Pro", &mention_of("Project Notes/"));
+        assert_eq!(opened, "Review @\"Project Notes/");
+        assert_eq!(mentioned(&opened), Some("Project Notes/"));
+        assert_eq!(
+            replace_mention(&opened, &mention_of("Project Notes/a b/")),
+            "Review @\"Project Notes/a b/"
+        );
+        assert_eq!(replace_mention(&opened, "").trim_end(), "Review");
+        assert_eq!(mentioned("@\"Project Notes/\" done"), None);
+        assert_eq!(mention_of("src/"), "@src/");
     }
 
     #[test]
@@ -478,6 +535,7 @@ mod tests {
             included: 3,
             omitted: 2,
             truncated: true,
+            redacted: vec![],
         });
         assert_eq!(attachment_icon(&file), IconName::Folder);
         let label = attachment_label(&file);

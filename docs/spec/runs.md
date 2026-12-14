@@ -167,11 +167,16 @@ today's subagents, kept separate from tickets (decision D-05).
   RUN-070's limits; anything else MUST be refused with a structured reason.
 - **RUN-074** An attached folder MUST become one text document: its listing in
   path order, leaving out `.git` and what git ignores (the rules of the git work
-  tree holding it, never above the home directory), then the text of as many of
+  tree holding it, even above the project, never above the home directory), then the text of as many of
   its files as fit what the message leaves of RUN-070's 128 KiB, in path order.
   Each file left out (binary, image, too large, over the budget) MUST be marked
-  as such in the listing, and the document MUST record its canonical path, how
-  many files it includes and leaves out, and whether the listing was cut short.
+  as such in the listing, and a listing cut to fit MUST end saying so. The
+  document MUST record its canonical path, how many files it includes and leaves
+  out, and whether the listing was cut short. A folder whose listing heading
+  does not fit MUST be refused.
+- **RUN-074a** Credential-shaped text (the kinds tool results are cleaned of)
+  MUST be removed from every attached file's text before it is stored or sent,
+  and the attachment MUST record the kinds removed; clients MUST say so.
 - **RUN-075** Attaching MUST refuse the gateway's state directory, the
   credential paths sandboxes hide and `/proc`, whatever symlink names them, and
   a folder that holds the home directory, the state directory or one of those

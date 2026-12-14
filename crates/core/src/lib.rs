@@ -727,6 +727,9 @@ pub struct AttachedPath {
     /// The listing stopped before the end of the folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// Kinds of credential-shaped text removed from what was read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
 }
 /// One completion for a path the user is typing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
