@@ -17,6 +17,8 @@ mod desktop_windows;
 mod elsewhere;
 #[cfg(unix)]
 mod environment;
+#[cfg(unix)]
+mod environments;
 mod error;
 mod extensions;
 mod files;
@@ -86,7 +88,7 @@ pub(crate) use client::{
     Saving, call, control_gateway, control_gateway_with, dispatch, refresh, send_from, submit,
 };
 #[cfg(unix)]
-pub use environment::configure_environment;
+pub use environment::{configure_environment, open_environment_window};
 use fc_dioxus::prelude::*;
 use route::Route;
 pub(crate) use shell::{PageColumn, PageFrame, Shell, View};
