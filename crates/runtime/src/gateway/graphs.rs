@@ -52,7 +52,19 @@ impl Gateway {
         author: GraphAuthor,
     ) -> Result<Graph> {
         graph::validate(&draft)?;
+        let agents = match &owner {
+            GraphOwner::Agent { .. } => Some(self.state_dir(a206_core::agents::DIRECTORY)?),
+            _ => None,
+        };
         let mut store = self.lock()?;
+        // Only an agent that exists keeps graphs, checked under the lock an
+        // agent's deletion holds: graphs under an absent agent's id are only
+        // ever a deleted one's, which its successor never gets (GRF-010).
+        if let (GraphOwner::Agent { agent }, Some(agents)) = (&owner, &agents)
+            && crate::agents::find(agents, agent).is_err()
+        {
+            return Err(GatewayError::NotFound("no usable agent with that id"));
+        }
         let previous = store.graph(&owner, &draft.name)?;
         if previous.is_none() && store.graph_count(&owner)? >= MAX_GRAPHS {
             return Err(GatewayError::Conflict(

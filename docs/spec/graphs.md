@@ -60,7 +60,8 @@ asked for is still asked.
   conversations without an agent their project, or else the gateway. A
   conversation sees and runs only its own owner's graphs. Names are unique per
   owner. Deleting an agent MUST delete its graphs and their runs, so an agent
-  created later with the same id never inherits them.
+  created later with the same id never inherits them; graphs MUST NOT be
+  saved for an agent that does not exist.
 - **GRF-011** Saving a graph under a name its owner already uses MUST replace it
   and raise its revision. Its enabled state, its run history and its counts
   stay.

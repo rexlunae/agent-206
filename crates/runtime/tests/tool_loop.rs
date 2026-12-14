@@ -3430,6 +3430,24 @@ async fn agents_are_listed_saved_and_deleted_through_typed_commands() {
         panic!("graphs unavailable");
     };
     assert!(left.is_empty(), "{left:?}");
+    // Nor can graphs be saved for it while it does not exist.
+    let absent = rig
+        .run(Command::SaveGraph {
+            owner: graphs::GraphOwner::Agent {
+                agent: "books".into(),
+            },
+            draft: serde_json::from_value(json!({
+                "name": "close",
+                "start": "done",
+                "nodes": {"done": {"kind": "finish", "result": "closed"}}
+            }))
+            .unwrap(),
+        })
+        .await;
+    assert!(
+        matches!(absent, Reply::Error(ref r) if r.kind == ErrorKind::NotFound),
+        "{absent:?}"
+    );
     std::fs::write(&vault, b"{}").unwrap();
     // Creating an agent with the deleted one's id first asks the vault
     // whether any list still names it; while the broker cannot answer, the
