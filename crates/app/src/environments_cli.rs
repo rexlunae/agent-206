@@ -86,13 +86,16 @@ fn print(environments: &[EnvironmentState]) {
     }
     for e in environments {
         let d = &e.record.draft;
+        let state = match (e.unlocked, e.locks_in) {
+            (false, _) => "locked".to_owned(),
+            (true, None) => "unlocked".to_owned(),
+            (true, Some(seconds)) => {
+                format!("unlocked, locks in {}:{:02}", seconds / 60, seconds % 60)
+            }
+        };
         println!(
-            "{}\t{}\ticon {}\tcolour {}\tlocks after {} min",
-            d.name,
-            if e.unlocked { "unlocked" } else { "locked" },
-            d.icon,
-            d.color,
-            d.lock_minutes
+            "{}\t{}\ticon {}\tcolour {}\tlocks after {} min without input",
+            d.name, state, d.icon, d.color, d.lock_minutes
         );
     }
 }

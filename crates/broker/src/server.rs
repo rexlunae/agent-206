@@ -682,7 +682,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::DeleteEnvironment { .. }
             | Request::UnlockEnvironment { .. }
             | Request::LockEnvironment { .. }
-            | Request::LockEnvironments => {
+            | Request::LockEnvironments
+            | Request::EnvironmentInput { .. } => {
                 return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
             }
             // A locked environment cannot be unlocked here: it ends.
@@ -703,11 +704,18 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             let vault = shared.vault();
             let records = vault.environments().map_err(vault_error)?;
             drop(vault);
+            let moment = environments::Moment::now();
+            let timed = session.version >= crate::proto::INACTIVITY_VERSION;
             Ok(Outcome::Reply(Reply::Environments(
                 records
                     .into_iter()
                     .map(|record| a206_vault::EnvironmentState {
                         unlocked: shared.environments.is_unlocked(record.id),
+                        locks_in: shared
+                            .environments
+                            .locks_in(record.id, moment)
+                            .filter(|_| timed)
+                            .map(|left| u32::try_from(left.as_secs()).unwrap_or(u32::MAX)),
                         record,
                     })
                     .collect(),
@@ -728,6 +736,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 .vault()
                 .update_environment(id, draft)
                 .map_err(vault_error)?;
+            shared
+                .environments
+                .set_lock_period(id, environments::lock_period(record.draft.lock_minutes));
             Ok(Outcome::Reply(Reply::Environment(record)))
         }
         Request::DeleteEnvironment { id } => {
@@ -753,7 +764,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             environments_version(session)?;
             let vault = shared.vault();
             require_step_up(session, vault.generation())?;
-            vault.environment(id).map_err(vault_error)?;
+            let record = vault.environment(id).map_err(vault_error)?;
             let key = if shared.environments.is_unlocked(id) {
                 None
             } else {
@@ -767,6 +778,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 id,
                 root: environments::environment_root(&shared.root, id),
                 key,
+                lock_after: environments::lock_period(record.draft.lock_minutes),
             })))
         }
         Request::LockEnvironment { id } => {
@@ -777,6 +789,15 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
         Request::LockEnvironments => {
             environments_version(session)?;
             shared.environments.lock_all();
+            ok()
+        }
+        Request::EnvironmentInput { id } => {
+            if session.version < crate::proto::INACTIVITY_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            if !shared.environments.input(id, environments::Moment::now()) {
+                return Err(BrokerError::Environment(EnvironmentFailure::Locked));
+            }
             ok()
         }
         Request::StoreKey => {
@@ -2372,7 +2393,9 @@ pub async fn serve(root: &Path) -> std::io::Result<()> {
 /// [`serve`], starting environments' brokers with `launcher`.
 pub async fn serve_with(root: &Path, launcher: Box<dyn Launcher>) -> std::io::Result<()> {
     let (lock, listener, shared) = bind_with(root, false, launcher)?;
+    let idle = tokio::spawn(environments::lock_idle(Arc::downgrade(&shared)));
     let served = accept(&shared, listener, root, lock).await;
+    idle.abort();
     shared.vault().lock();
     shared.environments.lock_all();
     served

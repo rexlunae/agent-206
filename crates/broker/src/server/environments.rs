@@ -122,6 +122,52 @@ pub(super) struct Environments {
 struct Running {
     serial: u64,
     pair: mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>,
+    /// The user's last input in one of its windows, or its unlock.
+    input: Moment,
+    /// Its lock period (ENV-021).
+    lock_after: Duration,
+}
+
+/// A point in time on both clocks: the monotonic clock does not count
+/// time asleep on macOS or Linux, the wall clock does, and either one
+/// passing the lock period locks (ENV-021). A wall clock set back only
+/// delays nothing the monotonic clock does not also count.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Moment {
+    mono: Instant,
+    wall: std::time::SystemTime,
+}
+
+impl Moment {
+    pub(super) fn now() -> Self {
+        Self {
+            mono: Instant::now(),
+            wall: std::time::SystemTime::now(),
+        }
+    }
+
+    /// The longer of the two clocks' readings of the time since `earlier`.
+    fn since(self, earlier: Self) -> Duration {
+        let mono = self.mono.saturating_duration_since(earlier.mono);
+        let wall = self.wall.duration_since(earlier.wall).unwrap_or_default();
+        mono.max(wall)
+    }
+
+    #[cfg(test)]
+    fn later(self, mono: Duration, wall: Duration) -> Self {
+        Self {
+            mono: self.mono + mono,
+            wall: self.wall + wall,
+        }
+    }
+}
+
+/// How often the main broker looks for idle environments.
+pub(super) const IDLE_CHECK: Duration = Duration::from_secs(1);
+
+/// The lock period of `minutes` minutes.
+pub(super) fn lock_period(minutes: u16) -> Duration {
+    Duration::from_secs(u64::from(minutes) * 60)
 }
 
 impl Environments {
@@ -156,6 +202,57 @@ impl Environments {
     pub(super) fn any(&self) -> bool {
         !self.running().is_empty()
     }
+
+    /// Restart `id`'s lock period at `now`; `false` when it is locked.
+    pub(super) fn input(&self, id: uuid::Uuid, now: Moment) -> bool {
+        match self.running().get_mut(&id) {
+            Some(running) if !running.pair.is_closed() => {
+                running.input = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A changed lock period applies at once, from the last input.
+    pub(super) fn set_lock_period(&self, id: uuid::Uuid, lock_after: Duration) {
+        if let Some(running) = self.running().get_mut(&id) {
+            running.lock_after = lock_after;
+        }
+    }
+
+    /// How long until `id` locks without input; `None` when locked.
+    pub(super) fn locks_in(&self, id: uuid::Uuid, now: Moment) -> Option<Duration> {
+        self.running()
+            .get(&id)
+            .filter(|running| !running.pair.is_closed())
+            .map(|running| running.lock_after.saturating_sub(now.since(running.input)))
+    }
+
+    /// Lock every environment whose lock period has passed by `now`
+    /// (ENV-021); returns how many locked.
+    pub(super) fn lock_idle(&self, now: Moment) -> usize {
+        let mut running = self.running();
+        let before = running.len();
+        running.retain(|_, r| now.since(r.input) < r.lock_after);
+        before - running.len()
+    }
+}
+
+/// Lock idle environments until the broker ends (ENV-021).
+pub(super) async fn lock_idle(shared: std::sync::Weak<Shared>) {
+    let mut ticks = tokio::time::interval(IDLE_CHECK);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        let locked = shared.environments.lock_idle(Moment::now());
+        if locked > 0 {
+            tracing::info!(locked, "locked idle environments");
+        }
+    }
 }
 
 /// What the connection does, off the blocking handler, to unlock one.
@@ -165,6 +262,8 @@ pub(super) struct Unlock {
     /// Taken under the vault lock; `None` when the environment is already
     /// running and only needs a new pairing.
     pub(super) key: Option<Secret>,
+    /// Its lock period (ENV-021).
+    pub(super) lock_after: Duration,
 }
 
 /// Unlock `job.id`: start its broker with the key, or ask the running one
@@ -176,7 +275,7 @@ pub(super) async fn unlock(shared: &Arc<Shared>, job: Unlock) -> Result<Reply, B
             .running()
             .get(&job.id)
             .map(|running| running.pair.clone()),
-        Some(key) => Some(start(shared, job.id, &job.root, key).await?),
+        Some(key) => Some(start(shared, job.id, &job.root, key, job.lock_after).await?),
     };
     let pair = pair.ok_or(BrokerError::Environment(EnvironmentFailure::Start))?;
     let (answer, answered) = oneshot::channel();
@@ -196,6 +295,7 @@ async fn start(
     id: uuid::Uuid,
     root: &Path,
     key: Secret,
+    lock_after: Duration,
 ) -> Result<mpsc::Sender<oneshot::Sender<Result<WireSecret, BrokerError>>>, BrokerError> {
     let start_failed = |error: std::io::Error| {
         let error: &(dyn std::error::Error + 'static) = &error;
@@ -247,6 +347,8 @@ async fn start(
                 Running {
                     serial,
                     pair: pair.clone(),
+                    input: Moment::now(),
+                    lock_after,
                 },
             );
             Ok(pair)
@@ -469,4 +571,90 @@ pub async fn serve_environment(
     shared.vault().lock();
     answering.abort();
     served
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    fn running(
+        environments: &Environments,
+        id: uuid::Uuid,
+        input: Moment,
+        minutes: u16,
+    ) -> mpsc::Receiver<oneshot::Sender<Result<WireSecret, BrokerError>>> {
+        let (pair, requests) = mpsc::channel(1);
+        environments.running().insert(
+            id,
+            Running {
+                serial: 0,
+                pair,
+                input,
+                lock_after: lock_period(minutes),
+            },
+        );
+        requests
+    }
+
+    /// ENV-021: an environment locks once its period passes without input,
+    /// on either clock, and input restarts the period.
+    #[test]
+    fn idle_environments_lock_on_either_clock() {
+        let environments = Environments::new(Box::new(InProcessLauncher));
+        let start = Moment::now();
+        let (a, b, c) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        let _a = running(&environments, a, start, 1);
+        let _b = running(&environments, b, start, 10);
+        let _c = running(&environments, c, start, 10);
+        let minute = Duration::from_secs(60);
+        let second = Duration::from_secs(1);
+
+        // Input on b just before its minute would have passed, were it 1.
+        let almost = start.later(minute - second, minute - second);
+        assert!(environments.input(b, almost));
+        assert_eq!(environments.lock_idle(almost), 0);
+        assert_eq!(environments.locks_in(a, almost), Some(second));
+
+        // A minute passes on the monotonic clock only: a locks.
+        let later = start.later(minute, Duration::ZERO);
+        assert_eq!(environments.lock_idle(later), 1);
+        assert!(!environments.is_unlocked(a));
+        assert!(!environments.input(a, later));
+        assert_eq!(environments.locks_in(a, later), None);
+
+        // Ten minutes asleep: the monotonic clock stood still, the wall
+        // clock did not. c locks; b, touched at 0:59, has 59 seconds left.
+        let woke = start.later(minute, 10 * minute);
+        assert_eq!(environments.lock_idle(woke), 1);
+        assert!(!environments.is_unlocked(c));
+        assert!(environments.is_unlocked(b));
+        assert_eq!(environments.locks_in(b, woke), Some(minute - second));
+
+        // A shorter period applies at once.
+        environments.set_lock_period(b, lock_period(1));
+        assert_eq!(environments.lock_idle(woke), 1);
+        assert!(!environments.any());
+    }
+
+    /// A wall clock set back never shortens the period.
+    #[test]
+    fn a_clock_set_back_counts_nothing() {
+        let environments = Environments::new(Box::new(InProcessLauncher));
+        let start = Moment::now();
+        let id = uuid::Uuid::new_v4();
+        let _id = running(&environments, id, start, 1);
+        let back = Moment {
+            mono: start.mono + Duration::from_secs(5),
+            wall: start.wall - Duration::from_secs(3600),
+        };
+        assert_eq!(environments.lock_idle(back), 0);
+        assert_eq!(
+            environments.locks_in(id, back),
+            Some(Duration::from_secs(55))
+        );
+    }
 }

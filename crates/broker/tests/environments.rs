@@ -379,3 +379,58 @@ async fn drafts_names_and_versions() {
         ))]
     ));
 }
+
+/// ENV-021, ENV-023: an unlocked environment reports when it will lock;
+/// input restarts the period, a locked one refuses input, and older
+/// greetings neither see the time nor send input.
+#[tokio::test(flavor = "multi_thread")]
+async fn input_restarts_the_lock_period() {
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    let state = |states: Vec<a206_vault::EnvironmentState>| {
+        states.into_iter().find(|e| e.record.id == id).unwrap()
+    };
+    assert_eq!(state(list(&mut user).await).locks_in, None);
+    assert_eq!(
+        denied(user.call(Request::EnvironmentInput { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+    unlock_environment(&mut user, id).await;
+    let period = u32::from(record.draft.lock_minutes) * 60;
+    let left = state(list(&mut user).await).locks_in.unwrap();
+    assert!(left <= period && left + 5 >= period, "{left}");
+    user.call(Request::EnvironmentInput { id }).await.unwrap();
+
+    // A shorter period applies at once.
+    let mut shorter = record.draft.clone();
+    shorter.lock_minutes = 1;
+    user.call(Request::UpdateEnvironment { id, draft: shorter })
+        .await
+        .unwrap();
+    assert!(state(list(&mut user).await).locks_in.unwrap() <= 60);
+
+    let older = user_at(
+        &root,
+        INACTIVITY_VERSION - 1,
+        vec![Request::Environments, Request::EnvironmentInput { id }],
+    )
+    .await;
+    match older.as_slice() {
+        [Reply::Environments(states), Reply::Error(error)] => {
+            assert!(states.iter().all(|e| e.locks_in.is_none()));
+            assert_eq!(
+                *error,
+                BrokerError::Invalid(InvalidRequest::UnsupportedVersion)
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    user.call(Request::LockEnvironment { id }).await.unwrap();
+    assert_eq!(
+        denied(user.call(Request::EnvironmentInput { id }).await),
+        BrokerError::Environment(EnvironmentFailure::Locked)
+    );
+}
