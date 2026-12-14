@@ -38,9 +38,13 @@ pub enum ProviderError {
     Client(#[source] reqwest::Error),
     #[error("provider request failed")]
     Transport(#[source] reqwest::Error),
-    #[error("provider returned HTTP {status}")]
+    #[error("provider returned HTTP {status}{}", .code.as_deref().map(|code| format!(" (code: {code})")).unwrap_or_default())]
     Status {
         status: u16,
+        /// The short machine code in the error body (`error.code`, else
+        /// `error.type`), when the provider sent one. The rest of the body
+        /// is never kept: it can echo prompts or credentials.
+        code: Option<String>,
         /// How long the provider asked the client to wait, when it said.
         retry_after: Option<Duration>,
     },
@@ -221,14 +225,13 @@ pub fn validate_presets(library: &ProviderPresetList) -> Result<(), PresetError>
 }
 async fn response_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
-    // Do not surface upstream error bodies: they can echo credentials or prompts.
-    check(
-        status.is_success(),
-        ProviderError::Status {
+    if !status.is_success() {
+        return Err(ProviderError::Status {
             status: status.as_u16(),
+            code: error_code(response).await,
             retry_after: None,
-        },
-    )?;
+        });
+    }
     let mut stream = response.bytes_stream();
     let mut bytes = vec![];
     while let Some(part) = stream.next().await {
@@ -477,6 +480,7 @@ async fn brokered(
         (200..300).contains(&status),
         ProviderError::Status {
             status,
+            code: body_error_code(&body),
             retry_after: None,
         },
     )?;
@@ -1716,14 +1720,14 @@ async fn stream_direct(
     }
     let response = request.send().await.map_err(transport)?;
     let status = response.status();
-    // Do not surface upstream error bodies: they can echo credentials or prompts.
-    check(
-        status.is_success(),
-        ProviderError::Status {
+    if !status.is_success() {
+        let retry_after = crate::retry::retry_after(response.headers());
+        return Err(ProviderError::Status {
             status: status.as_u16(),
-            retry_after: crate::retry::retry_after(response.headers()),
-        },
-    )?;
+            code: error_code(response).await,
+            retry_after,
+        });
+    }
     let mut stream = response.bytes_stream();
     let mut total = 0;
     while let Some(part) = stream.next().await {
@@ -1761,6 +1765,7 @@ async fn stream_brokered(
             (200..300).contains(&status),
             ProviderError::Status {
                 status,
+                code: body_error_code(&body),
                 retry_after: None,
             },
         )?;
@@ -1775,6 +1780,7 @@ async fn stream_brokered(
         (200..300).contains(&status),
         ProviderError::Status {
             status,
+            code: None,
             retry_after: None,
         },
     )?;
@@ -2118,10 +2124,38 @@ impl StreamedReply {
         })
     }
 }
+/// The most of an error body read for its code.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+/// The machine code of a failed response's body, read up to
+/// [`MAX_ERROR_BODY`]. Nothing else of the body is kept.
+async fn error_code(response: reqwest::Response) -> Option<String> {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(Ok(part)) = stream.next().await {
+        body.extend_from_slice(&part);
+        if body.len() > MAX_ERROR_BODY {
+            return None;
+        }
+    }
+    body_error_code(&body)
+}
+/// `error.code`, else `error.type`, of an OpenAI- or Anthropic-style error
+/// body, when it is a short machine code.
+fn body_error_code(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    short_code(value.get("error")?, &["code", "type"])
+}
 /// An in-stream error event. Only a short machine code is kept: messages can
 /// echo prompts or credentials.
 fn upstream_error(error: &Value, fields: &[&str]) -> ProviderError {
-    let code = fields
+    ProviderError::Upstream {
+        code: short_code(error, fields),
+    }
+}
+/// The first of `fields` in `error` that is a short machine code: letters,
+/// digits, `_`, `-` and `.`, at most 64 bytes.
+fn short_code(error: &Value, fields: &[&str]) -> Option<String> {
+    fields
         .iter()
         .find_map(|field| match error.get(field)? {
             Value::String(code) => Some(code.clone()),
@@ -2134,8 +2168,7 @@ fn upstream_error(error: &Value, fields: &[&str]) -> ProviderError {
                 && code
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        });
-    ProviderError::Upstream { code }
+        })
 }
 /// Text and reasoning one stream event appended.
 #[derive(Debug, Default)]
@@ -2187,6 +2220,34 @@ pub(crate) fn message_content(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_failed_response_keeps_only_its_short_error_code() {
+        let code = format!("code_{}", Id::new_v4().simple());
+        let secret = Id::new_v4().to_string();
+        let body = serde_json::json!({
+            "error": { "message": secret, "type": "invalid_request_error", "code": code }
+        });
+        let found = body_error_code(body.to_string().as_bytes());
+        assert_eq!(found.as_deref(), Some(code.as_str()));
+        let error = ProviderError::Status {
+            status: 422,
+            code: found,
+            retry_after: None,
+        };
+        let shown = error.to_string();
+        assert!(shown.contains(&code) && shown.contains("422"));
+        assert!(!shown.contains(&secret));
+
+        // A null code falls back to the type; prose or non-JSON gives none.
+        let typed = serde_json::json!({ "error": { "type": "server_error", "code": null } });
+        assert_eq!(
+            body_error_code(typed.to_string().as_bytes()).as_deref(),
+            Some("server_error")
+        );
+        let prose = serde_json::json!({ "error": { "code": "not a code: has spaces" } });
+        assert_eq!(body_error_code(prose.to_string().as_bytes()), None);
+        assert_eq!(body_error_code(b"<html>bad gateway</html>"), None);
+    }
     fn attached(size: usize) -> (ImageAttachment, Vec<u8>) {
         let bytes: Vec<u8> = Id::new_v4()
             .as_bytes()
