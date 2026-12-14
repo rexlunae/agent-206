@@ -30,6 +30,7 @@ structure:
 | Gateways, clients | 11 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
+| Environments | 0 | 0 | 30 | 0 |
 
 ## Restructuring
 
@@ -304,6 +305,18 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-121 | Missing | No email messenger |
 | INT-122 | Partial | Text documents and previews only; no spreadsheet or office-format extension |
 
+## Environments
+
+Nothing implements environments yet. The order to build them is step 13 below.
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
+| ENV-010 – ENV-016 | Missing | No environment records, keys or broker requests |
+| ENV-020 – ENV-026 | Missing | No environment unlock, inactivity lock or lock cascade |
+| ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
+| ENV-040, ENV-041 | Missing | No `agent206 environments` command or broker requests |
+
 ## Path to conformance
 
 Ordered so each step builds on the last and nothing is removed before its
@@ -341,3 +354,10 @@ replacement works. Each step is one or more pull requests.
     pushed events (GW-008), HTTP MCP (INT-031, done), PDF and audio (RUN-071),
     backend ticket tools (INT-013), RustyClaw agent import (INT-102), business
     services, email and office documents (INT-120–INT-122).
+13. **Environments** (ENV-001–ENV-041, decision D-15): environment records and
+    keys in the main vault behind a new broker version, with the environment
+    broker started on a private pipe (ENV-010–ENV-016, ENV-041); sealed gateway
+    state, with an encrypted SQLite database and sealed profile files
+    (ENV-001–ENV-007); unlock, inactivity lock and the main vault lock cascade
+    (ENV-020–ENV-026); the CLI (ENV-040); then environment windows, band and
+    unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
