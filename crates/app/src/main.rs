@@ -110,6 +110,10 @@ mod native {
             stdio: bool,
             #[arg(long, hide = true)]
             daemon: bool,
+            /// Serve a sealed environment's gateway; its pairing arrives on
+            /// standard input.
+            #[arg(long, hide = true, requires = "daemon")]
+            sealed: bool,
             #[arg(long, hide = true, conflicts_with = "start")]
             no_start: bool,
             #[arg(long, hide = true)]
@@ -351,6 +355,11 @@ mod native {
         /// Manage the encrypted vault through its isolated broker.
         #[cfg(unix)]
         Vault {
+            /// Act on this sealed environment's own vault instead of the
+            /// main one; it must be unlocked (`agent206 environments
+            /// unlock`). Step-up happens on the main vault.
+            #[arg(long, value_name = "NAME")]
+            environment: Option<String>,
             #[command(subcommand)]
             command: crate::vault_cli::VaultAction,
         },
@@ -1188,13 +1197,16 @@ mod native {
                 crate::environments_cli::run(&root, command)
             }
             #[cfg(unix)]
-            Action::Vault { command } => {
+            Action::Vault {
+                environment,
+                command,
+            } => {
                 // The vault CLI speaks to this computer's vault broker only.
                 anyhow::ensure!(
                     args.gateway.is_none() && args.remote.is_none(),
                     "vault commands act on this computer's vault; run them on the gateway's host instead of passing --gateway or --remote"
                 );
-                crate::vault_cli::run(&root, command)
+                crate::vault_cli::run(&root, environment, command)
             }
             Action::ExtensionWorker => {
                 a206_extensions::worker::serve(std::io::stdin(), std::io::stdout())?;
@@ -1343,6 +1355,7 @@ mod native {
                     command,
                     stdio,
                     daemon,
+                    sealed,
                     no_start,
                     start,
                 } = action
@@ -1402,7 +1415,9 @@ mod native {
                         }
                         return Ok(());
                     }
-                    return if daemon {
+                    return if daemon && sealed {
+                        Ok(a206_runtime::service::sealed_daemon(&root).await?)
+                    } else if daemon {
                         Ok(a206_runtime::service::daemon(&root, start).await?)
                     } else if stdio {
                         Ok(a206_runtime::service::stdio(&root, !no_start, start).await?)
