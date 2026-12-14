@@ -50,4 +50,6 @@ later decision can change.
 | Credentials are copied into an environment, never shared live | ENV-015 | A live share would link an environment's use to the main profile and to other environments |
 | Unlock needs the main vault unlocked plus a step-up | ENV-020 | Keys live in the main vault; a step-up keeps an unattended unlocked main window from opening environments |
 | Environments are local only; the web client never shows them | ENV-007 | The browser never handles vault passwords; remote hosting would put keys on another machine |
+| Output speed is measured from the first streamed output, not the request | RUN-084 | Waiting for the first token is latency, not writing speed; a response with no streamed text is measured from its request |
+| Live elapsed times use the client's clock | RUN-084 | Finished steps carry the gateway's own times; only a running step needs "now", and the client's is the one it has |
 | Project workspaces are not sealed | ENV-005 | Tools and builds need ordinary files; encrypted volumes are platform-specific and left for later |

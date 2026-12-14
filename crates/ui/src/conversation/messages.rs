@@ -69,16 +69,24 @@ pub(super) fn Transcript(thread: Thread, target: Option<Uuid>, running: bool) ->
             }
         } else {
             Chat { label: name!("Messages"), ChatGroup {
-                for message in &thread.messages {
+                for (message, ran) in thread.messages.iter().zip(super::timing::turn_ends(&thread.messages)) {
                     ChatMessage { key: "{message.id}", message: message.clone(), linked: target == Some(message.id),
-                        live: reasoning_live(&thread, message, running), streaming: streaming(&thread, message, running) }
+                        live: reasoning_live(&thread, message, running), streaming: streaming(&thread, message, running), ran }
                 }
             } }
         }
         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
         if !thread.plan.is_empty() { ThreadPlan { plan: thread.plan.clone() } }
-        if running { {let (state, label) = run_status(&thread); rsx! { AgentStatus { state, label: rsx! { "{label}" } } }} }
+        if running { {
+            let (state, label) = run_status(&thread);
+            // The gateway's step while it is not paused; else the pause.
+            let step = (!thread.held && !thread.paused).then(|| super::timing::current_step(&thread)).flatten();
+            let label = step.as_ref().map_or(label, |step| step.label.clone());
+            let run = super::timing::run_started(&thread);
+            rsx! { AgentStatus { state, label: rsx! { "{label}" },
+                meta: (step.is_some() || run.is_some()).then(|| rsx! { super::timing::RunClock { step, run } }) } }
+        } }
         if let Some(report) = thread.error.clone().filter(|_| !running && thread.state == RunState::Failed) {
             crate::error::ErrorNotice { report, title: "Run failed".to_string() }
         }
@@ -258,9 +266,16 @@ fn StartingCommands(thread: Uuid) -> Element {
 const STARTING: [&str; 4] = ["mode", "model", "effort", "every"];
 
 /// One message. `linked` scrolls to and marks it; `live` while its reasoning
-/// is still streaming; `streaming` while the running reply is still writing it.
+/// is still streaming; `streaming` while the running reply is still writing
+/// it; `ran`, in milliseconds, when it ends a finished run.
 #[component]
-fn ChatMessage(message: Message, linked: bool, live: bool, streaming: bool) -> Element {
+fn ChatMessage(
+    message: Message,
+    linked: bool,
+    live: bool,
+    streaming: bool,
+    ran: Option<u64>,
+) -> Element {
     let role = match message.role {
         Role::User => MessageRole::User,
         Role::Assistant => MessageRole::Assistant,
@@ -325,19 +340,39 @@ fn ChatMessage(message: Message, linked: bool, live: bool, streaming: bool) -> E
             } }
         }
         for call in &message.tool_calls { MessagePart { key: "{call.id}", crate::tools::ToolTrace { call: call.clone() } } }
+        if let Some(note) = message.timing.as_ref().filter(|_| message.role == Role::Assistant).and_then(super::timing::reply_note) {
+            MessagePart { Text { tone: TextTone::Muted, type_role: TypeRole::BodySmall, "{note}" } }
+        }
+        if let Some(ran) = ran {
+            MessagePart { Text { tone: TextTone::Muted, type_role: TypeRole::BodySmall, {format!("Ran for {}", super::timing::duration(ran))} } }
+        }
     } }
 }
 
 /// When a message was written, in the local time zone; `None` for messages
-/// recorded without a time.
+/// recorded without a time. A message from another day names its date.
 fn sent_at(at: u64) -> Option<SentAt> {
     let seconds = i64::try_from(at).ok().filter(|seconds| *seconds > 0)?;
-    let time = jiff::Timestamp::from_second(seconds).ok()?;
-    let local = time.to_zoned(jiff::tz::TimeZone::system());
+    let zone = jiff::tz::TimeZone::system();
+    let local = jiff::Timestamp::from_second(seconds)
+        .ok()?
+        .to_zoned(zone.clone());
+    let today = jiff::Timestamp::now().to_zoned(zone).date();
     Some(SentAt {
         at: fc_dioxus::core::attrs::Timestamp::from_epoch_millis(at.saturating_mul(1000)),
-        display: local.strftime("%H:%M").to_string(),
+        display: sent_display(&local, today),
     })
+}
+/// "14:05" today, "Dec 12, 14:05" this year, "Dec 12 2025, 14:05" before.
+fn sent_display(local: &jiff::Zoned, today: jiff::civil::Date) -> String {
+    let format = if local.date() == today {
+        "%H:%M"
+    } else if local.year() == today.year() {
+        "%b %-d, %H:%M"
+    } else {
+        "%b %-d %Y, %H:%M"
+    };
+    local.strftime(format).to_string()
 }
 
 /// Puts `text` on the clipboard: the browser's in the web client, the
@@ -616,6 +651,39 @@ mod tests {
         let settled = shown(message.clone(), false);
         assert!(settled.contains("Thought"), "{settled}");
         assert!(settled.contains("the rest was not recorded"), "{settled}");
+    }
+
+    #[test]
+    fn a_finished_reply_says_how_long_it_took_and_how_fast_it_wrote() {
+        let mut message = Message::new(Role::Assistant, "Hi".into(), 0, CodingBackend::Native);
+        message.timing = Some(a206_core::Timing {
+            started: 10_000,
+            first_output: Some(12_000),
+            finished: Some(14_000),
+            output_tokens: Some(100),
+        });
+        let html = message_html(message.clone(), false);
+        assert!(
+            html.contains("Responded in 4.0 s · 50.0 tokens/s"),
+            "{html}"
+        );
+        // Still running: the status line times it, not the message.
+        message.timing.as_mut().unwrap().finished = None;
+        let html = message_html(message, true);
+        assert!(!html.contains("Responded in"), "{html}");
+    }
+
+    #[test]
+    fn a_message_from_another_day_names_its_date() {
+        let zone = jiff::tz::TimeZone::UTC;
+        let at = jiff::Timestamp::from_second(1_765_721_100)
+            .unwrap()
+            .to_zoned(zone);
+        assert_eq!(sent_display(&at, at.date()), "14:05");
+        let later = at.date().tomorrow().unwrap();
+        assert_eq!(sent_display(&at, later), "Dec 14, 14:05");
+        let next_year = jiff::civil::date(2026, 1, 2);
+        assert_eq!(sent_display(&at, next_year), "Dec 14 2025, 14:05");
     }
 
     fn message_html(message: Message, streaming: bool) -> String {
