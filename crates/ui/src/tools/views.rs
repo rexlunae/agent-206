@@ -7,6 +7,8 @@
 use crate::conversation::markdown::{code_block, followable};
 use a206_core::{ToolCall, ToolCallState};
 use fc_dioxus::prelude::*;
+
+mod app;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -56,6 +58,11 @@ pub(crate) fn ToolView(call: ToolCall) -> Element {
                         }).ok() }
                 }
             }
+        }
+        a206_core::app::OPEN | a206_core::app::REQUEST
+            if call.state == ToolCallState::Succeeded =>
+        {
+            rsx! { app::PlaceCard { tool: call.tool.clone(), arguments: call.arguments.clone() } }
         }
         _ => rsx! {},
     }
