@@ -33,9 +33,9 @@ pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditRepo
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
-    DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JoshuaHost,
-    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions,
-    MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT,
+    DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, HubGgufFile,
+    HubModelSummary, JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
+    JoshuaRunState, JoshuaServeOptions, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,

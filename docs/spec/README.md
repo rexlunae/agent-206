@@ -32,6 +32,7 @@ written, fix the requirement first (in its own pull request), then build.
 | [authority.md](authority.md) | Capabilities, grants, tool permissions, approvals, budgets, the vault and sandboxing |
 | [gateways.md](gateways.md) | Gateways, clients, one client controlling many gateways, and events between gateways |
 | [integrations.md](integrations.md) | Providers, coding backends, extensions, MCP, skills, memory, messengers, git and forges |
+| [environments.md](environments.md) | Sealed environments: their own encrypted vault and state, keys held in the main vault, own windows, automatic locking |
 | [conformance.md](conformance.md) | Where the code does and does not meet each requirement, and the order to close the gaps |
 | [decisions.md](decisions.md) | Design decisions behind the spec, who made them and when |
 
@@ -49,8 +50,8 @@ statement:
   number, marked *Withdrawn* with the reason.
 - Areas: `INV` invariants, `CON` concepts, `AGT` agents, `TKT` tickets, `TRG`
   triggers, `RUN` runs, `AUTH` authority, `GW` gateways and clients, `FED`
-  events between gateways, `INT` integrations, `APP` the application as
-  agents see it.
+  events between gateways, `INT` integrations, `ENV` environments, `APP`
+  the application as agents see it.
 - Text outside a requirement explains it. Explanations are not requirements;
   if something must hold, it is a numbered requirement.
 - A requirement that depends on a design question still open names it, for
