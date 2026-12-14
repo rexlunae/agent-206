@@ -240,7 +240,10 @@ mod tests {
             .split_once("for=\"")
             .and_then(|(_, rest)| rest.split_once('"').map(|(id, _)| id))
             .expect("label input id");
-        let controls = format!("<div class=\"a206-field-controls\"><input id=\"{id}\"");
+        // Its own group, so Enter in the input presses its button (keyboard.js).
+        let controls = format!(
+            "<div class=\"a206-field-controls\" data-a206-default-scope=\"true\"><input id=\"{id}\""
+        );
         let controls_start = html.find(&controls).expect("input in control row");
         let controls_end = controls_start
             + html[controls_start..]

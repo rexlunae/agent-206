@@ -30,13 +30,17 @@ enum Case {
     PageGroup,
     /// A card on a page whose marked button is its default among others.
     MarkedAction,
-    /// A form dialog holding a row with a field and a button of its own (a
-    /// sub-form), not marked as a group.
+    /// A form dialog holding a row with a field and a button, not marked as
+    /// a group of its own: layout, so Enter there submits the form.
     Row,
     /// The same row marked as its own group.
     ScopedRow,
     /// The marked row while its button is disabled.
     ScopedRowDisabled,
+    /// A step flow: its steps are buttons in the body beside the field, with
+    /// Back and the step's action in the footer, and a chooser button beside
+    /// the field.
+    Wizard,
 }
 
 #[component]
@@ -113,6 +117,18 @@ fn Fixture(case: Case) -> Element {
         Case::Row => form(true, rsx! { {field("first", first)} {row(false, true)} }),
         Case::ScopedRow => form(true, rsx! { {field("first", first)} {row(true, true)} }),
         Case::ScopedRowDisabled => form(true, rsx! { {field("first", first)} {row(true, false)} }),
+        Case::Wizard => {
+            rsx! { Dialog { open: true, onclose: |()| {}, title: rsx! { "Gateway setup" },
+                footer: rsx! {
+                    Button { variant: ButtonVariant::Secondary, "Back" }
+                    Button { variant: ButtonVariant::Primary, "Check connection" }
+                },
+                Stack {
+                    Cluster { Button { variant: ButtonVariant::Ghost, "Where it runs" } Button { variant: ButtonVariant::Ghost, "SSH address" } }
+                    Cluster { {field("first", first)} Button { variant: ButtonVariant::Secondary, "Choose…" } }
+                }
+            } }
+        }
         Case::MarkedAction => rsx! {
             Card { "data-a206-default-scope": "true",
                 CardBody {
@@ -221,7 +237,7 @@ fn dialogs_and_groups_take_focus_and_run_their_default_action_on_enter() {
     let dir = std::env::temp_dir().join(format!("a206-keyboard-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     // (case, field Enter is pressed in, where focus goes, what each Enter presses)
-    let cases: [Expectation; 11] = [
+    let cases: [Expectation; 12] = [
         (
             "form",
             Case::Form,
@@ -277,7 +293,8 @@ fn dialogs_and_groups_take_focus_and_run_their_default_action_on_enter() {
             Case::Row,
             &["first", "folder"],
             "field first",
-            &["Save", "nothing"],
+            // Unmarked, the row is part of the form: a sub-form is marked.
+            &["Save", "Save"],
         ),
         (
             "scoped-row",
@@ -285,6 +302,13 @@ fn dialogs_and_groups_take_focus_and_run_their_default_action_on_enter() {
             &["first", "folder"],
             "field first",
             &["Save", "New folder"],
+        ),
+        (
+            "wizard",
+            Case::Wizard,
+            &["first"],
+            "field first",
+            &["Check connection"],
         ),
         (
             "scoped-row-disabled",

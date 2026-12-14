@@ -387,7 +387,8 @@ fn DestinationForm(
     oncancel: EventHandler<()>,
 ) -> Element {
     let available = Availability::enabled_when(!busy);
-    rsx! {
+    // Its own group: Enter in the field saves the destinations (keyboard.js).
+    rsx! { Stack { "data-a206-default-scope": "true",
         h3 { "Edit permitted destinations" }
         code { "{name}" }
         Field { label: rsx! { "New permitted destinations" },
@@ -399,7 +400,7 @@ fn DestinationForm(
             "Save destinations"
         }
         Button { variant: ButtonVariant::Ghost, availability: available, onclick: move |_| oncancel.call(()), "Cancel destinations" }
-    }
+    } }
 }
 
 #[component]

@@ -18,9 +18,9 @@
 //
 // A field that handles Enter itself prevents the event's default or sits inside
 // an element marked `data-a206-enter="own"`; a field in a `<form>` is left to
-// the form's own submission. A field grouped with other buttons than the
-// default action (a sub-form) runs nothing unless its group is marked as a
-// scope of its own.
+// the form's own submission. A sub-form inside a dialog or group (a row with
+// its own Add button) is marked `data-a206-default-scope` so Enter there runs
+// its own action, never the surrounding form's.
 (() => {
   if (window.__a206KeyboardDefaults) return;
   window.__a206KeyboardDefaults = true;
@@ -134,38 +134,7 @@
     subtree: true, childList: true, attributes: true, attributeFilter: ["open"], attributeOldValue: true,
   });
 
-  // Buttons beside a field that are not actions on what it holds: ones that
-  // open a chooser or menu, icon-only ones (dismiss, clear) and a dialog's close.
-  const auxiliary = button => button.hasAttribute("aria-haspopup")
-    || button.matches(".fc-dialog__close")
-    || (button.hasAttribute("aria-label") && !button.textContent.trim());
-
-  // The scope's default action, if `field` belongs to it. A field inside a
-  // smaller group with buttons of its own (a row with its Add button, a
-  // sub-form) belongs to that group: unless the group contains the scope's
-  // action, Enter there runs nothing rather than the wrong form's action.
-  // Mark such a group `data-a206-default-scope` to give it its own.
-  // Whether `button` belongs with other one-line fields than `field`: the
-  // nearest element around it that holds such fields leaves `field` out (it
-  // is another field's row).
   const isText = node => node instanceof HTMLInputElement && TEXT_TYPES.has(node.type);
-  function elsewhere(button, field) {
-    for (let node = button.parentElement; node; node = node.parentElement) {
-      if ([...node.querySelectorAll("input")].some(isText)) return !node.contains(field);
-    }
-    return false;
-  }
-
-  function actionFor(field, scope) {
-    const button = defaultAction(scope);
-    if (!button) return null;
-    for (let node = field.parentElement; node && node !== scope; node = node.parentElement) {
-      const buttons = [...node.querySelectorAll("button")]
-        .filter(b => b.closest(SCOPE) === scope && visible(b) && !auxiliary(b) && !elsewhere(b, field));
-      if (buttons.length) return buttons.includes(button) ? button : null;
-    }
-    return button;
-  }
 
   document.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
@@ -178,7 +147,7 @@
     if (field.getAttribute("aria-expanded") === "true" || field.getAttribute("aria-activedescendant")) return;
     const scope = field.closest(SCOPE);
     if (!scope || (scope instanceof HTMLDialogElement && !scope.open)) return;
-    const button = actionFor(field, scope);
+    const button = defaultAction(scope);
     if (!button) return;
     event.preventDefault();
     if (usable(button)) button.click();

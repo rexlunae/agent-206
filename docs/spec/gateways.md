@@ -53,9 +53,10 @@ can send each other events and tickets (decisions D-06, D-07).
   action: the action marked as default, otherwise its only primary action.
   Enter MUST do nothing when that action is disabled or busy, when there is no
   single default, while text is being composed, or when the field handles
-  Enter itself (an open suggestion list picks its suggestion). A field in a
-  group with an action of its own (a row with its Add button, a sub-form) MUST
-  run that group's action, or nothing, never the surrounding form's. Enter in a
+  Enter itself (an open suggestion list picks its suggestion). A group with an
+  action of its own inside a dialog or form (a row with its Add button, a
+  sub-form) MUST be declared as such, so Enter in its fields runs its action,
+  never the surrounding form's. Enter in a
   multi-line field MUST add a line, except where that field documents
   otherwise (the chat composer sends).
 - **GW-015** Escape in a dialog MUST cancel it as its Cancel or close button
