@@ -176,7 +176,11 @@ impl Fence {
             if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir()) {
                 continue;
             }
-            if std::fs::canonicalize(&path).is_ok_and(|resolved| self.guards(&resolved)) {
+            // A link whose target is protected, or not UTF-8, could not be
+            // opened from here, so it is not offered either.
+            if std::fs::canonicalize(&path)
+                .is_ok_and(|resolved| self.guards(&resolved) || resolved.to_str().is_none())
+            {
                 continue;
             }
             if entries.len() == MOST_ENTRIES {
@@ -443,6 +447,7 @@ mod tests {
         let layout = layout();
         let odd = layout.home.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
         std::fs::create_dir(&odd).unwrap();
+        std::os::unix::fs::symlink(&odd, layout.home.join("odd-link")).unwrap();
         let listing = layout.fence.list(None).unwrap();
         assert_eq!(names(&listing), [".config", "Beta", "code"]);
         assert!(matches!(

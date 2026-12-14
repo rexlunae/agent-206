@@ -300,7 +300,9 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
         picked.set(Some(folder));
     };
     let folder = move || picked().unwrap_or_else(|| PathBuf::from(root()));
-    let ready = !name().trim().is_empty() && !root().trim().is_empty();
+    // Paths travel as text, so a folder whose path is not UTF-8 is not sent.
+    let sendable = folder().to_str().is_some();
+    let ready = !name().trim().is_empty() && !root().trim().is_empty() && sendable;
     let native = crate::folder_picker::native_available();
     rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
         description: "The coordinator conversation starts in the project folder.",
@@ -327,6 +329,9 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
                     },
                     Icon { name: IconName::Folder, size: IconSize::Sm } "Choose…" }
             }
+        }
+        if !sendable {
+            Text { tone: TextTone::Danger, "This folder's path is not UTF-8, so it cannot be used for a project. Choose or rename another folder." }
         }
         if browsing() {
             crate::folder_picker::GatewayFolders { start: picked.peek().clone().unwrap_or_else(|| PathBuf::from(root.peek().as_str())),
