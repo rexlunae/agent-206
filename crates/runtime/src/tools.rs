@@ -16,8 +16,8 @@
 //! `extension_list` (`crate::extension_list_tool`); the gateway adds the
 //! schedule, plan and `send_message` (`crate::message_tool`) tools.
 use a206_core::{
-    Capability, ErrorKind, ErrorReport, Id, Thread, ToolList, ToolOffer, ToolPermission,
-    UnavailableTools,
+    ApprovalMode, Capability, ErrorKind, ErrorReport, Id, Thread, ToolList, ToolOffer,
+    ToolPermission, UnavailableTools,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value};
@@ -116,9 +116,13 @@ pub struct ToolRequest {
     pub call: String,
     pub name: String,
     pub arguments: Map<String, Value>,
-    /// The user approved this exact call. Hosts with their own approval
-    /// requirement (MCP `ask` tools) may rely on it; it is never set for a
-    /// call the user did not approve.
+    /// The user approved this exact call, or chose to let it run without
+    /// asking: their Allow for the tool, or the conversation's approval mode
+    /// (AUTH-036). Hosts with their own approval requirement (commands, MCP
+    /// `ask` tools) may rely on it; it is never set for a call that runs
+    /// only by the tool's own default. A host whose own policy is Ask is
+    /// never run without the user's answer, so for its tools this still
+    /// means approval of the exact call.
     pub approved: bool,
 }
 
@@ -311,15 +315,59 @@ pub(crate) fn task_scope(t: &Thread, tool: &str) -> Option<ToolPermission> {
 /// What `t` gives `spec` when the user has not set it there: the task
 /// scope's Deny for a tool its delegator did not name, otherwise the tool's
 /// own default ([`unset_permission`]) for `thread`.
-fn unset_in(spec: &ToolSpec, t: &Thread, thread: &Thread, ancestors: &[&Thread]) -> ToolPermission {
-    task_scope(t, &spec.name).unwrap_or_else(|| unset_permission(spec, thread, ancestors))
+/// Under `t`'s approval mode (D-21, AUTH-035), which may lift a default Ask
+/// for some tools, never a host's own Ask nor a task scope's Deny.
+fn unset_in(
+    spec: &ToolSpec,
+    t: &Thread,
+    thread: &Thread,
+    ancestors: &[&Thread],
+    granted: &BTreeSet<Capability>,
+) -> ToolPermission {
+    task_scope(t, &spec.name).unwrap_or_else(|| {
+        let default = unset_permission(spec, thread, ancestors);
+        under_mode(spec, t.approval_mode, default, granted)
+    })
+}
+
+/// `default` for `spec` under `mode`, given the conversation's `granted`
+/// capabilities. A tool that itself waits for the user (a question) keeps
+/// its default: asking before asking adds nothing. The host's own policy
+/// still caps the result.
+fn under_mode(
+    spec: &ToolSpec,
+    mode: ApprovalMode,
+    default: ToolPermission,
+    granted: &BTreeSet<Capability>,
+) -> ToolPermission {
+    if spec.waits_for_user {
+        return default;
+    }
+    mode.unset(default, &spec.capabilities, spec.side_effects, granted)
+        .min(spec.permission)
+}
+
+/// Whether a call that runs without asking under `permission` runs because
+/// of a choice the user made (their Allow for the tool, or the
+/// conversation's approval mode), not the tool's own default. Hosts that
+/// require approval of the exact call ([`ToolRequest::approved`]) take
+/// that choice as approval (AUTH-036).
+pub(crate) fn allowed_by_user(
+    permission: ToolPermission,
+    spec: &ToolSpec,
+    thread: &Thread,
+    ancestors: &[&Thread],
+) -> bool {
+    permission == ToolPermission::Allow
+        && unset_permission(spec, thread, ancestors) == ToolPermission::Ask
 }
 
 /// The permission the gateway enforces for `spec` in `thread`: the most
 /// restrictive of the user's setting, every ancestor's setting, the host's
 /// policy, and deny if any capability is missing from the grant of the
 /// thread or of any ancestor. A tool the user has not set gets its own
-/// default ([`unset_permission`]): tools that only read run, the others ask,
+/// default ([`unset_permission`]), as the conversation's approval mode
+/// ([`ApprovalMode`], D-21) adjusts it: tools that only read run, the others ask,
 /// except in a helper (or under one) whose delegator named its tools: there
 /// an unset tool it did not name is denied. Capabilities still have to be
 /// granted, so an unset tool never reaches beyond the conversation's grants.
@@ -332,7 +380,7 @@ pub(crate) fn decide(
     let missing: BTreeSet<_> = spec.capabilities.difference(&granted).copied().collect();
     let setting = |t: &Thread| {
         t.tool_setting(&spec.name, &spec.capabilities)
-            .unwrap_or_else(|| unset_in(spec, t, thread, ancestors))
+            .unwrap_or_else(|| unset_in(spec, t, thread, ancestors, &granted))
     };
     let mut effective = spec.permission.min(setting(thread));
     for ancestor in ancestors {
@@ -359,7 +407,13 @@ pub(crate) fn offers(catalog: &Catalog, thread: &Thread, ancestors: &[&Thread]) 
                     host_permission: routed.spec.permission,
                     permission: thread.tool_setting(&routed.spec.name, &routed.spec.capabilities),
                     // What a reset leaves, task scope included.
-                    default: Some(unset_in(&routed.spec, thread, thread, ancestors)),
+                    default: Some(unset_in(
+                        &routed.spec,
+                        thread,
+                        thread,
+                        ancestors,
+                        &scope_capabilities(thread, ancestors),
+                    )),
                     effective,
                     missing,
                 }
@@ -526,6 +580,106 @@ mod tests {
         thread.grant.capabilities.insert(Capability::Network);
         let network = spec(&name, Allow, &[Capability::Network]);
         assert_eq!(decide(&network, &thread, &[]).0, Deny);
+    }
+    #[test]
+    fn approval_modes_lift_only_defaults_and_never_widen_a_grant() {
+        use Capability::*;
+        use ToolPermission::*;
+        let name = Id::new_v4().simple().to_string();
+        let mut thread = Thread::new(String::new(), Mode::Code);
+        thread.grant.capabilities.extend([
+            ReadWorkspace,
+            WriteWorkspace,
+            Execute,
+            GitRead,
+            GitWrite,
+        ]);
+        let read = spec(&name, Allow, &[ReadWorkspace]);
+        let edit = spec(&name, Allow, &[ReadWorkspace, WriteWorkspace]);
+        let command = spec(&name, Allow, &[Execute]);
+        let git = spec(&name, Allow, &[GitWrite]);
+        let mut acting = spec(&name, Allow, &[]);
+        acting.side_effects = true;
+        let mut question = spec(&name, Allow, &[]);
+        question.waits_for_user = true;
+        let pushing = spec(&name, Ask, &[GitWrite]);
+        let at = |thread: &Thread, spec: &ToolSpec| decide(spec, thread, &[]).0;
+        let table = [
+            (
+                ApprovalMode::AskAlways,
+                [Ask, Ask, Ask, Ask, Ask, Allow, Ask],
+            ),
+            (
+                ApprovalMode::AskChanges,
+                [Allow, Ask, Ask, Ask, Ask, Allow, Ask],
+            ),
+            (
+                ApprovalMode::AutoEdits,
+                [Allow, Allow, Ask, Ask, Ask, Allow, Ask],
+            ),
+            (
+                ApprovalMode::AutoCommands,
+                [Allow, Allow, Allow, Ask, Ask, Allow, Ask],
+            ),
+            (
+                ApprovalMode::DontAsk,
+                [Allow, Allow, Allow, Allow, Allow, Allow, Ask],
+            ),
+        ];
+        for (mode, expected) in table {
+            thread.approval_mode = mode;
+            assert_eq!(
+                [&read, &edit, &command, &git, &acting, &question, &pushing]
+                    .map(|s| at(&thread, s)),
+                expected,
+                "{mode:?}"
+            );
+        }
+        // A command whose sandbox would share the host network still asks
+        // under AutoCommands, not under DontAsk.
+        let mut networked = Thread::new(String::new(), Mode::Code);
+        networked.grant.capabilities = [Execute].into();
+        networked.approval_mode = ApprovalMode::AutoCommands;
+        assert_eq!(at(&networked, &command), Allow);
+        let granted: BTreeSet<_> = [Execute, Network].into();
+        assert_eq!(
+            ApprovalMode::AutoCommands.unset(Ask, &[Execute].into(), false, &granted),
+            Ask
+        );
+        assert_eq!(
+            ApprovalMode::DontAsk.unset(Ask, &[Execute].into(), false, &granted),
+            Allow
+        );
+        // Credential tools keep asking even under DontAsk.
+        assert_eq!(
+            ApprovalMode::DontAsk.unset(Ask, &[UseSecret].into(), false, &granted),
+            Ask
+        );
+        // The user's own setting wins over every mode, both ways.
+        thread.grant.capabilities = [ReadWorkspace, Execute].into();
+        thread.approval_mode = ApprovalMode::DontAsk;
+        thread.tool_permissions.insert(name.clone(), Ask);
+        assert_eq!(at(&thread, &command), Ask);
+        thread.tool_permissions.insert(name.clone(), Deny);
+        assert_eq!(at(&thread, &command), Deny);
+        thread.approval_mode = ApprovalMode::AskAlways;
+        thread.tool_permissions.insert(name.clone(), Allow);
+        assert_eq!(at(&thread, &command), Allow);
+        thread.tool_permissions.clear();
+        // No mode reaches a capability outside the grant.
+        thread.approval_mode = ApprovalMode::DontAsk;
+        assert_eq!(at(&thread, &edit), Deny);
+        // A helper asks as its parent does: a looser mode of its own does
+        // not lift what the parent's mode asks for.
+        let mut parent = thread.clone();
+        parent.approval_mode = ApprovalMode::AskChanges;
+        assert_eq!(decide(&command, &thread, &[&parent]).0, Ask);
+        parent.approval_mode = ApprovalMode::DontAsk;
+        assert_eq!(decide(&command, &thread, &[&parent]).0, Allow);
+        // Only a run the user's choice lifted counts as approved.
+        assert!(allowed_by_user(Allow, &command, &thread, &[]));
+        assert!(!allowed_by_user(Allow, &read, &thread, &[]));
+        assert!(!allowed_by_user(Ask, &command, &thread, &[]));
     }
     #[test]
     fn a_helper_gets_only_the_tools_its_delegator_named() {

@@ -2,9 +2,10 @@
 //! runs a shell command inside the OS sandbox (`a206_sandbox`: bubblewrap and
 //! Landlock on Linux, Seatbelt on macOS).
 //!
-//! The tool declares only [`Capability::Execute`], and its host policy is
-//! `Ask`, so every call waits for the user's approval of that exact command
-//! and runs only in a conversation granted Execute. Inside the sandbox the
+//! The tool declares only [`Capability::Execute`], so a call asks for the
+//! user's approval of that exact command unless the user chose to let
+//! commands run without asking (their Allow for the tool, or an approval
+//! mode, D-21), and runs only in a conversation granted Execute. Inside the sandbox the
 //! command holds nothing beyond the conversation's scope: the project is
 //! readable with `ReadWorkspace` and writable with `WriteWorkspace`, the host
 //! network is shared only with `Network`, and gateway state and the
@@ -452,7 +453,7 @@ impl ExecHost {
                  directory, or a private empty one without project access. It can read the \
                  project only with read access, change it only with write access and use the \
                  network only with network access. Nothing else on the computer is visible, \
-                 and the environment is empty. Every call needs the user's approval. With \
+                 and the environment is empty. Each call may wait for the user's approval. With \
                  `background` it returns a session id at once and the command keeps running: \
                  follow it with `{PROCESS}` and give it input with `{PROCESS_WRITE}`. Add \
                  `terminal` for a program that needs a terminal: it then runs on a pseudo-terminal \
@@ -506,7 +507,10 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
-            permission: ToolPermission::Ask,
+            // Execute changes things, so an unset tool asks; the user's
+            // Allow or approval mode may lift that (D-21), and the call
+            // then counts as approved (AUTH-036).
+            permission: ToolPermission::Allow,
             whole_output: false,
             side_effects: false,
             waits_for_user: false,
@@ -562,7 +566,7 @@ impl ExecHost {
                  `terminal` takes `keys` too, sent after the text: Enter, Tab, Escape, Space, \
                  Backspace, Delete, Insert, Up, Down, Left, Right, Home, End, PageUp, PageDown, \
                  F1 to F12 and Ctrl-A to Ctrl-Z (Ctrl-C interrupts, Ctrl-D ends input); its \
-                 input cannot be closed. Every call needs the user's approval, like a command. \
+                 input cannot be closed. Each call may wait for the user's approval, like a command. \
                  If the command does not take the input within a few seconds the call fails \
                  and the rest of the input is withdrawn."
                     .into(),
@@ -583,7 +587,10 @@ impl ExecHost {
                 "additionalProperties": false
             }),
             capabilities: [Capability::Execute].into(),
-            permission: ToolPermission::Ask,
+            // Execute changes things, so an unset tool asks; the user's
+            // Allow or approval mode may lift that (D-21), and the call
+            // then counts as approved (AUTH-036).
+            permission: ToolPermission::Allow,
             whole_output: false,
             side_effects: false,
             waits_for_user: false,
@@ -1379,13 +1386,12 @@ mod tests {
             let [exec, process, write] = listing.tools.as_slice() else {
                 panic!("{listing:?}")
             };
+            // The host leaves asking to the gateway's defaults (Execute
+            // asks unless the user lifts it, D-21) and still refuses an
+            // unapproved command below.
             assert_eq!(
                 [exec.permission, process.permission, write.permission],
-                [
-                    ToolPermission::Ask,
-                    ToolPermission::Allow,
-                    ToolPermission::Ask
-                ]
+                [ToolPermission::Allow; 3]
             );
             for spec in [exec, process, write] {
                 assert_eq!(spec.capabilities, [Capability::Execute].into());

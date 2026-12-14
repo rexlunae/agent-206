@@ -540,6 +540,80 @@ async fn ask_runs_a_call_only_after_the_user_approves_that_exact_call() {
 }
 
 #[tokio::test]
+async fn an_approval_mode_runs_unset_tools_without_asking_and_frees_waiting_calls() {
+    let api = ProviderApi::OpenAi;
+    let (acting, pushing) = (nonce(), nonce());
+    let mut lifted = tool(&acting, ToolPermission::Allow, &[]);
+    lifted.side_effects = true;
+    let mut rig = rig(
+        api,
+        vec![lifted, tool(&pushing, ToolPermission::Ask, &[])],
+        None,
+    )
+    .await;
+    let thread = rig.thread;
+    let mode = move |mode| Command::SetApprovalMode { thread, mode };
+    // Under the default mode a call that changes something asks; choosing
+    // "Don't ask" while it waits runs it at once, counted as approved.
+    let task = rig.send();
+    let first = rig.next_request().await;
+    let call = Call::new(&acting, json!({}));
+    first
+        .respond(calls_response(api, std::slice::from_ref(&call), ""))
+        .await;
+    let approval = rig.pending_approval().await;
+    assert!(rig.executed().is_empty());
+    assert_eq!(rig.run(mode(ApprovalMode::DontAsk)).await, Reply::Ok);
+    let second = rig.next_request().await;
+    let executed = rig.executed();
+    assert_eq!(executed.len(), 1);
+    assert!(executed[0].approved);
+    assert!(rig.thread().approvals.is_empty());
+    assert!(rig.events().await.contains(&EventKind::ApprovalResolved {
+        thread: rig.thread,
+        approval: approval.id,
+        outcome: ApprovalOutcome::NoLongerAsked,
+    }));
+    assert_eq!(rig.thread().approval_mode, ApprovalMode::DontAsk);
+    // Now it runs without asking; a host's own Ask still asks.
+    let call = Call::new(&acting, json!({}));
+    let pushed = Call::new(&pushing, json!({}));
+    second
+        .respond(calls_response(api, std::slice::from_ref(&call), ""))
+        .await;
+    let third = rig.next_request().await;
+    assert_eq!(rig.executed().len(), 1);
+    assert!(rig.thread().approvals.is_empty());
+    third
+        .respond(calls_response(api, std::slice::from_ref(&pushed), ""))
+        .await;
+    let approval = rig.pending_approval().await;
+    assert_eq!(approval.tool, pushing);
+    assert_eq!(
+        rig.resolve(&approval, &approval.digest, ApprovalDecision::Deny)
+            .await,
+        Reply::Ok
+    );
+    let fourth = rig.next_request().await;
+    fourth.respond(text_response(api, &nonce())).await;
+    assert_eq!(finished(task).await.state, RunState::Complete);
+    // The user's own Ask for the tool wins over the mode.
+    rig.permit(&acting, ToolPermission::Ask).await;
+    let task = rig.send();
+    let first = rig.next_request().await;
+    first
+        .respond(calls_response(api, &[Call::new(&acting, json!({}))], ""))
+        .await;
+    let approval = rig.pending_approval().await;
+    rig.resolve(&approval, &approval.digest, ApprovalDecision::Deny)
+        .await;
+    let second = rig.next_request().await;
+    second.respond(text_response(api, &nonce())).await;
+    assert_eq!(finished(task).await.state, RunState::Complete);
+    assert!(rig.executed().is_empty());
+}
+
+#[tokio::test]
 async fn approvals_are_single_use_and_never_reach_the_model() {
     let api = ProviderApi::Anthropic;
     let name = nonce();

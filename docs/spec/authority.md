@@ -28,7 +28,7 @@ wildcards; empty means none.
   against the current API catalog. A catalog change MUST NOT add a model to
   either set.
 - **AUTH-004** Agents MUST NOT have any tool that changes a grant, a staffing
-  record, a tool permission, an agent definition's authority fields, a
+  record, a tool permission, an approval mode, an agent definition's authority fields, a
   trigger's target or source, a watcher, a pairing between gateways, or the
   vault (INV-003).
 
@@ -46,6 +46,36 @@ wildcards; empty means none.
 - **AUTH-032** Withdrawing authority (a permission, a grant, a staffing record,
   an extension, an MCP server) MUST stop calls in flight that it no longer
   allows and expire pending approvals for them, with `PermissionDenied`.
+
+## Approval modes
+
+- **AUTH-035** Each conversation MUST have an approval mode, chosen by the
+  user from the conversation's own window (and the CLI), that changes only
+  what tools the user has not set get (AUTH-030): *Ask every time* (every
+  call asks, reading ones too), *Ask before changes* (the default: AUTH-030
+  as written), *Auto-approve edits* (tools declaring only reading and editing
+  the conversation's files also run), *Auto-approve edits and commands* (also
+  tools declaring only those, running commands and reading git history,
+  unless the conversation is granted the network, which commands' sandboxes
+  would then share), and *Don't ask* (every unset tool runs, except tools
+  that use or manage vault credentials). A tool that waits for the user
+  keeps its default under every mode (D-21).
+- **AUTH-036** No mode MAY widen authority: the user's own Allow, Ask or Deny
+  for a tool, a host's own policy, a helper's task scope and the grant
+  (AUTH-002) still apply, so outward actions whose hosts ask (pushing,
+  merging, posting, sending messages) ask under every mode, and commands
+  still run under isolation (AUTH-070). A call that runs without asking
+  because of the user's choice (their Allow, or the mode) counts as
+  approved for hosts that require approval; one that runs only by its own
+  default does not.
+- **AUTH-037** Changing the mode MUST re-decide pending approvals: a request
+  the new mode no longer asks for runs at once and resolves as no longer
+  asked; one it denies is withdrawn (AUTH-032).
+- **AUTH-038** A conversation's mode MUST NOT lower what its ancestors' modes
+  ask for: each ancestor's level is decided under its own mode and the
+  strictest applies, and a helper starts with its parent's mode. Only a
+  trusted client sets a mode; agents MUST have no tool that changes one
+  (AUTH-004).
 
 ## Approvals
 
