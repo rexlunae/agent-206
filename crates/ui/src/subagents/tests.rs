@@ -192,3 +192,83 @@ fn a_grant_lost_further_up_shows_in_a_nested_helpers_line() {
         "{html}"
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Routable)]
+enum CardFixture {
+    #[route("/")]
+    CardPage {},
+}
+
+#[component]
+fn CardPage() -> Element {
+    let (snapshot, call) = use_context::<(Snapshot, a206_core::ToolCall)>();
+    let state = crate::route::tests::loaded_state(snapshot);
+    use_context_provider(|| state);
+    rsx! { crate::tools::ToolTrace { call } }
+}
+
+fn render_card(threads: Vec<Thread>, call: a206_core::ToolCall) -> String {
+    fn app() -> Element {
+        rsx! { Router::<CardFixture> {} }
+    }
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.threads = threads;
+    let mut dom = VirtualDom::new(app);
+    dom.provide_root_context((snapshot, call));
+    dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// A finished `helper_spawn` call naming `helper`.
+fn spawned(helper: Uuid) -> a206_core::ToolCall {
+    serde_json::from_value(serde_json::json!({
+        "id": "call",
+        "tool": "helper_spawn",
+        "arguments": "{}",
+        "digest": "",
+        "state": "succeeded",
+        "output": serde_json::json!({"thread": helper, "state": "running"}).to_string(),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_helper_shows_a_card_where_its_parent_started_it() {
+    let parent = thread(None, RunState::Running);
+    let mut helper = thread(Some(parent.id), RunState::Running);
+    helper.report = Some(Box::new(a206_core::HelperReport {
+        status: "Reading the failing test".into(),
+        detail: Some("It times out on CI only".into()),
+        progress: Some(30),
+        at: 0,
+        number: 1,
+    }));
+    let html = render_card(vec![parent, helper.clone()], spawned(helper.id));
+    for shown in [
+        helper.title.as_str(),
+        "Reading the failing test (30%)",
+        "It times out on CI only",
+        "Messages and steering",
+        "Steer this helper",
+        "Pause",
+        "Stop",
+        "Open conversation",
+    ] {
+        assert!(html.contains(shown), "{shown} missing: {html}");
+    }
+    assert!(html.contains(&format!("/conversations/{}", helper.id)));
+    assert!(!html.contains(">Resume<"));
+
+    // Paused, it offers Resume instead; finished, it offers to continue.
+    helper.paused = true;
+    let html = render_card(vec![helper.clone()], spawned(helper.id));
+    assert!(html.contains("Resume") && html.contains("Paused"), "{html}");
+    helper.paused = false;
+    helper.state = RunState::Complete;
+    let html = render_card(vec![helper.clone()], spawned(helper.id));
+    assert!(html.contains("Send this helper more") && !html.contains(">Stop<"));
+    // A helper that is gone says so.
+    let html = render_card(vec![], spawned(helper.id));
+    assert!(html.contains("This helper no longer exists"));
+}

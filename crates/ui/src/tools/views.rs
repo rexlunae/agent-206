@@ -19,6 +19,17 @@ pub(crate) const EDIT_FILE: &str = "ext__agent206_workspace__edit_text_file";
 pub(crate) const WRITE_FILE: &str = "ext__agent206_workspace__write_text_file";
 pub(crate) const APPLY_PATCH: &str = "ext__agent206_workspace__apply_patch";
 
+/// The tool that starts a helper.
+pub(crate) const HELPER_SPAWN: &str = "helper_spawn";
+
+/// The helper a `helper_spawn` result names.
+fn helper_started(output: &str) -> Option<uuid::Uuid> {
+    serde_json::from_str::<Value>(output).ok()?["thread"]
+        .as_str()?
+        .parse()
+        .ok()
+}
+
 /// The view for `call`, if its tool has one.
 #[component]
 pub(crate) fn ToolView(call: ToolCall) -> Element {
@@ -26,6 +37,13 @@ pub(crate) fn ToolView(call: ToolCall) -> Element {
         WEB_SEARCH if call.state == ToolCallState::Succeeded => {
             match call.output.as_deref().and_then(search_results) {
                 Some(found) => rsx! { SearchSources { call: call.id.clone(), found } },
+                None => rsx! {},
+            }
+        }
+        // A helper shows where its parent started it (GW-027).
+        HELPER_SPAWN if call.state == ToolCallState::Succeeded => {
+            match call.output.as_deref().and_then(helper_started) {
+                Some(thread) => rsx! { crate::subagents::HelperCard { thread } },
                 None => rsx! {},
             }
         }
