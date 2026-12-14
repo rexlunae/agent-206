@@ -104,6 +104,14 @@ mod imp {
         try_consume_context::<dioxus::desktop::DesktopContext>().is_some()
     }
 
+    /// Whether major dialogs open as native secondary windows. A sealed
+    /// environment's window keeps them inside itself instead, where its
+    /// input reaches the inactivity listener and its lock closes them
+    /// (ENV-021, ENV-033).
+    pub(crate) fn secondary() -> bool {
+        active() && !crate::environment_window()
+    }
+
     /// Broadcast the main window's latest gateway state to open secondary windows.
     pub(crate) fn sync_main(sync: MainSync) {
         bridge().sync_tx.send_replace(sync);
@@ -726,6 +734,9 @@ mod imp {
     pub(crate) fn active() -> bool {
         false
     }
+    pub(crate) fn secondary() -> bool {
+        false
+    }
     pub(crate) fn sync_main(_sync: MainSync) {}
     pub(crate) fn open_settings(_section: SettingsSection) {}
     pub(crate) fn open_appearance() {}
@@ -746,5 +757,6 @@ pub(crate) use imp::take_events_rx;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use imp::request_use_gateway;
 pub(crate) use imp::{
-    active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat, sync_main,
+    active, close, open_appearance, open_mode_prompts, open_settings, request_start_chat,
+    secondary, sync_main,
 };

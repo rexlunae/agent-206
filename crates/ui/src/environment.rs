@@ -264,15 +264,12 @@ pub(crate) fn EnvironmentChrome() -> Element {
     // Polling: the band's look and the lock (ENV-024).
     use_future(move || async move {
         loop {
+            // Fail closed: when the main broker cannot say the environment
+            // is unlocked (the main vault locked, the broker gone), the
+            // window starts afresh at its unlock form, which shows why.
             match self::look(window).await {
-                Ok(current) => {
-                    if !current.unlocked {
-                        reopen_locked();
-                    }
-                    error.set(None);
-                    look.set(Some(current));
-                }
-                Err(report) => error.set(Some(report)),
+                Ok(current) if current.unlocked => look.set(Some(current)),
+                Ok(_) | Err(_) => reopen_locked(),
             }
             tokio::time::sleep(POLL).await;
         }
@@ -310,7 +307,7 @@ pub(crate) fn EnvironmentChrome() -> Element {
                 onstay: move |_| { spawn(async move { report_input(window).await; }); },
             }
         }
-        if let Some(report) = error() { ErrorNotice { report, title: "The vault broker did not answer".to_owned() } }
+        if let Some(report) = error() { ErrorNotice { report, title: "Could not lock".to_owned() } }
     }
 }
 

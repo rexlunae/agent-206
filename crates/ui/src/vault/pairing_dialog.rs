@@ -369,7 +369,9 @@ pub(crate) fn VaultPairingDialog() -> Element {
                 probing_pid.set(None);
                 kind.set(PromptKind::RemoteGateway(endpoint));
             }
-            super::Placement::NoProfile | super::Placement::Unreadable(_) => {
+            super::Placement::NoProfile
+            | super::Placement::Unreadable(_)
+            | super::Placement::Environment => {
                 checked_pid.set(Some(pid));
                 probing_pid.set(None);
             }

@@ -384,9 +384,9 @@ fn native_vault(placement: crate::vault::Placement, terminal: bool) -> Option<Va
     match placement {
         crate::vault::Placement::Remote(_) => Some(VaultSeen::Remote),
         // The vault card shows why it cannot read the setup.
-        crate::vault::Placement::Unreadable(_) | crate::vault::Placement::NoProfile => {
-            Some(VaultSeen::Unreadable)
-        }
+        crate::vault::Placement::Unreadable(_)
+        | crate::vault::Placement::NoProfile
+        | crate::vault::Placement::Environment => Some(VaultSeen::Unreadable),
         crate::vault::Placement::Local(_) if terminal => Some(VaultSeen::Unavailable),
         crate::vault::Placement::Local(_) => None,
     }

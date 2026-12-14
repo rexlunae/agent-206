@@ -69,9 +69,15 @@ pub(crate) enum Placement {
     Unreadable(ErrorReport),
     /// The client was started without a profile.
     NoProfile,
+    /// A sealed environment's window: its credentials are in its own vault.
+    Environment,
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn placement() -> Placement {
+    // Never the main vault's controls inside an environment (ENV-012).
+    if crate::environment_window() {
+        return Placement::Environment;
+    }
     let Some((root, remote)) = crate::PROFILE.lock().ok().and_then(|p| p.clone()) else {
         return Placement::NoProfile;
     };
@@ -229,6 +235,11 @@ fn VaultPlacement(
         },
         Placement::NoProfile => rsx! {
             Alert { title: rsx! { "Vault controls unavailable" }, "This client was started without a profile." }
+        },
+        Placement::Environment => rsx! {
+            Alert { title: rsx! { "This environment keeps its own credentials" },
+                "This window cannot add them yet. In a terminal, run `agent206 vault --environment NAME add CREDENTIAL` with the environment's name; it asks for a step-up on your main vault."
+            }
         },
     }
 }

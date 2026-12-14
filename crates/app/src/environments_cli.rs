@@ -204,6 +204,12 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                 );
             }
             EnvironmentsAction::Open { name } => {
+                // The window is a desktop process: a headless build's would
+                // exit at once, so refuse here rather than claim it opened.
+                anyhow::ensure!(
+                    cfg!(feature = "desktop"),
+                    "environment windows need the desktop app; build with --features desktop"
+                );
                 let found = find(&mut client, &name).await?;
                 open_window(root, found.record.id)?;
                 println!(

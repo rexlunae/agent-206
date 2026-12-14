@@ -104,6 +104,17 @@ static TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 pub fn configure_terminal() {
     TERMINAL.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+/// Whether this process is a sealed environment's window (ENV-030).
+pub(crate) fn environment_window() -> bool {
+    #[cfg(unix)]
+    {
+        environment::window().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 fn terminal_mode() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {

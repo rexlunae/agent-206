@@ -151,7 +151,7 @@ pub(crate) fn Shell() -> Element {
     });
     // Keep native desktop secondary windows synchronized with the latest
     // snapshot and gateway lifecycle report, and handle cross-window events.
-    let native_windows = use_hook(crate::desktop_windows::active);
+    let native_windows = use_hook(crate::desktop_windows::secondary);
     use_effect(move || {
         if native_windows {
             crate::desktop_windows::sync_main(crate::desktop_windows::MainSync {
