@@ -225,7 +225,8 @@ today's subagents, kept separate from tickets (decision D-05).
   `reasoning.supported_efforts` on an OpenAI-compatible API, and the effort
   capabilities on Anthropic's. OpenRouter's `reasoning` object with
   `supported_efforts: null` offers every level it maps, and one without the
-  list offers none. A listing that says only that a model reasons (a
+  list offers none. When that object says reasoning is `mandatory`, `none`
+  MUST NOT be offered, whatever the list says. A listing that says only that a model reasons (a
   `reasoning` entry in `supported_parameters` alone, or Gemini's `thinking`)
   MUST offer the levels that API documents for it: `low`, `medium` and `high`
   on an OpenAI-compatible API and on Gemini 2 models, `low` and `high` on

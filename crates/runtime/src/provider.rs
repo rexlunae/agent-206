@@ -1196,6 +1196,16 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
             _ => ["low", "medium", "high"].map(String::from).to_vec(),
         };
     }
+    // A model whose reasoning is mandatory can't be turned off, whatever
+    // its list says.
+    if object
+        && item
+            .pointer("/reasoning/mandatory")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        efforts.retain(|effort| effort != "none");
+    }
     if config.api == ProviderApi::Anthropic
         && let Some(advertised) = item
             .pointer("/capabilities/effort")
@@ -2417,6 +2427,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(any.reasoning_efforts, OPENROUTER_EFFORTS);
+        // Mandatory reasoning has no off switch, even from a null list.
+        let always = parse_model(
+            &openai,
+            &json!({"id": "a/f", "reasoning": {"mandatory": true, "supported_efforts": null}}),
+        )
+        .unwrap();
+        assert_eq!(always.reasoning_efforts, &OPENROUTER_EFFORTS[1..]);
+        let listed = parse_model(
+            &openai,
+            &json!({"id": "a/g", "reasoning": {"mandatory": true,
+                "supported_efforts": ["none", "low", "high"]}}),
+        )
+        .unwrap();
+        assert_eq!(listed.reasoning_efforts, ["low", "high"]);
         // Only `supported_parameters` names it: the common levels.
         let older = parse_model(
             &openai,
