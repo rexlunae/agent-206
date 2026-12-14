@@ -448,8 +448,9 @@ get confined to memory files, and saving only with the separate write grant.
 `sessions_spawn/send/list/history/kill`, plus pausing). They are listed only
 to conversations with subagent models; an agent's conversation also needs
 SpawnAgent, which every agent holds unless its own `capabilities` leave it out;
-without helper models its helpers use its own model (`Thread::helper_models`,
-computed, so the user's removal of it holds) (RUN-058). Starting,
+without helper models its helpers use its own model, set once per
+conversation (at its start, or at the first run that may start helpers), so a
+model the user removes stays removed (RUN-058). Starting,
 steering, pausing, resuming and cancelling ask by default.
 
 - `helper_spawn` requires a `title` saying what the helper is for, shown to

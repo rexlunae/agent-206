@@ -218,6 +218,37 @@ pub(super) fn narrow_agent_conversations(
     changed
 }
 
+/// Set agent conversation `thread`'s helper models from its agent, once,
+/// when it may start helpers now and they were never set: when its agent
+/// turned helpers on after it started, or it started before every agent
+/// could (RUN-058). An agent naming helper models leaves them to the user;
+/// one naming none lends its own model. Called as a run is admitted, after
+/// its grant is installed.
+pub(super) fn set_helper_models_once(thread: &mut Thread, agents: &std::path::Path) {
+    if thread.helper_models_set
+        || !thread
+            .grant
+            .capabilities
+            .contains(&a206_core::Capability::SpawnAgent)
+    {
+        return;
+    }
+    let Some(agent) = thread.agent.as_ref().filter(|a| !a.deleted) else {
+        return;
+    };
+    let Ok(definition) = crate::agents::find(agents, &agent.id) else {
+        return;
+    };
+    if definition.definition.helper_models.is_empty()
+        && thread.subagent_models.is_empty()
+        && let Some(model) = thread.model.clone()
+    {
+        thread.subagent_models.insert(model.clone());
+        thread.grant.models.insert(model);
+    }
+    thread.helper_models_set = true;
+}
+
 /// What an agent conversation holds for a run: its capabilities and its
 /// agent's tool settings.
 pub(super) type RunGrant = (
@@ -820,9 +851,7 @@ pub(super) fn agent_thread(
         .as_ref()
         .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
         .transpose()?;
-    // Without helper models its helpers use its own model, which the user
-    // already chose for it ([`Thread::helper_models`], RUN-058).
-    let helpers = definition
+    let mut helpers = definition
         .definition
         .helper_models
         .iter()
@@ -833,6 +862,15 @@ pub(super) fn agent_thread(
     thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
     thread.grant.models = helpers.clone();
     thread.grant.models.extend(model.clone());
+    // Every agent may start helpers (RUN-058); without helper models of its
+    // own they use its model, which the user already chose for it. Set
+    // once: a model the user removes later stays removed.
+    if definition.starts_helpers() {
+        if helpers.is_empty() {
+            helpers.extend(model.clone());
+        }
+        thread.helper_models_set = true;
+    }
     thread.subagent_models = helpers;
     thread.model = model;
     apply(&mut thread, &staffing, &definition);
@@ -852,6 +890,7 @@ pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.agent_tool_permissions = fresh.agent_tool_permissions;
     thread.tool_budget = fresh.tool_budget;
     thread.named_tools = fresh.named_tools;
+    thread.helper_models_set = fresh.helper_models_set;
 }
 
 /// Whether `draft`'s ceiling still covers every grant it is staffed with.
@@ -940,6 +979,63 @@ fn delete_blockers(
 mod tests {
     use super::*;
     use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
+
+    #[test]
+    fn helper_models_are_set_from_the_agent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = |helper_models: Vec<AgentModel>| a206_core::AgentDraft {
+            id: "c".into(),
+            name: "C".into(),
+            role: "c".into(),
+            personality: None,
+            function: a206_core::Function::Chat,
+            instructions: String::new(),
+            model: None,
+            helper_models,
+            capabilities: None,
+            everywhere: Default::default(),
+            tool_permissions: Default::default(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let saved = crate::agents::save(dir.path(), draft(vec![]), None).unwrap();
+        let own = ModelKey {
+            provider: Id::new_v4(),
+            model: "own".into(),
+        };
+        // Started while helpers were off: nothing set yet.
+        let mut thread = Thread::new("t".into(), a206_core::Mode::Chat);
+        thread.agent = Some(Box::new(ThreadAgent::from(&saved)));
+        thread.model = Some(own.clone());
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+        // Turned on, its next run sets its own model for its helpers.
+        thread
+            .grant
+            .capabilities
+            .insert(a206_core::Capability::SpawnAgent);
+        set_helper_models_once(&mut thread, dir.path());
+        assert_eq!(thread.subagent_models, [own.clone()].into());
+        assert!(thread.grant.models.contains(&own) && thread.helper_models_set);
+        // A model the user removes stays removed (no second default).
+        thread.subagent_models.clear();
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty());
+        // An agent naming helper models leaves them to the user.
+        let named = AgentModel {
+            model: "named".into(),
+            connection: None,
+        };
+        crate::agents::save(dir.path(), draft(vec![named]), Some(&saved.digest)).unwrap();
+        thread.helper_models_set = false;
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && thread.helper_models_set);
+    }
 
     #[test]
     fn agent_conversations_narrow_at_once_and_widen_only_when_they_run() {

@@ -1077,11 +1077,12 @@ pub struct Thread {
     /// delegates to, instead of taking its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_tools: Option<BTreeSet<String>>,
-    /// The user took this agent conversation's own model off its helper
-    /// models, so it is not their default (RUN-058). Kept until the user
-    /// permits that model for its helpers again.
+    /// This agent conversation's helper models were set from its agent
+    /// once (RUN-058): the ones it names, or its own model when it names
+    /// none. They are not set again, so a model the user removes later
+    /// stays removed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub withhold_own_model: bool,
+    pub helper_models_set: bool,
     /// The latest status this helper reported to the conversation that
     /// started it, with `helper_report` (RUN-059).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1180,20 +1181,6 @@ impl Thread {
             _ => agent,
         }
     }
-    /// The models its helpers may use: the ones permitted for them, or, for
-    /// an agent's conversation that names none and may start helpers, its
-    /// own model unless the user withheld it (RUN-058). Computed, not
-    /// stored, so it follows the agent's switch from the next run.
-    pub fn helper_models(&self) -> BTreeSet<ModelKey> {
-        if !self.subagent_models.is_empty()
-            || self.withhold_own_model
-            || self.agent.is_none()
-            || !self.grant.capabilities.contains(&Capability::SpawnAgent)
-        {
-            return self.subagent_models.clone();
-        }
-        self.model.iter().cloned().collect()
-    }
     /// Every tool either source sets, each at its strictest setting: what a
     /// helper may copy from this conversation without widening anything.
     pub fn strictest_tool_settings(&self) -> BTreeMap<String, ToolPermission> {
@@ -1261,7 +1248,7 @@ impl Thread {
             profile: None,
             team: None,
             named_tools: None,
-            withhold_own_model: false,
+            helper_models_set: false,
             report: None,
             agent: None,
             works_as: None,
@@ -2887,45 +2874,6 @@ pub enum VaultReply {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn an_agents_helpers_default_to_its_own_model_while_it_may_start_them() {
-        let own = ModelKey {
-            provider: Id::new_v4(),
-            model: "own".into(),
-        };
-        let mut thread = Thread::new("t".into(), Mode::Chat);
-        thread.model = Some(own.clone());
-        // A plain conversation has only the helper models it was given.
-        assert!(thread.helper_models().is_empty());
-        thread.agent = Some(Box::new(agents::ThreadAgent {
-            id: "a".into(),
-            name: "A".into(),
-            digest: String::new(),
-            role: String::new(),
-            personality: None,
-            instructions: String::new(),
-            skills: vec![],
-            deleted: false,
-        }));
-        // Without SpawnAgent, as when its agent turned helpers off.
-        assert!(thread.helper_models().is_empty());
-        // Turned back on, it holds SpawnAgent from its next run, and the
-        // default follows without anything stored (RUN-058).
-        thread.grant.capabilities.insert(Capability::SpawnAgent);
-        assert_eq!(thread.helper_models(), [own.clone()].into());
-        // The user took the own model off: it stays off.
-        thread.withhold_own_model = true;
-        assert!(thread.helper_models().is_empty());
-        // Models named for helpers replace the default.
-        thread.withhold_own_model = false;
-        let named = ModelKey {
-            provider: Id::new_v4(),
-            model: "named".into(),
-        };
-        thread.subagent_models.insert(named.clone());
-        assert_eq!(thread.helper_models(), [named].into());
-    }
-
     use super::*;
     #[test]
     fn compaction_request_is_omitted_when_unset_and_round_trips_when_set() {

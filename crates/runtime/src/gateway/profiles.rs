@@ -115,7 +115,7 @@ impl Gateway {
         validate_model(&store.state, &model)?;
         let parent_thread = store.thread(parent)?;
         check(
-            parent_thread.helper_models().contains(&model),
+            parent_thread.subagent_models.contains(&model),
             GatewayError::Denied("model is not one of this agent's helper models"),
         )?;
         // An agent whose own capabilities turn helpers off starts none
@@ -177,7 +177,7 @@ impl Gateway {
         let parent_thread = store.thread(parent)?;
         check(parent_thread.team.is_none(), agent_teams::TeamError::Nested)?;
         let (models, permissions) = (
-            parent_thread.helper_models(),
+            parent_thread.subagent_models.clone(),
             parent_thread.strictest_tool_settings(),
         );
         let mut thread = subagent(&store, parent, spawn, Some(&coordinator))?;
@@ -227,7 +227,7 @@ pub(super) fn subagent(
     validate_model(&store.state, &model)?;
     let parent_thread = store.thread(parent)?;
     check(
-        parent_thread.helper_models().contains(&model),
+        parent_thread.subagent_models.contains(&model),
         GatewayError::Denied("model is not permitted for this thread's subagents"),
     )?;
     let team = agent_teams::join(
@@ -239,7 +239,7 @@ pub(super) fn subagent(
             profile,
             mode,
             &model,
-            &parent_thread.helper_models(),
+            &parent_thread.subagent_models,
             &store.state.settings.providers,
             requested,
         )?,

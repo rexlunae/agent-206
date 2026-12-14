@@ -2696,6 +2696,12 @@ impl Gateway {
             // The previous run's cost is not this run's.
             thread.run_usage = None;
             let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
+            // An agent that may start helpers now and never had its helper
+            // models set gets them once, as a new conversation does
+            // (RUN-058): turned on since, or started before helpers.
+            if replaced_grant.is_some() {
+                staffing::set_helper_models_once(thread, &root.join(a206_core::agents::DIRECTORY));
+            }
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -3272,11 +3278,6 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
-                // The own model's place among the defaults follows the
-                // user's latest choice (RUN-058).
-                if thread.model.as_ref() == Some(&model) {
-                    thread.withhold_own_model = !allowed;
-                }
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -4287,7 +4288,7 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
             .find(|t| t.id == parent)
             .ok_or(GatewayError::NotFound("thread not found"))?;
         check(
-            parent.helper_models().contains(key),
+            parent.subagent_models.contains(key),
             GatewayError::Denied("parent revoked this subagent model"),
         )?;
     }

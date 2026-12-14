@@ -354,7 +354,7 @@ impl Delegator {
             Caller {
                 mode: thread.mode,
                 model: thread.model.clone(),
-                subagent_models: thread.helper_models(),
+                subagent_models: thread.subagent_models.clone(),
                 capabilities: thread.grant.capabilities.clone(),
                 ancestors,
                 team: thread.team.clone(),

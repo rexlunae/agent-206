@@ -2329,7 +2329,7 @@ async fn a_helper_works_as_its_agent_or_an_agent_of_its_routes() {
 }
 
 #[tokio::test]
-async fn an_agent_without_helper_models_lends_its_own_model_until_withheld() {
+async fn an_agent_without_helper_models_lends_its_own_model_until_removed() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();
     let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
@@ -2360,7 +2360,6 @@ async fn an_agent_without_helper_models_lends_its_own_model_until_withheld() {
     };
     let started = helper().await;
     assert!(matches!(started, Reply::Thread(_)), "{started:?}");
-    // Nothing was stored for it: the default is computed.
     let stored = |desk: &Desk| {
         desk.gateway
             .snapshot()
@@ -2370,10 +2369,10 @@ async fn an_agent_without_helper_models_lends_its_own_model_until_withheld() {
             .find(|t| t.id == conversation)
             .unwrap()
     };
-    assert!(stored(&desk).subagent_models.is_empty());
-
-    // The user takes the own model off: it stays off, stored on the
-    // conversation, until the user permits it again.
+    // Stored on the conversation, so clients show it as permitted.
+    let thread = stored(&desk);
+    assert_eq!(thread.subagent_models, [model.clone()].into());
+    assert!(thread.helper_models_set);
     let set = |allowed| {
         request(
             &desk.gateway,
@@ -2384,19 +2383,16 @@ async fn an_agent_without_helper_models_lends_its_own_model_until_withheld() {
             },
         )
     };
+    // The user removes it: helpers on it are refused.
     assert!(!matches!(set(false).await, Reply::Error(_)));
-    assert!(stored(&desk).withhold_own_model);
     let Reply::Error(withheld) = helper().await else {
-        panic!("a withheld model started a helper");
+        panic!("a removed model started a helper");
     };
     assert_eq!(withheld.kind, ErrorKind::PermissionDenied);
-    assert!(!matches!(set(true).await, Reply::Error(_)));
-    assert!(!stored(&desk).withhold_own_model);
-    assert!(matches!(helper().await, Reply::Thread(_)));
-    assert!(!matches!(set(false).await, Reply::Error(_)));
 
-    // With helpers turned off on the agent, none starts.
+    // Permitted again, then turned off on the agent: none starts.
     assert!(!matches!(set(true).await, Reply::Error(_)));
+    assert!(matches!(helper().await, Reply::Thread(_)));
     let Reply::Agent(found) = request(&desk.gateway, Command::Agent { id: agent.clone() }).await
     else {
         panic!("no agent");
