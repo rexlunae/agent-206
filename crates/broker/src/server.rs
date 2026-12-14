@@ -797,6 +797,7 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 root: environments::environment_root(&shared.root, id),
                 key,
                 lock_after: environments::lock_period(record.draft.lock_minutes),
+                generation: vault.generation(),
             })))
         }
         Request::LockEnvironment { id } => {

@@ -517,3 +517,54 @@ async fn an_ordinary_broker_refuses_an_environment_directory() {
     assert!(error.to_string().contains("sealed environment"), "{error}");
     assert!(!socket_path(dir.path()).exists());
 }
+
+/// Starts environments in process, but only once `gate` opens.
+struct Gated {
+    gate: std::sync::Arc<std::sync::Barrier>,
+}
+
+impl Launcher for Gated {
+    fn launch(&self, root: &Path) -> std::io::Result<Launched> {
+        self.gate.wait();
+        InProcessLauncher.launch(root)
+    }
+}
+
+/// ENV-024: a main vault lock that comes while an environment is still
+/// starting voids the unlock, so the environment never stays open past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locking_while_an_environment_starts_voids_the_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let serving = root.clone();
+    let launcher = Gated { gate: gate.clone() };
+    tokio::spawn(async move { serve_with(&serving, Box::new(launcher)).await.unwrap() });
+    ready(&root).await;
+    let (mut user, password) = unlocked(&root).await;
+    let record = create(&mut user, "Alpha").await;
+    let id = record.id;
+    let unlocking = tokio::spawn(async move {
+        let result = user.call(Request::UnlockEnvironment { id }).await;
+        (user, result)
+    });
+    // The unlock is under way, held at the launcher: lock the main vault.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut other = Client::connect(&root, Role::User).await.unwrap();
+    other.call(Request::Lock).await.unwrap();
+    tokio::task::spawn_blocking(move || gate.wait())
+        .await
+        .unwrap();
+    let (_, result) = unlocking.await.unwrap();
+    assert_eq!(denied(result), BrokerError::Locked);
+    ended(&environment_root(&root, id)).await;
+    other
+        .call(Request::Unlock {
+            password: WireSecret::new(password),
+            totp: None,
+            create: false,
+        })
+        .await
+        .unwrap();
+    assert!(list(&mut other).await.iter().all(|e| !e.unlocked));
+}

@@ -277,18 +277,21 @@ pub(super) struct Unlock {
     pub(super) key: Option<Secret>,
     /// Its lock period (ENV-021).
     pub(super) lock_after: Duration,
+    /// The main vault's generation when the unlock was allowed: a lock
+    /// meanwhile voids it (ENV-024).
+    pub(super) generation: u64,
 }
 
 /// Unlock `job.id`: start its broker with the key, or ask the running one
 /// for a new pairing (ENV-012, ENV-020).
-pub(super) async fn unlock(shared: &Arc<Shared>, job: Unlock) -> Result<Reply, BrokerError> {
+pub(super) async fn unlock(shared: &Arc<Shared>, mut job: Unlock) -> Result<Reply, BrokerError> {
     let environments = &shared.environments;
-    let pair = match job.key {
+    let pair = match job.key.take() {
         None => environments
             .running()
             .get(&job.id)
             .map(|running| running.pair.clone()),
-        Some(key) => Some(start(shared, job.id, &job.root, key, job.lock_after).await?),
+        Some(key) => Some(start(shared, &job, key).await?),
     };
     let pair = pair.ok_or(BrokerError::Environment(EnvironmentFailure::Start))?;
     let token = ask(&pair, PipeJob::Pair, EnvironmentFailure::Start).await?;
@@ -325,11 +328,10 @@ async fn ask(
 /// its pipe answers pairing requests until the pipe is dropped.
 async fn start(
     shared: &Arc<Shared>,
-    id: uuid::Uuid,
-    root: &Path,
+    job: &Unlock,
     key: Secret,
-    lock_after: Duration,
 ) -> Result<mpsc::Sender<PipeJob>, BrokerError> {
+    let (id, root) = (job.id, job.root.as_path());
     let start_failed = |error: std::io::Error| {
         let error: &(dyn std::error::Error + 'static) = &error;
         tracing::warn!(error, "could not start an environment broker");
@@ -378,15 +380,25 @@ async fn start(
                 requests,
                 first,
             ));
+            // Registered under the main vault's lock, and only if it has not
+            // locked since the unlock was allowed: a lock that came while
+            // the environment started either is seen here, or runs its
+            // cascade after this and finds it. Refused, the pair sender is
+            // dropped, which closes the pipe and locks the environment.
+            let vault = shared.vault();
+            if vault.is_locked() || vault.generation() != job.generation {
+                return Err(BrokerError::Locked);
+            }
             shared.environments.running().insert(
                 id,
                 Running {
                     serial,
                     pair: pair.clone(),
                     input: Moment::now(),
-                    lock_after,
+                    lock_after: job.lock_after,
                 },
             );
+            drop(vault);
             Ok(pair)
         }
         Ok(Ok(Some(FromEnvironment::Failed(error)))) => Err(error),
