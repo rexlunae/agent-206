@@ -226,6 +226,81 @@ fn build_summary(config: &JoshuaInstanceConfig, host: Option<&JoshuaHostBackends
     }
 }
 
+/// The host's recommended build in words, with its `cargo install` flags.
+fn recommended_line(host: &JoshuaHostBackends) -> String {
+    let wanted = host.recommended();
+    if wanted.is_empty() {
+        "CPU only (no --features)".to_owned()
+    } else {
+        format!("{} ({})", backend_names(&wanted), build_flags(&wanted))
+    }
+}
+
+/// The backends the next install builds: the chosen ones, else the host's
+/// recommendation once the host has been probed.
+fn wanted_backends(
+    config: &JoshuaInstanceConfig,
+    host: Option<&JoshuaHostBackends>,
+) -> Option<Vec<JoshuaBackend>> {
+    let mut wanted = match (&config.build_backends, host) {
+        (Some(chosen), _) => chosen.clone(),
+        (None, Some(host)) => host.recommended(),
+        (None, None) => return None,
+    };
+    wanted.sort_unstable();
+    wanted.dedup();
+    Some(wanted)
+}
+
+/// The `cargo install` flags that build `backends`, as the install runs them.
+fn build_flags(backends: &[JoshuaBackend]) -> String {
+    let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
+    features.sort_unstable();
+    features.dedup();
+    if features.is_empty() {
+        "no --features (CPU only)".to_owned()
+    } else {
+        format!("--features {}", features.join(","))
+    }
+}
+
+/// Why the installed binary should be rebuilt, if it should: it was built
+/// without the backends this instance now wants, or outside Agent 206 (so
+/// its GPU support is unknown) on a host where a GPU backend is wanted.
+fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
+    instance.installed_version.as_ref()?;
+    let wanted = wanted_backends(&instance.config, instance.host_backends.as_ref())?;
+    match &instance.installed_backends {
+        None if wanted.is_empty() => None,
+        None => Some(format!(
+            "This joshua was not built by Agent 206, so it may lack {} support. Reinstall to build it with {}.",
+            backend_names(&wanted),
+            build_flags(&wanted)
+        )),
+        Some(installed) => {
+            let mut installed = installed.clone();
+            installed.sort_unstable();
+            installed.dedup();
+            (installed != wanted).then(|| {
+                let has = if installed.is_empty() {
+                    "CPU only".to_owned()
+                } else {
+                    backend_names(&installed)
+                };
+                let wants = if wanted.is_empty() {
+                    "CPU only".to_owned()
+                } else {
+                    backend_names(&wanted)
+                };
+                format!(
+                    "The installed build has {has}, but this instance should use {wants}. Reinstall to rebuild it with {}.",
+                    build_flags(&wanted)
+                )
+            })
+        }
+    }
+}
+
 /// One backend's build checkbox, its own component so it owns its memo.
 #[component]
 fn BackendChoice(backend: JoshuaBackend, mut selected: Signal<Vec<JoshuaBackend>>) -> Element {
@@ -1045,6 +1120,31 @@ fn DeployTab(
     let id = instance.config.id;
     let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
+    let installed_build = match &instance.installed_backends {
+        Some(backends) if backends.is_empty() => "CPU only".to_owned(),
+        Some(backends) => format!("{} ({})", backend_names(backends), build_flags(backends)),
+        None => "unknown (not built by Agent 206)".to_owned(),
+    };
+    let recommended = match wanted_backends(&instance.config, instance.host_backends.as_ref()) {
+        Some(wanted) if wanted.is_empty() => "CPU only (no --features)".to_owned(),
+        Some(wanted) => format!(
+            "{} ({}){}",
+            backend_names(&wanted),
+            build_flags(&wanted),
+            if instance.config.build_backends.is_some() {
+                ", chosen"
+            } else {
+                ", detected on this host"
+            }
+        ),
+        None => "click Detect binary to check this host's GPUs".to_owned(),
+    };
+    let missing_toolkit = instance
+        .host_backends
+        .as_ref()
+        .filter(|host| !host.missing_toolkit.is_empty())
+        .map(|host| backend_names(&host.missing_toolkit));
+    let rebuild = rebuild_reason(&instance);
     let mut force_install = use_signal(|| true);
     let force_checked = use_memo(move || CheckState::from(force_install()));
 
@@ -1066,6 +1166,40 @@ fn DeployTab(
                             Cluster {
                                 Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Binary path:" }
                                 code { "{path}" }
+                            }
+                        }
+                        if installed {
+                            Cluster {
+                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Built with:" }
+                                strong { "{installed_build}" }
+                            }
+                        }
+                        Cluster {
+                            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Recommended build:" }
+                            strong { "{recommended}" }
+                        }
+                        if let Some(missing) = missing_toolkit.clone() {
+                            Text { tone: TextTone::Muted,
+                                "GPU found but its build toolkit is missing: {missing}. Install the toolkit (for CUDA, nvcc from the CUDA toolkit), then click Detect binary and reinstall."
+                            }
+                        }
+                        if let Some(reason) = rebuild.clone() {
+                            Alert {
+                                tone: AlertTone::Warning,
+                                title: rsx! { "Reinstall recommended" },
+                                p { "{reason}" }
+                                Cluster {
+                                    Button {
+                                        size: ButtonSize::Sm,
+                                        variant: ButtonVariant::Primary,
+                                        busy: instance.deploy_running,
+                                        availability: Availability::enabled_when(
+                                            !busy() && !instance.deploy_running && !external,
+                                        ),
+                                        onclick: move |_| run_cmd(Command::InstallJoshua { id, update: true }),
+                                        "Reinstall Joshua"
+                                    }
+                                }
                             }
                         }
                         Checkbox {
@@ -1398,6 +1532,7 @@ fn InstanceFormDialog(
                         match &host_backends {
                             Some(found) => rsx! {
                                 Text { "Found on this host: {backend_names(&found.ready)}." }
+                                Text { "Recommended: {recommended_line(found)}." }
                                 if !found.missing_toolkit.is_empty() {
                                     Text { "GPU found but its build toolkit is missing: {backend_names(&found.missing_toolkit)}. Install the toolkit (for CUDA, nvcc from the CUDA toolkit) to build it." }
                                 }
@@ -1413,7 +1548,7 @@ fn InstanceFormDialog(
                             for backend in JoshuaBackend::ALL {
                                 BackendChoice { key: "{backend.feature()}", backend, selected: chosen_backends }
                             }
-                            Text { "Leave every box empty to build for CPU only. Changes apply on the next install or update." }
+                            Text { "Builds with {build_flags(&chosen_backends.read())}. Leave every box empty to build for CPU only. Changes apply on the next install or update." }
                         } else {
                             Text { "Automatic: builds the supported backends found when installing (CUDA, Metal), else CPU only." }
                         }
@@ -1555,6 +1690,104 @@ mod tests {
         assert!(!html.contains("<h1"), "JoshuaContent must not render h1");
         assert!(html.contains("joshua-add-local"));
         assert!(html.contains("joshua-add-ssh"));
+    }
+
+    #[test]
+    fn a_build_without_the_wanted_backends_asks_for_a_reinstall() {
+        use a206_core::{JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState};
+        let mut instance = JoshuaInstanceState::new(JoshuaInstanceConfig {
+            id: uuid::Uuid::new_v4(),
+            name: "Local".into(),
+            host: JoshuaHost::Local,
+            local_port: 18080,
+            models_dir: "~/models".into(),
+            auto_register_provider: true,
+            build_backends: None,
+            options: Default::default(),
+            credential: None,
+        });
+        instance.host_backends = Some(JoshuaHostBackends {
+            ready: vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan],
+            missing_toolkit: Vec::new(),
+        });
+        // Nothing installed: nothing to rebuild.
+        assert_eq!(rebuild_reason(&instance), None);
+
+        instance.installed_version = Some("joshua 0.1.0".into());
+        instance.installed_backends = Some(Vec::new());
+        let reason = rebuild_reason(&instance).expect("a CPU build on a CUDA host");
+        assert!(
+            reason.contains("CPU only") && reason.contains("--features cuda"),
+            "{reason}"
+        );
+
+        instance.installed_backends = Some(vec![JoshuaBackend::Cuda]);
+        assert_eq!(
+            rebuild_reason(&instance),
+            None,
+            "matches the recommendation"
+        );
+
+        instance.config.build_backends = Some(vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan]);
+        let reason = rebuild_reason(&instance).expect("the chosen set changed");
+        assert!(reason.contains("--features cuda,vulkan"), "{reason}");
+
+        instance.installed_backends = None;
+        let reason = rebuild_reason(&instance).expect("built elsewhere");
+        assert!(reason.contains("not built by Agent 206"), "{reason}");
+
+        instance.config.build_backends = Some(Vec::new());
+        assert_eq!(
+            rebuild_reason(&instance),
+            None,
+            "CPU wanted: any build serves"
+        );
+    }
+
+    #[test]
+    fn deploy_tab_shows_the_recommended_build_and_a_reinstall() {
+        use a206_core::{JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState};
+
+        #[component]
+        fn Host() -> Element {
+            let mut instance = JoshuaInstanceState::new(JoshuaInstanceConfig {
+                id: uuid::Uuid::new_v4(),
+                name: "Local".into(),
+                host: JoshuaHost::Local,
+                local_port: 18080,
+                models_dir: "~/models".into(),
+                auto_register_provider: true,
+                build_backends: None,
+                options: Default::default(),
+                credential: None,
+            });
+            instance.installed_version = Some("joshua 0.1.0".into());
+            instance.installed_backends = Some(Vec::new());
+            instance.host_backends = Some(JoshuaHostBackends {
+                ready: vec![JoshuaBackend::Cuda],
+                missing_toolkit: Vec::new(),
+            });
+            let busy = use_signal(|| false);
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    DeployTab {
+                        instance,
+                        busy,
+                        oncommand: |_| {},
+                        onedit: |_| {},
+                    }
+                }
+            }
+        }
+
+        let mut dom = VirtualDom::new(Host);
+        dom.rebuild_in_place();
+        let html = dioxus_ssr::render(&dom);
+        assert!(html.contains("Recommended build:"), "{html}");
+        assert!(html.contains("--features cuda"));
+        assert!(html.contains("Reinstall recommended"));
+        assert!(html.contains("Reinstall Joshua"));
     }
 
     #[test]
