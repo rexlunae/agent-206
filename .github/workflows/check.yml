@@ -2,6 +2,12 @@ name: Check
 on:
   push:
   pull_request:
+# A newer push to the same branch or PR cancels the older run, so the macOS
+# runners don't work through superseded commits. Push and pull_request runs
+# are grouped apart, and runs on main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 permissions:
   contents: read
 jobs:
