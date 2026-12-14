@@ -667,6 +667,11 @@ impl Gateway {
         staffing_fits(&store.state, &draft)?;
         let id = draft.id.clone();
         let created = expected_digest.is_none();
+        // A deleted agent's graphs never pass to one created with its id
+        // (GRF-010), even if its delete stopped before removing them.
+        if created && checked.is_some() {
+            forget_graphs(&mut store, &id)?;
+        }
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
         if created {
             crate::agents::unretire(&agents, &id)?;
@@ -793,26 +798,40 @@ impl Gateway {
                 changed.push(thread.id);
             }
         }
-        // Its graphs go with it, so an agent created later with the same id
-        // never reads or runs them (GRF-010).
-        let owner = a206_core::graphs::GraphOwner::Agent { agent: id.clone() };
-        let graphs = store.delete_owner_graphs(&owner)?;
         // Persisted before the file goes: a failure in between leaves the
-        // agent in place with its conversations already stopped and its
-        // graphs gone, never the reverse.
+        // agent in place with its conversations already stopped, never the
+        // reverse.
         store.persist_all(
             changed
                 .into_iter()
                 .map(|id| EventKind::ThreadChanged { id })
-                .chain(graphs.into_iter().map(|name| EventKind::GraphChanged {
-                    owner: owner.clone(),
-                    name,
-                }))
                 .collect(),
         )?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
+        // Its graphs go once it has (GRF-010), so a failed delete keeps
+        // them; any a failure here leaves are removed before the id is
+        // used again ([`Self::save_agent`]).
+        forget_graphs(&mut store, &id)?;
         Ok(())
     }
+}
+
+/// Delete agent `id`'s graphs and their runs, publishing each.
+fn forget_graphs(store: &mut Store, id: &str) -> Result<()> {
+    let owner = a206_core::graphs::GraphOwner::Agent { agent: id.into() };
+    let graphs = store.delete_owner_graphs(&owner)?;
+    if !graphs.is_empty() {
+        store.persist_all(
+            graphs
+                .into_iter()
+                .map(|name| EventKind::GraphChanged {
+                    owner: owner.clone(),
+                    name,
+                })
+                .collect(),
+        )?;
+    }
+    Ok(())
 }
 
 /// A new conversation of `agent` on `project`, not yet stored: staffed

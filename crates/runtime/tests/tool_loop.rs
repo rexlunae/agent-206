@@ -4830,3 +4830,59 @@ async fn a_graph_spending_the_budget_still_reports_back() {
     assert!(recorded[1].state.is_final());
     assert_ne!(recorded[1].state, ToolCallState::Succeeded);
 }
+
+/// A graph that completed earlier in a response does not excuse a later
+/// call that meets the spent budget: the run fails as it would without it.
+#[tokio::test]
+async fn an_earlier_graph_does_not_mask_a_later_budget_failure() {
+    let api = ProviderApi::Anthropic;
+    let first = format!("lines_{}", nonce());
+    let second = format!("lines_{}", nonce());
+    let mut rig = rig(
+        api,
+        vec![
+            tool(&first, ToolPermission::Allow, &[]),
+            tool(&second, ToolPermission::Allow, &[]),
+        ],
+        None,
+    )
+    .await;
+    rig.permit(&first, ToolPermission::Allow).await;
+    rig.permit(&second, ToolPermission::Allow).await;
+    rig.permit("graph_run", ToolPermission::Allow).await;
+    let budget = ToolBudget {
+        tokens: None,
+        rounds: 8,
+        tool_calls: 4,
+    };
+    assert_eq!(
+        rig.run(Command::SetToolBudget {
+            thread: rig.thread,
+            budget
+        })
+        .await,
+        Reply::Ok
+    );
+    let name = format!("g{}", &nonce()[..12]);
+    let marker = nonce();
+    save_graph(&rig, two_step_graph(&name, &first, &second, &marker)).await;
+
+    let task = rig.send();
+    let opening = rig.next_request().await;
+    let calls = [
+        Call::new(
+            "graph_run",
+            json!({"name": name, "inputs": {"who": nonce()}}),
+        ),
+        Call::new(&second, json!({"value": nonce()})),
+        Call::new(&second, json!({"value": nonce()})),
+    ];
+    opening.respond(calls_response(api, &calls, &nonce())).await;
+    let thread = finished(task).await;
+    assert_eq!(thread.state, RunState::Failed);
+    assert_eq!(rig.executed().len(), 3);
+    let recorded = calls_of(&thread);
+    assert_eq!(recorded[0].state, ToolCallState::Succeeded);
+    assert_eq!(recorded[1].state, ToolCallState::Succeeded);
+    assert_ne!(recorded[2].state, ToolCallState::Succeeded);
+}

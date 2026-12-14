@@ -809,7 +809,9 @@ impl Gateway {
                     self.stop_calls(run.thread, message, &ToolError::Cancelled)?;
                     return Ok(Ended::Cancelled);
                 }
-                graph_ran |= calls_used > before + 1;
+                // Only a graph that was the last call to spend calls: one
+                // earlier in the response masks no later call's budget.
+                graph_ran = calls_used > before + 1;
             }
         }
     }
