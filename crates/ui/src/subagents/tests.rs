@@ -192,3 +192,129 @@ fn a_grant_lost_further_up_shows_in_a_nested_helpers_line() {
         "{html}"
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Routable)]
+enum CardFixture {
+    #[route("/")]
+    CardPage {},
+}
+
+#[component]
+fn CardPage() -> Element {
+    let (snapshot, call) = use_context::<(Snapshot, a206_core::ToolCall)>();
+    let state = crate::route::tests::loaded_state(snapshot);
+    use_context_provider(|| state);
+    rsx! { crate::tools::ToolTrace { call } }
+}
+
+fn render_card(threads: Vec<Thread>, call: a206_core::ToolCall) -> String {
+    fn app() -> Element {
+        rsx! { Router::<CardFixture> {} }
+    }
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.threads = threads;
+    let mut dom = VirtualDom::new(app);
+    dom.provide_root_context((snapshot, call));
+    dom.provide_root_context(Rc::new(MemoryHistory::default()) as Rc<dyn History>);
+    dom.rebuild_in_place();
+    dioxus_ssr::render(&dom)
+}
+
+/// A finished `helper_spawn` call naming `helper`.
+fn spawned(helper: Uuid) -> a206_core::ToolCall {
+    serde_json::from_value(serde_json::json!({
+        "id": "call",
+        "tool": "helper_spawn",
+        "arguments": "{}",
+        "digest": "",
+        "state": "succeeded",
+        "output": serde_json::json!({"thread": helper, "state": "running"}).to_string(),
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_helper_shows_a_card_where_its_parent_started_it() {
+    let parent = thread(None, RunState::Running);
+    let mut helper = thread(Some(parent.id), RunState::Running);
+    helper.report = Some(Box::new(a206_core::HelperReport {
+        status: "Reading the failing test".into(),
+        detail: Some("It times out on CI only".into()),
+        progress: Some(30),
+        at: 0,
+        number: 1,
+    }));
+    let html = render_card(vec![parent, helper.clone()], spawned(helper.id));
+    for shown in [
+        helper.title.as_str(),
+        "Reading the failing test (30%)",
+        "It times out on CI only",
+        "Messages and steering",
+        "Steer this helper",
+        "Pause",
+        "Stop",
+        "Open conversation",
+    ] {
+        assert!(html.contains(shown), "{shown} missing: {html}");
+    }
+    assert!(html.contains(&format!("/conversations/{}", helper.id)));
+    assert!(!html.contains(">Resume<"));
+
+    // Paused, it offers Resume instead; finished, it offers to continue.
+    helper.paused = true;
+    let html = render_card(vec![helper.clone()], spawned(helper.id));
+    assert!(html.contains("Resume") && html.contains("Paused"), "{html}");
+    helper.paused = false;
+    helper.state = RunState::Complete;
+    let html = render_card(vec![helper.clone()], spawned(helper.id));
+    assert!(html.contains("Send this helper more") && !html.contains(">Stop<"));
+    // A helper that is gone says so.
+    let html = render_card(vec![], spawned(helper.id));
+    assert!(html.contains("This helper no longer exists"));
+}
+
+#[test]
+fn a_refused_message_to_a_helper_comes_back_to_be_sent_again() {
+    let parent = thread(None, RunState::Running);
+    let helper = thread(Some(parent.id), RunState::Complete);
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.threads = vec![parent, helper.clone()];
+    let call = spawned(helper.id);
+    let sent = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let heard = sent.clone();
+    let mut page = crate::route::tests::Live::page_answering(
+        snapshot,
+        move || rsx! { crate::tools::ToolTrace { call: call.clone() } },
+        move |command| match command {
+            a206_core::Command::Send { text, .. } => {
+                heard.borrow_mut().push(text.clone());
+                Some(a206_core::Reply::Error(a206_core::ErrorReport::new(
+                    a206_core::ErrorKind::PermissionDenied,
+                    "over the day's token budget",
+                )))
+            }
+            _ => None,
+        },
+    );
+    page.type_into("fc-input", "Check the Windows job too");
+    page.click("fc-btn--primary");
+    page.work();
+    let html = page.html();
+    assert!(html.contains("Message not sent"), "{html}");
+    // The text came back, so sending again sends it again.
+    page.click("fc-btn--primary");
+    page.work();
+    assert_eq!(
+        *sent.borrow(),
+        ["Check the Windows job too", "Check the Windows job too"]
+    );
+}
+
+#[test]
+fn a_helper_started_under_the_old_tool_name_shows_its_card() {
+    let helper = thread(None, RunState::Running);
+    let mut call = spawned(helper.id);
+    call.tool = "subagent_spawn".into();
+    let html = render_card(vec![helper.clone()], call);
+    assert!(html.contains("Open conversation"), "{html}");
+}

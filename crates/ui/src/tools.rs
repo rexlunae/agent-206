@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 mod views;
 #[cfg(test)]
-pub(crate) use views::{EDIT_FILE, WEB_SEARCH};
+pub(crate) use views::{EDIT_FILE, HELPER_SPAWN, WEB_SEARCH};
 
 fn capability_list(capabilities: &std::collections::BTreeSet<a206_core::Capability>) -> String {
     capabilities
