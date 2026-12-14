@@ -18,7 +18,8 @@ fn DraftField(
     let ready = !draft().trim().is_empty();
     rsx! {
         Field { label: rsx! { "{label}" },
-          div { class: "a206-field-controls",
+          // Enter in the input presses the button (keyboard.js).
+          div { class: "a206-field-controls", "data-a206-default-scope": "true",
             Input { value: ReadSignal::from(draft), oninput: move |v| draft.set(v), placeholder }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, availability: Availability::enabled_when(ready), onclick: move |_| {
                 onsubmit.call(draft().trim().to_owned());

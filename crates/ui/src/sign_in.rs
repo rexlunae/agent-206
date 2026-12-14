@@ -108,7 +108,7 @@ pub(crate) fn SignIn() -> Element {
                 CardHeader { CardTitle { "Authenticator code" } }
                 CardBody {
                     Field { label: rsx! { "Code" }, hint: rsx! { "Six digits from your authenticator app. The vault on the web server's computer must be unlocked." },
-                        Input { value: ReadSignal::from(code), autocomplete: "one-time-code", inputmode: "numeric",
+                        Input { value: ReadSignal::from(code), autocomplete: "one-time-code", inputmode: "numeric", "autofocus": "true",
                             availability: Availability::enabled_when(!busy()),
                             oninput: move |value: String| code.set(value) }
                     }

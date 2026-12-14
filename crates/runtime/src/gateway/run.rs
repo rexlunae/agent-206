@@ -857,7 +857,12 @@ impl Gateway {
             &self.retry,
         );
         let mut operation = std::pin::pin!(operation);
-        let mut partial = PartialReply::default();
+        let mut partial = PartialReply::starting();
+        {
+            let mut store = self.lock()?;
+            store.thread_mut(run.thread)?.model_started = Some(partial.started);
+            store.persist(Some(EventKind::ThreadChanged { id: run.thread }))?;
+        }
         let mut noticed = false;
         let result = loop {
             let due = partial.due();
@@ -891,6 +896,7 @@ impl Gateway {
             super::staffing::count_day_tokens(&store, run.thread, &turn.usage)?;
         }
         let thread = store.thread_mut(run.thread)?;
+        thread.model_started = None;
         if noticed {
             thread.backend_activity = None;
         }
@@ -904,15 +910,16 @@ impl Gateway {
                     thread,
                     turn.text.clone(),
                     Some((turn.reasoning.clone(), turn.reasoning_shortened)),
+                    turn.usage.output_tokens,
                 );
                 Some(Ok((turn, message)))
             }
             Some(Err(error)) => {
-                partial.apply(thread);
+                partial.end(thread);
                 Some(Err(error))
             }
             None => {
-                partial.apply(thread);
+                partial.end(thread);
                 None
             }
         };
@@ -1092,6 +1099,7 @@ impl Gateway {
                 redactions: Vec::new(),
                 injection: Vec::new(),
                 repeated: None,
+                timing: None,
             };
             let duplicate = !seen_calls.insert(record.digest.clone());
             // The streak counts requests in the order they were made,
@@ -1146,6 +1154,7 @@ impl Gateway {
         for call in &mut message_mut(&mut store, id, message)?.tool_calls {
             if !call.state.is_final() {
                 settle(call, ToolCallState::Cancelled, why);
+                stamp(call);
             }
         }
         store.persist(Some(EventKind::ThreadChanged { id }))?;
@@ -1171,6 +1180,7 @@ impl Gateway {
             .cloned()
             .ok_or(GatewayError::NotFound("tool call not found"))?;
         update(thread, &mut record, room);
+        stamp(&mut record);
         if let Some(slot) = thread
             .messages
             .iter_mut()
@@ -1550,8 +1560,22 @@ pub(crate) fn settle_unfinished(thread: &mut Thread) {
         for call in &mut message.tool_calls {
             if !call.state.is_final() {
                 settle(call, ToolCallState::Cancelled, &ToolError::Cancelled);
+                stamp(call);
             }
         }
+    }
+}
+/// Record when a call started running and when it ended (RUN-081). A call
+/// that never ran keeps no timing.
+fn stamp(call: &mut ToolCall) {
+    if call.state == ToolCallState::Running && call.timing.is_none() {
+        call.timing = Some(a206_core::Timing::starting(a206_core::now_millis()));
+    }
+    if call.state.is_final()
+        && let Some(timing) = &mut call.timing
+        && timing.finished.is_none()
+    {
+        timing.finished = Some(a206_core::now_millis());
     }
 }
 fn message_mut(store: &mut Store, thread: Id, message: Id) -> Result<&mut Message> {
@@ -2024,6 +2048,7 @@ mod output_tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            timing: None,
         }
     }
     #[test]

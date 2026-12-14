@@ -157,3 +157,24 @@ today's subagents, kept separate from tickets (decision D-05).
 - **RUN-071** PDF and audio attachments SHOULD be supported where a provider
   API accepts them, through format adapters; until then they MUST be refused
   with a structured reason.
+
+## Timing
+
+- **RUN-080** The gateway MUST record, on each reply message, when its model
+  request was sent, when its first text or reasoning arrived, when the
+  response ended however it ended, and the output tokens its provider
+  reported. Times are milliseconds since the Unix epoch by the gateway's clock.
+- **RUN-081** The gateway MUST record when each tool call started running and
+  when it ended. A call that never ran (denied, refused, skipped) records none.
+- **RUN-082** While a run waits on a model response or a coding backend's run,
+  the conversation MUST say when that request was sent, so clients can time the
+  wait before any output arrives.
+- **RUN-083** A user message that starts a run MUST record when the run was
+  admitted and when it ended. Steered messages start no run and record none.
+- **RUN-084** Clients MUST show each message's time (with its date when it is
+  not today), a live elapsed time for the running step and the whole run, and
+  "ran for" times on finished replies, tool calls and runs, taken from the
+  gateway's record. Output speed MUST be the provider-reported output tokens
+  over the time from first output to the end of the response; a speed shown
+  while a reply streams MUST be marked as an estimate. A coding backend's run
+  reports one token total over its tool use as well, so it shows no speed.

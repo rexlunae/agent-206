@@ -632,7 +632,7 @@ async fn document_reads_use_the_project_capability_even_through_symlinks() {
         &gateway,
         Command::CreateProject {
             name: "Workspace".into(),
-            root: root.to_string_lossy().into_owned(),
+            root: root.to_path_buf(),
             create: false,
         },
     )

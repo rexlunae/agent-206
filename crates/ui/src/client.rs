@@ -319,6 +319,21 @@ pub(crate) fn control_gateway_with(
     if state.gateway_busy.peek().is_some() {
         return;
     }
+    // A sealed gateway starts only from an unlock, with the pairing its
+    // main broker hands over; the ordinary launcher would start an unsealed
+    // one that refuses the environment's directory. So an environment's
+    // window refuses every action that stops or starts it, before anything
+    // stops: locking and unlocking again is how it restarts.
+    if !sealed_may(action, crate::environment_window()) {
+        let report = ErrorReport::new(
+            ErrorKind::Conflict,
+            "An environment's gateway starts and stops only with the environment. Lock it, then unlock it again to restart its gateway.",
+        );
+        if !on_failure(report.clone()) {
+            state.error.set(Some(report));
+        }
+        return;
+    }
     state.gateway_busy.set(Some(action));
     let generation = state.gateway_generation.peek().wrapping_add(1);
     state.gateway_generation.set(generation);
@@ -349,6 +364,21 @@ pub(crate) fn control_gateway_with(
             state.error.set(shell_error);
         }
     });
+}
+/// Whether a window may ask for `action`: an environment's window only
+/// reads its gateway's state or reconnects to it.
+fn sealed_may(action: GatewayAction, environment: bool) -> bool {
+    !environment || matches!(action, GatewayAction::Status | GatewayAction::Reconnect)
+}
+#[cfg(test)]
+#[test]
+fn an_environment_window_never_starts_or_stops_its_gateway() {
+    use GatewayAction::*;
+    for action in [Start, Stop, Restart, RestartWhenIdle, CancelRestart] {
+        assert!(!sealed_may(action, true), "{action:?}");
+        assert!(sealed_may(action, false), "{action:?}");
+    }
+    assert!(sealed_may(Status, true) && sealed_may(Reconnect, true));
 }
 /// How a save that a form sent went. The form stays open, with what was
 /// typed, until the gateway has answered: a rejected save is shown in the

@@ -5,6 +5,7 @@
 use crate::{call, error::ErrorNotice};
 use a206_core::{Command, ErrorReport, Reply, browse::FolderListing};
 use fc_dioxus::prelude::*;
+use std::path::PathBuf;
 
 /// Whether the system's folder picker shows the gateway's own disk here.
 pub(crate) fn native_available() -> bool {
@@ -22,19 +23,18 @@ pub(crate) fn native_available() -> bool {
 /// Ask the system's folder picker for a folder, starting in `start` when it
 /// names one. `None` when the user cancels.
 #[cfg(feature = "desktop")]
-pub(crate) async fn pick_native(start: String) -> Option<String> {
+pub(crate) async fn pick_native(start: PathBuf) -> Option<PathBuf> {
     let mut dialog = rfd::AsyncFileDialog::new()
         .set_title("Choose the project folder")
         .set_can_create_directories(true);
-    let start = std::path::PathBuf::from(start);
     if start.is_absolute() && start.is_dir() {
         dialog = dialog.set_directory(&start);
     }
     let folder = dialog.pick_folder().await?;
-    Some(folder.path().to_string_lossy().into_owned())
+    Some(folder.path().to_owned())
 }
 #[cfg(not(feature = "desktop"))]
-pub(crate) async fn pick_native(_start: String) -> Option<String> {
+pub(crate) async fn pick_native(_start: PathBuf) -> Option<PathBuf> {
     None
 }
 
@@ -42,8 +42,8 @@ pub(crate) async fn pick_native(_start: String) -> Option<String> {
 /// cannot be listed). `onchoose` gets the folder shown when the user picks it.
 #[component]
 pub(crate) fn GatewayFolders(
-    start: String,
-    onchoose: EventHandler<String>,
+    start: PathBuf,
+    onchoose: EventHandler<PathBuf>,
     oncancel: EventHandler<()>,
 ) -> Element {
     let mut listing = use_signal(|| None::<FolderListing>);
@@ -51,7 +51,7 @@ pub(crate) fn GatewayFolders(
     let mut loading = use_signal(|| false);
     let mut show_hidden = use_signal(|| false);
     let mut new_name = use_signal(String::new);
-    let mut open = move |path: Option<String>, fallback: bool| {
+    let mut open = move |path: Option<PathBuf>, fallback: bool| {
         loading.set(true);
         spawn(async move {
             let mut answer = call(Command::ListFolders { path: path.clone() }).await;
@@ -71,8 +71,7 @@ pub(crate) fn GatewayFolders(
         });
     };
     use_hook(move || {
-        // Whitespace is kept: a folder's name may end in a space.
-        open((!start.trim().is_empty()).then_some(start), true);
+        open((!start.as_os_str().is_empty()).then_some(start), true);
     });
     let make = move |_| {
         let Some(parent) = listing.peek().as_ref().map(|l| l.path.clone()) else {
@@ -104,7 +103,7 @@ pub(crate) fn GatewayFolders(
         CardHeader {
             CardHeading {
                 CardTitle { level: HeadingLevel::H3, "Folders on the gateway" }
-                CardSubtitle { if let Some(current) = &current { "{current.path}" } else { "Loading…" } }
+                CardSubtitle { if let Some(current) = &current { "{current.path.display()}" } else { "Loading…" } }
             }
         }
         CardBody { Stack {
@@ -148,7 +147,8 @@ pub(crate) fn GatewayFolders(
                 }
                 if current.truncated { Text { tone: TextTone::Muted, "Only the first folders are listed; type the path above to go deeper." } }
             }
-            Cluster { gap: ClusterGap::S2,
+            // Enter in the name makes the folder (keyboard.js).
+            Cluster { gap: ClusterGap::S2, "data-a206-default-scope": "true",
                 Input { aria_label: "New folder name", value: ReadSignal::from(new_name), oninput: move |v| new_name.set(v), placeholder: "New folder name" }
                 Button { variant: ButtonVariant::Secondary, size: ButtonSize::Sm, aria_label: "New folder", availability: Availability::enabled_when(can_make), onclick: make,
                     Icon { name: IconName::Plus, size: IconSize::Sm } "New folder" }

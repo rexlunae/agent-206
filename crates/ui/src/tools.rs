@@ -37,6 +37,8 @@ pub(crate) fn ToolTrace(call: ToolCall) -> Element {
     let failed = call.state.is_final() && call.state != ToolCallState::Succeeded;
     rsx! {
         ToolCall { name: call.tool.clone(), state,
+            // How long a finished call ran, by the gateway's measure.
+            duration: call.timing.as_ref().and_then(a206_core::Timing::duration).map(crate::conversation::timing::duration),
             progress: (call.state == ToolCallState::Running).then_some(ToolProgress::Indeterminate),
             payload_label: rsx! { if call.healed { "Arguments (repaired)" } else { "Arguments" } },
             payload: Clipped::chars(call.arguments.clone(), 240),
@@ -274,6 +276,7 @@ mod tests {
             redactions: Vec::new(),
             injection: Vec::new(),
             repeated: None,
+            timing: None,
         }
     }
     #[test]
