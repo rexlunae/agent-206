@@ -175,8 +175,10 @@ today's subagents, kept separate from tickets (decision D-05).
   out, and whether the listing was cut short. A folder whose listing heading
   does not fit MUST be refused.
 - **RUN-074a** Credential-shaped text (the kinds tool results are cleaned of)
-  MUST be removed from every attached file's text before it is stored or sent,
-  and the attachment MUST record the kinds removed; clients MUST say so.
+  MUST be removed from every text attachment before it is stored or sent,
+  whether the gateway read it from a path or a client read it, and the
+  attachment MUST record the kinds removed; clients MUST say so. A path's text
+  MUST still fit its room after removal.
 - **RUN-075** Attaching MUST refuse the gateway's state directory, the
   credential paths sandboxes hide and `/proc`, whatever symlink names them, and
   a folder that holds the home directory, the state directory or one of those

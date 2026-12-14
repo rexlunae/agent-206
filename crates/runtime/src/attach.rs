@@ -37,15 +37,15 @@ pub const MAX_PATH: usize = 4096;
 pub fn metadata_size(attachment: &TextAttachment) -> usize {
     const FIELDS: usize = 64;
     attachment.name.len()
-        + attachment.path.as_ref().map_or(0, |path| {
-            FIELDS
-                + path.path.len()
-                + path
-                    .redacted
-                    .iter()
-                    .map(|kind| kind.len() + 8)
-                    .sum::<usize>()
-        })
+        + attachment
+            .redacted
+            .iter()
+            .map(|kind| kind.len() + 8)
+            .sum::<usize>()
+        + attachment
+            .path
+            .as_ref()
+            .map_or(0, |path| FIELDS + path.path.len())
 }
 
 /// Why a path could not be attached.
@@ -294,16 +294,22 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
             })?;
             let mut redacted = Vec::new();
             let text = redact(text, &mut redacted);
+            // A marker can be longer than what it replaced.
+            if text.len() > room {
+                return Err(AttachError::TooLarge {
+                    path: typed.to_owned(),
+                });
+            }
             Ok(Attached::Text(TextAttachment {
                 name,
                 text,
+                redacted,
                 path: Some(AttachedPath {
                     path: shown,
                     kind: PathKind::File,
                     included: 1,
                     omitted: 0,
                     truncated: false,
-                    redacted,
                 }),
             }))
         }
@@ -322,8 +328,8 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
                     included: folder.included,
                     omitted: folder.omitted,
                     truncated: folder.truncated,
-                    redacted: folder.redacted,
                 }),
+                redacted: folder.redacted,
             }))
         }
     }
@@ -332,7 +338,7 @@ pub fn read(rules: &Rules, typed: &str, room: usize) -> Result<Attached> {
 /// `text` without credential-shaped values (API keys, tokens, private
 /// keys), adding the kinds removed to `kinds` once each: a folder the user
 /// attaches can hold a tool's sign-in file.
-fn redact(text: String, kinds: &mut Vec<String>) -> String {
+pub fn redact(text: String, kinds: &mut Vec<String>) -> String {
     match a206_leak_scan::redact(&text) {
         None => text,
         Some(redacted) => {

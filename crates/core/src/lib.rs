@@ -695,6 +695,10 @@ pub struct TextAttachment {
     /// host that the user named ([`Command::AttachPaths`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<AttachedPath>,
+    /// Kinds of credential-shaped text the gateway removed from `text`, in
+    /// name order, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
 }
 impl TextAttachment {
     /// A text document a client read itself.
@@ -703,6 +707,7 @@ impl TextAttachment {
             name,
             text,
             path: None,
+            redacted: Vec::new(),
         }
     }
 }
@@ -727,9 +732,6 @@ pub struct AttachedPath {
     /// The listing stopped before the end of the folder.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// Kinds of credential-shaped text removed from what was read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redacted: Vec<String>,
 }
 /// One completion for a path the user is typing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

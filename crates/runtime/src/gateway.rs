@@ -2562,6 +2562,16 @@ impl Gateway {
             images.len() <= MAX_IMAGES,
             GatewayError::Invalid("attach at most four images"),
         )?;
+        // Credential-shaped text in any attachment, whoever read it, never
+        // reaches the stored conversation or a model (RUN-074a).
+        let attachments: Vec<a206_core::TextAttachment> = attachments
+            .into_iter()
+            .map(|mut attachment| {
+                let text = std::mem::take(&mut attachment.text);
+                attachment.text = crate::attach::redact(text, &mut attachment.redacted);
+                attachment
+            })
+            .collect();
         // Every image must still be stored exactly as staged.
         if !images.is_empty() {
             let (store, staged) = (self.images.clone(), images.clone());
@@ -2599,12 +2609,15 @@ impl Gateway {
                 check(
                     !path.path.is_empty()
                         && path.path.len() <= crate::attach::MAX_PATH
-                        && !path.path.chars().any(char::is_control)
-                        && path.redacted.len() <= 64
-                        && path.redacted.iter().all(|kind| kind.len() <= 64),
+                        && !path.path.chars().any(char::is_control),
                     GatewayError::Invalid("invalid attachment path"),
                 )?;
             }
+            check(
+                attachment.redacted.len() <= 64
+                    && attachment.redacted.iter().all(|kind| kind.len() <= 64),
+                GatewayError::Invalid("invalid attachment"),
+            )?;
         }
         check(
             (!text.trim().is_empty() || !attachments.is_empty() || !images.is_empty())

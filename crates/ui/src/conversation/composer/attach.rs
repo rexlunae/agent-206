@@ -71,7 +71,7 @@ async fn stage(
 ) -> Result<(), ErrorReport> {
     let mut total = pending.iter().map(|f| f.text.len()).sum::<usize>();
     for file in files {
-        match read_attachment(&file, TEXT_LIMIT - total).await? {
+        match read_attachment(&file, TEXT_LIMIT.saturating_sub(total)).await? {
             Read::Text(text) => {
                 if pending.len() == MAX_TEXT_ATTACHMENTS {
                     return Err(rejected("Attach at most eight text documents"));
@@ -168,14 +168,12 @@ pub(crate) fn attachment_label(file: &TextAttachment) -> String {
             if path.truncated {
                 label.push_str(" · listing cut short");
             }
-            if !path.redacted.is_empty() {
+            if !file.redacted.is_empty() {
                 label.push_str(" · credentials removed");
             }
             label
         }
-        Some(path) if !path.redacted.is_empty() => {
-            format!("{} · {size} · credentials removed", file.name)
-        }
+        _ if !file.redacted.is_empty() => format!("{} · {size} · credentials removed", file.name),
         _ => format!("{} · {size}", file.name),
     }
 }
@@ -535,7 +533,6 @@ mod tests {
             included: 3,
             omitted: 2,
             truncated: true,
-            redacted: vec![],
         });
         assert_eq!(attachment_icon(&file), IconName::Folder);
         let label = attachment_label(&file);

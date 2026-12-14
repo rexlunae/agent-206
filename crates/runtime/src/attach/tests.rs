@@ -234,10 +234,10 @@ fn credentials_in_attached_files_are_removed_and_named() {
     let typed = folder.display().to_string();
     let attached = text(read(&layout.rules, &typed, MAX_ROOM).unwrap());
     assert!(!attached.text.contains(&token));
-    assert_eq!(attached.path.unwrap().redacted, vec!["github_token".to_owned()]);
+    assert_eq!(attached.redacted, vec!["github_token".to_owned()]);
     let file = text(read(&layout.rules, &format!("{typed}/hosts.yml"), MAX_ROOM).unwrap());
     assert!(!file.text.contains(&token));
-    assert_eq!(file.path.unwrap().redacted, vec!["github_token".to_owned()]);
+    assert_eq!(file.redacted, vec!["github_token".to_owned()]);
 }
 
 #[test]
@@ -270,7 +270,11 @@ fn a_project_inside_a_checkout_keeps_the_checkouts_ignore_rules() {
     std::fs::write(checkout.join(".gitignore"), format!("*.{ignored}\n")).unwrap();
     let app = checkout.join("packages").join("app");
     std::fs::create_dir_all(app.join("docs")).unwrap();
-    std::fs::write(app.join("docs").join(format!("index.{ignored}")), "generated").unwrap();
+    std::fs::write(
+        app.join("docs").join(format!("index.{ignored}")),
+        "generated",
+    )
+    .unwrap();
     std::fs::write(app.join("docs").join("kept.md"), "kept").unwrap();
     layout.rules.project = Some(app);
     let attached = text(read(&layout.rules, "docs", MAX_ROOM).unwrap());
@@ -288,7 +292,19 @@ fn stored_metadata_counts_the_path() {
         included: 1,
         omitted: 0,
         truncated: false,
-        redacted: vec![],
     });
     assert!(metadata_size(&long) >= metadata_size(&short) + 600);
+}
+
+#[test]
+fn a_file_that_grows_when_credentials_are_removed_must_still_fit() {
+    let layout = layout();
+    let body = format!("key AKIA{}\n", "A".repeat(16));
+    std::fs::write(layout.project.join("keys.txt"), &body).unwrap();
+    assert!(matches!(
+        read(&layout.rules, "keys.txt", body.len()),
+        Err(AttachError::TooLarge { .. })
+    ));
+    let attached = text(read(&layout.rules, "keys.txt", MAX_ROOM).unwrap());
+    assert_eq!(attached.text, "key [redacted aws_access_key]\n");
 }

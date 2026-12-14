@@ -622,10 +622,36 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
             .messages
             .is_empty()
     );
+    // A document the client read itself is cleaned of credentials too.
+    let key = format!(
+        "AKIA{}",
+        Id::new_v4().simple().to_string()[..16].to_uppercase()
+    );
+    let Reply::Thread(cleaned) = run(
+        &gateway,
+        Command::Send {
+            thread: with_folder.id,
+            text: Id::new_v4().to_string(),
+            attachments: vec![TextAttachment::new(
+                Id::new_v4().to_string(),
+                format!("key {key}"),
+            )],
+            images: vec![],
+        },
+    )
+    .await
+    else {
+        panic!("send a document holding a key")
+    };
+    let stored = &cleaned.messages[cleaned.messages.len() - 2].attachments[0];
+    assert_eq!(stored.text, "key [redacted aws_access_key]");
+    assert_eq!(stored.redacted, vec!["aws_access_key".to_owned()]);
+    let request = api.request.lock().unwrap().clone().unwrap();
+    assert!(!request.to_string().contains(&key));
     drop(gateway);
     let restored = Gateway::open(dir.path()).unwrap().snapshot().unwrap();
     // The folder's message keeps where it was read from.
-    assert_eq!(restored.threads[0].messages.len(), 4);
+    assert_eq!(restored.threads[0].messages.len(), 6);
     assert!(restored.threads[0].effort.is_none());
     assert_eq!(restored.threads[0].messages[0].attachments, vec![attached]);
     assert_eq!(
