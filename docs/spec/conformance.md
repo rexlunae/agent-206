@@ -224,6 +224,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
 | RUN-070 | Conforms | |
 | RUN-071 | Partial | PDF and audio are not accepted |
+| RUN-090 | Conforms | Composer effort selector and `/effort`; `switch_model` clears `Thread::effort` |
+| RUN-091 | Conforms | `provider::parse_model`; `validate_effort` refuses an unlisted level (provider test `catalogs_report_reasoning_controls_the_way_each_api_takes_them`) |
+| RUN-092 | Conforms | `provider::openai_effort`, `gemini_thinking`, Anthropic `output_config`; Codex and Claude backends pass `effort`. Not tested against real Gemini or OpenRouter |
+| RUN-093 | Conforms | "No reasoning" label in the composer; slash test `off_asks_for_none_unless_the_listing_has_its_own_off` |
+| RUN-094 | Missing | Agents and profiles name a model but no effort |
+| RUN-095 | Conforms | Joshua's `/v1/models` reports `supports_reasoning` and `supported_reasoning_efforts` for loaded models (joshua#302); a model not yet loaded reports none |
 | RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
 | RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
 | RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |

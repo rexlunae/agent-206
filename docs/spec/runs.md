@@ -158,6 +158,38 @@ today's subagents, kept separate from tickets (decision D-05).
   API accepts them, through format adapters; until then they MUST be refused
   with a structured reason.
 
+## Reasoning
+
+- **RUN-090** The user MUST be able to choose, per conversation, a reasoning
+  effort among those the selected model's API offers, or leave it automatic
+  (the provider's own default). Choosing another model MUST clear it.
+- **RUN-091** Effort choices MUST come from the provider's model listing:
+  `supported_reasoning_efforts`, `effort.supported_levels` or
+  `reasoning.supported_efforts` on an OpenAI-compatible API, and the effort
+  capabilities on Anthropic's. A listing that says only that a model reasons
+  (a `reasoning` entry in `supported_parameters`, or Gemini's `thinking`)
+  MUST offer the levels that API documents for it: `low`, `medium` and `high`
+  on an OpenAI-compatible API and on Gemini 2 models, `low` and `high` on
+  later Gemini models. A model whose listing says neither offers no choice,
+  and the gateway MUST refuse an effort its model does not offer.
+- **RUN-092** The chosen effort MUST reach the model the way its API takes it:
+  `reasoning_effort` on an OpenAI-compatible API, or `reasoning: {effort}`
+  when its listing described reasoning as an object (OpenRouter);
+  `output_config.effort` on Anthropic's; on Gemini, a thinking budget for
+  Gemini 2 models (1024, 8192 or 24576 tokens for `low`, `medium`, `high`) and
+  `thinkingLevel` otherwise, always asking for thought summaries. A coding
+  backend MUST pass the effort to its runtime.
+- **RUN-093** Where a listing offers `none`, clients MUST show it as turning
+  reasoning off, and `/effort off` MUST choose it unless the listing has its
+  own `off`.
+- **RUN-094** An agent and an agent profile SHOULD be able to name a default
+  effort for the model they name, used when a conversation starts on that
+  model and only if the model offers it.
+- **RUN-095** Joshua's model listing MUST report, for each loaded model,
+  whether it reasons and the efforts that change what it does, from its chat
+  template (`none` when thinking can be turned off, then the levels the
+  template tells apart), so Joshua models get the same choice as hosted ones.
+
 ## Timing
 
 - **RUN-080** The gateway MUST record, on each reply message, when its model

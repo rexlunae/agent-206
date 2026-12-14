@@ -80,7 +80,7 @@ pub enum ProviderError {
     NoModel,
     #[error("model metadata belongs to another model")]
     ModelMismatch,
-    #[error("Gemini effort mapping is unavailable; clear the effort selection")]
+    #[error("this Gemini model has no such reasoning effort; choose one it lists")]
     GeminiEffort,
     #[error("invalid Gemini model resource")]
     GeminiResource,
@@ -1134,7 +1134,9 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
             "name",
             "context_length",
             "max_output_tokens",
-            item.get("supports_reasoning").and_then(Value::as_bool),
+            item.get("supports_reasoning")
+                .and_then(Value::as_bool)
+                .or_else(|| reasoning_object(item).then_some(true)),
         ),
         ProviderApi::Anthropic => (
             "display_name",
@@ -1153,6 +1155,7 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
     let mut efforts: Vec<String> = item
         .get("supported_reasoning_efforts")
         .or_else(|| item.pointer("/effort/supported_levels"))
+        .or_else(|| item.pointer("/reasoning/supported_efforts"))
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
@@ -1164,7 +1167,20 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
     let mut seen_efforts = BTreeSet::new();
     efforts.retain(|effort| seen_efforts.insert(effort.clone()));
     if config.api == ProviderApi::Gemini {
-        efforts.clear();
+        efforts = if reasoning == Some(true) {
+            gemini_efforts(model)
+                .iter()
+                .map(|e| e.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+    let object = config.api == ProviderApi::OpenAi && reasoning_object(item);
+    if object && efforts.is_empty() {
+        // A catalog that says only that the model reasons: the levels every
+        // reasoning API takes.
+        efforts = ["low", "medium", "high"].map(String::from).to_vec();
     }
     if config.api == ProviderApi::Anthropic
         && let Some(advertised) = item
@@ -1209,6 +1225,7 @@ fn parse_model(config: &ProviderConfig, item: &Value) -> Result<ModelInfo> {
         output_cost_per_token: price(item.pointer("/pricing/completion")),
         reasoning,
         reasoning_efforts: efforts,
+        reasoning_object: object,
         image_input: image_input(config.api, item),
     })
 }
@@ -1230,6 +1247,71 @@ fn image_input(api: ProviderApi, item: &Value) -> Option<bool> {
         }
         ProviderApi::Gemini => None,
     }
+}
+/// Put `effort` on an OpenAI-compatible request the way the model's API
+/// takes it: OpenRouter's `reasoning: {effort}`, or else the top-level
+/// `reasoning_effort` that OpenAI, Joshua and most compatible servers read.
+fn openai_effort(body: &mut Value, info: &ModelInfo, effort: Option<&str>) {
+    if let Some(effort) = effort {
+        if info.reasoning_object {
+            body["reasoning"] = json!({"effort": effort});
+        } else {
+            body["reasoning_effort"] = json!(effort);
+        }
+    }
+}
+/// Whether an OpenAI-compatible catalog entry describes reasoning the way
+/// OpenRouter does: a `reasoning` object, or `reasoning` among its
+/// `supported_parameters`. Such an API takes the effort as
+/// `reasoning: {effort}`.
+fn reasoning_object(item: &Value) -> bool {
+    item.get("reasoning").is_some_and(Value::is_object)
+        || item
+            .get("supported_parameters")
+            .and_then(Value::as_array)
+            .is_some_and(|p| p.iter().any(|v| v.as_str() == Some("reasoning")))
+}
+/// The reasoning efforts a thinking Gemini model takes, by its resource
+/// name. Gemini 2 models take a thinking budget, which these levels map to
+/// ([`gemini_thinking`]); later models take `thinkingLevel`, where `low`
+/// and `high` are the levels every one of them accepts.
+fn gemini_efforts(model: &str) -> &'static [&'static str] {
+    if gemini_budgets(model) {
+        &["low", "medium", "high"]
+    } else {
+        &["low", "high"]
+    }
+}
+/// Whether `model` is a Gemini 2 model, whose thinking is set by a token
+/// budget rather than a level.
+fn gemini_budgets(model: &str) -> bool {
+    model
+        .strip_prefix("models/")
+        .unwrap_or(model)
+        .starts_with("gemini-2")
+}
+/// Gemini's `thinkingConfig` for `effort` on `model`: always asking for
+/// thought summaries, which stream as reasoning.
+fn gemini_thinking(model: &str, effort: Option<&str>) -> Result<Value> {
+    let mut config = json!({"includeThoughts": true});
+    let Some(effort) = effort else {
+        return Ok(config);
+    };
+    check(
+        gemini_efforts(model).contains(&effort),
+        ProviderError::GeminiEffort,
+    )?;
+    if gemini_budgets(model) {
+        let budget = match effort {
+            "low" => 1024,
+            "medium" => 8192,
+            _ => 24576,
+        };
+        config["thinkingBudget"] = json!(budget);
+    } else {
+        config["thinkingLevel"] = json!(effort);
+    }
+    Ok(config)
 }
 fn valid_effort(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && !value.chars().any(char::is_control)
@@ -1292,9 +1374,7 @@ pub async fn complete(
                 // Usage arrives in a final chunk only when asked for.
                 let mut body = json!({"model": model.model, "messages": messages, "stream": true,
                 "stream_options": {"include_usage": true}});
-                if let Some(effort) = &thread.effort {
-                    body["reasoning_effort"] = json!(effort);
-                }
+                openai_effort(&mut body, info, thread.effort.as_deref());
                 if !tools.is_empty() {
                     body["tools"] = tools
                     .iter()
@@ -1324,7 +1404,6 @@ pub async fn complete(
                 (endpoint(config, "messages")?, body)
             }
             ProviderApi::Gemini => {
-                check(thread.effort.is_none(), ProviderError::GeminiEffort)?;
                 let resource = model
                     .model
                     .strip_prefix("models/")
@@ -1352,7 +1431,10 @@ pub async fn complete(
                 // Thought summaries are returned only when asked for, and only
                 // models the API reports as thinking accept the request.
                 if info.reasoning == Some(true) {
-                    body["generationConfig"] = json!({"thinkingConfig": {"includeThoughts": true}});
+                    body["generationConfig"] = json!({"thinkingConfig":
+                        gemini_thinking(&model.model, thread.effort.as_deref())?});
+                } else {
+                    check(thread.effort.is_none(), ProviderError::GeminiEffort)?;
                 }
                 if !tools.is_empty() {
                     let declarations: Vec<_> = tools
@@ -2253,6 +2335,97 @@ pub(crate) fn message_content(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn provider(api: ProviderApi) -> ProviderConfig {
+        ProviderConfig {
+            id: Id::new_v4(),
+            label: Id::new_v4().to_string(),
+            base_url: "https://example.test/v1".into(),
+            credential: None,
+            api,
+        }
+    }
+    #[test]
+    fn catalogs_report_reasoning_controls_the_way_each_api_takes_them() {
+        let openai = provider(ProviderApi::OpenAi);
+        // Joshua and LiteLLM-style catalogs: a flag and the levels.
+        let joshua = parse_model(
+            &openai,
+            &json!({"id": "qwen3", "supports_reasoning": true,
+                "supported_reasoning_efforts": ["none", "high"]}),
+        )
+        .unwrap();
+        assert_eq!(joshua.reasoning, Some(true));
+        assert_eq!(joshua.reasoning_efforts, ["none", "high"]);
+        assert!(!joshua.reasoning_object);
+        let mut body = json!({});
+        openai_effort(&mut body, &joshua, Some("none"));
+        assert_eq!(body, json!({"reasoning_effort": "none"}));
+
+        // OpenRouter: a `reasoning` object with its levels, sent back as one.
+        let routed = parse_model(
+            &openai,
+            &json!({"id": "a/b", "reasoning": {"supported_efforts": ["minimal", "high"]}}),
+        )
+        .unwrap();
+        assert_eq!(routed.reasoning, Some(true));
+        assert_eq!(routed.reasoning_efforts, ["minimal", "high"]);
+        assert!(routed.reasoning_object);
+        let mut body = json!({});
+        openai_effort(&mut body, &routed, Some("high"));
+        assert_eq!(body, json!({"reasoning": {"effort": "high"}}));
+        // Only `supported_parameters` names it: the common levels.
+        let older = parse_model(
+            &openai,
+            &json!({"id": "a/c", "supported_parameters": ["tools", "reasoning"]}),
+        )
+        .unwrap();
+        assert_eq!(older.reasoning_efforts, ["low", "medium", "high"]);
+        assert!(older.reasoning_object);
+        // A plain model gets nothing, and no effort is sent without a choice.
+        let plain = parse_model(&openai, &json!({"id": "gpt"})).unwrap();
+        assert!(plain.reasoning.is_none() && plain.reasoning_efforts.is_empty());
+        let mut body = json!({});
+        openai_effort(&mut body, &plain, None);
+        assert_eq!(body, json!({}));
+
+        // Gemini: levels by generation, only for models that think.
+        let gemini = provider(ProviderApi::Gemini);
+        let model = |name: &str, thinking: bool| {
+            parse_model(&gemini, &json!({"name": name, "thinking": thinking})).unwrap()
+        };
+        assert_eq!(
+            model("models/gemini-2.5-flash", true).reasoning_efforts,
+            ["low", "medium", "high"]
+        );
+        assert_eq!(
+            model("models/gemini-3-pro-preview", true).reasoning_efforts,
+            ["low", "high"]
+        );
+        assert!(
+            model("models/gemini-2.0-flash", false)
+                .reasoning_efforts
+                .is_empty()
+        );
+    }
+    #[test]
+    fn gemini_effort_becomes_a_budget_or_a_level() {
+        assert_eq!(
+            gemini_thinking("models/gemini-2.5-pro", Some("medium")).unwrap(),
+            json!({"includeThoughts": true, "thinkingBudget": 8192})
+        );
+        assert_eq!(
+            gemini_thinking("models/gemini-3-pro-preview", Some("low")).unwrap(),
+            json!({"includeThoughts": true, "thinkingLevel": "low"})
+        );
+        assert_eq!(
+            gemini_thinking("models/gemini-3-pro-preview", None).unwrap(),
+            json!({"includeThoughts": true})
+        );
+        assert!(matches!(
+            gemini_thinking("models/gemini-3-pro-preview", Some("medium")),
+            Err(ProviderError::GeminiEffort)
+        ));
+    }
     #[test]
     fn a_failed_response_keeps_only_its_short_error_code() {
         let code = "model_load_failed".to_owned();
@@ -2349,6 +2522,7 @@ mod tests {
             output_cost_per_token: None,
             reasoning: None,
             reasoning_efforts: vec![],
+            reasoning_object: false,
             image_input: None,
         };
         let (sent, notes) = ImageData::load_message(&images, &message(&staged), &info)

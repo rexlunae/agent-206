@@ -238,6 +238,10 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
         if protocol == ProviderApi::Anthropic {
             thread.effort = Some(api.effort.clone());
             assert_eq!(model.reasoning_efforts, vec![api.effort.clone()]);
+        } else {
+            // A thinking Gemini 3 model takes `thinkingLevel`.
+            assert_eq!(model.reasoning_efforts, ["low", "high"]);
+            thread.effort = Some("high".into());
         }
         let prompt = Id::new_v4().to_string();
         let (progress, mut deltas) = tokio::sync::mpsc::channel(64);
@@ -272,6 +276,10 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
             ProviderApi::Gemini => {
                 assert_eq!(request["systemInstruction"]["parts"][0]["text"], prompt);
                 assert_eq!(request["contents"][0]["parts"][0]["text"], api.text);
+                assert_eq!(
+                    request["generationConfig"]["thinkingConfig"],
+                    json!({"includeThoughts": true, "thinkingLevel": "high"})
+                );
             }
             _ => unreachable!(),
         }
@@ -694,6 +702,7 @@ fn model_info(api: ProviderApi, provider: Id) -> ModelInfo {
         output_cost_per_token: None,
         reasoning: None,
         reasoning_efforts: vec![],
+        reasoning_object: false,
         image_input: None,
     }
 }

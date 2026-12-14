@@ -338,7 +338,15 @@ fn RunSettings(thread: Thread, running: bool, switching: model_selector::Switchi
         vec![]
     } else {
         std::iter::once(SelectChoice::new("", "Auto effort"))
-            .chain(efforts.into_iter().map(|v| SelectChoice::new(v.clone(), v)))
+            .chain(efforts.into_iter().map(|v| {
+                // `none` turns reasoning off where the API can.
+                let label = if v == "none" {
+                    "No reasoning".to_owned()
+                } else {
+                    v.clone()
+                };
+                SelectChoice::new(v, label)
+            }))
             .collect()
     };
     // Approval modes shape the native run engine's asking; other backends
@@ -479,6 +487,7 @@ mod tests {
                 output_cost_per_token: None,
                 reasoning: None,
                 reasoning_efforts: vec![],
+                reasoning_object: false,
                 image_input: Some(true),
             }],
             balance: None,
