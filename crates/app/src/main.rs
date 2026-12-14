@@ -723,6 +723,14 @@ mod native {
             /// Do not automatically register a chat provider when running.
             #[arg(long)]
             no_provider: bool,
+            /// GPU backend to build joshua with (cuda, metal, opencl, vulkan,
+            /// sycl); repeat for several. Without it or --cpu-only, install
+            /// builds the supported backends it finds on the host.
+            #[arg(long = "gpu-backend", conflicts_with = "cpu_only")]
+            gpu_backends: Vec<a206_core::JoshuaBackend>,
+            /// Build joshua without GPU backends.
+            #[arg(long)]
+            cpu_only: bool,
         },
         /// Remove a stopped Joshua engine instance by id or name.
         Remove { instance: String },
@@ -1837,6 +1845,8 @@ mod native {
                             workers,
                             credential,
                             no_provider,
+                            gpu_backends,
+                            cpu_only,
                         } => {
                             let host = match remote {
                                 Some(endpoint) => a206_core::JoshuaHost::Ssh {
@@ -1860,6 +1870,8 @@ mod native {
                                     },
                                     credential,
                                     auto_register_provider: !no_provider,
+                                    build_backends: (cpu_only || !gpu_backends.is_empty())
+                                        .then_some(gpu_backends),
                                 },
                             }
                         }
