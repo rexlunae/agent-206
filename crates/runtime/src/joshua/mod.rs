@@ -373,6 +373,20 @@ const CUDA_BIN: &str = "/usr/local/cuda/bin:/opt/cuda/bin";
 /// host's loader is not configured for them.
 const CUDA_LIB: &str = "/usr/local/cuda/lib64:/opt/cuda/lib64";
 
+/// The `PATH` a local `cargo install` runs with: the host's own `PATH` behind
+/// `~/.cargo/bin` (a gateway started outside a login shell does not have it)
+/// and, for a CUDA build, the CUDA toolkit's directory.
+fn local_install_path(home: &Path, cuda: bool) -> std::ffi::OsString {
+    let mut path = home.join(".cargo/bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    if cuda {
+        path.push(":");
+        path.push(CUDA_BIN);
+    }
+    path
+}
+
 /// The name of a build with `backends`: its sorted feature names, or `cpu`.
 fn build_key(backends: &[JoshuaBackend]) -> String {
     let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
@@ -1253,17 +1267,12 @@ where
     let root = build_root(backends);
     let mut cmd = match host {
         JoshuaHost::Local => {
-            let home = std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?;
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?);
             let mut c = Command::new("cargo");
             c.args(&args)
                 .arg("--root")
-                .arg(PathBuf::from(home).join(&root));
-            if cuda && let Some(path) = std::env::var_os("PATH") {
-                let mut path = path;
-                path.push(":");
-                path.push(CUDA_BIN);
-                c.env("PATH", path);
-            }
+                .arg(home.join(&root))
+                .env("PATH", local_install_path(&home, cuda));
             c
         }
         JoshuaHost::Ssh { endpoint, .. } => {
@@ -1814,6 +1823,26 @@ mod tests {
         let at = args.iter().position(|a| a == "--features").unwrap();
         assert_eq!(args[at + 1], "cuda,vulkan");
         assert_eq!(args.last().map(String::as_str), Some("--force"));
+    }
+
+    #[test]
+    fn local_install_path_finds_cargo_and_the_cuda_toolkit() {
+        let home = Path::new("/home/someone");
+        let plain = local_install_path(home, false);
+        let plain = plain.to_string_lossy();
+        assert!(
+            plain.starts_with("/home/someone/.cargo/bin:"),
+            "cargo bin must lead PATH: {plain}"
+        );
+        assert!(!plain.contains(CUDA_BIN));
+
+        let cuda = local_install_path(home, true);
+        let cuda = cuda.to_string_lossy();
+        assert!(cuda.starts_with("/home/someone/.cargo/bin:"));
+        assert!(
+            cuda.ends_with(&format!(":{CUDA_BIN}")),
+            "CUDA toolkit must be on PATH: {cuda}"
+        );
     }
 
     #[test]
