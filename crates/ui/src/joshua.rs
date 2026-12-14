@@ -4,8 +4,9 @@
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
     Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, Download,
-    DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaHost, JoshuaInstanceConfig,
-    JoshuaInstanceState, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+    DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaBackend, JoshuaHost,
+    JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaRunState,
+    JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
 use fc_dioxus::prelude::*;
 
@@ -47,6 +48,10 @@ struct InstanceDraft {
     workers: String,
     credential: String,
     auto_register_provider: bool,
+    /// `None` builds the host's recommended backends.
+    build_backends: Option<Vec<JoshuaBackend>>,
+    /// The host's probed backends, shown beside the choice.
+    host_backends: Option<JoshuaHostBackends>,
 }
 
 impl InstanceDraft {
@@ -65,6 +70,8 @@ impl InstanceDraft {
             workers: String::new(),
             credential: String::new(),
             auto_register_provider: true,
+            build_backends: None,
+            host_backends: None,
         }
     }
 
@@ -73,6 +80,13 @@ impl InstanceDraft {
             name: "Remote Joshua".to_owned(),
             is_ssh: true,
             ..Self::local_preset(next_port)
+        }
+    }
+
+    fn from_state(instance: &JoshuaInstanceState) -> Self {
+        Self {
+            host_backends: instance.host_backends.clone(),
+            ..Self::from_config(&instance.config)
         }
     }
 
@@ -102,6 +116,8 @@ impl InstanceDraft {
             workers: config.options.workers.join(", "),
             credential: config.credential.clone().unwrap_or_default(),
             auto_register_provider: config.auto_register_provider,
+            build_backends: config.build_backends.clone(),
+            host_backends: None,
         }
     }
 
@@ -180,7 +196,58 @@ impl InstanceDraft {
             },
             credential,
             auto_register_provider: self.auto_register_provider,
+            build_backends: self.build_backends.clone(),
         })
+    }
+}
+
+fn backend_names(backends: &[JoshuaBackend]) -> String {
+    if backends.is_empty() {
+        return "none".to_owned();
+    }
+    backends
+        .iter()
+        .map(|backend| backend.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What an install builds, in words: the chosen backends, or what the host
+/// probe recommends.
+fn build_summary(config: &JoshuaInstanceConfig, host: Option<&JoshuaHostBackends>) -> String {
+    match (&config.build_backends, host) {
+        (Some(chosen), _) if chosen.is_empty() => "CPU only (chosen)".to_owned(),
+        (Some(chosen), _) => format!("{} (chosen)", backend_names(chosen)),
+        (None, Some(host)) if host.recommended().is_empty() => {
+            "Automatic: CPU only on this host".to_owned()
+        }
+        (None, Some(host)) => format!("Automatic: {}", backend_names(&host.recommended())),
+        (None, None) => "Automatic: checked when installing".to_owned(),
+    }
+}
+
+/// One backend's build checkbox, its own component so it owns its memo.
+#[component]
+fn BackendChoice(backend: JoshuaBackend, mut selected: Signal<Vec<JoshuaBackend>>) -> Element {
+    let checked = use_memo(move || CheckState::from(selected.read().contains(&backend)));
+    let label = if backend.experimental() {
+        format!("{} (experimental)", backend.label())
+    } else {
+        backend.label().to_owned()
+    };
+    rsx! {
+        Checkbox {
+            label: rsx! { "{label}" },
+            checked: ReadSignal::from(checked),
+            onchange: move |on: bool| {
+                let mut list = selected.write();
+                list.retain(|b| *b != backend);
+                if on {
+                    list.push(backend);
+                    list.sort_unstable();
+                }
+            },
+        }
     }
 }
 
@@ -351,8 +418,8 @@ pub(crate) fn JoshuaContent() -> Element {
                                     active_tab,
                                     busy,
                                     action_error,
-                                    onedit: move |cfg: JoshuaInstanceConfig| {
-                                        form_draft.set(Some(InstanceDraft::from_config(&cfg)));
+                                    onedit: move |draft: InstanceDraft| {
+                                        form_draft.set(Some(draft));
                                     },
                                 }
                             }
@@ -383,13 +450,12 @@ fn InstanceWorkspace(
     mut active_tab: Signal<String>,
     mut busy: Signal<bool>,
     mut action_error: Signal<Option<ErrorReport>>,
-    onedit: EventHandler<JoshuaInstanceConfig>,
+    onedit: EventHandler<InstanceDraft>,
 ) -> Element {
     let overlays = crate::overlays::Overlays::listener();
     let state = use_context::<State>();
     let navigator = use_navigator();
     let id = instance.config.id;
-    let config = instance.config.clone();
     let (tone, status_label) = run_state_badge(&instance.run_state);
     let managed_running = instance.run_state.is_managed_running();
     let starting = matches!(instance.run_state, JoshuaRunState::Starting);
@@ -478,8 +544,8 @@ fn InstanceWorkspace(
                             availability: Availability::enabled_when(!busy()),
                             aria_haspopup: "dialog",
                             onclick: {
-                                let cfg = config.clone();
-                                move |_| onedit.call(cfg.clone())
+                                let draft = InstanceDraft::from_state(&instance);
+                                move |_| onedit.call(draft.clone())
                             },
                             "Edit"
                         }
@@ -974,7 +1040,7 @@ fn DeployTab(
     instance: JoshuaInstanceState,
     busy: Signal<bool>,
     oncommand: EventHandler<Command>,
-    onedit: EventHandler<JoshuaInstanceConfig>,
+    onedit: EventHandler<InstanceDraft>,
 ) -> Element {
     let id = instance.config.id;
     let external = instance.run_state.is_external();
@@ -1065,8 +1131,8 @@ fn DeployTab(
                             variant: ButtonVariant::Secondary,
                             aria_haspopup: "dialog",
                             onclick: {
-                                let cfg = instance.config.clone();
-                                move |_| onedit.call(cfg.clone())
+                                let draft = InstanceDraft::from_state(&instance);
+                                move |_| onedit.call(draft.clone())
                             },
                             "Edit configuration"
                         }
@@ -1091,6 +1157,7 @@ fn DeployTab(
                             Some(n_ctx) => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{n_ctx}" } },
                             None => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{DEFAULT_JOSHUA_N_CTX} (default)" } },
                         }
+                        DescriptionItem { term: rsx! { "GPU backends (build)" }, "{build_summary(&instance.config, instance.host_backends.as_ref())}" }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
                             DescriptionItem { term: rsx! { "Tool-call parser" }, "{parser}" }
                         }
@@ -1132,6 +1199,18 @@ fn InstanceFormDialog(
     let mut workers = use_signal(|| initial.workers);
     let mut credential = use_signal(|| initial.credential);
     let mut auto_register = use_signal(|| initial.auto_register_provider);
+    let host_backends = initial.host_backends.clone();
+    let mut choose_backends = use_signal(|| initial.build_backends.is_some());
+    let chosen_backends = use_signal(|| {
+        initial.build_backends.clone().unwrap_or_else(|| {
+            initial
+                .host_backends
+                .as_ref()
+                .map(JoshuaHostBackends::recommended)
+                .unwrap_or_default()
+        })
+    });
+    let choose_backends_state = use_memo(move || CheckState::from(choose_backends()));
     let mut start_after_save = use_signal(|| !is_edit);
     let mut problem = use_signal(|| None::<FormProblem>);
     let mut failure = use_signal(|| None::<ErrorReport>);
@@ -1155,6 +1234,8 @@ fn InstanceFormDialog(
             workers: workers(),
             credential: credential(),
             auto_register_provider: auto_register(),
+            build_backends: choose_backends().then(|| chosen_backends.cloned()),
+            host_backends: None,
         };
         match draft.validate() {
             Err(found) => problem.set(Some(found)),
@@ -1311,6 +1392,34 @@ fn InstanceFormDialog(
                     }
                 }
                 Disclosure {
+                    summary: rsx! { "GPU backends" },
+                    hint: rsx! { "Which accelerators install and update build into joshua" },
+                    Stack {
+                        match &host_backends {
+                            Some(found) => rsx! {
+                                Text { "Found on this host: {backend_names(&found.ready)}." }
+                                if !found.missing_toolkit.is_empty() {
+                                    Text { "GPU found but its build toolkit is missing: {backend_names(&found.missing_toolkit)}. Install the toolkit (for CUDA, nvcc from the CUDA toolkit) to build it." }
+                                }
+                            },
+                            None => rsx! { Text { "Refresh the instance to check this host's GPUs." } },
+                        }
+                        Checkbox {
+                            label: rsx! { "Choose backends myself" },
+                            checked: ReadSignal::from(choose_backends_state),
+                            onchange: move |v: bool| choose_backends.set(v),
+                        }
+                        if choose_backends() {
+                            for backend in JoshuaBackend::ALL {
+                                BackendChoice { key: "{backend.feature()}", backend, selected: chosen_backends }
+                            }
+                            Text { "Leave every box empty to build for CPU only. Changes apply on the next install or update." }
+                        } else {
+                            Text { "Automatic: builds the supported backends found when installing (CUDA, Metal), else CPU only." }
+                        }
+                    }
+                }
+                Disclosure {
                     summary: rsx! { "Engine launch options" },
                     hint: rsx! { "Device, context window, tool parser, and distributed workers" },
                     Stack {
@@ -1461,6 +1570,7 @@ mod tests {
                 local_port: 18080,
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
+                build_backends: None,
                 options: Default::default(),
                 credential: None,
             });
@@ -1499,6 +1609,7 @@ mod tests {
                 local_port: 18080,
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
+                build_backends: None,
                 options: Default::default(),
                 credential: None,
             });

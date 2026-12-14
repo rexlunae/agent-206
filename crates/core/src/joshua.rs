@@ -74,6 +74,101 @@ pub struct JoshuaServeOptions {
     pub workers: Vec<String>,
 }
 
+/// A GPU backend `joshua` can be built with (a Cargo feature of the joshua
+/// crate). Joshua picks the first one it was built with that works at
+/// runtime, in the order of [`JoshuaBackend::ALL`], and falls back to CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoshuaBackend {
+    Cuda,
+    Metal,
+    Opencl,
+    Vulkan,
+    Sycl,
+}
+
+impl JoshuaBackend {
+    pub const ALL: [Self; 5] = [
+        Self::Cuda,
+        Self::Metal,
+        Self::Opencl,
+        Self::Vulkan,
+        Self::Sycl,
+    ];
+
+    /// The joshua crate's Cargo feature for this backend.
+    pub fn feature(self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::Opencl => "opencl",
+            Self::Vulkan => "vulkan",
+            Self::Sycl => "sycl",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA (NVIDIA)",
+            Self::Metal => "Metal (Apple)",
+            Self::Opencl => "OpenCL",
+            Self::Vulkan => "Vulkan",
+            Self::Sycl => "SYCL (Intel oneAPI)",
+        }
+    }
+
+    /// Whether Joshua treats this backend as early bring-up rather than a
+    /// supported accelerator; such backends are never chosen automatically.
+    pub fn experimental(self) -> bool {
+        matches!(self, Self::Opencl | Self::Vulkan | Self::Sycl)
+    }
+}
+
+impl std::str::FromStr for JoshuaBackend {
+    type Err = UnknownJoshuaBackend;
+
+    /// Parse a backend by its Cargo feature name (`cuda`, `metal`, ...).
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|backend| backend.feature().eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| UnknownJoshuaBackend {
+                name: name.to_owned(),
+            })
+    }
+}
+
+/// A backend name that is none of [`JoshuaBackend::ALL`]'s features.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown Joshua GPU backend '{name}' (expected cuda, metal, opencl, vulkan or sycl)")]
+pub struct UnknownJoshuaBackend {
+    pub name: String,
+}
+
+/// Which GPU backends a host can build and run, from probing it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaHostBackends {
+    /// Backends whose hardware or runtime and build toolkit were both found.
+    #[serde(default)]
+    pub ready: Vec<JoshuaBackend>,
+    /// Backends whose hardware was found but whose build toolkit was not
+    /// (an NVIDIA GPU without the CUDA toolkit's `nvcc`).
+    #[serde(default)]
+    pub missing_toolkit: Vec<JoshuaBackend>,
+}
+
+impl JoshuaHostBackends {
+    /// The backends an install builds when the instance chooses none: every
+    /// ready backend that is not experimental.
+    pub fn recommended(&self) -> Vec<JoshuaBackend> {
+        self.ready
+            .iter()
+            .copied()
+            .filter(|backend| !backend.experimental())
+            .collect()
+    }
+}
+
 /// Persisted configuration for one Joshua engine instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoshuaInstanceConfig {
@@ -95,6 +190,10 @@ pub struct JoshuaInstanceConfig {
     /// Automatically register and refresh an OpenAI-compatible provider while running.
     #[serde(default = "default_true")]
     pub auto_register_provider: bool,
+    /// GPU backends to build `joshua` with on install or update. `None`
+    /// builds the host's recommended backends, probed at install time.
+    #[serde(default)]
+    pub build_backends: Option<Vec<JoshuaBackend>>,
 }
 
 impl JoshuaInstanceConfig {
@@ -198,6 +297,14 @@ pub struct JoshuaInstanceState {
     /// Bounded tail of deploy/install output lines.
     #[serde(default)]
     pub deploy_log: Vec<String>,
+    /// GPU backends found on this host by the last refresh or install.
+    #[serde(default)]
+    pub host_backends: Option<JoshuaHostBackends>,
+    /// The backends of the build this instance installed and launches, each
+    /// build in its own root; `None` for an instance installed before builds
+    /// had their own roots, which launches any `joshua` on the host account.
+    #[serde(default)]
+    pub installed_backends: Option<Vec<JoshuaBackend>>,
 }
 
 impl JoshuaInstanceState {
@@ -211,6 +318,8 @@ impl JoshuaInstanceState {
             models: Vec::new(),
             deploy_running: false,
             deploy_log: Vec::new(),
+            host_backends: None,
+            installed_backends: None,
         }
     }
 
