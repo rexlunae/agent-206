@@ -14,6 +14,48 @@ use url::Url;
 pub const DEFAULT_HUB_ORIGIN: &str = "https://huggingface.co";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_LIMIT: u16 = 50;
+/// Where a repo keeps the tokenizer Joshua reads, in order of preference.
+const TOKENIZER_PATHS: [&str; 2] = ["tokenizer-compat/tokenizer.json", "tokenizer.json"];
+/// How many `base_model` entries are searched for a tokenizer.
+const MAX_BASE_MODELS: usize = 4;
+/// The largest tokenizer that is downloaded; real ones are tens of MiB at most.
+pub const MAX_TOKENIZER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A tokenizer file on the Hub and how to check what was downloaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubTokenizer {
+    pub repo: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub digest: HubDigest,
+    pub download_url: String,
+}
+
+/// The digest the Hub lists for a file: an LFS object's SHA-256, or the
+/// git blob SHA-1 of a file stored directly in the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HubDigest {
+    Sha256(String),
+    GitBlob(String),
+}
+
+impl HubDigest {
+    /// Whether `bytes` are the file this digest names.
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        use sha1::Digest as _;
+        match self {
+            Self::Sha256(expected) => {
+                format!("{:x}", sha2::Sha256::digest(bytes)).eq_ignore_ascii_case(expected)
+            }
+            Self::GitBlob(expected) => {
+                let mut hasher = sha1::Sha1::new();
+                hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
+                hasher.update(bytes);
+                format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+            }
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
@@ -125,23 +167,7 @@ impl HubClient {
                 repo: repo.to_owned(),
             });
         }
-        let mut url = self
-            .origin
-            .join(&format!("api/models/{repo}/tree/main"))
-            .map_err(HubError::InvalidOrigin)?;
-        url.query_pairs_mut().append_pair("recursive", "true");
-
-        let resp = self.http.get(url).send().await.map_err(HubError::Request)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(HubError::HttpStatus {
-                status: status.as_u16(),
-                detail: truncate_detail(&body),
-            });
-        }
-
-        let entries: Vec<TreeEntry> = resp.json().await.map_err(HubError::Decode)?;
+        let entries = self.tree(repo).await?;
         let mut files: Vec<HubGgufFile> = entries
             .into_iter()
             .filter(|entry| {
@@ -174,6 +200,116 @@ impl HubClient {
             .collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(files)
+    }
+
+    /// Every entry of `repo`'s main branch, recursively.
+    async fn tree(&self, repo: &str) -> Result<Vec<TreeEntry>> {
+        let mut url = self
+            .origin
+            .join(&format!("api/models/{repo}/tree/main"))
+            .map_err(HubError::InvalidOrigin)?;
+        url.query_pairs_mut().append_pair("recursive", "true");
+        let resp = self.http.get(url).send().await.map_err(HubError::Request)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HubError::HttpStatus {
+                status: status.as_u16(),
+                detail: truncate_detail(&body),
+            });
+        }
+        resp.json().await.map_err(HubError::Decode)
+    }
+
+    /// The repositories `repo`'s model card names as its `base_model`.
+    async fn base_models(&self, repo: &str) -> Result<Vec<String>> {
+        let url = self
+            .origin
+            .join(&format!("api/models/{repo}"))
+            .map_err(HubError::InvalidOrigin)?;
+        let resp = self.http.get(url).send().await.map_err(HubError::Request)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HubError::HttpStatus {
+                status: status.as_u16(),
+                detail: truncate_detail(&body),
+            });
+        }
+        let info: RawModelInfo = resp.json().await.map_err(HubError::Decode)?;
+        let base = info
+            .card_data
+            .map(|card| card.base_model)
+            .unwrap_or_default();
+        Ok(match base {
+            BaseModel::None | BaseModel::Other(_) => Vec::new(),
+            BaseModel::One(id) => vec![id],
+            BaseModel::Many(ids) => ids,
+        }
+        .into_iter()
+        .filter(|id| valid_repo_id(id) && id != repo)
+        .take(MAX_BASE_MODELS)
+        .collect())
+    }
+
+    /// The `tokenizer.json` Joshua needs beside a GGUF from `repo_id`: the
+    /// repo's own, else its base model's. GGUF repos often ship without one.
+    /// A `tokenizer-compat/tokenizer.json` is preferred where a repo has both,
+    /// since it exists for loaders that cannot read the newer format.
+    pub async fn find_tokenizer(&self, repo_id: &str) -> Result<Option<HubTokenizer>> {
+        let repo = repo_id.trim().trim_matches('/');
+        if !valid_repo_id(repo) {
+            return Err(HubError::InvalidRepoId {
+                repo: repo.to_owned(),
+            });
+        }
+        if let Some(found) = self.tokenizer_in(repo, self.tree(repo).await?) {
+            return Ok(Some(found));
+        }
+        for base in self.base_models(repo).await? {
+            // A base model that is gated, renamed or deleted is skipped; the
+            // next one may still serve a tokenizer.
+            match self.tree(&base).await {
+                Ok(entries) => {
+                    if let Some(found) = self.tokenizer_in(&base, entries) {
+                        return Ok(Some(found));
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    repo = %base,
+                    error = &error as &dyn std::error::Error,
+                    "could not list base model files"
+                ),
+            }
+        }
+        Ok(None)
+    }
+
+    fn tokenizer_in(&self, repo: &str, entries: Vec<TreeEntry>) -> Option<HubTokenizer> {
+        TOKENIZER_PATHS.iter().find_map(|wanted| {
+            let entry = entries
+                .iter()
+                .find(|entry| entry.kind == "file" && entry.path == *wanted)?;
+            let lfs = entry.lfs.as_ref();
+            let digest = match lfs.and_then(|lfs| lfs.oid.as_deref()) {
+                Some(oid) if is_sha256_hex(oid) => HubDigest::Sha256(oid.to_ascii_lowercase()),
+                Some(_) => return None,
+                None => HubDigest::GitBlob(
+                    entry
+                        .oid
+                        .as_deref()
+                        .filter(|oid| is_sha1_hex(oid))?
+                        .to_ascii_lowercase(),
+                ),
+            };
+            Some(HubTokenizer {
+                repo: repo.to_owned(),
+                path: entry.path.clone(),
+                size_bytes: lfs.and_then(|lfs| lfs.size).unwrap_or(entry.size),
+                digest,
+                download_url: self.resolve_download_url(repo, &entry.path).ok()?,
+            })
+        })
     }
 
     /// Build a validated direct download URL for a file inside a Hub repo.
@@ -241,6 +377,10 @@ pub fn valid_file_path(path: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     })
+}
+
+fn is_sha1_hex(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -342,7 +482,32 @@ struct TreeEntry {
     #[serde(default)]
     size: u64,
     #[serde(default)]
+    oid: Option<String>,
+    #[serde(default)]
     lfs: Option<LfsMetadata>,
+}
+
+#[derive(Deserialize)]
+struct RawModelInfo {
+    #[serde(rename = "cardData", default)]
+    card_data: Option<RawCardData>,
+}
+
+#[derive(Deserialize)]
+struct RawCardData {
+    #[serde(default)]
+    base_model: BaseModel,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum BaseModel {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
+    /// Any other shape names no usable repository.
+    Other(serde::de::IgnoredAny),
 }
 
 #[derive(Deserialize)]
@@ -474,5 +639,89 @@ mod tests {
                 .download_url
                 .ends_with(&format!("/{repo_id}/resolve/main/{file_a}"))
         );
+    }
+
+    #[test]
+    fn digests_check_lfs_sha256_and_git_blob_sha1() {
+        // `printf 'hello\n' | git hash-object --stdin` and `sha256sum`.
+        let git = HubDigest::GitBlob("ce013625030ba8dba906f756967f9e9ca394464a".into());
+        assert!(git.matches(b"hello\n"));
+        assert!(!git.matches(b"hello"));
+        let lfs = HubDigest::Sha256(
+            "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03".into(),
+        );
+        assert!(lfs.matches(b"hello\n"));
+        assert!(!lfs.matches(b"hullo\n"));
+    }
+
+    #[tokio::test]
+    async fn a_tokenizer_is_found_in_the_repo_or_else_its_base_model() {
+        let blob = "ce013625030ba8dba906f756967f9e9ca394464a";
+        let sha = "b".repeat(64);
+        let sha_for_tree = sha.clone();
+        let app = Router::new()
+            .route(
+                "/api/models/{ns}/{name}/tree/main",
+                get(
+                    move |axum::extract::Path((ns, name)): axum::extract::Path<(String, String)>| {
+                        let sha = sha_for_tree.clone();
+                        async move {
+                            Json(match (ns.as_str(), name.as_str()) {
+                                ("own", _) => json!([
+                                    {"type": "file", "path": "m.gguf", "size": 1},
+                                    {"type": "file", "path": "tokenizer.json", "size": 6, "oid": blob},
+                                    {"type": "file", "path": "tokenizer-compat/tokenizer.json", "size": 1,
+                                     "oid": "c".repeat(40), "lfs": {"oid": sha, "size": 7}}
+                                ]),
+                                ("quant" | "gated" | "lone", _) => json!([
+                                    {"type": "file", "path": "m.gguf", "size": 1}
+                                ]),
+                                _ => json!([
+                                    {"type": "file", "path": "tokenizer.json", "size": 6, "oid": blob}
+                                ]),
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/api/models/{ns}/{name}",
+                get(
+                    |axum::extract::Path((ns, _)): axum::extract::Path<(String, String)>| async move {
+                        Json(match ns.as_str() {
+                            "quant" => json!({"cardData": {"base_model": ["gated/base", "org/base"]}}),
+                            "lone" => json!({"cardData": {"base_model": {"odd": true}}}),
+                            _ => json!({}),
+                        })
+                    },
+                ),
+            );
+        let origin = spawn_mock_hub(app).await;
+        let client = HubClient::with_origin(&origin).unwrap();
+
+        let own = client.find_tokenizer("own/m-GGUF").await.unwrap().unwrap();
+        assert_eq!(own.repo, "own/m-GGUF");
+        assert_eq!(
+            own.path, "tokenizer-compat/tokenizer.json",
+            "compat is preferred"
+        );
+        assert_eq!(own.size_bytes, 7);
+        assert_eq!(own.digest, HubDigest::Sha256(sha));
+
+        let base = client
+            .find_tokenizer("quant/m-GGUF")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(base.repo, "org/base", "a base model without one is skipped");
+        assert_eq!(base.digest, HubDigest::GitBlob(blob.into()));
+        assert!(
+            base.download_url
+                .ends_with("/org/base/resolve/main/tokenizer.json")
+        );
+
+        let lone = client.find_tokenizer("lone/m-GGUF").await.unwrap();
+        assert!(lone.is_none(), "an unusual base_model shape names nothing");
+        assert!(client.find_tokenizer("gated/m").await.unwrap().is_none());
     }
 }
