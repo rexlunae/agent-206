@@ -365,6 +365,7 @@ dependencies = [
  "a206-protocol",
  "a206-runtime",
  "a206-vault-channel",
+ "a206-vault-types",
  "arboard",
  "base64 0.22.1",
  "dioxus",

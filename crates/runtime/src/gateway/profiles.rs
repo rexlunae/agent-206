@@ -118,6 +118,16 @@ impl Gateway {
             parent_thread.subagent_models.contains(&model),
             GatewayError::Denied("model is not one of this agent's helper models"),
         )?;
+        // An agent whose own capabilities turn helpers off starts none
+        // (RUN-058).
+        check(
+            parent_thread.agent.is_none()
+                || parent_thread
+                    .grant
+                    .capabilities
+                    .contains(&a206_core::Capability::SpawnAgent),
+            GatewayError::Denied("this agent may not start helpers"),
+        )?;
         let carrier = carrier(&store, parent)?.ok_or(GatewayError::Denied(
             "helpers that work as an agent start only in an agent's conversation",
         ))?;

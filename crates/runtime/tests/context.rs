@@ -414,6 +414,83 @@ async fn the_user_can_compact_without_a_known_limit() {
 }
 
 #[tokio::test]
+async fn a_context_length_refusal_compacts_and_retries_the_round_once() {
+    let limit = limit();
+    let mut rig = rig(ProviderApi::OpenAi, Some(limit), None).await;
+    let first = rig.turn(1).await;
+    let second = rig.turn(1).await;
+    let before = rig.thread().usage_total;
+
+    let asked = nonce();
+    let run = rig.send(rig.thread, &asked);
+    let refused = rig.next().await;
+    assert!(mentions(&refused.body, &asked));
+    refused.refuse_code(400, "context_length_exceeded");
+
+    // The refused round's history is summarized, then the same round is sent
+    // again with the summary in place of the earliest turn.
+    let summary_request = rig.next().await;
+    assert!(
+        mentions(&summary_request.body, &first.0),
+        "{:?}",
+        summary_request.body
+    );
+    assert!(
+        mentions(&summary_request.body, &first.1),
+        "{:?}",
+        summary_request.body
+    );
+    for text in [&second.0, &second.1, &asked] {
+        assert!(
+            !mentions(&summary_request.body, text),
+            "{:?}",
+            summary_request.body
+        );
+    }
+    assert!(offered(ProviderApi::OpenAi, &summary_request.body).is_empty());
+    let (summary, summary_input) = (nonce(), u64::from(Id::new_v4().as_u128() as u16) + 1);
+    summary_request
+        .respond(text_response_reporting(
+            ProviderApi::OpenAi,
+            &summary,
+            summary_input,
+        ))
+        .await;
+
+    let retried = rig.next().await;
+    for text in [&summary, &second.0, &second.1, &asked] {
+        assert!(mentions(&retried.body, text), "{:?}", retried.body);
+    }
+    assert!(!mentions(&retried.body, &first.0), "{:?}", retried.body);
+    let final_input = u64::from(Id::new_v4().as_u128() as u16) + 1;
+    retried
+        .respond(text_response_reporting(
+            ProviderApi::OpenAi,
+            &nonce(),
+            final_input,
+        ))
+        .await;
+
+    let thread = finished(run).await;
+    assert_eq!(thread.state, RunState::Complete);
+    let found = summaries(&thread);
+    assert_eq!(found.len(), 1);
+    let record = found[0].compaction.as_ref().unwrap();
+    assert_eq!(record.trigger, CompactionTrigger::Automatic);
+    assert_eq!(record.messages, 2);
+    assert_eq!(record.input_tokens, Some(1));
+    assert_eq!(found[0].text, summary);
+    assert_eq!(
+        thread.run_usage.unwrap().input_tokens,
+        Some(summary_input + final_input)
+    );
+    assert_eq!(thread.usage.unwrap().input_tokens, Some(final_input));
+    // The refused request is counted as incomplete; summary and retry report.
+    assert_eq!(thread.usage_total.incomplete, before.incomplete + 1);
+    assert_eq!(thread.usage_total.reports, before.reports + 2);
+}
+
+#[tokio::test]
 async fn cancelling_a_compaction_leaves_the_conversation_unchanged() {
     for api in PROTOCOLS {
         // Asked for by the user.

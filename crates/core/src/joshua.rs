@@ -262,6 +262,10 @@ pub struct JoshuaModelInfo {
     /// Active or advertised context window length, when known.
     #[serde(default)]
     pub n_ctx: Option<u32>,
+    /// The context window the model was trained with (`max_context_length`
+    /// from `/v1/models`), when the server reports it.
+    #[serde(default)]
+    pub max_context_length: Option<u32>,
     /// Compute backend label reported by `/status` (e.g. `cuda`, `metal`, `cpu`).
     #[serde(default)]
     pub backend: Option<String>,

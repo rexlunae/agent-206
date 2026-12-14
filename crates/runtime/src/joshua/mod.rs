@@ -859,6 +859,7 @@ fn collect_ggufs(root: &Path, current: &Path, depth: usize, out: &mut Vec<Joshua
                 quantization,
                 loaded: false,
                 n_ctx: None,
+                max_context_length: None,
                 backend: None,
                 in_flight: None,
                 max_concurrency: None,
@@ -917,12 +918,16 @@ pub async fn probe_instance(
                         quantization: crate::hub::parse_quantization(Path::new(&entry.id)),
                         loaded: false,
                         n_ctx: entry.context_length,
+                        max_context_length: entry.max_context_length,
                         backend: None,
                         in_flight: None,
                         max_concurrency: None,
                     });
                 if item.n_ctx.is_none() {
                     item.n_ctx = entry.context_length;
+                }
+                if entry.max_context_length.is_some() {
+                    item.max_context_length = entry.max_context_length;
                 }
             }
             let version = if let Ok(st) = status_res {
@@ -936,6 +941,7 @@ pub async fn probe_instance(
                             quantization: crate::hub::parse_quantization(Path::new(&loaded.id)),
                             loaded: true,
                             n_ctx: loaded.n_ctx,
+                            max_context_length: None,
                             backend: loaded.backend.clone(),
                             in_flight: loaded.in_flight,
                             max_concurrency: loaded.max_concurrency,

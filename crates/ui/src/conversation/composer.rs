@@ -9,7 +9,8 @@ use fc_dioxus::prelude::*;
 mod attach;
 mod model_selector;
 mod usage;
-use attach::{AttachButton, StagedAttachments, rejected};
+use attach::{AttachButton, FolderButton, PathSuggestions, StagedAttachments, rejected};
+pub(super) use attach::{attachment_icon, attachment_label};
 
 /// What a conversation's composer offers.
 #[derive(Debug, PartialEq)]
@@ -76,6 +77,17 @@ pub(super) fn Composer(
         model_selector::switched_to(switching.read().as_ref(), id, thread.model.as_ref()).is_some();
     // An ACP agent runs on its own model choice.
     let has_model = !switched && (thread.model.is_some() || thread.backend == CodingBackend::Acp);
+    // Whether the conversation's model takes images, as its catalog lists it.
+    // An ACP agent picks its own model, so no catalog entry speaks for it.
+    let image_input = crate::use_thread_with(id, |thread, snapshot| {
+        if thread.backend == CodingBackend::Acp {
+            return None;
+        }
+        Selected::of(snapshot, thread)
+            .model
+            .and_then(|m| m.image_input)
+    })()
+    .flatten();
     // Only handlers read what is typed here: a keystroke re-renders the field
     // and the parts that show the draft, never the whole composer.
     let submit = use_callback(move |()| {
@@ -84,6 +96,24 @@ pub(super) fn Composer(
         let typed = typed_text().trim().to_owned();
         let text = match crate::slash::parse(&typed) {
             Ok(crate::slash::Typed::Send(text)) => text,
+            Ok(crate::slash::Typed::Run(crate::slash::Slash::Attach(path))) => {
+                command_error.set(None);
+                attachment_error.set(None);
+                let mut reading = reading_files;
+                reading.set(true);
+                typed_text.set(String::new());
+                spawn(async move {
+                    if let Err(report) =
+                        attach::attach_paths(id, draft, vec![path], image_input).await
+                    {
+                        crate::error::record("attach", &report);
+                        typed_text.set(typed);
+                        attachment_error.set(Some(report));
+                    }
+                    reading.set(false);
+                });
+                return;
+            }
             Ok(crate::slash::Typed::Run(slash)) => {
                 // The conversation as the gateway last reported it.
                 let resolved = {
@@ -171,21 +201,27 @@ pub(super) fn Composer(
             });
         }
     });
-    // Whether the conversation's model takes images, as its catalog lists it.
-    // An ACP agent picks its own model, so no catalog entry speaks for it.
-    let image_input = crate::use_thread_with(id, |thread, snapshot| {
-        if thread.backend == CodingBackend::Acp {
-            return None;
-        }
-        Selected::of(snapshot, thread)
-            .model
-            .and_then(|m| m.image_input)
-    })()
-    .flatten();
     rsx! { div { class: "a206-composer",
         div { class: "a206-composer-inner",
+            ondragover: move |event: DragEvent| event.prevent_default(),
+            ondrop: move |event: DragEvent| {
+                event.prevent_default();
+                let files = dioxus::html::HasFileData::files(&**event);
+                if files.is_empty() || running || reading_files() { return; }
+                let mut reading = reading_files;
+                reading.set(true);
+                attachment_error.set(None);
+                spawn(async move {
+                    if let Err(report) = attach::attach_dropped(id, draft, files, image_input).await {
+                        crate::error::record("attach", &report);
+                        attachment_error.set(Some(report));
+                    }
+                    reading.set(false);
+                });
+            },
         Card { as_: CardTag::Div, variant: CardVariant::Elevated, class: "a206-compose-surface", role: "group", aria_label: "Message composer",
             SlashSuggestions { draft: typed_text }
+            PathSuggestions { thread: id, draft, image_input, running, reading: reading_files, error: attachment_error }
             if let Some(report) = command_error() { crate::error::ErrorNotice { report, title: "Command not run".to_string(), dismiss: move |_| command_error.set(None) } }
             div { class: "a206-compose-entry", onkeydown: move |event: KeyboardEvent| {
                 if event.key() == Key::Enter && !event.is_composing() && !event.modifiers().shift() { event.prevent_default(); submit(()); }
@@ -197,7 +233,7 @@ pub(super) fn Composer(
                 }
             },
                 Textarea { class: "a206-compose-input", aria_label: "Message your agent", rows: "1", autosize: true,
-                    placeholder: if has_model { "Describe what you'd like to do… (/ for commands)" } else if switched { "Choose one of this provider's models to send… (/ for commands)" } else { "Choose a model to start… (/ for commands)" },
+                    placeholder: if has_model { "Describe what you'd like to do… (/ for commands, @ for files)" } else if switched { "Choose one of this provider's models to send… (/ for commands)" } else { "Choose a model to start… (/ for commands)" },
                     value: ReadSignal::from(typed_text), readonly: running && !steerable,
                     oninput: move |value| { typed_text.set(value); if command_error.peek().is_some() { command_error.set(None); } },
                 }
@@ -209,6 +245,7 @@ pub(super) fn Composer(
             div { class: "a206-compose-toolbar",
                 div { class: "a206-compose-selectors",
                     AttachButton { draft, image_input, running, reading: reading_files, error: attachment_error }
+                    FolderButton { thread: id, draft, image_input, running, reading: reading_files, error: attachment_error }
                     RunSettings { thread: thread.clone(), running, switching }
                 }
                 div { class: "a206-compose-widgets",
