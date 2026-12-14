@@ -30,6 +30,8 @@ pub enum ImageError {
     Changed { digest: String },
     #[error("could not store the image")]
     Write(#[source] io::Error),
+    #[error("could not seal the image")]
+    Seal(#[source] crate::sealed::SealError),
     #[error("could not read the image")]
     Read {
         digest: String,
@@ -44,7 +46,7 @@ impl Classified for ImageError {
                 ErrorKind::InvalidRequest
             }
             Self::Missing { .. } => ErrorKind::NotFound,
-            Self::Changed { .. } | Self::Write(_) => ErrorKind::Storage,
+            Self::Changed { .. } | Self::Write(_) | Self::Seal(_) => ErrorKind::Storage,
             Self::Read { .. } => return None,
         })
     }
@@ -68,20 +70,47 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The directory of stored images.
+/// The directory of stored images. In a sealed environment each file is
+/// sealed and stored under a keyed name (ENV-003).
 #[derive(Debug, Clone)]
 pub struct Images {
     dir: PathBuf,
+    sealer: Option<std::sync::Arc<crate::sealed::Sealer>>,
 }
 impl Images {
     /// Images kept under the gateway's state directory `root`.
     pub fn new(root: &Path) -> Self {
         Self {
             dir: root.join("images"),
+            sealer: None,
+        }
+    }
+    /// Images kept sealed under a sealed environment's directory `root`.
+    pub fn sealed(root: &Path, sealer: std::sync::Arc<crate::sealed::Sealer>) -> Self {
+        Self {
+            dir: root.join("images"),
+            sealer: Some(sealer),
+        }
+    }
+    /// The name the bytes with `digest` are stored under.
+    fn stored(&self, digest: &str) -> String {
+        match &self.sealer {
+            Some(sealer) => sealer.name(digest),
+            None => digest.to_owned(),
         }
     }
     fn path(&self, digest: &str) -> PathBuf {
-        self.dir.join(digest)
+        self.dir.join(self.stored(digest))
+    }
+    /// The stored file's bytes, opened when sealed.
+    fn load(&self, digest: &str) -> io::Result<Vec<u8>> {
+        let bytes = std::fs::read(self.path(digest))?;
+        match &self.sealer {
+            None => Ok(bytes),
+            Some(sealer) => sealer
+                .open(&self.stored(digest), &bytes)
+                .map_err(io::Error::other),
+        }
     }
     /// Store `data` and describe it. Storing the same bytes again reuses the
     /// stored file.
@@ -95,13 +124,19 @@ impl Images {
         let digest = hex(&Sha256::digest(data));
         let path = self.path(&digest);
         // A stored file is kept only once it holds these exact bytes.
-        if std::fs::read(&path).ok().as_deref() != Some(data) {
+        if self.load(&digest).ok().as_deref() != Some(data) {
             std::fs::create_dir_all(&self.dir).map_err(ImageError::Write)?;
-            let partial = self
-                .dir
-                .join(format!(".{digest}.{}", uuid::Uuid::new_v4().simple()));
+            let bytes = match &self.sealer {
+                None => std::borrow::Cow::Borrowed(data),
+                Some(sealer) => std::borrow::Cow::Owned(
+                    sealer
+                        .seal(&self.stored(&digest), data)
+                        .map_err(ImageError::Seal)?,
+                ),
+            };
+            let partial = self.dir.join(format!(".{}", uuid::Uuid::new_v4().simple()));
             let written =
-                std::fs::write(&partial, data).and_then(|()| std::fs::rename(&partial, &path));
+                std::fs::write(&partial, &bytes).and_then(|()| std::fs::rename(&partial, &path));
             if let Err(error) = written {
                 // Nothing refers to a partial file; a leftover is swept on
                 // the next start.
@@ -119,7 +154,7 @@ impl Images {
     /// The bytes stored under `digest`, checked against it.
     pub fn read_digest(&self, digest: &str) -> Result<Vec<u8>> {
         check(valid_digest(digest), ImageError::Digest)?;
-        let data = std::fs::read(self.path(digest)).map_err(|source| {
+        let data = self.load(digest).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 ImageError::Missing {
                     digest: digest.to_owned(),
@@ -177,13 +212,61 @@ impl Images {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            if name.to_str().is_some_and(|name| keep.contains(name)) {
+            if name
+                .to_str()
+                .is_some_and(|name| keep.iter().any(|digest| self.stored(digest) == name))
+            {
                 continue;
             }
             std::fs::remove_file(entry.path())?;
             removed += 1;
         }
         Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod sealed_tests {
+    use super::*;
+
+    fn png() -> Vec<u8> {
+        let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+        data.extend(uuid::Uuid::new_v4().as_bytes());
+        data
+    }
+
+    /// ENV-003, ENV-006: a sealed environment's images are stored sealed,
+    /// under names that are not their digests, and read back checked.
+    #[test]
+    fn sealed_images_hide_bytes_and_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let sealer =
+            std::sync::Arc::new(crate::sealed::Sealer::new(uuid::Uuid::new_v4().as_bytes()));
+        let images = Images::sealed(dir.path(), sealer.clone());
+        let data = png();
+        let staged = images.stage("a.png", &data).unwrap();
+        assert_eq!(images.read(&staged).unwrap(), data);
+        assert!(images.exists(&staged.digest));
+        let files: Vec<_> = std::fs::read_dir(dir.path().join("images"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let stored = files[0].file_name().into_string().unwrap();
+        assert_ne!(stored, staged.digest);
+        let bytes = std::fs::read(files[0].path()).unwrap();
+        assert!(!bytes.windows(8).any(|w| w == &data[..8]));
+        // Another environment's key cannot read it.
+        let other = Images::sealed(
+            dir.path(),
+            std::sync::Arc::new(crate::sealed::Sealer::new(uuid::Uuid::new_v4().as_bytes())),
+        );
+        assert!(other.read(&staged).is_err());
+        // Sweeping keeps what is named, by its digest.
+        let keep = BTreeSet::from([staged.digest.as_str()]);
+        assert_eq!(images.sweep(&keep).unwrap(), 0);
+        assert_eq!(images.sweep(&BTreeSet::new()).unwrap(), 1);
+        assert!(!images.exists(&staged.digest));
     }
 }
 

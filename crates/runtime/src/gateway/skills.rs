@@ -213,7 +213,7 @@ impl Gateway {
         let mut settings = store.state.settings.clone();
         edit(&mut settings);
         settings.revision += 1;
-        write_settings(&store.root, &settings)?;
+        write_settings(&store, &settings)?;
         store.state.settings = settings;
         store.persist(Some(EventKind::SettingsChanged))?;
         Ok(())
