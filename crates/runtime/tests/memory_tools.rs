@@ -129,7 +129,8 @@ async fn rig() -> Rig {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: root.display().to_string(),
+            root: root.to_path_buf(),
+            create: false,
         },
     )
     .await

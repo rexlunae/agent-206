@@ -33,7 +33,8 @@ impl Desk {
             &gateway,
             Command::CreateProject {
                 name: nonce(),
-                root: workspace.to_string_lossy().into_owned(),
+                root: workspace.to_path_buf(),
+                create: false,
             },
         )
         .await
@@ -2326,6 +2327,138 @@ async fn a_helper_works_as_its_agent_or_an_agent_of_its_routes() {
         panic!("a helper as no agent");
     };
     assert_eq!(no_agent.kind, ErrorKind::PermissionDenied);
+}
+
+#[tokio::test]
+async fn an_agent_without_helper_models_lends_its_own_model_until_removed() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // A chat agent naming no helper models (RUN-058).
+    let agent = desk
+        .add_agent_with(
+            vec![],
+            vec![],
+            Some(model.clone()),
+            vec![],
+            8,
+            Function::Chat,
+        )
+        .await;
+    let conversation = desk.conversation(&agent).await;
+    let helper = || {
+        request(
+            &desk.gateway,
+            Command::CreateHelper {
+                parent: conversation,
+                title: nonce(),
+                model: model.clone(),
+                requested: BTreeSet::new(),
+                borrow: None,
+            },
+        )
+    };
+    let started = helper().await;
+    assert!(matches!(started, Reply::Thread(_)), "{started:?}");
+    let stored = |desk: &Desk| {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == conversation)
+            .unwrap()
+    };
+    // Stored on the conversation, so clients show it as permitted.
+    let thread = stored(&desk);
+    assert_eq!(thread.subagent_models, [model.clone()].into());
+    assert!(thread.helper_models_set);
+    let set = |allowed| {
+        request(
+            &desk.gateway,
+            Command::SetSubagentModel {
+                id: conversation,
+                model: model.clone(),
+                allowed,
+            },
+        )
+    };
+    // The user removes it: helpers on it are refused.
+    assert!(!matches!(set(false).await, Reply::Error(_)));
+    let Reply::Error(withheld) = helper().await else {
+        panic!("a removed model started a helper");
+    };
+    assert_eq!(withheld.kind, ErrorKind::PermissionDenied);
+
+    // Permitted again, then turned off on the agent: none starts.
+    assert!(!matches!(set(true).await, Reply::Error(_)));
+    assert!(matches!(helper().await, Reply::Thread(_)));
+    let Reply::Agent(found) = request(&desk.gateway, Command::Agent { id: agent.clone() }).await
+    else {
+        panic!("no agent");
+    };
+    let mut draft = found.definition.clone();
+    let mut own = Function::Chat.ceiling();
+    own.remove(&Capability::SpawnAgent);
+    draft.capabilities = Some(own);
+    draft.helper_models = vec![];
+    let saved = request(
+        &desk.gateway,
+        Command::SaveAgent {
+            draft,
+            expected_digest: Some(found.digest),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    assert!(
+        !stored(&desk)
+            .grant
+            .capabilities
+            .contains(&Capability::SpawnAgent)
+    );
+    assert!(matches!(helper().await, Reply::Error(_)));
+}
+
+#[tokio::test]
+async fn an_agent_without_a_model_waits_for_one_and_the_users_choice_sticks() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // No model chosen yet: no default is fixed until it has one (RUN-058).
+    let agent = desk
+        .add_agent_with(vec![], vec![], None, vec![], 8, Function::Chat)
+        .await;
+    let conversation = desk.conversation(&agent).await;
+    let stored = || {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == conversation)
+            .unwrap()
+    };
+    let thread = stored();
+    assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+    // The user permits and then removes a helper model: their choice is
+    // kept, so no later run puts a default back.
+    for allowed in [true, false] {
+        let reply = request(
+            &desk.gateway,
+            Command::SetSubagentModel {
+                id: conversation,
+                model: model.clone(),
+                allowed,
+            },
+        )
+        .await;
+        assert!(!matches!(reply, Reply::Error(_)), "{reply:?}");
+    }
+    let thread = stored();
+    assert!(thread.subagent_models.is_empty() && thread.helper_models_set);
 }
 
 #[tokio::test]

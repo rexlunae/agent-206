@@ -1428,38 +1428,66 @@ fn remote_verify_command(backends: &[JoshuaBackend]) -> String {
 }
 
 /// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
-/// and non-clobbering atomic rename.
-fn build_remote_upload_command(remote_dir: &str, file_name: &str) -> String {
+/// and non-clobbering atomic rename into `models_dir/folder`. With
+/// `existing_ok`, a regular file already at the destination counts as done.
+/// Publication waits for exactly `size` bytes: if the SSH client dies, the
+/// remote `cat` sees end of input early and the short file is discarded.
+fn build_remote_upload_command(
+    remote_dir: &str,
+    folder: &str,
+    file_name: &str,
+    existing_ok: bool,
+    size: u64,
+) -> String {
+    let keep = if existing_ok {
+        "{ [ -f \"$dest\" ] && [ ! -L \"$dest\" ] && cat >/dev/null && exit 0; true; } && "
+    } else {
+        ""
+    };
     format!(
-        "mkdir -p \"{remote_dir}\" && \
-         [ ! -L \"{remote_dir}\" ] && \
-         dest=\"{remote_dir}/{file_name}\" && \
-         [ ! -e \"$dest\" ] && [ ! -L \"$dest\" ] && \
-         tmp=$(mktemp \"{remote_dir}/.a206-upload.XXXXXX\") && \
+        "mkdir -p \"{remote_dir}\" && [ ! -L \"{remote_dir}\" ] && \
+         {{ [ -d \"{remote_dir}/{folder}\" ] || mkdir \"{remote_dir}/{folder}\"; }} && \
+         [ ! -L \"{remote_dir}/{folder}\" ] && [ -d \"{remote_dir}/{folder}\" ] && \
+         dest=\"{remote_dir}/{folder}/{file_name}\" && \
+         {keep}[ ! -e \"$dest\" ] && [ ! -L \"$dest\" ] && \
+         tmp=$(mktemp \"{remote_dir}/{folder}/.a206-upload.XXXXXX\") && \
          trap 'rm -f -- \"$tmp\"' EXIT && \
          cat > \"$tmp\" && \
+         [ \"$(wc -c < \"$tmp\" | tr -d ' ')\" = {size} ] && \
          mv -n -- \"$tmp\" \"$dest\" && \
          [ -f \"$dest\" ] && [ ! -L \"$dest\" ] && \
          trap - EXIT"
     )
 }
 
-/// Upload a verified local file to a remote SSH instance's `models_dir` atomically
-/// without following symlinks at the staging or destination paths.
+/// The name a downloaded model's tokenizer takes beside its GGUF.
+pub const TOKENIZER_FILE: &str = "tokenizer.json";
+
+/// Upload a verified local file (a GGUF or its [`TOKENIZER_FILE`]) into
+/// `folder` under a remote SSH instance's `models_dir` atomically, without
+/// following symlinks at the staging or destination paths.
 pub async fn upload_verified_file_to_ssh(
     endpoint: &str,
     models_dir: &str,
+    folder: &str,
     file_name: &str,
     local_file: &Path,
 ) -> Result<()> {
     validate_models_dir(models_dir)?;
-    if !valid_filename(file_name) || !file_name.to_ascii_lowercase().ends_with(".gguf") {
+    let tokenizer = file_name == TOKENIZER_FILE;
+    if !valid_filename(folder)
+        || !valid_filename(file_name)
+        || !(tokenizer || file_name.to_ascii_lowercase().ends_with(".gguf"))
+    {
         return Err(JoshuaError::ModelEscapes);
     }
     let remote_dir = remote_models_dir_expr(models_dir);
-    let remote_cmd = build_remote_upload_command(&remote_dir, file_name);
     let file = std::fs::File::open(local_file).map_err(JoshuaError::MissingModel)?;
+    let size = file.metadata().map_err(JoshuaError::MissingModel)?.len();
+    let remote_cmd = build_remote_upload_command(&remote_dir, folder, file_name, tokenizer, size);
+    // A cancelled download drops this future; the SSH client must die with it.
     let out = build_ssh_command(endpoint, None, &remote_cmd)?
+        .kill_on_drop(true)
         .stdin(Stdio::from(file))
         .output()
         .await
@@ -1470,6 +1498,57 @@ pub async fn upload_verified_file_to_ssh(
         });
     }
     Ok(())
+}
+
+/// The longest model folder name; filesystems allow 255 bytes.
+const MAX_MODEL_FOLDER: usize = 128;
+
+/// The folder a GGUF at `gguf_path` in Hub repository `repo_id` goes in
+/// under `models_dir`: `namespace--name`, plus `--dir--sub` for a GGUF in a
+/// subdirectory, since each directory may ship its own tokenizer. Every model
+/// keeps its own tokenizer beside it, and two namespaces' same-named repos
+/// never share one (the Hub forbids `--` and `..` inside either part of a
+/// repo id). A directory path that would be ambiguous (a segment containing
+/// `--`), unsafe as a name, or too long becomes `namespace--name--` plus a
+/// hash of the repo and directory instead.
+pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
+    use sha2::Digest as _;
+    let repo = repo_id.trim().trim_matches('/');
+    if !crate::hub::valid_repo_id(repo) {
+        return None;
+    }
+    let (namespace, name) = repo.split_once('/')?;
+    if [namespace, name]
+        .iter()
+        .any(|part| part.contains("--") || part.contains("..") || part.starts_with('.'))
+    {
+        return None;
+    }
+    let base = format!("{namespace}--{name}");
+    let dir = gguf_path
+        .trim_matches('/')
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .filter(|dir| !dir.is_empty());
+    let readable = match dir {
+        None => base.clone(),
+        Some(dir) => format!("{base}--{}", dir.replace('/', "--")),
+    };
+    let unambiguous = dir.is_none_or(|dir| {
+        dir.split('/')
+            .all(|seg| !seg.is_empty() && !seg.contains("--"))
+    });
+    if unambiguous && readable.len() <= MAX_MODEL_FOLDER && valid_filename(&readable) {
+        return Some(readable);
+    }
+    let digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(format!("{repo}/{}", dir.unwrap_or("")))
+    );
+    // `base` is ASCII (checked by `valid_repo_id`), so any byte is a boundary.
+    let kept = base.len().min(MAX_MODEL_FOLDER - 18);
+    let folder = format!("{}--{}", &base[..kept], &digest[..16]);
+    valid_filename(&folder).then_some(folder)
 }
 
 #[cfg(test)]
@@ -1809,10 +1888,130 @@ mod tests {
         assert!(del.contains("pwd -P"));
         assert!(del.contains("case \"$parent\""));
 
-        let up = build_remote_upload_command("$HOME/models", "a.gguf");
+        let up = build_remote_upload_command("$HOME/models", "repo", "a.gguf", false, 5);
         assert!(up.contains("mktemp"));
         assert!(up.contains("[ ! -L \"$dest\" ]"));
         assert!(up.contains("mv -n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remote_upload_lands_in_the_model_folder_and_keeps_an_existing_tokenizer() {
+        async fn upload(root: &Path, file: &str, existing_ok: bool, body: &str) -> bool {
+            use tokio::io::AsyncWriteExt as _;
+            let cmd = build_remote_upload_command(
+                &root.display().to_string(),
+                "Repo-GGUF",
+                file,
+                existing_ok,
+                body.len() as u64 + u64::from(body.ends_with('!')),
+            );
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(body.as_bytes()).await.unwrap();
+            drop(stdin);
+            child.wait().await.unwrap().success()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("models");
+        let folder = root.join("Repo-GGUF");
+
+        // A transfer cut short (fewer bytes than expected) publishes nothing.
+        assert!(!upload(&root, "m.gguf", false, "short!").await);
+        assert!(!folder.join("m.gguf").exists());
+        assert!(upload(&root, "m.gguf", false, "model").await);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("m.gguf")).unwrap(),
+            "model"
+        );
+        assert!(
+            !upload(&root, "m.gguf", false, "other").await,
+            "a model is never replaced"
+        );
+
+        assert!(upload(&root, TOKENIZER_FILE, true, "first").await);
+        assert!(upload(&root, TOKENIZER_FILE, true, "second").await);
+        assert_eq!(
+            std::fs::read_to_string(folder.join(TOKENIZER_FILE)).unwrap(),
+            "first",
+            "an existing tokenizer is kept"
+        );
+        let leftovers = std::fs::read_dir(&folder)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".a206-upload")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn hub_models_get_a_folder_named_after_their_repository() {
+        assert_eq!(
+            hub_model_folder("Qwen/Qwen4-35B-A3B-GGUF", "q.gguf").as_deref(),
+            Some("Qwen--Qwen4-35B-A3B-GGUF")
+        );
+        assert_eq!(
+            hub_model_folder("/ns/name/", "q.gguf").as_deref(),
+            Some("ns--name")
+        );
+        assert_ne!(
+            hub_model_folder("alice/Models", "m.gguf"),
+            hub_model_folder("bob/Models", "m.gguf")
+        );
+        // Each directory may bring its own tokenizer, so each gets a folder.
+        assert_eq!(
+            hub_model_folder("team/models", "v1/alpha.gguf").as_deref(),
+            Some("team--models--v1")
+        );
+        assert_eq!(
+            hub_model_folder("team/models", "v2/q/beta.gguf").as_deref(),
+            Some("team--models--v2--q")
+        );
+        // Dotted, ambiguous or long directories get a stable hashed name.
+        for dir in [".variants", "v1..v2", "a--b", &"d".repeat(200)] {
+            let path = format!("{dir}/m.gguf");
+            let folder = hub_model_folder("team/models", &path).expect(dir);
+            assert!(
+                folder.starts_with("team--models--") && folder.len() <= 128,
+                "{folder}"
+            );
+            assert!(valid_filename(&folder));
+            assert_eq!(
+                hub_model_folder("team/models", &path).as_deref(),
+                Some(folder.as_str())
+            );
+        }
+        assert_ne!(
+            hub_model_folder("team/models", &format!("{}x/m.gguf", "d".repeat(200))),
+            hub_model_folder("team/models", &format!("{}y/m.gguf", "d".repeat(200))),
+            "distinct long paths sharing a prefix stay apart"
+        );
+        assert_ne!(
+            hub_model_folder("team/models", "a--b/m.gguf"),
+            hub_model_folder("team/models", "a/b/m.gguf")
+        );
+        for bad in [
+            "ns/...",
+            "ns/.hidden",
+            "ns/a b",
+            "a--b/c",
+            "a/b--c",
+            ".ns/x",
+            "name",
+        ] {
+            assert_eq!(hub_model_folder(bad, "m.gguf"), None, "{bad}");
+        }
     }
 
     #[cfg(unix)]

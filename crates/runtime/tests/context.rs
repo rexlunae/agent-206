@@ -31,6 +31,24 @@ fn mentions(body: &Value, text: &str) -> bool {
     body.to_string().contains(text)
 }
 /// An upstream error event in the protocol's shape.
+/// A random provider error code shaped like a real one (letter words only):
+/// codes that mix letters with digits are dropped as possibly echoed keys.
+fn error_code() -> String {
+    let letters: String = Id::new_v4()
+        .simple()
+        .to_string()
+        .bytes()
+        .take(20)
+        .map(|b| {
+            if b.is_ascii_digit() {
+                (b - b'0' + b'g') as char
+            } else {
+                b as char
+            }
+        })
+        .collect();
+    format!("code_{letters}")
+}
 fn failure_response(api: ProviderApi, code: &str) -> String {
     match api {
         ProviderApi::OpenAi => sse(None, json!({"error": {"code": code}})),
@@ -452,7 +470,7 @@ async fn a_failed_summary_reports_its_cause_and_changes_nothing() {
         rig.turn(1).await;
         let before = rig.thread();
         let compaction = rig.compact();
-        let code = nonce();
+        let code = error_code();
         rig.next().await.respond(failure_response(api, &code)).await;
         let Reply::Error(report) = compaction.await.unwrap() else {
             panic!("a failed summary must fail the compaction");
@@ -478,7 +496,7 @@ async fn a_failed_summary_reports_its_cause_and_changes_nothing() {
         rig.turn(around_threshold(limit).1).await;
         let before = rig.thread().messages;
         let run = rig.send(rig.thread, &nonce());
-        let code = nonce();
+        let code = error_code();
         rig.next().await.respond(failure_response(api, &code)).await;
         let thread = finished(run).await;
         assert_eq!(thread.state, RunState::Failed, "{api:?}");
@@ -1077,7 +1095,8 @@ async fn project_rig(api: ProviderApi) -> (Rig, tempfile::TempDir) {
     let Reply::Project(created) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: project.path().to_string_lossy().into_owned(),
+            root: project.path().to_path_buf(),
+            create: false,
         })
         .await
     else {

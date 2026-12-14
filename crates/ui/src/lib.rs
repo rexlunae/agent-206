@@ -16,9 +16,12 @@ mod connections;
 mod conversation;
 mod desktop_windows;
 mod elsewhere;
+#[cfg(unix)]
+mod environment;
 mod error;
 mod extensions;
 mod files;
+mod folder_picker;
 mod forms;
 mod fresh;
 mod gateway_link;
@@ -26,6 +29,9 @@ mod health;
 mod imports;
 mod inbox;
 mod joshua;
+mod keyboard;
+#[cfg(test)]
+mod keyboard_tests;
 mod mcp;
 mod memory;
 mod menu;
@@ -80,6 +86,8 @@ pub(crate) use client::{PROFILE, SETUP_ERROR, TARGET, connect};
 pub(crate) use client::{
     Saving, call, control_gateway, control_gateway_with, dispatch, refresh, send_from, submit,
 };
+#[cfg(unix)]
+pub use environment::configure_environment;
 use fc_dioxus::prelude::*;
 use route::Route;
 pub(crate) use shell::{PageColumn, PageFrame, Shell, View};
@@ -100,6 +108,17 @@ static TERMINAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[cfg(not(target_arch = "wasm32"))]
 pub fn configure_terminal() {
     TERMINAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// Whether this process is a sealed environment's window (ENV-030).
+pub(crate) fn environment_window() -> bool {
+    #[cfg(unix)]
+    {
+        environment::window().is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 fn terminal_mode() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +153,7 @@ pub fn App() -> Element {
         }
     });
     overlays::use_navigation();
+    keyboard::use_defaults();
     let theme = use_signal(|| ThemeChoice::from_design(Design::Helix));
     use_context_provider(|| theme);
     let picked = theme();
@@ -152,8 +172,22 @@ pub fn App() -> Element {
             stylesheets: if inline_css { Stylesheets::Inline } else { Stylesheets::Automatic },
             // The terminal paints a field from its value attribute alone.
             field_text: if terminal_mode() { FieldText::Echoed } else { FieldText::Host },
-            Router::<Route> {}
+            Sealed { Router::<Route> {} }
         }
+    }
+}
+
+/// In a sealed environment's window, nothing past the unlock form renders
+/// until the environment is unlocked (ENV-033); elsewhere, the app itself.
+#[component]
+fn Sealed(children: Element) -> Element {
+    #[cfg(unix)]
+    {
+        rsx! { environment::EnvironmentGate { {children} } }
+    }
+    #[cfg(not(unix))]
+    {
+        children
     }
 }
 

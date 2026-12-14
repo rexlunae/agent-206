@@ -3,6 +3,7 @@ use crate::health::HealthChecks;
 use crate::{PageColumn, PageFrame, State, View, call, dispatch, error::ErrorNotice, route::Route};
 use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply, Snapshot};
 use fc_dioxus::prelude::*;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 /// What Home shows from the snapshot. Home renders again only when one of
 /// these changes, not with every reply that streams into a conversation.
@@ -271,26 +272,74 @@ pub(crate) fn Projects() -> Element {
 }
 
 /// The new-project form. It closes once the gateway created the project.
+/// The folder is chosen with the system's folder picker where it shows the
+/// gateway's disk, and by browsing the gateway's folders otherwise; a folder
+/// that does not exist yet is made.
 #[component]
 fn NewProject(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut name_edited = use_signal(|| false);
+    // What the folder field shows, and the folder a picker chose, which is
+    // sent exactly as chosen until the field is typed in.
     let mut root = use_signal(String::new);
-    let ready = !name().trim().is_empty() && !root().trim().is_empty();
+    let mut picked = use_signal(|| None::<PathBuf>);
+    let mut browsing = use_signal(|| false);
+    let mut suggest = move |folder: &Path| {
+        let suggested = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().trim().to_owned());
+        if !*name_edited.peek()
+            && let Some(suggested) = suggested.filter(|n| !n.is_empty())
+        {
+            name.set(suggested);
+        }
+    };
+    let mut choose = move |folder: PathBuf| {
+        suggest(&folder);
+        root.set(folder.display().to_string());
+        picked.set(Some(folder));
+    };
+    let folder = move || picked().unwrap_or_else(|| PathBuf::from(root()));
+    // Paths travel as text, so a folder whose path is not UTF-8 is not sent.
+    let sendable = folder().to_str().is_some();
+    let ready = !name().trim().is_empty() && !root().trim().is_empty() && sendable;
+    let native = crate::folder_picker::native_available();
     rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
-        description: "The coordinator conversation starts in the workspace directory.",
-        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root().trim().to_owned() }, saving),
-        Field { label: rsx! { "Workspace directory" }, hint: rsx! { "An absolute path on the gateway host." },
-            Input { value: ReadSignal::from(root), oninput: move |v: String| {
-                if !*name_edited.peek()
-                    && let Some(suggested) = infer_basename(&v)
-                {
-                    name.set(suggested);
-                }
-                root.set(v);
-            }, placeholder: "/home/me/project" } }
-        Field { label: rsx! { "Project name" }, hint: rsx! { "Auto-filled from the folder name until edited." },
+        description: "The coordinator conversation starts in the project folder.",
+        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: folder(), create: true }, saving),
+        Field { label: rsx! { "Project folder" }, hint: rsx! { "A folder on the gateway host. A folder that does not exist yet is created." },
+            Cluster { gap: ClusterGap::S2,
+                Input { value: ReadSignal::from(root), oninput: move |v: String| {
+                    suggest(Path::new(&v));
+                    picked.set(None);
+                    root.set(v);
+                }, placeholder: "~/projects/new-project" }
+                Button { variant: ButtonVariant::Secondary, aria_label: "Choose project folder", aria_expanded: (!native).then(|| browsing().to_string()),
+                    onclick: move |_| {
+                        if native {
+                            let start = folder();
+                            spawn(async move {
+                                if let Some(folder) = crate::folder_picker::pick_native(start).await {
+                                    choose(folder);
+                                }
+                            });
+                        } else {
+                            browsing.toggle();
+                        }
+                    },
+                    Icon { name: IconName::Folder, size: IconSize::Sm } "Choose…" }
+            }
+        }
+        if !sendable {
+            Text { tone: TextTone::Danger, "This folder's path is not UTF-8, so it cannot be used for a project. Choose or rename another folder." }
+        }
+        if browsing() {
+            crate::folder_picker::GatewayFolders { start: picked.peek().clone().unwrap_or_else(|| PathBuf::from(root.peek().as_str())),
+                onchoose: move |folder: PathBuf| { choose(folder); browsing.set(false); },
+                oncancel: move |()| browsing.set(false) }
+        }
+        Field { label: rsx! { "Project name" }, hint: rsx! { "Filled in from the folder name until edited." },
             Input { value: ReadSignal::from(name), oninput: move |v| {
                 name_edited.set(true);
                 name.set(v);
@@ -415,12 +464,6 @@ pub(crate) fn Documents() -> Element {
     } }
 }
 
-fn infer_basename(path: &str) -> Option<String> {
-    let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    let last = trimmed.rsplit(['/', '\\']).next()?;
-    (!last.is_empty()).then(|| last.to_owned())
-}
-
 fn infer_url_filename(raw: &str) -> Option<String> {
     let without_query = raw.trim().split(['?', '#']).next()?;
     let trimmed = without_query.trim_end_matches('/');
@@ -429,16 +472,100 @@ fn infer_url_filename(raw: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod infer_tests {
-    use super::{infer_basename, infer_url_filename};
+mod new_project_tests {
+    use super::NewProject;
+    use crate::route::tests::Live;
+    use a206_core::{
+        Command, Project, Reply,
+        browse::{FolderEntry, FolderListing},
+    };
+    use dioxus::prelude::*;
+    use std::{cell::RefCell, path::Path, rc::Rc};
+
+    fn listing(path: &str, entries: &[&str]) -> FolderListing {
+        FolderListing {
+            path: path.into(),
+            parent: Some("/".into()),
+            home: Some("/home/u".into()),
+            entries: entries
+                .iter()
+                .map(|name| FolderEntry {
+                    name: (*name).to_owned(),
+                    hidden: name.starts_with('.'),
+                })
+                .collect(),
+            truncated: false,
+        }
+    }
 
     #[test]
-    fn infer_basename_and_url_filename_extract_clean_defaults() {
-        assert_eq!(
-            infer_basename("/home/me/agent-206/"),
-            Some("agent-206".into())
+    fn a_new_folder_made_on_the_gateway_becomes_the_project_folder() {
+        let sent = Rc::new(RefCell::new(Vec::<Command>::new()));
+        let seen = sent.clone();
+        let folder = format!("p{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let mut page = Live::page_answering(
+            crate::empty_snapshot(),
+            || rsx! { NewProject { onclose: |_| {} } },
+            move |command| {
+                seen.borrow_mut().push(command.clone());
+                Some(match command {
+                    Command::ListFolders { path: None } => {
+                        Reply::Folders(listing("/home/u", &[".cache", "code"]))
+                    }
+                    Command::CreateFolder { parent, name } => {
+                        Reply::Folders(listing(&parent.join(name).to_string_lossy(), &[]))
+                    }
+                    Command::CreateProject { name, root, .. } => Reply::Project(Project {
+                        id: uuid::Uuid::new_v4(),
+                        name: name.clone(),
+                        root: root.to_string_lossy().into_owned(),
+                        manager: uuid::Uuid::new_v4(),
+                    }),
+                    _ => return None,
+                })
+            },
         );
-        assert_eq!(infer_basename("   "), None);
+        page.click_named("Choose project folder");
+        page.work();
+        let html = page.html();
+        assert!(html.contains("Folders on the gateway"), "{html}");
+        assert!(html.contains(">code<"), "{html}");
+        assert!(
+            !html.contains(".cache"),
+            "hidden folders wait to be asked for: {html}"
+        );
+        // Fields in the order they were made: the folder, the project name,
+        // then the browser's new folder name.
+        page.type_nth("fc-input", 2, &folder);
+        page.click_named("New folder");
+        page.work();
+        page.click_named("Use this folder");
+        page.work();
+        let html = page.html();
+        assert!(!html.contains("Folders on the gateway"), "{html}");
+        page.click("fc-btn--primary");
+        page.work();
+        let sent = sent.borrow();
+        let created = sent.iter().find_map(|command| match command {
+            Command::CreateProject { name, root, create } => {
+                Some((name.clone(), root.clone(), *create))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            created,
+            Some((folder.clone(), Path::new("/home/u").join(&folder), true)),
+            "{sent:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod infer_tests {
+    use super::infer_url_filename;
+
+    #[test]
+    fn infer_url_filename_extracts_clean_defaults() {
         assert_eq!(
             infer_url_filename("https://example.org/models/qwen.gguf?download=true"),
             Some("qwen.gguf".into())
@@ -726,6 +853,13 @@ pub(crate) fn Gateway() -> Element {
 #[component]
 fn GatewayControls() -> Element {
     use a206_core::{GatewayAction, GatewayPhase};
+    if crate::environment_window() {
+        // See `control_gateway_with`: only an unlock starts a sealed gateway.
+        return rsx! { Card { variant: CardVariant::Feature,
+            CardHeader { CardTitle { Cluster { tag: HtmlTag::Span, gap: ClusterGap::S2, inline: true, Icon { name: IconName::Lock, size: IconSize::Sm } "Gateway controls" } } }
+            CardBody { p { class: "a206-gateway-copy", "This environment's gateway starts when the environment unlocks and stops when it locks. To restart it, lock the environment with the band's Lock button, then unlock it again." } }
+        } };
+    }
     let state = use_context::<State>();
     let busy = (state.gateway_busy)();
     crate::overlays::DialogBusy::use_guard(busy.is_some());

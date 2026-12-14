@@ -16,6 +16,7 @@ use std::{
 };
 use tokio::io::AsyncWriteExt;
 mod app_desk;
+pub(crate) mod browse;
 mod compaction;
 mod mcp_servers;
 mod memory_flush;
@@ -80,8 +81,25 @@ struct PartialReply {
     /// Text or reasoning changed since it was last written to the thread.
     dirty: bool,
     published: Option<tokio::time::Instant>,
+    /// When the response's request was sent and its first output arrived,
+    /// in milliseconds since the Unix epoch (RUN-080).
+    started: u64,
+    first_output: Option<u64>,
 }
 impl PartialReply {
+    /// A response whose request is sent now.
+    fn starting() -> Self {
+        Self {
+            started: a206_core::now_millis(),
+            ..Self::default()
+        }
+    }
+    fn timing(&self) -> a206_core::Timing {
+        a206_core::Timing {
+            first_output: self.first_output,
+            ..a206_core::Timing::starting(self.started)
+        }
+    }
     const INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
     /// Apply streamed text; `true` when it should be published now.
     fn update(&mut self, update: crate::backends::Progress) -> bool {
@@ -93,6 +111,9 @@ impl PartialReply {
                 self.reasoning_shortened |= shortened;
             }
             crate::backends::Progress::Activity(_) => return false,
+        }
+        if self.first_output.is_none() {
+            self.first_output = Some(a206_core::now_millis());
         }
         self.dirty = true;
         self.due()
@@ -115,6 +136,8 @@ impl PartialReply {
             existing.text.clone_from(&self.text);
             existing.reasoning.clone_from(&self.reasoning);
             existing.reasoning_shortened = self.reasoning_shortened;
+            let timing = existing.timing.get_or_insert_with(|| self.timing());
+            timing.first_output = timing.first_output.or(self.first_output);
         } else if !self.text.is_empty() || !self.reasoning.is_empty() {
             let id = *self.message.get_or_insert_with(Id::new_v4);
             thread.messages.push(Message {
@@ -129,6 +152,7 @@ impl PartialReply {
                 compaction: None,
                 reasoning: self.reasoning.clone(),
                 reasoning_shortened: self.reasoning_shortened,
+                timing: Some(self.timing()),
             });
         }
     }
@@ -147,6 +171,7 @@ impl PartialReply {
         thread: &mut Thread,
         text: String,
         reasoning: Option<(String, bool)>,
+        output_tokens: Option<u64>,
     ) -> Id {
         self.text = text;
         if let Some((reasoning, shortened)) = reasoning {
@@ -157,10 +182,28 @@ impl PartialReply {
         if !thread.messages.iter().any(|m| m.id == id) {
             let mut message = Message::new(Role::Assistant, String::new(), now(), thread.backend);
             message.id = id;
+            message.timing = Some(self.timing());
             thread.messages.push(message);
         }
         self.apply(thread);
+        self.close(thread, output_tokens);
         id
+    }
+    /// Write what is left and mark the reply's response ended without a
+    /// finished response: failed or cancelled.
+    fn end(mut self, thread: &mut Thread) {
+        self.apply(thread);
+        self.close(thread, None);
+    }
+    fn close(&self, thread: &mut Thread, output_tokens: Option<u64>) {
+        let found = self
+            .message
+            .and_then(|id| thread.messages.iter_mut().find(|m| m.id == id));
+        if let Some(message) = found {
+            let timing = message.timing.get_or_insert_with(|| self.timing());
+            timing.finished = Some(a206_core::now_millis());
+            timing.output_tokens = output_tokens;
+        }
     }
 }
 /// Why a gateway command failed. Validation reasons are static so clients can
@@ -279,6 +322,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Programs(#[from] crate::exec_tool::programs::ProgramsError),
     #[error(transparent)]
+    Browse(#[from] browse::BrowseError),
+    #[error(transparent)]
     Schedule(#[from] crate::schedule::ScheduleError),
     #[error("HEARTBEAT.md could not be read")]
     Heartbeat(#[source] crate::instructions::InstructionError),
@@ -322,6 +367,8 @@ pub enum GatewayError {
     DownloadCancelled,
     #[error("download integrity check failed")]
     Integrity,
+    #[error("the model's tokenizer.json is over the {limit}-byte limit")]
+    TokenizerTooLarge { limit: u64 },
     #[error("download length mismatch: expected {expected} bytes, received {received}")]
     Length { expected: u64, received: u64 },
     #[error("gateway task failed")]
@@ -335,6 +382,86 @@ pub enum GatewayError {
     #[error("the web search services cannot be saved")]
     SearchServices(#[from] a206_core::web_search::SearchConfigError),
 }
+/// The folder `folder` in local `models_dir`, created if missing. It must be
+/// a real directory: a symlink planted there by another user of a shared
+/// models directory could otherwise send the download anywhere.
+fn model_folder(models_dir: &Path, folder: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(models_dir).map_err(GatewayError::DownloadDirectory)?;
+    let dir = models_dir.join(folder);
+    match std::fs::create_dir(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(GatewayError::DownloadDirectory(error));
+        }
+        _ => {}
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(GatewayError::DownloadDirectory)?;
+    check(
+        meta.is_dir() && !meta.file_type().is_symlink(),
+        GatewayError::Invalid(
+            "the model's folder in the models directory is not a plain directory",
+        ),
+    )?;
+    Ok(dir)
+}
+
+/// Download a Hub model's tokenizer beside it, unless one is already there.
+/// Locally it lands in `target_dir`, the model's folder; for an SSH instance
+/// it is staged in `target_dir` and uploaded into the model's `folder`.
+async fn fetch_tokenizer(
+    tokenizer: &crate::hub::HubTokenizer,
+    target_dir: &Path,
+    remote: Option<&(String, String)>,
+    folder: &str,
+) -> Result<()> {
+    use std::io::Write as _;
+    let name = crate::joshua::TOKENIZER_FILE;
+    let limit = crate::hub::MAX_TOKENIZER_BYTES;
+    if remote.is_none() && target_dir.join(name).exists() {
+        return Ok(());
+    }
+    check(
+        tokenizer.size_bytes <= limit,
+        GatewayError::TokenizerTooLarge { limit },
+    )?;
+    let response = crate::network::public_get(&tokenizer.download_url).await?;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(crate::network::transport)?;
+        check(
+            (bytes.len() + chunk.len()) as u64 <= limit,
+            GatewayError::TokenizerTooLarge { limit },
+        )?;
+        bytes.extend_from_slice(&chunk);
+    }
+    check(tokenizer.digest.matches(&bytes), GatewayError::Integrity)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".a206-tokenizer.")
+        .tempfile_in(target_dir)
+        .map_err(GatewayError::Partial)?;
+    staged.write_all(&bytes).map_err(GatewayError::Partial)?;
+    staged.as_file().sync_all().map_err(GatewayError::Partial)?;
+    match remote {
+        None => match staged.persist_noclobber(target_dir.join(name)) {
+            // Another download of the same model got there first.
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(GatewayError::Publish(error.error)),
+            Ok(_) => Ok(()),
+        },
+        Some((endpoint, models_dir)) => {
+            crate::joshua::upload_verified_file_to_ssh(
+                endpoint,
+                models_dir,
+                folder,
+                name,
+                staged.path(),
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
 /// A list of agent ids as an error names them.
 fn list_or_none(ids: &[String]) -> String {
     if ids.is_empty() {
@@ -377,7 +504,9 @@ impl crate::error::Classified for GatewayError {
             | Self::Limiter(_) => ErrorKind::Internal,
             Self::ShutdownTimeout(_) | Self::ProjectSkillTimeout => ErrorKind::Timeout,
             Self::DownloadCancelled => ErrorKind::Cancelled,
-            Self::Integrity | Self::Length { .. } => ErrorKind::Provider,
+            Self::Integrity | Self::Length { .. } | Self::TokenizerTooLarge { .. } => {
+                ErrorKind::Provider
+            }
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
             Self::Setting(error) => return classify(error),
@@ -400,6 +529,7 @@ impl crate::error::Classified for GatewayError {
             Self::OutputRules(error) => return classify(error),
             Self::Prompt(error) => return classify(error),
             Self::Programs(error) => return classify(error),
+            Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
             Self::Heartbeat(error) => return classify(error),
             Self::Personality(error) => return classify(error),
@@ -873,20 +1003,10 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let mut narrowed = staffing::narrow_agent_conversations(
+        let narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
-        // One started before every agent could start helpers uses its own
-        // model for them, as a new one does (RUN-058).
-        for id in staffing::default_helper_models(
-            &mut store.state,
-            &root.join(a206_core::agents::DIRECTORY),
-        ) {
-            if !narrowed.contains(&id) {
-                narrowed.push(id);
-            }
-        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed
@@ -1074,7 +1194,8 @@ impl Gateway {
     }
     /// `id`'s run is over: it can no longer be cancelled, by its token or by
     /// the message that started it.
-    fn end_run(&self, id: Id) -> Result<()> {
+    /// Forget a run that ended; returns the message that started it.
+    fn end_run(&self, id: Id) -> Result<Option<Id>> {
         self.running.lock().map_err(poisoned("run"))?.remove(&id);
         // Values held for the run go with it (AUTH-099).
         self.held.discard(id)?;
@@ -1087,7 +1208,7 @@ impl Gateway {
                 .map_err(poisoned("ticket runs"))?
                 .retain(|_, run| run.conversation != id || run.origin != origin);
         }
-        Ok(())
+        Ok(origin)
     }
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
@@ -2076,6 +2197,17 @@ impl Gateway {
             .ok_or_else(|| crate::hub::HubError::InvalidFilePath {
                 path: file_path.clone(),
             })?;
+        let folder = crate::joshua::hub_model_folder(&repo_id, &file.path).ok_or_else(|| {
+            crate::hub::HubError::InvalidRepoId {
+                repo: repo_id.clone(),
+            }
+        })?;
+        // Joshua cannot load a GGUF without its tokenizer beside it, and GGUF
+        // repos often leave it to the base model's repo.
+        let tokenizer = hub.find_tokenizer(&repo_id, &file.path).await?;
+        if tokenizer.is_none() {
+            tracing::warn!(repo = %repo_id, "no tokenizer.json found for this model or its base model");
+        }
 
         let parsed = url::Url::parse(&file.download_url).map_err(GatewayError::DownloadUrl)?;
         check(
@@ -2109,15 +2241,21 @@ impl Gateway {
             let mut store = self.lock()?;
             let (dir, remote) = match &instance_config.host {
                 JoshuaHost::Local => (
-                    crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                    model_folder(
+                        &crate::joshua::resolve_local_models_dir(&instance_config.models_dir)?,
+                        &folder,
+                    )?,
                     None,
                 ),
-                JoshuaHost::Ssh { endpoint, .. } => (
-                    store.root.join("joshua-staging"),
-                    Some((endpoint.clone(), instance_config.models_dir.clone())),
-                ),
+                JoshuaHost::Ssh { endpoint, .. } => {
+                    let staging = store.root.join("joshua-staging");
+                    std::fs::create_dir_all(&staging).map_err(GatewayError::DownloadDirectory)?;
+                    (
+                        staging,
+                        Some((endpoint.clone(), instance_config.models_dir.clone())),
+                    )
+                }
             };
-            std::fs::create_dir_all(&dir).map_err(GatewayError::DownloadDirectory)?;
             if remote.is_none() {
                 check(
                     !dir.join(&download.name).exists(),
@@ -2150,12 +2288,16 @@ impl Gateway {
         tokio::spawn(async move {
             let transfer_result = tokio::select! {
                 res = async {
+                    if let Some(tokenizer) = &tokenizer {
+                        fetch_tokenizer(tokenizer, &target_dir, remote_ssh.as_ref(), &folder).await?;
+                    }
                     gateway.transfer(&job, &target_dir, &url).await?;
                     if let Some((endpoint, remote_dir)) = &remote_ssh {
                         let staged = target_dir.join(&job.name);
                         let upload = crate::joshua::upload_verified_file_to_ssh(
                             endpoint,
                             remote_dir,
+                            &folder,
                             &job.name,
                             &staged,
                         )
@@ -2300,6 +2442,7 @@ impl Gateway {
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
                 | Command::GitStatus { .. }
+                | Command::ListFolders { .. }
                 | Command::ReadDocument { .. }
                 | Command::ReadImage { .. }
                 // Storing the same bytes again is harmless, and a receipt
@@ -2857,6 +3000,7 @@ impl Gateway {
                 .transpose()?;
             let thread = store.thread_mut(id)?;
             let origin = Id::new_v4();
+            let started = a206_core::now_millis();
             thread.messages.push(Message {
                 id: origin,
                 role: Role::User,
@@ -2869,7 +3013,12 @@ impl Gateway {
                 compaction: None,
                 reasoning: String::new(),
                 reasoning_shortened: false,
+                // The run this message starts (RUN-083).
+                timing: Some(a206_core::Timing::starting(started)),
             });
+            // A coding backend's run is one request, saved with admission
+            // so no later write can fail between them (RUN-082).
+            thread.model_started = backend.as_ref().map(|_| started);
             thread.state = RunState::Running;
             thread.stopped_by_lock = false;
             thread.backend_activity = None;
@@ -2877,6 +3026,12 @@ impl Gateway {
             // The previous run's cost is not this run's.
             thread.run_usage = None;
             let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
+            // An agent that may start helpers now and never had its helper
+            // models set gets them once, as a new conversation does
+            // (RUN-058): turned on since, or started before helpers.
+            if replaced_grant.is_some() {
+                staffing::set_helper_models_once(thread, &root.join(a206_core::agents::DIRECTORY));
+            }
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -2980,11 +3135,12 @@ impl Gateway {
                     cancel: token.clone(),
                 })
                 .await;
-            self.end_run(id)?;
+            let origin = self.end_run(id)?;
             self.expire_approvals(id)?;
             let mut store = self.lock()?;
             let thread = store.thread_mut(id)?;
             run::settle_unfinished(thread);
+            finish_turn(thread, origin);
             match ended {
                 run::Ended::Complete { last, total } => {
                     thread.usage = Some(last);
@@ -3057,7 +3213,11 @@ impl Gateway {
         };
         let mut operation = Box::pin(operation);
         let mut progress_open = true;
-        let mut partial = PartialReply::default();
+        // Its request began when the run was admitted.
+        let mut partial = PartialReply {
+            started: thread.model_started.unwrap_or_else(a206_core::now_millis),
+            ..PartialReply::default()
+        };
         let mut activity_count = 0;
         let result = loop {
             let due = partial.due();
@@ -3090,7 +3250,7 @@ impl Gateway {
         while let Ok(update) = progress.try_recv() {
             partial.update(update);
         }
-        self.end_run(id)?;
+        let origin = self.end_run(id)?;
         let mut store = self.lock()?;
         // Tokens are counted against the agent's day whoever bills them.
         if let Some(Ok((_, usage))) = &result {
@@ -3111,9 +3271,12 @@ impl Gateway {
             }
             _ => {}
         }
+        thread.model_started = None;
         match result {
             Some(Ok((text, usage))) => {
-                partial.finish(thread, text, None);
+                // A backend's one total spans its tool use too, so it is
+                // no measure of output speed (RUN-084).
+                partial.finish(thread, text, None, None);
                 // A backend reports one total for its whole run.
                 thread.run_usage = Some(usage.clone());
                 thread.usage = Some(usage);
@@ -3122,14 +3285,15 @@ impl Gateway {
             Some(Err(e)) => {
                 // Partial text stays visible, followed by the failure;
                 // the run is Failed, never Complete.
-                partial.apply(thread);
+                partial.end(thread);
                 fail_run(thread, id, &e);
             }
             None => {
-                partial.apply(thread);
+                partial.end(thread);
                 thread.state = RunState::Cancelled;
             }
         }
+        finish_turn(thread, origin);
         let thread = thread.clone();
         store.persist(Some(EventKind::RunEnded {
             thread: id,
@@ -3453,6 +3617,9 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
+                // The user chose its helper models: no default replaces
+                // their choice later (RUN-058).
+                thread.helper_models_set = true;
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -3516,6 +3683,10 @@ impl Gateway {
                 }
                 thread.mode = mode;
                 switch_model(thread, model);
+                if thread.subagent_models != subagent_models {
+                    // The user chose its helper models (RUN-058).
+                    thread.helper_models_set = true;
+                }
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {
@@ -3630,16 +3801,12 @@ impl Gateway {
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)
             }
-            Command::CreateProject { name, root } => {
+            Command::CreateProject { name, root, create } => {
                 check(
                     !name.trim().is_empty(),
                     GatewayError::Invalid("project name is required"),
                 )?;
-                let root = std::fs::canonicalize(root).map_err(GatewayError::Workspace)?;
-                check(
-                    root.is_dir(),
-                    GatewayError::Invalid("workspace must be a directory"),
-                )?;
+                let root = self.fence()?.workspace(&root, create)?;
                 let id = Id::new_v4();
                 let mut manager = Thread::new(format!("{name} · coordinator"), Mode::Plan);
                 manager.project = Some(id);
@@ -3654,6 +3821,12 @@ impl Gateway {
                 store.state.threads.push(manager);
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
                 Ok(Reply::Project(project))
+            }
+            Command::ListFolders { path } => {
+                Ok(Reply::Folders(self.fence()?.list(path.as_deref())?))
+            }
+            Command::CreateFolder { parent, name } => {
+                Ok(Reply::Folders(self.fence()?.create(&parent, &name)?))
             }
             Command::SaveGoal {
                 draft,
@@ -4440,6 +4613,22 @@ fn write_settings(store: &Store, settings: &Settings) -> Result<()> {
         .and_then(|()| std::fs::rename(&temporary, root.join("settings.toml")))
         .map_err(GatewayError::WriteSettings)
 }
+/// Record when the run that `origin` started ended (RUN-083).
+fn finish_turn(thread: &mut Thread, origin: Option<Id>) {
+    thread.model_started = None;
+    let timing = origin.and_then(|origin| {
+        thread
+            .messages
+            .iter_mut()
+            .find(|message| message.id == origin)
+            .and_then(|message| message.timing.as_mut())
+    });
+    if let Some(timing) = timing
+        && timing.finished.is_none()
+    {
+        timing.finished = Some(a206_core::now_millis());
+    }
+}
 /// Mark a run Failed with its structured report, shown after any partial text.
 fn fail_run(thread: &mut Thread, id: Id, error: &(dyn std::error::Error + 'static)) {
     let report = crate::error::correlated("run", id, error);
@@ -4630,6 +4819,23 @@ fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_model_folder_must_be_a_plain_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let made = model_folder(&models, "ns--name").unwrap();
+        assert!(made.is_dir());
+        assert_eq!(model_folder(&models, "ns--name").unwrap(), made, "reused");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, models.join("planted")).unwrap();
+        assert!(matches!(
+            model_folder(&models, "planted"),
+            Err(GatewayError::Invalid(_))
+        ));
+    }
 
     #[test]
     fn a_helper_is_told_the_agent_it_works_as() {
@@ -6288,6 +6494,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_projects_make_their_folder_only_when_asked_and_never_in_state() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let ask = |root: &std::path::Path, create: bool| Request {
+            id: Id::new_v4(),
+            body: Command::CreateProject {
+                name: "Fresh".into(),
+                root: root.to_owned(),
+                create,
+            },
+        };
+        let wanted = parent.path().join("fresh/app");
+        let missing = g.request(ask(&wanted, false)).await.body;
+        let Reply::Error(report) = missing else {
+            panic!("a missing folder needs create: {missing:?}");
+        };
+        assert_eq!(report.kind, ErrorKind::NotFound);
+        assert!(!wanted.exists());
+        let Reply::Project(project) = g.request(ask(&wanted, true)).await.body else {
+            panic!("expected Project");
+        };
+        assert!(wanted.is_dir());
+        assert_eq!(
+            project.root,
+            std::fs::canonicalize(&wanted).unwrap().to_string_lossy()
+        );
+        let inside = root.path().join("projects/sneaky");
+        let refused = g.request(ask(&inside, true)).await.body;
+        let Reply::Error(report) = refused else {
+            panic!("a workspace inside gateway state must be refused: {refused:?}");
+        };
+        assert_eq!(report.kind, ErrorKind::PermissionDenied);
+        assert!(!inside.exists());
+        // The picker lists what is there and makes folders on request.
+        let parent_path = parent.path().to_owned();
+        let Reply::Folders(listing) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::CreateFolder {
+                    parent: parent_path.clone(),
+                    name: "other".into(),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Folders");
+        };
+        assert!(listing.path.ends_with("other"));
+        let Reply::Folders(listing) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::ListFolders {
+                    path: Some(parent_path),
+                },
+            })
+            .await
+            .body
+        else {
+            panic!("expected Folders");
+        };
+        let names: Vec<_> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["fresh", "other"]);
+    }
+
+    #[tokio::test]
     async fn create_thread_applies_mode_defaults_budget_model_and_sole_project() {
         let root = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
@@ -6299,7 +6572,8 @@ mod tests {
                 id: Id::new_v4(),
                 body: Command::CreateProject {
                     name: "Solo".into(),
-                    root: workspace.path().to_string_lossy().into_owned(),
+                    root: workspace.path().to_path_buf(),
+                    create: false,
                 },
             })
             .await
@@ -6392,7 +6666,8 @@ mod tests {
                 id: Id::new_v4(),
                 body: Command::CreateProject {
                     name: "Solo".into(),
-                    root: workspace.path().to_string_lossy().into_owned(),
+                    root: workspace.path().to_path_buf(),
+                    create: false,
                 },
             })
             .await

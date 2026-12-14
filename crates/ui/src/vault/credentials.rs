@@ -387,7 +387,8 @@ fn DestinationForm(
     oncancel: EventHandler<()>,
 ) -> Element {
     let available = Availability::enabled_when(!busy);
-    rsx! {
+    // Its own group: Enter in the field saves the destinations (keyboard.js).
+    rsx! { Stack { "data-a206-default-scope": "true",
         h3 { "Edit permitted destinations" }
         code { "{name}" }
         Field { label: rsx! { "New permitted destinations" },
@@ -399,7 +400,7 @@ fn DestinationForm(
             "Save destinations"
         }
         Button { variant: ButtonVariant::Ghost, availability: available, onclick: move |_| oncancel.call(()), "Cancel destinations" }
-    }
+    } }
 }
 
 #[component]
@@ -476,7 +477,9 @@ fn KeyForm(
         && !name.read().trim().is_empty()
         && !label.read().trim().is_empty()
         && !value.read().is_empty();
-    rsx! {
+    // Its own group, so Enter in its fields saves the key (keyboard.js) and
+    // never the form around it.
+    rsx! { Stack { "data-a206-default-scope": "true",
         if provider.is_none() {
             Field { label: rsx! { "Credential name" }, hint: rsx! { "A unique vault identifier. Existing credentials cannot be replaced here." },
                 Input { availability: availability.clone(), value: ReadSignal::from(name), oninput: move |v| name.set(v) }
@@ -500,7 +503,7 @@ fn KeyForm(
                 onadd.call(input);
             }, "Save API key" }
         Button { variant: ButtonVariant::Ghost, onclick: move |_| { value.write().zeroize(); oncancel.call(()); }, "Cancel API key" }
-    }
+    } }
 }
 
 #[cfg(test)]

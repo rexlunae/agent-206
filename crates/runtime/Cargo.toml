@@ -33,6 +33,7 @@ reqwest.workspace = true
 futures-util.workspace = true
 url.workspace = true
 uuid.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 # Sealed environments: per-file authenticated encryption and keyed names (ENV-006).
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }

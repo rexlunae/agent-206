@@ -44,6 +44,26 @@ can send each other events and tickets (decisions D-06, D-07).
   the vault's authenticator.
 - **GW-012** Clients MUST show unknown, stale and failed states as such, with the
   structured error and a recovery action where one exists (INV-007).
+- **GW-013** When a dialog opens, a graphical client MUST put keyboard focus in
+  its first field that accepts input, or, when it has none, on its default
+  action, and never on the dialog's close button. A page that is there to take
+  one entry (sign-in, unlocking the vault) MUST focus that field when it
+  appears and nothing else has focus.
+- **GW-014** Enter in a one-line field of a dialog or form MUST run its default
+  action: the action marked as default, otherwise its only primary action.
+  Enter MUST do nothing when that action is disabled or busy, when there is no
+  single default, while text is being composed, or when the field handles
+  Enter itself (an open suggestion list picks its suggestion). A group with an
+  action of its own inside a dialog or form (a row with its Add button, a
+  sub-form) MUST be declared as such, so Enter in its fields runs its action,
+  never the surrounding form's. Enter in a
+  multi-line field MUST add a line, except where that field documents
+  otherwise (the chat composer sends).
+- **GW-015** Escape in a dialog MUST cancel it as its Cancel or close button
+  would, unless the dialog refuses to close while its action runs.
+- **GW-016** GW-013 – GW-015 MUST hold in every dialog and form without each
+  one opting in, so a new dialog has them by default, and MUST be checked by a
+  test that drives them in a real browser engine.
 
 ## One client, many gateways
 

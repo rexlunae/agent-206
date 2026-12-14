@@ -159,6 +159,13 @@ attribution. Prefer a small replacement over carrying historical architecture.
   from reading anything. crates/ui/src/streaming_tests.rs renders the whole app at
   a running conversation and checks that a streamed token renders its message alone
   and that a reply in another conversation renders nothing.
+- Dialogs and forms keep their keyboard defaults (spec GW-013 – GW-016): focus
+  starts in the first field, Enter in a one-line field runs the default action,
+  Escape cancels. crates/ui/src/keyboard.js gives every dialog this by its
+  markup; mark a default other than the only primary button with
+  `data-a206-default-action`, a page group with `data-a206-default-scope`, and
+  a field that handles Enter itself with `data-a206-enter="own"`.
+  crates/ui/src/keyboard_tests.rs drives it in headless Chrome.
 - Build a beautiful, information-rich workspace with concurrent chats, project
   supervision, visible privilege scopes, editable mode prompts, context usage and
   API-sourced cost/balance information. Show unknown/error/stale states honestly.

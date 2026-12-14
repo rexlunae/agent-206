@@ -7,6 +7,7 @@ use uuid::Uuid;
 pub mod agents;
 pub mod app;
 pub mod audit;
+pub mod browse;
 pub mod doctor;
 pub mod error;
 pub mod extension;
@@ -771,6 +772,62 @@ pub struct Message {
     /// not recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reasoning_shortened: bool,
+    /// When the gateway measured this message's work (RUN-080): for a
+    /// reply, its model response; for a user message that started a run,
+    /// that run. `None` for messages recorded before timings were kept and
+    /// for messages that started no run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
+}
+/// Milliseconds since the Unix epoch by the gateway's clock.
+pub fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+/// When one step of a run began and ended, by the gateway's clock in
+/// milliseconds since the Unix epoch (RUN-080..084). Clients show the
+/// difference, never compare these with their own clock to measure a
+/// finished step.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// When the step began: a model request was sent, a tool call started,
+    /// or a run was admitted.
+    pub started: u64,
+    /// For a model response, when its first text or reasoning arrived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_output: Option<u64>,
+    /// When the step ended, however it ended. `None` while it runs, and
+    /// for a step a gateway restart interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<u64>,
+    /// For a model response, the output tokens its provider reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+impl Timing {
+    /// A step that began at `started`.
+    pub fn starting(started: u64) -> Self {
+        Self {
+            started,
+            ..Self::default()
+        }
+    }
+    /// How long the finished step took, in milliseconds.
+    pub fn duration(&self) -> Option<u64> {
+        self.finished.map(|end| end.saturating_sub(self.started))
+    }
+    /// A finished model response's output tokens per second, measured from
+    /// its first output (or its start, when nothing streamed) to its end.
+    /// `None` without a reported token count or a measurable span.
+    pub fn tokens_per_second(&self) -> Option<f64> {
+        let tokens = self.output_tokens.filter(|tokens| *tokens > 0)?;
+        let from = self.first_output.unwrap_or(self.started);
+        let millis = self.finished?.checked_sub(from).filter(|ms| *ms > 0)?;
+        Some(tokens as f64 * 1000.0 / millis as f64)
+    }
 }
 impl Message {
     pub fn new(role: Role, text: String, at: u64, backend: CodingBackend) -> Self {
@@ -786,6 +843,7 @@ impl Message {
             compaction: None,
             reasoning: String::new(),
             reasoning_shortened: false,
+            timing: None,
         }
     }
 }
@@ -1003,6 +1061,11 @@ pub struct Thread {
     /// Every model request the conversation has made.
     #[serde(default)]
     pub usage_total: UsageTotal,
+    /// While the run waits on a model response, or on a coding backend's
+    /// run, when its request was sent (milliseconds since the Unix epoch,
+    /// RUN-082). Cleared when the response ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_started: Option<u64>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
@@ -1089,6 +1152,12 @@ pub struct Thread {
     /// delegates to, instead of taking its own default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_tools: Option<BTreeSet<String>>,
+    /// This agent conversation's helper models were set from its agent
+    /// once (RUN-058): the ones it names, or its own model when it names
+    /// none. They are not set again, so a model the user removes later
+    /// stays removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub helper_models_set: bool,
     /// How often this conversation's native runs ask before a tool call the
     /// user has not set (D-21, AUTH-035). Set only by the user; a helper
     /// starts with its parent's.
@@ -1242,6 +1311,7 @@ impl Thread {
             usage: None,
             run_usage: None,
             usage_total: UsageTotal::started(),
+            model_started: None,
             effort: None,
             backend: CodingBackend::Native,
             acp_agent: None,
@@ -1265,6 +1335,7 @@ impl Thread {
             profile: None,
             team: None,
             named_tools: None,
+            helper_models_set: false,
             approval_mode: ApprovalMode::default(),
             report: None,
             agent: None,
@@ -1941,9 +2012,27 @@ pub enum Command {
         request: Id,
         settle: app::Settle,
     },
+    /// Create a project whose workspace is `root`, an absolute path (or
+    /// one starting with `~`) on the gateway host. With `create`, a folder
+    /// that does not exist yet is made, with any missing parents.
     CreateProject {
         name: String,
-        root: String,
+        /// Sent as text on the wire, as it always was; a path that is not
+        /// UTF-8 cannot be encoded.
+        root: std::path::PathBuf,
+        #[serde(default)]
+        create: bool,
+    },
+    /// The folders inside `path` on the gateway host, or inside the home
+    /// folder when `path` is `None`, for a folder picker. Read-only.
+    ListFolders {
+        path: Option<std::path::PathBuf>,
+    },
+    /// Make the folder `name`, one path component, inside `parent` on the
+    /// gateway host and list it.
+    CreateFolder {
+        parent: std::path::PathBuf,
+        name: String,
     },
     CreateSubagent {
         parent: Id,
@@ -2410,6 +2499,8 @@ impl Command {
             Self::AnswerPrompt { .. } => "answer_prompt",
             Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
+            Self::ListFolders { .. } => "list_folders",
+            Self::CreateFolder { .. } => "create_folder",
             Self::CreateSubagent { .. } => "create_subagent",
             Self::CreateProfileSubagent { .. } => "create_profile_subagent",
             Self::CreateHelper { .. } => "create_helper",
@@ -2542,6 +2633,7 @@ pub enum Reply {
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),
     Peer(Box<peers::Peer>),
+    Folders(browse::FolderListing),
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

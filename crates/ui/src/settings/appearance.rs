@@ -42,7 +42,7 @@ pub(crate) fn AppearanceBody() -> Element {
 
 #[component]
 pub(crate) fn AppearanceDialog(open: bool, onclose: EventHandler<()>) -> Element {
-    let native = use_hook(crate::desktop_windows::active);
+    let native = use_hook(crate::desktop_windows::secondary);
     use_effect(use_reactive!(|open| {
         if !native {
             return;

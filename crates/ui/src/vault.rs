@@ -69,9 +69,17 @@ pub(crate) enum Placement {
     Unreadable(ErrorReport),
     /// The client was started without a profile.
     NoProfile,
+    /// A sealed environment's window: its credentials are in its own vault,
+    /// reached through the main profile at this directory.
+    Environment(PathBuf),
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn placement() -> Placement {
+    // Never the main vault's controls inside an environment (ENV-012).
+    #[cfg(unix)]
+    if let Some(window) = crate::environment::window() {
+        return Placement::Environment(window.main_root().to_path_buf());
+    }
     let Some((root, remote)) = crate::PROFILE.lock().ok().and_then(|p| p.clone()) else {
         return Placement::NoProfile;
     };
@@ -93,6 +101,12 @@ pub(crate) fn placement() -> Placement {
         Ok(Some(GatewayTarget::Local) | None) => Placement::Local(root),
         Err(error) => Placement::Unreadable(a206_runtime::error::report(&error)),
     }
+}
+
+/// `text` as one POSIX shell word.
+#[cfg(not(target_arch = "wasm32"))]
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// The vault actions the broker's state makes possible.
@@ -230,12 +244,30 @@ fn VaultPlacement(
         Placement::NoProfile => rsx! {
             Alert { title: rsx! { "Vault controls unavailable" }, "This client was started without a profile." }
         },
+        Placement::Environment(main_root) => {
+            let command = format!(
+                "agent206 --data-dir {} vault --environment NAME add CREDENTIAL",
+                shell_quoted(&main_root.display().to_string())
+            );
+            rsx! {
+                Alert { title: rsx! { "This environment keeps its own credentials" },
+                    p { "This window cannot add them yet. In a terminal, run this with the environment's name; it asks for a step-up on your main vault:" }
+                    code { "{command}" }
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_directories_are_quoted_as_one_shell_word() {
+        assert_eq!(shell_quoted("/home/sam/profile"), "'/home/sam/profile'");
+        assert_eq!(shell_quoted("/tmp/it's"), "'/tmp/it'\\''s'");
+    }
 
     #[test]
     fn forgetting_credentials_cancels_deletion_authentication() {

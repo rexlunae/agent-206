@@ -40,6 +40,9 @@ pub enum EnvironmentsAction {
     },
     /// Unlock an environment's vault (needs step-up).
     Unlock { name: String },
+    /// Open an environment in its own window. A locked one asks to be
+    /// unlocked there first; its content is never read before then.
+    Open { name: String },
     /// Lock one environment.
     Lock { name: String },
     /// Lock every environment.
@@ -102,7 +105,32 @@ fn print(environments: &[EnvironmentState]) {
     }
 }
 
+/// Start environment `id`'s window as a process of its own (ENV-001,
+/// ENV-030): no process shows two environments, and none shows an
+/// environment beside the main profile. It runs on after this command ends.
+fn open_window(root: &Path, id: uuid::Uuid) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    Command::new(std::env::current_exe()?)
+        .arg("--data-dir")
+        .arg(root)
+        .arg("environment-window")
+        .arg(id.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        // Its errors would be its environment's content (ENV-004).
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
 pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
+    // The window is a desktop process: a headless build's would exit at
+    // once. Refuse before anything reaches (or starts) the vault broker.
+    if matches!(action, EnvironmentsAction::Open { .. }) && !cfg!(feature = "desktop") {
+        bail!("environment windows need the desktop app; build with --features desktop");
+    }
     tokio::runtime::Runtime::new()?.block_on(async move {
         let mut client = connect(root).await?;
         version(&client)?;
@@ -178,6 +206,14 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                     "Unlocked environment {}; its gateway serves {}",
                     found.record.draft.name,
                     inner.display()
+                );
+            }
+            EnvironmentsAction::Open { name } => {
+                let found = find(&mut client, &name).await?;
+                open_window(root, found.record.id)?;
+                println!(
+                    "Opened environment {} in its own window",
+                    found.record.draft.name
                 );
             }
             EnvironmentsAction::Lock { name } => {

@@ -151,7 +151,7 @@ pub(crate) fn Shell() -> Element {
     });
     // Keep native desktop secondary windows synchronized with the latest
     // snapshot and gateway lifecycle report, and handle cross-window events.
-    let native_windows = use_hook(crate::desktop_windows::active);
+    let native_windows = use_hook(crate::desktop_windows::secondary);
     use_effect(move || {
         if native_windows {
             crate::desktop_windows::sync_main(crate::desktop_windows::MainSync {
@@ -314,6 +314,7 @@ pub(crate) fn Shell() -> Element {
             crate::menu::MenuBar {}
             if navigable { Sidebar {} }
             AppMain {
+                EnvironmentBand {}
                 Notices {}
                 AppView { id: "workspace-main",
                     if signing_in { SignInGate {} } else if setup { crate::setup::GatewaySetup {} } else { Outlet::<Route> {} }
@@ -354,6 +355,20 @@ pub(crate) fn can_open_palette(appearance_page: bool, modal_open: bool) -> bool 
 /// The last command's status (forwarded to `Toaster` so it never shifts the
 /// layout), a gateway outage, build/drain notices, and a dismissible command
 /// failure, above every page.
+/// A sealed environment's band above every page of its window (ENV-031);
+/// nothing in any other window.
+#[component]
+fn EnvironmentBand() -> Element {
+    #[cfg(unix)]
+    {
+        rsx! { crate::environment::EnvironmentChrome {} }
+    }
+    #[cfg(not(unix))]
+    {
+        rsx! {}
+    }
+}
+
 #[component]
 fn Notices() -> Element {
     let mut state = use_context::<State>();

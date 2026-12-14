@@ -97,6 +97,14 @@ flowchart LR
   or on another gateway by link, never by sharing state.
 - **CON-003** A gateway MAY have conversations outside any project. Those
   conversations MUST NOT read a workspace.
+- **CON-004** Clients MUST let the user choose a project's root with a folder
+  picker over the gateway's disk: the system's own picker where the client
+  runs on the gateway's computer, otherwise a picker over folders the gateway
+  lists. Creating a project MUST make a root that does not exist yet only when
+  the client asks for it, and the picker MUST be able to make a new folder.
+- **CON-005** A project root, and every folder a picker lists or makes, MUST NOT
+  be inside the gateway's state, a credential store or `/proc`; listings leave
+  them out, and a request naming one is refused before anything is made.
 
 ## How today's features fold into this model
 
