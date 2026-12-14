@@ -59,4 +59,18 @@ impl AppDesk {
             .map_err(|error| crate::error::report(&error))?;
         self.read(|state| setting.read(&state.settings))
     }
+
+    /// Whether this gateway defines an agent named `id`; one whose file
+    /// cannot be used still exists, and its page says why.
+    pub fn agent_exists(&self, id: &str) -> Result<bool, ErrorReport> {
+        let dir = self
+            .base
+            .state_dir(a206_core::agents::DIRECTORY)
+            .map_err(|error| crate::error::report(&error))?;
+        match crate::agents::find(&dir, id) {
+            Ok(_) | Err(crate::agents::AgentError::Unusable(..)) => Ok(true),
+            Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+            Err(error) => Err(crate::error::report(&error)),
+        }
+    }
 }

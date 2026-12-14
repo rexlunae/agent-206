@@ -39,13 +39,19 @@ fn only_changing_needs_change_settings_and_asks() {
             "{}",
             spec.name
         );
+        // The host sets nothing stricter, so a user's Allow holds; unset,
+        // the side effects make it ask.
+        assert_eq!(spec.permission, ToolPermission::Allow, "{}", spec.name);
+        let thread = a206_core::Thread::new(word(), a206_core::Mode::Chat);
         assert_eq!(
-            spec.permission,
+            crate::tools::unset_permission(&spec, &thread, &[]),
             if changes {
                 ToolPermission::Ask
             } else {
                 ToolPermission::Allow
-            }
+            },
+            "{}",
+            spec.name
         );
     }
     assert!(Capability::ChangeSettings.changes_things());
@@ -94,7 +100,25 @@ fn an_agent_changes_its_users_view_and_the_settings_are_saved() {
     )
     .unwrap_err();
     assert_eq!(refused.kind, ErrorKind::InvalidRequest);
-    assert_eq!(gateway.snapshot().unwrap().settings, after);
+    // Leaving out the value is refused; null clears what may be empty.
+    let palette = a206_core::app::THEME_PALETTES[1];
+    call(
+        &host,
+        app::CHANGE,
+        json!({"setting": "theme_palette", "value": palette}),
+    )
+    .unwrap();
+    let omitted = call(&host, app::CHANGE, json!({"setting": "theme_palette"})).unwrap_err();
+    assert_eq!(omitted.kind, ErrorKind::InvalidRequest);
+    let kept = gateway.snapshot().unwrap().settings;
+    assert_eq!(kept.theme_palette.as_deref(), Some(palette));
+    call(
+        &host,
+        app::CHANGE,
+        json!({"setting": "theme_palette", "value": null}),
+    )
+    .unwrap();
+    assert_eq!(gateway.snapshot().unwrap().settings.theme_palette, None);
 }
 
 /// APP-020, AUTH-004: settings that govern credentials, outside services or
@@ -166,7 +190,7 @@ fn a_request_is_checked_and_changes_nothing() {
 
 #[test]
 fn opening_names_a_place_that_exists() {
-    let (_dir, _gateway, host) = rig();
+    let (dir, _gateway, host) = rig();
     assert!(
         call(
             &host,
@@ -191,6 +215,49 @@ fn opening_names_a_place_that_exists() {
         let refused = call(&host, app::OPEN, arguments.clone()).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::InvalidRequest, "{arguments}");
     }
+    // A well-formed ID of an agent this gateway does not define.
+    let absent = call(
+        &host,
+        app::OPEN,
+        json!({"place": "agent", "id": word(), "why": word()}),
+    )
+    .unwrap_err();
+    assert_eq!(absent.kind, ErrorKind::NotFound);
+    // One it defines opens, staffed nowhere.
+    let id = format!("a{}", &word()[..8]);
+    crate::agents::save(
+        &dir.path().join(a206_core::agents::DIRECTORY),
+        a206_core::AgentDraft {
+            id: id.clone(),
+            name: word(),
+            role: word(),
+            personality: None,
+            function: a206_core::Function::Operate,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: Default::default(),
+            tool_permissions: Default::default(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        call(
+            &host,
+            app::OPEN,
+            json!({"place": "agent", "id": id, "why": word()})
+        )
+        .is_ok()
+    );
 }
 
 /// APP-001, APP-002: every place is listed, and a settings place reads its

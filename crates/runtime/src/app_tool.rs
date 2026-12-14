@@ -42,6 +42,8 @@ pub enum AppToolError {
     Arguments(#[source] serde_json::Error),
     #[error("unexpected argument `{0}`")]
     Unexpected(String),
+    #[error("`value` is required; give null to clear a setting that may be empty")]
+    NoValue,
     #[error("`{0}` is required and must be text")]
     Text(&'static str),
     #[error("unknown place `{0}`; call app_read without arguments for the list")]
@@ -156,7 +158,9 @@ impl AppHost {
                     "additionalProperties": false
                 }),
                 capabilities: BTreeSet::from([Capability::ChangeSettings]),
-                permission: ToolPermission::Ask,
+                // Side effects make it ask until the user allows it; an
+                // Allow the user sets then holds (AUTH-030).
+                permission: ToolPermission::Allow,
                 whole_output: false,
                 side_effects: true,
                 waits_for_user: false,
@@ -197,6 +201,19 @@ impl AppHost {
         ]
     }
 
+    /// The place `name` and `id` name, checked against the state, and for
+    /// an agent against its definitions, read outside the state lock.
+    fn locate(&self, name: &str, id: Option<&str>) -> Result<(Place, Option<String>), ErrorReport> {
+        let (place, id) = self.desk.read(|state| target(state, name, id))??;
+        if place.takes() == Takes::Agent
+            && let Some(agent) = id.as_deref()
+            && !self.desk.agent_exists(agent)?
+        {
+            return Err(fail(AppToolError::NoSuch("agent")));
+        }
+        Ok((place, id))
+    }
+
     fn run(&self, request: &ToolRequest) -> Result<Value, ErrorReport> {
         let args = Value::Object(request.arguments.clone());
         match request.name.as_str() {
@@ -207,19 +224,17 @@ impl AppHost {
                 match place {
                     None if id.is_some() => Err(fail(AppToolError::Text("place"))),
                     None => Ok(places()),
-                    Some(place) => self.desk.read(|state| {
-                        let (place, id) = target(state, &place, id.as_deref())?;
-                        Ok(read(state, place, id.as_deref()))
-                    })?,
+                    Some(place) => {
+                        let (place, id) = self.locate(&place, id.as_deref())?;
+                        self.desk.read(|state| read(state, place, id.as_deref()))
+                    }
                 }
             }
             app::OPEN => {
                 let opening: Opening =
                     serde_json::from_value(args).map_err(|e| fail(AppToolError::Arguments(e)))?;
                 why(&opening.why)?;
-                let place = self.desk.read(|state| {
-                    target(state, &opening.place, opening.id.as_deref()).map(|(place, _)| place)
-                })??;
+                let (place, _) = self.locate(&opening.place, opening.id.as_deref())?;
                 Ok(json!({
                     "shown": format!("The user sees a button that opens {} in their app.", place.label()),
                 }))
@@ -228,11 +243,12 @@ impl AppHost {
                 allow(&request.arguments, &["setting", "value"])?;
                 let setting = Setting::parse(&required_text(&request.arguments, "setting")?)
                     .map_err(|e| fail(AppToolError::Setting(e)))?;
+                // A missing value is not a request to clear (null does that).
                 let value = request
                     .arguments
                     .get("value")
                     .cloned()
-                    .unwrap_or(Value::Null);
+                    .ok_or_else(|| fail(AppToolError::NoValue))?;
                 if setting.guard() != Guard::Agent {
                     return Err(fail(AppToolError::Setting(SettingError::UserOnly(setting))));
                 }
@@ -243,6 +259,7 @@ impl AppHost {
                 let asked: ChangeRequest =
                     serde_json::from_value(args).map_err(|e| fail(AppToolError::Arguments(e)))?;
                 why(&asked.why)?;
+                self.locate(&asked.place, asked.id.as_deref())?;
                 let place = self.desk.read(|state| check_request(state, &asked))??;
                 Ok(json!({
                     "shown": format!("The user sees your request with a button that opens {}. Only the user makes this change; read the place again later to see what they did.", place.label()),
@@ -590,12 +607,15 @@ fn read(state: &Snapshot, place: Place, id: Option<&str>) -> Value {
             value["scheduled_messages"] = json!(state.jobs.len());
             value["see_also"] = json!("schedule and trigger tools, where offered");
         }
+        Place::Appearance => {
+            value["designs"] = json!(app::THEME_DESIGNS);
+            value["palettes"] = json!(app::THEME_PALETTES);
+        }
         Place::Work => value["see_also"] = json!("ticket tools, where offered"),
         Place::Memory => value["see_also"] = json!("memory tools, where offered"),
         Place::Activity
         | Place::Documents
         | Place::General
-        | Place::Appearance
         | Place::Connections
         | Place::Tools
         | Place::Security

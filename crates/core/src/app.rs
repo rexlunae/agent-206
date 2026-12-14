@@ -336,8 +336,35 @@ pub enum Setting {
     GitCredentials,
 }
 
-/// Longest design or palette name accepted.
-pub const MAX_THEME_NAME: usize = 32;
+/// The theme designs clients offer, by name. The UI checks this against its
+/// toolkit's own list, so a new design must be added here to be chosen.
+pub const THEME_DESIGNS: &[&str] = &[
+    "future",
+    "clarity",
+    "helix",
+    "forest",
+    "editorial",
+    "graphite",
+    "ocean",
+    "ember",
+    "blueprint",
+    "bloom",
+    "aurora",
+    "candy",
+    "solar",
+    "nocturne",
+    "arcade",
+    "parchment",
+    "bubble",
+    "garnet",
+    "origami",
+    "sundown",
+    "pride",
+];
+/// The theme palettes clients offer, by name, checked like [`THEME_DESIGNS`].
+pub const THEME_PALETTES: &[&str] = &[
+    "default", "blue", "violet", "forest", "ink", "teal", "ember", "rose", "amber", "helix",
+];
 /// Most conversations that may be pinned.
 pub const MAX_PINS: usize = 64;
 
@@ -472,8 +499,10 @@ impl Setting {
     /// What a value of it looks like, for agents writing one.
     pub fn expects(self) -> &'static str {
         match self {
-            Self::ThemeDesign => "a design name such as \"helix\", \"ember\" or \"ocean\"",
-            Self::ThemePalette => "a palette name, or null for the design's own",
+            Self::ThemeDesign => "one of the designs app_read gives for settings.appearance",
+            Self::ThemePalette => {
+                "one of the palettes app_read gives for settings.appearance, or null for the design's own"
+            }
             Self::ThemeScheme => "\"system\", \"light\" or \"dark\"",
             Self::ThemeContrast => "\"system\" or \"high\"",
             Self::DefaultModel => {
@@ -632,11 +661,17 @@ impl Setting {
             expected,
         };
         match self {
-            Self::ThemeDesign => settings.theme_design = theme_name(value).ok_or(bad(NAME))?,
+            Self::ThemeDesign => {
+                settings.theme_design =
+                    one_of(value, THEME_DESIGNS).ok_or(bad("a design app_read lists"))?
+            }
             Self::ThemePalette => {
                 settings.theme_palette = match value {
                     Value::Null => None,
-                    value => Some(theme_name(value).ok_or(bad("a palette name or null"))?),
+                    value => Some(
+                        one_of(value, THEME_PALETTES)
+                            .ok_or(bad("a palette app_read lists, or null"))?,
+                    ),
                 }
             }
             Self::ThemeScheme => {
@@ -672,18 +707,6 @@ impl Setting {
         }
         Ok(())
     }
-}
-
-const NAME: &str = "a name of lowercase letters, digits and hyphens";
-
-fn theme_name(value: &Value) -> Option<String> {
-    let name = value.as_str()?;
-    (!name.is_empty()
-        && name.len() <= MAX_THEME_NAME
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-    .then(|| name.to_owned())
 }
 
 fn one_of(value: &Value, choices: &[&str]) -> Option<String> {
@@ -783,11 +806,20 @@ mod tests {
                 .apply(&mut settings, &json!("purple"), |_| true)
                 .is_err()
         );
-        assert!(
-            Setting::ThemeDesign
-                .apply(&mut settings, &json!("<script>"), |_| true)
-                .is_err()
-        );
+        for unknown in ["<script>", "not-a-design"] {
+            assert!(
+                Setting::ThemeDesign
+                    .apply(&mut settings, &json!(unknown), |_| true)
+                    .is_err()
+            );
+        }
+        Setting::ThemePalette
+            .apply(&mut settings, &json!(THEME_PALETTES[1]), |_| true)
+            .unwrap();
+        Setting::ThemePalette
+            .apply(&mut settings, &json!(null), |_| true)
+            .unwrap();
+        assert_eq!(settings.theme_palette, None);
         let provider = crate::Id::new_v4();
         let wanted = json!({"connection": provider, "model": "m"});
         assert!(

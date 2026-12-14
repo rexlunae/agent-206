@@ -254,3 +254,17 @@ fn a_refused_or_malformed_app_call_shows_no_card() {
         assert!(!html.contains("href"), "{arguments}: {html}");
     }
 }
+
+/// APP-010: the theme names agents may choose are exactly the toolkit's.
+#[test]
+fn agent_theme_names_are_the_toolkits() {
+    let designs: Vec<&str> = Design::ALL.iter().map(|d| d.as_str()).collect();
+    let palettes: Vec<&str> = Palette::ALL.iter().map(|p| p.as_str()).collect();
+    fn sorted<'a>(names: &[&'a str]) -> Vec<&'a str> {
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        names
+    }
+    assert_eq!(sorted(&designs), sorted(a206_core::app::THEME_DESIGNS));
+    assert_eq!(sorted(&palettes), sorted(a206_core::app::THEME_PALETTES));
+}
