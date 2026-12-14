@@ -1,8 +1,8 @@
 //! The card a helper shows in the conversation that started it (GW-027):
 //! its title, state and latest report, its recent messages when expanded,
 //! and controls to steer, pause, resume or stop it.
-use crate::{State, client::dispatch, route::Route};
-use a206_core::{Command, HelperReport, Role, RunState, Thread};
+use crate::{State, client::dispatch, error::ErrorNotice, route::Route};
+use a206_core::{Command, ErrorReport, HelperReport, Role, RunState, Thread};
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -78,6 +78,9 @@ fn report_line(report: &HelperReport) -> String {
     }
 }
 
+/// The shell's notice for a refused message whose card is gone.
+const UNSENT: &str = "A message for a helper was not taken; open the helper to send it again.";
+
 /// One helper's card, where its parent started it.
 #[component]
 pub(crate) fn HelperCard(thread: Uuid) -> Element {
@@ -86,6 +89,8 @@ pub(crate) fn HelperCard(thread: Uuid) -> Element {
         state.data.read().thread(thread).map(Shown::of)
     }));
     let mut text = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut failure = use_signal(|| None::<ErrorReport>);
     let Some(helper) = shown() else {
         return rsx! { Text { tone: TextTone::Muted, "This helper no longer exists." } };
     };
@@ -93,9 +98,10 @@ pub(crate) fn HelperCard(thread: Uuid) -> Element {
     let running = helper.state == RunState::Running;
     let send = move |_| {
         let typed = text.peek().trim().to_owned();
-        if typed.is_empty() {
+        if typed.is_empty() || *busy.peek() {
             return;
         }
+        let kept = text.peek().clone();
         // A running helper reads it before its next round; one whose run
         // ended continues with it.
         let command = if running {
@@ -112,7 +118,16 @@ pub(crate) fn HelperCard(thread: Uuid) -> Element {
             }
         };
         text.set(String::new());
-        dispatch(state, command);
+        busy.set(true);
+        failure.set(None);
+        // Refused, the text comes back to be tried again, unless something
+        // newer was typed meanwhile.
+        crate::send_from(state, command, busy, failure, Some(UNSENT), move |taken| {
+            if !taken && text.peek().is_empty() {
+                text.set(kept);
+            }
+            dioxus::core::spawn_forever(crate::refresh(state));
+        });
     };
     rsx! { Card { variant: CardVariant::Elevated,
         CardHeader { CardTitle { "{helper.title}" } }
@@ -140,7 +155,10 @@ pub(crate) fn HelperCard(thread: Uuid) -> Element {
                         hint: rsx! { if running { "It reads this before its next step." } else { "It continues with this." } },
                         Textarea { autosize: true, rows: "1", value: ReadSignal::from(text), oninput: move |value| text.set(value) }
                     }
-                    Cluster { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, onclick: send, if running { "Steer" } else { "Send" } } }
+                    Cluster { Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, disabled: busy(), onclick: send, if running { "Steer" } else { "Send" } } }
+                    if let Some(report) = failure() {
+                        ErrorNotice { report, title: "Message not sent".to_string() }
+                    }
                 }
             }
         } }

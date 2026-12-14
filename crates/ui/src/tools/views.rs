@@ -33,7 +33,8 @@ fn helper_started(output: &str) -> Option<uuid::Uuid> {
 /// The view for `call`, if its tool has one.
 #[component]
 pub(crate) fn ToolView(call: ToolCall) -> Element {
-    match call.tool.as_str() {
+    // A call saved under a tool's old name shows as the tool now named.
+    match a206_core::tools::current_tool_name(&call.tool) {
         WEB_SEARCH if call.state == ToolCallState::Succeeded => {
             match call.output.as_deref().and_then(search_results) {
                 Some(found) => rsx! { SearchSources { call: call.id.clone(), found } },

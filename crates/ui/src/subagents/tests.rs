@@ -272,3 +272,49 @@ fn a_helper_shows_a_card_where_its_parent_started_it() {
     let html = render_card(vec![], spawned(helper.id));
     assert!(html.contains("This helper no longer exists"));
 }
+
+#[test]
+fn a_refused_message_to_a_helper_comes_back_to_be_sent_again() {
+    let parent = thread(None, RunState::Running);
+    let helper = thread(Some(parent.id), RunState::Complete);
+    let mut snapshot = crate::empty_snapshot();
+    snapshot.threads = vec![parent, helper.clone()];
+    let call = spawned(helper.id);
+    let sent = Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let heard = sent.clone();
+    let mut page = crate::route::tests::Live::page_answering(
+        snapshot,
+        move || rsx! { crate::tools::ToolTrace { call: call.clone() } },
+        move |command| match command {
+            a206_core::Command::Send { text, .. } => {
+                heard.borrow_mut().push(text.clone());
+                Some(a206_core::Reply::Error(a206_core::ErrorReport::new(
+                    a206_core::ErrorKind::PermissionDenied,
+                    "over the day's token budget",
+                )))
+            }
+            _ => None,
+        },
+    );
+    page.type_into("fc-input", "Check the Windows job too");
+    page.click("fc-btn--primary");
+    page.work();
+    let html = page.html();
+    assert!(html.contains("Message not sent"), "{html}");
+    // The text came back, so sending again sends it again.
+    page.click("fc-btn--primary");
+    page.work();
+    assert_eq!(
+        *sent.borrow(),
+        ["Check the Windows job too", "Check the Windows job too"]
+    );
+}
+
+#[test]
+fn a_helper_started_under_the_old_tool_name_shows_its_card() {
+    let helper = thread(None, RunState::Running);
+    let mut call = spawned(helper.id);
+    call.tool = "subagent_spawn".into();
+    let html = render_card(vec![helper.clone()], call);
+    assert!(html.contains("Open conversation"), "{html}");
+}
