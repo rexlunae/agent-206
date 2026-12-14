@@ -21,7 +21,7 @@ structure:
 
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
-| Invariants, concepts | 11 | 3 | 0 | 0 |
+| Invariants, concepts | 13 | 3 | 0 | 0 |
 | Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
@@ -69,6 +69,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | CON-001 | Partial | Projects have a name, root and a manager *conversation*, not a default agent |
 | CON-002 | Partial | Memory and work items are per project; there are no tickets yet |
 | CON-003 | Conforms | Conversations without a project have no workspace |
+| CON-004 | Conforms | New project dialog: rfd folder picker in a desktop window with a local gateway, `ListFolders`/`CreateFolder` browser otherwise; `CreateProject { create }`, CLI `project --create` |
+| CON-005 | Conforms | `gateway/browse.rs` `Fence`: same protected set as program directories (hidden home paths, state root, `/proc`), checked on canonical paths before creating |
 
 ## Agents
 
