@@ -169,7 +169,13 @@ pub enum VaultAction {
     },
     /// Serve the vault broker for this profile.
     #[command(hide = true)]
-    Broker,
+    Broker {
+        /// Serve a sealed environment's vault: its key arrives from the
+        /// main broker on standard input, and the broker ends when that
+        /// pipe closes.
+        #[arg(long)]
+        environment: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -624,7 +630,15 @@ pub(crate) async fn enroll_totp(client: &mut Client, account: String) -> Result<
 pub fn run(root: &Path, action: VaultAction) -> Result<()> {
     tokio::runtime::Runtime::new()?.block_on(async move {
         match action {
-            VaultAction::Broker => return Ok(a206_broker::serve(root).await?),
+            VaultAction::Broker { environment: false } => return Ok(a206_broker::serve(root).await?),
+            VaultAction::Broker { environment: true } => {
+                return Ok(a206_broker::serve_environment(
+                    root,
+                    tokio::io::stdin(),
+                    tokio::io::stdout(),
+                )
+                .await?);
+            }
             // Works against a broker from any version, and never starts one.
             VaultAction::Stop => {
                 match Client::shutdown(root).await {
@@ -649,7 +663,7 @@ pub fn run(root: &Path, action: VaultAction) -> Result<()> {
         let mut client = connect(root).await?;
         match action {
             VaultAction::Import { source, apply } => import_reviewed(&mut client, root, &source, apply).await?,
-            VaultAction::Broker | VaultAction::Stop => unreachable!(),
+            VaultAction::Broker { .. } | VaultAction::Stop => unreachable!(),
             VaultAction::ChannelKey => {
                 if client.version() < a206_broker::SETUP_CHANNEL_VERSION {
                     bail!("the running vault broker does not support encrypted web setup; run `agent206 vault stop`, then retry");
