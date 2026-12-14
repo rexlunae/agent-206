@@ -37,6 +37,7 @@ jiff = "0.2"
 arboard = { version = "3.7", default-features = false }
 a206-runtime.workspace = true
 a206-broker.workspace = true
+a206-vault-types.workspace = true
 tokio.workspace = true
 # The system's folder picker, for a desktop window whose gateway is local; the
 # same backend Dioxus desktop uses for file inputs.

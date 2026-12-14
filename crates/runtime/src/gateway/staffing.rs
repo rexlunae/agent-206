@@ -218,32 +218,36 @@ pub(super) fn narrow_agent_conversations(
     changed
 }
 
-/// Give each agent conversation without helper models its own model for
-/// its helpers, when its agent starts helpers and names no helper models
-/// (RUN-058), as [`agent_thread`] does for a new one. Returns the
-/// conversations changed.
-pub(super) fn default_helper_models(state: &mut Snapshot, agents: &std::path::Path) -> Vec<Id> {
-    let mut changed = vec![];
-    for thread in &mut state.threads {
-        let Some(agent) = thread.agent.as_ref().filter(|a| !a.deleted) else {
-            continue;
-        };
-        let Some(model) = thread.model.clone() else {
-            continue;
-        };
-        if !thread.subagent_models.is_empty() {
-            continue;
-        }
-        let Ok(definition) = crate::agents::find(agents, &agent.id) else {
-            continue;
-        };
-        if definition.definition.helper_models.is_empty() && definition.starts_helpers() {
-            thread.subagent_models.insert(model.clone());
-            thread.grant.models.insert(model);
-            changed.push(thread.id);
-        }
+/// Set agent conversation `thread`'s helper models from its agent, once,
+/// when it may start helpers now and they were never set: when its agent
+/// turned helpers on after it started, or it started before every agent
+/// could (RUN-058). An agent naming helper models leaves them to the user;
+/// one naming none lends its own model. Called as a run is admitted, after
+/// its grant is installed.
+pub(super) fn set_helper_models_once(thread: &mut Thread, agents: &std::path::Path) {
+    if thread.helper_models_set
+        || !thread
+            .grant
+            .capabilities
+            .contains(&a206_core::Capability::SpawnAgent)
+    {
+        return;
     }
-    changed
+    let Some(agent) = thread.agent.as_ref().filter(|a| !a.deleted) else {
+        return;
+    };
+    let Ok(definition) = crate::agents::find(agents, &agent.id) else {
+        return;
+    };
+    if definition.definition.helper_models.is_empty() && thread.subagent_models.is_empty() {
+        // No model yet: wait for the user to choose one (a later run).
+        let Some(model) = thread.model.clone() else {
+            return;
+        };
+        thread.subagent_models.insert(model.clone());
+        thread.grant.models.insert(model);
+    }
+    thread.helper_models_set = true;
 }
 
 /// What an agent conversation holds for a run: its capabilities and its
@@ -541,6 +545,12 @@ impl Gateway {
                 *permission = a206_core::ToolPermission::Deny;
             }
             thread.named_tools = Some(Default::default());
+            // The one tool a task scope never leaves out (RUN-059) is
+            // denied by name.
+            thread.tool_permissions.insert(
+                crate::delegation_tool::REPORT.to_owned(),
+                a206_core::ToolPermission::Deny,
+            );
             withdrawn.push(thread.id);
         }
         let mut stopped: std::collections::BTreeSet<Id> = withdrawn.iter().copied().collect();
@@ -667,6 +677,11 @@ impl Gateway {
         staffing_fits(&store.state, &draft)?;
         let id = draft.id.clone();
         let created = expected_digest.is_none();
+        // A deleted agent's graphs never pass to one created with its id
+        // (GRF-010), even if its delete stopped before removing them.
+        if created && checked.is_some() {
+            forget_graphs(&mut store, &id)?;
+        }
         crate::agents::save(&agents, draft, expected_digest.as_deref())?;
         if created {
             crate::agents::unretire(&agents, &id)?;
@@ -778,7 +793,8 @@ impl Gateway {
     /// on no project. The file is removed under the state lock, so staffing
     /// cannot name it in between. Its conversations are marked deleted
     /// first, so staffing a new agent with the same id never revives them
-    /// on the models the deleted one named (AGT-031). The vault is not
+    /// on the models the deleted one named (AGT-031), and its graphs are
+    /// deleted with it (GRF-010). The vault is not
     /// touched: the id stays retired until the vault no longer names it
     /// ([`Self::check_reused_agent_id`]).
     pub(super) fn delete_agent(&self, id: String, expected_digest: String) -> Result<()> {
@@ -825,8 +841,30 @@ impl Gateway {
             }
             return Err(error.into());
         }
+        // Its graphs go once it has (GRF-010), so a failed delete keeps
+        // them; any a failure here leaves are removed before the id is
+        // used again ([`Self::save_agent`]).
+        forget_graphs(&mut store, &id)?;
         Ok(())
     }
+}
+
+/// Delete agent `id`'s graphs and their runs, publishing each.
+fn forget_graphs(store: &mut Store, id: &str) -> Result<()> {
+    let owner = a206_core::graphs::GraphOwner::Agent { agent: id.into() };
+    let graphs = store.delete_owner_graphs(&owner)?;
+    if !graphs.is_empty() {
+        store.persist_all(
+            graphs
+                .into_iter()
+                .map(|name| EventKind::GraphChanged {
+                    owner: owner.clone(),
+                    name,
+                })
+                .collect(),
+        )?;
+    }
+    Ok(())
 }
 
 /// A new conversation of `agent` on `project`, not yet stored: staffed
@@ -871,16 +909,21 @@ pub(super) fn agent_thread(
         .iter()
         .map(|m| resolve(&state.catalogs, &state.settings.providers, super::now(), m))
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    // Every agent may start helpers (RUN-058); without helper models of its
-    // own they use its model, which the user already chose for it.
-    if helpers.is_empty() && definition.starts_helpers() {
-        helpers.extend(model.clone());
-    }
     let mut thread = Thread::new(title, mode);
     thread.project = Some(project);
     thread.agent = Some(Box::new(ThreadAgent::from(&definition)));
     thread.grant.models = helpers.clone();
     thread.grant.models.extend(model.clone());
+    // Every agent may start helpers (RUN-058); without helper models of its
+    // own they use its model, which the user already chose for it. Set
+    // once: a model the user removes later stays removed. An agent with no
+    // model yet gets its default at its first run after the user picks one.
+    if definition.starts_helpers() {
+        if helpers.is_empty() {
+            helpers.extend(model.clone());
+        }
+        thread.helper_models_set = !helpers.is_empty();
+    }
     thread.subagent_models = helpers;
     thread.model = model;
     apply(&mut thread, &staffing, &definition);
@@ -900,6 +943,7 @@ pub(super) fn take_agent(thread: &mut Thread, fresh: Thread) {
     thread.agent_tool_permissions = fresh.agent_tool_permissions;
     thread.tool_budget = fresh.tool_budget;
     thread.named_tools = fresh.named_tools;
+    thread.helper_models_set = fresh.helper_models_set;
 }
 
 /// Whether `draft`'s ceiling still covers every grant it is staffed with.
@@ -990,72 +1034,65 @@ mod tests {
     use a206_core::{AgentModel, Catalog, ErrorKind, ModelInfo, ModelKey, ProviderConfig};
 
     #[test]
-    fn an_agent_without_helper_models_lends_its_own_model_to_its_helpers() {
+    fn helper_models_are_set_from_the_agent_once() {
         let dir = tempfile::tempdir().unwrap();
-        let draft = |own: Option<std::collections::BTreeSet<a206_core::Capability>>| {
-            a206_core::AgentDraft {
-                id: "c".into(),
-                name: "C".into(),
-                role: "c".into(),
-                personality: None,
-                function: a206_core::Function::Chat,
-                instructions: String::new(),
-                model: None,
-                helper_models: vec![],
-                capabilities: own,
-                everywhere: Default::default(),
-                tool_permissions: Default::default(),
-                routes: vec![],
-                reviewers: vec![],
-                skills: vec![],
-                max_active: 1,
-                accepts_from: vec![],
-                avatar: None,
-                disabled: false,
-            }
+        let draft = |helper_models: Vec<AgentModel>| a206_core::AgentDraft {
+            id: "c".into(),
+            name: "C".into(),
+            role: "c".into(),
+            personality: None,
+            function: a206_core::Function::Chat,
+            instructions: String::new(),
+            model: None,
+            helper_models,
+            capabilities: None,
+            everywhere: Default::default(),
+            tool_permissions: Default::default(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
         };
-        let saved = crate::agents::save(dir.path(), draft(None), None).unwrap();
-        let model = ModelKey {
+        let saved = crate::agents::save(dir.path(), draft(vec![]), None).unwrap();
+        let own = ModelKey {
             provider: Id::new_v4(),
             model: "own".into(),
         };
-        let conversation = |state: &mut Snapshot| {
-            let mut thread = Thread::new("t".into(), a206_core::Mode::Chat);
-            thread.agent = Some(Box::new(ThreadAgent::from(&saved)));
-            thread.model = Some(model.clone());
-            let id = thread.id;
-            state.threads.push(thread);
-            id
+        // Started while helpers were off: nothing set yet.
+        let mut thread = Thread::new("t".into(), a206_core::Mode::Chat);
+        thread.agent = Some(Box::new(ThreadAgent::from(&saved)));
+        thread.model = Some(own.clone());
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+        thread
+            .grant
+            .capabilities
+            .insert(a206_core::Capability::SpawnAgent);
+        // No model chosen yet: it waits for one.
+        thread.model = None;
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && !thread.helper_models_set);
+        // Turned on with a model, its next run sets it for its helpers.
+        thread.model = Some(own.clone());
+        set_helper_models_once(&mut thread, dir.path());
+        assert_eq!(thread.subagent_models, [own.clone()].into());
+        assert!(thread.grant.models.contains(&own) && thread.helper_models_set);
+        // A model the user removes stays removed (no second default).
+        thread.subagent_models.clear();
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty());
+        // An agent naming helper models leaves them to the user.
+        let named = AgentModel {
+            model: "named".into(),
+            connection: None,
         };
-        let state_dir = tempfile::tempdir().unwrap();
-        let empty = super::super::Gateway::open(state_dir.path())
-            .unwrap()
-            .snapshot()
-            .unwrap();
-        let mut state = empty.clone();
-        let id = conversation(&mut state);
-        // A plain conversation is left alone.
-        let mut plain = Thread::new("p".into(), a206_core::Mode::Chat);
-        plain.model = Some(model.clone());
-        state.threads.push(plain);
-        assert_eq!(default_helper_models(&mut state, dir.path()), [id]);
-        let thread = state.thread(id).unwrap();
-        assert_eq!(thread.subagent_models, [model.clone()].into());
-        assert!(thread.grant.models.contains(&model));
-        assert!(state.threads[1].subagent_models.is_empty());
-        assert!(default_helper_models(&mut state, dir.path()).is_empty());
-
-        // An agent whose own capabilities leave starting helpers out gets
-        // no helper models.
-        crate::agents::save(
-            dir.path(),
-            draft(Some([a206_core::Capability::ReadHarness].into())),
-            Some(&saved.digest),
-        )
-        .unwrap();
-        let mut state = empty;
-        conversation(&mut state);
-        assert!(default_helper_models(&mut state, dir.path()).is_empty());
+        crate::agents::save(dir.path(), draft(vec![named]), Some(&saved.digest)).unwrap();
+        thread.helper_models_set = false;
+        set_helper_models_once(&mut thread, dir.path());
+        assert!(thread.subagent_models.is_empty() && thread.helper_models_set);
     }
 
     #[test]

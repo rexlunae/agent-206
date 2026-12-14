@@ -31,6 +31,7 @@ pub(crate) use mcp_servers::McpClient;
 pub use mcp_servers::{McpOffer, McpOffers};
 pub use run::{OUTPUT_RULES, RunError, ToolError};
 mod delegation;
+mod graphs;
 mod held;
 mod identity;
 mod lending;
@@ -53,6 +54,7 @@ mod steering;
 mod ticket_work;
 pub use ticket_work::StartedTicket;
 mod ticket_desk;
+pub use graphs::GraphDesk;
 pub use ticket_desk::{DeskEdit, DeskPart, DeskQuery, DeskTicket, READ_BUDGET, TicketDesk};
 pub use triggers::{AgentAction, FIRE_BURST, FIRE_SPREAD, TriggerDesk};
 mod tickets;
@@ -328,6 +330,8 @@ pub enum GatewayError {
     Browse(#[from] browse::BrowseError),
     #[error(transparent)]
     Schedule(#[from] crate::schedule::ScheduleError),
+    #[error(transparent)]
+    Graph(#[from] crate::graph::GraphError),
     #[error("HEARTBEAT.md could not be read")]
     Heartbeat(#[source] crate::instructions::InstructionError),
     #[error("the project's SOUL.md and IDENTITY.md could not be offered as a personality")]
@@ -336,6 +340,8 @@ pub enum GatewayError {
     Search(#[from] a206_core::SearchError),
     #[error(transparent)]
     Image(#[from] crate::images::ImageError),
+    #[error(transparent)]
+    Attach(#[from] crate::attach::AttachError),
     #[error(transparent)]
     Frame(#[from] transport::FrameError),
     #[error(transparent)]
@@ -535,12 +541,14 @@ impl crate::error::Classified for GatewayError {
             Self::Programs(error) => return classify(error),
             Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
+            Self::Graph(error) => return classify(error),
             Self::Heartbeat(error) => return classify(error),
             Self::Personality(error) => return classify(error),
             Self::Frame(error) => return classify(error),
             Self::Run(error) => return classify(error),
             Self::Compaction(error) => return classify(error),
             Self::Image(error) => return classify(error),
+            Self::Attach(error) => return classify(error),
             // The cause's own kind (missing, denied, invalid data) is the useful one.
             Self::Receipt(_)
             | Self::Workspace(_)
@@ -1009,20 +1017,10 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let mut narrowed = staffing::narrow_agent_conversations(
+        let narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
-        // One started before every agent could start helpers uses its own
-        // model for them, as a new one does (RUN-058).
-        for id in staffing::default_helper_models(
-            &mut store.state,
-            &root.join(a206_core::agents::DIRECTORY),
-        ) {
-            if !narrowed.contains(&id) {
-                narrowed.push(id);
-            }
-        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed
@@ -1178,6 +1176,10 @@ impl Gateway {
         // and changing the user's own view with ChangeSettings (APP-001).
         let app_tools = Arc::new(crate::app_tool::AppHost::new(gateway.app_desk()));
         Arc::make_mut(&mut gateway.tool_hosts).push(app_tools);
+        // Decision graph tools (GRF-050); `graph_run` itself is run by the
+        // run engine, each step decided as a call of its own (GRF-021).
+        let graph_tools = Arc::new(crate::graph_tool::GraphHost::new(gateway.graph_desk()));
+        Arc::make_mut(&mut gateway.tool_hosts).push(graph_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();
@@ -2472,6 +2474,10 @@ impl Gateway {
                 // could outlive the image it describes: images never sent
                 // are removed.
                 | Command::StageImage { .. }
+                // Reading attached paths changes nothing until they are
+                // sent, and their contents must not enter the journal.
+                | Command::AttachPaths { .. }
+                | Command::SuggestPaths { .. }
                 // Extension output can carry workspace content, so it is
                 // never persisted in the request journal.
                 | Command::OpenPanel { .. }
@@ -2821,6 +2827,16 @@ impl Gateway {
             images.len() <= MAX_IMAGES,
             GatewayError::Invalid("attach at most four images"),
         )?;
+        // Credential-shaped text in any attachment, whoever read it, never
+        // reaches the stored conversation or a model (RUN-074a).
+        let attachments: Vec<a206_core::TextAttachment> = attachments
+            .into_iter()
+            .map(|mut attachment| {
+                let text = std::mem::take(&mut attachment.text);
+                attachment.text = crate::attach::redact(text, &mut attachment.redacted);
+                attachment
+            })
+            .collect();
         // Every image must still be stored exactly as staged.
         if !images.is_empty() {
             let (store, staged) = (self.images.clone(), images.clone());
@@ -2837,6 +2853,8 @@ impl Gateway {
             GatewayError::Invalid("attach at most eight text documents"),
         )?;
         let attachment_size: usize = attachments.iter().map(|a| a.text.len()).sum();
+        // What is stored besides the text: names and where each was read.
+        let attachment_metadata: usize = attachments.iter().map(crate::attach::metadata_size).sum();
         check(
             text.len() + attachment_size <= 128 * 1024,
             GatewayError::Invalid("message and attachments exceed 128 KiB"),
@@ -2851,6 +2869,19 @@ impl Gateway {
             check(
                 !attachment.text.contains('\0'),
                 GatewayError::Invalid("only UTF-8 text attachments are supported"),
+            )?;
+            if let Some(path) = &attachment.path {
+                check(
+                    !path.path.is_empty()
+                        && path.path.len() <= crate::attach::MAX_PATH
+                        && !path.path.chars().any(char::is_control),
+                    GatewayError::Invalid("invalid attachment path"),
+                )?;
+            }
+            check(
+                attachment.redacted.len() <= 64
+                    && attachment.redacted.iter().all(|kind| kind.len() <= 64),
+                GatewayError::Invalid("invalid attachment"),
             )?;
         }
         check(
@@ -2868,6 +2899,7 @@ impl Gateway {
                 store.remaining()?
                     >= text.len()
                         + attachment_size
+                        + attachment_metadata
                         + image_size
                         + MESSAGE_OVERHEAD
                         + run::NEXT_ROUND,
@@ -3034,6 +3066,12 @@ impl Gateway {
             // The previous run's cost is not this run's.
             thread.run_usage = None;
             let replaced_grant = granted.map(|grant| staffing::swap_grant(thread, grant));
+            // An agent that may start helpers now and never had its helper
+            // models set gets them once, as a new conversation does
+            // (RUN-058): turned on since, or started before helpers.
+            if replaced_grant.is_some() {
+                staffing::set_helper_models_once(thread, &root.join(a206_core::agents::DIRECTORY));
+            }
             let copy = thread.clone();
             if let Some(item) = work_item {
                 let work = store
@@ -3619,6 +3657,9 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
+                // The user chose its helper models: no default replaces
+                // their choice later (RUN-058).
+                thread.helper_models_set = true;
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -3682,6 +3723,10 @@ impl Gateway {
                 }
                 thread.mode = mode;
                 switch_model(thread, model);
+                if thread.subagent_models != subagent_models {
+                    // The user chose its helper models (RUN-058).
+                    thread.helper_models_set = true;
+                }
                 thread.subagent_models = subagent_models;
                 thread.grant.models = thread.subagent_models.clone();
                 if let Some(model) = &thread.model {
@@ -3975,6 +4020,18 @@ impl Gateway {
                 .await??;
                 Ok(Reply::Image(image))
             }
+            Command::AttachPaths {
+                thread,
+                paths,
+                room,
+            } => self.attach_paths(thread, paths, room as usize).await,
+            Command::SuggestPaths { thread, partial } => {
+                let rules = self.attach_rules(thread)?;
+                let found =
+                    tokio::task::spawn_blocking(move || crate::attach::suggest(&rules, &partial))
+                        .await??;
+                Ok(Reply::PathSuggestions(found))
+            }
             Command::ReadImage { digest } => {
                 let images = self.images.clone();
                 let data =
@@ -4156,6 +4213,28 @@ impl Gateway {
                 Ok(Reply::Ok)
             }
             Command::TriggerFirings { id } => Ok(Reply::TriggerFirings(self.trigger_firings(id)?)),
+            Command::Graphs { owner } => Ok(Reply::Graphs(self.graph_summaries(owner.as_ref())?)),
+            Command::Graph { owner, name } => {
+                Ok(Reply::Graph(Box::new(self.graph_for_user(&owner, &name)?)))
+            }
+            Command::SaveGraph { owner, draft } => {
+                let graph = self.save_graph_as_user(owner, draft)?;
+                Ok(Reply::Graph(Box::new(
+                    self.graph_for_user(&graph.owner, &graph.draft.name)?,
+                )))
+            }
+            Command::SetGraphEnabled {
+                owner,
+                name,
+                enabled,
+            } => {
+                self.set_graph_enabled(&owner, &name, enabled)?;
+                Ok(Reply::Graph(Box::new(self.graph_for_user(&owner, &name)?)))
+            }
+            Command::DeleteGraph { owner, name } => {
+                self.delete_graph(&owner, &name)?;
+                Ok(Reply::Ok)
+            }
             Command::Peers => Ok(Reply::Peers(self.list_peers()?)),
             Command::PairPeer {
                 name,
@@ -4381,6 +4460,53 @@ impl Gateway {
     }
     fn project_root(&self, id: Id) -> Result<PathBuf> {
         project_root(&*self.lock()?, id)
+    }
+    /// Where paths attached in conversation `thread` resolve, and what may
+    /// not be attached.
+    fn attach_rules(&self, thread: Id) -> Result<crate::attach::Rules> {
+        let store = self.lock()?;
+        let project = store.thread(thread)?.project;
+        let mut hidden = a206_sandbox::hidden_home_paths();
+        hidden.push(store.root.clone());
+        Ok(crate::attach::Rules {
+            project: project.map(|id| project_root(&store, id)).transpose()?,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            state_root: store.root.clone(),
+            hidden,
+        })
+    }
+    /// Read `paths` for a message to `thread`, text within `room` bytes;
+    /// images are staged as `StageImage` stages them.
+    async fn attach_paths(&self, thread: Id, paths: Vec<String>, room: usize) -> Result<Reply> {
+        check(
+            !paths.is_empty() && paths.len() <= crate::attach::MAX_PATHS,
+            crate::attach::AttachError::TooMany,
+        )?;
+        let rules = self.attach_rules(thread)?;
+        let (store, staged, images) =
+            (self.store.clone(), self.staged.clone(), self.images.clone());
+        tokio::task::spawn_blocking(move || -> Result<Reply> {
+            let mut room = room.min(crate::attach::MAX_ROOM);
+            let mut read = a206_core::AttachedPaths::default();
+            for path in &paths {
+                match crate::attach::read(&rules, path, room)? {
+                    crate::attach::Attached::Text(attachment) => {
+                        room -= attachment.text.len().min(room);
+                        read.attachments.push(attachment);
+                    }
+                    crate::attach::Attached::Image { name, data } => {
+                        check(
+                            read.images.len() < MAX_IMAGES,
+                            GatewayError::Invalid("attach at most four images"),
+                        )?;
+                        read.images
+                            .push(stage_unsent(&store, &staged, &images, &name, &data)?);
+                    }
+                }
+            }
+            Ok(Reply::AttachedPaths(read))
+        })
+        .await?
     }
     async fn start_download(
         &self,

@@ -43,7 +43,7 @@ impl Spec {
     }
 }
 
-pub(crate) const COMMANDS: [Spec; 11] = [
+pub(crate) const COMMANDS: [Spec; 12] = [
     Spec {
         name: "new",
         argument: Argument::None,
@@ -90,6 +90,11 @@ pub(crate) const COMMANDS: [Spec; 11] = [
         about: "Set reasoning effort; alone, the automatic effort",
     },
     Spec {
+        name: "attach",
+        argument: Argument::Required("path"),
+        about: "Attach a file or folder on the gateway's computer; a relative path is in the project",
+    },
+    Spec {
         name: "in",
         argument: Argument::Required("interval message"),
         about: "Send a message to this conversation once, after an interval such as 30m",
@@ -113,6 +118,9 @@ pub(crate) enum Slash {
     Model(String),
     /// `None` is the automatic effort the selector calls Auto.
     Effort(Option<String>),
+    /// Attach a path on the gateway's host to the draft; the composer runs
+    /// it, since it changes the draft rather than the gateway.
+    Attach(String),
     /// Schedule `text` once, `interval` from now.
     In(Timed),
     /// Schedule `text` every `interval`, starting `interval` from now.
@@ -175,6 +183,7 @@ pub(crate) fn parse(draft: &str) -> Result<Typed, ErrorReport> {
         "mode" => Slash::Mode(argument),
         "model" => Slash::Model(argument),
         "effort" => Slash::Effort((!argument.is_empty()).then_some(argument)),
+        "attach" => Slash::Attach(argument),
         "in" | "every" => {
             // The interval is one word, such as `90m` or `1h30m`.
             let Some((interval, text)) = argument.split_once(char::is_whitespace) else {
@@ -377,6 +386,7 @@ pub(crate) fn resolve(
             Ok(Command::ResumeRun { thread: thread.id })
         }
         Slash::Resume => Err(refused("Nothing is paused in this conversation")),
+        Slash::Attach(_) => Err(refused("Attach paths from a conversation's composer")),
         Slash::Mode(name) => {
             settled()?;
             let mode = Mode::ALL
@@ -514,7 +524,7 @@ mod tests {
             names("/"),
             [
                 "new", "rename", "compact", "stop", "pause", "resume", "mode", "model", "effort",
-                "in", "every"
+                "attach", "in", "every"
             ]
         );
         assert_eq!(names("/mod"), ["mode", "model"]);
@@ -889,6 +899,19 @@ mod tests {
             panic!("a wide message schedules");
         };
         assert_eq!(name, format!("{}…", &wide[..120]));
+    }
+
+    #[test]
+    fn attach_takes_a_path_with_spaces_and_runs_only_in_the_composer() {
+        let path = format!("{} {}/notes.md", text(), text());
+        assert_eq!(
+            parse(&format!("/attach {path}")).unwrap(),
+            Typed::Run(Slash::Attach(path.clone()))
+        );
+        assert!(parse("/attach").is_err());
+        let snapshot = crate::empty_snapshot();
+        let thread = Thread::new(text(), Mode::Chat);
+        assert!(resolve(Slash::Attach(path), &thread, &snapshot, true).is_err());
     }
 
     #[test]

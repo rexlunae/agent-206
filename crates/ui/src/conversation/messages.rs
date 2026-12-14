@@ -337,7 +337,8 @@ fn ChatMessage(
         }
         if !message.attachments.is_empty() {
             MessagePart { Cluster {
-                for file in &message.attachments { Badge { Icon { name: IconName::File, size: IconSize::Sm } "{file.name} · {file.text.len()} B" } }
+                for file in &message.attachments { Badge { title: file.path.as_ref().map(|path| path.path.clone()).unwrap_or_default(),
+                    Icon { name: super::composer::attachment_icon(file), size: IconSize::Sm } {super::composer::attachment_label(file)} } }
             } }
         }
         for call in &message.tool_calls { MessagePart { key: "{call.id}", crate::tools::ToolTrace { call: call.clone() } } }

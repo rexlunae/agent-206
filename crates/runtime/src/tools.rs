@@ -302,10 +302,13 @@ pub(crate) fn unset_permission(
 
 /// Deny for a tool that a helper's delegator did not name, when `t` is such
 /// a helper (INV-011); `None` when `t` sets no task scope or named `tool`.
-/// An explicit setting on `t` still wins over this.
+/// A helper's report to its parent is never left out (RUN-059). An explicit
+/// setting on `t` still wins over this.
 pub(crate) fn task_scope(t: &Thread, tool: &str) -> Option<ToolPermission> {
     match &t.named_tools {
-        Some(named) if !named.contains(tool) => Some(ToolPermission::Deny),
+        Some(named) if !named.contains(tool) && tool != crate::delegation_tool::REPORT => {
+            Some(ToolPermission::Deny)
+        }
         _ => None,
     }
 }
@@ -777,6 +780,17 @@ mod tests {
         let below = Thread::new(String::new(), Mode::Plan);
         assert_eq!(decide(&reads(&other), &below, &[&helper]).0, Deny);
         assert_eq!(decide(&reads(&named), &below, &[&helper]).0, Allow);
+        // Reporting to its parent needs no naming, here or below, even for
+        // a helper whose task scope was saved before the tool existed; the
+        // user's own setting still decides (RUN-059).
+        let report = reads(crate::delegation_tool::REPORT);
+        assert_eq!(decide(&report, &helper, &[]).0, Allow);
+        assert_eq!(decide(&report, &below, &[&helper]).0, Allow);
+        let mut denied = helper.clone();
+        denied
+            .tool_permissions
+            .insert(crate::delegation_tool::REPORT.into(), Deny);
+        assert_eq!(decide(&report, &denied, &[]).0, Deny);
         // A tool the helper was not given stays out of the withheld note,
         // even one that lacks a grant, so the model does not ask for it.
         let host: Arc<dyn ToolHost> = Arc::new(Fixed(vec![]));
