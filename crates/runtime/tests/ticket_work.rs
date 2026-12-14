@@ -2329,6 +2329,102 @@ async fn a_helper_works_as_its_agent_or_an_agent_of_its_routes() {
 }
 
 #[tokio::test]
+async fn an_agent_without_helper_models_lends_its_own_model_until_withheld() {
+    let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let gateway = Gateway::open(state.path()).unwrap();
+    let (model, _requests) = connect(&gateway, ProviderApi::OpenAi).await;
+    let desk = Desk::open(workspace.path(), gateway, None, 1).await;
+    // A chat agent naming no helper models (RUN-058).
+    let agent = desk
+        .add_agent_with(
+            vec![],
+            vec![],
+            Some(model.clone()),
+            vec![],
+            8,
+            Function::Chat,
+        )
+        .await;
+    let conversation = desk.conversation(&agent).await;
+    let helper = || {
+        request(
+            &desk.gateway,
+            Command::CreateHelper {
+                parent: conversation,
+                title: nonce(),
+                model: model.clone(),
+                requested: BTreeSet::new(),
+                borrow: None,
+            },
+        )
+    };
+    let started = helper().await;
+    assert!(matches!(started, Reply::Thread(_)), "{started:?}");
+    // Nothing was stored for it: the default is computed.
+    let stored = |desk: &Desk| {
+        desk.gateway
+            .snapshot()
+            .unwrap()
+            .threads
+            .into_iter()
+            .find(|t| t.id == conversation)
+            .unwrap()
+    };
+    assert!(stored(&desk).subagent_models.is_empty());
+
+    // The user takes the own model off: it stays off, stored on the
+    // conversation, until the user permits it again.
+    let set = |allowed| {
+        request(
+            &desk.gateway,
+            Command::SetSubagentModel {
+                id: conversation,
+                model: model.clone(),
+                allowed,
+            },
+        )
+    };
+    assert!(!matches!(set(false).await, Reply::Error(_)));
+    assert!(stored(&desk).withhold_own_model);
+    let Reply::Error(withheld) = helper().await else {
+        panic!("a withheld model started a helper");
+    };
+    assert_eq!(withheld.kind, ErrorKind::PermissionDenied);
+    assert!(!matches!(set(true).await, Reply::Error(_)));
+    assert!(!stored(&desk).withhold_own_model);
+    assert!(matches!(helper().await, Reply::Thread(_)));
+    assert!(!matches!(set(false).await, Reply::Error(_)));
+
+    // With helpers turned off on the agent, none starts.
+    assert!(!matches!(set(true).await, Reply::Error(_)));
+    let Reply::Agent(found) = request(&desk.gateway, Command::Agent { id: agent.clone() }).await
+    else {
+        panic!("no agent");
+    };
+    let mut draft = found.definition.clone();
+    let mut own = Function::Chat.ceiling();
+    own.remove(&Capability::SpawnAgent);
+    draft.capabilities = Some(own);
+    draft.helper_models = vec![];
+    let saved = request(
+        &desk.gateway,
+        Command::SaveAgent {
+            draft,
+            expected_digest: Some(found.digest),
+        },
+    )
+    .await;
+    assert_eq!(saved, Reply::Ok);
+    assert!(
+        !stored(&desk)
+            .grant
+            .capabilities
+            .contains(&Capability::SpawnAgent)
+    );
+    assert!(matches!(helper().await, Reply::Error(_)));
+}
+
+#[tokio::test]
 async fn an_agent_opens_a_bounded_number_of_tickets() {
     let (state, workspace) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let gateway = Gateway::open(state.path()).unwrap();

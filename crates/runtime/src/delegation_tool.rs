@@ -53,7 +53,8 @@ pub const RESUME: &str = "helper_resume";
 /// inherit permission for them.
 pub const ALL: [&str; 8] = [SPAWN, SEND, LIST, STATUS, WAIT, CANCEL, PAUSE, RESUME];
 /// Reports a helper's status to the conversation that started it. Offered
-/// to every helper and named for each one a model starts (RUN-059).
+/// to every helper, and allowed in one whose delegator named its tools
+/// without naming it (RUN-059, `tools::task_scope`).
 pub const REPORT: &str = "helper_report";
 /// The source named when subagents cannot be listed.
 pub const SOURCE: &str = "helpers";
@@ -479,9 +480,7 @@ impl DelegationHost {
                     .map_err(fail)?;
                 let title = title(arguments).map_err(fail)?;
                 let requested = requested(arguments).map_err(fail)?;
-                let mut tools = named_tools(arguments).map_err(fail)?;
-                // Every helper may report to its parent (RUN-059).
-                tools.insert(REPORT.to_owned());
+                let tools = named_tools(arguments).map_err(fail)?;
                 let borrow = text(arguments, "agent").map_err(fail)?;
                 let model =
                     choose_model(&caller, text(arguments, "model").map_err(fail)?).map_err(fail)?;
@@ -540,9 +539,7 @@ impl DelegationHost {
                 }
                 .map_err(fail)?;
                 let requested = requested(arguments).map_err(fail)?;
-                let mut tools = named_tools(arguments).map_err(fail)?;
-                // Every helper may report to its parent (RUN-059).
-                tools.insert(REPORT.to_owned());
+                let tools = named_tools(arguments).map_err(fail)?;
                 let named = text(arguments, "model").map_err(fail)?;
                 let from_profile = match (&named, &profile) {
                     (None, Some(profile)) => self

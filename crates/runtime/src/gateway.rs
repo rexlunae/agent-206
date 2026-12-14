@@ -787,20 +787,10 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let mut narrowed = staffing::narrow_agent_conversations(
+        let narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
-        // One started before every agent could start helpers uses its own
-        // model for them, as a new one does (RUN-058).
-        for id in staffing::default_helper_models(
-            &mut store.state,
-            &root.join(a206_core::agents::DIRECTORY),
-        ) {
-            if !narrowed.contains(&id) {
-                narrowed.push(id);
-            }
-        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed
@@ -3282,6 +3272,11 @@ impl Gateway {
                     validate_model(&store.state, &model)?;
                 }
                 let thread = store.thread_mut(id)?;
+                // The own model's place among the defaults follows the
+                // user's latest choice (RUN-058).
+                if thread.model.as_ref() == Some(&model) {
+                    thread.withhold_own_model = !allowed;
+                }
                 if allowed {
                     thread.subagent_models.insert(model.clone());
                     thread.grant.models.insert(model.clone());
@@ -4292,7 +4287,7 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
             .find(|t| t.id == parent)
             .ok_or(GatewayError::NotFound("thread not found"))?;
         check(
-            parent.subagent_models.contains(key),
+            parent.helper_models().contains(key),
             GatewayError::Denied("parent revoked this subagent model"),
         )?;
     }

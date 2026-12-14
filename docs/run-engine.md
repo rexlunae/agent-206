@@ -447,14 +447,15 @@ get confined to memory files, and saving only with the separate write grant.
 `helper_resume` and `helper_cancel` (RustyClaw's
 `sessions_spawn/send/list/history/kill`, plus pausing). They are listed only
 to conversations with subagent models; an agent's conversation also needs
-SpawnAgent, which every agent holds unless its own `capabilities` leave it out,
-and whose helper models default to its own model (RUN-058). Starting,
+SpawnAgent, which every agent holds unless its own `capabilities` leave it out;
+without helper models its helpers use its own model (`Thread::helper_models`,
+computed, so the user's removal of it holds) (RUN-058). Starting,
 steering, pausing, resuming and cancelling ask by default.
 
 - `helper_spawn` requires a `title` saying what the helper is for, shown to
   the user.
 - Every helper is offered `helper_report` (a one-line `status`, optional
-  `detail` and `progress`), and one a model starts is named it. The latest
+  `detail` and `progress`); a delegator's task scope never leaves it out. The latest
   report is stored on the helper (`Thread::report`, numbered) and shown by
   `helper_status`, `helper_list` and `helper_wait`; `helper_wait` with
   `until: "report"` also returns when a new report arrives (RUN-059).
