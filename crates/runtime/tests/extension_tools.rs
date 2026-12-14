@@ -175,7 +175,7 @@ async fn rig() -> Rig {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: workspace.path().display().to_string(),
+            root: workspace.path().to_path_buf(),
             create: false,
         },
     )
@@ -696,7 +696,7 @@ async fn an_installed_extension_runs_only_as_reviewed() {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: workspace.path().display().to_string(),
+            root: workspace.path().to_path_buf(),
             create: false,
         },
     )

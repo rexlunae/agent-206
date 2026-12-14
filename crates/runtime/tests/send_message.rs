@@ -967,7 +967,7 @@ async fn a_watcher_posts_ticket_events_and_records_each_delivery() {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into_owned(),
+            root: workspace.path().to_path_buf(),
             create: false,
         },
     )

@@ -2226,7 +2226,7 @@ mod native {
                     Action::Activity { before, limit } => Command::Activity { before, limit },
                     Action::Project { name, root, create } => Command::CreateProject {
                         name,
-                        root: root.to_string_lossy().into_owned(),
+                        root,
                         create,
                     },
                     Action::GitStatus { project } => Command::GitStatus { project },

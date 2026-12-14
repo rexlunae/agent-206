@@ -1177,7 +1177,7 @@ async fn a_parent_losing_a_grant_stops_its_childs_running_call() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
             create: false,
         })
         .await
@@ -1246,7 +1246,7 @@ async fn changing_a_grant_lets_tool_hosts_stop_work_it_no_longer_covers() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
             create: false,
         })
         .await
@@ -1309,7 +1309,7 @@ async fn a_grant_changed_during_a_call_is_rescoped_once_the_call_returns() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
             create: false,
         })
         .await
@@ -3533,7 +3533,7 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
             create: false,
         })
         .await
@@ -3715,7 +3715,7 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
             create: false,
         })
         .await
@@ -4284,7 +4284,7 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
             create: false,
         })
         .await

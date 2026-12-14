@@ -610,7 +610,7 @@ mod tests {
             gateway,
             Command::CreateProject {
                 name: name.into(),
-                root: root.to_string_lossy().into_owned(),
+                root: root.to_path_buf(),
                 create: false,
             },
         )

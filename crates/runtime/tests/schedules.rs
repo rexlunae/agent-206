@@ -220,7 +220,7 @@ async fn a_heartbeat_sends_heartbeat_md_and_a_heartbeat_ok_reply_is_quiet() {
         &gateway,
         Command::CreateProject {
             name: nonce(),
-            root: project.path().to_string_lossy().into_owned(),
+            root: project.path().to_path_buf(),
             create: false,
         },
     )

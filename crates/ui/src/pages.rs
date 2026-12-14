@@ -3,6 +3,7 @@ use crate::health::HealthChecks;
 use crate::{PageColumn, PageFrame, State, View, call, dispatch, error::ErrorNotice, route::Route};
 use a206_core::{Command, DownloadState, ErrorReport, Mode, Reply, Snapshot};
 use fc_dioxus::prelude::*;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 /// What Home shows from the snapshot. Home renders again only when one of
 /// these changes, not with every reply that streams into a conversation.
@@ -278,28 +279,43 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let mut name = use_signal(String::new);
     let mut name_edited = use_signal(|| false);
+    // What the folder field shows, and the folder a picker chose, which is
+    // sent exactly as chosen until the field is typed in.
     let mut root = use_signal(String::new);
+    let mut picked = use_signal(|| None::<PathBuf>);
     let mut browsing = use_signal(|| false);
-    let mut choose = move |folder: String| {
+    let mut suggest = move |folder: &Path| {
+        let suggested = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().trim().to_owned());
         if !*name_edited.peek()
-            && let Some(suggested) = infer_basename(&folder)
+            && let Some(suggested) = suggested.filter(|n| !n.is_empty())
         {
             name.set(suggested);
         }
-        root.set(folder);
     };
+    let mut choose = move |folder: PathBuf| {
+        suggest(&folder);
+        root.set(folder.display().to_string());
+        picked.set(Some(folder));
+    };
+    let folder = move || picked().unwrap_or_else(|| PathBuf::from(root()));
     let ready = !name().trim().is_empty() && !root().trim().is_empty();
     let native = crate::folder_picker::native_available();
     rsx! { crate::forms::FormDialog { title: "New project", submit: "Create project", onclose, ready,
         description: "The coordinator conversation starts in the project folder.",
-        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: root(), create: true }, saving),
+        onsubmit: move |saving| crate::submit(state, Command::CreateProject { name: name().trim().to_owned(), root: folder(), create: true }, saving),
         Field { label: rsx! { "Project folder" }, hint: rsx! { "A folder on the gateway host. A folder that does not exist yet is created." },
             Cluster { gap: ClusterGap::S2,
-                Input { value: ReadSignal::from(root), oninput: move |v: String| choose(v), placeholder: "~/projects/new-project" }
+                Input { value: ReadSignal::from(root), oninput: move |v: String| {
+                    suggest(Path::new(&v));
+                    picked.set(None);
+                    root.set(v);
+                }, placeholder: "~/projects/new-project" }
                 Button { variant: ButtonVariant::Secondary, aria_label: "Choose project folder", aria_expanded: (!native).then(|| browsing().to_string()),
                     onclick: move |_| {
                         if native {
-                            let start = root.peek().clone();
+                            let start = folder();
                             spawn(async move {
                                 if let Some(folder) = crate::folder_picker::pick_native(start).await {
                                     choose(folder);
@@ -313,8 +329,8 @@ fn NewProject(onclose: EventHandler<()>) -> Element {
             }
         }
         if browsing() {
-            crate::folder_picker::GatewayFolders { start: root.peek().clone(),
-                onchoose: move |folder: String| { choose(folder); browsing.set(false); },
+            crate::folder_picker::GatewayFolders { start: picked.peek().clone().unwrap_or_else(|| PathBuf::from(root.peek().as_str())),
+                onchoose: move |folder: PathBuf| { choose(folder); browsing.set(false); },
                 oncancel: move |()| browsing.set(false) }
         }
         Field { label: rsx! { "Project name" }, hint: rsx! { "Filled in from the folder name until edited." },
@@ -442,12 +458,6 @@ pub(crate) fn Documents() -> Element {
     } }
 }
 
-fn infer_basename(path: &str) -> Option<String> {
-    let trimmed = path.trim().trim_end_matches(['/', '\\']);
-    let last = trimmed.rsplit(['/', '\\']).next()?;
-    (!last.is_empty()).then(|| last.to_owned())
-}
-
 fn infer_url_filename(raw: &str) -> Option<String> {
     let without_query = raw.trim().split(['?', '#']).next()?;
     let trimmed = without_query.trim_end_matches('/');
@@ -464,11 +474,11 @@ mod new_project_tests {
         browse::{FolderEntry, FolderListing},
     };
     use dioxus::prelude::*;
-    use std::{cell::RefCell, rc::Rc};
+    use std::{cell::RefCell, path::Path, rc::Rc};
 
     fn listing(path: &str, entries: &[&str]) -> FolderListing {
         FolderListing {
-            path: path.to_owned(),
+            path: path.into(),
             parent: Some("/".into()),
             home: Some("/home/u".into()),
             entries: entries
@@ -497,12 +507,12 @@ mod new_project_tests {
                         Reply::Folders(listing("/home/u", &[".cache", "code"]))
                     }
                     Command::CreateFolder { parent, name } => {
-                        Reply::Folders(listing(&format!("{parent}/{name}"), &[]))
+                        Reply::Folders(listing(&parent.join(name).to_string_lossy(), &[]))
                     }
                     Command::CreateProject { name, root, .. } => Reply::Project(Project {
                         id: uuid::Uuid::new_v4(),
                         name: name.clone(),
-                        root: root.clone(),
+                        root: root.to_string_lossy().into_owned(),
                         manager: uuid::Uuid::new_v4(),
                     }),
                     _ => return None,
@@ -538,7 +548,7 @@ mod new_project_tests {
         });
         assert_eq!(
             created,
-            Some((folder.clone(), format!("/home/u/{folder}"), true)),
+            Some((folder.clone(), Path::new("/home/u").join(&folder), true)),
             "{sent:?}"
         );
     }
@@ -546,15 +556,10 @@ mod new_project_tests {
 
 #[cfg(test)]
 mod infer_tests {
-    use super::{infer_basename, infer_url_filename};
+    use super::infer_url_filename;
 
     #[test]
-    fn infer_basename_and_url_filename_extract_clean_defaults() {
-        assert_eq!(
-            infer_basename("/home/me/agent-206/"),
-            Some("agent-206".into())
-        );
-        assert_eq!(infer_basename("   "), None);
+    fn infer_url_filename_extracts_clean_defaults() {
         assert_eq!(
             infer_url_filename("https://example.org/models/qwen.gguf?download=true"),
             Some("qwen.gguf".into())

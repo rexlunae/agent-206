@@ -6274,29 +6274,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let parent = tempfile::tempdir().unwrap();
         let g = Gateway::open(root.path()).unwrap();
-        let ask = |root: String, create: bool| Request {
+        let ask = |root: &std::path::Path, create: bool| Request {
             id: Id::new_v4(),
             body: Command::CreateProject {
                 name: "Fresh".into(),
-                root,
+                root: root.to_owned(),
                 create,
             },
         };
         let wanted = parent.path().join("fresh/app");
-        let missing = g
-            .request(ask(wanted.to_string_lossy().into(), false))
-            .await
-            .body;
+        let missing = g.request(ask(&wanted, false)).await.body;
         let Reply::Error(report) = missing else {
             panic!("a missing folder needs create: {missing:?}");
         };
         assert_eq!(report.kind, ErrorKind::NotFound);
         assert!(!wanted.exists());
-        let Reply::Project(project) = g
-            .request(ask(wanted.to_string_lossy().into(), true))
-            .await
-            .body
-        else {
+        let Reply::Project(project) = g.request(ask(&wanted, true)).await.body else {
             panic!("expected Project");
         };
         assert!(wanted.is_dir());
@@ -6305,22 +6298,19 @@ mod tests {
             std::fs::canonicalize(&wanted).unwrap().to_string_lossy()
         );
         let inside = root.path().join("projects/sneaky");
-        let refused = g
-            .request(ask(inside.to_string_lossy().into(), true))
-            .await
-            .body;
+        let refused = g.request(ask(&inside, true)).await.body;
         let Reply::Error(report) = refused else {
             panic!("a workspace inside gateway state must be refused: {refused:?}");
         };
         assert_eq!(report.kind, ErrorKind::PermissionDenied);
         assert!(!inside.exists());
         // The picker lists what is there and makes folders on request.
-        let parent_text = parent.path().to_string_lossy().into_owned();
+        let parent_path = parent.path().to_owned();
         let Reply::Folders(listing) = g
             .request(Request {
                 id: Id::new_v4(),
                 body: Command::CreateFolder {
-                    parent: parent_text.clone(),
+                    parent: parent_path.clone(),
                     name: "other".into(),
                 },
             })
@@ -6329,12 +6319,12 @@ mod tests {
         else {
             panic!("expected Folders");
         };
-        assert!(listing.path.ends_with("/other"));
+        assert!(listing.path.ends_with("other"));
         let Reply::Folders(listing) = g
             .request(Request {
                 id: Id::new_v4(),
                 body: Command::ListFolders {
-                    path: Some(parent_text),
+                    path: Some(parent_path),
                 },
             })
             .await
@@ -6358,7 +6348,7 @@ mod tests {
                 id: Id::new_v4(),
                 body: Command::CreateProject {
                     name: "Solo".into(),
-                    root: workspace.path().to_string_lossy().into_owned(),
+                    root: workspace.path().to_path_buf(),
                     create: false,
                 },
             })
@@ -6452,7 +6442,7 @@ mod tests {
                 id: Id::new_v4(),
                 body: Command::CreateProject {
                     name: "Solo".into(),
-                    root: workspace.path().to_string_lossy().into_owned(),
+                    root: workspace.path().to_path_buf(),
                     create: false,
                 },
             })
