@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use tokio::io::AsyncWriteExt;
+mod app_desk;
 mod compaction;
 mod folder_grants;
 mod mcp_servers;
@@ -60,6 +61,7 @@ pub use crate::skill_tool::SkillOffer;
 pub use delegation::{Caller, Child, Delegator, DelegatorError, Reservation, Spawn};
 pub use messengers::Outbox;
 mod web_search;
+pub use app_desk::AppDesk;
 pub use schedules::{Jobs, MAX_AGENT_JOBS};
 pub use statuses::Statuses;
 pub use web_search::Searcher;
@@ -794,10 +796,20 @@ impl Gateway {
             .collect();
         // An agent conversation saved under an older rule keeps nothing its
         // agent no longer holds (D-14).
-        let narrowed = staffing::narrow_agent_conversations(
+        let mut narrowed = staffing::narrow_agent_conversations(
             &mut store.state,
             &root.join(a206_core::agents::DIRECTORY),
         );
+        // One started before every agent could start helpers uses its own
+        // model for them, as a new one does (RUN-058).
+        for id in staffing::default_helper_models(
+            &mut store.state,
+            &root.join(a206_core::agents::DIRECTORY),
+        ) {
+            if !narrowed.contains(&id) {
+                narrowed.push(id);
+            }
+        }
         if !narrowed.is_empty() {
             store.persist_all(
                 narrowed
@@ -947,6 +959,10 @@ impl Gateway {
             gateway.trigger_desk(),
         ));
         Arc::make_mut(&mut gateway.tool_hosts).push(trigger_tools);
+        // App tools: reading and opening pages, asking the user for changes,
+        // and changing the user's own view with ChangeSettings (APP-001).
+        let app_tools = Arc::new(crate::app_tool::AppHost::new(gateway.app_desk()));
+        Arc::make_mut(&mut gateway.tool_hosts).push(app_tools);
         // Subagent tools; each conversation still denies them until the user
         // permits them, and they are offered only with subagent models.
         gateway.bind_delegation();

@@ -83,6 +83,8 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         crate::agent_profiles::ProfileError,
         crate::agent_teams::TeamError,
         crate::agents::AgentError,
+        crate::app_tool::AppToolError,
+        a206_core::app::SettingError,
         crate::backends::BackendError,
         crate::backends::proxy::ProxyError,
         crate::client::ClientError,
@@ -294,6 +296,17 @@ impl Classified for a206_broker::BrokerError {
             B::Upstream(U::Timeout) => ErrorKind::Timeout,
             B::Upstream(U::Connect) => ErrorKind::Unavailable,
             B::Upstream(_) => ErrorKind::Provider,
+            B::Environment(failure) => {
+                use a206_broker::EnvironmentFailure as E;
+                match failure {
+                    E::Draft(_) => ErrorKind::InvalidRequest,
+                    E::NameTaken | E::TooMany => ErrorKind::Conflict,
+                    E::NotFound => ErrorKind::NotFound,
+                    E::Sealed => ErrorKind::PermissionDenied,
+                    E::Start | E::Open => ErrorKind::Unavailable,
+                    E::Remove => ErrorKind::Storage,
+                }
+            }
             B::Lease(refusal) => {
                 use a206_vault::LeaseRefusal as L;
                 match refusal {

@@ -25,13 +25,14 @@ structure:
 | Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
-| Runs | 32 | 3 | 0 | 1 |
+| Runs | 34 | 3 | 0 | 1 |
 | Authority | 29 | 9 | 1 | 0 |
 | Folders outside projects | 11 | 1 | 0 | 0 |
-| Gateways, clients | 11 | 7 | 0 | 0 |
+| Gateways, clients | 11 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 0 | 0 | 30 | 0 |
+| Environments | 4 | 7 | 19 | 0 |
+| The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
 
@@ -211,10 +212,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-051 | Conforms | An agent conversation's helper models are its definition's `helper_models`; a helper's capabilities are the parent's ∩ requested ∩ the ceiling of the agent it works as; tool permissions and budgets take the minimum along the chain |
 | RUN-052 | Conforms | Depth 3, 8 concurrent, no further delegation unless configured |
 | RUN-053 | Conforms | `helper_spawn`'s `agent` offers only the agent's routes and the gateway refuses any other (`NotRouted`); the borrowed role, personality, instructions and function shape the helper, which never acts as that agent |
-| RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`list` address only the caller's direct helpers; spawn, send and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
+| RUN-054 | Conforms | `helper_spawn`/`send`/`wait`/`status`/`cancel`/`pause`/`resume`/`list` address only the caller's direct helpers; spawn, send, pause, resume and cancel change things (default Ask); permissions saved under the old `subagent_*` names apply to the new ones (`tools::RENAMED_TOOLS`) |
 | RUN-055 | Conforms | Helpers are not offered `ticket_create`, and the gateway refuses one from a helper (`TicketDesk::create`), as it refuses a helper's `trigger_add` that would open tickets |
 | RUN-056 | Conforms | `helper_spawn` gives no capabilities or tools unless named; a named tool keeps the caller's setting, any other tool is denied unless the user sets it on the subagent (`Thread::named_tools`, `tools::decide`) |
 | RUN-057 | Conforms | `helper_spawn` tells the model to request the least the task needs; conversation details list, under the helper tree, what each helper was given (capabilities, named tools) beside what its parent held, and badge the agent it works as (`ui/src/subagents.rs`) |
+| RUN-058 | Conforms | `Mode::ceiling` holds SpawnAgent in every function; `Agent::holds` gives it unless the agent's own `capabilities` leave it out (`Agent::starts_helpers`), and an agent's conversation is offered the helper tools only while it holds it (`Caller::may_spawn`). Without `helper_models`, a new agent conversation's helper models are its own model, and the gateway gives older ones the same when it opens (`staffing::default_helper_models`). `helper_spawn` requires a one-line `title` of at most 80 bytes (tool_loop test `a_helper_reports_its_status_and_its_parent_pauses_and_resumes_it`) |
+| RUN-059 | Conforms | Every helper is offered `helper_report`, and a model-started helper is named it; reports are stored as `Thread::report` with a count, shown by `helper_status`, `helper_list` and `helper_wait` (`until: "report"` returns on a new one); `helper_pause`/`helper_resume` send `PauseRun`/`ResumeRun` (same tool_loop test) |
 | RUN-060 | Conforms | `AGENTS.md`, `CLAUDE.md`, `PROJECT.md`, `TOOLS.md` (`instructions::FILES`) |
 | RUN-061 | Conforms | None of them is read into the prompt; `SOUL.md`/`IDENTITY.md` are listed as not read (AGT-024) |
 | RUN-062, RUN-063 | Conforms | Compaction at 75% of an API-reported limit; memory flush |
@@ -240,7 +243,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | FILE-003, FILE-004 | Conforms | `folders::accessible`, test `each_holder_reaches_only_its_own_conversations`; expired and orphaned grants are pruned on the next change |
 | FILE-010, FILE-011 | Conforms | `folder_tool.rs`; extension_tools test `an_agent_asks_for_a_folder_and_the_user_grants_it`; requests are cleared on restart |
 | FILE-020 | Conforms | `FolderRequest::check`, `folder_tool::grant`; chat and Inbox card `folders::PendingFolderRequest` |
-| FILE-030 | Partial | Settings, Commands & git lists, grants and revokes; `agent206 folders`, `folders grant`, `folders revoke`. The web client shows the same page; no Place for agents to open it yet (APP) |
+| FILE-030 | Partial | Settings, Commands & git lists, grants and revokes (desktop and web share the page; agents read it as the `folder_grants` setting, a user-only one, and open it with `app_open`); `agent206 folders`, `folders grant`, `folders revoke`. The terminal client has no page for it yet |
 | FILE-031 | Conforms | Each host call reads the grants again (`HostCalls::route`); revoking also rescopes running work |
 | FILE-040, FILE-041 | Conforms | `extension_host/folders.rs` routes paths; folders opened with cap-std like projects; extension_tools test `a_granted_folder_is_reachable_without_the_project`. Commands (`execute_command`) and coding backends do not reach granted folders yet |
 | FILE-042 | Conforms | `folders::note` in each round's system prompt |
@@ -280,6 +283,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-024 | Partial | Conversation and agent addresses carry the gateway they were opened on: its name in the profile and the id the gateway made once for its data directory (`?gateway=NAME~ID`, `GatewayInfo::identity`). A link for another gateway in the profile shows what it is for and offers to switch there; one for a gateway the profile lacks says so; one whose name now points at a different gateway (another id, or a gateway too old to report one) is not opened. None opens on the wrong gateway. Tickets open in a dialog over the current page, not at an address of their own, so they have no link to carry it yet; the web client, which talks to one gateway, writes no gateway into its links |
 | GW-025 | Partial | `--gateway NAME` selects a named gateway for every command-line client command (unknown names refused, listing the known ones), defaulting to the profile's default, and so do the desktop and terminal launchers; the web bridge refuses it until it can switch gateways |
 | GW-026 | Conforms | Trivially, with one gateway per client |
+| GW-027 | Partial | Chat details list each helper with its state and what it was given (`subagents.rs`); no card in the parent's conversation yet |
 | FED-001 | Partial | The user pairs a gateway on this one by name and its `ssh-ed25519` public key, and the pairing is refused unless the fingerprint the user confirmed (`SHA256:…`, as OpenSSH shows it) is the key's; one gateway per name and one name per key (`agent206 peer pair NAME --key … --fingerprint …`, `peer`, `peer unpair`). This gateway has no identity key of its own in the vault to give the other side yet |
 | FED-002 | Missing | No peer connection or peer role yet |
 | FED-003 | Partial | Unpairing removes the pairing; with no peer connections or remote tickets yet, there is nothing else to refuse, move or stop |
@@ -317,15 +321,41 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Nothing implements environments yet. The order to build them is step 13 below.
+Environment records, keys and brokers exist; sealed gateways, locking on
+inactivity and windows do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
 | ENV-001 – ENV-007 | Missing | A profile is one data directory (`--data-dir`) with one gateway and broker, which environments reuse; nothing seals its state or creates environment profiles |
-| ENV-010 – ENV-016 | Missing | No environment records, keys or broker requests |
-| ENV-020 – ENV-026 | Missing | No environment unlock, inactivity lock or lock cascade |
+| ENV-010, ENV-011, ENV-012 | Conforms | `Vault::create_environment` keeps records and 256-bit keys under reserved `__a206_` keys (`a206-vault` environments tests); the main broker writes the key only to the environment's own broker on its stdin pipe (`server/environments.rs`; `crates/broker/tests/environments.rs`, `crates/app/tests/vault.rs` with real processes) |
+| ENV-013 | Partial | The store key is made in the environment's vault on first open and given only to that environment's paired gateway (`Request::StoreKey`, refused by the main broker and to users); no gateway asks for it yet |
+| ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
+| ENV-015 | Partial | The environment broker serves its own vault, but its user connections cannot step up yet, so its credentials cannot be added; copying from the main vault is missing |
+| ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
+| ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
+| ENV-021 – ENV-023 | Missing | No inactivity lock or pausing on lock |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it; lock one or all from the CLI; no window controls yet |
+| ENV-025 | Missing | No sleep or screen-lock hook |
+| ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
 | ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
-| ENV-040, ENV-041 | Missing | No `agent206 environments` command or broker requests |
+| ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
+| ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`) and the CLI names the recovery |
+
+## The application as agents see it
+
+| ID | Status | Evidence or gap |
+| --- | --- | --- |
+| APP-001 | Conforms | `a206_core::app::Place`; `Route::of_place` and `Route::place` match every place and route exhaustively (UI test `every_place_opens_its_route`, which also checks each place's heading is its route's) |
+| APP-002 | Conforms | `app_read` (`crates/runtime/src/app_tool.rs`); `Setting::read` shows credential names and an MCP server's environment names only (core test `reading_leaves_out_program_environment_values`) |
+| APP-003 | Partial | Conversations, the inbox, running work, projects, staffing, extensions, downloads, Joshua instances and messenger status are read; Activity, Files & git and agent definitions are not, and tickets, schedules and memory point to their own tools |
+| APP-010 | Conforms | `app_change` needs ChangeSettings (in Chat, Operate and Manage ceilings, no default grant) and declares side effects (runtime test `only_changing_needs_change_settings_and_asks`); only `Guard::Agent` settings change (core test `agents_change_only_their_users_view`). Design and palette names are those the toolkit offers (`THEME_DESIGNS`/`THEME_PALETTES`, UI test `agent_theme_names_are_the_toolkits`), and the app applies a saved theme whenever it changes, not only on its first snapshot |
+| APP-011 | Conforms | `AppDesk::change` applies one setting to a copy at the revision it read and saves it through `save_settings`, the user's path |
+| APP-020 | Conforms | `app_change` refuses every other setting with `PermissionDenied` and nothing changes (runtime test `an_agent_cannot_change_what_only_the_user_changes`); no app tool reaches the vault, agents, staffing or permissions |
+| APP-021 | Conforms | `app_request` checks place, settings and shapes, changes nothing and returns at once (runtime test `a_request_is_checked_and_changes_nothing`) |
+| APP-030 | Conforms | `app_open`; the conversation shows a link that the router opens (UI test `an_opening_links_to_the_place`) |
+| APP-031 | Partial | The card shows each proposed value beside the value now, marks user-only places and links to the place, with no control that applies anything (UI test `a_request_shows_the_proposal_and_opens_the_place`). Not yet listed in the Inbox |
+| APP-032 | Missing | The opened page does not yet carry the proposed values |
+| APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
 
 ## Path to conformance
 
@@ -350,9 +380,11 @@ replacement works. Each step is one or more pull requests.
 7. **Triggers** (TRG-001, TRG-040–TRG-041, TRG-070–TRG-073, TRG-100): jobs become
    triggers targeting agents, with the open-ticket action and ticket-event
    sources; watchers (TKT-080–TKT-082).
-8. **Helpers** (RUN-050–RUN-057, INV-011): rename subagent tools, helper
+8. **Helpers** (RUN-050–RUN-059, GW-027, INV-011): rename subagent tools, helper
    models on the agent, borrowing limited to routes, and each helper's grant
-   shown beside its parent's. Least-privilege spawning is done.
+   shown beside its parent's. Least-privilege spawning, helpers for every
+   agent, titles, reports and parent control are done; the helper card in the
+   parent's conversation (GW-027) is next.
 9. **Per-agent credentials** (AUTH-080–AUTH-098, AGT-093, AGT-095): owners, agent
    lists and enable flags in the vault, agent identity on brokered requests,
    agent-generated keys, then leases and managers switching access.
@@ -371,3 +403,8 @@ replacement works. Each step is one or more pull requests.
     (ENV-001–ENV-007); unlock, inactivity lock and the main vault lock cascade
     (ENV-020–ENV-026); the CLI (ENV-040); then environment windows, band and
     unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
+14. **The application as agents see it** (APP-001–APP-033, decision D-17):
+    places, `app_read`, `app_open`, `app_change` and `app_request` (done);
+    then the opened page carrying a request's proposed values for the user to
+    confirm (APP-032), requests listed in the Inbox (APP-031), and reading
+    Activity, files and agent definitions (APP-003).

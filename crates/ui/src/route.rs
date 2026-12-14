@@ -19,6 +19,7 @@ use crate::{
     settings_hub::OpenSettings,
     welcome::Welcome,
 };
+use a206_core::app::Place;
 use fc_dioxus::prelude::*;
 use uuid::Uuid;
 
@@ -116,6 +117,84 @@ impl Route {
             id: id.into(),
             gateway: crate::gateway_link::GatewayLink::here(),
         }
+    }
+}
+/// Places agents name (docs/spec/app.md) and the routes that show them.
+impl Route {
+    /// The route that shows `place`; `id` names the conversation, agent or
+    /// project a place needs. `None` when the place needs an ID that is
+    /// missing or malformed.
+    pub(crate) fn of_place(place: Place, id: Option<&str>) -> Option<Self> {
+        let project = || -> Option<Option<Uuid>> {
+            match id {
+                None => Some(None),
+                Some(id) => id.parse().ok().map(Some),
+            }
+        };
+        Some(match place {
+            Place::Home => Self::Workspace {},
+            Place::Conversations => Self::Conversations {},
+            Place::Conversation => Self::chat(id?.parse().ok()?),
+            Place::Waiting => Self::Inbox {},
+            Place::Projects => Self::Projects {},
+            Place::Work => Self::Work {
+                project: project()?,
+            },
+            Place::Running => Self::Running {},
+            Place::Activity => Self::Activity {},
+            Place::Agents => Self::Prompts {},
+            Place::Agent => Self::agent(id?),
+            Place::Schedules => Self::Schedules {},
+            Place::Extensions => Self::Extensions {},
+            Place::Memory => Self::Memory {
+                project: project()?,
+            },
+            Place::Documents => Self::Documents {},
+            Place::Downloads => Self::Downloads {},
+            Place::General => Self::Settings {},
+            Place::Appearance => Self::Appearance {},
+            Place::Connections => Self::Providers {},
+            Place::Messengers => Self::Messengers {},
+            Place::Joshua => Self::Joshua {},
+            Place::Tools => Self::Tools {},
+            Place::Security => Self::Security {},
+            Place::Gateway => Self::Gateway {},
+            Place::Import => Self::Imports {},
+        })
+    }
+    /// The place this route shows; `None` for routes that are not places.
+    /// Its exhaustive match makes a new route choose a place (or none) before
+    /// the tests build, so agents can name every page.
+    #[cfg(test)]
+    pub(crate) fn place(&self) -> Option<Place> {
+        Some(match self {
+            Self::Workspace {} => Place::Home,
+            Self::Conversations {} => Place::Conversations,
+            Self::Chat { .. } => Place::Conversation,
+            Self::Inbox {} => Place::Waiting,
+            Self::Projects {} => Place::Projects,
+            Self::Work { .. } => Place::Work,
+            Self::Running {} => Place::Running,
+            Self::Activity {} => Place::Activity,
+            Self::Prompts {} => Place::Agents,
+            Self::Agent { .. } => Place::Agent,
+            Self::Schedules {} => Place::Schedules,
+            Self::Extensions {} => Place::Extensions,
+            Self::Memory { .. } => Place::Memory,
+            Self::Documents {} => Place::Documents,
+            Self::Downloads {} => Place::Downloads,
+            Self::Settings {} => Place::General,
+            Self::Appearance {} => Place::Appearance,
+            Self::Providers {} => Place::Connections,
+            Self::Messengers {} => Place::Messengers,
+            Self::Joshua {} => Place::Joshua,
+            Self::Tools {} => Place::Tools,
+            Self::Security {} => Place::Security,
+            Self::Gateway {} => Place::Gateway,
+            Self::Imports {} => Place::Import,
+            // First-run setup and unknown addresses are not places.
+            Self::Welcome {} | Self::NotFound { .. } => return None,
+        })
     }
 }
 impl Route {
@@ -451,6 +530,31 @@ pub(crate) mod tests {
                 "{path} should open Settings dialog with {expected}: {html}"
             );
         }
+    }
+
+    /// APP-001: every place agents name opens its route, and that route
+    /// shows the same place under the same heading.
+    #[test]
+    fn every_place_opens_its_route() {
+        let conversation = Uuid::new_v4().to_string();
+        let project = Uuid::new_v4().to_string();
+        for place in Place::ALL {
+            let id = match place.takes() {
+                a206_core::app::Takes::Nothing => None,
+                a206_core::app::Takes::Conversation => Some(conversation.as_str()),
+                a206_core::app::Takes::Agent => Some("coder"),
+                a206_core::app::Takes::Project => Some(project.as_str()),
+            };
+            let route = Route::of_place(place, id).expect("place opens");
+            assert_eq!(route.place(), Some(place), "{route}");
+            assert_eq!(route.label(), place.label(), "{place:?}");
+        }
+        assert_eq!(Route::of_place(Place::Conversation, None), None);
+        assert_eq!(Route::of_place(Place::Conversation, Some("x")), None);
+        assert_eq!(
+            Route::of_place(Place::Work, None),
+            Some(Route::Work { project: None })
+        );
     }
 
     #[test]

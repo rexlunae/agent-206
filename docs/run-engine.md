@@ -443,10 +443,23 @@ get confined to memory files, and saving only with the separate write grant.
 ### Subagents
 
 `crate::delegation_tool` offers `helper_spawn`, `helper_send`,
-`helper_list`, `helper_status`, `helper_wait` and `helper_cancel`
-(RustyClaw's `sessions_spawn/send/list/history/kill`). They are listed only to
-conversations the user gave subagent models, and, like every tool, are denied
-until the user permits them on that conversation.
+`helper_list`, `helper_status`, `helper_wait`, `helper_pause`,
+`helper_resume` and `helper_cancel` (RustyClaw's
+`sessions_spawn/send/list/history/kill`, plus pausing). They are listed only
+to conversations with subagent models; an agent's conversation also needs
+SpawnAgent, which every agent holds unless its own `capabilities` leave it out,
+and whose helper models default to its own model (RUN-058). Starting,
+steering, pausing, resuming and cancelling ask by default.
+
+- `helper_spawn` requires a `title` saying what the helper is for, shown to
+  the user.
+- Every helper is offered `helper_report` (a one-line `status`, optional
+  `detail` and `progress`), and one a model starts is named it. The latest
+  report is stored on the helper (`Thread::report`, numbered) and shown by
+  `helper_status`, `helper_list` and `helper_wait`; `helper_wait` with
+  `until: "report"` also returns when a new report arrives (RUN-059).
+- `helper_pause` and `helper_resume` send `PauseRun` and `ResumeRun`: the
+  helper and its own helpers wait before their next model request.
 
 - A subagent is an ordinary delegated thread created through `CreateSubagent`:
   its model must be in the caller's subagent model set (default: the caller's
@@ -623,6 +636,31 @@ another conversation. The tool changes nothing, uses no capability, and like
 every tool is denied until the user permits it. RustyClaw's lookup of another
 session by key is not ported: `helper_status` covers the conversations a
 model started.
+
+## The app itself (`app_read`, `app_open`, `app_change`, `app_request`)
+
+`runtime/src/app_tool.rs` lets a model see and help with the app the user
+works in ([spec/app.md](spec/app.md)). Every page and Settings section is a
+named place (`a206_core::app::Place`), which each client maps to its router's
+route (`ui/src/route.rs`, `Route::of_place`).
+
+- `app_read` (ReadHarness, Allow) lists the places, or reads one: the
+  settings shown there (`a206_core::app::Setting`) with their values and
+  whether the model may change each, plus what the gateway state says about
+  the page. Values hold credential names only, and an MCP server's
+  environment names without their values.
+- `app_open` (ReadHarness, Allow) checks a place and its ID; the conversation
+  shows the call as a card with a link that opens the place.
+- `app_change` (ChangeSettings, side effects, so Ask until the user allows
+  it) changes the theme, pins or default model only. The gateway applies the
+  one setting to the settings it read and saves them through the user's own
+  path (`save_settings`) at that revision. Everything else is refused with
+  `PermissionDenied`.
+- `app_request` (ReadHarness, Allow) asks the user for a change at a place:
+  proposed values for the settings shown there and `details` in words for
+  anything else, such as a credential's agent access list. It is checked and
+  shown as a card with the proposed values beside the current ones and a link
+  to the place; it changes nothing and does not wait.
 
 ## Messages out (`send_message`)
 

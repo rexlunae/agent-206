@@ -7,6 +7,8 @@ fn main() {
 mod agents_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod doctor_cli;
+#[cfg(all(unix, not(target_arch = "wasm32")))]
+mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod extension_cli;
 #[cfg(not(target_arch = "wasm32"))]
@@ -347,6 +349,13 @@ mod native {
         },
         #[command(hide = true)]
         ExtensionWorker,
+        /// List, create, change, unlock, lock and delete sealed environments,
+        /// whose keys this computer's main vault holds.
+        #[cfg(unix)]
+        Environments {
+            #[command(subcommand)]
+            command: crate::environments_cli::EnvironmentsAction,
+        },
         /// Manage the encrypted vault through its isolated broker.
         #[cfg(unix)]
         Vault {
@@ -1151,6 +1160,15 @@ mod native {
                 dom.rebuild_in_place();
                 std::fs::write(output, dioxus_ssr::render(&dom))?;
                 Ok(())
+            }
+            #[cfg(unix)]
+            Action::Environments { command } => {
+                // Environments live on this computer only (ENV-007).
+                anyhow::ensure!(
+                    args.gateway.is_none() && args.remote.is_none(),
+                    "environments live on this computer only; run this without --gateway or --remote"
+                );
+                crate::environments_cli::run(&root, command)
             }
             #[cfg(unix)]
             Action::Vault { command } => {

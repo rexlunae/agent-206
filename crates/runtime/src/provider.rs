@@ -145,11 +145,27 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-pub fn client() -> Result<reqwest::Client> {
+/// How long a provider may stay silent: the whole of a one-shot request, or
+/// the gap between two reads of a streamed reply.
+const IDLE: Duration = Duration::from_secs(180);
+fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
+}
+pub fn client() -> Result<reqwest::Client> {
+    builder()
+        .timeout(IDLE)
+        .build()
+        .map_err(ProviderError::Client)
+}
+/// The client for a streamed reply. It bounds each read, not the whole
+/// reply: a local model can stream for longer than any fixed total, and a
+/// total timeout cut those replies off mid-stream ("error decoding response
+/// body"). The run's own cancellation still ends a stream that never stops.
+fn stream_client() -> Result<reqwest::Client> {
+    builder()
+        .read_timeout(IDLE)
         .build()
         .map_err(ProviderError::Client)
 }
@@ -1694,7 +1710,7 @@ async fn stream_direct(
     body: &Value,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
-    let mut request = client()?.post(url).json(body);
+    let mut request = stream_client()?.post(url).json(body);
     if config.api == ProviderApi::Anthropic {
         request = request.header("anthropic-version", ANTHROPIC_VERSION);
     }

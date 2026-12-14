@@ -197,3 +197,74 @@ fn hunk_headers_give_their_start_and_line_counts() {
     assert_eq!(hunk_header("@@ -3 +3 @@"), Some((3, (1, 1))));
     assert_eq!(hunk_header("@@ nonsense"), None);
 }
+
+/// APP-030: an agent's suggestion to open a place renders a link to the
+/// route that shows it.
+#[test]
+fn an_opening_links_to_the_place() {
+    let why = word();
+    let html = render(call(
+        a206_core::app::OPEN,
+        json!({"place": "settings.security", "why": why}),
+        Some("{}".into()),
+    ));
+    assert!(html.contains(&why), "{html}");
+    assert!(html.contains("href=\"/settings/security\""), "{html}");
+    assert!(html.contains("Open Security"), "{html}");
+    assert!(!html.contains("Only you can change this"), "{html}");
+}
+
+/// APP-031: a request shows what the agent proposes, says only the user
+/// changes it there, and offers nothing that applies it.
+#[test]
+fn a_request_shows_the_proposal_and_opens_the_place() {
+    let (details, directory) = (word(), format!("/opt/{}", word()));
+    let html = render(call(
+        a206_core::app::REQUEST,
+        json!({
+            "place": "settings.tools",
+            "why": word(),
+            "changes": [{"setting": "program_directories", "value": [directory]}],
+            "details": details,
+        }),
+        Some("{}".into()),
+    ));
+    assert!(html.contains("Only you can change this"), "{html}");
+    assert!(html.contains(&directory), "{html}");
+    assert!(html.contains(&details), "{html}");
+    assert!(html.contains("href=\"/settings/tools\""), "{html}");
+    assert!(!html.contains("<button"), "{html}");
+}
+
+#[test]
+fn a_refused_or_malformed_app_call_shows_no_card() {
+    let mut refused = call(
+        a206_core::app::OPEN,
+        json!({"place": "settings.security", "why": word()}),
+        None,
+    );
+    refused.state = ToolCallState::Failed;
+    assert!(!render(refused).contains("href"));
+    for arguments in [
+        json!({"place": word(), "why": word()}),
+        json!({"place": "conversation", "why": word()}),
+        json!({"place": "settings.security"}),
+    ] {
+        let html = render(call(a206_core::app::OPEN, arguments.clone(), None));
+        assert!(!html.contains("href"), "{arguments}: {html}");
+    }
+}
+
+/// APP-010: the theme names agents may choose are exactly the toolkit's.
+#[test]
+fn agent_theme_names_are_the_toolkits() {
+    let designs: Vec<&str> = Design::ALL.iter().map(|d| d.as_str()).collect();
+    let palettes: Vec<&str> = Palette::ALL.iter().map(|p| p.as_str()).collect();
+    fn sorted<'a>(names: &[&'a str]) -> Vec<&'a str> {
+        let mut names = names.to_vec();
+        names.sort_unstable();
+        names
+    }
+    assert_eq!(sorted(&designs), sorted(a206_core::app::THEME_DESIGNS));
+    assert_eq!(sorted(&palettes), sorted(a206_core::app::THEME_PALETTES));
+}
