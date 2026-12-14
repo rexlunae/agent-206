@@ -419,6 +419,10 @@ mod native {
             approval: uuid::Uuid,
             digest: String,
         },
+        /// Choose how often the conversation asks before tool calls you have
+        /// not set: ask-always, ask-changes (the default), auto-edits,
+        /// auto-commands or dont-ask.
+        Mode { thread: uuid::Uuid, mode: String },
     }
     #[derive(Subcommand)]
     enum PromptAction {
@@ -451,6 +455,19 @@ mod native {
             .find(|p| p.label().eq_ignore_ascii_case(value))
             .map(Some)
             .ok_or_else(|| anyhow::anyhow!("permission must be allow, ask, deny or unset"))
+    }
+    fn approval_mode(value: &str) -> anyhow::Result<a206_core::ApprovalMode> {
+        use a206_core::ApprovalMode;
+        Ok(match value.to_ascii_lowercase().as_str() {
+            "ask-always" => ApprovalMode::AskAlways,
+            "ask-changes" => ApprovalMode::AskChanges,
+            "auto-edits" => ApprovalMode::AutoEdits,
+            "auto-commands" => ApprovalMode::AutoCommands,
+            "dont-ask" => ApprovalMode::DontAsk,
+            _ => anyhow::bail!(
+                "mode must be ask-always, ask-changes, auto-edits, auto-commands or dont-ask"
+            ),
+        })
     }
     #[derive(Subcommand)]
     enum GatewayAction {
@@ -2119,6 +2136,10 @@ mod native {
                             approval,
                             digest,
                             decision: ApprovalDecision::Deny,
+                        },
+                        ApprovalAction::Mode { thread, mode } => Command::SetApprovalMode {
+                            thread,
+                            mode: approval_mode(&mode)?,
                         },
                     },
                     Action::Prompts { command } => match command {

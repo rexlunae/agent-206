@@ -3479,6 +3479,7 @@ impl Gateway {
                 a206_core::tools::current_tool_name(&tool).to_owned(),
                 Some(permission.unwrap_or(ToolPermission::Deny)),
             ),
+            Command::SetApprovalMode { thread, mode } => self.set_approval_mode(thread, mode),
             Command::ResetToolPermission { thread, tool } => self.set_tool_permission(
                 thread,
                 a206_core::tools::current_tool_name(&tool).to_owned(),
