@@ -53,8 +53,66 @@ fn io_failure(error: &std::io::Error) -> HostFailure {
         _ => failure(HostErrorCode::Io, "the workspace could not be accessed"),
     }
 }
-pub(super) fn open_workspace(root: PathBuf) -> Result<Dir, HostFailure> {
-    Dir::open_ambient_dir(root, cap_std::ambient_authority()).map_err(|e| io_failure(&e))
+/// The directory file calls are confined to.
+#[derive(Debug, Clone)]
+pub(crate) struct Root {
+    path: PathBuf,
+    /// Whether symbolic links on the way to it are followed: yes for a
+    /// project, no for a granted folder, whose stored path is canonical, so
+    /// a folder replaced by a link after the grant is refused.
+    follow: bool,
+}
+impl From<PathBuf> for Root {
+    fn from(path: PathBuf) -> Self {
+        Self { path, follow: true }
+    }
+}
+impl Root {
+    /// A folder granted outside the project (FILE-041).
+    pub(crate) fn folder(path: PathBuf) -> Self {
+        Self {
+            path,
+            follow: false,
+        }
+    }
+}
+pub(super) fn open_workspace(root: impl Into<Root>) -> Result<Dir, HostFailure> {
+    let Root { path, follow } = root.into();
+    if follow {
+        return Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .map_err(|e| io_failure(&e));
+    }
+    use cap_fs_ext::DirExt;
+    let moved = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => failure(
+            HostErrorCode::NotFound,
+            "the granted folder no longer exists",
+        ),
+        _ => failure(
+            HostErrorCode::Denied,
+            "the granted folder was moved or replaced; ask the user to grant it again",
+        ),
+    };
+    let mut base = PathBuf::new();
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir if names.is_empty() => {
+                base.push(component);
+            }
+            Component::Normal(name) => names.push(name),
+            _ => return Err(failure(HostErrorCode::Invalid, "invalid granted folder")),
+        }
+    }
+    if !base.has_root() {
+        return Err(failure(HostErrorCode::Invalid, "invalid granted folder"));
+    }
+    let mut directory =
+        Dir::open_ambient_dir(&base, cap_std::ambient_authority()).map_err(moved)?;
+    for name in names {
+        directory = directory.open_dir_nofollow(name).map_err(moved)?;
+    }
+    Ok(directory)
 }
 fn not_regular() -> HostFailure {
     failure(HostErrorCode::Invalid, "not a regular file")
@@ -87,7 +145,7 @@ fn read_bounded(file: File) -> Result<Option<Vec<u8>>, HostFailure> {
 /// A regular workspace file of at most `limit` bytes, or `None` when it is
 /// larger. Confined to the workspace like every other read here.
 pub(crate) fn read_limited(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     limit: u64,
 ) -> Result<Option<Vec<u8>>, HostFailure> {
@@ -102,13 +160,13 @@ fn too_large() -> HostFailure {
     failure(HostErrorCode::TooLarge, "the file exceeds 512 KiB")
 }
 
-pub(super) fn read_file(root: PathBuf, path: &str) -> Result<HostReply, HostFailure> {
+pub(super) fn read_file(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
     let file = open_regular(&open_workspace(root)?, path)?;
     let bytes = read_bounded(file)?.ok_or_else(too_large)?;
     Ok(HostReply::File(bytes.into()))
 }
 
-fn open_directory(root: PathBuf, path: &str) -> Result<Dir, HostFailure> {
+fn open_directory(root: impl Into<Root>, path: &str) -> Result<Dir, HostFailure> {
     let directory = open_workspace(root)?;
     if path.is_empty() || path == "." {
         Ok(directory)
@@ -125,7 +183,7 @@ fn kind(file_type: cap_std::fs::FileType) -> EntryKind {
     }
 }
 
-pub(super) fn list_directory(root: PathBuf, path: &str) -> Result<HostReply, HostFailure> {
+pub(super) fn list_directory(root: impl Into<Root>, path: &str) -> Result<HostReply, HostFailure> {
     let directory = open_directory(root, path)?;
     let mut entries = Vec::new();
     for entry in directory.entries().map_err(|e| io_failure(&e))? {
@@ -154,7 +212,7 @@ pub(super) fn list_directory(root: PathBuf, path: &str) -> Result<HostReply, Hos
 /// and skips `.git`, what git ignores, files over [`MAX_FILE`] and files
 /// that are not UTF-8.
 pub(super) fn search(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     query: &str,
     max_matches: u32,
@@ -175,7 +233,7 @@ pub(super) struct Pattern<'a> {
 /// [`search`] with a regular expression or letter-case-blind text, and an
 /// optional glob choosing the files.
 pub(super) fn search_pattern(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     pattern: &str,
     options: Pattern<'_>,
@@ -261,7 +319,7 @@ pub(super) fn search_pattern(
 /// Entries under `path` whose path matches `pattern`, in path order, and
 /// unless `include_ignored`, not ignored by git.
 pub(super) fn find(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     pattern: &str,
     include_ignored: bool,
@@ -487,7 +545,11 @@ impl Step {
 impl Walk {
     /// A walk of `path` in the workspace at `root`, and that directory;
     /// with `respect_ignores`, it skips what git ignores.
-    fn over(root: PathBuf, path: &str, respect_ignores: bool) -> Result<(Self, Dir), HostFailure> {
+    fn over(
+        root: impl Into<Root>,
+        path: &str,
+        respect_ignores: bool,
+    ) -> Result<(Self, Dir), HostFailure> {
         let workspace = open_workspace(root)?;
         // Lexically, as the ignore rules are matched: `a/../b` is `b`.
         let mut names = Vec::new();
@@ -696,7 +758,10 @@ pub(super) fn check_relative(path: &str) -> Result<(), HostFailure> {
 /// A workspace file's bytes, or `None` when it does not exist.
 /// A file as git sees it in the working tree: a symbolic link is its target
 /// text, read without following it; anything else is read like `read_file`.
-pub(super) fn read_worktree(root: PathBuf, path: &str) -> Result<Option<Vec<u8>>, HostFailure> {
+pub(super) fn read_worktree(
+    root: impl Into<Root>,
+    path: &str,
+) -> Result<Option<Vec<u8>>, HostFailure> {
     let dir = open_workspace(root)?;
     match dir.symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -789,7 +854,7 @@ pub(super) fn tracked(root: PathBuf, path: &str) -> Result<Option<Tracked>, Host
     Ok(Some(Tracked::File { bytes, executable }))
 }
 /// The parent directory and file name of a path the guest may write.
-fn writable(root: PathBuf, path: &str) -> Result<(Dir, String), HostFailure> {
+fn writable(root: impl Into<Root>, path: &str) -> Result<(Dir, String), HostFailure> {
     let relative = writable_path(path)?;
     let name = relative
         .file_name()
@@ -801,7 +866,7 @@ fn writable(root: PathBuf, path: &str) -> Result<(Dir, String), HostFailure> {
 }
 
 pub(super) fn write_file(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     contents: &[u8],
     overwrite: bool,
@@ -934,7 +999,7 @@ fn fill(mut file: File, contents: &[u8]) -> Result<(), HostFailure> {
         .map_err(|e| io_failure(&e))
 }
 pub(super) fn edit_file(
-    root: PathBuf,
+    root: impl Into<Root>,
     path: &str,
     old: &str,
     new: &str,
@@ -973,7 +1038,10 @@ pub(super) fn edit_file(
     Ok(HostReply::Done)
 }
 
-pub(super) fn create_directory(root: PathBuf, path: &str) -> Result<HostReply, HostFailure> {
+pub(super) fn create_directory(
+    root: impl Into<Root>,
+    path: &str,
+) -> Result<HostReply, HostFailure> {
     let relative = writable_path(path)?;
     let _writing = write_lock();
     // `writable_path` accepts only plain names, so a last component exists.
@@ -1023,7 +1091,7 @@ struct Planned<'a> {
 /// `interrupt` stops the patch, with nothing written, until the first file is
 /// put in place; from then on it finishes and reports what it did.
 pub(super) fn patch_files(
-    root: PathBuf,
+    root: impl Into<Root>,
     files: &[FilePatch],
     check_only: bool,
     interrupt: &std::sync::atomic::AtomicBool,
@@ -1458,7 +1526,7 @@ mod tests {
         let mut seen = Vec::new();
         let flow = walk
             .walk(
-                &open_workspace(dir.path().into()).unwrap(),
+                &open_workspace(dir.path().to_path_buf()).unwrap(),
                 "",
                 0,
                 &mut |_, entry| {
@@ -1477,7 +1545,7 @@ mod tests {
             ..Walk::default()
         };
         let refused = small.walk(
-            &open_workspace(dir.path().into()).unwrap(),
+            &open_workspace(dir.path().to_path_buf()).unwrap(),
             "",
             0,
             &mut |_, _| Ok(std::ops::ControlFlow::Continue(())),

@@ -792,15 +792,24 @@ impl Gateway {
                 changed.push(thread.id);
             }
         }
+        // Its folder grants go with it, so an agent later created with the
+        // same id starts without them (FILE-011).
+        let grants = &mut store.state.settings.folder_grants;
+        let before = grants.len();
+        grants.retain(|grant| {
+            !matches!(&grant.holder, a206_core::folders::FolderHolder::Agent { id: holder } if *holder == id)
+        });
+        let mut events: Vec<EventKind> = changed
+            .into_iter()
+            .map(|id| EventKind::ThreadChanged { id })
+            .collect();
+        if grants.len() != before {
+            events.push(EventKind::SettingsChanged);
+        }
         // Persisted before the file goes: a failure in between leaves the
-        // agent in place with its conversations already stopped, never the
-        // reverse.
-        store.persist_all(
-            changed
-                .into_iter()
-                .map(|id| EventKind::ThreadChanged { id })
-                .collect(),
-        )?;
+        // agent in place with its conversations already stopped and its
+        // grants gone, never the reverse.
+        store.persist_all(events)?;
         crate::agents::delete(&agents, &id, &expected_digest)?;
         Ok(())
     }

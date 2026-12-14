@@ -77,12 +77,11 @@ impl Protected {
         )
     }
     pub(crate) fn with(hidden: Vec<PathBuf>, home: Option<&Path>, state_root: &Path) -> Self {
-        let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
         let state = resolve(state_root);
         Self {
             hidden: hidden
                 .iter()
-                .map(|p| resolve(p))
+                .map(|path| resolve(path))
                 .chain([state.clone()])
                 .collect(),
             broad: home.into_iter().map(resolve).chain([state]).collect(),
@@ -98,26 +97,47 @@ impl Protected {
             return Err(FolderError::NotDirectory { path: resolved });
         }
         let proc = Path::new("/proc");
-        if resolved.starts_with(proc)
-            || proc.starts_with(&resolved)
-            || self
-                .hidden
-                .iter()
-                .any(|hidden| resolved.starts_with(hidden))
-        {
+        let protected = || self.hidden.iter().map(PathBuf::as_path).chain([proc]);
+        if protected().any(|inner| resolved.starts_with(inner)) {
             return Err(FolderError::Protected { path: resolved });
         }
         if self.broad.iter().any(|inner| inner.starts_with(&resolved)) {
             return Err(FolderError::TooBroad { path: resolved });
         }
+        // A folder holding a credential folder, like `~/.config` holding
+        // `~/.config/gcloud`, would open it too.
+        if protected().any(|inner| inner.starts_with(&resolved)) {
+            return Err(FolderError::Protected { path: resolved });
+        }
         Ok(resolved)
     }
 }
 
+/// `path` with its longest existing ancestor resolved, so a protected path
+/// that does not exist yet still compares with canonical folders.
+fn resolve(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(found) = std::fs::canonicalize(at) {
+            return rest.iter().rev().fold(found, |path, part| path.join(part));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                at = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
+}
+
+/// The user's home folder, canonical, so `~/` names the same folder a grant
+/// was checked against even when `HOME` goes through a symbolic link.
 pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+        .map(|home| resolve(Path::new(&home)))
 }
 
 /// An absolute path, or one starting with `~`, as a lexically clean absolute
@@ -143,23 +163,6 @@ pub(crate) fn absolute(path: &str, home: Option<&Path>) -> Option<Result<PathBuf
     Some(Ok(clean))
 }
 
-/// The granted folder holding `path` (absolute, clean) that allows `write`
-/// when needed, nearest first, with `path` relative to it.
-pub(crate) fn within(
-    folders: &[FolderAccess],
-    path: &Path,
-    write: bool,
-) -> Option<(PathBuf, String)> {
-    folders
-        .iter()
-        .filter(|folder| folder.write || !write)
-        .filter_map(|folder| {
-            let rest = path.strip_prefix(&folder.path).ok()?;
-            Some((folder.path.clone(), rest.to_str()?.to_owned()))
-        })
-        .max_by_key(|(root, _)| root.components().count())
-}
-
 /// The folders conversation `thread` may use now; none once it is gone.
 pub(crate) fn current(state: &Snapshot, thread: Id, now: u64) -> Vec<FolderAccess> {
     let Some(found) = state.thread(thread) else {
@@ -170,6 +173,7 @@ pub(crate) fn current(state: &Snapshot, thread: Id, now: u64) -> Vec<FolderAcces
         thread,
         found.parent,
         found.agent.as_ref().map(|agent| agent.id.as_str()),
+        found.chat.is_some(),
         now,
     )
 }
@@ -264,12 +268,18 @@ mod tests {
         let state = home.join(".agent206");
         let ssh = home.join(".ssh");
         let docs = home.join("docs");
-        for dir in [&state, &ssh, &docs] {
+        let config = home.join(".config");
+        for dir in [&state, &ssh, &docs, &config] {
             std::fs::create_dir_all(dir).unwrap();
         }
         let file = docs.join("note.txt");
         std::fs::write(&file, "x").unwrap();
-        let protected = Protected::with(vec![ssh.clone()], Some(&home), &state);
+        // `.config/gcloud` does not exist yet: its parent still holds it.
+        let protected = Protected::with(
+            vec![ssh.clone(), config.join("gcloud")],
+            Some(&home),
+            &state,
+        );
         assert_eq!(protected.folder(&docs).unwrap(), docs);
         for (path, expected) in [
             (&home, "TooBroad"),
@@ -277,6 +287,7 @@ mod tests {
             (&state, "Protected"),
             (&state.join("."), "Protected"),
             (&ssh, "Protected"),
+            (&config, "Protected"),
             (&file, "NotDirectory"),
             (&docs.join("missing"), "Missing"),
         ] {
@@ -298,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn absolute_paths_resolve_to_the_nearest_granted_folder() {
+    fn absolute_paths_expand_home_and_refuse_parents() {
         let home = Path::new("/home/u");
         assert!(absolute("notes.txt", Some(home)).is_none());
         assert_eq!(
@@ -309,30 +320,5 @@ mod tests {
             absolute("/home/u/a/../.ssh", Some(home)),
             Some(Err(FolderError::Parent))
         ));
-        let folders = [
-            FolderAccess {
-                path: "/home/u/a".into(),
-                write: true,
-            },
-            FolderAccess {
-                path: "/home/u/a/b".into(),
-                write: false,
-            },
-        ];
-        let path = Path::new("/home/u/a/b/c.txt");
-        assert_eq!(
-            within(&folders, path, false).unwrap(),
-            ("/home/u/a/b".into(), "c.txt".into())
-        );
-        assert_eq!(
-            within(&folders, path, true).unwrap(),
-            ("/home/u/a".into(), "b/c.txt".into()),
-            "a write goes through the folder that allows it"
-        );
-        assert!(within(&folders, Path::new("/home/u/ab"), false).is_none());
-        assert_eq!(
-            within(&folders, Path::new("/home/u/a"), false).unwrap(),
-            ("/home/u/a".into(), String::new())
-        );
     }
 }

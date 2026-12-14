@@ -92,6 +92,9 @@ const TESTS: &[(&str, Test)] = &[
     ("an_agent_asks_for_a_folder_and_the_user_grants_it", || {
         Box::pin(an_agent_asks_for_a_folder_and_the_user_grants_it())
     }),
+    ("a_deleted_agents_folder_grants_go_with_it", || {
+        Box::pin(a_deleted_agents_folder_grants_go_with_it())
+    }),
 ];
 
 fn main() -> std::process::ExitCode {
@@ -1990,4 +1993,70 @@ async fn an_agent_asks_for_a_folder_and_the_user_grants_it() {
         grants[0].holder,
         folders::FolderHolder::Conversation { id: rig.thread }
     );
+}
+
+/// Deleting an agent removes the folders it holds, so an agent created
+/// later with the same id starts without them (FILE-004).
+async fn a_deleted_agents_folder_grants_go_with_it() {
+    let rig = rig().await;
+    let agent = format!("a{}", &nonce()[..12]);
+    let saved = rig
+        .run(Command::SaveAgent {
+            draft: AgentDraft {
+                id: agent.clone(),
+                name: nonce(),
+                role: nonce(),
+                personality: None,
+                function: Function::Research,
+                instructions: String::new(),
+                model: None,
+                helper_models: vec![],
+                capabilities: None,
+                everywhere: Default::default(),
+                tool_permissions: Default::default(),
+                routes: vec![],
+                reviewers: vec![],
+                skills: vec![],
+                max_active: 1,
+                accepts_from: vec![],
+                avatar: None,
+                disabled: false,
+            },
+            expected_digest: None,
+        })
+        .await;
+    assert_eq!(saved, Reply::Ok);
+    let (folder, _, _) = granted_folder();
+    for holder in [
+        folders::FolderHolder::Agent { id: agent.clone() },
+        folders::FolderHolder::Conversations,
+    ] {
+        rig.ok(Command::GrantFolder {
+            grant: folders::FolderGrantDraft {
+                path: folder.path().to_owned(),
+                write: false,
+                holder,
+                seconds: None,
+            },
+        })
+        .await;
+    }
+    let Reply::Agent(found) = rig.run(Command::Agent { id: agent.clone() }).await else {
+        panic!("no agent {agent}");
+    };
+    rig.ok(Command::DeleteAgent {
+        id: agent,
+        expected_digest: found.digest,
+    })
+    .await;
+    let holders: Vec<_> = rig
+        .gateway
+        .snapshot()
+        .unwrap()
+        .settings
+        .folder_grants
+        .into_iter()
+        .map(|grant| grant.holder)
+        .collect();
+    assert_eq!(holders, [folders::FolderHolder::Conversations]);
 }

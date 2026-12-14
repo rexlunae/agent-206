@@ -78,20 +78,32 @@ pub(super) fn route(
         }
         Some(())
     };
-    if let Some(project) = project
-        && rewrite(&mut paths, project).is_some()
-    {
-        return Ok(Routed {
-            folder: None,
-            shown: Some(project.to_owned()),
-        });
+    if let Some(project) = project {
+        // Project files are reached only as project files, under the
+        // project's own grant, even through a folder that holds the project.
+        let inside = absolute.iter().filter(|p| p.starts_with(project)).count();
+        if inside == absolute.len() && rewrite(&mut paths, project).is_some() {
+            return Ok(Routed {
+                folder: None,
+                shown: Some(project.to_owned()),
+            });
+        }
+        if inside > 0 {
+            return Err(failure(
+                HostErrorCode::Invalid,
+                "one call may not name both project files and files outside the project",
+            ));
+        }
     }
     let folders = held();
-    let root = absolute
-        .first()
-        .and_then(|first| crate::folders::within(&folders, first, write))
-        .map(|(root, _)| root)
-        .filter(|root| absolute.iter().all(|path| path.starts_with(root)));
+    // The nearest folder that holds every path with the access needed, so
+    // the order of a patch's files never changes where it goes.
+    let root = folders
+        .iter()
+        .filter(|folder| folder.write || !write)
+        .filter(|folder| absolute.iter().all(|path| path.starts_with(&folder.path)))
+        .max_by_key(|folder| folder.path.components().count())
+        .map(|folder| folder.path.clone());
     let Some(root) = root.filter(|root| rewrite(&mut paths, root).is_some()) else {
         let access = if write { "write" } else { "read" };
         return Err(failure(
@@ -205,6 +217,27 @@ mod tests {
             Some("/a".into())
         );
         assert_eq!(request, patch(&["x", "y/z"]));
+        // Nested grants: `/a` writes, `/a/r` only reads. The patch goes to
+        // `/a` whichever file comes first.
+        let nested = || vec![folder("/a", true), folder("/a/r", false)];
+        for order in [["/a/r/x", "/a/y"], ["/a/y", "/a/r/x"]] {
+            let mut request = patch(&order);
+            assert_eq!(
+                route(&mut request, true, None, None, nested)
+                    .unwrap()
+                    .folder,
+                Some("/a".into()),
+                "{order:?}"
+            );
+        }
+        // A folder holding the project never reaches project files: they
+        // go to the project, and a call naming both is refused.
+        let project = Path::new("/a/p");
+        let mut request = patch(&["/a/p/src/x"]);
+        let routed = route(&mut request, true, Some(project), None, held).unwrap();
+        assert_eq!((routed.folder, request), (None, patch(&["src/x"])));
+        let mut request = patch(&["/a/x", "/a/p/src/x"]);
+        assert!(route(&mut request, true, Some(project), None, held).is_err());
         for mixed in [&["/a/x", "/b/y"][..], &["/a/x", "y"][..]] {
             let mut request = patch(mixed);
             assert!(

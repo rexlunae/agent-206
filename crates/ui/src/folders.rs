@@ -138,19 +138,12 @@ fn lifetime_label(grant: &FolderGrant, now: u64) -> String {
     }
 }
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 /// The folders agents may use outside a project, each revocable.
 #[component]
 pub(crate) fn FolderGrants(removing: crate::Saving, onadd: EventHandler<()>) -> Element {
     let state = use_context::<State>();
     let grants = crate::use_snapshot(|snapshot| {
-        let at = now();
+        let at = crate::catalogs::now();
         snapshot
             .settings
             .folder_grants
@@ -174,7 +167,7 @@ pub(crate) fn FolderGrants(removing: crate::Saving, onadd: EventHandler<()>) -> 
                 for (grant, holder) in grants.read().iter().cloned() {
                     ListItem { key: "{grant.id}", headline: rsx! { code { "{grant.path.display()}" } },
                         supporting: rsx! {
-                            {format!("{holder}: {}, {}", if grant.write { "read and write" } else { "read only" }, lifetime_label(&grant, now()))}
+                            {format!("{holder}: {}, {}", if grant.write { "read and write" } else { "read only" }, lifetime_label(&grant, crate::catalogs::now()))}
                             if let Some(reason) = &grant.reason { br {} "Asked: {reason}" }
                         },
                         trailing: rsx! { Button { size: ButtonSize::Sm, variant: ButtonVariant::Ghost,
@@ -198,17 +191,24 @@ pub(crate) fn AddFolder(onclose: EventHandler<()>) -> Element {
     let mut duration = use_signal(String::new);
     let mut write = use_signal(|| false);
     let write_state = use_memo(move || CheckState::from(write()));
-    let agents = crate::use_snapshot(|snapshot| {
-        let mut agents: Vec<String> = snapshot
-            .threads
-            .iter()
-            .filter_map(|thread| thread.agent.as_ref().map(|agent| agent.id.clone()))
-            .chain(snapshot.staffing.iter().map(|s| s.agent.clone()))
-            .collect();
-        agents.sort();
-        agents.dedup();
-        agents
+    // Every agent the gateway knows, by name, so a grant can go to one
+    // that has not talked or been staffed yet.
+    let listed = crate::agents::use_agents();
+    let agents = use_memo(move || {
+        listed
+            .value
+            .read()
+            .as_ref()
+            .map(|listed| {
+                listed
+                    .agents
+                    .iter()
+                    .map(|agent| (agent.id.clone(), agent.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     });
+    let unlisted = listed.failure.read().as_ref().map(ToString::to_string);
     rsx! { FormDialog { title: "Grant a folder", submit: "Grant", onclose,
         description: "Agents reach the folder with absolute paths. It cannot be your home folder itself, Agent 206's own data or a credentials folder such as ~/.ssh.",
         ready: !path.read().trim().is_empty(),
@@ -231,8 +231,11 @@ pub(crate) fn AddFolder(onclose: EventHandler<()>) -> Element {
         Field { label: rsx! { "Who may use it" },
             NativeSelect { value: holder(), onchange: move |v| holder.set(v),
                 option { value: "", "My conversations without an agent" }
-                for agent in agents.read().iter() { option { value: "{agent}", "Agent {agent}" } }
+                for (id, name) in agents.read().iter() { option { key: "{id}", value: "{id}", "Agent {name}" } }
             } }
+        if let Some(failure) = unlisted {
+            Text { tone: TextTone::Danger, "Agents could not be listed: {failure}" }
+        }
         Field { label: rsx! { "For how long" },
             NativeSelect { value: duration(), onchange: move |v| duration.set(v),
                 option { value: "", "Until I revoke it" }

@@ -173,14 +173,17 @@ pub struct FolderGrantDraft {
 /// agent that carries it: the current grants it holds, the widest of each
 /// path. A helper (`parent` set) holds only grants given to it by name: it
 /// inherits nothing from the conversation or agent that started it (D-12).
+/// Nor does a messenger chat (`chat`), whose messages come from other
+/// people: an agent's or the user's standing grants never reach it.
 pub fn accessible(
     grants: &[FolderGrant],
     thread: Id,
     parent: Option<Id>,
     agent: Option<&str>,
+    chat: bool,
     now: u64,
 ) -> Vec<FolderAccess> {
-    let helper = parent.is_some();
+    let helper = parent.is_some() || chat;
     let mut access: std::collections::BTreeMap<&std::path::Path, bool> = Default::default();
     for grant in grants.iter().filter(|grant| grant.current(now)) {
         let holds = match &grant.holder {
@@ -243,25 +246,27 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            paths(accessible(&grants, mine, None, None, 5)),
+            paths(accessible(&grants, mine, None, None, false, 5)),
             [("/a".to_owned(), true), ("/c".to_owned(), false)],
             "the widest current grant of a path wins"
         );
         assert_eq!(
-            paths(accessible(&grants, mine, None, None, 10)),
+            paths(accessible(&grants, mine, None, None, false, 10)),
             [("/a".to_owned(), false), ("/c".to_owned(), false)],
             "an expired grant no longer applies"
         );
         assert_eq!(
-            paths(accessible(&grants, other, None, Some("coder"), 0)),
+            paths(accessible(&grants, other, None, Some("coder"), false, 0)),
             [("/b".to_owned(), true)]
         );
         assert_eq!(
-            paths(accessible(&grants, mine, Some(other), None, 5)),
+            paths(accessible(&grants, mine, Some(other), None, false, 5)),
             [("/a".to_owned(), true)],
             "a helper holds only what was granted to it by name"
         );
-        assert!(accessible(&grants, other, Some(mine), Some("coder"), 0).is_empty());
+        assert!(accessible(&grants, other, Some(mine), Some("coder"), false, 0).is_empty());
+        // A messenger chat holds only its own conversation's grants.
+        assert!(accessible(&grants, other, None, Some("coder"), true, 0).is_empty());
     }
 
     #[test]

@@ -687,6 +687,7 @@ impl ExtensionHost {
         let host = HostCalls {
             extension: manifest.id.clone(),
             effective,
+            declared: declared.clone(),
             current: scope.current,
             workspace: scope.workspace,
             folders: scope.folders,
@@ -862,6 +863,9 @@ struct HostCalls {
     project_skills: Option<crate::skill_tool::ProjectSkills>,
     extension: String,
     effective: BTreeSet<Capability>,
+    /// What the invoked tool declares: a call in a granted folder may use
+    /// no more, whatever the folder allows.
+    declared: BTreeSet<Capability>,
     /// The caller's current ceiling, read again for every call.
     current: Option<CurrentCeiling>,
     workspace: Option<PathBuf>,
@@ -1062,12 +1066,15 @@ impl HostCalls {
                 None => Some("this extension is not enabled".to_owned()),
                 // In a granted folder, routing already found the grant
                 // under the store lock; the user's grant to the extension
-                // still applies.
+                // and the invoked tool's own declaration still apply.
                 Some(plugin) => required
                     .iter()
                     .find(|c| {
-                        !(plugin.granted.contains(c)
-                            && (self.folder.is_some() || self.effective.contains(c)))
+                        let allowed = match self.folder {
+                            Some(_) => self.declared.contains(c),
+                            None => self.effective.contains(c),
+                        };
+                        !(plugin.granted.contains(c) && allowed)
                     })
                     .map(|missing| format!("this call is not granted \"{}\"", missing.label())),
             }
@@ -1107,11 +1114,11 @@ impl HostCalls {
                 self.skill_reply(crate::skill_tool::INFO, args).await
             }
             HostRequest::ReadFile { path } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::read_file(root, &path)).await
             }
             HostRequest::ListDirectory { path } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::list_directory(root, &path)).await
             }
             HostRequest::Search {
@@ -1119,7 +1126,7 @@ impl HostCalls {
                 query,
                 max_matches,
             } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::search(root, &path, &query, max_matches)).await
             }
             HostRequest::SearchPattern {
@@ -1131,7 +1138,7 @@ impl HostCalls {
                 max_matches,
                 include_ignored,
             } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || {
                     let options = workspace::Pattern {
                         regex,
@@ -1149,7 +1156,7 @@ impl HostCalls {
                 max_results,
                 include_ignored,
             } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::find(root, &path, &glob, include_ignored, max_results))
                     .await
             }
@@ -1158,15 +1165,15 @@ impl HostCalls {
                 contents,
                 overwrite,
             } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::write_file(root, &path, &contents, overwrite)).await
             }
             HostRequest::EditFile { path, old, new } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::edit_file(root, &path, &old, &new)).await
             }
             HostRequest::PatchFiles { files, check_only } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 // As for a commit: a patch that has started putting files in
                 // place finishes and is reported, so it must start early
                 // enough to reach the guest before the invocation ends.
@@ -1178,7 +1185,7 @@ impl HostCalls {
                 .await
             }
             HostRequest::CreateDirectory { path } => {
-                let root = self.workspace()?;
+                let root = self.root()?;
                 blocking(move || workspace::create_directory(root, &path)).await
             }
             HostRequest::GitStatus => {
@@ -1334,6 +1341,14 @@ impl HostCalls {
                 }
                 Ok(HostReply::Done)
             }
+        }
+    }
+    /// Where a file call opens its files: a granted folder, opened without
+    /// following symbolic links (FILE-041), or the project.
+    fn root(&self) -> Result<workspace::Root, HostFailure> {
+        match &self.folder {
+            Some(folder) => Ok(workspace::Root::folder(folder.clone())),
+            None => self.workspace().map(workspace::Root::from),
         }
     }
     fn workspace(&self) -> Result<PathBuf, HostFailure> {

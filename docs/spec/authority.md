@@ -219,12 +219,17 @@ also be changed, who holds it and until when.
   revoke commands; saving settings MUST NOT change them.
 - **FILE-002** A grant MUST NOT cover the gateway's own data, the user's
   credential folders (such as `~/.ssh`) or `/proc`, and MUST NOT contain the
-  home folder or the gateway's data. The same check applies before an agent's
+  home folder, the gateway's data or a credential folder (so `~/.config`,
+  which holds `~/.config/gcloud`, is refused). `~/` names the canonical home
+  folder. The same check applies before an agent's
   request is shown.
 - **FILE-003** A helper MUST hold only grants made to it by name; it inherits
-  no grant from the conversation or agent that started it (D-12).
+  no grant from the conversation or agent that started it (D-12). A messenger
+  chat likewise holds only grants made to its own conversation: an agent's or
+  the user's standing grants never reach a conversation other people drive.
 - **FILE-004** A grant past its end, or held by a conversation that no longer
-  exists, MUST NOT apply.
+  exists, MUST NOT apply. Deleting an agent MUST remove the grants it holds,
+  so an agent later created with the same ID starts without them.
 - **FILE-010** Agents MUST be able to ask with `request_folder_access`: a path
   (absolute or starting with `~/`; a file's path asks for its folder), whether
   it must write, and a reason. The tool uses no capability, only waits for the
@@ -247,11 +252,17 @@ also be changed, who holds it and until when.
 - **FILE-040** File tools MUST reach a granted folder by an absolute path below
   it, and the project by a relative path or an absolute one below its root.
   The project's capabilities MUST NOT open a granted folder, and a grant MUST
-  NOT open the project; all paths of one call MUST be in one of them. The user's
-  grant to the extension still applies. A grant counts as the workspace
-  capability it allows only for tools that declare nothing else.
+  NOT open the project; all paths of one call MUST be in one of them. A path
+  below the project's root MUST reach only the project, even when a granted
+  folder contains it. A call goes to the nearest folder holding all its paths
+  with the access it needs, whatever their order. The user's grant to the
+  extension and the invoked tool's own declaration still apply. A grant counts
+  as the workspace capability it allows only for tools that declare nothing
+  else.
 - **FILE-041** A granted folder MUST be confined like a project: `..` and
-  symbolic links that leave it are refused.
+  symbolic links that leave it are refused. The folder itself MUST be opened
+  without following symbolic links, so a folder replaced by a link after the
+  grant is refused.
 - **FILE-042** Each model request MUST name the folders the conversation holds
   and their access, so the model knows its file tools reach them.
 

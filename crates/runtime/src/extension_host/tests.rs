@@ -53,6 +53,7 @@ fn calls_for(
         folder: None,
         extension: id.into(),
         effective: effective.iter().copied().collect(),
+        declared: effective.iter().copied().collect(),
         current: None,
         workspace,
         store: Arc::clone(store),
@@ -188,6 +189,70 @@ async fn workspace_calls_stay_inside_the_root() {
         ),
         Some(HostErrorCode::Invalid)
     );
+}
+
+/// A call in a granted folder uses no more than the invoked tool declares,
+/// and the folder is opened without following links (FILE-040, FILE-041).
+#[tokio::test]
+async fn granted_folders_keep_to_the_tool_and_to_the_folder_granted() {
+    let (dir, store) = store();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let granted = base.join("granted");
+    let elsewhere = base.join("elsewhere");
+    for folder in [&granted, &elsewhere] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(granted.join("a.txt"), "inside").unwrap();
+    std::fs::write(elsewhere.join("a.txt"), "secret").unwrap();
+    let thread = a206_core::Thread::new("t".into(), a206_core::Mode::Chat);
+    let id = thread.id;
+    {
+        let mut held = store.lock().unwrap();
+        held.state.threads.push(thread);
+        held.state
+            .settings
+            .folder_grants
+            .push(crate::folders::for_conversation(
+                id,
+                granted.clone(),
+                true,
+                None,
+                None,
+                0,
+            ));
+    }
+    let mut calls = workspace_calls(
+        &store,
+        None,
+        &[Capability::ReadWorkspace, Capability::WriteWorkspace],
+    );
+    calls.declared = [Capability::ReadWorkspace].into();
+    calls.folders = Some(id);
+    let file = |folder: &std::path::Path, name: &str| folder.join(name).display().to_string();
+    assert_eq!(
+        calls.handle(read(&file(&granted, "a.txt"))).await,
+        HostReply::File(b"inside".to_vec().into())
+    );
+    assert_eq!(
+        code(
+            calls
+                .handle(write(&file(&granted, "b.txt"), "x", false))
+                .await
+        ),
+        Some(HostErrorCode::Denied),
+        "the tool declares only reading, though the folder allows writing"
+    );
+    assert!(!granted.join("b.txt").exists());
+    #[cfg(unix)]
+    {
+        std::fs::rename(&granted, base.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &granted).unwrap();
+        assert_eq!(
+            code(calls.handle(read(&file(&granted, "a.txt"))).await),
+            Some(HostErrorCode::Denied),
+            "a folder replaced by a link is refused"
+        );
+    }
 }
 
 fn write(path: &str, contents: &str, overwrite: bool) -> HostRequest {
