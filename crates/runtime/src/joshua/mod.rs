@@ -76,9 +76,16 @@ pub enum JoshuaError {
     #[error("the GPU probe did not finish in time")]
     ProbeTimeout,
     #[error(
-        "the new joshua build ({build}) does not run; for CUDA, check that the CUDA runtime libraries are on the host's loader path"
+        "the new joshua build ({build}) does not run (exit status {}): {detail}",
+        .status.map_or_else(|| "none".to_owned(), |code| code.to_string())
     )]
-    InstalledUnusable { build: String },
+    InstalledUnusable {
+        build: String,
+        status: Option<i32>,
+        /// The end of what the failed `joshua --version` printed, such as
+        /// the loader naming a missing CUDA library.
+        detail: String,
+    },
     #[error("Joshua API error")]
     Api(#[from] client::JoshuaApiError),
     #[error("install or update command failed with exit status {status}")]
@@ -364,6 +371,38 @@ fn remote_env(build: Option<&[JoshuaBackend]>) -> String {
         ));
     }
     env
+}
+
+/// Whether two hosts are the same installation account: what one installed,
+/// the other runs. A different forwarded port is the same account.
+pub fn same_account(a: &JoshuaHost, b: &JoshuaHost) -> bool {
+    match (a, b) {
+        (JoshuaHost::Local, JoshuaHost::Local) => true,
+        (JoshuaHost::Ssh { endpoint: x, .. }, JoshuaHost::Ssh { endpoint: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
+/// The build an instance launches: the one it installed, else an existing
+/// build matching what it would install (`preferred`), else none, which
+/// means any `joshua` on the account as before builds had their own roots.
+/// Over SSH a preferred build is only put first on `PATH`, so a missing one
+/// falls through to the account's `joshua`.
+pub fn launch_build(
+    host: &JoshuaHost,
+    installed: Option<&[JoshuaBackend]>,
+    preferred: Option<Vec<JoshuaBackend>>,
+) -> Option<Vec<JoshuaBackend>> {
+    if let Some(installed) = installed {
+        return Some(installed.to_vec());
+    }
+    let preferred = preferred?;
+    match host {
+        JoshuaHost::Ssh { .. } => Some(preferred),
+        JoshuaHost::Local => resolve_local_joshua_binary(Some(&preferred))
+            .is_file()
+            .then_some(preferred),
+    }
 }
 
 /// Give a local command running `build` the CUDA loader path it may need.
@@ -1236,13 +1275,67 @@ where
             status: status.code().unwrap_or(-1),
         });
     }
-    let detection = detect_binary(host, Some(backends)).await?;
-    if detection.installed_version.is_none() {
+    verify_build(host, backends).await
+}
+
+/// The most of a failed version check's output kept for the error.
+const MAX_DIAGNOSTIC: usize = 600;
+
+/// Run the freshly installed build's `--version` the way it will be launched,
+/// failing with the exit status and the tail of its output when it does not
+/// run (a missing shared library, say), unlike the tolerant [`detect_binary`].
+async fn verify_build(host: &JoshuaHost, backends: &[JoshuaBackend]) -> Result<BinaryDetection> {
+    let mut command = match host {
+        JoshuaHost::Local => {
+            let mut c = Command::new(resolve_local_joshua_binary(Some(backends)));
+            c.arg("--version");
+            local_env(&mut c, Some(backends));
+            c
+        }
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let remote_cmd = format!(
+                "sh -c '{}command -v joshua && joshua --version 2>&1'",
+                remote_env(Some(backends))
+            );
+            build_ssh_command(endpoint, None, &remote_cmd)?
+        }
+    };
+    let out = command
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(JoshuaError::CommandIo)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        let mut text = stdout.into_owned();
+        text.push_str(&String::from_utf8_lossy(&out.stderr));
+        let text = text.trim();
+        let start = text
+            .char_indices()
+            .map(|(at, _)| at)
+            .find(|at| text.len() - at <= MAX_DIAGNOSTIC)
+            .unwrap_or(text.len());
         return Err(JoshuaError::InstalledUnusable {
             build: build_key(backends),
+            status: out.status.code(),
+            detail: text[start..].to_owned(),
         });
     }
-    Ok(detection)
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    Ok(match host {
+        JoshuaHost::Local => BinaryDetection {
+            installed_version: lines.next().map(ToOwned::to_owned),
+            binary_path: Some(
+                resolve_local_joshua_binary(Some(backends))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        },
+        JoshuaHost::Ssh { .. } => BinaryDetection {
+            binary_path: lines.next().map(ToOwned::to_owned),
+            installed_version: lines.next().map(ToOwned::to_owned),
+        },
+    })
 }
 
 /// Build a symlink-safe remote SSH upload command using `mktemp` (`O_CREAT|O_EXCL`)
@@ -1429,6 +1522,36 @@ mod tests {
         // An instance installed before per-build roots keeps the old lookup.
         let legacy = build_remote_serve_command("$HOME/models", &["serve".into()], true, None);
         assert!(!legacy.contains("joshua-builds"));
+    }
+
+    #[test]
+    fn an_instance_launches_its_install_or_a_matching_build() {
+        let ssh = |endpoint: &str, remote_port| JoshuaHost::Ssh {
+            endpoint: endpoint.to_owned(),
+            remote_port,
+        };
+        assert!(same_account(&JoshuaHost::Local, &JoshuaHost::Local));
+        assert!(same_account(&ssh("a@h", 1), &ssh("a@h", 2)));
+        assert!(!same_account(&ssh("a@h", 1), &ssh("b@h", 1)));
+        assert!(!same_account(&JoshuaHost::Local, &ssh("a@h", 1)));
+
+        let cuda = vec![JoshuaBackend::Cuda];
+        // The recorded install wins over what would be built now.
+        assert_eq!(
+            launch_build(&JoshuaHost::Local, Some(&[]), Some(cuda.clone())),
+            Some(vec![])
+        );
+        // Over SSH a matching build is tried first on PATH.
+        assert_eq!(
+            launch_build(&ssh("a@h", 1), None, Some(cuda.clone())),
+            Some(cuda)
+        );
+        assert_eq!(launch_build(&ssh("a@h", 1), None, None), None);
+        // Locally only an existing build is used; a missing one falls back.
+        let unbuilt = vec![JoshuaBackend::Sycl, JoshuaBackend::Opencl];
+        if !resolve_local_joshua_binary(Some(&unbuilt)).is_file() {
+            assert_eq!(launch_build(&JoshuaHost::Local, None, Some(unbuilt)), None);
+        }
     }
 
     #[test]

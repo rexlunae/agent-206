@@ -1274,6 +1274,13 @@ impl Gateway {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
             let prev_auto = existing.config.auto_register_provider;
+            if !crate::joshua::same_account(&existing.config.host, &config.host) {
+                // What was installed and probed belongs to the old account.
+                existing.installed_backends = None;
+                existing.installed_version = None;
+                existing.binary_path = None;
+                existing.host_backends = None;
+            }
             existing.config = config.clone();
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
@@ -1434,7 +1441,7 @@ impl Gateway {
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
             (
                 instance.config.clone(),
-                instance.installed_backends.clone(),
+                joshua_launch_build(instance),
                 store.root.clone(),
             )
         };
@@ -1660,7 +1667,7 @@ impl Gateway {
                 .state
                 .joshua_instance(id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
-            (instance.config.clone(), instance.installed_backends.clone())
+            (instance.config.clone(), joshua_launch_build(instance))
         };
         let managed_pid = {
             let mut manager = self.joshua.lock().await;
@@ -1827,7 +1834,16 @@ impl Gateway {
                     .find(|i| i.config.id == id)
             {
                 inst.deploy_running = false;
+                // An install for an account the instance has since left
+                // says nothing about where it runs now.
+                let moved = !crate::joshua::same_account(&inst.config.host, &host);
                 match result {
+                    Ok(_) if moved => {
+                        inst.push_deploy_line(
+                            "Install finished for the instance's previous host; install again for the new one."
+                                .to_owned(),
+                        );
+                    }
                     Ok(detection) => {
                         inst.installed_version = detection.installed_version;
                         inst.binary_path = detection.binary_path;
@@ -4467,6 +4483,21 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
         .root
         .clone()
         .into())
+}
+
+/// The build a Joshua instance launches; see [`crate::joshua::launch_build`].
+fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::JoshuaBackend>> {
+    let preferred = instance.config.build_backends.clone().or_else(|| {
+        instance
+            .host_backends
+            .as_ref()
+            .map(a206_core::JoshuaHostBackends::recommended)
+    });
+    crate::joshua::launch_build(
+        &instance.config.host,
+        instance.installed_backends.as_deref(),
+        preferred,
+    )
 }
 
 #[cfg(test)]
