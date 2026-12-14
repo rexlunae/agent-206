@@ -3,9 +3,9 @@
 
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
-    Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorReport,
-    HubGgufFile, HubModelSummary, Id, JoshuaHost, JoshuaInstanceConfig, JoshuaInstanceState,
-    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+    Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, Download,
+    DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaHost, JoshuaInstanceConfig,
+    JoshuaInstanceState, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
 use fc_dioxus::prelude::*;
 
@@ -1087,8 +1087,9 @@ fn DeployTab(
                         if let Some(ref device) = instance.config.options.device {
                             DescriptionItem { term: rsx! { "Device" }, "{device}" }
                         }
-                        if let Some(n_ctx) = instance.config.options.n_ctx {
-                            DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{n_ctx}" }
+                        match instance.config.options.n_ctx.filter(|v| *v > 0) {
+                            Some(n_ctx) => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{n_ctx}" } },
+                            None => rsx! { DescriptionItem { term: rsx! { "Context window (--n-ctx)" }, "{DEFAULT_JOSHUA_N_CTX} (default)" } },
                         }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
                             DescriptionItem { term: rsx! { "Tool-call parser" }, "{parser}" }
@@ -1323,7 +1324,7 @@ fn InstanceFormDialog(
                         }
                         Field {
                             label: rsx! { "Context window (--n-ctx)" },
-                            hint: rsx! { "Optional override; leave empty for engine default." },
+                            hint: rsx! { "Optional; empty starts models with {DEFAULT_JOSHUA_N_CTX} tokens, because Joshua's own default is too small for Agent 206's prompt and tools." },
                             error: (problem() == Some(FormProblem::ContextLength)).then(|| rsx! { "Enter a positive integer." }),
                             Input {
                                 value: ReadSignal::from(n_ctx),

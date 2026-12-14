@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_JOSHUA_PORT: u16 = 8331;
 /// Default model directory on the target host.
 pub const DEFAULT_JOSHUA_MODELS_DIR: &str = "~/models";
+/// Context window (`--n-ctx`) a managed instance is started with when its
+/// configuration sets none. Joshua's own default (4096 tokens) is smaller than
+/// Agent 206's system prompt and tool list, so every run would fail with
+/// Joshua's "Prompt too long". This is a launch setting, not a model fact:
+/// Joshua still reports each loaded model's real window through its API.
+pub const DEFAULT_JOSHUA_N_CTX: u32 = 16384;
 /// Lowest unprivileged port allowed for Joshua instances.
 pub const MIN_JOSHUA_PORT: u16 = 1025;
 /// Maximum lines retained in an instance's deploy/install output tail.
