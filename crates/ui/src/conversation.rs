@@ -16,6 +16,7 @@ mod inspector;
 mod list;
 pub(crate) mod markdown;
 mod messages;
+pub(crate) mod timing;
 #[cfg(test)]
 mod typing_tests;
 pub(crate) use list::{Area, Start};
@@ -435,7 +436,8 @@ fn RenameTitle(id: Uuid, initial: String) -> Element {
     let popover = use_id();
     rsx! {
         IconButton { icon: IconName::Edit, label: name!("Rename conversation"), size: ButtonSize::Sm, variant: ButtonVariant::Ghost, popovertarget: "{popover}" }
-        Popover { id: popover.clone(), title: rsx! { "Rename conversation" },
+        // Enter in the title saves it (keyboard.js).
+        Popover { id: popover.clone(), title: rsx! { "Rename conversation" }, "data-a206-default-scope": "true",
             Field { label: rsx! { "Conversation title" }, Input { value: ReadSignal::from(title), oninput: move |v| title.set(v) } }
             Button { size: ButtonSize::Sm, variant: ButtonVariant::Primary, popovertarget: "{popover}", popovertargetaction: "hide",
                 onclick: move |_| dispatch(state, Command::RenameThread { id, title: title() }), "Save title" }

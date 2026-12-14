@@ -153,7 +153,8 @@ pub(super) fn VaultPanel(
         setting_up.set(false);
     };
     rsx! {
-        Card { variant: CardVariant::Feature,
+        // Enter in the password field unlocks (keyboard.js).
+        Card { variant: CardVariant::Feature, "data-a206-default-scope": "true",
             CardHeader { CardTitle { "Vault" } StatusBadge { status: status.clone() } }
             CardBody {
                 VaultState { panel, forms }
@@ -161,7 +162,7 @@ pub(super) fn VaultPanel(
                 if !flows_in_dialog {
                     FlowFields { panel, forms }
                 } else if !in_dialog && offered(panel).unlock {
-                    SecretField { label: "Vault password", value: forms.password, autocomplete: "current-password" }
+                    SecretField { label: "Vault password", value: forms.password, autocomplete: "current-password", autofocus: true }
                 }
             }
             CardFooter {
@@ -347,15 +348,18 @@ fn SecretField(
     #[props(default)] hint: Option<&'static str>,
     value: Signal<String>,
     autocomplete: &'static str,
+    /// Take focus when it appears and nothing else has it (keyboard.js).
+    #[props(default)]
+    autofocus: bool,
 ) -> Element {
     let mut value = value;
     let password = autocomplete.ends_with("password");
     rsx! {
         Field { label: rsx! { "{label}" }, hint: hint.map(|hint| rsx! { "{hint}" }),
             if password {
-                Input { r#type: InputType::Password, value: ReadSignal::from(value), oninput: move |v| value.set(v), autocomplete }
+                Input { r#type: InputType::Password, value: ReadSignal::from(value), oninput: move |v| value.set(v), autocomplete, "autofocus": autofocus.then_some("true") }
             } else {
-                Input { value: ReadSignal::from(value), oninput: move |v| value.set(v), autocomplete, inputmode: "numeric" }
+                Input { value: ReadSignal::from(value), oninput: move |v| value.set(v), autocomplete, inputmode: "numeric", "autofocus": autofocus.then_some("true") }
             }
         }
     }
@@ -524,7 +528,7 @@ fn CardActions(panel: Panel, forms: Forms, onsetup: EventHandler<()>) -> Element
             Button { variant: ButtonVariant::Primary, availability: availability.clone(), aria_haspopup: "dialog", onclick: move |_| onsetup.call(()), "Create vault…" }
         }
         if offer.unlock {
-            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy,
+            Button { variant: ButtonVariant::Primary, availability: availability.clone(), busy, "data-a206-default-action": "true",
                 onclick: move |_| panel.unlock(WireSecret::new(take(password)), None, false), "Unlock vault" }
         }
         if offer.enroll {

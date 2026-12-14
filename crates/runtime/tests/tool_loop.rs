@@ -1177,7 +1177,8 @@ async fn a_parent_losing_a_grant_stops_its_childs_running_call() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -1245,7 +1246,8 @@ async fn changing_a_grant_lets_tool_hosts_stop_work_it_no_longer_covers() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -1307,7 +1309,8 @@ async fn a_grant_changed_during_a_call_is_rescoped_once_the_call_returns() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: workspace.path().to_string_lossy().into(),
+            root: workspace.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -3530,7 +3533,8 @@ async fn the_user_staffs_agents_on_projects_within_their_ceilings() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -3711,7 +3715,8 @@ async fn an_agents_conversation_takes_its_authority_from_staffing() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -4279,7 +4284,8 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     let Reply::Project(project) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: root.path().to_string_lossy().into_owned(),
+            root: root.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
@@ -4374,4 +4380,63 @@ async fn an_agents_listed_skills_are_offered_in_its_prompt() {
     assert!(system.find(&instructions).unwrap() < system.find("## Offered skills").unwrap());
     first.respond(text_response(api, &nonce())).await;
     finished(task).await;
+}
+
+#[tokio::test]
+async fn each_step_of_a_run_records_when_it_started_and_ended() {
+    let api = ProviderApi::Anthropic;
+    let name = nonce();
+    let mut rig = rig(api, vec![tool(&name, ToolPermission::Allow, &[])], None).await;
+    rig.permit(&name, ToolPermission::Allow).await;
+    let before = now_millis();
+    let task = rig.send();
+    let first = rig.next_request().await;
+    // While the request waits, clients can time it (RUN-082).
+    let waiting = rig.thread().model_started.expect("request start recorded");
+    assert!(waiting >= before);
+    let (first_out, last_out) = (count(), count());
+    first
+        .respond(with_usage(
+            calls_response(api, &[Call::new(&name, json!({}))], ""),
+            1,
+            first_out,
+        ))
+        .await;
+    let second = rig.next_request().await;
+    second
+        .respond(with_usage(text_response(api, &nonce()), 1, last_out))
+        .await;
+    let thread = finished(task).await;
+    let after = now_millis();
+    assert_eq!(thread.state, RunState::Complete);
+    assert_eq!(thread.model_started, None);
+    // The user's message carries the whole run (RUN-083).
+    let turn = thread.messages[0].timing.expect("run timing");
+    assert!(before <= turn.started && turn.finished.is_some_and(|end| end <= after));
+    // Each reply carries its response and its reported output (RUN-080).
+    let replies: Vec<_> = thread
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .map(|m| m.timing.expect("reply timing"))
+        .collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(
+        replies.iter().map(|t| t.output_tokens).collect::<Vec<_>>(),
+        vec![Some(first_out), Some(last_out)]
+    );
+    for reply in &replies {
+        let end = reply.finished.expect("response ended");
+        assert!(turn.started <= reply.started && reply.started <= end && end <= after);
+    }
+    // Streamed text marks when output began; a reply of calls alone has none.
+    let text = replies[1];
+    assert!(
+        text.first_output
+            .is_some_and(|at| text.started <= at && Some(at) <= text.finished)
+    );
+    // The tool call, between them (RUN-081).
+    let call = calls_of(&thread)[0].timing.expect("call timing");
+    let ended = call.finished.expect("call ended");
+    assert!(replies[0].finished.unwrap() <= call.started && ended <= replies[1].started);
 }

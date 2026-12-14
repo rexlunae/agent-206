@@ -33,7 +33,8 @@ impl Desk {
             &gateway,
             Command::CreateProject {
                 name: nonce(),
-                root: workspace.to_string_lossy().into_owned(),
+                root: workspace.to_path_buf(),
+                create: false,
             },
         )
         .await

@@ -21,16 +21,16 @@ structure:
 
 | Area | Conforms | Partial | Missing | Conflicts |
 | --- | ---: | ---: | ---: | ---: |
-| Invariants, concepts | 11 | 3 | 0 | 0 |
+| Invariants, concepts | 13 | 3 | 0 | 0 |
 | Agents | 22 | 16 | 2 | 2 |
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
 | Authority | 33 | 9 | 1 | 0 |
-| Gateways, clients | 11 | 8 | 0 | 0 |
+| Gateways, clients | 15 | 8 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 9 | 11 | 10 | 0 |
+| Environments | 13 | 11 | 6 | 0 |
 | The application as agents see it | 8 | 2 | 1 | 0 |
 
 ## Restructuring
@@ -69,6 +69,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | CON-001 | Partial | Projects have a name, root and a manager *conversation*, not a default agent |
 | CON-002 | Partial | Memory and work items are per project; there are no tickets yet |
 | CON-003 | Conforms | Conversations without a project have no workspace |
+| CON-004 | Conforms | New project dialog: rfd folder picker in a desktop window with a local gateway, `ListFolders`/`CreateFolder` browser otherwise; `CreateProject { create }`, CLI `project --create` |
+| CON-005 | Conforms | `gateway/browse.rs` `Fence`: same protected set as program directories (hidden home paths, state root, `/proc`), checked on canonical paths before creating |
 
 ## Agents
 
@@ -228,6 +230,11 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-075, RUN-076 | Conforms | `attach::Rules::check`, `attach::suggest` |
 | RUN-077 | Conforms | `provider::text_content`; folder chips in the composer and on sent messages |
 | RUN-078 | Missing | Waits on the folder grants of D-19; until then attaching grants nothing, and the agent sees only what was read into the message |
+| RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
+| RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
+| RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
+| RUN-083 | Conforms | The run's first message gets `Timing` at `Send` and its end in `finish_turn` |
+| RUN-084 | Conforms | Message times with dates, `AgentStatus` step and run clocks, "Responded in … · N tokens/s" and "Ran for" lines, tool call durations and the composer's latest speed (`ui/src/conversation/timing.rs`). Live times use the client's clock, so a skewed clock skews them; finished times do not |
 
 ## Authority
 
@@ -273,6 +280,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | GW-001 – GW-007 | Conforms | |
 | GW-008 | Partial | Clients poll snapshots every two seconds; Activity is paged, conversation history is not |
 | GW-010 – GW-012 | Conforms | |
+| GW-013 | Conforms | Desktop and web: `crates/ui/src/keyboard.js`, installed once per window, focuses a dialog's first field (or its usable default action) after the dialog opens, and a field marked `autofocus` that appears while nothing has focus (the vault card's password, web sign-in's code). UI test `dialogs_and_groups_take_focus_and_run_their_default_action_on_enter`. The terminal client has no dialogs of its own |
+| GW-014 | Conforms | Same script: Enter in a one-line field presses the dialog's button marked `data-a206-default-action`, else its only primary button, or a page group's (`data-a206-default-scope`, e.g. messenger draft fields, the vault card); fields in a `<form>` use the form's own submission. Sub-forms are marked `data-a206-default-scope` (the New folder row, the budget row, the API key and destination forms, the vault import, a ticket's cancel reason, the rename popover, memory search). Tested for a marked row inside a form dialog, with its button enabled and disabled, a step flow's step buttons beside the field, a disabled action, two primaries, a field handling Enter itself and a multi-line field (`enter_in_a_multiline_field_submits_nothing`) |
+| GW-015 | Conforms | fc-dioxus `Dialog` opens with `showModal`; the native cancel event on Escape calls its `onclose`, the same handler as Cancel |
+| GW-016 | Conforms | The script acts on every dialog by its markup; the tests run in headless Chrome with real components. WebKit (the macOS desktop app) is not run in CI |
 | GW-020 | Partial | The profile (`connection.toml`) holds a default gateway and others by name, each local or SSH with its host key verified into the profile's known_hosts, one local at most; `gateway setup --name`, `list`, `default` and `forget`. The desktop and terminal clients switch between them on the Gateway page ("Gateways in this profile"), reading the chosen gateway afresh from Home; a window talks to one gateway at a time and reads the others for the Inbox and Running pages (GW-022), and the web bridge talks to its default |
 | GW-021 | Partial | Every command already targets the one connected gateway |
 | GW-022 | Partial | The Inbox and Running pages list, below the gateway in use, what waits on the user and what runs on each of the profile's other gateways, in a card per gateway with each entry labeled; opening one switches the window to its gateway (answering stays on the gateway that asked, GW-026). When the profile has several gateways, the gateway in use labels its own entries there too. Other gateways are read by attaching to them every 20 seconds while one of those pages is shown, never starting one. Every view's header names the gateway it shows ("Gateway NAME") when the profile has more than one, so each conversation, agent, ticket board and approval a window shows is labeled with its gateway; a ticket dialog sits over such a view. The sidebar's count is the gateway in use only, and the web client, which has one gateway, labels nothing |
@@ -318,9 +329,10 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 
 ## Environments
 
-Environment records, keys, brokers, sealed gateways and the inactivity lock
-exist; sealing the files the gateway keeps beside its database, step-up inside
-an environment and windows do not. The order to build the rest is step 13 below.
+Environment records, keys, brokers, sealed gateways, the inactivity lock and
+each environment's own window exist; sealing the files the gateway keeps
+beside its database, the main window's environment list and the creation
+wizard do not. The order to build the rest is step 13 below.
 
 | ID | Status | Evidence or gap |
 | --- | --- | --- |
@@ -337,14 +349,20 @@ an environment and windows do not. The order to build the rest is step 13 below.
 | ENV-015 | Partial | An environment holds its own credentials: the main broker, after a step-up there, vouches for one step-up on the environment's broker (`VouchEnvironment`, `VouchedStepUp`, one use, 60 seconds, failures throttled; `a_vouched_step_up_lets_an_environment_hold_its_own_keys`), so `agent206 vault --environment NAME add …` works; copying a credential from the main vault is missing |
 | ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
 | ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
-| ENV-021 | Partial | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); no window sends input yet |
+| ENV-021 | Conforms | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); an environment's window reports only key, pointer, wheel and touch input, at most every 5 seconds (`EnvironmentChrome` in `crates/ui/src/environment.rs`) |
 | ENV-022 | Partial | On lock the sealed gateway records each conversation whose run was in progress (`Thread::stopped_by_lock`, `Gateway::record_lock`), then stops, and the environment's vault locks; the flag survives the restart and clears only when the conversation's next run starts (`a_lock_records_the_runs_it_stops`). Runs stop at once rather than at their next round, since the broker their rounds need is gone; no client offers to resume yet |
-| ENV-023 | Partial | `Environments` reports seconds until each unlocked environment locks (`locks_in`, shown by `environments list`); no window warns yet |
-| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI; no window controls yet |
+| ENV-023 | Conforms | `Environments` reports seconds until each unlocked environment locks (`locks_in`, shown by `environments list`); the window's band warns in the last 30 seconds with a Stay unlocked button that counts as input, and the lock still happens if it is ignored (`the_band_warns_only_near_the_lock`, `the_band_shows_name_lock_and_warning`) |
+| ENV-024 | Partial | Locking the main vault (or the main broker exiting) closes every environment broker's pipe, which locks it, and the sealed gateway shuts down when its broker's socket closes (`service::stop_when_locked`); lock one or all from the CLI, or one from its own window's band; the main window has no controls yet |
 | ENV-025 | Missing | No sleep or screen-lock hook |
 | ENV-026 | Partial | Unlocking an environment requires a step-up, which shares the main vault's throttle; the unlock itself is not counted separately |
-| ENV-030 – ENV-036 | Missing | The desktop app can open extra windows (`desktop_windows.rs`), but none is bound to another profile; Dioxus desktop windows first (D-16) |
-| ENV-040 | Partial | `agent206 environments list/create/change/unlock/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
+| ENV-030 | Conforms | `agent206 environments open NAME` starts a desktop process of its own for that environment (`agent206 environment-window ID`, hidden), whose client attaches only to that environment's gateway and never starts one (`configure_environment`); it writes no log (D-16: Dioxus desktop for now) |
+| ENV-031 | Partial | Every page of an environment's window carries its band (`EnvironmentBand`: lock icon, name, Lock button, in a feedback tone chosen from the environment's colour), drawn by the shell, never by extension or model content; the window cannot start, stop or restart its gateway, which only an unlock starts (`sealed_may`); the window title shows the name but not the icon, the band shows the lock icon rather than the environment's own, and a modal dialog may cover the band |
+| ENV-032 | Partial | `environments create` and `change` take name, icon and colour; names are 1 to 64 characters and unique ignoring case (`EnvironmentDraft::check`, `same_name`); icon and colour names are not yet checked against the icon set and accent set, and an unknown colour paints a neutral band |
+| ENV-033 | Conforms | While its environment is locked, a window renders only the band and an unlock form, before the router, and never reads content (`EnvironmentGate`); once an unlocked window sees its environment lock, or cannot learn from the main broker that it is unlocked (the main vault locked), it starts a fresh window process and exits, so nothing it read stays in memory (`reopen_locked`); its dialogs stay inside the window rather than in native secondary windows (`desktop_windows::secondary`) |
+| ENV-034 | Missing | Windows do not ask to be excluded from capture |
+| ENV-035 | Missing | The main window does not list environments yet |
+| ENV-036 | Missing | No creation wizard yet; `environments create` makes one from the CLI |
+| ENV-040 | Partial | `agent206 environments list/create/change/unlock/open/lock/lock-all/delete` (docs/cli.md); `--environment` on gateway commands waits for sealed gateways |
 | ENV-041 | Conforms | Broker v38 (`ENVIRONMENTS_VERSION`) and v39 (`INACTIVITY_VERSION`); older greetings are refused the requests (`drafts_names_and_versions`, `input_restarts_the_lock_period`) and the CLI names the recovery |
 
 ## The application as agents see it

@@ -233,6 +233,7 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
             compaction: None,
             reasoning: String::new(),
             reasoning_shortened: false,
+            timing: None,
         });
         if protocol == ProviderApi::Anthropic {
             thread.effort = Some(api.effort.clone());
@@ -711,6 +712,7 @@ fn conversation(info: &ModelInfo) -> Thread {
         compaction: None,
         reasoning: String::new(),
         reasoning_shortened: false,
+        timing: None,
     });
     thread
 }

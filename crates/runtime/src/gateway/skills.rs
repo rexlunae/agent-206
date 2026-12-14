@@ -576,7 +576,8 @@ mod tests {
             g,
             Command::CreateProject {
                 name: Id::new_v4().to_string(),
-                root: root.display().to_string(),
+                root: root.to_path_buf(),
+                create: false,
             },
         )
         .await

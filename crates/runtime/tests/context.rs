@@ -1095,7 +1095,8 @@ async fn project_rig(api: ProviderApi) -> (Rig, tempfile::TempDir) {
     let Reply::Project(created) = rig
         .run(Command::CreateProject {
             name: nonce(),
-            root: project.path().to_string_lossy().into_owned(),
+            root: project.path().to_path_buf(),
+            create: false,
         })
         .await
     else {
