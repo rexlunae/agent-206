@@ -42,6 +42,7 @@ pub mod retry;
 pub mod sandbox;
 pub mod schedule;
 pub mod schedule_tool;
+pub mod sealed;
 pub mod search_tool;
 pub mod service;
 pub mod skill_tool;
