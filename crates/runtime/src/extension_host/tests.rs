@@ -139,10 +139,15 @@ async fn workspace_calls_stay_inside_the_root() {
     std::fs::write(root.join("big.bin"), vec![0; MAX_FILE as usize + 1]).unwrap();
     let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::ReadWorkspace]);
     let outside = dir.path().join("outside.txt");
-    for path in ["../outside.txt", outside.to_str().unwrap()] {
+    // A relative escape is invalid; an absolute path outside the project
+    // and every granted folder is refused (FILE-040).
+    for (path, expected) in [
+        ("../outside.txt", HostErrorCode::Invalid),
+        (outside.to_str().unwrap(), HostErrorCode::Denied),
+    ] {
         assert_eq!(
             code(host.handle(read(path)).await),
-            Some(HostErrorCode::Invalid),
+            Some(expected),
             "{path}"
         );
     }
@@ -219,9 +224,14 @@ async fn writes_need_the_write_grant_and_stay_inside_the_root() {
         "sub/../../outside.txt",
         "",
     ] {
+        let expected = if path.starts_with('/') {
+            HostErrorCode::Denied
+        } else {
+            HostErrorCode::Invalid
+        };
         assert_eq!(
             code(host.handle(write(path, &body, true)).await),
-            Some(HostErrorCode::Invalid),
+            Some(expected),
             "{path:?}"
         );
     }
