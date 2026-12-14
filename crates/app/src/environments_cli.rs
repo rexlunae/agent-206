@@ -55,9 +55,11 @@ pub enum EnvironmentsAction {
 }
 
 fn version(client: &Client) -> Result<()> {
-    if client.version() < a206_broker::ENVIRONMENTS_VERSION {
+    // Version 39 is the first that locks idle environments (ENV-021); an
+    // older broker would leave one open past its lock period.
+    if client.version() < a206_broker::INACTIVITY_VERSION {
         bail!(
-            "the running vault broker does not support environments; run `agent206 vault stop`, then retry"
+            "the running vault broker is too old for environments; run `agent206 vault stop`, then retry"
         );
     }
     Ok(())
@@ -161,11 +163,15 @@ pub fn run(root: &Path, action: EnvironmentsAction) -> Result<()> {
                     bail!("unexpected broker reply");
                 };
                 let inner = a206_broker::environment_root(root, found.record.id);
-                // A gateway already serving keeps its own pairing.
+                // The unlock replaced the environment's pairing: a gateway
+                // already serving takes the new one, or it would lose its
+                // broker; otherwise one starts with it.
                 if a206_runtime::service::connect(&inner, false, false)
                     .await
-                    .is_err()
+                    .is_ok()
                 {
+                    a206_runtime::vault::pair_running_gateway(&inner, token.expose()).await?;
+                } else {
                     a206_runtime::service::start_sealed(&inner, token.expose()).await?;
                 }
                 println!(

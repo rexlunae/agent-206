@@ -80,6 +80,8 @@ pub enum WebError {
     Tls(#[source] TlsError),
     #[error("browsers on other devices could not sign in")]
     SignIn(#[source] SignInError),
+    #[error("the web client never opens a sealed environment; use the desktop app")]
+    Environment,
 }
 impl crate::error::Classified for WebError {
     fn kind(&self) -> Option<a206_core::ErrorKind> {
@@ -87,6 +89,7 @@ impl crate::error::Classified for WebError {
         Some(match self {
             Self::Bind { .. } | Self::Serve(_) => ErrorKind::Unavailable,
             Self::NoNames | Self::Name { .. } => ErrorKind::InvalidRequest,
+            Self::Environment => ErrorKind::PermissionDenied,
             Self::Remote(_) | Self::Tls(_) | Self::SignIn(_) => return None,
         })
     }
@@ -165,6 +168,10 @@ pub async fn serve(
     static_dir: PathBuf,
     exposure: Exposure,
 ) -> Result<(), WebError> {
+    // Browsers never see an environment's content (ENV-007).
+    if root.join(a206_broker::ENVIRONMENT_MARKER).exists() {
+        return Err(WebError::Environment);
+    }
     match exposure {
         Exposure::Loopback { port } => serve_loopback(root, remote, static_dir, port).await,
         Exposure::Network(options) => serve_network(root, remote, static_dir, options).await,
@@ -792,6 +799,20 @@ async fn sign_in(State(state): State<Web>, headers: HeaderMap, bytes: Bytes) -> 
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+    /// ENV-007: the web bridge never fronts an environment's gateway.
+    #[tokio::test]
+    async fn the_web_bridge_refuses_an_environment() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(a206_broker::ENVIRONMENT_MARKER), b"").unwrap();
+        let served = serve(
+            root.path().to_owned(),
+            None,
+            root.path().to_owned(),
+            Exposure::Loopback { port: 0 },
+        )
+        .await;
+        assert!(matches!(served, Err(WebError::Environment)));
+    }
     #[tokio::test]
     async fn browser_deep_links_reload_without_masking_api_or_asset_errors() {
         let directory = tempfile::tempdir().unwrap();

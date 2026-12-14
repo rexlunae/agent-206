@@ -11,7 +11,10 @@ impl Gateway {
     /// conversation whose run is in progress as stopped by the lock, before
     /// the gateway stops, so its client can offer to resume it after unlock.
     /// A compaction is not a run and is not marked. Returns how many.
+    /// From here on the gateway answers nothing but its shutdown, so no
+    /// client reads the environment's content after it locked.
     pub fn record_lock(&self) -> Result<usize> {
+        self.locked.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut store = self.lock()?;
         let mut kinds = vec![];
         for thread in &mut store.state.threads {

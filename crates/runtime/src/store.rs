@@ -228,7 +228,8 @@ impl Store {
         let state = if let Some(data) = data {
             rmp_serde::from_slice(&data)?
         } else {
-            let settings = if root.join("settings.toml").exists() {
+            // A sealed store never reads settings left in the clear.
+            let settings = if key.is_none() && root.join("settings.toml").exists() {
                 toml::from_str(
                     &std::fs::read_to_string(root.join("settings.toml"))
                         .map_err(StoreError::ReadSettings)?,

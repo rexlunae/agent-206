@@ -236,6 +236,16 @@ async fn a_sealed_gateway_encrypts_its_state_and_stops_on_lock() -> Result<()> {
         }
     })
     .await?;
+    // Unlocking again replaces the environment's pairing; the running
+    // gateway takes the new one and the broker accepts it from it.
+    let Reply::EnvironmentPairing { token: again } = user
+        .call(Request::UnlockEnvironment { id: record.id })
+        .await?
+    else {
+        anyhow::bail!("unexpected reply");
+    };
+    assert_ne!(again.expose(), token.expose());
+    a206_runtime::vault::pair_running_gateway(&inner, again.expose()).await?;
     // Its state is encrypted: no SQLite header, no readable schema.
     let state = std::fs::read(inner.join("state.sqlite3"))?;
     assert!(!state.is_empty());
@@ -266,7 +276,10 @@ async fn vault_commands_inside_an_environment_never_open_it() -> Result<()> {
         let out = capture(command).await?;
         assert!(!out.status.success(), "{action}: {out:?}");
         let text = String::from_utf8(out.stderr)?;
-        assert!(text.contains("only through `agent206 environments`"), "{text}");
+        assert!(
+            text.contains("only through `agent206 environments`"),
+            "{text}"
+        );
     }
     // Nothing was started.
     assert!(!root.join("vault").join("broker.sock").exists());

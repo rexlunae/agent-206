@@ -173,6 +173,10 @@ pub enum GatewayError {
         "{0} is not available in a sealed environment yet: it would write files the environment cannot seal"
     )]
     Sealed(&'static str),
+    /// The sealed environment locked: this gateway answers nothing more
+    /// while it stops (ENV-022).
+    #[error("the environment is locked")]
+    EnvironmentLocked,
     /// The command failed validation.
     #[error("{0}")]
     Invalid(&'static str),
@@ -342,7 +346,7 @@ impl crate::error::Classified for GatewayError {
     fn kind(&self) -> Option<ErrorKind> {
         use crate::error::classify;
         Some(match self {
-            Self::Sealed(_) => ErrorKind::Unavailable,
+            Self::Sealed(_) | Self::EnvironmentLocked => ErrorKind::Unavailable,
             Self::Invalid(_)
             | Self::DownloadUrl(_)
             | Self::Search(_)
@@ -558,6 +562,9 @@ pub struct Gateway {
     pairing: Arc<Mutex<Option<Paired>>>,
     /// This gateway serves a sealed environment (ENV-003).
     sealed: bool,
+    /// Its environment locked: every command but the shutdown that
+    /// follows is refused, reads included (ENV-022).
+    locked: Arc<std::sync::atomic::AtomicBool>,
     /// Orders PairBroker commands, so a slow older verification never
     /// replaces a newer pairing.
     pair_requests: Arc<std::sync::atomic::AtomicU64>,
@@ -922,6 +929,7 @@ impl Gateway {
         };
         let mut gateway = Self {
             sealed,
+            locked: Arc::default(),
             admission: Arc::new(Mutex::new(Admission::default())),
             identity,
             shutdown_committed: Arc::new(tokio::sync::Mutex::new(false)),
@@ -2175,6 +2183,11 @@ impl Gateway {
         {
             return (Err(GatewayError::Sealed(feature)), false);
         }
+        if self.locked.load(std::sync::atomic::Ordering::SeqCst)
+            && !matches!(request.body, Command::Shutdown)
+        {
+            return (Err(GatewayError::EnvironmentLocked), false);
+        }
         let is_shutdown = matches!(request.body, Command::Shutdown);
         let _active = if !matches!(
             request.body,
@@ -2544,7 +2557,7 @@ impl Gateway {
         }
         drop(running);
         settings.revision += 1;
-        write_settings(&store.root, &settings)?;
+        write_settings(&store, &settings)?;
         // Endpoint/credential changes invalidate any facts from the previous source.
         let old = store.state.settings.providers.clone();
         store.state.catalogs.retain(|c| {
@@ -4332,8 +4345,13 @@ fn holds_programs(backend: Option<&BackendConfig>, grant: &Grant) -> bool {
     backend.is_some_and(|b| b.program_directories)
         && grant.capabilities.contains(&Capability::Execute)
 }
-/// Replace `settings.toml` atomically with `settings`.
-fn write_settings(root: &Path, settings: &Settings) -> Result<()> {
+/// Replace `settings.toml` atomically with `settings`. A sealed store
+/// keeps its settings only in its encrypted database (ENV-003).
+fn write_settings(store: &Store, settings: &Settings) -> Result<()> {
+    if store.sealer.is_some() {
+        return Ok(());
+    }
+    let root = &store.root;
     let text = toml::to_string_pretty(settings).map_err(GatewayError::EncodeSettings)?;
     let temporary = root.join("settings.toml.new");
     std::fs::write(&temporary, text)
@@ -4681,7 +4699,25 @@ mod tests {
                 body: Command::Snapshot,
             })
             .await;
-        assert!(matches!(reply.body, Reply::Snapshot(_)));
+        let Reply::Snapshot(snapshot) = reply.body else {
+            panic!("a sealed gateway refused a snapshot");
+        };
+        // Its settings stay in the sealed database, never in settings.toml.
+        let mut settings = snapshot.settings;
+        let marker = Id::new_v4().to_string();
+        settings.prompts[0].prompt = marker.clone();
+        let reply = gateway
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveSettings(Box::new(settings)),
+            })
+            .await;
+        assert!(matches!(reply.body, Reply::Ok), "{:?}", reply.body);
+        assert!(!directory.path().join("settings.toml").exists());
+        assert_eq!(
+            gateway.snapshot().unwrap().settings.prompts[0].prompt,
+            marker
+        );
         // An ordinary gateway does not refuse it for being sealed.
         let plain = tempfile::tempdir().unwrap();
         assert!(!Gateway::open(plain.path()).unwrap().sealed);
@@ -4690,8 +4726,8 @@ mod tests {
     /// ENV-022: runs in progress when an environment locks are recorded as
     /// stopped by the lock, kept through the restart that follows unlock,
     /// and cleared by the conversation's next run, never resumed unasked.
-    #[test]
-    fn a_lock_records_the_runs_it_stops() {
+    #[tokio::test]
+    async fn a_lock_records_the_runs_it_stops() {
         use a206_core::{Mode, Thread};
         let directory = tempfile::tempdir().unwrap();
         let key = crate::store::StoreKey::new("c".repeat(64)).unwrap();
@@ -4707,6 +4743,17 @@ mod tests {
             ids
         };
         assert_eq!(gateway.record_lock().unwrap(), 1);
+        // Locked, it answers no reads while it stops.
+        let reply = gateway
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::Snapshot,
+            })
+            .await;
+        let Reply::Error(report) = reply.body else {
+            panic!("a locked gateway answered a snapshot");
+        };
+        assert!(report.message.contains("locked"), "{}", report.message);
         drop(gateway);
         let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
         let store = gateway.lock().unwrap();
