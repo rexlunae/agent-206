@@ -142,13 +142,24 @@ impl Gateway {
         for path in granted {
             let holder = FolderHolder::Conversation { id: thread };
             // Only a lasting grant already gives what attaching gives.
-            // Read the live list, so a folder attached twice in one message
-            // gets one grant; `previous` stays the rollback snapshot.
-            let held = store.state.settings.folder_grants.iter().any(|grant| {
-                grant.holder == holder
-                    && grant.expires_at.is_none()
-                    && path.starts_with(&grant.path)
-            });
+            // A lasting grant from before this message covers subfolders; one
+            // added by this message covers only its own folder, so attaching
+            // a folder and a subfolder grants both whatever their order, and
+            // a folder attached twice gets one grant.
+            let lasting = |grant: &&a206_core::folders::FolderGrant| {
+                grant.holder == holder && grant.expires_at.is_none()
+            };
+            let held = previous
+                .iter()
+                .filter(lasting)
+                .any(|grant| path.starts_with(&grant.path))
+                || store
+                    .state
+                    .settings
+                    .folder_grants
+                    .iter()
+                    .filter(lasting)
+                    .any(|grant| grant.path == path);
             if held {
                 continue;
             }

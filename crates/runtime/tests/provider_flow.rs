@@ -611,6 +611,36 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
         .collect();
     on_timed.sort();
     assert_eq!(on_timed, vec![(false, false), (true, true)]);
+    // A folder and a subfolder new to the conversation each get a grant,
+    // whichever comes first in the message.
+    for nested_first in [false, true] {
+        let parent = tempfile::tempdir().unwrap();
+        let parent_path = std::fs::canonicalize(parent.path()).unwrap();
+        let child_path = parent_path.join("inner");
+        std::fs::create_dir(&child_path).unwrap();
+        let mut order = vec![parent_path.clone(), child_path.clone()];
+        if nested_first {
+            order.reverse();
+        }
+        let mut attachments = Vec::new();
+        for path in &order {
+            let Reply::AttachedPaths(read) = run(&gateway, attach(path)).await else {
+                panic!("attach a nested folder")
+            };
+            attachments.extend(read.attachments);
+        }
+        assert!(matches!(
+            run(&gateway, send(attachments)).await,
+            Reply::Thread(_)
+        ));
+        let mut nested: Vec<_> = grants(&gateway)
+            .into_iter()
+            .filter(|grant| grant.path.starts_with(&parent_path))
+            .map(|grant| grant.path)
+            .collect();
+        nested.sort();
+        assert_eq!(nested, vec![parent_path, child_path], "{nested_first}");
+    }
     // A folder swapped for a link elsewhere after it was attached grants
     // nothing and refuses the message.
     let swapped_base = tempfile::tempdir().unwrap();
@@ -762,7 +792,7 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     drop(gateway);
     let restored = Gateway::open(dir.path()).unwrap().snapshot().unwrap();
     // The folder's message keeps where it was read from.
-    assert_eq!(restored.threads[0].messages.len(), 10);
+    assert_eq!(restored.threads[0].messages.len(), 14);
     assert!(restored.threads[0].effort.is_none());
     assert_eq!(restored.threads[0].messages[0].attachments, vec![attached]);
     assert_eq!(
