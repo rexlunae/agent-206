@@ -5414,7 +5414,7 @@ mod tests {
         });
         assert!(matches!(save(&gateway, settings).await, Reply::Ok));
         let settings = gateway.snapshot().unwrap().settings;
-        assert_eq!(settings.providers, [shared.clone()]);
+        assert_eq!(settings.providers, std::slice::from_ref(&shared));
         assert!(settings.default_model.is_some());
         // Changing it, or forging another, changes nothing.
         let mut edited = settings.clone();
@@ -5426,7 +5426,7 @@ mod tests {
         assert!(matches!(save(&gateway, edited).await, Reply::Ok));
         assert_eq!(
             gateway.snapshot().unwrap().settings.providers,
-            [shared.clone()]
+            std::slice::from_ref(&shared)
         );
         // Outside an environment, sync lists nothing and leaves it alone.
         gateway.sync_shared_providers().await.unwrap();

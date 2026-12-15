@@ -657,7 +657,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     gateway.call(Request::GatewayAuth { token }).await.unwrap();
 
     match gateway.call(Request::SharedProviders).await.unwrap() {
-        Reply::SharedProviders(providers) => assert_eq!(providers, [provider.clone()]),
+        Reply::SharedProviders(providers) => assert_eq!(providers, std::slice::from_ref(&provider)),
         other => panic!("unexpected {other:?}"),
     }
     let echo = format!("{origin}/v1/echo");
@@ -686,7 +686,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     while let Some(part) = body.next().await.unwrap() {
         streamed.extend(part);
     }
-    drop(body);
+
     assert_eq!(streamed, format!("Bearer {key}").into_bytes());
     // The environment's own vault holds no such credential.
     let own = ProviderCall {

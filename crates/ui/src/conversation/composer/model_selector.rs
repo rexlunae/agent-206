@@ -56,6 +56,8 @@ fn provider_names(snapshot: &Snapshot) -> Vec<(Uuid, String)> {
             };
             (provider.id, format!("{} ({suffix})", provider.label))
         })
+        .zip(providers)
+        .map(|((id, name), provider)| (id, crate::shared_providers::named(provider, name)))
         .collect()
 }
 
@@ -385,6 +387,12 @@ pub(super) fn ModelSelector(
             .filter(|_| shown_agent.read().is_none())
             .is_some_and(|id| joshua_for_provider(&state.data.read(), id).is_some())
     });
+    // A main profile provider in a sealed environment (ENV-018).
+    let not_secured = use_memo(move || {
+        provider()
+            .filter(|_| shown_agent.read().is_none())
+            .is_some_and(|id| state.data.read().provider(id).is_some_and(|p| p.shared))
+    });
     let current = provider().filter(|_| shown_agent.read().is_none());
     let on_agent = agent.is_some();
     rsx! {
@@ -460,6 +468,9 @@ pub(super) fn ModelSelector(
                         crate::refresh(state).await;
                     });
                 }
+            }
+            if not_secured() {
+                crate::shared_providers::NotSecured {}
             }
             if let Some(current) = current {
                 IconButton { icon: IconName::Refresh, label: name!("Reload the model list"),
@@ -810,6 +821,20 @@ mod tests {
         assert!(names[0].1.contains("connection "));
         assert!(names[1].1.contains("connection "));
         assert_ne!(names[0].1, names[1].1);
+    }
+
+    /// ENV-018: the main profile's providers say they are not secured.
+    #[test]
+    fn shared_connections_are_named_not_secured() {
+        let (mut snapshot, _) = fixture();
+        let mut shared = snapshot.settings.providers[0].clone();
+        shared.id = Uuid::new_v4();
+        shared.label = "Main".into();
+        shared.shared = true;
+        snapshot.settings.providers.push(shared);
+        let names = provider_names(&snapshot);
+        assert!(!names[0].1.contains("Not secured"));
+        assert_eq!(names[1].1, "Main · Not secured");
     }
 
     #[test]

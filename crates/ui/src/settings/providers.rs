@@ -195,10 +195,17 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
                     Badge { tone: BadgeTone::Accent, "Default" }
                 }
                 Badge { "{provider.api.label()}" }
-                if provider.credential.is_some() { Badge { tone: BadgeTone::Success, "Vault broker" } }
+                if provider.shared {
+                    crate::shared_providers::NotSecured {}
+                } else if provider.credential.is_some() {
+                    Badge { tone: BadgeTone::Success, "Vault broker" }
+                }
             }
         }
         CardBody {
+            if provider.shared {
+                Text { tone: TextTone::Muted, type_role: Some(TypeRole::BodySmall), {crate::shared_providers::REASON} }
+            }
             if editing() == Some(provider_id) {
                 div {
                     onkeydown: move |event: KeyboardEvent| {
@@ -227,9 +234,14 @@ fn ProviderCard(provider: ProviderConfig, editing: Signal<Option<Uuid>>) -> Elem
                     }
                 }, Icon { name: IconName::Sparkles, size: IconSize::Sm } "Start chat" }
             }
-            Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
+            // The main profile's providers are changed only there (ENV-017).
+            if !provider.shared {
+                Button { id: "edit-provider-{provider_id}", variant: ButtonVariant::Secondary, onclick: move |_| editing.set(Some(provider_id)), Icon { name: IconName::Edit, size: IconSize::Sm } "Edit connection" }
+            }
             Button { variant: ButtonVariant::Secondary, onclick: move |_| dispatch(state, Command::RefreshCatalog { provider: provider_id }), Icon { name: IconName::Refresh, size: IconSize::Sm } "Refresh models" }
-            Button { variant: ButtonVariant::Ghost, onclick: move |_| state.save_settings(|settings| settings.providers.retain(|p| p.id != provider_id)), Icon { name: IconName::Trash, size: IconSize::Sm } "Remove connection" }
+            if !provider.shared {
+                Button { variant: ButtonVariant::Ghost, onclick: move |_| state.save_settings(|settings| settings.providers.retain(|p| p.id != provider_id)), Icon { name: IconName::Trash, size: IconSize::Sm } "Remove connection" }
+            }
         }
     } }
 }
@@ -332,5 +344,41 @@ mod tests {
         assert_eq!(format_freshness(1_000, 1_600, 2_200), "Expired 10m ago");
         assert_eq!(format_price_per_million(Some(0.000_003)), "3.00 / 1M");
         assert_eq!(format_price_per_million(None), "not reported");
+    }
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::ProvidersContent;
+    use crate::route::tests::Live;
+    use dioxus::prelude::*;
+
+    /// ENV-018: a main profile provider is marked, says why, and offers no
+    /// edit or removal here; the environment's own provider is unmarked.
+    #[test]
+    fn main_profile_providers_are_marked_and_kept_as_listed() {
+        let mut snapshot = crate::empty_snapshot();
+        let own = uuid::Uuid::new_v4();
+        let shared = uuid::Uuid::new_v4();
+        for (id, label, is_shared) in [(own, "Own", false), (shared, "Main", true)] {
+            snapshot.settings.providers.push(a206_core::ProviderConfig {
+                id,
+                label: label.into(),
+                base_url: "https://api.example.com/v1".into(),
+                credential: Some("key".into()),
+                api: Default::default(),
+                shared: is_shared,
+            });
+        }
+        let page = Live::page(snapshot, || rsx! { ProvidersContent {} });
+        let html = page.html();
+        assert_eq!(
+            html.matches(crate::shared_providers::LABEL).count(),
+            1,
+            "{html}"
+        );
+        assert!(html.contains(crate::shared_providers::REASON));
+        assert!(html.contains(&format!("edit-provider-{own}")));
+        assert!(!html.contains(&format!("edit-provider-{shared}")));
     }
 }
