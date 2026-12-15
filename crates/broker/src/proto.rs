@@ -139,6 +139,9 @@ pub const SHARED_PROVIDERS_VERSION: u16 = 40;
 /// providers, without secrets, for its vault broker to list to sealed
 /// environments (ENV-017).
 pub const SHARED_PROVIDERS_FILE: &str = "shared-providers.toml";
+/// Written beside [`SHARED_PROVIDERS_FILE`] once the gateway has written it:
+/// from then on a missing listing means none, never an older source.
+pub const SHARED_PROVIDERS_MARKER: &str = "shared-providers.listed";
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -1157,6 +1160,12 @@ pub enum EnvironmentFailure {
     /// vault broker, or the environment may not use shared providers.
     #[error("the main profile's providers are not available to this environment now")]
     Relay,
+    /// A shared provider's key is too short to be kept out of its replies
+    /// (ENV-017).
+    #[error(
+        "this main profile provider's key is too short to share with an environment; give it a longer key in the main profile, or add the provider inside the environment"
+    )]
+    ShortKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

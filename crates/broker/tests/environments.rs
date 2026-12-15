@@ -743,7 +743,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
                 )))
                 .await
         ),
-        BrokerError::Forbidden
+        BrokerError::Environment(EnvironmentFailure::ShortKey)
     );
     // Once the main gateway lists its providers, that list alone counts.
     std::fs::write(
@@ -767,6 +767,13 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
         ),
         BrokerError::Forbidden
     );
+    // Once listed, a listing that is gone means none, never the settings.
+    std::fs::write(root.join(SHARED_PROVIDERS_MARKER), b"").unwrap();
+    std::fs::remove_file(root.join(SHARED_PROVIDERS_FILE)).unwrap();
+    match gateway.call(Request::SharedProviders).await.unwrap() {
+        Reply::SharedProviders(providers) => assert!(providers.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
 
     // On the main broker, a relay needs the token sent over the pipe, and an
     // unrelayed gateway connection may not list or call shared providers.

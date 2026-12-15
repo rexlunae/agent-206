@@ -711,11 +711,12 @@ pub(super) fn main_providers(root: &Path) -> Result<Vec<a206_core::ProviderConfi
         providers: Vec<a206_core::ProviderConfig>,
     }
     let read = |name: &str| std::fs::read_to_string(root.join(name));
-    // A profile whose gateway has not run since this listing began, or
-    // whose last listing could not be written and was removed, falls back
-    // to the providers its last settings save wrote.
+    // A profile whose gateway has never written the listing falls back to
+    // the providers its last settings save wrote. Once written, a missing
+    // listing (one that could not be replaced and was removed) means none.
+    let listed_once = root.join(crate::proto::SHARED_PROVIDERS_MARKER).exists();
     let text = match read(crate::proto::SHARED_PROVIDERS_FILE).or_else(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+        if error.kind() == std::io::ErrorKind::NotFound && !listed_once {
             read("settings.toml")
         } else {
             Err(error)

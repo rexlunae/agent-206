@@ -447,13 +447,22 @@ impl Store {
                 std::fs::rename(&temporary, path)
             });
         match written {
-            Ok(()) => self.exported = Some(providers.clone()),
+            Ok(()) => {
+                self.exported = Some(providers.clone());
+                // From now on the broker trusts only the listing.
+                let marker = self.root.join(a206_broker::SHARED_PROVIDERS_MARKER);
+                if !marker.exists()
+                    && let Err(error) = std::fs::write(marker, b"")
+                {
+                    let error: &(dyn std::error::Error + 'static) = &error;
+                    tracing::warn!(error, "could not mark the provider listing as written");
+                }
+            }
             Err(error) => {
                 let error: &(dyn std::error::Error + 'static) = &error;
                 tracing::warn!(error, "could not write the providers environments may use");
                 // An outdated listing must not keep a removed provider
-                // usable: without one, the broker reads the last settings
-                // save, which a removal through settings wrote first.
+                // usable: once a listing was written, none means none.
                 let path = self.root.join(a206_broker::SHARED_PROVIDERS_FILE);
                 if let Err(error) = std::fs::remove_file(path)
                     && error.kind() != std::io::ErrorKind::NotFound
@@ -1346,6 +1355,11 @@ mod tests {
         });
         store.persist(Some(EventKind::SettingsChanged)).unwrap();
         assert!(!path.exists());
+        assert!(
+            dir.path()
+                .join(a206_broker::SHARED_PROVIDERS_MARKER)
+                .exists()
+        );
 
         let sealed = tempfile::tempdir().unwrap();
         let mut store = Store::open_sealed(sealed.path(), &key()).unwrap();

@@ -1918,7 +1918,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         .as_ref()
         .is_some_and(|secret| secret.len() < MIN_RELAYED_SECRET)
     {
-        return Err(BrokerError::Forbidden);
+        return Err(BrokerError::Environment(EnvironmentFailure::ShortKey));
     }
     let (url, header) = match call.auth {
         AuthScheme::Bearer | AuthScheme::DiscordBot => (url, Some(("authorization", value))),
