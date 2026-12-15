@@ -881,6 +881,7 @@ pub(super) async fn forward(
         id,
         Reply::ProviderHead {
             status: body.status(),
+            msgpack: body.msgpack(),
         },
     )
     .await?;

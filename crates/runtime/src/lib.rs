@@ -35,6 +35,7 @@ pub mod mcp;
 pub mod mcp_tools;
 pub mod message_tool;
 pub mod messengers;
+pub mod msgpack;
 pub mod network;
 pub mod plan_tool;
 pub mod process;

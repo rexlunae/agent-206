@@ -585,6 +585,7 @@ fn shared_call(credential: &str, url: String, shared: bool) -> ProviderCall {
             ticket: None,
         }),
         shared,
+        msgpack: MsgPack::Off,
     }
 }
 
@@ -679,7 +680,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
         .await
         .unwrap()
     {
-        Reply::Provider { status, body } => {
+        Reply::Provider { status, body, .. } => {
             assert_eq!(status, 200);
             assert_eq!(body, b"Bearer [redacted]".to_vec());
         }

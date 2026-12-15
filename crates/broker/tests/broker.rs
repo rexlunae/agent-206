@@ -187,6 +187,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
         shared: false,
     };
     assert_eq!(
@@ -502,11 +503,14 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
-        Reply::Provider { status, body: got } => {
+        Reply::Provider {
+            status, body: got, ..
+        } => {
             assert_eq!(status, 200);
             assert_eq!(got, body.as_bytes());
         }
@@ -514,7 +518,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
     }
     assert_eq!(*seen.lock().unwrap(), [format!("Bearer {value}")]);
     match gateway.call(call(&bound, "/fail")).await.unwrap() {
-        Reply::Provider { status, body } => {
+        Reply::Provider { status, body, .. } => {
             assert_eq!(status, 401);
             assert!(body.is_empty());
         }
@@ -587,12 +591,13 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             anthropic_version: None,
             body,
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
     match gateway.call(call("/full", None)).await.unwrap() {
-        Reply::Provider { status, body } => {
+        Reply::Provider { status, body, .. } => {
             assert_eq!(status, 200);
             assert_eq!(body.len(), MAX_PROVIDER_BODY);
         }
@@ -735,6 +740,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
@@ -888,6 +894,7 @@ async fn spends(gateway: &mut Client) -> bool {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
         shared: false,
     });
     match denied(gateway.call(call).await) {
@@ -1068,6 +1075,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
         shared: false,
     }
 }
@@ -1310,7 +1318,10 @@ async fn clients_negotiate_down_and_refuse_malformed_stream_frames() {
         Err(ClientError::StreamUnsupported)
     ));
     let piece = || random().into_bytes();
-    let head = || Reply::ProviderHead { status: 200 };
+    let head = || Reply::ProviderHead {
+        status: 200,
+        msgpack: false,
+    };
     let chunk = |seq, bytes| Reply::ProviderChunk { seq, bytes };
     let cases = [
         (
@@ -1446,6 +1457,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
@@ -1532,6 +1544,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
@@ -1616,6 +1629,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         }))
         .await
@@ -1688,6 +1702,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
             shared: false,
         }))
         .await
@@ -3999,7 +4014,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
     );
     let mut gateway = paired_gateway(&mut a, &root).await;
     let reply = |reply| match reply {
-        Reply::Provider { status, body } => (status, body),
+        Reply::Provider { status, body, .. } => (status, body),
         other => panic!("unexpected {other:?}"),
     };
     let advertisement = gateway
@@ -4954,6 +4969,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(uuid::Uuid::new_v4()),
             }),
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
@@ -5329,6 +5345,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(ticket),
             }),
+            msgpack: MsgPack::Off,
             shared: false,
         })
     };
@@ -6186,4 +6203,156 @@ async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
         }
     );
     assert_eq!(origin_of(&entered), CredentialOrigin::default());
+}
+
+/// MessagePack negotiation (RUN-105): the broker sends the `Accept` header
+/// and the body's MessagePack type only when asked, and flags a MessagePack
+/// reply, an error reply included, without relaying an error body.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_calls_relay_messagepack_negotiation() {
+    use axum::{Router, http::HeaderMap, routing::post};
+    // Each request records its Accept and Content-Type; the path picks the
+    // reply: MessagePack, or a MessagePack error echoing the credential.
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let reply = random();
+    let app = {
+        let seen = seen.clone();
+        let header = |headers: &HeaderMap, name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let ok_seen = seen.clone();
+        let reply = reply.clone();
+        Router::new()
+            .route(
+                "/ok",
+                post(move |headers: HeaderMap| {
+                    let seen = ok_seen.clone();
+                    let reply = reply.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push((header(&headers, "accept"), header(&headers, "content-type")));
+                        ([("content-type", "application/msgpack")], reply)
+                    }
+                }),
+            )
+            .route(
+                "/fail",
+                post(move |headers: HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push((header(&headers, "accept"), header(&headers, "content-type")));
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [("content-type", "application/vnd.msgpack")],
+                            header(&headers, "authorization"),
+                        )
+                    }
+                }),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let call = |path: &str, msgpack: MsgPack| ProviderCall {
+        credential: name.clone(),
+        method: HttpMethod::Post,
+        url: format!("{origin}{path}"),
+        auth: AuthScheme::Bearer,
+        anthropic_version: None,
+        body: Some(vec![0x80]),
+        on_behalf: None,
+        shared: false,
+        msgpack,
+    };
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+    let one_shot = "application/msgpack, application/json;q=0.9";
+    let streamed = "application/msgpack, text/event-stream;q=0.9";
+
+    // One-shot calls: headers as asked (reqwest's own `*/*` otherwise), and
+    // the flag only when asked.
+    for (msgpack, accept, content_type, flagged) in [
+        (MsgPack::Off, "*/*", "application/json", false),
+        (MsgPack::Accept, one_shot, "application/json", true),
+        (MsgPack::Body, one_shot, "application/msgpack", true),
+    ] {
+        match gateway
+            .call(Request::Provider(call("/ok", msgpack)))
+            .await
+            .unwrap()
+        {
+            Reply::Provider {
+                status,
+                body,
+                msgpack,
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(body, reply.as_bytes());
+                assert_eq!(msgpack, flagged, "an unasked reply is never flagged");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(take(), [(accept.to_owned(), content_type.to_owned())]);
+    }
+    // A MessagePack error is flagged; its body is still never relayed.
+    match gateway
+        .call(Request::Provider(call("/fail", MsgPack::Body)))
+        .await
+        .unwrap()
+    {
+        Reply::Provider {
+            status,
+            body,
+            msgpack,
+        } => {
+            assert_eq!(status, 400);
+            assert!(body.is_empty());
+            assert!(msgpack);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    take();
+
+    // Streamed calls: the stream's Accept, and the flag on the head.
+    for (msgpack, accept, content_type, flagged) in [
+        (MsgPack::Off, "*/*", "application/json", false),
+        (MsgPack::Body, streamed, "application/msgpack", true),
+    ] {
+        let mut stream = gateway.provider_stream(call("/ok", msgpack)).await.unwrap();
+        assert_eq!(stream.status(), 200);
+        assert_eq!(stream.msgpack(), flagged);
+        let mut body = vec![];
+        while let Some(piece) = stream.next().await.unwrap() {
+            body.extend(piece);
+        }
+        assert_eq!(body, reply.as_bytes());
+        assert_eq!(take(), [(accept.to_owned(), content_type.to_owned())]);
+    }
+    let mut stream = gateway
+        .provider_stream(call("/fail", MsgPack::Accept))
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 400);
+    assert!(stream.msgpack());
+    assert!(stream.next().await.unwrap().is_none());
 }

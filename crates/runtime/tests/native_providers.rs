@@ -1564,6 +1564,7 @@ async fn an_older_broker_is_used_without_streaming() {
                     Request::Provider(_) => Reply::Provider {
                         status: 200,
                         body: body.clone(),
+                        msgpack: false,
                     },
                     _ => Reply::Error(BrokerError::Forbidden),
                 };

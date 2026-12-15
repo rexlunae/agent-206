@@ -52,6 +52,10 @@ pub enum ProviderError {
     ResponseTooLarge,
     #[error("provider response is not valid JSON")]
     Json(#[source] serde_json::Error),
+    #[error("provider response is not valid MessagePack")]
+    MsgPack(#[source] crate::msgpack::MsgPackError),
+    #[error("the provider request could not be encoded as MessagePack")]
+    MsgPackRequest(#[source] crate::msgpack::MsgPackError),
     #[error("unsupported provider method {0}")]
     Method(reqwest::Method),
     #[error("unlock the vault to use this provider's credential")]
@@ -104,7 +108,7 @@ impl crate::error::Classified for ProviderError {
             | Self::ModelMismatch
             | Self::GeminiEffort
             | Self::GeminiResource => ErrorKind::InvalidRequest,
-            Self::Client(_) | Self::Method(_) => ErrorKind::Internal,
+            Self::Client(_) | Self::Method(_) | Self::MsgPackRequest(_) => ErrorKind::Internal,
             Self::Transport(error) if error.is_timeout() => ErrorKind::Timeout,
             Self::Transport(error) if error.is_connect() => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
@@ -117,6 +121,7 @@ impl crate::error::Classified for ProviderError {
             | Self::Status { .. }
             | Self::ResponseTooLarge
             | Self::Json(_)
+            | Self::MsgPack(_)
             | Self::UnexpectedReply
             | Self::Malformed(_)
             | Self::Sse(_)
@@ -225,6 +230,7 @@ pub fn validate_presets(library: &ProviderPresetList) -> Result<(), PresetError>
 }
 async fn response_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
+    let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
     if !status.is_success() {
         return Err(ProviderError::Status {
             status: status.as_u16(),
@@ -242,7 +248,11 @@ async fn response_json(response: reqwest::Response) -> Result<Value> {
         )?;
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(ProviderError::Json)
+    if msgpack {
+        crate::msgpack::decode(&bytes).map_err(ProviderError::MsgPack)
+    } else {
+        serde_json::from_slice(&bytes).map_err(ProviderError::Json)
+    }
 }
 /// What one model request asks: the conversation's history, the system
 /// prompt, the model it was validated against and the tools offered.
@@ -427,6 +437,86 @@ pub struct Broker<'a> {
     pub root: &'a std::path::Path,
     pub pairing: Option<&'a a206_core::BrokerPairing>,
 }
+/// MessagePack negotiation with one OpenAI-compatible endpoint
+/// (RUN-100 – RUN-105): every request prefers a MessagePack reply, and a body
+/// is sent as MessagePack once the endpoint has answered in it.
+struct Negotiation {
+    endpoint: String,
+}
+impl Negotiation {
+    /// Direct calls always negotiate. Brokered ones negotiate only with a
+    /// loopback endpoint (a token-protected Joshua, local or forwarded over
+    /// SSH) and only through a broker that relays the negotiation; hosted
+    /// APIs gain nothing from it.
+    fn for_config(config: &ProviderConfig, broker_version: Option<u16>) -> Option<Self> {
+        if config.api != ProviderApi::OpenAi {
+            return None;
+        }
+        // A sealed environment's shared call crosses two brokers and is
+        // redacted on the way back; it stays plain JSON.
+        if config.shared {
+            return None;
+        }
+        if let Some(version) = broker_version {
+            let loopback = Url::parse(&config.base_url).is_ok_and(|url| match url.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            });
+            if !loopback || version < a206_broker::MSGPACK_VERSION {
+                return None;
+            }
+        }
+        Some(Self {
+            endpoint: config.base_url.trim_end_matches('/').to_owned(),
+        })
+    }
+    /// Whether a body goes as MessagePack: the endpoint answered in it
+    /// before, and this is not the JSON resend of a refused MessagePack body
+    /// (which stays JSON whatever other requests learn meanwhile).
+    fn body(&self, resend: bool) -> bool {
+        !resend && crate::msgpack::ENDPOINTS.speaks(&self.endpoint)
+    }
+    /// Attach `body`, as MessagePack when [`Self::body`], and say whether it
+    /// was.
+    fn attach(
+        &self,
+        request: reqwest::RequestBuilder,
+        body: Option<&Value>,
+        resend: bool,
+    ) -> Result<(reqwest::RequestBuilder, bool)> {
+        let Some(body) = body else {
+            return Ok((request, false));
+        };
+        if !self.body(resend) {
+            return Ok((request.json(body), false));
+        }
+        let bytes = crate::msgpack::encode(body).map_err(ProviderError::MsgPackRequest)?;
+        let request = request
+            .header(reqwest::header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE)
+            .body(bytes);
+        Ok((request, true))
+    }
+    /// Learn from a reply that was (`msgpack`) or was not MessagePack. True
+    /// when a MessagePack body was refused as unreadable (415, 400 or 422)
+    /// by a server that no longer answers in MessagePack (one replaced by an
+    /// older version), so the request is worth sending once more as JSON.
+    /// Every other failure, a rate limit included, takes the ordinary path
+    /// and its retry policy.
+    fn answered(&self, msgpack: bool, status: u16, sent_msgpack: bool) -> bool {
+        crate::msgpack::ENDPOINTS.answered(&self.endpoint, msgpack);
+        sent_msgpack && !msgpack && matches!(status, 400 | 415 | 422)
+    }
+    /// [`Self::answered`] for a direct reply.
+    fn answered_direct(&self, response: &reqwest::Response, sent_msgpack: bool) -> bool {
+        self.answered(
+            crate::msgpack::is_msgpack_reply(response.headers()),
+            response.status().as_u16(),
+            sent_msgpack,
+        )
+    }
+}
 /// Perform a direct or vault-brokered JSON request using `config`'s protocol and optional credential.
 pub(crate) async fn request_json(
     config: &ProviderConfig,
@@ -446,14 +536,37 @@ async fn call(
     body: Option<&Value>,
 ) -> Result<Value> {
     let Some(credential) = &config.credential else {
-        let mut request = client()?.request(method, url);
-        if config.api == ProviderApi::Anthropic {
-            request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        let negotiate = Negotiation::for_config(config, None);
+        let mut retried = false;
+        loop {
+            let mut request = client()?.request(method.clone(), url.clone());
+            if config.api == ProviderApi::Anthropic {
+                request = request.header("anthropic-version", ANTHROPIC_VERSION);
+            }
+            let sent_msgpack = match &negotiate {
+                Some(negotiate) => {
+                    request = request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_JSON);
+                    let attached = negotiate.attach(request, body, retried)?;
+                    request = attached.0;
+                    attached.1
+                }
+                None => {
+                    if let Some(body) = body {
+                        request = request.json(body);
+                    }
+                    false
+                }
+            };
+            let response = request.send().await.map_err(transport)?;
+            let refused = negotiate
+                .as_ref()
+                .is_some_and(|negotiate| negotiate.answered_direct(&response, sent_msgpack));
+            if refused && !retried {
+                retried = true;
+                continue;
+            }
+            return response_json(response).await;
         }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        return response_json(request.send().await.map_err(transport)?).await;
     };
     brokered(config, broker, credential, method, url, body).await
 }
@@ -467,14 +580,33 @@ async fn brokered(
     body: Option<&Value>,
 ) -> Result<Value> {
     use a206_broker::{Reply, Request};
-    let call = provider_call(config, credential, method, url, body)?;
     let mut client = paired_client(broker.root, broker.pairing).await?;
-    let reply = client
-        .call(Request::Provider(call))
-        .await
-        .map_err(ProviderError::Broker)?;
-    let Reply::Provider { status, body } = reply else {
-        return Err(ProviderError::UnexpectedReply);
+    let negotiate = Negotiation::for_config(config, Some(client.version()));
+    let mut retried = false;
+    let (status, body, msgpack) = loop {
+        let mode = msgpack_mode(negotiate.as_ref(), body.is_some(), retried);
+        let call = provider_call(config, credential, method.clone(), url.clone(), body, mode)?;
+        let reply = client
+            .call(Request::Provider(call))
+            .await
+            .map_err(ProviderError::Broker)?;
+        let Reply::Provider {
+            status,
+            body,
+            msgpack,
+        } = reply
+        else {
+            return Err(ProviderError::UnexpectedReply);
+        };
+        let sent = mode == a206_broker::MsgPack::Body;
+        let refused = negotiate
+            .as_ref()
+            .is_some_and(|negotiate| negotiate.answered(msgpack, status, sent));
+        if refused && !retried {
+            retried = true;
+            continue;
+        }
+        break (status, body, msgpack);
     };
     check(
         (200..300).contains(&status),
@@ -485,7 +617,24 @@ async fn brokered(
         },
     )?;
     check(body.len() <= MAX_RESPONSE, ProviderError::ResponseTooLarge)?;
-    serde_json::from_slice(&body).map_err(ProviderError::Json)
+    if msgpack {
+        crate::msgpack::decode(&body).map_err(ProviderError::MsgPack)
+    } else {
+        serde_json::from_slice(&body).map_err(ProviderError::Json)
+    }
+}
+/// How a brokered call negotiates MessagePack.
+#[cfg(unix)]
+fn msgpack_mode(
+    negotiate: Option<&Negotiation>,
+    has_body: bool,
+    resend: bool,
+) -> a206_broker::MsgPack {
+    match negotiate {
+        None => a206_broker::MsgPack::Off,
+        Some(negotiate) if has_body && negotiate.body(resend) => a206_broker::MsgPack::Body,
+        Some(_) => a206_broker::MsgPack::Accept,
+    }
 }
 /// The destination-bound request the broker performs with `credential`.
 #[cfg(unix)]
@@ -495,6 +644,7 @@ fn provider_call(
     method: reqwest::Method,
     url: Url,
     body: Option<&Value>,
+    msgpack: a206_broker::MsgPack,
 ) -> Result<a206_broker::ProviderCall> {
     use a206_broker::{AuthScheme, HttpMethod, ProviderCall};
     let method = match method {
@@ -514,8 +664,12 @@ fn provider_call(
         auth,
         anthropic_version: (config.api == ProviderApi::Anthropic)
             .then(|| ANTHROPIC_VERSION.to_owned()),
-        body: body.map(bounded_json).transpose()?,
+        body: match msgpack {
+            a206_broker::MsgPack::Body => body.map(bounded_msgpack).transpose()?,
+            _ => body.map(bounded_json).transpose()?,
+        },
         on_behalf: None,
+        msgpack,
         shared: config.shared,
     })
 }
@@ -997,19 +1151,6 @@ pub async fn verify_pairing(
 /// frame can carry instead of building an oversized copy first.
 #[cfg(unix)]
 fn bounded_json(body: &Value) -> Result<Vec<u8>> {
-    struct Bounded(Vec<u8>);
-    impl std::io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > a206_broker::MAX_PROVIDER_BODY {
-                return Err(std::io::Error::other("provider request too large"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut out = Bounded(vec![]);
     // Serializing a `Value` fails only when the bounded writer refuses more bytes.
     if serde_json::to_writer(&mut out, body).is_err() {
@@ -1018,6 +1159,40 @@ fn bounded_json(body: &Value) -> Result<Vec<u8>> {
         });
     }
     Ok(out.0)
+}
+/// A writer that refuses to grow past one broker frame's body.
+#[cfg(unix)]
+struct Bounded(Vec<u8>);
+#[cfg(unix)]
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > a206_broker::MAX_PROVIDER_BODY {
+            return Err(std::io::Error::other("provider request too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// Encode a request body as MessagePack, stopping as soon as it exceeds one
+/// broker frame, as [`bounded_json`] does.
+#[cfg(unix)]
+fn bounded_msgpack(body: &Value) -> Result<Vec<u8>> {
+    let mut out = Bounded(vec![]);
+    match rmp_serde::encode::write(&mut out, body) {
+        Ok(()) => Ok(out.0),
+        // Only the bounded writer fails a `Value`'s encoding.
+        Err(rmp_serde::encode::Error::InvalidValueWrite(_)) => {
+            Err(ProviderError::RequestTooLarge {
+                limit: a206_broker::MAX_PROVIDER_BODY,
+            })
+        }
+        Err(error) => Err(ProviderError::MsgPackRequest(
+            crate::msgpack::MsgPackError::Encode(error),
+        )),
+    }
 }
 #[cfg(not(unix))]
 async fn brokered(
@@ -1529,7 +1704,7 @@ pub async fn complete(
     let mut attempt = 1;
     loop {
         let mut sink = Sink {
-            decoder: crate::sse::Decoder::default(),
+            format: Format::default(),
             reply: StreamedReply::new(config.api),
             progress,
             received: false,
@@ -1829,9 +2004,21 @@ fn gemini_content(message: &Message, images: &ImageData, out: &mut Vec<Value>) {
         Role::System | Role::Tool => {}
     }
 }
+/// How a streamed reply's events are framed.
+enum Format {
+    /// Server-sent events, each `data` one JSON value.
+    Sse(crate::sse::Decoder),
+    /// Concatenated MessagePack values, one per event (RUN-102).
+    MsgPack(crate::msgpack::Frames),
+}
+impl Default for Format {
+    fn default() -> Self {
+        Self::Sse(crate::sse::Decoder::default())
+    }
+}
 /// Decodes a response body as it arrives and forwards checked text deltas.
 struct Sink<'a> {
-    decoder: crate::sse::Decoder,
+    format: Format,
     reply: StreamedReply,
     progress: &'a tokio::sync::mpsc::Sender<crate::backends::Progress>,
     /// Any response bytes arrived.
@@ -1840,29 +2027,46 @@ struct Sink<'a> {
 impl Sink<'_> {
     async fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         self.received |= !bytes.is_empty();
-        let mut events = vec![];
         // Text completed before a decoding error is still forwarded, so what
         // survives a failure does not depend on network read boundaries.
-        let decoded = self.decoder.feed_into(bytes, &mut events);
-        for event in events {
-            let appended = self.reply.event(&event)?;
-            // A closed receiver means nobody is watching this run any more;
-            // the reply is still returned to whoever awaits it.
-            if appended.reasoning.is_some() || appended.shortened {
-                let reasoning = crate::backends::Progress::Reasoning {
-                    text: appended.reasoning.unwrap_or_default(),
-                    shortened: appended.shortened,
-                };
-                self.progress.send(reasoning).await.ignore();
+        match &mut self.format {
+            Format::Sse(decoder) => {
+                let mut events = vec![];
+                let decoded = decoder.feed_into(bytes, &mut events);
+                for event in events {
+                    let appended = self.reply.event(&event)?;
+                    self.forward(appended).await;
+                }
+                decoded.map_err(ProviderError::Sse)
             }
-            if let Some(delta) = appended.text {
-                self.progress
-                    .send(crate::backends::Progress::Delta(delta))
-                    .await
-                    .ignore();
+            Format::MsgPack(frames) => {
+                let mut values = vec![];
+                let decoded = frames.feed_into(bytes, &mut values);
+                for value in values {
+                    let appended = self.reply.frame(value)?;
+                    self.forward(appended).await;
+                }
+                decoded.map_err(ProviderError::MsgPack)
             }
         }
-        decoded.map_err(ProviderError::Sse)
+    }
+    /// Send what one event appended to whoever watches the run. A closed
+    /// receiver means nobody is watching any more; the reply is still
+    /// returned to whoever awaits it.
+    async fn forward(&self, appended: Appended) {
+        if appended.reasoning.is_some() || appended.shortened {
+            let reasoning = crate::backends::Progress::Reasoning {
+                text: appended.reasoning.unwrap_or_default(),
+                shortened: appended.shortened,
+            };
+            self.progress.send(reasoning).await.ignore();
+        }
+        if let Some(delta) = appended.text {
+            self.progress
+                .send(crate::backends::Progress::Delta(delta))
+                .await
+                .ignore();
+        }
     }
     /// The stream ended: text the markup filter held back is the last delta.
     async fn finish(mut self) -> Result<Turn> {
@@ -1884,11 +2088,31 @@ async fn stream_direct(
     body: &Value,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
-    let mut request = stream_client()?.post(url).json(body);
-    if config.api == ProviderApi::Anthropic {
-        request = request.header("anthropic-version", ANTHROPIC_VERSION);
-    }
-    let response = request.send().await.map_err(transport)?;
+    let negotiate = Negotiation::for_config(config, None);
+    let mut retried = false;
+    let response = loop {
+        let mut request = stream_client()?.post(url.clone());
+        if config.api == ProviderApi::Anthropic {
+            request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        }
+        let Some(negotiate) = &negotiate else {
+            break request.json(body).send().await.map_err(transport)?;
+        };
+        let (request, sent_msgpack) = negotiate.attach(
+            request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_STREAM),
+            Some(body),
+            retried,
+        )?;
+        let response = request.send().await.map_err(transport)?;
+        if negotiate.answered_direct(&response, sent_msgpack) && !retried {
+            retried = true;
+            continue;
+        }
+        if crate::msgpack::is_msgpack_reply(response.headers()) {
+            sink.format = Format::MsgPack(crate::msgpack::Frames::default());
+        }
+        break response;
+    };
     let status = response.status();
     if !status.is_success() {
         let retry_after = crate::retry::retry_after(response.headers());
@@ -1921,14 +2145,22 @@ async fn stream_brokered(
     sink: &mut Sink<'_>,
 ) -> Result<()> {
     use a206_broker::{Reply, Request};
-    let call = provider_call(config, credential, reqwest::Method::POST, url, Some(body))?;
     let mut client = paired_client(broker.root, broker.pairing).await?;
     if client.version() < a206_broker::STREAM_VERSION {
+        let off = a206_broker::MsgPack::Off;
+        let call = provider_call(
+            config,
+            credential,
+            reqwest::Method::POST,
+            url,
+            Some(body),
+            off,
+        )?;
         let reply = client
             .call(Request::Provider(call))
             .await
             .map_err(ProviderError::Broker)?;
-        let Reply::Provider { status, body } = reply else {
+        let Reply::Provider { status, body, .. } = reply else {
             return Err(ProviderError::UnexpectedReply);
         };
         check(
@@ -1941,10 +2173,44 @@ async fn stream_brokered(
         )?;
         return sink.feed(&body).await;
     }
-    let mut stream = client
-        .provider_stream(call)
-        .await
-        .map_err(ProviderError::Broker)?;
+    let negotiate = Negotiation::for_config(config, Some(client.version()));
+    let mut retried = false;
+    let mut stream = loop {
+        let mode = msgpack_mode(negotiate.as_ref(), true, retried);
+        let call = provider_call(
+            config,
+            credential,
+            reqwest::Method::POST,
+            url.clone(),
+            Some(body),
+            mode,
+        )?;
+        let stream = client
+            .provider_stream(call)
+            .await
+            .map_err(ProviderError::Broker)?;
+        let sent = mode == a206_broker::MsgPack::Body;
+        let refused = negotiate
+            .as_ref()
+            .is_some_and(|negotiate| negotiate.answered(stream.msgpack(), stream.status(), sent));
+        if refused && !retried {
+            retried = true;
+            // Read the refusal to its end (the broker relays no error body)
+            // so the connection is free for the next call.
+            let mut stream = stream;
+            while stream
+                .next()
+                .await
+                .map_err(ProviderError::Broker)?
+                .is_some()
+            {}
+            continue;
+        }
+        break stream;
+    };
+    if stream.msgpack() {
+        sink.format = Format::MsgPack(crate::msgpack::Frames::default());
+    }
     let status = stream.status();
     check(
         (200..300).contains(&status),
@@ -2014,6 +2280,22 @@ impl StreamedReply {
             return Ok(Appended::default());
         }
         let value: Value = serde_json::from_str(&event.data).map_err(ProviderError::Event)?;
+        self.value(value)
+    }
+    /// Apply one MessagePack-framed event: the value its SSE `data` would
+    /// hold as JSON, and OpenAI's `[DONE]` as a string.
+    fn frame(&mut self, value: Value) -> Result<Appended> {
+        if self.ended {
+            return Ok(Appended::default());
+        }
+        if self.api == ProviderApi::OpenAi && value.as_str() == Some("[DONE]") {
+            self.ended = true;
+            return Ok(Appended::default());
+        }
+        self.value(value)
+    }
+    /// Apply one decoded event.
+    fn value(&mut self, value: Value) -> Result<Appended> {
         let tokens = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
         let mut thought: Option<String> = None;
         let delta = match self.api {
@@ -2306,6 +2588,7 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 /// The machine code of a failed response's body, read up to
 /// [`MAX_ERROR_BODY`]. Nothing else of the body is kept.
 async fn error_code(response: reqwest::Response) -> Option<String> {
+    let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(Ok(part)) = stream.next().await {
@@ -2314,7 +2597,14 @@ async fn error_code(response: reqwest::Response) -> Option<String> {
             return None;
         }
     }
-    body_error_code(&body)
+    if msgpack {
+        short_code(
+            crate::msgpack::decode(&body).ok()?.get("error")?,
+            &["code", "type"],
+        )
+    } else {
+        body_error_code(&body)
+    }
 }
 /// `error.code`, else `error.type`, of an OpenAI- or Anthropic-style error
 /// body, when it is a short machine code.
@@ -2411,6 +2701,96 @@ pub(crate) fn message_content(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn messagepack_is_negotiated_only_where_it_can_help_and_be_relayed() {
+        let config = |api, base_url: &str| ProviderConfig {
+            id: Id::new_v4(),
+            label: String::new(),
+            base_url: base_url.to_owned(),
+            credential: Some(Id::new_v4().to_string()),
+            api,
+            shared: false,
+        };
+        let current = Some(a206_broker::MSGPACK_VERSION);
+        let older = Some(a206_broker::MSGPACK_VERSION - 1);
+        for base in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let local = config(ProviderApi::OpenAi, base);
+            assert!(Negotiation::for_config(&local, None).is_some(), "{base}");
+            assert!(Negotiation::for_config(&local, current).is_some(), "{base}");
+            assert!(Negotiation::for_config(&local, older).is_none(), "{base}");
+        }
+        // A sealed environment's shared call stays JSON.
+        let mut relayed = config(ProviderApi::OpenAi, "http://127.0.0.1:8080/v1");
+        relayed.shared = true;
+        assert!(Negotiation::for_config(&relayed, current).is_none());
+        let hosted = config(ProviderApi::OpenAi, "https://example.test/v1");
+        assert!(Negotiation::for_config(&hosted, None).is_some());
+        assert!(Negotiation::for_config(&hosted, current).is_none());
+        for api in [ProviderApi::Anthropic, ProviderApi::Gemini] {
+            let local = config(api, "http://127.0.0.1:8080/v1");
+            assert!(Negotiation::for_config(&local, None).is_none());
+            assert!(Negotiation::for_config(&local, current).is_none());
+        }
+        // An older broker never gets a MessagePack body, even for an
+        // endpoint already known to read one.
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            20000 + Id::new_v4().as_u128() % 40000
+        );
+        crate::msgpack::ENDPOINTS.answered(&base, true);
+        let learned = config(ProviderApi::OpenAi, &base);
+        let none = Negotiation::for_config(&learned, older);
+        assert_eq!(
+            msgpack_mode(none.as_ref(), true, false),
+            a206_broker::MsgPack::Off
+        );
+        let call = provider_call(
+            &learned,
+            "key",
+            reqwest::Method::POST,
+            Url::parse(&base).unwrap(),
+            Some(&json!({"stream": true})),
+            msgpack_mode(none.as_ref(), true, false),
+        )
+        .unwrap();
+        assert_eq!(call.msgpack, a206_broker::MsgPack::Off);
+        assert_eq!(
+            serde_json::from_slice::<Value>(call.body.as_deref().unwrap()).unwrap(),
+            json!({"stream": true})
+        );
+        let some = Negotiation::for_config(&learned, current);
+        assert_eq!(
+            msgpack_mode(some.as_ref(), true, false),
+            a206_broker::MsgPack::Body
+        );
+        assert_eq!(
+            msgpack_mode(some.as_ref(), true, true),
+            a206_broker::MsgPack::Accept
+        );
+        assert_eq!(
+            msgpack_mode(some.as_ref(), false, false),
+            a206_broker::MsgPack::Accept
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_messagepack_body_is_bounded_while_it_is_encoded() {
+        let small = json!({"messages": ["a"]});
+        assert_eq!(
+            crate::msgpack::decode(&bounded_msgpack(&small).unwrap()).unwrap(),
+            small
+        );
+        let large = json!({"messages": ["a".repeat(a206_broker::MAX_PROVIDER_BODY)]});
+        assert!(matches!(
+            bounded_msgpack(&large),
+            Err(ProviderError::RequestTooLarge { .. })
+        ));
+    }
     fn provider(api: ProviderApi) -> ProviderConfig {
         ProviderConfig {
             id: Id::new_v4(),
