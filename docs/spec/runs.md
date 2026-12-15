@@ -241,8 +241,8 @@ today's subagents, kept separate from tickets (decision D-05).
   thought tokens MUST count as output for budgets and usage. A coding
   backend MUST pass the effort to its runtime. A conversation's effort that
   its model's current listing no longer offers (a Joshua model that was
-  unloaded lists none) MUST be left out of the request, not refused, so the
-  provider's own default applies.
+  unloaded lists none) MUST be left out of the request or runtime call, not
+  refused, so the provider's or runtime's own default applies.
 - **RUN-093** Where a listing offers `none`, clients MUST show it as turning
   reasoning off, and `/effort off` MUST choose it unless the listing has its
   own `off`.
