@@ -231,7 +231,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-074a | Conforms | `attach::redact` with `a206-leak-scan`, on path reads and again in `Send` for every attachment; chips say "credentials removed". The request journal still records a client's `Send` before it is cleaned, as it records every request |
 | RUN-075, RUN-076 | Conforms | `attach::Rules::check`, `attach::suggest` |
 | RUN-077 | Conforms | `provider::text_content`; folder chips in the composer and on sent messages |
-| RUN-078 | Missing | Waits on the folder grants of D-19; until then attaching grants nothing, and the agent sees only what was read into the message |
+| RUN-078 | Conforms | `Gateway::grant_attached_folders` in `Send`, before the message is stored: a read grant held by the conversation, no expiry; a folder inside the project, a file, or a folder the conversation already holds for writing or for good grants nothing new (provider_flow test) |
 | RUN-080 | Conforms | `Message::timing` set by `PartialReply` for native rounds and coding-backend runs (tool_loop test `each_step_of_a_run_records_when_it_started_and_ended`) |
 | RUN-081 | Conforms | `ToolCall::timing`, stamped when a call starts running and when it settles (`run::stamp`) |
 | RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |

@@ -2916,6 +2916,11 @@ impl Gateway {
                 && text.len() <= 128 * 1024,
             GatewayError::Invalid("message must be 1–131072 bytes"),
         )?;
+        // Before the message is stored, so a folder that cannot be granted
+        // refuses the message rather than reaching a model that cannot read
+        // it. The grant stays if the run is refused later: the user chose
+        // the folder for this conversation.
+        self.grant_attached_folders(id, &attachments)?;
         let (token, selection, thread, prompt, backend, programs, workspace, root) = {
             let mut store = self.lock()?;
             // Admit the message only with room for it and for the
