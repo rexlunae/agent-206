@@ -1496,7 +1496,14 @@ impl Gateway {
                 existing.binary_path = None;
                 existing.host_backends = None;
             }
-            existing.config = config.clone();
+            // A client from before expert placement existed sends none; the
+            // stored choice survives its edits. The current editor always
+            // states a placement, so it can still go back to the default.
+            let mut config = config.clone();
+            if config.options.expert_placement.is_none() {
+                config.options.expert_placement = existing.config.options.expert_placement.clone();
+            }
+            existing.config = config;
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
         } else {

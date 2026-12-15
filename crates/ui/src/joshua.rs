@@ -22,10 +22,9 @@ const DEVICE_CHOICES: &[(&str, &str)] = &[
 ];
 
 const EXPERT_PLACEMENT_CHOICES: &[(&str, &str)] = &[
-    ("", "Host (default)"),
     ("auto", "Auto"),
     ("device", "Device (GPU)"),
-    ("host", "Host (RAM)"),
+    ("host", "Host (RAM, default)"),
 ];
 
 /// Validation problem for the instance add/edit form.
@@ -74,7 +73,7 @@ impl InstanceDraft {
             models_dir: DEFAULT_JOSHUA_MODELS_DIR.to_owned(),
             device: String::new(),
             n_ctx: String::new(),
-            expert_placement: String::new(),
+            expert_placement: "host".to_owned(),
             tool_call_parser: String::new(),
             workers: String::new(),
             credential: String::new(),
@@ -121,7 +120,14 @@ impl InstanceDraft {
                 .n_ctx
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
-            expert_placement: config.options.expert_placement.clone().unwrap_or_default(),
+            // A missing placement is the default, host, shown as chosen so
+            // saving states it; the CLI's aliases (`gpu`, `vram`, `cpu`,
+            // `ram`) map to the options the picker offers.
+            expert_placement: match config.options.expert_placement.as_deref().map(str::trim) {
+                Some("gpu" | "vram") => "device".to_owned(),
+                Some("cpu" | "ram") | None => "host".to_owned(),
+                Some(placement) => placement.to_owned(),
+            },
             tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
             workers: config.options.workers.join(", "),
             credential: config.credential.clone().unwrap_or_default(),
@@ -1685,7 +1691,15 @@ mod tests {
     #[test]
     fn instance_draft_passes_expert_placement() {
         let mut draft = InstanceDraft::local_preset(8331);
-        assert_eq!(draft.validate().unwrap().options.expert_placement, None);
+        assert_eq!(
+            draft
+                .validate()
+                .unwrap()
+                .options
+                .expert_placement
+                .as_deref(),
+            Some("host")
+        );
         draft.expert_placement = " auto ".into();
         assert_eq!(
             draft
@@ -1699,6 +1713,21 @@ mod tests {
         draft.expert_placement = "host".into();
         let config = draft.validate().unwrap();
         assert_eq!(config.options.expert_placement.as_deref(), Some("host"));
+        assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
+        // Aliases the CLI stores verbatim open on the option they mean, so
+        // tabbing past the picker keeps them.
+        for (stored, shown) in [
+            ("gpu", "device"),
+            (" vram ", "device"),
+            ("cpu", "host"),
+            ("ram", "host"),
+        ] {
+            let mut config = config.clone();
+            config.options.expert_placement = Some(stored.into());
+            assert_eq!(InstanceDraft::from_config(&config).expert_placement, shown);
+        }
+        let mut config = config;
+        config.options.expert_placement = None;
         assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
     }
 
