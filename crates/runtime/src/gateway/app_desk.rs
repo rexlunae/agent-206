@@ -14,31 +14,48 @@ use serde_json::Value;
 /// Longest line of why an agent's file cannot be used, in characters.
 const MAX_REASON: usize = 240;
 
-/// `text` with whatever it quotes ("…", '…' or `…`) left out, so a parser's
-/// message names what is wrong without repeating the file's values.
-fn unquoted(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut open: Option<char> = None;
-    for c in text.chars() {
-        match open {
-            Some(quote) if c == quote => {
-                out.push('…');
-                out.push(c);
-                open = None;
-            }
-            Some(_) => {}
-            None => {
-                out.push(c);
-                if matches!(c, '"' | '\'' | '`') {
-                    open = Some(c);
-                }
-            }
-        }
+/// What a TOML error says that names no value from the file: where it is
+/// (the parser's own `line N, column M` header) and which of the parser's
+/// known kinds of problem it is. Anything else a parser or serde message
+/// holds may repeat the file's text, so it is left out.
+fn toml_reason(error: &toml::de::Error) -> String {
+    const KINDS: [&str; 12] = [
+        "duplicate key",
+        "invalid type",
+        "invalid value",
+        "invalid length",
+        "unknown field",
+        "missing field",
+        "unknown variant",
+        "unclosed array",
+        "unclosed table",
+        "invalid string",
+        "invalid number",
+        "expected",
+    ];
+    let text = error.to_string();
+    let place = text
+        .lines()
+        .next()
+        .filter(|line| {
+            line.strip_prefix("TOML parse error at line ")
+                .is_some_and(|rest| {
+                    rest.chars().all(|c| {
+                        c.is_ascii_digit() || matches!(c, ',' | ' ') || "column".contains(c)
+                    })
+                })
+        })
+        .map(|line| line.trim_start_matches("TOML parse error at ").to_owned());
+    let message = error.message().trim_start();
+    let kind = KINDS
+        .iter()
+        .find(|kind| message.starts_with(*kind))
+        .copied()
+        .unwrap_or("not valid TOML for an agent");
+    match place {
+        Some(place) => format!("{kind} at {place}"),
+        None => kind.to_owned(),
     }
-    if open.is_some() {
-        out.push('…');
-    }
-    out
 }
 
 /// The state and settings the app tools read and change through.
@@ -154,9 +171,9 @@ impl AppDesk {
     }
 
     /// The agent `id` as its file defines it, or why its file cannot be
-    /// used: each cause's first line, and for a TOML error its message
-    /// without what it quotes, so nothing repeats the file's text (its
-    /// personality or instructions).
+    /// used: each cause's first line, and for a TOML error only where it is
+    /// and what kind of problem (`toml_reason`), so nothing repeats the
+    /// file's text (its personality or instructions).
     pub fn agent(
         &self,
         id: &str,
@@ -171,10 +188,9 @@ impl AppDesk {
                 let mut reasons = Vec::new();
                 let mut next: Option<&dyn std::error::Error> = Some(cause.as_ref());
                 while let Some(error) = next {
-                    // A TOML error's own text quotes the file; its message
-                    // alone says what is wrong, with quoted values removed.
+                    // A TOML error's own text quotes the file.
                     let text = match error.downcast_ref::<toml::de::Error>() {
-                        Some(parse) => unquoted(parse.message()),
+                        Some(parse) => toml_reason(parse),
                         None => error.to_string(),
                     };
                     let line = text.lines().next().unwrap_or_default();
@@ -417,18 +433,24 @@ mod tests {
 
 #[cfg(test)]
 mod quoting {
-    use super::unquoted;
+    use super::toml_reason;
+
+    fn reason(text: &str) -> String {
+        toml_reason(&toml::from_str::<a206_core::AgentDraft>(text).unwrap_err())
+    }
 
     #[test]
-    fn quoted_values_are_left_out() {
-        assert_eq!(
-            unquoted("invalid type: string \"secret\", expected a sequence"),
-            "invalid type: string \"…\", expected a sequence"
+    fn a_toml_reason_says_where_and_what_without_values() {
+        let secret = "s`e\"c'ret";
+        let duplicate = reason("name = \"a\"\nname = \"b\"\n");
+        assert!(
+            duplicate.starts_with("duplicate key at line 2"),
+            "{duplicate}"
         );
-        assert_eq!(
-            unquoted("unknown field `pass`, expected one of `a`"),
-            "unknown field `…`, expected one of `…`"
-        );
-        assert_eq!(unquoted("unclosed 'tail"), "unclosed '…");
+        let unclosed = reason(&format!("personality = \"{}\"\nrole = [\n", "x"));
+        assert!(unclosed.contains("line"), "{unclosed}");
+        let typed = reason(&format!("function = \"{}\"\n", secret.replace('"', "")));
+        assert!(!typed.contains("s`e") && !typed.contains("ret"), "{typed}");
+        assert!(!reason(&format!("function = '{secret}'\n")).contains("ret"));
     }
 }
