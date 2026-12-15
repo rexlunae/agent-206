@@ -19,7 +19,7 @@ const MAX_REASON: usize = 240;
 /// known kinds of problem it is. Anything else a parser or serde message
 /// holds may repeat the file's text, so it is left out.
 fn toml_reason(error: &toml::de::Error) -> String {
-    const KINDS: [&str; 12] = [
+    const KINDS: [&str; 13] = [
         "duplicate key",
         "invalid type",
         "invalid value",
@@ -28,6 +28,7 @@ fn toml_reason(error: &toml::de::Error) -> String {
         "missing field",
         "unknown variant",
         "unclosed array",
+        "unclosed array table",
         "unclosed table",
         "invalid string",
         "invalid number",
@@ -47,9 +48,11 @@ fn toml_reason(error: &toml::de::Error) -> String {
         })
         .map(|line| line.trim_start_matches("TOML parse error at ").to_owned());
     let message = error.message().trim_start();
+    // The longest kind that matches, so one never shadows a longer one.
     let kind = KINDS
         .iter()
-        .find(|kind| message.starts_with(*kind))
+        .filter(|kind| message.starts_with(*kind))
+        .max_by_key(|kind| kind.len())
         .copied()
         .unwrap_or("not valid TOML for an agent");
     match place {
@@ -449,6 +452,8 @@ mod quoting {
         );
         let unclosed = reason(&format!("personality = \"{}\"\nrole = [\n", "x"));
         assert!(unclosed.contains("line"), "{unclosed}");
+        let header = reason("name = \"a\"\n[[helper_models]\n");
+        assert!(header.starts_with("unclosed array table"), "{header}");
         let typed = reason(&format!("function = \"{}\"\n", secret.replace('"', "")));
         assert!(!typed.contains("s`e") && !typed.contains("ret"), "{typed}");
         assert!(!reason(&format!("function = '{secret}'\n")).contains("ret"));
