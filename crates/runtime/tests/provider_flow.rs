@@ -520,6 +520,54 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
         canonical.display().to_string()
     )));
     assert!(sent.contains(&format!("==> {file} <==\n{body}")));
+    // Attaching the folder let this conversation read it, and only that.
+    let holder = a206_core::folders::FolderHolder::Conversation { id: thread.id };
+    let grants = |gateway: &Gateway| -> Vec<a206_core::folders::FolderGrant> {
+        gateway.snapshot().unwrap().settings.folder_grants
+    };
+    let held = grants(&gateway);
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (
+            &held[0].path,
+            held[0].write,
+            &held[0].holder,
+            held[0].expires_at
+        ),
+        (&canonical, false, &holder, None)
+    );
+    // A conversation already allowed to write there keeps that.
+    assert_eq!(
+        run(
+            &gateway,
+            Command::GrantFolder {
+                grant: a206_core::folders::FolderGrantDraft {
+                    path: canonical.clone(),
+                    write: true,
+                    holder: holder.clone(),
+                    seconds: None,
+                },
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let Reply::Thread(_) = run(
+        &gateway,
+        Command::Send {
+            thread: thread.id,
+            text: Id::new_v4().to_string(),
+            attachments: read.attachments.clone(),
+            images: vec![],
+        },
+    )
+    .await
+    else {
+        panic!("send the folder again")
+    };
+    let held = grants(&gateway);
+    assert_eq!(held.len(), 1);
+    assert!(held[0].write);
     let Reply::Thread(unchanged) = run(
         &gateway,
         Command::ConfigureThread {
@@ -651,7 +699,7 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     drop(gateway);
     let restored = Gateway::open(dir.path()).unwrap().snapshot().unwrap();
     // The folder's message keeps where it was read from.
-    assert_eq!(restored.threads[0].messages.len(), 6);
+    assert_eq!(restored.threads[0].messages.len(), 8);
     assert!(restored.threads[0].effort.is_none());
     assert_eq!(restored.threads[0].messages[0].attachments, vec![attached]);
     assert_eq!(

@@ -78,3 +78,79 @@ impl Gateway {
         Ok(Reply::Ok)
     }
 }
+
+impl Gateway {
+    /// Attaching a folder outside conversation `thread`'s project is the
+    /// user's consent for the conversation to read it (RUN-078, D-20): each
+    /// such folder gets a read grant held by the conversation, kept until the
+    /// user revokes it, as answering a folder request "this conversation"
+    /// does. A file grants nothing. A folder the conversation already holds
+    /// for writing, or for good, is left as it is, so attaching never
+    /// narrows a grant.
+    pub(super) fn grant_attached_folders(
+        &self,
+        thread: Id,
+        attachments: &[a206_core::TextAttachment],
+    ) -> Result<()> {
+        let folders: Vec<&std::path::Path> = attachments
+            .iter()
+            .filter_map(|attachment| attachment.path.as_ref())
+            .filter(|path| path.kind == a206_core::PathKind::Directory)
+            .map(|path| std::path::Path::new(&path.path))
+            .collect();
+        if folders.is_empty() {
+            return Ok(());
+        }
+        let (root, project) = {
+            let store = self.lock()?;
+            let project = store.thread(thread)?.project;
+            let project = project
+                .map(|id| super::project_root(&store, id))
+                .transpose()?
+                .map(|root| std::fs::canonicalize(&root).unwrap_or(root));
+            (store.root.clone(), project)
+        };
+        let protected = Protected::new(&root);
+        let mut granted = Vec::new();
+        for folder in folders {
+            let path = protected.folder(folder)?;
+            if project
+                .as_deref()
+                .is_some_and(|project| path.starts_with(project))
+            {
+                continue;
+            }
+            granted.push(path);
+        }
+        if granted.is_empty() {
+            return Ok(());
+        }
+        let at = crate::provider::now();
+        let mut store = self.lock()?;
+        store.thread(thread)?;
+        let previous = store.state.settings.folder_grants.clone();
+        let mut changed = false;
+        for path in granted {
+            let held = previous.iter().any(|grant| {
+                grant.holder == (FolderHolder::Conversation { id: thread })
+                    && grant.expires_at.is_none_or(|end| end > at)
+                    && path.starts_with(&grant.path)
+                    && (grant.write || grant.expires_at.is_none())
+            });
+            if held {
+                continue;
+            }
+            let grant = crate::folders::for_conversation(thread, path, false, None, None, at);
+            if let Err(error) = crate::folders::add(&mut store.state, grant, at) {
+                store.state.settings.folder_grants = previous;
+                return Err(error.into());
+            }
+            changed = true;
+        }
+        if changed && let Err(error) = store.persist(Some(EventKind::SettingsChanged)) {
+            store.state.settings.folder_grants = previous;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
