@@ -49,8 +49,11 @@ fn calls_for(
     HostCalls {
         skills_root: store.lock().unwrap().root.join("skills"),
         project_skills: None,
+        folders: None,
+        folder: None,
         extension: id.into(),
         effective: effective.iter().copied().collect(),
+        declared: effective.iter().copied().collect(),
         current: None,
         workspace,
         store: Arc::clone(store),
@@ -137,10 +140,15 @@ async fn workspace_calls_stay_inside_the_root() {
     std::fs::write(root.join("big.bin"), vec![0; MAX_FILE as usize + 1]).unwrap();
     let mut host = workspace_calls(&store, Some(root.clone()), &[Capability::ReadWorkspace]);
     let outside = dir.path().join("outside.txt");
-    for path in ["../outside.txt", outside.to_str().unwrap()] {
+    // A relative escape is invalid; an absolute path outside the project
+    // and every granted folder is refused (FILE-040).
+    for (path, expected) in [
+        ("../outside.txt", HostErrorCode::Invalid),
+        (outside.to_str().unwrap(), HostErrorCode::Denied),
+    ] {
         assert_eq!(
             code(host.handle(read(path)).await),
-            Some(HostErrorCode::Invalid),
+            Some(expected),
             "{path}"
         );
     }
@@ -183,6 +191,70 @@ async fn workspace_calls_stay_inside_the_root() {
     );
 }
 
+/// A call in a granted folder uses no more than the invoked tool declares,
+/// and the folder is opened without following links (FILE-040, FILE-041).
+#[tokio::test]
+async fn granted_folders_keep_to_the_tool_and_to_the_folder_granted() {
+    let (dir, store) = store();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let granted = base.join("granted");
+    let elsewhere = base.join("elsewhere");
+    for folder in [&granted, &elsewhere] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    std::fs::write(granted.join("a.txt"), "inside").unwrap();
+    std::fs::write(elsewhere.join("a.txt"), "secret").unwrap();
+    let thread = a206_core::Thread::new("t".into(), a206_core::Mode::Chat);
+    let id = thread.id;
+    {
+        let mut held = store.lock().unwrap();
+        held.state.threads.push(thread);
+        held.state
+            .settings
+            .folder_grants
+            .push(crate::folders::for_conversation(
+                id,
+                granted.clone(),
+                true,
+                None,
+                None,
+                0,
+            ));
+    }
+    let mut calls = workspace_calls(
+        &store,
+        None,
+        &[Capability::ReadWorkspace, Capability::WriteWorkspace],
+    );
+    calls.declared = [Capability::ReadWorkspace].into();
+    calls.folders = Some(id);
+    let file = |folder: &std::path::Path, name: &str| folder.join(name).display().to_string();
+    assert_eq!(
+        calls.handle(read(&file(&granted, "a.txt"))).await,
+        HostReply::File(b"inside".to_vec().into())
+    );
+    assert_eq!(
+        code(
+            calls
+                .handle(write(&file(&granted, "b.txt"), "x", false))
+                .await
+        ),
+        Some(HostErrorCode::Denied),
+        "the tool declares only reading, though the folder allows writing"
+    );
+    assert!(!granted.join("b.txt").exists());
+    #[cfg(unix)]
+    {
+        std::fs::rename(&granted, base.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &granted).unwrap();
+        assert_eq!(
+            code(calls.handle(read(&file(&granted, "a.txt"))).await),
+            Some(HostErrorCode::Denied),
+            "a folder replaced by a link is refused"
+        );
+    }
+}
+
 fn write(path: &str, contents: &str, overwrite: bool) -> HostRequest {
     HostRequest::WriteFile {
         path: path.into(),
@@ -217,9 +289,14 @@ async fn writes_need_the_write_grant_and_stay_inside_the_root() {
         "sub/../../outside.txt",
         "",
     ] {
+        let expected = if path.starts_with('/') {
+            HostErrorCode::Denied
+        } else {
+            HostErrorCode::Invalid
+        };
         assert_eq!(
             code(host.handle(write(path, &body, true)).await),
-            Some(HostErrorCode::Invalid),
+            Some(expected),
             "{path:?}"
         );
     }
@@ -1033,6 +1110,7 @@ async fn policy_is_checked_before_the_guest_runs() {
         ceiling: None,
         current: None,
         project_skills: None,
+        folders: None,
     };
     let kind = |error: ExtensionError| crate::error::report(&error).kind;
     use a206_core::extension::Value;

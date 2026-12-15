@@ -425,6 +425,7 @@ pub enum Setting {
     Skills,
     ProgramDirectories,
     GitCredentials,
+    FolderGrants,
 }
 
 /// The theme designs clients offer, by name. The UI checks this against its
@@ -484,7 +485,7 @@ pub enum SettingError {
 }
 
 impl Setting {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::ThemeDesign,
         Self::ThemePalette,
         Self::ThemeScheme,
@@ -501,6 +502,7 @@ impl Setting {
         Self::Skills,
         Self::ProgramDirectories,
         Self::GitCredentials,
+        Self::FolderGrants,
     ];
 
     pub fn name(self) -> &'static str {
@@ -521,6 +523,7 @@ impl Setting {
             Self::Skills => "skills",
             Self::ProgramDirectories => "program_directories",
             Self::GitCredentials => "git_credentials",
+            Self::FolderGrants => "folder_grants",
         }
     }
 
@@ -550,6 +553,7 @@ impl Setting {
             Self::Skills => "Approved skills",
             Self::ProgramDirectories => "Program directories",
             Self::GitCredentials => "Git credentials per forge",
+            Self::FolderGrants => "Folders agents may use outside projects",
         }
     }
 
@@ -564,7 +568,7 @@ impl Setting {
             Self::Providers | Self::CodingBackends | Self::SearchServices => Place::Connections,
             Self::Messengers => Place::Messengers,
             Self::McpServers | Self::Skills => Place::Extensions,
-            Self::ProgramDirectories | Self::GitCredentials => Place::Tools,
+            Self::ProgramDirectories | Self::GitCredentials | Self::FolderGrants => Place::Tools,
         }
     }
 
@@ -589,7 +593,8 @@ impl Setting {
             | Self::McpServers
             | Self::Skills
             | Self::ProgramDirectories
-            | Self::GitCredentials => Guard::User,
+            | Self::GitCredentials
+            | Self::FolderGrants => Guard::User,
         }
     }
 
@@ -736,6 +741,20 @@ impl Setting {
                             "origin": git.origin,
                             "username": git.username,
                             "credential": git.credential,
+                        })
+                    })
+                    .collect(),
+            ),
+            Self::FolderGrants => Value::Array(
+                settings
+                    .folder_grants
+                    .iter()
+                    .map(|grant| {
+                        json!({
+                            "path": grant.path,
+                            "write": grant.write,
+                            "holder": grant.holder,
+                            "expires_at": grant.expires_at,
                         })
                     })
                     .collect(),

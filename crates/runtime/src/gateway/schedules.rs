@@ -435,6 +435,7 @@ impl Gateway {
                 gateway.scope(thread).ok().map(|scope| scope.capabilities)
             })),
             project_skills: None,
+            folders: None,
         };
         let output = self
             .extensions

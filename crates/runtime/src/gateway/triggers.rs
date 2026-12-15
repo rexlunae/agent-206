@@ -1020,6 +1020,7 @@ impl Gateway {
                     .map(|(_, capabilities)| capabilities)
             })),
             project_skills: None,
+            folders: None,
         };
         let output = self
             .extensions

@@ -12,6 +12,8 @@ mod environments_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod extension_cli;
 #[cfg(not(target_arch = "wasm32"))]
+mod folders_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
@@ -185,6 +187,12 @@ mod native {
             /// List only this project's staffing: its ID or exact name.
             #[arg(long)]
             project: Option<String>,
+        },
+        /// List the folders agents may use outside a project, with who may
+        /// use each and until when; or grant or revoke one.
+        Folders {
+            #[command(subcommand)]
+            command: Option<crate::folders_cli::FoldersAction>,
         },
         /// List the gateways paired with this one, pair one or unpair one.
         Peer {
@@ -1532,6 +1540,9 @@ mod native {
                 }
                 if let Action::Peer { command } = action {
                     return crate::peer_cli::run(&client, command).await;
+                }
+                if let Action::Folders { command } = action {
+                    return crate::folders_cli::run(&client, command).await;
                 }
                 if let Action::Profiles = action {
                     return crate::profiles_cli::run(&client).await;

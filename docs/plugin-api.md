@@ -21,7 +21,14 @@ and an `overview` panel. `apply_patch` reads a unified diff (`git diff` or
 `diff -u`) in the guest, with several files and hunks, created files
 (`/dev/null` old side) and deleted ones; renames, mode and binary changes and
 quoted paths are refused, as is a hunk with more or fewer lines than the
-counts in its `@@` header. The write tools need a separate `write_workspace` grant. It also bundles
+counts in its `@@` header. The write tools need a separate `write_workspace` grant.
+A relative path names a project file. An absolute path (or one starting with
+`~/`) names a file in the project or in a folder the user granted the
+conversation outside any project (docs/spec/authority.md, FILE-040): the host
+routes each file call by its paths, opens a granted folder with cap-std like a
+project, checks the grant again on every call, and puts the folder back in
+front of the paths a reply names. The `request_folder_access` native tool asks
+the user for such a folder. It also bundles
 `agent206.git` (`plugins/git`) with `git_status`, `git_log`, `git_branches`,
 `git_tags` and `git_diff` tools under the `git_read` grant, `git_stage`,
 `git_commit`, `git_branch_create` and `git_tag_create` tools under their own

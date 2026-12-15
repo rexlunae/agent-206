@@ -9,6 +9,7 @@ use fc_dioxus::prelude::*;
 /// What the page's dialog is adding.
 #[derive(Clone, Copy, PartialEq)]
 enum Adding {
+    Folder,
     Directory,
     Credential,
 }
@@ -22,9 +23,11 @@ pub(crate) fn ToolsContent() -> Element {
         if let Some(report) = removing.rejected() {
             crate::error::ErrorNotice { report, title: "Not saved".to_string(), dismiss: move |()| removing.dismiss() }
         }
+        crate::folders::FolderGrants { removing, onadd: move |_| adding.set(Some(Adding::Folder)) }
         ProgramDirectories { removing, onadd: move |_| adding.set(Some(Adding::Directory)) }
         GitCredentials { removing, onadd: move |_| adding.set(Some(Adding::Credential)) }
         match adding() {
+            Some(Adding::Folder) => rsx! { crate::folders::AddFolder { onclose: move |_| adding.set(None) } },
             Some(Adding::Directory) => rsx! { AddDirectory { onclose: move |_| adding.set(None) } },
             Some(Adding::Credential) => rsx! { AddGitCredential { onclose: move |_| adding.set(None) } },
             None => rsx! {},
@@ -35,7 +38,7 @@ pub(crate) fn ToolsContent() -> Element {
 #[component]
 pub(crate) fn Tools() -> Element {
     rsx! { PageFrame { icon: IconName::GitBranch, title: "Commands & git",
-        description: "What agents' sandboxed commands may run, and the credentials their git tools use.",
+        description: "Folders agents may use outside projects, what their sandboxed commands may run, and the credentials their git tools use.",
         ToolsContent {}
     } }
 }
