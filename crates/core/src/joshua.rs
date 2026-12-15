@@ -324,7 +324,34 @@ pub struct JoshuaInstanceState {
     pub installed_backends: Option<Vec<JoshuaBackend>>,
 }
 
+/// Where Agent 206 installs each Joshua build, relative to the host account's
+/// `$HOME`: `<dir>/<key>/bin/joshua`, the key being the build's sorted Cargo
+/// features joined by `-`, or `cpu`.
+pub const JOSHUA_BUILDS_DIR: &str = ".cargo/joshua-builds";
+
+/// The backends of the build whose executable is at `path`, when `path` is
+/// inside one of Agent 206's build roots; `None` for any other executable.
+pub fn joshua_build_at(path: &str) -> Option<Vec<JoshuaBackend>> {
+    let marker = format!("/{JOSHUA_BUILDS_DIR}/");
+    let (_, rest) = path.rsplit_once(&marker)?;
+    let key = rest.strip_suffix("/bin/joshua")?;
+    if key == "cpu" {
+        return Some(Vec::new());
+    }
+    key.split('-').map(|name| name.parse().ok()).collect()
+}
+
 impl JoshuaInstanceState {
+    /// The backends the joshua this instance runs was built with: what it
+    /// installed, else the build the detected executable's path names (one
+    /// installed by another instance on the same account); `None` when the
+    /// executable was built outside Agent 206 or none was found.
+    pub fn built_backends(&self) -> Option<Vec<JoshuaBackend>> {
+        self.installed_backends
+            .clone()
+            .or_else(|| joshua_build_at(self.binary_path.as_deref()?))
+    }
+
     pub fn new(config: JoshuaInstanceConfig) -> Self {
         Self {
             config,
@@ -378,4 +405,25 @@ pub struct HubGgufFile {
     pub sha256: Option<String>,
     /// Direct download URL on Hugging Face.
     pub download_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_is_named_by_its_root() {
+        let at = |key: &str| format!("/home/u/{JOSHUA_BUILDS_DIR}/{key}/bin/joshua");
+        assert_eq!(joshua_build_at(&at("cpu")), Some(Vec::new()));
+        assert_eq!(
+            joshua_build_at(&at("cuda-vulkan")),
+            Some(vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan])
+        );
+        assert_eq!(joshua_build_at(&at("cuda-bogus")), None);
+        assert_eq!(joshua_build_at("/home/u/.cargo/bin/joshua"), None);
+        assert_eq!(
+            joshua_build_at(&format!("/home/u/{JOSHUA_BUILDS_DIR}/cuda/bin/other")),
+            None
+        );
+    }
 }

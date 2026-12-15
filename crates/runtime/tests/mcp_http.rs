@@ -384,6 +384,7 @@ async fn an_agent_calls_a_remote_server_only_with_the_vaults_leave_to_use_its_cr
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,

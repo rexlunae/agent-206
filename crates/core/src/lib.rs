@@ -36,9 +36,9 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JoshuaBackend, JoshuaHost,
+    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend, JoshuaHost,
     JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState,
-    JoshuaServeOptions, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend,
+    JoshuaServeOptions, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
@@ -479,6 +479,11 @@ pub struct ModelInfo {
     pub reasoning: Option<bool>,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// The API takes the effort as a `reasoning: {effort}` object
+    /// (OpenRouter's catalog describes reasoning that way) rather than as a
+    /// top-level `reasoning_effort` (OpenAI and most compatible servers).
+    #[serde(default)]
+    pub reasoning_object: bool,
     /// Whether the models API reports that the model accepts images;
     /// `None` when it does not say.
     #[serde(default)]
@@ -693,6 +698,60 @@ pub enum RunState {
 pub struct TextAttachment {
     pub name: String,
     pub text: String,
+    /// Set when the gateway read the text from a file or folder on its own
+    /// host that the user named ([`Command::AttachPaths`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<AttachedPath>,
+    /// Kinds of credential-shaped text the gateway removed from `text`, in
+    /// name order, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redacted: Vec<String>,
+}
+impl TextAttachment {
+    /// A text document a client read itself.
+    pub fn new(name: String, text: String) -> Self {
+        Self {
+            name,
+            text,
+            path: None,
+            redacted: Vec::new(),
+        }
+    }
+}
+/// Whether an attached path is a file or a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKind {
+    File,
+    Directory,
+}
+/// Where the gateway read an attachment from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedPath {
+    /// The canonical path on the gateway's host.
+    pub path: String,
+    pub kind: PathKind,
+    /// Files whose contents the attachment includes.
+    pub included: u32,
+    /// Files listed whose contents were left out: binary files, images and
+    /// files that did not fit the message's budget.
+    pub omitted: u32,
+    /// The listing stopped before the end of the folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+/// One completion for a path the user is typing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathSuggestion {
+    /// The path as the user would type it, a folder ending in `/`.
+    pub path: String,
+    pub kind: PathKind,
+}
+/// What [`Command::AttachPaths`] read.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttachedPaths {
+    pub attachments: Vec<TextAttachment>,
+    pub images: Vec<ImageAttachment>,
 }
 /// The largest image the gateway stores, in bytes: base64-encoded, one image
 /// and its message still fit in a provider request the vault broker carries.
@@ -1096,6 +1155,11 @@ pub struct Thread {
     /// Questions the current run asked the user and is waiting on.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+    /// Changes the conversation's agent asked the user for with
+    /// `app_request`: open ones until the user settles them, then the
+    /// newest settled ones (docs/spec/app.md, APP-022).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_requests: Vec<app::AppRequest>,
     /// The messenger chat this thread converses with, if any.
     #[serde(default)]
     pub chat: Option<Box<ChatBinding>>,
@@ -1318,6 +1382,7 @@ impl Thread {
             tool_budget: ToolBudget::default(),
             approvals: vec![],
             prompts: vec![],
+            app_requests: vec![],
             chat: None,
             instructions: vec![],
             compacting: None,
@@ -1706,6 +1771,17 @@ pub enum EventKind {
         prompt: Id,
         outcome: PromptOutcome,
     },
+    /// An agent asked the user for a change; it is in the thread.
+    AppRequested {
+        thread: Id,
+        request: Id,
+    },
+    /// The user settled an agent's request.
+    AppRequestSettled {
+        thread: Id,
+        request: Id,
+        state: app::AppRequestState,
+    },
     /// A scheduled message was added, changed, ran or was removed.
     JobChanged {
         id: Id,
@@ -1917,6 +1993,22 @@ pub enum Command {
     ReadImage {
         digest: String,
     },
+    /// Read files and folders on the gateway's host for a later `Send` to
+    /// `thread`: a relative path is in the conversation's project. A file
+    /// becomes a text document or a staged image; a folder becomes its
+    /// listing and the text of its files, leaving out what git ignores, in
+    /// at most `room` bytes in all. Replies with [`Reply::AttachedPaths`].
+    AttachPaths {
+        thread: Id,
+        paths: Vec<String>,
+        room: u32,
+    },
+    /// Completions for a path being typed in `thread`'s composer. Replies
+    /// with [`Reply::PathSuggestions`].
+    SuggestPaths {
+        thread: Id,
+        partial: String,
+    },
     CancelRun {
         thread: Id,
     },
@@ -1994,6 +2086,13 @@ pub enum Command {
         thread: Id,
         prompt: Id,
         answer: PromptAnswer,
+    },
+    /// Settle a change an agent asked for in `thread` (APP-022): apply its
+    /// proposed values, mark it done or dismiss it. Only a client sends it.
+    SettleAppRequest {
+        thread: Id,
+        request: Id,
+        settle: app::Settle,
     },
     /// Create a project whose workspace is `root`, an absolute path (or
     /// one starting with `~`) on the gateway host. With `create`, a folder
@@ -2494,6 +2593,8 @@ impl Command {
             Self::Send { .. } => "send",
             Self::StageImage { .. } => "stage_image",
             Self::ReadImage { .. } => "read_image",
+            Self::AttachPaths { .. } => "attach_paths",
+            Self::SuggestPaths { .. } => "suggest_paths",
             Self::CancelRun { .. } => "cancel_run",
             Self::CancelRunOf { .. } => "cancel_run_of",
             Self::SearchMessages { .. } => "search_messages",
@@ -2507,6 +2608,7 @@ impl Command {
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",
             Self::AnswerPrompt { .. } => "answer_prompt",
+            Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",
             Self::CreateFolder { .. } => "create_folder",
@@ -2629,6 +2731,8 @@ pub enum Reply {
     Job(Box<Job>),
     Image(ImageAttachment),
     ImageData(#[serde(with = "serde_bytes")] Vec<u8>),
+    AttachedPaths(AttachedPaths),
+    PathSuggestions(Vec<PathSuggestion>),
     JobRuns(Vec<JobRun>),
     Goal(Goal),
     WorkItem(Box<WorkItem>),

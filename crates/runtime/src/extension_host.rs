@@ -1399,7 +1399,7 @@ pub mod packages;
 mod patch;
 mod proposals;
 mod workspace;
-pub(crate) use workspace::read_limited;
+pub(crate) use workspace::{entries, read_entry, read_limited, walk_attached};
 
 #[cfg(test)]
 mod tests;

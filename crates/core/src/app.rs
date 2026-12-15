@@ -66,6 +66,88 @@ pub struct ChangeRequest {
     pub details: Option<String>,
 }
 
+/// Most requests a conversation keeps open at once; an agent must wait for
+/// the user to settle one before asking again.
+pub const MAX_OPEN_REQUESTS: usize = 8;
+/// Most settled requests a conversation keeps, newest first, so its agent
+/// can see what the user did.
+pub const MAX_SETTLED_REQUESTS: usize = 16;
+
+/// A request an agent made with [`REQUEST`], kept on its conversation until
+/// the user settles it (APP-022).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppRequest {
+    /// The gateway's ID for it.
+    pub id: crate::Id,
+    /// The tool call that made it.
+    pub call: String,
+    /// When it was made, in Unix seconds.
+    pub at: u64,
+    pub request: ChangeRequest,
+    pub state: AppRequestState,
+}
+
+/// Where a request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppRequestState {
+    /// Waiting for the user.
+    Open,
+    /// The user applied the proposed values through the gateway.
+    Applied,
+    /// The user marked it done after making the change on the page.
+    Done,
+    /// The user turned it down.
+    Dismissed,
+}
+impl AppRequestState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Applied => "applied",
+            Self::Done => "done",
+            Self::Dismissed => "dismissed",
+        }
+    }
+}
+
+/// How the user settles a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settle {
+    /// Apply its proposed values: refused unless every one is
+    /// [`Setting::user_applies`].
+    Apply,
+    /// The user made the change themselves.
+    Done,
+    Dismiss,
+}
+
+impl ChangeRequest {
+    /// Its proposed values as known settings, leaving out names no setting
+    /// has (the gateway refuses those when the request is made).
+    pub fn proposed(&self) -> Vec<(Setting, Value)> {
+        self.changes
+            .iter()
+            .filter_map(|change| {
+                Some((Setting::parse(&change.setting).ok()?, change.value.clone()))
+            })
+            .collect()
+    }
+    /// The gateway can apply it for the user: it proposes values, the
+    /// gateway can apply each from a value, and it asks for nothing else in
+    /// words, which applying would leave undone.
+    pub fn applies(&self) -> bool {
+        !self.changes.is_empty()
+            && self.details.as_deref().is_none_or(|d| d.trim().is_empty())
+            && self.changes.len() == self.proposed().len()
+            && self
+                .proposed()
+                .iter()
+                .all(|(setting, _)| setting.user_applies())
+    }
+}
+
 /// One setting and the value an agent proposes for it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -388,6 +470,12 @@ pub enum SettingError {
         .0.place().name()
     )]
     UserOnly(Setting),
+    #[error(
+        "the app does not apply `{}` from a value: change it on {}",
+        .0.name(),
+        .0.place().label()
+    )]
+    NotApplied(Setting),
     #[error("`{}` must be {expected}", setting.name())]
     Value {
         setting: Setting,
@@ -655,6 +743,71 @@ impl Setting {
         }
     }
 
+    /// The gateway can apply a proposed value of it when the user asks
+    /// (APP-023): the settings agents may change, the default tool budget
+    /// and program directories. Lists of connections, messengers, servers,
+    /// credentials, prompts and skills are changed by the user on the page.
+    pub fn user_applies(self) -> bool {
+        self.guard() == Guard::Agent
+            || matches!(self, Self::DefaultToolBudget | Self::ProgramDirectories)
+    }
+
+    /// Change it in `settings` to a value an agent proposed, because the
+    /// user asked to apply it. The gateway still validates the whole result
+    /// as it does any edit of the user's.
+    pub fn apply_for_user(
+        self,
+        settings: &mut Settings,
+        value: &Value,
+        models: impl Fn(&ModelKey) -> bool,
+    ) -> Result<(), SettingError> {
+        let bad = |expected| SettingError::Value {
+            setting: self,
+            expected,
+        };
+        match self {
+            Self::DefaultToolBudget => {
+                let object = value
+                    .as_object()
+                    .filter(|o| {
+                        o.keys()
+                            .all(|k| matches!(k.as_str(), "rounds" | "tool_calls" | "tokens"))
+                    })
+                    .ok_or(bad(BUDGET))?;
+                let count = |name: &str| -> Result<Option<u64>, SettingError> {
+                    match object.get(name) {
+                        None => Ok(None),
+                        Some(Value::Null) if name == "tokens" => Ok(None),
+                        Some(v) => v.as_u64().map(Some).ok_or(bad(BUDGET)),
+                    }
+                };
+                let small = |n: u64| u32::try_from(n).map_err(|_| bad(BUDGET));
+                let budget = &mut settings.default_tool_budget;
+                if let Some(rounds) = count("rounds")? {
+                    budget.rounds = small(rounds)?;
+                }
+                if let Some(calls) = count("tool_calls")? {
+                    budget.tool_calls = small(calls)?;
+                }
+                if object.contains_key("tokens") {
+                    budget.tokens = count("tokens")?;
+                }
+                Ok(())
+            }
+            Self::ProgramDirectories => {
+                let directories: Vec<std::path::PathBuf> = serde_json::from_value(value.clone())
+                    .map_err(|_| bad("a list of absolute directories"))?;
+                if directories.iter().any(|d| !d.is_absolute()) {
+                    return Err(bad("a list of absolute directories"));
+                }
+                settings.program_directories = directories;
+                Ok(())
+            }
+            _ if self.guard() == Guard::Agent => self.apply(settings, value, models),
+            _ => Err(SettingError::NotApplied(self)),
+        }
+    }
+
     /// Change it in `settings` to `value`, which an agent wrote. Refuses
     /// every [`Guard::User`] setting. The gateway still validates the
     /// whole result as it does a user's edit; `models` says whether a
@@ -717,6 +870,8 @@ impl Setting {
         Ok(())
     }
 }
+
+const BUDGET: &str = "{\"rounds\": N, \"tool_calls\": N, \"tokens\": N or null}";
 
 fn one_of(value: &Value, choices: &[&str]) -> Option<String> {
     let text = value.as_str()?;

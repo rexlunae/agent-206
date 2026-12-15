@@ -294,6 +294,48 @@ pub(super) fn find(
     Ok(HostReply::Found(result))
 }
 
+/// Walk `path` in the workspace at `root` to attach it to a message: entries
+/// arrive in path order, skipping `.git` and what git ignores, as for
+/// [`find`]. `visit` gets each entry's directory, its name, its path below
+/// `path` and its kind, and may read regular files with [`read_entry`].
+/// At most `entries` directory entries are read. Returns whether the walk
+/// stopped before the end.
+pub(crate) fn walk_attached(
+    root: PathBuf,
+    path: &str,
+    entries: usize,
+    visit: &mut dyn FnMut(&Dir, &str, &str, EntryKind) -> std::ops::ControlFlow<()>,
+) -> Result<bool, HostFailure> {
+    let (mut walk, start) = Walk::over(root, path, true)?;
+    walk.limit = entries;
+    let flow = walk.walk(&start, "", 0, &mut |directory, entry| {
+        Ok(visit(directory, entry.name, entry.below, entry.kind))
+    })?;
+    Ok(flow.is_break())
+}
+/// The regular file `name` in `directory`, of at most `limit` bytes, or
+/// `None` when it is larger.
+pub(crate) fn read_entry(
+    directory: &Dir,
+    name: &str,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, HostFailure> {
+    let file = open_regular(directory, name)?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_failure(&e))?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+/// The entries of `path` in the workspace at `root`, at most
+/// [`MAX_ENTRIES`] of them.
+pub(crate) fn entries(root: PathBuf, path: &str) -> Result<Vec<DirEntry>, HostFailure> {
+    match list_directory(root, path)? {
+        HostReply::Directory(entries) => Ok(entries),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// The workspace-relative prefix of paths found below `path`.
 fn prefix(path: &str) -> String {
     match path {

@@ -8,9 +8,9 @@ use a206_core::{
     Agent, AgentDraft, AgentModel, AgentSummary, Agents, Capability, ErrorKind, Function,
     ToolPermission,
     agents::{
-        MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_FILE, MAX_HELPER_MODELS,
-        MAX_INSTRUCTIONS, MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY, MAX_REVIEWERS, MAX_ROLE,
-        MAX_ROUTES, MAX_SKILLS, MAX_STAFFED_TOOLS,
+        MAX_ACCEPTS_FROM, MAX_ACTIVE, MAX_AGENTS, MAX_AVATAR, MAX_EFFORT, MAX_FILE,
+        MAX_HELPER_MODELS, MAX_INSTRUCTIONS, MAX_LISTED_NAME, MAX_NAME, MAX_PERSONALITY,
+        MAX_REVIEWERS, MAX_ROLE, MAX_ROUTES, MAX_SKILLS, MAX_STAFFED_TOOLS,
     },
     profiles::valid_id,
     providers::MAX_MODEL_ID,
@@ -53,6 +53,8 @@ pub enum AgentError {
         "a model needs a name of at most {MAX_MODEL_ID} bytes, and `connection` (at most {MAX_LISTED_NAME} bytes) names which connection lists it"
     )]
     Model,
+    #[error("`effort` needs a `model` and is at most {MAX_EFFORT} bytes")]
+    Effort,
     #[error("`max_active` must be 1–{MAX_ACTIVE}")]
     MaxActive,
     #[error("`avatar` must be 1–{MAX_AVATAR} bytes")]
@@ -91,6 +93,7 @@ impl crate::error::Classified for AgentError {
             | Self::ListedName { .. }
             | Self::Itself
             | Self::Model
+            | Self::Effort
             | Self::MaxActive
             | Self::Avatar
             | Self::AboveCeiling(_)
@@ -134,6 +137,8 @@ struct File {
     model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     helper_models: Vec<FileModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +236,7 @@ pub fn to_toml(draft: AgentDraft) -> Result<String, AgentError> {
         instructions: draft.instructions,
         model,
         connection,
+        effort: draft.effort,
         helper_models: draft
             .helper_models
             .into_iter()
@@ -370,6 +376,15 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
         (None, None) => None,
         (None, Some(_)) => return Err(AgentError::Model),
     };
+    // An effort belongs to the model it is for; whether that model offers it
+    // is checked when a conversation starts, against its API's listing.
+    let effort = trimmed(file.effort);
+    if effort
+        .as_deref()
+        .is_some_and(|e| model.is_none() || e.len() > MAX_EFFORT || e.chars().any(char::is_control))
+    {
+        return Err(AgentError::Effort);
+    }
     if file.helper_models.len() > MAX_HELPER_MODELS {
         return Err(AgentError::TooMany {
             field: "helper_models",
@@ -465,6 +480,7 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             function: file.function,
             instructions: file.instructions.trim().to_owned(),
             model,
+            effort,
             helper_models,
             capabilities: file.capabilities,
             everywhere: file.everywhere,

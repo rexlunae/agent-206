@@ -61,21 +61,34 @@ names a place can have it opened on whatever client the user is using.
   what no setting names, a description in words. The gateway MUST check the
   place, that each named setting is shown there and named once, and that each
   proposed value of a setting an agent may change has that setting's shape. It
-  MUST change nothing and MUST NOT wait for the user; the agent reads the
-  place again to see what the user did. It needs ReadHarness.
+  MUST change nothing and MUST NOT wait for the user. It needs ReadHarness.
+- **APP-022** The gateway MUST keep each request on its conversation until the
+  user settles it: applied, marked done, or dismissed. A conversation holds at
+  most 8 open requests; past that a new request is refused until the user
+  settles one. It keeps the 16 most recently settled. The agent reads the place again to see its requests and what
+  the user did with each.
+- **APP-023** The user MAY settle a request by applying its proposed values
+  only when every proposed value is of a setting the gateway can apply from a
+  value (the settings an agent may change itself, the default tool budget and
+  program directories) and the request asks for nothing else in words. The
+  gateway MUST validate and save them exactly as the user's own edit
+  (APP-011), and MUST settle the request in the same step, so a request
+  settled meanwhile applies nothing. Any other request the user carries out
+  on the page and then marks done.
 
 ## Opening the app for the user
 
 - **APP-030** `app_open` lets an agent show the user, in the conversation, a
   button that opens a place through the client's router, with why. It changes
   nothing and needs ReadHarness.
-- **APP-031** A client MUST show an agent's request with each proposed value
-  beside the setting's value now, mark a place only the user changes, and
-  offer only to open the place. Nothing shown with a request MAY apply a
-  change: the user makes it on the page it opens, under that page's own
-  confirmations (step-up for the vault).
-- **APP-032** Opening a request SHOULD fill the place's form with the proposed
-  values, for the user to review and confirm there.
+- **APP-031** A client MUST show an agent's open request with each proposed
+  value beside the setting's value now, mark a place only the user changes,
+  and list it on the page or Settings section it concerns and in the Inbox.
+  Nothing shown in the conversation MAY settle or apply a request. Where the
+  user may apply it (APP-023), applying MUST take a second, confirming step
+  and the values MUST be shown whole.
+- **APP-032** The page a request concerns SHOULD show the request beside the
+  place's own controls, for the user to review and settle there.
 - **APP-033** What an agent wrote in an opening or a request MUST be shown as
   the agent's text, never as markup, and MUST NOT look like an approval the
   app asks for.

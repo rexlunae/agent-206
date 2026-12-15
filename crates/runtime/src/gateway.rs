@@ -280,6 +280,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Setting(#[from] a206_core::app::SettingError),
+    #[error(transparent)]
     Joshua(#[from] crate::joshua::JoshuaError),
     #[error(transparent)]
     Hub(#[from] crate::hub::HubError),
@@ -335,6 +337,8 @@ pub enum GatewayError {
     Search(#[from] a206_core::SearchError),
     #[error(transparent)]
     Image(#[from] crate::images::ImageError),
+    #[error(transparent)]
+    Attach(#[from] crate::attach::AttachError),
     #[error(transparent)]
     Frame(#[from] transport::FrameError),
     #[error(transparent)]
@@ -511,6 +515,7 @@ impl crate::error::Classified for GatewayError {
             }
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
+            Self::Setting(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
             Self::Hub(error) => return classify(error),
             Self::Provider(error) => return classify(error),
@@ -539,6 +544,7 @@ impl crate::error::Classified for GatewayError {
             Self::Run(error) => return classify(error),
             Self::Compaction(error) => return classify(error),
             Self::Image(error) => return classify(error),
+            Self::Attach(error) => return classify(error),
             // The cause's own kind (missing, denied, invalid data) is the useful one.
             Self::Receipt(_)
             | Self::Workspace(_)
@@ -2462,6 +2468,10 @@ impl Gateway {
                 // could outlive the image it describes: images never sent
                 // are removed.
                 | Command::StageImage { .. }
+                // Reading attached paths changes nothing until they are
+                // sent, and their contents must not enter the journal.
+                | Command::AttachPaths { .. }
+                | Command::SuggestPaths { .. }
                 // Extension output can carry workspace content, so it is
                 // never persisted in the request journal.
                 | Command::OpenPanel { .. }
@@ -2598,7 +2608,19 @@ impl Gateway {
         self.grants_changed()?;
         Ok(Reply::Ok)
     }
-    fn save_settings(&self, mut settings: Box<Settings>) -> Result<Reply> {
+    fn save_settings(&self, settings: Box<Settings>) -> Result<Reply> {
+        self.save_settings_with(settings, |_| Ok(|_: &mut Store| Vec::new()))
+    }
+    /// [`Gateway::save_settings`], also checking `also` under the same lock
+    /// after every other check and before anything is written: its refusal
+    /// leaves everything as it was. The change it returns runs once the
+    /// settings are written, and its events are persisted in the settings'
+    /// own transaction.
+    fn save_settings_with<M: FnOnce(&mut Store) -> Vec<EventKind>>(
+        &self,
+        mut settings: Box<Settings>,
+        also: impl FnOnce(&Store) -> Result<M>,
+    ) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         messengers::validate(&settings.messengers)?;
         // A messenger chat starts a plain conversation (INT-070 binds it to
@@ -2735,6 +2757,9 @@ impl Gateway {
                 ),
             )?;
         }
+        // Last of the checks, so nothing it changes is left unsaved by a
+        // later refusal.
+        let also = also(&store)?;
         let programs_changed =
             settings.program_directories != store.state.settings.program_directories;
         // Revocation also stops already-running inference and coding backends.
@@ -2784,7 +2809,9 @@ impl Gateway {
             Self::messenger_statuses(&store.state.messengers, &settings.messengers);
         let previous = std::mem::replace(&mut store.state.settings, *settings);
         store.state.mcp_servers = mcp_servers;
-        store.persist(Some(EventKind::SettingsChanged))?;
+        let mut events = vec![EventKind::SettingsChanged];
+        events.extend(also(&mut store));
+        store.persist_all(events)?;
         self.stop_changed_mcp(
             &previous.mcp_servers,
             &store.state.settings.mcp_servers,
@@ -2809,6 +2836,16 @@ impl Gateway {
             images.len() <= MAX_IMAGES,
             GatewayError::Invalid("attach at most four images"),
         )?;
+        // Credential-shaped text in any attachment, whoever read it, never
+        // reaches the stored conversation or a model (RUN-074a).
+        let attachments: Vec<a206_core::TextAttachment> = attachments
+            .into_iter()
+            .map(|mut attachment| {
+                let text = std::mem::take(&mut attachment.text);
+                attachment.text = crate::attach::redact(text, &mut attachment.redacted);
+                attachment
+            })
+            .collect();
         // Every image must still be stored exactly as staged.
         if !images.is_empty() {
             let (store, staged) = (self.images.clone(), images.clone());
@@ -2825,6 +2862,8 @@ impl Gateway {
             GatewayError::Invalid("attach at most eight text documents"),
         )?;
         let attachment_size: usize = attachments.iter().map(|a| a.text.len()).sum();
+        // What is stored besides the text: names and where each was read.
+        let attachment_metadata: usize = attachments.iter().map(crate::attach::metadata_size).sum();
         check(
             text.len() + attachment_size <= 128 * 1024,
             GatewayError::Invalid("message and attachments exceed 128 KiB"),
@@ -2839,6 +2878,19 @@ impl Gateway {
             check(
                 !attachment.text.contains('\0'),
                 GatewayError::Invalid("only UTF-8 text attachments are supported"),
+            )?;
+            if let Some(path) = &attachment.path {
+                check(
+                    !path.path.is_empty()
+                        && path.path.len() <= crate::attach::MAX_PATH
+                        && !path.path.chars().any(char::is_control),
+                    GatewayError::Invalid("invalid attachment path"),
+                )?;
+            }
+            check(
+                attachment.redacted.len() <= 64
+                    && attachment.redacted.iter().all(|kind| kind.len() <= 64),
+                GatewayError::Invalid("invalid attachment"),
             )?;
         }
         check(
@@ -2856,6 +2908,7 @@ impl Gateway {
                 store.remaining()?
                     >= text.len()
                         + attachment_size
+                        + attachment_metadata
                         + image_size
                         + MESSAGE_OVERHEAD
                         + run::NEXT_ROUND,
@@ -3788,6 +3841,11 @@ impl Gateway {
                 self.prompts.answer(thread, prompt, answer)?;
                 Ok(Reply::Ok)
             }
+            Command::SettleAppRequest {
+                thread,
+                request,
+                settle,
+            } => self.settle_app_request(thread, request, settle),
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)
@@ -3965,6 +4023,18 @@ impl Gateway {
                 })
                 .await??;
                 Ok(Reply::Image(image))
+            }
+            Command::AttachPaths {
+                thread,
+                paths,
+                room,
+            } => self.attach_paths(thread, paths, room as usize).await,
+            Command::SuggestPaths { thread, partial } => {
+                let rules = self.attach_rules(thread)?;
+                let found =
+                    tokio::task::spawn_blocking(move || crate::attach::suggest(&rules, &partial))
+                        .await??;
+                Ok(Reply::PathSuggestions(found))
             }
             Command::ReadImage { digest } => {
                 let images = self.images.clone();
@@ -4394,6 +4464,53 @@ impl Gateway {
     fn project_root(&self, id: Id) -> Result<PathBuf> {
         project_root(&*self.lock()?, id)
     }
+    /// Where paths attached in conversation `thread` resolve, and what may
+    /// not be attached.
+    fn attach_rules(&self, thread: Id) -> Result<crate::attach::Rules> {
+        let store = self.lock()?;
+        let project = store.thread(thread)?.project;
+        let mut hidden = a206_sandbox::hidden_home_paths();
+        hidden.push(store.root.clone());
+        Ok(crate::attach::Rules {
+            project: project.map(|id| project_root(&store, id)).transpose()?,
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            state_root: store.root.clone(),
+            hidden,
+        })
+    }
+    /// Read `paths` for a message to `thread`, text within `room` bytes;
+    /// images are staged as `StageImage` stages them.
+    async fn attach_paths(&self, thread: Id, paths: Vec<String>, room: usize) -> Result<Reply> {
+        check(
+            !paths.is_empty() && paths.len() <= crate::attach::MAX_PATHS,
+            crate::attach::AttachError::TooMany,
+        )?;
+        let rules = self.attach_rules(thread)?;
+        let (store, staged, images) =
+            (self.store.clone(), self.staged.clone(), self.images.clone());
+        tokio::task::spawn_blocking(move || -> Result<Reply> {
+            let mut room = room.min(crate::attach::MAX_ROOM);
+            let mut read = a206_core::AttachedPaths::default();
+            for path in &paths {
+                match crate::attach::read(&rules, path, room)? {
+                    crate::attach::Attached::Text(attachment) => {
+                        room -= attachment.text.len().min(room);
+                        read.attachments.push(attachment);
+                    }
+                    crate::attach::Attached::Image { name, data } => {
+                        check(
+                            read.images.len() < MAX_IMAGES,
+                            GatewayError::Invalid("attach at most four images"),
+                        )?;
+                        read.images
+                            .push(stage_unsent(&store, &staged, &images, &name, &data)?);
+                    }
+                }
+            }
+            Ok(Reply::AttachedPaths(read))
+        })
+        .await?
+    }
     async fn start_download(
         &self,
         url: String,
@@ -4661,7 +4778,6 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
         "connect a provider and select a model first",
     ))?;
     validate_model(snapshot, key)?;
-    validate_effort(snapshot, Some(key), thread.effort.as_deref())?;
     let info = snapshot
         .catalogs
         .iter()
@@ -4780,6 +4896,20 @@ where
     Ok(())
 }
 
+/// `effort` when the listing of `model` in `catalogs` offers it, for a conversation that
+/// starts on `model` with a default its agent names (RUN-094). An effort the
+/// model does not offer is left out rather than refused: the provider's own
+/// default applies, as it would for an agent that names none.
+fn offered_effort(catalogs: &[Catalog], model: &ModelKey, effort: Option<&str>) -> Option<String> {
+    let effort = effort?;
+    catalogs
+        .iter()
+        .flat_map(|c| &c.models)
+        .find(|m| &m.key == model)
+        .and_then(|m| m.reasoning_efforts.iter().find(|e| *e == effort))
+        .cloned()
+}
+
 fn validate_effort(
     snapshot: &Snapshot,
     model: Option<&ModelKey>,
@@ -4889,6 +5019,7 @@ mod tests {
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,
@@ -6626,6 +6757,7 @@ mod tests {
                     output_cost_per_token: None,
                     reasoning: None,
                     reasoning_efforts: vec![],
+                    reasoning_object: false,
                     image_input: None,
                 }],
                 balance: None,
@@ -6838,6 +6970,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                     ModelInfo {
@@ -6849,6 +6982,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                 ],

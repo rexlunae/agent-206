@@ -31,6 +31,7 @@ Agents replace agent profiles, agent teams and per-conversation modes
   | `function` | yes | One of the functions below | |
   | `instructions` | no | Standing working instructions | 16 KiB |
   | `model`, `connection` | no | The model it uses, by the name the provider's API lists, and the connection label when several list it | |
+  | `effort` | no | The reasoning effort its conversations start with on `model`, when that model's API offers it (RUN-094); needs `model` | 64 bytes |
   | `helper_models` | no | Models its helpers may use | |
   | `capabilities` | no | The most this agent may hold anywhere; absent means its function's ceiling | |
   | `tools` | no | Its settings (allow, ask, deny) of tools that use no capability toward a project, the same on every project (AGT-034) | 1,024 |
