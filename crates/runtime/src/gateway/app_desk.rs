@@ -11,6 +11,36 @@ use a206_core::{
 };
 use serde_json::Value;
 
+/// Longest line of why an agent's file cannot be used, in characters.
+const MAX_REASON: usize = 240;
+
+/// `text` with whatever it quotes ("…", '…' or `…`) left out, so a parser's
+/// message names what is wrong without repeating the file's values.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut open: Option<char> = None;
+    for c in text.chars() {
+        match open {
+            Some(quote) if c == quote => {
+                out.push('…');
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if matches!(c, '"' | '\'' | '`') {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push('…');
+    }
+    out
+}
+
 /// The state and settings the app tools read and change through.
 #[derive(Clone)]
 pub struct AppDesk {
@@ -81,6 +111,78 @@ impl AppDesk {
         match crate::agents::find(&dir, id) {
             Ok(_) | Err(crate::agents::AgentError::Unusable(..)) => Ok(true),
             Err(crate::agents::AgentError::Unknown(_)) => Ok(false),
+            Err(error) => Err(crate::error::report(&error)),
+        }
+    }
+
+    /// The newest `limit` events of the Activity page that `shown` keeps,
+    /// newest first: events left out do not take a place.
+    pub fn activity(
+        &self,
+        limit: usize,
+        shown: impl Fn(&EventKind) -> bool,
+    ) -> std::result::Result<Vec<a206_core::Event>, ErrorReport> {
+        let report = |error: GatewayError| crate::error::report(&error);
+        let store = self.base.lock().map_err(report)?;
+        let mut kept = Vec::with_capacity(limit);
+        let mut before = None;
+        while kept.len() < limit {
+            let page = store
+                .activity(before, a206_core::MAX_ACTIVITY)
+                .map_err(|error| report(error.into()))?;
+            before = page.events.last().map(|event| event.sequence);
+            kept.extend(
+                page.events
+                    .into_iter()
+                    .filter(|event| shown(&event.kind))
+                    .take(limit - kept.len()),
+            );
+            if !page.more || before.is_none() {
+                break;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Every agent this gateway defines, and the files it could not read.
+    pub fn agents(&self) -> std::result::Result<a206_core::Agents, ErrorReport> {
+        let dir = self
+            .base
+            .state_dir(a206_core::agents::DIRECTORY)
+            .map_err(|error| crate::error::report(&error))?;
+        crate::agents::load(&dir).map_err(|error| crate::error::report(&error))
+    }
+
+    /// The agent `id` as its file defines it, or why its file cannot be
+    /// used: each cause's first line, and for a TOML error its message
+    /// without what it quotes, so nothing repeats the file's text (its
+    /// personality or instructions).
+    pub fn agent(
+        &self,
+        id: &str,
+    ) -> std::result::Result<std::result::Result<a206_core::Agent, Vec<String>>, ErrorReport> {
+        let dir = self
+            .base
+            .state_dir(a206_core::agents::DIRECTORY)
+            .map_err(|error| crate::error::report(&error))?;
+        match crate::agents::find(&dir, id) {
+            Ok(agent) => Ok(Ok(agent)),
+            Err(crate::agents::AgentError::Unusable(_, cause)) => {
+                let mut reasons = Vec::new();
+                let mut next: Option<&dyn std::error::Error> = Some(cause.as_ref());
+                while let Some(error) = next {
+                    // A TOML error's own text quotes the file; its message
+                    // alone says what is wrong, with quoted values removed.
+                    let text = match error.downcast_ref::<toml::de::Error>() {
+                        Some(parse) => unquoted(parse.message()),
+                        None => error.to_string(),
+                    };
+                    let line = text.lines().next().unwrap_or_default();
+                    reasons.push(line.chars().take(MAX_REASON).collect());
+                    next = error.source();
+                }
+                Ok(Err(reasons))
+            }
             Err(error) => Err(crate::error::report(&error)),
         }
     }
@@ -235,6 +337,27 @@ mod tests {
     use super::*;
     use a206_core::app::ChangeRequest;
 
+    /// Events Activity leaves out do not take the place of older ones.
+    #[test]
+    fn left_out_events_take_no_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        {
+            let mut store = gateway.lock().unwrap();
+            store.persist(Some(EventKind::SettingsChanged)).unwrap();
+            store
+                .persist(Some(EventKind::GraphChanged {
+                    owner: a206_core::graphs::GraphOwner::Gateway,
+                    name: "hidden".into(),
+                }))
+                .unwrap();
+        }
+        let shown = |kind: &EventKind| !matches!(kind, EventKind::GraphChanged { .. });
+        let kept = gateway.app_desk().activity(1, shown).unwrap();
+        let kinds: Vec<_> = kept.into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventKind::SettingsChanged]);
+    }
+
     /// APP-023: applying checks the request again under the lock the
     /// settings are saved under, so a request settled after Apply read it
     /// (say, dismissed in another window) applies nothing.
@@ -289,5 +412,23 @@ mod tests {
             .map(|r| r.state)
             .collect();
         assert_eq!(states, [AppRequestState::Dismissed]);
+    }
+}
+
+#[cfg(test)]
+mod quoting {
+    use super::unquoted;
+
+    #[test]
+    fn quoted_values_are_left_out() {
+        assert_eq!(
+            unquoted("invalid type: string \"secret\", expected a sequence"),
+            "invalid type: string \"…\", expected a sequence"
+        );
+        assert_eq!(
+            unquoted("unknown field `pass`, expected one of `a`"),
+            "unknown field `…`, expected one of `…`"
+        );
+        assert_eq!(unquoted("unclosed 'tail"), "unclosed '…");
     }
 }

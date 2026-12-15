@@ -688,7 +688,8 @@ route (`ui/src/route.rs`, `Route::of_place`).
 - `app_read` (ReadHarness, Allow) lists the places, or reads one: the
   settings shown there (`a206_core::app::Setting`) with their values and
   whether the model may change each, plus what the gateway state says about
-  the page. Values hold credential names only, and an MCP server's
+  the page: for Activity its newest events, for Agents and an agent's page
+  the definitions (without personality or instructions). Values hold credential names only, and an MCP server's
   environment names without their values.
 - `app_open` (ReadHarness, Allow) checks a place and its ID; the conversation
   shows the call as a card with a link that opens the place.

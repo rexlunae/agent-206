@@ -543,3 +543,118 @@ async fn reading_lists_places_and_settings() {
             .all(|s| s["you_may_change"] == json!(true))
     );
 }
+
+/// APP-003: Activity reads the journal, Agents and an agent's page read the
+/// definitions, and Files & git names the projects and the tools to use.
+#[tokio::test]
+async fn reading_covers_activity_agents_and_files() {
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let activity = call(&host, app::READ, json!({"place": "activity"})).unwrap();
+    assert!(
+        activity["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["event"]["ThreadCreated"]["id"] == json!(thread)),
+        "{activity}"
+    );
+    let id = format!("a{}", &word()[..12]);
+    let (name, role, personality) = (word(), word(), word());
+    let draft = a206_core::agents::AgentDraft {
+        id: id.clone(),
+        name: name.clone(),
+        role: role.clone(),
+        personality: Some(personality.clone()),
+        function: a206_core::agents::Function::Operate,
+        instructions: word(),
+        model: None,
+        helper_models: vec![],
+        effort: None,
+        capabilities: None,
+        everywhere: Default::default(),
+        tool_permissions: Default::default(),
+        routes: vec![],
+        reviewers: vec![],
+        skills: vec![],
+        max_active: 1,
+        accepts_from: vec![],
+        avatar: None,
+        disabled: false,
+    };
+    let saved = send(
+        &gateway,
+        Command::SaveAgent {
+            draft,
+            expected_digest: None,
+        },
+    )
+    .await;
+    assert!(!matches!(saved, Reply::Error(_)), "{saved:?}");
+    let agents = call(&host, app::READ, json!({"place": "agents"})).unwrap();
+    assert!(
+        agents["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == json!(id) && a["name"] == json!(name)),
+        "{agents}"
+    );
+    let agent = call(&host, app::READ, json!({"place": "agent", "id": id})).unwrap();
+    assert_eq!(agent["agent"]["role"], json!(role));
+    assert!(
+        !agent["agent"]["most_it_may_hold"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    // Its personality and instructions stay its own.
+    assert!(!agent.to_string().contains(&personality));
+    let files = call(&host, app::READ, json!({"place": "documents"})).unwrap();
+    assert!(files["projects"].is_array() && files["see_also"].is_string());
+}
+
+/// Activity leaves out events scoped to an owner, such as another agent's
+/// decision graphs.
+#[test]
+fn activity_leaves_out_owned_graphs() {
+    assert!(!shown_to_agents(&a206_core::EventKind::GraphChanged {
+        owner: a206_core::graphs::GraphOwner::Gateway,
+        name: word(),
+    }));
+    assert!(shown_to_agents(&a206_core::EventKind::SettingsChanged));
+}
+
+/// An agent whose file cannot be used is read with why, without quoting
+/// the file.
+#[test]
+fn an_unusable_agent_says_why_without_its_text() {
+    let (dir, _gateway, host) = rig();
+    let agents = dir.path().join(a206_core::agents::DIRECTORY);
+    std::fs::create_dir_all(&agents).unwrap();
+    let secret = word();
+    std::fs::write(
+        agents.join("broken.toml"),
+        format!("name = \"x\"\npersonality = \"{secret}\"\nrole = [\n"),
+    )
+    .unwrap();
+    let read = call(&host, app::READ, json!({"place": "agent", "id": "broken"})).unwrap();
+    // A value of the wrong type is named by its type, never quoted.
+    std::fs::write(
+        agents.join("typed.toml"),
+        format!("name = \"x\"\nrole = \"r\"\nfunction = \"{secret}\"\n"),
+    )
+    .unwrap();
+    let typed = call(&host, app::READ, json!({"place": "agent", "id": "typed"})).unwrap();
+    assert!(!typed.to_string().contains(&secret), "{typed}");
+    let reasons = read["agent"]["unusable_because"].as_array().unwrap();
+    // It says what is wrong, not only where.
+    assert!(reasons.len() >= 2, "{read}");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("array")),
+        "{read}"
+    );
+    assert!(!read.to_string().contains(&secret), "{read}");
+}
