@@ -467,9 +467,11 @@ impl Negotiation {
             endpoint: config.base_url.trim_end_matches('/').to_owned(),
         })
     }
-    /// Whether a body goes as MessagePack: the endpoint answered in it before.
-    fn body(&self) -> bool {
-        crate::msgpack::ENDPOINTS.speaks(&self.endpoint)
+    /// Whether a body goes as MessagePack: the endpoint answered in it
+    /// before, and this is not the JSON resend of a refused MessagePack body
+    /// (which stays JSON whatever other requests learn meanwhile).
+    fn body(&self, resend: bool) -> bool {
+        !resend && crate::msgpack::ENDPOINTS.speaks(&self.endpoint)
     }
     /// Attach `body`, as MessagePack when [`Self::body`], and say whether it
     /// was.
@@ -477,11 +479,12 @@ impl Negotiation {
         &self,
         request: reqwest::RequestBuilder,
         body: Option<&Value>,
+        resend: bool,
     ) -> Result<(reqwest::RequestBuilder, bool)> {
         let Some(body) = body else {
             return Ok((request, false));
         };
-        if !self.body() {
+        if !self.body(resend) {
             return Ok((request.json(body), false));
         }
         let bytes = crate::msgpack::encode(body).map_err(ProviderError::MsgPackRequest)?;
@@ -491,18 +494,20 @@ impl Negotiation {
         Ok((request, true))
     }
     /// Learn from a reply that was (`msgpack`) or was not MessagePack. True
-    /// when a MessagePack body was refused by a server that no longer answers
-    /// in MessagePack (one replaced by an older version), so the request is
-    /// worth sending once more as JSON.
-    fn answered(&self, msgpack: bool, success: bool, sent_msgpack: bool) -> bool {
+    /// when a MessagePack body was refused as unreadable (415, 400 or 422)
+    /// by a server that no longer answers in MessagePack (one replaced by an
+    /// older version), so the request is worth sending once more as JSON.
+    /// Every other failure, a rate limit included, takes the ordinary path
+    /// and its retry policy.
+    fn answered(&self, msgpack: bool, status: u16, sent_msgpack: bool) -> bool {
         crate::msgpack::ENDPOINTS.answered(&self.endpoint, msgpack);
-        sent_msgpack && !msgpack && !success
+        sent_msgpack && !msgpack && matches!(status, 400 | 415 | 422)
     }
     /// [`Self::answered`] for a direct reply.
     fn answered_direct(&self, response: &reqwest::Response, sent_msgpack: bool) -> bool {
         self.answered(
             crate::msgpack::is_msgpack_reply(response.headers()),
-            response.status().is_success(),
+            response.status().as_u16(),
             sent_msgpack,
         )
     }
@@ -536,7 +541,7 @@ async fn call(
             let sent_msgpack = match &negotiate {
                 Some(negotiate) => {
                     request = request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_JSON);
-                    let attached = negotiate.attach(request, body)?;
+                    let attached = negotiate.attach(request, body, retried)?;
                     request = attached.0;
                     attached.1
                 }
@@ -574,7 +579,7 @@ async fn brokered(
     let negotiate = Negotiation::for_config(config, Some(client.version()));
     let mut retried = false;
     let (status, body, msgpack) = loop {
-        let mode = msgpack_mode(negotiate.as_ref(), body.is_some());
+        let mode = msgpack_mode(negotiate.as_ref(), body.is_some(), retried);
         let call = provider_call(config, credential, method.clone(), url.clone(), body, mode)?;
         let reply = client
             .call(Request::Provider(call))
@@ -589,9 +594,9 @@ async fn brokered(
             return Err(ProviderError::UnexpectedReply);
         };
         let sent = mode == a206_broker::MsgPack::Body;
-        let refused = negotiate.as_ref().is_some_and(|negotiate| {
-            negotiate.answered(msgpack, (200..300).contains(&status), sent)
-        });
+        let refused = negotiate
+            .as_ref()
+            .is_some_and(|negotiate| negotiate.answered(msgpack, status, sent));
         if refused && !retried {
             retried = true;
             continue;
@@ -615,10 +620,14 @@ async fn brokered(
 }
 /// How a brokered call negotiates MessagePack.
 #[cfg(unix)]
-fn msgpack_mode(negotiate: Option<&Negotiation>, has_body: bool) -> a206_broker::MsgPack {
+fn msgpack_mode(
+    negotiate: Option<&Negotiation>,
+    has_body: bool,
+    resend: bool,
+) -> a206_broker::MsgPack {
     match negotiate {
         None => a206_broker::MsgPack::Off,
-        Some(negotiate) if has_body && negotiate.body() => a206_broker::MsgPack::Body,
+        Some(negotiate) if has_body && negotiate.body(resend) => a206_broker::MsgPack::Body,
         Some(_) => a206_broker::MsgPack::Accept,
     }
 }
@@ -2050,6 +2059,7 @@ async fn stream_direct(
         let (request, sent_msgpack) = negotiate.attach(
             request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_STREAM),
             Some(body),
+            retried,
         )?;
         let response = request.send().await.map_err(transport)?;
         if negotiate.answered_direct(&response, sent_msgpack) && !retried {
@@ -2124,7 +2134,7 @@ async fn stream_brokered(
     let negotiate = Negotiation::for_config(config, Some(client.version()));
     let mut retried = false;
     let mut stream = loop {
-        let mode = msgpack_mode(negotiate.as_ref(), true);
+        let mode = msgpack_mode(negotiate.as_ref(), true, retried);
         let call = provider_call(
             config,
             credential,
@@ -2138,13 +2148,9 @@ async fn stream_brokered(
             .await
             .map_err(ProviderError::Broker)?;
         let sent = mode == a206_broker::MsgPack::Body;
-        let refused = negotiate.as_ref().is_some_and(|negotiate| {
-            negotiate.answered(
-                stream.msgpack(),
-                (200..300).contains(&stream.status()),
-                sent,
-            )
-        });
+        let refused = negotiate
+            .as_ref()
+            .is_some_and(|negotiate| negotiate.answered(stream.msgpack(), stream.status(), sent));
         if refused && !retried {
             retried = true;
             // Read the refusal to its end (the broker relays no error body)

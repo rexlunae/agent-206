@@ -245,9 +245,9 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-095 | Conforms | Joshua's `/v1/models` reports `supports_reasoning` and `supported_reasoning_efforts` for loaded models (joshua#302); a model not yet loaded reports none |
 | RUN-100 | Conforms | `provider::Negotiation` sets `msgpack::ACCEPT_JSON` / `ACCEPT_STREAM` on direct and loopback brokered OpenAI-compatible calls (test `a_json_only_server_is_spoken_to_in_json`) |
 | RUN-101 | Conforms | `provider::response_json`, `error_code` and `stream_direct` check `msgpack::is_msgpack_reply` (tests in `runtime/tests/msgpack_providers.rs`) |
-| RUN-102 | Conforms | `msgpack::Frames`, `StreamedReply::frame` (msgpack tests `a_stream_split_anywhere_yields_each_value_once`, `values_before_a_malformed_one_are_kept`, `a_partial_value_is_bounded`) |
+| RUN-102 | Conforms | `msgpack::Frames`, `StreamedReply::frame` (msgpack tests `a_stream_split_anywhere_yields_each_value_once`, `values_before_a_malformed_one_are_kept`, `a_value_is_bounded_however_the_reads_fall`, `every_kind_of_item_is_walked_to_its_end`) |
 | RUN-103 | Conforms | `msgpack::ENDPOINTS` (tests `a_server_that_offers_messagepack_gets_it_both_ways`, `a_messagepack_catalog_is_read_and_teaches_the_endpoint`). Tested against a mock with Joshua's negotiation rules, not a real Joshua |
-| RUN-104 | Conforms | `Negotiation::answered` retries once as JSON (test `a_server_that_offers_messagepack_gets_it_both_ways`) |
+| RUN-104 | Conforms | `Negotiation::answered` resends once as JSON on 400/415/422 (tests `a_server_that_offers_messagepack_gets_it_both_ways`, `a_rate_limit_is_never_taken_for_a_format_refusal`) |
 | RUN-105 | Conforms | Broker v40 (`MSGPACK_VERSION`, `MsgPack`); `Negotiation::for_config` needs a loopback endpoint and a v40 broker (test `a_token_protected_local_server_negotiates_through_the_broker`, through a real broker) |
 
 ## Authority

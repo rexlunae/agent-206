@@ -272,15 +272,18 @@ today's subagents, kept separate from tickets (decision D-05).
 - **RUN-102** A MessagePack stream MUST be read as concatenated MessagePack
   values, one per event, each the value that event's SSE `data` would hold
   as JSON, with OpenAI's terminal `[DONE]` as the string `"[DONE]"`. Values
-  split across reads MUST be reassembled, a single value MUST be bounded like
-  an SSE event, and values completed before a malformed one MUST still be
+  split across reads MUST be reassembled and decoded once, a single value
+  MUST be bounded like an SSE event however the reads fall, and values completed before a malformed one MUST still be
   applied, as with SSE.
 - **RUN-103** A request body MUST be sent as MessagePack only to an endpoint
   that answered in MessagePack earlier in the gateway's lifetime, and MUST be
   sent as JSON again once that endpoint answers in anything else.
-- **RUN-104** When an endpoint refuses a MessagePack body with an error that is
-  not itself MessagePack (a server replaced by an older version), the gateway
-  MUST send the same request once more as JSON before reporting a failure.
+- **RUN-104** When an endpoint refuses a MessagePack body as unreadable (HTTP
+  415, 400 or 422) with an error that is not itself MessagePack (a server
+  replaced by an older version), the gateway MUST send the same request once
+  more as JSON, whatever other requests learned meanwhile, before reporting a
+  failure. Every other failure, a rate limit included, MUST take the ordinary
+  retry path with its `Retry-After`.
 - **RUN-105** The vault broker MUST relay the negotiation of a brokered call
   (broker v40, `ProviderCall::msgpack`): it sends the `Accept` header and the
   body's MessagePack `Content-Type`, and reports whether the reply was

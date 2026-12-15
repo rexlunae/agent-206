@@ -34,6 +34,8 @@ struct Server {
     seen: Arc<Mutex<Vec<Seen>>>,
     /// The bearer token the broker must attach, for a brokered server.
     key: Option<String>,
+    /// Answer every completion with a JSON rate limit.
+    limited: Arc<AtomicBool>,
 }
 
 async fn handle(
@@ -53,6 +55,20 @@ async fn handle(
     let msgpack_body = msgpack::is_msgpack(&header("content-type"));
     if let Some(key) = &server.key {
         assert_eq!(header("authorization"), format!("Bearer {key}"));
+    }
+    if server.limited.load(Ordering::SeqCst) && uri.path().ends_with("/completions") {
+        server.seen.lock().unwrap().push(Seen {
+            path: uri.path().to_owned(),
+            msgpack_body,
+            body: Value::Null,
+            msgpack_reply: false,
+        });
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("content-type", "application/json"), ("retry-after", "10")],
+            r#"{"error": {"type": "rate_limit"}}"#,
+        )
+            .into_response();
     }
     if msgpack_body && !speaks {
         // What a JSON-only extractor answers.
@@ -129,6 +145,7 @@ async fn start_keyed(speaks: bool, key: Option<String>) -> (Server, ProviderConf
         text: vec![Id::new_v4().to_string(), Id::new_v4().to_string()],
         seen: Arc::default(),
         key,
+        limited: Arc::default(),
     };
     let router = Router::new().fallback(handle).with_state(server.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -194,6 +211,15 @@ async fn complete_with(
     root: &std::path::Path,
     pairing: Option<&BrokerPairing>,
 ) -> (String, String, Usage) {
+    try_complete(server, config, root, pairing).await.unwrap()
+}
+
+async fn try_complete(
+    server: &Server,
+    config: &ProviderConfig,
+    root: &std::path::Path,
+    pairing: Option<&BrokerPairing>,
+) -> Result<(String, String, Usage), provider::ProviderError> {
     let info = info(server, config);
     let thread = conversation(&info);
     let (progress, mut deltas) = tokio::sync::mpsc::channel(64);
@@ -210,15 +236,14 @@ async fn complete_with(
         &progress,
         &RetryPolicy::NONE,
     )
-    .await
-    .unwrap();
+    .await?;
     let mut streamed = String::new();
     while let Ok(update) = deltas.try_recv() {
         if let Progress::Delta(delta) = update {
             streamed.push_str(&delta);
         }
     }
-    (turn.text, streamed, turn.usage)
+    Ok((turn.text, streamed, turn.usage))
 }
 
 fn take(server: &Server) -> Vec<Seen> {
@@ -383,4 +408,29 @@ async fn a_token_protected_local_server_negotiates_through_the_broker() {
     assert_eq!(seen.len(), 1);
     assert!(!seen[0].msgpack_body);
     assert!(!seen[0].msgpack_reply);
+}
+
+#[tokio::test]
+async fn a_rate_limit_is_never_taken_for_a_format_refusal() {
+    let (server, config) = start(true).await;
+    complete(&server, &config).await;
+    take(&server);
+    server.limited.store(true, Ordering::SeqCst);
+    let error = try_complete(&server, &config, std::path::Path::new("/nonexistent"), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            provider::ProviderError::Status {
+                status: 429,
+                retry_after: Some(wait),
+                ..
+            } if wait.as_secs() == 10
+        ),
+        "{error:?}"
+    );
+    let seen = take(&server);
+    assert_eq!(seen.len(), 1, "no immediate resend");
+    assert!(seen[0].msgpack_body);
 }
