@@ -479,6 +479,11 @@ pub struct ModelInfo {
     pub reasoning: Option<bool>,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// The API takes the effort as a `reasoning: {effort}` object
+    /// (OpenRouter's catalog describes reasoning that way) rather than as a
+    /// top-level `reasoning_effort` (OpenAI and most compatible servers).
+    #[serde(default)]
+    pub reasoning_object: bool,
     /// Whether the models API reports that the model accepts images;
     /// `None` when it does not say.
     #[serde(default)]

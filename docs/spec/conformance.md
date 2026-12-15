@@ -236,6 +236,12 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | RUN-082 | Conforms | `Thread::model_started`, cleared when the response ends and on restart |
 | RUN-083 | Conforms | The run's first message gets `Timing` at `Send` and its end in `finish_turn` |
 | RUN-084 | Conforms | Message times with dates, `AgentStatus` step and run clocks, "Responded in … · N tokens/s" and "Ran for" lines, tool call durations and the composer's latest speed (`ui/src/conversation/timing.rs`). Live times use the client's clock, so a skewed clock skews them; finished times do not |
+| RUN-090 | Conforms | Composer effort selector and `/effort`; `switch_model` clears `Thread::effort` |
+| RUN-091 | Conforms | `provider::parse_model`; `validate_effort` refuses an unlisted level (provider test `catalogs_report_reasoning_controls_the_way_each_api_takes_them`) |
+| RUN-092 | Conforms | `provider::openai_effort`, `gemini_thinking`, Anthropic `output_config`; Codex and Claude backends pass `effort`. Not tested against real Gemini or OpenRouter |
+| RUN-093 | Conforms | "No reasoning" label in the composer; slash test `off_asks_for_none_unless_the_listing_has_its_own_off` |
+| RUN-094 | Missing | Agents and profiles name a model but no effort |
+| RUN-095 | Conforms | Joshua's `/v1/models` reports `supports_reasoning` and `supported_reasoning_efforts` for loaded models (joshua#302); a model not yet loaded reports none |
 
 ## Authority
 

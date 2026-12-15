@@ -811,6 +811,7 @@ mod typing_tests {
             image_input: None,
             reasoning: None,
             reasoning_efforts: vec![],
+            reasoning_object: false,
         };
 
         // Case 1: Two connections share the label "Work" and both list model `m`.

@@ -87,7 +87,7 @@ pub(crate) const COMMANDS: [Spec; 12] = [
     Spec {
         name: "effort",
         argument: Argument::Optional("level"),
-        about: "Set reasoning effort; alone, the automatic effort",
+        about: "Set reasoning effort (off for none); alone, the automatic effort",
     },
     Spec {
         name: "attach",
@@ -437,6 +437,12 @@ pub(crate) fn resolve(
                     efforts
                         .iter()
                         .find(|e| e.eq_ignore_ascii_case(&level))
+                        // `off` asks for the API's `none` when it lists no `off`.
+                        .or_else(|| {
+                            efforts
+                                .iter()
+                                .find(|e| *e == "none" && level.eq_ignore_ascii_case("off"))
+                        })
                         .cloned()
                         .ok_or_else(|| {
                             refused(&format!(
@@ -620,6 +626,7 @@ mod tests {
             output_cost_per_token: None,
             reasoning: None,
             reasoning_efforts: efforts,
+            reasoning_object: false,
             image_input: None,
         }
     }
@@ -804,6 +811,31 @@ mod tests {
                 effort: None
             })
         );
+    }
+
+    #[test]
+    fn off_asks_for_none_unless_the_listing_has_its_own_off() {
+        let off = |efforts: Vec<String>| {
+            let listed = model(efforts);
+            let snapshot = listing(vec![listed.clone()]);
+            let mut thread = Thread::new(text(), Mode::Chat);
+            thread.model = Some(listed.key);
+            resolve(Slash::Effort(Some("off".into())), &thread, &snapshot, true).map(|command| {
+                match command {
+                    Command::SetEffort { effort, .. } => effort,
+                    _ => unreachable!(),
+                }
+            })
+        };
+        assert_eq!(
+            off(vec!["none".into(), "high".into()]),
+            Ok(Some("none".into()))
+        );
+        assert_eq!(
+            off(vec!["none".into(), "off".into()]),
+            Ok(Some("off".into()))
+        );
+        assert!(off(vec!["high".into()]).is_err());
     }
 
     #[test]

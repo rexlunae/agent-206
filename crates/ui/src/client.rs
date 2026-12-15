@@ -790,6 +790,7 @@ mod unseen_tests {
             image_input: None,
             reasoning: None,
             reasoning_efforts: vec![],
+            reasoning_object: false,
         };
         let mut snap = crate::empty_snapshot();
         snap.settings.providers.push(ProviderConfig {

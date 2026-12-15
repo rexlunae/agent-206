@@ -6711,6 +6711,7 @@ mod tests {
                     output_cost_per_token: None,
                     reasoning: None,
                     reasoning_efforts: vec![],
+                    reasoning_object: false,
                     image_input: None,
                 }],
                 balance: None,
@@ -6923,6 +6924,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                     ModelInfo {
@@ -6934,6 +6936,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                 ],
