@@ -676,9 +676,6 @@ impl Drop for DrainAttempt {
         }
     }
 }
-/// A managed Joshua's launch generation and the commit it was launched from.
-type JoshuaLaunch = (u64, Option<String>);
-
 #[derive(Clone)]
 pub struct Gateway {
     admission: Arc<Mutex<Admission>>,
@@ -692,10 +689,6 @@ pub struct Gateway {
     /// One lock per Joshua instance, held across a whole start, stop or
     /// restart, so a Stop cannot slip between a restart's stop and start.
     joshua_lifecycle: Arc<Mutex<std::collections::HashMap<Id, Arc<tokio::sync::Mutex<()>>>>>,
-    /// The commit each managed Joshua process was launched from, by launch
-    /// generation, so a reinstall knows whether the running server is
-    /// already on the build it produced.
-    joshua_launched: Arc<Mutex<std::collections::HashMap<Id, JoshuaLaunch>>>,
     store: Arc<Mutex<Store>>,
     /// Image bytes of messages, kept outside the snapshot.
     images: crate::images::Images,
@@ -1088,7 +1081,6 @@ impl Gateway {
             stop: tokio_util::sync::CancellationToken::new(),
             joshua: Arc::new(tokio::sync::Mutex::new(crate::joshua::Manager::default())),
             joshua_lifecycle: Arc::default(),
-            joshua_launched: Arc::default(),
             extensions,
             store,
             images,
@@ -1856,15 +1848,6 @@ impl Gateway {
             };
         }
 
-        let launched_commit = match detection.binary_path.as_deref() {
-            Some(path) => crate::joshua::detect_installed_commit(&config.host, path).await,
-            None => None,
-        };
-        self.joshua_launched
-            .lock()
-            .map_err(poisoned("joshua_launched"))?
-            .insert(id, (generation, launched_commit));
-
         let provider_id = self.ensure_joshua_provider(id)?;
 
         let updated = {
@@ -2145,33 +2128,15 @@ impl Gateway {
                 },
                 Err(_) => None,
             };
-            // A server Agent 206 started is restarted on the new build; one
-            // started elsewhere can only be restarted by whoever started it.
-            let generation = {
-                let mut manager = gateway.joshua.lock().await;
-                match manager.check_instance(id) {
-                    Ok(pid) => pid.and(manager.current_generation(id)),
-                    Err(err) => {
-                        crate::error::handle("check_joshua_after_install", &err);
-                        None
-                    }
+            // Any successful install restarts a server Agent 206 started, so
+            // it runs the build just verified, whatever it was launched from;
+            // one started elsewhere can only be restarted by whoever started it.
+            let managed = match gateway.joshua.lock().await.check_instance(id) {
+                Ok(pid) => pid.is_some(),
+                Err(err) => {
+                    crate::error::handle("check_joshua_after_install", &err);
+                    false
                 }
-            };
-            let managed = generation.is_some();
-            // Without `--force`, Cargo leaves a build of the same commit in
-            // place; a server launched from that very commit is left alone.
-            // One whose launch commit is unknown is restarted.
-            let launched_from_built = match (generation, &built_commit) {
-                (Some(generation), Some(built)) => gateway
-                    .joshua_launched
-                    .lock()
-                    .ok()
-                    .and_then(|launched| launched.get(&id).cloned())
-                    .is_some_and(|(at, commit)| {
-                        at == generation
-                            && commit.is_some_and(|c| a206_core::joshua::same_commit(&c, built))
-                    }),
-                _ => false,
             };
 
             let mut restart = false;
@@ -2186,7 +2151,6 @@ impl Gateway {
                 // says nothing about where it runs now.
                 let moved = !crate::joshua::same_account(&inst.config.host, &host);
                 let installed_ok = result.is_ok() && !moved;
-                let unchanged = !update && launched_from_built;
                 match result {
                     Ok(_) if moved => {
                         inst.push_deploy_line(
@@ -2212,11 +2176,7 @@ impl Gateway {
                         inst.push_deploy_line(format!("Install failed: {err}"));
                     }
                 }
-                if installed_ok && managed && unchanged {
-                    inst.push_deploy_line(
-                        "Joshua already runs this build; not restarting it.".to_owned(),
-                    );
-                } else if installed_ok && managed {
+                if installed_ok && managed {
                     restart = true;
                     inst.push_deploy_line("Restarting joshua on the new build…".to_owned());
                 } else if installed_ok && inst.run_state.is_external() {
