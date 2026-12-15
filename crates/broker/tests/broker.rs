@@ -6192,3 +6192,154 @@ async fn the_gateway_stores_a_value_an_agent_obtained_and_it_starts_unbound() {
     );
     assert_eq!(origin_of(&entered), CredentialOrigin::default());
 }
+
+/// MessagePack negotiation (RUN-105): the broker sends the `Accept` header
+/// and the body's MessagePack type only when asked, and flags a MessagePack
+/// reply, an error reply included, without relaying an error body.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_calls_relay_messagepack_negotiation() {
+    use axum::{Router, http::HeaderMap, routing::post};
+    // Each request records its Accept and Content-Type; the path picks the
+    // reply: MessagePack, or a MessagePack error echoing the credential.
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let reply = random();
+    let app = {
+        let seen = seen.clone();
+        let header = |headers: &HeaderMap, name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let ok_seen = seen.clone();
+        let reply = reply.clone();
+        Router::new()
+            .route(
+                "/ok",
+                post(move |headers: HeaderMap| {
+                    let seen = ok_seen.clone();
+                    let reply = reply.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push((header(&headers, "accept"), header(&headers, "content-type")));
+                        ([("content-type", "application/msgpack")], reply)
+                    }
+                }),
+            )
+            .route(
+                "/fail",
+                post(move |headers: HeaderMap| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock()
+                            .unwrap()
+                            .push((header(&headers, "accept"), header(&headers, "content-type")));
+                        (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [("content-type", "application/vnd.msgpack")],
+                            header(&headers, "authorization"),
+                        )
+                    }
+                }),
+            )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let name = random();
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(random())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let call = |path: &str, msgpack: MsgPack| ProviderCall {
+        credential: name.clone(),
+        method: HttpMethod::Post,
+        url: format!("{origin}{path}"),
+        auth: AuthScheme::Bearer,
+        anthropic_version: None,
+        body: Some(vec![0x80]),
+        on_behalf: None,
+        msgpack,
+    };
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+    let one_shot = "application/msgpack, application/json;q=0.9";
+    let streamed = "application/msgpack, text/event-stream;q=0.9";
+
+    // One-shot calls: headers as asked (reqwest's own `*/*` otherwise), and
+    // the flag only when asked.
+    for (msgpack, accept, content_type, flagged) in [
+        (MsgPack::Off, "*/*", "application/json", false),
+        (MsgPack::Accept, one_shot, "application/json", true),
+        (MsgPack::Body, one_shot, "application/msgpack", true),
+    ] {
+        match gateway
+            .call(Request::Provider(call("/ok", msgpack)))
+            .await
+            .unwrap()
+        {
+            Reply::Provider {
+                status,
+                body,
+                msgpack,
+            } => {
+                assert_eq!(status, 200);
+                assert_eq!(body, reply.as_bytes());
+                assert_eq!(msgpack, flagged, "an unasked reply is never flagged");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(take(), [(accept.to_owned(), content_type.to_owned())]);
+    }
+    // A MessagePack error is flagged; its body is still never relayed.
+    match gateway
+        .call(Request::Provider(call("/fail", MsgPack::Body)))
+        .await
+        .unwrap()
+    {
+        Reply::Provider {
+            status,
+            body,
+            msgpack,
+        } => {
+            assert_eq!(status, 400);
+            assert!(body.is_empty());
+            assert!(msgpack);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    take();
+
+    // Streamed calls: the stream's Accept, and the flag on the head.
+    for (msgpack, accept, content_type, flagged) in [
+        (MsgPack::Off, "*/*", "application/json", false),
+        (MsgPack::Body, streamed, "application/msgpack", true),
+    ] {
+        let mut stream = gateway.provider_stream(call("/ok", msgpack)).await.unwrap();
+        assert_eq!(stream.status(), 200);
+        assert_eq!(stream.msgpack(), flagged);
+        let mut body = vec![];
+        while let Some(piece) = stream.next().await.unwrap() {
+            body.extend(piece);
+        }
+        assert_eq!(body, reply.as_bytes());
+        assert_eq!(take(), [(accept.to_owned(), content_type.to_owned())]);
+    }
+    let mut stream = gateway
+        .provider_stream(call("/fail", MsgPack::Accept))
+        .await
+        .unwrap();
+    assert_eq!(stream.status(), 400);
+    assert!(stream.msgpack());
+    assert!(stream.next().await.unwrap().is_none());
+}

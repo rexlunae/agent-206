@@ -1118,19 +1118,6 @@ pub async fn verify_pairing(
 /// frame can carry instead of building an oversized copy first.
 #[cfg(unix)]
 fn bounded_json(body: &Value) -> Result<Vec<u8>> {
-    struct Bounded(Vec<u8>);
-    impl std::io::Write for Bounded {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len() + bytes.len() > a206_broker::MAX_PROVIDER_BODY {
-                return Err(std::io::Error::other("provider request too large"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let mut out = Bounded(vec![]);
     // Serializing a `Value` fails only when the bounded writer refuses more bytes.
     if serde_json::to_writer(&mut out, body).is_err() {
@@ -1140,17 +1127,39 @@ fn bounded_json(body: &Value) -> Result<Vec<u8>> {
     }
     Ok(out.0)
 }
-/// Encode a request body as MessagePack within one broker frame.
+/// A writer that refuses to grow past one broker frame's body.
+#[cfg(unix)]
+struct Bounded(Vec<u8>);
+#[cfg(unix)]
+impl std::io::Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.0.len() + bytes.len() > a206_broker::MAX_PROVIDER_BODY {
+            return Err(std::io::Error::other("provider request too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+/// Encode a request body as MessagePack, stopping as soon as it exceeds one
+/// broker frame, as [`bounded_json`] does.
 #[cfg(unix)]
 fn bounded_msgpack(body: &Value) -> Result<Vec<u8>> {
-    let bytes = crate::msgpack::encode(body).map_err(ProviderError::MsgPackRequest)?;
-    check(
-        bytes.len() <= a206_broker::MAX_PROVIDER_BODY,
-        ProviderError::RequestTooLarge {
-            limit: a206_broker::MAX_PROVIDER_BODY,
-        },
-    )?;
-    Ok(bytes)
+    let mut out = Bounded(vec![]);
+    match rmp_serde::encode::write(&mut out, body) {
+        Ok(()) => Ok(out.0),
+        // Only the bounded writer fails a `Value`'s encoding.
+        Err(rmp_serde::encode::Error::InvalidValueWrite(_)) => {
+            Err(ProviderError::RequestTooLarge {
+                limit: a206_broker::MAX_PROVIDER_BODY,
+            })
+        }
+        Err(error) => Err(ProviderError::MsgPackRequest(
+            crate::msgpack::MsgPackError::Encode(error),
+        )),
+    }
 }
 #[cfg(not(unix))]
 async fn brokered(
@@ -2659,6 +2668,91 @@ pub(crate) fn message_content(message: &Message) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn messagepack_is_negotiated_only_where_it_can_help_and_be_relayed() {
+        let config = |api, base_url: &str| ProviderConfig {
+            id: Id::new_v4(),
+            label: String::new(),
+            base_url: base_url.to_owned(),
+            credential: Some(Id::new_v4().to_string()),
+            api,
+        };
+        let current = Some(a206_broker::MSGPACK_VERSION);
+        let older = Some(a206_broker::MSGPACK_VERSION - 1);
+        for base in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let local = config(ProviderApi::OpenAi, base);
+            assert!(Negotiation::for_config(&local, None).is_some(), "{base}");
+            assert!(Negotiation::for_config(&local, current).is_some(), "{base}");
+            assert!(Negotiation::for_config(&local, older).is_none(), "{base}");
+        }
+        let hosted = config(ProviderApi::OpenAi, "https://example.test/v1");
+        assert!(Negotiation::for_config(&hosted, None).is_some());
+        assert!(Negotiation::for_config(&hosted, current).is_none());
+        for api in [ProviderApi::Anthropic, ProviderApi::Gemini] {
+            let local = config(api, "http://127.0.0.1:8080/v1");
+            assert!(Negotiation::for_config(&local, None).is_none());
+            assert!(Negotiation::for_config(&local, current).is_none());
+        }
+        // An older broker never gets a MessagePack body, even for an
+        // endpoint already known to read one.
+        let base = format!(
+            "http://127.0.0.1:{}/v1",
+            20000 + Id::new_v4().as_u128() % 40000
+        );
+        crate::msgpack::ENDPOINTS.answered(&base, true);
+        let learned = config(ProviderApi::OpenAi, &base);
+        let none = Negotiation::for_config(&learned, older);
+        assert_eq!(
+            msgpack_mode(none.as_ref(), true, false),
+            a206_broker::MsgPack::Off
+        );
+        let call = provider_call(
+            &learned,
+            "key",
+            reqwest::Method::POST,
+            Url::parse(&base).unwrap(),
+            Some(&json!({"stream": true})),
+            msgpack_mode(none.as_ref(), true, false),
+        )
+        .unwrap();
+        assert_eq!(call.msgpack, a206_broker::MsgPack::Off);
+        assert_eq!(
+            serde_json::from_slice::<Value>(call.body.as_deref().unwrap()).unwrap(),
+            json!({"stream": true})
+        );
+        let some = Negotiation::for_config(&learned, current);
+        assert_eq!(
+            msgpack_mode(some.as_ref(), true, false),
+            a206_broker::MsgPack::Body
+        );
+        assert_eq!(
+            msgpack_mode(some.as_ref(), true, true),
+            a206_broker::MsgPack::Accept
+        );
+        assert_eq!(
+            msgpack_mode(some.as_ref(), false, false),
+            a206_broker::MsgPack::Accept
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_messagepack_body_is_bounded_while_it_is_encoded() {
+        let small = json!({"messages": ["a"]});
+        assert_eq!(
+            crate::msgpack::decode(&bounded_msgpack(&small).unwrap()).unwrap(),
+            small
+        );
+        let large = json!({"messages": ["a".repeat(a206_broker::MAX_PROVIDER_BODY)]});
+        assert!(matches!(
+            bounded_msgpack(&large),
+            Err(ProviderError::RequestTooLarge { .. })
+        ));
+    }
     fn provider(api: ProviderApi) -> ProviderConfig {
         ProviderConfig {
             id: Id::new_v4(),

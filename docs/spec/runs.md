@@ -283,7 +283,7 @@ today's subagents, kept separate from tickets (decision D-05).
   replaced by an older version), the gateway MUST send the same request once
   more as JSON, whatever other requests learned meanwhile, before reporting a
   failure. Every other failure, a rate limit included, MUST take the ordinary
-  retry path with its `Retry-After`.
+  retry path, with the `Retry-After` its transport carries.
 - **RUN-105** The vault broker MUST relay the negotiation of a brokered call
   (broker v40, `ProviderCall::msgpack`): it sends the `Accept` header and the
   body's MessagePack `Content-Type`, and reports whether the reply was

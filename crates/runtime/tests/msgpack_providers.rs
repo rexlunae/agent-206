@@ -36,6 +36,9 @@ struct Server {
     key: Option<String>,
     /// Answer every completion with a JSON rate limit.
     limited: Arc<AtomicBool>,
+    /// Answer every completion with this MessagePack error, as a server
+    /// that speaks it does.
+    error: Arc<Mutex<Option<Value>>>,
 }
 
 async fn handle(
@@ -67,6 +70,21 @@ async fn handle(
             StatusCode::TOO_MANY_REQUESTS,
             [("content-type", "application/json"), ("retry-after", "10")],
             r#"{"error": {"type": "rate_limit"}}"#,
+        )
+            .into_response();
+    }
+    let error = server.error.lock().unwrap().clone();
+    if let Some(error) = error.filter(|_| uri.path().ends_with("/completions")) {
+        server.seen.lock().unwrap().push(Seen {
+            path: uri.path().to_owned(),
+            msgpack_body,
+            body: Value::Null,
+            msgpack_reply: true,
+        });
+        return (
+            StatusCode::BAD_REQUEST,
+            [("content-type", "application/msgpack")],
+            msgpack::encode(&error).unwrap(),
         )
             .into_response();
     }
@@ -146,6 +164,7 @@ async fn start_keyed(speaks: bool, key: Option<String>) -> (Server, ProviderConf
         seen: Arc::default(),
         key,
         limited: Arc::default(),
+        error: Arc::default(),
     };
     let router = Router::new().fallback(handle).with_state(server.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -332,6 +351,7 @@ async fn a_json_only_server_is_spoken_to_in_json() {
 }
 
 /// An unlocked vault holding `key` for `origin`, and a gateway pairing.
+#[cfg(unix)]
 async fn start_broker(origin: &str, key: &str) -> (tempfile::TempDir, String, BrokerPairing) {
     use a206_broker::*;
     let dir = tempfile::tempdir().unwrap();
@@ -372,6 +392,7 @@ async fn start_broker(origin: &str, key: &str) -> (tempfile::TempDir, String, Br
     (dir, name, BrokerPairing::new(token.expose().to_owned()))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_token_protected_local_server_negotiates_through_the_broker() {
     let key = Id::new_v4().to_string();
@@ -433,4 +454,36 @@ async fn a_rate_limit_is_never_taken_for_a_format_refusal() {
     let seen = take(&server);
     assert_eq!(seen.len(), 1, "no immediate resend");
     assert!(seen[0].msgpack_body);
+}
+
+#[tokio::test]
+async fn a_messagepack_error_keeps_its_code_and_nothing_else() {
+    let (server, config) = start(true).await;
+    complete(&server, &config).await;
+    take(&server);
+    let code = "context_length_exceeded";
+    let echoed = Id::new_v4().to_string();
+    for (status_code, kind) in [(Some(code), "invalid_request_error"), (None, code)] {
+        let mut error = json!({"type": kind, "message": echoed});
+        if let Some(code) = status_code {
+            error["code"] = json!(code);
+        }
+        *server.error.lock().unwrap() = Some(json!({"error": error}));
+        let failure = try_complete(&server, &config, std::path::Path::new("/nonexistent"), None)
+            .await
+            .unwrap_err();
+        let provider::ProviderError::Status {
+            status: 400,
+            code: Some(got),
+            ..
+        } = &failure
+        else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(got, status_code.unwrap_or(code));
+        assert!(!format!("{failure} {failure:?}").contains(&echoed));
+        let seen = take(&server);
+        assert_eq!(seen.len(), 1, "a MessagePack refusal is not resent as JSON");
+        assert!(seen[0].msgpack_body);
+    }
 }
