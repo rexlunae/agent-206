@@ -178,6 +178,67 @@ struct Outbound {
     stream: bool,
     /// An MCP exchange: its session and extra headers. Always streamed.
     mcp: Option<McpOut>,
+    /// Removes the credential from the reply wherever it appears.
+    redact: Option<Redactor>,
+}
+
+/// What a redacted credential becomes in a reply.
+const REDACTED: &[u8] = b"[redacted]";
+
+/// Removes a secret from a body that arrives in parts: it holds back the
+/// last bytes of each part that could begin the secret until the next part
+/// shows whether they do.
+struct Redactor {
+    secret: Zeroizing<Vec<u8>>,
+    held: Zeroizing<Vec<u8>>,
+}
+
+impl Redactor {
+    fn new(secret: Zeroizing<Vec<u8>>) -> Self {
+        Self {
+            secret,
+            held: Zeroizing::new(vec![]),
+        }
+    }
+
+    /// `part`, with every whole secret replaced, less what is held back.
+    fn feed(&mut self, part: &[u8]) -> Vec<u8> {
+        self.held.extend_from_slice(part);
+        let replaced = replace(&self.held, &self.secret);
+        let keep = (self.secret.len() - 1).min(replaced.len());
+        let (out, rest) = replaced.split_at(replaced.len() - keep);
+        let out = out.to_vec();
+        *self.held = rest.to_vec();
+        out
+    }
+
+    /// What was held back: too short to hold the secret.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.held)
+    }
+
+    /// A whole body, redacted.
+    fn whole(&mut self, body: &[u8]) -> Vec<u8> {
+        let mut out = self.feed(body);
+        out.extend(self.finish());
+        out
+    }
+}
+
+/// `body` with every `secret` replaced by [`REDACTED`].
+fn replace(body: &[u8], secret: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut at = 0;
+    while at < body.len() {
+        if body[at..].starts_with(secret) {
+            out.extend_from_slice(REDACTED);
+            at += secret.len();
+        } else {
+            out.push(body[at]);
+            at += 1;
+        }
+    }
+    out
 }
 
 /// What an MCP exchange sends besides an ordinary call.
@@ -1831,13 +1892,18 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
     // The epoch was read with the pairing check, so a later lock,
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
-    let value = vault
+    let relayed = session.relay.is_some();
+    let (value, redact) = vault
         .use_for_destination(&call.credential, &origin, |s| {
-            Zeroizing::new(match call.auth {
+            let value = Zeroizing::new(match call.auth {
                 AuthScheme::Bearer => format!("Bearer {}", s.expose(str::to_owned)),
                 AuthScheme::DiscordBot => format!("Bot {}", s.expose(str::to_owned)),
                 _ => s.expose(str::to_owned),
-            })
+            });
+            // A relayed reply crosses into an environment, which must never
+            // see the main vault's key, even echoed back (ENV-017).
+            let redact = relayed.then(|| Zeroizing::new(s.expose(|s| s.as_bytes().to_vec())));
+            (value, redact)
         })
         .map_err(vault_error)?;
     drop(vault);
@@ -1866,6 +1932,9 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         cancel,
         stream,
         mcp: None,
+        redact: redact
+            .filter(|secret| !secret.is_empty())
+            .map(Redactor::new),
     })))
 }
 
@@ -1936,6 +2005,7 @@ fn mcp(shared: &Shared, session: &Session, call: McpCall) -> Handled {
             session: call.session,
             headers,
         }),
+        redact: None,
     })))
 }
 
@@ -2098,6 +2168,7 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         cancel,
         stream: false,
         mcp: None,
+        redact: None,
     })))
 }
 
@@ -2264,8 +2335,9 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
     request.send().await.map_err(upstream)
 }
 
-async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, BrokerError> {
+async fn transmit(http: &reqwest::Client, mut out: Outbound) -> Result<Reply, BrokerError> {
     let expect = out.expect;
+    let redact = out.redact.take();
     let response = request(http, out).await?;
     let status = response.status().as_u16();
     // Never relay upstream error bodies: they can echo credentials or prompts.
@@ -2296,6 +2368,9 @@ async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, Broker
         }
         body.extend_from_slice(&part);
     }
+    if let Some(mut redact) = redact {
+        body = redact.whole(&body);
+    }
     Ok(Reply::Provider { status, body })
 }
 
@@ -2305,12 +2380,13 @@ async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, Broker
 /// broker is stopping, or a revocation interrupted a frame mid-write.
 async fn relay(
     shared: &Shared,
-    out: Outbound,
+    mut out: Outbound,
     id: uuid::Uuid,
     writer: &mut OwnedWriteHalf,
     inbox: &mut Inbox,
 ) -> std::io::Result<bool> {
     let cancel = out.cancel.clone();
+    let mut redact = out.redact.take();
     let mcp = out.mcp.is_some();
     let response = tokio::select! {
         biased;
@@ -2338,7 +2414,8 @@ async fn relay(
         return write(writer, id, end).await.map(|()| true);
     }
     let mut body = response.bytes_stream();
-    let (mut chunks, mut total) = (0u64, 0usize);
+    // `total` counts what upstream sent, `sent` what this relays.
+    let (mut chunks, mut total, mut sent) = (0u64, 0usize, 0u64);
     let error = loop {
         let part = tokio::select! {
             biased;
@@ -2347,21 +2424,29 @@ async fn relay(
             closed = inbox.closed() => return closed.map(|()| false),
             part = body.next() => part,
         };
-        let part = match part {
-            None => {
-                let end = Reply::ProviderEnd {
-                    chunks,
-                    bytes: total as u64,
-                };
-                return write(writer, id, end).await.map(|()| true);
-            }
+        let (part, last) = match part {
+            None => match redact.as_mut().map(Redactor::finish) {
+                Some(rest) if !rest.is_empty() => (rest, true),
+                _ => {
+                    let end = Reply::ProviderEnd {
+                        chunks,
+                        bytes: sent,
+                    };
+                    return write(writer, id, end).await.map(|()| true);
+                }
+            },
             Some(Err(error)) => break upstream(error),
-            Some(Ok(part)) => part,
+            Some(Ok(part)) => {
+                total += part.len();
+                if total > MAX_PROVIDER_BODY {
+                    break BrokerError::Upstream(UpstreamFailure::TooLarge);
+                }
+                match redact.as_mut() {
+                    Some(redact) => (redact.feed(&part), false),
+                    None => (part.to_vec(), false),
+                }
+            }
         };
-        total += part.len();
-        if total > MAX_PROVIDER_BODY {
-            break BrokerError::Upstream(UpstreamFailure::TooLarge);
-        }
         for piece in part.chunks(MAX_STREAM_CHUNK) {
             let frame = Reply::ProviderChunk {
                 seq: chunks,
@@ -2374,6 +2459,14 @@ async fn relay(
                 written = write(writer, id, frame) => written?,
             }
             chunks += 1;
+            sent += piece.len() as u64;
+        }
+        if last {
+            let end = Reply::ProviderEnd {
+                chunks,
+                bytes: sent,
+            };
+            return write(writer, id, end).await.map(|()| true);
         }
     };
     tracing::info!(
@@ -2684,6 +2777,31 @@ fn validate_socket_path(path: &Path) -> std::io::Result<()> {
                 error.into()
             }
         })
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    /// A relayed reply never carries the key, however upstream splits it.
+    #[test]
+    fn a_secret_is_redacted_across_any_split() {
+        let secret = b"sk-123456";
+        let body = b"a sk-123456 b sk-12345 c sk-123456";
+        let want = b"a [redacted] b sk-12345 c [redacted]".to_vec();
+        for split in 0..body.len() {
+            for second in split..body.len() {
+                let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+                let mut out = redactor.feed(&body[..split]);
+                out.extend(redactor.feed(&body[split..second]));
+                out.extend(redactor.feed(&body[second..]));
+                out.extend(redactor.finish());
+                assert_eq!(out, want, "split at {split} and {second}");
+            }
+        }
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(redactor.whole(body), want);
+    }
 }
 
 #[cfg(test)]

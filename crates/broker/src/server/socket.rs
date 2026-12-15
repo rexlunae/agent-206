@@ -251,6 +251,7 @@ async fn open(shared: &super::Shared, out: &SocketOut, web: Web) -> Result<Opene
             cancel: out.cancel.clone(),
             stream: false,
             mcp: None,
+            redact: None,
         },
     )
     .await?;

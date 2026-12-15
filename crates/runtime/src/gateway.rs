@@ -1301,7 +1301,20 @@ impl Gateway {
         }
         let root = self.lock()?.root.clone();
         let pairing = self.pairing()?;
-        let listed = provider::shared_providers(&root, pairing.as_ref()).await?;
+        // Fails closed: what cannot be listed now is not offered (ENV-017).
+        let (listed, failed) = match provider::shared_providers(&root, pairing.as_ref()).await {
+            Ok(listed) => (listed, None),
+            Err(error) => (vec![], Some(error)),
+        };
+        self.replace_shared_providers(listed)?;
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+    /// Replace the shared providers with `listed`, marked shared, leaving
+    /// the environment's own as they are.
+    fn replace_shared_providers(&self, listed: Vec<ProviderConfig>) -> Result<()> {
         let mut store = self.lock()?;
         let own: BTreeSet<Id> = (store.state.settings.providers.iter())
             .filter(|p| !p.shared)
@@ -5431,6 +5444,39 @@ mod tests {
         // Outside an environment, sync lists nothing and leaves it alone.
         gateway.sync_shared_providers().await.unwrap();
         assert_eq!(gateway.snapshot().unwrap().settings.providers, [shared]);
+    }
+
+    /// ENV-017: a sealed gateway that cannot list the main profile's
+    /// providers drops them; its own stay.
+    #[tokio::test]
+    async fn shared_providers_are_dropped_when_they_cannot_be_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = crate::store::StoreKey::new(format!(
+            "{}{}",
+            Id::new_v4().simple(),
+            Id::new_v4().simple()
+        ))
+        .unwrap();
+        let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
+        let provider = |shared| ProviderConfig {
+            id: Id::new_v4(),
+            label: "P".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared,
+        };
+        let own = provider(false);
+        gateway
+            .lock()
+            .unwrap()
+            .state
+            .settings
+            .providers
+            .extend([own.clone(), provider(true)]);
+        // No broker answers here.
+        assert!(gateway.sync_shared_providers().await.is_err());
+        assert_eq!(gateway.snapshot().unwrap().settings.providers, [own]);
     }
 
     /// ENV-022: runs in progress when an environment locks are recorded as

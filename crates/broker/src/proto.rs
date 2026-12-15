@@ -135,6 +135,10 @@ pub const INACTIVITY_VERSION: u16 = 39;
 /// providers (ENV-017): [`Request::EnvironmentRelay`],
 /// [`Request::SharedProviders`] and [`ProviderCall::shared`].
 pub const SHARED_PROVIDERS_VERSION: u16 = 40;
+/// The file in a profile's directory where its gateway writes its model
+/// providers, without secrets, for its vault broker to list to sealed
+/// environments (ENV-017).
+pub const SHARED_PROVIDERS_FILE: &str = "shared-providers.toml";
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access

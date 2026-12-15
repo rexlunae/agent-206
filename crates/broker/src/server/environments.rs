@@ -702,15 +702,15 @@ pub(super) enum Forward {
     Call { call: ProviderCall, stream: bool },
 }
 
-/// The main profile's provider accounts, without secrets: the gateway's
-/// `settings.toml` names only credentials, never their values.
+/// The main profile's provider accounts, without secrets, as its gateway
+/// last wrote them: they name only credentials, never their values.
 pub(super) fn main_providers(root: &Path) -> Result<Vec<a206_core::ProviderConfig>, BrokerError> {
     #[derive(Deserialize)]
     struct Main {
         #[serde(default)]
         providers: Vec<a206_core::ProviderConfig>,
     }
-    let text = match std::fs::read_to_string(root.join("settings.toml")) {
+    let text = match std::fs::read_to_string(root.join(crate::proto::SHARED_PROVIDERS_FILE)) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => {

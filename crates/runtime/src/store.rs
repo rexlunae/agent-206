@@ -134,6 +134,8 @@ pub struct Store {
     /// Seals the files a sealed environment keeps beside its database;
     /// `None` in an ordinary profile.
     pub sealer: Option<std::sync::Arc<crate::sealed::Sealer>>,
+    /// The providers last written to [`a206_broker::SHARED_PROVIDERS_FILE`].
+    exported: Option<Vec<ProviderConfig>>,
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
@@ -283,6 +285,7 @@ impl Store {
             root: root.to_owned(),
             sealer: key
                 .map(|key| std::sync::Arc::new(crate::sealed::Sealer::new(key.0.as_bytes()))),
+            exported: None,
             _lock: lock,
         };
         crate::provider::validate_presets(&store.state.settings.provider_presets)
@@ -400,6 +403,9 @@ impl Store {
         tickets: &tickets::Batch<'_>,
     ) -> Result<()> {
         let result = self.persist_inner(kinds, settled, tickets);
+        if result.is_ok() {
+            self.export_providers();
+        }
         if result.is_err() {
             // Restore the committed snapshot after a rejected or failed mutation.
             let data: Option<Vec<u8>> = self
@@ -413,6 +419,40 @@ impl Store {
             }
         }
         result
+    }
+    /// Write the profile's providers, without secrets, where its vault
+    /// broker reads them for sealed environments (ENV-017), whenever they
+    /// changed. A sealed store has none to share. A failed write is logged:
+    /// the state it follows is already committed, and the next change
+    /// writes again.
+    fn export_providers(&mut self) {
+        if self.sealer.is_some() || self.exported.as_ref() == Some(&self.state.settings.providers) {
+            return;
+        }
+        #[derive(serde::Serialize)]
+        struct Shared<'a> {
+            providers: Vec<&'a ProviderConfig>,
+        }
+        let providers = &self.state.settings.providers;
+        let shared = Shared {
+            providers: providers.iter().filter(|p| !p.shared).collect(),
+        };
+        let written = toml::to_string(&shared)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                let path = self.root.join(a206_broker::SHARED_PROVIDERS_FILE);
+                let temporary = path.with_extension("toml.new");
+                std::fs::write(&temporary, text)?;
+                std::fs::File::open(&temporary)?.sync_all()?;
+                std::fs::rename(&temporary, path)
+            });
+        match written {
+            Ok(()) => self.exported = Some(providers.clone()),
+            Err(error) => {
+                let error: &(dyn std::error::Error + 'static) = &error;
+                tracing::warn!(error, "could not write the providers environments may use");
+            }
+        }
     }
     /// Bytes the snapshot can still grow by before a persist is refused as
     /// [`StoreError::Full`].
@@ -1255,6 +1295,43 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// ENV-017: every committed change to the providers, whatever wrote it,
+    /// reaches the file the vault broker lists to environments; a sealed
+    /// store writes none.
+    #[test]
+    fn committed_providers_are_written_for_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(a206_broker::SHARED_PROVIDERS_FILE);
+        let mut store = Store::open(dir.path()).unwrap();
+        let listed = || std::fs::read_to_string(&path).unwrap();
+        assert!(!listed().contains("base_url"));
+        let id = Id::new_v4();
+        store.state.settings.providers.push(ProviderConfig {
+            id,
+            label: "Joshua".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: Some("joshua-key".into()),
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(listed().contains(&id.to_string()), "{}", listed());
+        assert!(listed().contains("joshua-key"));
+        store.state.settings.providers.clear();
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(!listed().contains(&id.to_string()));
+
+        let sealed = tempfile::tempdir().unwrap();
+        let mut store = Store::open_sealed(sealed.path(), &key()).unwrap();
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(
+            !sealed
+                .path()
+                .join(a206_broker::SHARED_PROVIDERS_FILE)
+                .exists()
+        );
     }
 
     /// ENV-003, ENV-006: a sealed store keeps its content encrypted on disk,

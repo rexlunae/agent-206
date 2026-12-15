@@ -590,7 +590,7 @@ fn shared_call(credential: &str, url: String, shared: bool) -> ProviderCall {
 
 /// ENV-017: an environment's gateway lists the main profile's providers and
 /// calls them through its own broker. The main broker attaches the key,
-/// which the environment never holds, and only for a shared provider's own
+/// which the environment never holds, not even echoed in a reply, and only for a shared provider's own
 /// credential and origin, while the environment stays unlocked.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_environment_uses_the_main_providers_without_their_keys() {
@@ -642,7 +642,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
         providers: &'a [a206_core::ProviderConfig],
     }
     std::fs::write(
-        root.join("settings.toml"),
+        root.join(SHARED_PROVIDERS_FILE),
         toml::to_string(&Main {
             providers: std::slice::from_ref(&provider),
         })
@@ -672,7 +672,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     {
         Reply::Provider { status, body } => {
             assert_eq!(status, 200);
-            assert_eq!(body, format!("Bearer {key}").into_bytes());
+            assert_eq!(body, b"Bearer [redacted]".to_vec());
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -687,7 +687,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
         streamed.extend(part);
     }
 
-    assert_eq!(streamed, format!("Bearer {key}").into_bytes());
+    assert_eq!(streamed, b"Bearer [redacted]".to_vec());
     // The environment's own vault holds no such credential.
     let own = ProviderCall {
         on_behalf: None,
