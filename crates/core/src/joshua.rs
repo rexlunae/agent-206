@@ -322,6 +322,14 @@ pub struct JoshuaInstanceState {
     /// had their own roots, which launches any `joshua` on the host account.
     #[serde(default)]
     pub installed_backends: Option<Vec<JoshuaBackend>>,
+    /// The joshua repository commit the detected executable was built from,
+    /// as Cargo recorded it, when known.
+    #[serde(default)]
+    pub installed_commit: Option<String>,
+    /// The joshua repository's newest commit (its default branch), as last
+    /// checked, when known.
+    #[serde(default)]
+    pub latest_commit: Option<String>,
 }
 
 /// Where Agent 206 installs each Joshua build, relative to the host account's
@@ -341,6 +349,12 @@ pub fn joshua_build_at(path: &str) -> Option<Vec<JoshuaBackend>> {
     key.split('-').map(|name| name.parse().ok()).collect()
 }
 
+/// Whether two commit ids name the same commit, either possibly abbreviated.
+pub fn same_commit(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().to_ascii_lowercase(), b.trim().to_ascii_lowercase());
+    a.len().min(b.len()) >= 7 && (a.starts_with(&b) || b.starts_with(&a))
+}
+
 impl JoshuaInstanceState {
     /// The backends the joshua this instance runs was built with: what it
     /// installed, else the build the detected executable's path names (one
@@ -350,6 +364,15 @@ impl JoshuaInstanceState {
         self.installed_backends
             .clone()
             .or_else(|| joshua_build_at(self.binary_path.as_deref()?))
+    }
+
+    /// Whether the detected executable was built from an older commit than
+    /// the repository's newest, when both are known.
+    pub fn behind_latest(&self) -> bool {
+        match (&self.installed_commit, &self.latest_commit) {
+            (Some(installed), Some(latest)) => !same_commit(installed, latest),
+            _ => false,
+        }
     }
 
     pub fn new(config: JoshuaInstanceConfig) -> Self {
@@ -364,6 +387,8 @@ impl JoshuaInstanceState {
             deploy_log: Vec::new(),
             host_backends: None,
             installed_backends: None,
+            installed_commit: None,
+            latest_commit: None,
         }
     }
 
@@ -410,6 +435,15 @@ pub struct HubGgufFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commits_compare_by_prefix() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        assert!(same_commit("0123456", full));
+        assert!(same_commit(full, &full.to_ascii_uppercase()));
+        assert!(!same_commit("012345", full), "too short to trust");
+        assert!(!same_commit("1123456", full));
+    }
 
     #[test]
     fn a_build_is_named_by_its_root() {

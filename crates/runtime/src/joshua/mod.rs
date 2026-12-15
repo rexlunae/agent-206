@@ -1079,6 +1079,102 @@ pub async fn detect_binary(
     }
 }
 
+/// The commit Cargo recorded for the `joshua` it installed into the root
+/// holding `binary_path` (`<root>/bin/joshua`, `<root>/.crates2.json`).
+/// `None` when the file is missing, unreadable or names no git commit.
+pub async fn detect_installed_commit(host: &JoshuaHost, binary_path: &str) -> Option<String> {
+    let root = Path::new(binary_path).parent()?.parent()?;
+    let manifest = root.join(".crates2.json");
+    let text = match host {
+        JoshuaHost::Local => tokio::fs::read_to_string(&manifest).await.ok()?,
+        JoshuaHost::Ssh { endpoint, .. } => {
+            let manifest = manifest.to_str()?;
+            // A path from the host itself, quoted only if it is plain.
+            if !manifest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            {
+                return None;
+            }
+            let out = build_ssh_command(endpoint, None, &format!("cat \"{manifest}\""))
+                .ok()?
+                .kill_on_drop(true)
+                .output();
+            let out = tokio::time::timeout(PROBE_TIMEOUT, out).await.ok()?.ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8(out.stdout).ok()?
+        }
+    };
+    installed_commit(&text)
+}
+
+/// The git commit of the `joshua` package in a Cargo `.crates2.json`: its
+/// install key reads `joshua <version> (git+<url>#<commit>)`.
+fn installed_commit(manifest: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(manifest).ok()?;
+    value.get("installs")?.as_object()?.keys().find_map(|key| {
+        let rest = key.strip_prefix("joshua ")?;
+        let (_, commit) = rest.split_once("#")?;
+        let commit = commit.trim_end_matches(')');
+        is_commit(commit).then(|| commit.to_ascii_lowercase())
+    })
+}
+
+fn is_commit(text: &str) -> bool {
+    (7..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// How long a newest-commit lookup, found or not, is reused.
+const LATEST_COMMIT_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long `git ls-remote` may take.
+const LATEST_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The newest commit of joshua's repository (`git ls-remote <repo> HEAD`),
+/// reused for [`LATEST_COMMIT_TTL`], a failed lookup too, so a host without
+/// git or network does not wait on every refresh. `None` when git is
+/// missing, the network is unreachable or the answer is not a commit.
+pub async fn latest_commit() -> Option<String> {
+    type Cached = Option<(std::time::Instant, Option<String>)>;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cached>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(cached) = cache.lock()
+        && let Some((at, commit)) = cached.as_ref()
+        && at.elapsed() < LATEST_COMMIT_TTL
+    {
+        return commit.clone();
+    }
+    let commit = ls_remote_head().await;
+    if let Ok(mut cached) = cache.lock() {
+        *cached = Some((std::time::Instant::now(), commit.clone()));
+    }
+    commit
+}
+
+async fn ls_remote_head() -> Option<String> {
+    let out = Command::new("git")
+        .args(["ls-remote", JOSHUA_REPO_URL, "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(LATEST_COMMIT_TIMEOUT, out)
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .next()
+            .filter(|c| is_commit(c))?
+            .to_ascii_lowercase(),
+    )
+}
+
 fn find_in_path(binary: &str) -> Option<String> {
     let paths = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&paths) {
@@ -2067,6 +2163,20 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn cargo_records_the_installed_commit() {
+        let manifest = r#"{"installs":{"other 1.0.0 (registry+https://x)":{},"joshua 0.1.0 (git+https://github.com/rexlunae/joshua#0123456789ABCDEF0123456789abcdef01234567)":{"bins":["joshua"]}}}"#;
+        assert_eq!(
+            installed_commit(manifest).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(
+            installed_commit(r#"{"installs":{"joshua 0.1.0 (path+file:///x)":{}}}"#),
+            None
+        );
+        assert_eq!(installed_commit("not json"), None);
     }
 
     #[test]

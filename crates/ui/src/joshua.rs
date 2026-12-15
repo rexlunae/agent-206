@@ -288,6 +288,16 @@ fn build_flags(backends: &[JoshuaBackend]) -> String {
 /// its GPU support is unknown) on a host where a GPU backend is wanted.
 fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
     instance.installed_version.as_ref()?;
+    if instance.behind_latest()
+        && let (Some(installed), Some(latest)) =
+            (&instance.installed_commit, &instance.latest_commit)
+    {
+        return Some(format!(
+            "The installed joshua was built from commit {}, but the newest is {}. Reinstall to update it.",
+            short_commit(installed),
+            short_commit(latest)
+        ));
+    }
     let wanted = wanted_backends(&instance.config, instance.host_backends.as_ref())?;
     match &instance.built_backends() {
         None if wanted.is_empty() => None,
@@ -318,6 +328,11 @@ fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
             })
         }
     }
+}
+
+/// A commit id as people read it: its first 7 characters.
+fn short_commit(commit: &str) -> &str {
+    commit.get(..7).unwrap_or(commit)
 }
 
 /// One backend's build checkbox, its own component so it owns its memo.
@@ -633,6 +648,18 @@ fn InstanceWorkspace(
                             onclick: move |_| run_cmd.call(Command::RefreshJoshuaInstance { id }),
                             "Refresh"
                         }
+                        // Always offered: a rebuild is the fix for a broken,
+                        // stale or wrongly built joshua, whatever its state.
+                        Button {
+                            variant: ButtonVariant::Ghost,
+                            busy: instance.deploy_running,
+                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
+                            onclick: move |_| {
+                                active_tab.set("deploy".to_owned());
+                                run_cmd.call(Command::InstallJoshua { id, update: true });
+                            },
+                            if instance.installed_version.is_some() { "Reinstall Joshua" } else { "Install Joshua" }
+                        }
                         Button {
                             variant: ButtonVariant::Ghost,
                             availability: Availability::enabled_when(!busy()),
@@ -699,7 +726,7 @@ fn InstanceWorkspace(
 
             if external {
                 Text { tag: HtmlTag::P, tone: TextTone::Muted, role: "status",
-                    "An externally-started Joshua server is answering on this port. Agent 206 will not stop or update it."
+                    "An externally-started Joshua server is answering on this port. Agent 206 will not stop it. You can still install or reinstall Joshua; the server picks up the new build when it restarts."
                 }
             } else if !running && !starting && instance.installed_version.is_none() && !instance.deploy_running {
                 Alert {
@@ -1266,7 +1293,6 @@ fn DeployTab(
     onedit: EventHandler<InstanceDraft>,
 ) -> Element {
     let id = instance.config.id;
-    let external = instance.run_state.is_external();
     let installed = instance.installed_version.is_some();
     let installed_build = match &instance.built_backends() {
         Some(backends) if backends.is_empty() => "CPU only".to_owned(),
@@ -1293,6 +1319,20 @@ fn DeployTab(
         .filter(|host| !host.missing_toolkit.is_empty())
         .map(|host| backend_names(&host.missing_toolkit));
     let rebuild = rebuild_reason(&instance);
+    let commit_line = match (&instance.installed_commit, &instance.latest_commit) {
+        (Some(installed), Some(latest)) if instance.behind_latest() => {
+            format!(
+                "{} (newest is {})",
+                short_commit(installed),
+                short_commit(latest)
+            )
+        }
+        (Some(installed), Some(_)) => format!("{} (newest)", short_commit(installed)),
+        (Some(installed), None) => {
+            format!("{} (could not check the newest)", short_commit(installed))
+        }
+        (None, _) => "unknown".to_owned(),
+    };
     let mut force_install = use_signal(|| true);
     let force_checked = use_memo(move || CheckState::from(force_install()));
 
@@ -1322,6 +1362,12 @@ fn DeployTab(
                                 strong { "{installed_build}" }
                             }
                         }
+                        if installed {
+                            Cluster {
+                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Commit:" }
+                                strong { "{commit_line}" }
+                            }
+                        }
                         Cluster {
                             Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Recommended build:" }
                             strong { "{recommended}" }
@@ -1342,7 +1388,7 @@ fn DeployTab(
                                         variant: ButtonVariant::Primary,
                                         busy: instance.deploy_running,
                                         availability: Availability::enabled_when(
-                                            !busy() && !instance.deploy_running && !external,
+                                            !busy() && !instance.deploy_running,
                                         ),
                                         onclick: move |_| run_cmd(Command::InstallJoshua { id, update: true }),
                                         "Reinstall Joshua"
@@ -1354,7 +1400,7 @@ fn DeployTab(
                             label: rsx! { "Force reinstall (--force)" },
                             checked: ReadSignal::from(force_checked),
                             availability: Availability::enabled_when(
-                                !busy() && !instance.deploy_running && !external,
+                                !busy() && !instance.deploy_running,
                             ),
                             onchange: move |checked| force_install.set(checked),
                         }
@@ -1397,7 +1443,7 @@ fn DeployTab(
                                 ButtonVariant::Primary
                             },
                             busy: instance.deploy_running,
-                            availability: Availability::enabled_when(!busy() && !instance.deploy_running && !external),
+                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
                             onclick: move |_| run_cmd(Command::InstallJoshua { id, update: force_install() }),
                             if installed { "Reinstall / Update Joshua" } else { "Install Joshua" }
                         }
@@ -1959,6 +2005,17 @@ mod tests {
             None,
             "CPU wanted: any build serves"
         );
+
+        // An older commit asks for a reinstall whatever the backends.
+        instance.installed_commit = Some("1111111aaaa".into());
+        instance.latest_commit = Some("2222222bbbb".into());
+        let reason = rebuild_reason(&instance).expect("behind the newest commit");
+        assert!(
+            reason.contains("1111111") && reason.contains("2222222"),
+            "{reason}"
+        );
+        instance.latest_commit = Some("1111111aaaa".into());
+        assert_eq!(rebuild_reason(&instance), None, "up to date");
     }
 
     #[test]

@@ -1921,6 +1921,11 @@ impl Gateway {
         let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
             .await
             .unwrap_or_default();
+        let installed_commit = match detection.binary_path.as_deref() {
+            Some(path) => crate::joshua::detect_installed_commit(&config.host, path).await,
+            None => None,
+        };
+        let latest_commit = crate::joshua::latest_commit().await;
         // Shown as a recommendation only; a failed probe leaves the last one.
         let host_backends = match crate::joshua::detect_backends(&config.host).await {
             Ok(found) => Some(found),
@@ -1951,6 +1956,10 @@ impl Gateway {
             instance.models = models;
             instance.installed_version = detection.installed_version;
             instance.binary_path = detection.binary_path;
+            instance.installed_commit = installed_commit;
+            if latest_commit.is_some() {
+                instance.latest_commit = latest_commit;
+            }
             if host_backends.is_some() {
                 instance.host_backends = host_backends;
             }
@@ -1972,18 +1981,18 @@ impl Gateway {
                 .state
                 .joshua_instance(id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
-            if instance.run_state.is_external() {
-                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
-            }
             if instance.deploy_running {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
             instance.config.clone()
         };
 
-        // Probe the configured endpoint before launching Cargo so a freshly
-        // registered, unrefreshed user-managed Joshua service is never
-        // overwritten.
+        // Probe the configured endpoint first, so the instance's state is
+        // current. An install is offered even beside an externally started
+        // server: each build goes into its own root under
+        // `.cargo/joshua-builds`, never over `~/.cargo/bin/joshua`, and
+        // Cargo replaces a file by rename, so a running server keeps its
+        // executable until it is restarted.
         let managed_pid = {
             let mut manager = self.joshua.lock().await;
             manager.check_instance(id)?
@@ -2012,15 +2021,6 @@ impl Gateway {
                 .iter_mut()
                 .find(|i| i.config.id == id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
-            if probed_state.is_external() {
-                instance.run_state = probed_state;
-                instance.models = probed_models;
-                store.persist(Some(EventKind::JoshuaChanged { id }))?;
-                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
-            }
-            if instance.run_state.is_external() {
-                return Err(crate::joshua::JoshuaError::ExternalProcess.into());
-            }
             if instance.deploy_running {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
@@ -2068,6 +2068,14 @@ impl Gateway {
                 }
             })
             .await;
+            // What was just built, read before the store is locked.
+            let built_commit = match &result {
+                Ok(detection) => match detection.binary_path.as_deref() {
+                    Some(path) => crate::joshua::detect_installed_commit(&host, path).await,
+                    None => None,
+                },
+                Err(_) => None,
+            };
 
             if let Ok(mut store) = gateway.lock()
                 && let Some(inst) = store
@@ -2091,6 +2099,11 @@ impl Gateway {
                         inst.installed_version = detection.installed_version;
                         inst.binary_path = detection.binary_path;
                         inst.installed_backends = Some(installed);
+                        // A fresh install is the newest commit at the time.
+                        if built_commit.is_some() {
+                            inst.latest_commit.clone_from(&built_commit);
+                        }
+                        inst.installed_commit = built_commit;
                         inst.push_deploy_line("Install complete.".to_owned());
                     }
                     Err(err) => {
@@ -6458,96 +6471,8 @@ mod tests {
             .await
             .body;
         assert!(matches!(stop, Reply::Error(ref r) if r.kind == ErrorKind::Conflict));
-
-        // Installing/updating over an externally-started server is refused with Conflict.
-        let install = g
-            .request(Request {
-                id: Id::new_v4(),
-                body: Command::InstallJoshua { id, update: true },
-            })
-            .await
-            .body;
-        assert!(matches!(install, Reply::Error(ref r) if r.kind == ErrorKind::Conflict));
-    }
-
-    #[tokio::test]
-    async fn joshua_install_probes_and_refuses_unrefreshed_external_server() {
-        use axum::{Json, Router, routing::get};
-        use serde_json::json;
-        use tokio::net::TcpListener;
-
-        let model_id = format!("ext-unrefreshed-{}", Id::new_v4().simple());
-        let model_for_list = model_id.clone();
-        let app = Router::new()
-            .route(
-                "/v1/models",
-                get(move || {
-                    let id = model_for_list.clone();
-                    async move { Json(json!({ "data": [{ "id": id, "context_length": 4096 }] })) }
-                }),
-            )
-            .route(
-                "/status",
-                get(|| async { Json(json!({ "version": "0.9.9-ext", "models": [] })) }),
-            );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            drop(axum::serve(listener, app).await);
-        });
-
-        let root = tempfile::tempdir().unwrap();
-        let g = Gateway::open(root.path()).unwrap();
-        let id = Id::new_v4();
-        let cfg = JoshuaInstanceConfig {
-            id,
-            name: "Unrefreshed External Server".into(),
-            host: JoshuaHost::Local,
-            local_port: port,
-            models_dir: root.path().to_string_lossy().into_owned(),
-            options: JoshuaServeOptions::default(),
-            credential: None,
-            auto_register_provider: true,
-            build_backends: None,
-        };
-        g.request(Request {
-            id: Id::new_v4(),
-            body: Command::SaveJoshuaInstance { config: cfg },
-        })
-        .await;
-
-        // Without calling RefreshJoshuaInstance first, InstallJoshua must probe
-        // the live endpoint and refuse to overwrite a user-managed server.
-        let install = g
-            .request(Request {
-                id: Id::new_v4(),
-                body: Command::InstallJoshua { id, update: true },
-            })
-            .await
-            .body;
-        assert!(
-            matches!(install, Reply::Error(ref r) if r.kind == ErrorKind::Conflict),
-            "expected Conflict, got {install:?}"
-        );
-
-        let snap = match g
-            .request(Request {
-                id: Id::new_v4(),
-                body: Command::Snapshot,
-            })
-            .await
-            .body
-        {
-            Reply::Snapshot(s) => s,
-            other => panic!("expected Snapshot, got {other:?}"),
-        };
-        let inst = snap
-            .joshua_instances
-            .iter()
-            .find(|i| i.config.id == id)
-            .expect("saved instance");
-        assert!(inst.run_state.is_external());
-        assert!(!inst.deploy_running);
+        // Installing stays allowed: a build goes into its own root and never
+        // replaces the executable an external server runs.
     }
 
     #[tokio::test]
