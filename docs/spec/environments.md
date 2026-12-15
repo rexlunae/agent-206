@@ -3,7 +3,9 @@
 An **environment** is a sealed, separate place to work: its own conversations,
 agents, skills, memory, artifacts, settings and, if the user wants, its own
 credentials, all encrypted at rest in its own vault. Nothing in one environment
-can be read from another or from the main profile. Each environment opens in
+can be read from another or from the main profile. An environment may still use
+the main profile's model providers; those are marked as not secured wherever
+they appear (decision D-23). Each environment opens in
 its own window, with its own name, icon and colour, and locks itself after a
 period of inactivity (decision D-15).
 
@@ -41,6 +43,7 @@ flowchart LR
 | Environment key | A random key that opens the environment's own vault; it exists only in the main vault and, while unlocked, in that environment's broker |
 | Store key | A random key inside the environment's vault that encrypts the environment's state and files; only its own paired gateway receives it |
 | Sealed | Encrypted and authenticated at rest with a key no other environment holds |
+| Shared provider | One of the main profile's provider accounts, used from an environment through the main vault broker; its key stays in the main vault |
 
 ## Identity and storage
 
@@ -96,8 +99,29 @@ flowchart LR
 - **ENV-015** An environment MAY hold its own credentials in its own vault,
   with the same policies, access lists and leases as the main vault. A
   credential MUST NOT be shared live between environments or with the main
-  profile. The user MAY copy a credential from the main vault into an
+  profile, except a shared provider's (ENV-017), which never leaves the main
+  vault. The user MAY copy a credential from the main vault into an
   environment when creating it or later; the copy is independent.
+- **ENV-017** An environment MUST be able to use the main profile's provider
+  accounts as shared providers, beside any of its own, unless the user turned
+  them off for that environment. Its gateway learns their non-secret
+  definitions (name, protocol, endpoint, credential name) from the main
+  broker, and sends each call through its own broker, which relays it to the
+  main broker over the private pipe of ENV-012; the main broker attaches the
+  main vault's credential under that credential's own policy and destinations.
+  The key MUST NOT reach the environment's broker, gateway or window. Shared
+  providers work only while the main vault is unlocked; a call is refused, not
+  queued, while it is locked. A shared provider MUST NOT carry an environment
+  agent's identity into the main vault's access lists: the main broker treats
+  every relayed call as the user's own use.
+- **ENV-018** A shared provider is not secured by the environment: its
+  requests and replies pass through the main profile's broker and leave the
+  seal. Every place that shows or offers one (provider and model selectors,
+  the composer, conversation details, settings and the CLI) MUST mark it with
+  an open padlock icon and the label "Not secured", with a one-line reason on
+  hover or in its details, and MUST show the environment's own providers
+  without that mark. A conversation whose model is a shared provider's MUST
+  carry the same mark in its composer while that model is chosen.
 - **ENV-016** Deleting an environment MUST first remove its record (and so its
   keys) from the main vault, then remove its directory. A directory left behind
   by an interrupted delete is unreadable and MUST be offered for removal, never
@@ -153,7 +177,8 @@ flowchart LR
   colour and locked state, and MUST NOT show any of their content. Opening one
   from that list opens or focuses its own window.
 - **ENV-036** Creating an environment is a wizard in a dialog: name, icon and
-  colour; lock period; credentials to copy in (optional); then unlock.
+  colour; lock period; whether it may use the main profile's providers (on by
+  default, ENV-017); credentials to copy in (optional); then unlock.
 
 ## Commands
 
@@ -161,8 +186,8 @@ flowchart LR
   `rename`, `unlock`, `lock`, `lock-all` and `delete`, and every gateway
   command MUST accept `--environment <name>` to address that environment's
   gateway once unlocked. Its output MUST show unknown states as unknown.
-- **ENV-041** Main-broker requests that list, create, change, unlock, lock or
-  delete environments MUST be new broker versions, gated on the connected
+- **ENV-041** Main-broker requests that list, create, change, unlock, lock,
+  delete or relay for environments MUST be new broker versions, gated on the connected
   broker's version as every new broker request is; an older broker MUST be
   reported as not supporting environments, never sent the request.
 
