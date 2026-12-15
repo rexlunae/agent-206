@@ -122,7 +122,7 @@ fn NewConnection(onclose: EventHandler<()>) -> Element {
                 let id = Uuid::new_v4();
                 created_id.set(Some(id));
                 state.save_settings_for(saving, |settings| {
-                    settings.providers.push(ProviderConfig { id, label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default() });
+                    settings.providers.push(ProviderConfig { id, label: label().trim().to_owned(), base_url: endpoint().trim().to_owned(), credential: crate::connections::credential_reference(credential()), api: ProviderApi::ALL.into_iter().find(|a| a.label() == api()).unwrap_or_default(), shared: false });
                 });
             }, if sending { "Saving…" } else { "Save connection" } }
         },

@@ -468,6 +468,11 @@ pub struct ProviderConfig {
     pub credential: Option<String>,
     #[serde(default)]
     pub api: ProviderApi,
+    /// In a sealed environment: a main profile provider, called through
+    /// the main vault and not secured by the environment (ENV-017, ENV-018).
+    /// The gateway sets it; one it is sent is ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {

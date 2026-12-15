@@ -506,6 +506,7 @@ mod tests {
             base_url: "https://example.invalid/v1".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         snapshot.catalogs.push(a206_core::Catalog {
             provider: provider_id,

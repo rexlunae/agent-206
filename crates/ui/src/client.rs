@@ -799,6 +799,7 @@ mod unseen_tests {
             base_url: "https://one.test/v1".into(),
             credential: None,
             api: ProviderApi::default(),
+            shared: false,
         });
         snap.settings.providers.push(ProviderConfig {
             id: p2,
@@ -806,6 +807,7 @@ mod unseen_tests {
             base_url: "https://two.test/v1".into(),
             credential: None,
             api: ProviderApi::default(),
+            shared: false,
         });
         snap.catalogs.push(Catalog {
             provider: p1,

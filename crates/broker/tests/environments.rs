@@ -635,6 +635,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
         base_url: format!("{origin}/v1"),
         credential: Some("shared-key".into()),
         api: Default::default(),
+        shared: false,
     };
     #[derive(serde::Serialize)]
     struct Main<'a> {
@@ -661,7 +662,11 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     }
     let echo = format!("{origin}/v1/echo");
     match gateway
-        .call(Request::Provider(shared_call("shared-key", echo.clone(), true)))
+        .call(Request::Provider(shared_call(
+            "shared-key",
+            echo.clone(),
+            true,
+        )))
         .await
         .unwrap()
     {
@@ -696,7 +701,11 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     assert_eq!(
         denied(
             gateway
-                .call(Request::Provider(shared_call("private-key", echo.clone(), true)))
+                .call(Request::Provider(shared_call(
+                    "private-key",
+                    echo.clone(),
+                    true
+                )))
                 .await
         ),
         BrokerError::Forbidden

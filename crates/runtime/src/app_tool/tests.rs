@@ -515,6 +515,7 @@ async fn reading_lists_places_and_settings() {
         base_url: format!("https://{}.example", word()),
         credential: Some(credential.clone()),
         api: Default::default(),
+        shared: false,
     });
     let reply = gateway
         .request(Request {

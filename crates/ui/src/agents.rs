@@ -232,6 +232,7 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1:11434".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         let project = Uuid::new_v4();
         snapshot.projects.push(Project {

@@ -761,6 +761,7 @@ mod tests {
                 base_url: text(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
         }
         let thread = Thread::new(text(), Mode::Chat);
@@ -852,6 +853,7 @@ mod tests {
                 base_url: text(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
         }
         let thread = Thread::new(text(), Mode::Chat);

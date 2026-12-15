@@ -544,6 +544,7 @@ mod tests {
             base_url: "http://127.0.0.1:11434".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         let mut page = Live::page(snapshot, || rsx! { ProviderRemovalHost {} });
         page.click_id(&format!("edit-provider-{id}"));

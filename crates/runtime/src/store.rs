@@ -989,6 +989,7 @@ mod tests {
             base_url: "http://127.0.0.1:9876/v1".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         };
         let owned = make_provider();
         let user = make_provider();

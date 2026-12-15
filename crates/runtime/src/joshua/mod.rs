@@ -848,6 +848,7 @@ impl Manager {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             credential: None,
             api: Default::default(),
+            shared: false,
         })
     }
 

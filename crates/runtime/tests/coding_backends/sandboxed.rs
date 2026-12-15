@@ -311,6 +311,7 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
             base_url: format!("http://{address}/v1"),
             credential: None,
             api,
+            shared: false,
         });
         settings.backends.push(BackendConfig {
             kind,

@@ -505,6 +505,7 @@ mod tests {
             base_url: "https://example.test".into(),
             api: ProviderApi::default(),
             credential: None,
+            shared: false,
         };
         let key = ModelKey {
             provider: provider.id,

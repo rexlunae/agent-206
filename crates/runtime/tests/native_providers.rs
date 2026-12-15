@@ -191,6 +191,7 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
             base_url: format!("http://{address}/v1"),
             credential: Some(credential),
             api: protocol,
+            shared: false,
         };
         // Without the pairing a trusted client minted, the gateway is refused.
         let unpaired = provider::Broker {
@@ -342,6 +343,7 @@ async fn repeated_pagination_is_rejected_and_credentials_never_bypass_the_broker
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: ProviderApi::Anthropic,
+        shared: false,
     };
     let absent = tempfile::tempdir().unwrap();
     let broker = provider::Broker {
@@ -388,6 +390,7 @@ async fn reads_compatible_context_window_and_nested_effort_metadata_in_api_order
         base_url: format!("http://{address}"),
         credential: None,
         api: ProviderApi::OpenAi,
+        shared: false,
     };
     let none = tempfile::tempdir().unwrap();
     let broker = provider::Broker {
@@ -447,6 +450,7 @@ async fn gateway_needs_a_verified_pairing_and_never_persists_it() {
         base_url: format!("http://{address}/v1"),
         credential: Some(credential),
         api: ProviderApi::Anthropic,
+        shared: false,
     });
     assert_eq!(
         run(Command::SaveSettings(Box::new(settings))).await,
@@ -822,6 +826,7 @@ impl Rig {
             base_url: format!("{origin}/v1"),
             credential: None,
             api,
+            shared: false,
         };
         let (mut key, mut broker) = (None, None);
         if brokered {
@@ -1321,6 +1326,7 @@ async fn the_gateway_journals_streamed_text_and_reports_partial_failures() {
         base_url: format!("{origin}/v1"),
         credential: None,
         api: ProviderApi::OpenAi,
+        shared: false,
     });
     assert_eq!(
         run(Command::SaveSettings(Box::new(settings))).await,
@@ -1582,6 +1588,7 @@ async fn an_older_broker_is_used_without_streaming() {
         base_url: "https://example.invalid/v1".into(),
         credential: Some(Id::new_v4().to_string()),
         api,
+        shared: false,
     };
     let info = model_info(api, config.id);
     let pairing = a206_core::BrokerPairing::new(Id::new_v4().to_string());
@@ -1640,6 +1647,7 @@ async fn brokered_connection_failures_are_retried() {
         base_url: format!("{origin}/v1"),
         credential: Some(credential),
         api,
+        shared: false,
     };
     let info = model_info(api, config.id);
     let thread = conversation(&info);
@@ -1912,6 +1920,7 @@ async fn image_support_is_read_from_the_models_api_and_unknown_when_unreported()
             base_url: format!("{origin}/v1"),
             credential: None,
             api,
+            shared: false,
         };
         let none = tempfile::tempdir().unwrap();
         let broker = provider::Broker {

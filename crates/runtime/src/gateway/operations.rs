@@ -831,6 +831,7 @@ mod tests {
                 base_url: "https://provider.invalid".into(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
             store.state.catalogs.push(Catalog {
                 provider,

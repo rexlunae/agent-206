@@ -37,6 +37,7 @@ async fn a_conversation_reads_its_model_limits_permissions_and_subagents() {
         base_url: format!("https://{}.example", word()),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     let model = ModelKey {
         provider,
@@ -176,6 +177,7 @@ async fn a_status_with_long_names_and_lists_stays_within_the_output_limit() {
         base_url: format!("https://{}.example", word()),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     let id = thread(&mut state, None);
     let models: BTreeSet<_> = (0..200)
