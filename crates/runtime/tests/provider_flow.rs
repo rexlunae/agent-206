@@ -568,6 +568,69 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     let held = grants(&gateway);
     assert_eq!(held.len(), 1);
     assert!(held[0].write);
+    // A timed write grant stays beside the lasting read one.
+    let timed = tempfile::tempdir().unwrap();
+    let timed_path = std::fs::canonicalize(timed.path()).unwrap();
+    let attach = |path: &std::path::Path| Command::AttachPaths {
+        thread: thread.id,
+        paths: vec![path.display().to_string()],
+        room: 4096,
+    };
+    assert_eq!(
+        run(
+            &gateway,
+            Command::GrantFolder {
+                grant: a206_core::folders::FolderGrantDraft {
+                    path: timed_path.clone(),
+                    write: true,
+                    holder: holder.clone(),
+                    seconds: Some(3600),
+                },
+            },
+        )
+        .await,
+        Reply::Ok
+    );
+    let Reply::AttachedPaths(timed_read) = run(&gateway, attach(&timed_path)).await else {
+        panic!("attach the timed folder")
+    };
+    let send = |attachments: Vec<TextAttachment>| Command::Send {
+        thread: thread.id,
+        text: Id::new_v4().to_string(),
+        attachments,
+        images: vec![],
+    };
+    assert!(matches!(
+        run(&gateway, send(timed_read.attachments)).await,
+        Reply::Thread(_)
+    ));
+    let mut on_timed: Vec<_> = grants(&gateway)
+        .into_iter()
+        .filter(|grant| grant.path == timed_path)
+        .map(|grant| (grant.write, grant.expires_at.is_some()))
+        .collect();
+    on_timed.sort();
+    assert_eq!(on_timed, vec![(false, false), (true, true)]);
+    // A folder swapped for a link elsewhere after it was attached grants
+    // nothing and refuses the message.
+    let swapped_base = tempfile::tempdir().unwrap();
+    let swapped = std::fs::canonicalize(swapped_base.path())
+        .unwrap()
+        .join("attached");
+    std::fs::create_dir(&swapped).unwrap();
+    let Reply::AttachedPaths(swapped_read) = run(&gateway, attach(&swapped)).await else {
+        panic!("attach the folder to swap")
+    };
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::remove_dir(&swapped).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &swapped).unwrap();
+    let before = grants(&gateway).len();
+    let refused = run(&gateway, send(swapped_read.attachments)).await;
+    assert!(
+        matches!(&refused, Reply::Error(error) if error.kind == a206_core::ErrorKind::Conflict),
+        "{refused:?}"
+    );
+    assert_eq!(grants(&gateway).len(), before);
     let Reply::Thread(unchanged) = run(
         &gateway,
         Command::ConfigureThread {
@@ -699,7 +762,7 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     drop(gateway);
     let restored = Gateway::open(dir.path()).unwrap().snapshot().unwrap();
     // The folder's message keeps where it was read from.
-    assert_eq!(restored.threads[0].messages.len(), 8);
+    assert_eq!(restored.threads[0].messages.len(), 10);
     assert!(restored.threads[0].effort.is_none());
     assert_eq!(restored.threads[0].messages[0].attachments, vec![attached]);
     assert_eq!(

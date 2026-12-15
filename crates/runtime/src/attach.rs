@@ -73,6 +73,8 @@ pub enum AttachError {
     Binary { path: String },
     #[error("{path} does not fit in what is left of the message's {MAX_ROOM} bytes")]
     TooLarge { path: String },
+    #[error("{path} is no longer the folder that was attached; attach it again")]
+    Moved { path: String },
     #[error("an image must be at most {MAX_IMAGE_BYTES} bytes")]
     ImageTooLarge { path: String },
     #[error("{path} could not be read")]
@@ -91,6 +93,7 @@ impl Classified for AttachError {
                 ErrorKind::NotFound
             }
             Self::Read { .. } => ErrorKind::Storage,
+            Self::Moved { .. } => ErrorKind::Conflict,
             _ => ErrorKind::InvalidRequest,
         })
     }
