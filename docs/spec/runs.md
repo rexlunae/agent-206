@@ -255,3 +255,29 @@ today's subagents, kept separate from tickets (decision D-05).
   whether it reasons and the efforts that change what it does, from its chat
   template (`none` when thinking can be turned off, then the levels the
   template tells apart), so Joshua models get the same choice as hosted ones.
+
+## Wire format
+
+- **RUN-100** A model request sent directly (without a vault credential) to an
+  OpenAI-compatible API MUST ask for a MessagePack reply through ordinary
+  content negotiation: `Accept: application/msgpack,
+  application/json;q=0.9` for a one-shot request and `Accept:
+  application/msgpack, text/event-stream;q=0.9` for a stream. A server that
+  does not offer MessagePack answers JSON or SSE as before.
+- **RUN-101** A reply MUST be decoded by the `Content-Type` it carries
+  (`application/msgpack`, `application/x-msgpack` or
+  `application/vnd.msgpack`), never by what was asked for; error bodies too.
+- **RUN-102** A MessagePack stream MUST be read as concatenated MessagePack
+  values, one per event, each the value that event's SSE `data` would hold
+  as JSON, with OpenAI's terminal `[DONE]` as the string `"[DONE]"`. Values
+  split across reads MUST be reassembled, a single value MUST be bounded like
+  an SSE event, and values completed before a malformed one MUST still be
+  applied, as with SSE.
+- **RUN-103** A request body MUST be sent as MessagePack only to an endpoint
+  that answered in MessagePack earlier in the gateway's lifetime, and MUST be
+  sent as JSON again once that endpoint answers in anything else.
+- **RUN-104** When an endpoint refuses a MessagePack body with an error that is
+  not itself MessagePack (a server replaced by an older version), the gateway
+  MUST send the same request once more as JSON before reporting a failure.
+- **RUN-105** Requests through the vault broker stay JSON until the broker
+  protocol carries the negotiated content type.

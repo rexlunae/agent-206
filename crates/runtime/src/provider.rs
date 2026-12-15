@@ -52,6 +52,10 @@ pub enum ProviderError {
     ResponseTooLarge,
     #[error("provider response is not valid JSON")]
     Json(#[source] serde_json::Error),
+    #[error("provider response is not valid MessagePack")]
+    MsgPack(#[source] crate::msgpack::MsgPackError),
+    #[error("the provider request could not be encoded as MessagePack")]
+    MsgPackRequest(#[source] crate::msgpack::MsgPackError),
     #[error("unsupported provider method {0}")]
     Method(reqwest::Method),
     #[error("unlock the vault to use this provider's credential")]
@@ -104,7 +108,7 @@ impl crate::error::Classified for ProviderError {
             | Self::ModelMismatch
             | Self::GeminiEffort
             | Self::GeminiResource => ErrorKind::InvalidRequest,
-            Self::Client(_) | Self::Method(_) => ErrorKind::Internal,
+            Self::Client(_) | Self::Method(_) | Self::MsgPackRequest(_) => ErrorKind::Internal,
             Self::Transport(error) if error.is_timeout() => ErrorKind::Timeout,
             Self::Transport(error) if error.is_connect() => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
@@ -117,6 +121,7 @@ impl crate::error::Classified for ProviderError {
             | Self::Status { .. }
             | Self::ResponseTooLarge
             | Self::Json(_)
+            | Self::MsgPack(_)
             | Self::UnexpectedReply
             | Self::Malformed(_)
             | Self::Sse(_)
@@ -225,6 +230,7 @@ pub fn validate_presets(library: &ProviderPresetList) -> Result<(), PresetError>
 }
 async fn response_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
+    let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
     if !status.is_success() {
         return Err(ProviderError::Status {
             status: status.as_u16(),
@@ -242,7 +248,11 @@ async fn response_json(response: reqwest::Response) -> Result<Value> {
         )?;
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(ProviderError::Json)
+    if msgpack {
+        crate::msgpack::decode(&bytes).map_err(ProviderError::MsgPack)
+    } else {
+        serde_json::from_slice(&bytes).map_err(ProviderError::Json)
+    }
 }
 /// What one model request asks: the conversation's history, the system
 /// prompt, the model it was validated against and the tools offered.
@@ -427,6 +437,47 @@ pub struct Broker<'a> {
     pub root: &'a std::path::Path,
     pub pairing: Option<&'a a206_core::BrokerPairing>,
 }
+/// MessagePack negotiation with one direct OpenAI-compatible endpoint
+/// (RUN-100..105): every request prefers a MessagePack reply, and a body is
+/// sent as MessagePack once the endpoint has answered in it. A brokered call
+/// stays JSON: the broker sends and relays JSON only.
+struct Negotiation {
+    endpoint: String,
+}
+impl Negotiation {
+    fn for_config(config: &ProviderConfig) -> Option<Self> {
+        (config.api == ProviderApi::OpenAi && config.credential.is_none()).then(|| Self {
+            endpoint: config.base_url.trim_end_matches('/').to_owned(),
+        })
+    }
+    /// Attach `body`, as MessagePack when the endpoint answered in it
+    /// before, and say whether it was.
+    fn attach(
+        &self,
+        request: reqwest::RequestBuilder,
+        body: Option<&Value>,
+    ) -> Result<(reqwest::RequestBuilder, bool)> {
+        let Some(body) = body else {
+            return Ok((request, false));
+        };
+        if !crate::msgpack::ENDPOINTS.speaks(&self.endpoint) {
+            return Ok((request.json(body), false));
+        }
+        let bytes = crate::msgpack::encode(body).map_err(ProviderError::MsgPackRequest)?;
+        let request = request
+            .header(reqwest::header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE)
+            .body(bytes);
+        Ok((request, true))
+    }
+    /// Learn from a reply. True when a MessagePack body was refused by a
+    /// server that no longer answers in MessagePack (one replaced by an older
+    /// version), so the request is worth sending once more as JSON.
+    fn answered(&self, response: &reqwest::Response, sent_msgpack: bool) -> bool {
+        let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
+        crate::msgpack::ENDPOINTS.answered(&self.endpoint, msgpack);
+        sent_msgpack && !msgpack && !response.status().is_success()
+    }
+}
 /// Perform a direct or vault-brokered JSON request using `config`'s protocol and optional credential.
 pub(crate) async fn request_json(
     config: &ProviderConfig,
@@ -446,14 +497,37 @@ async fn call(
     body: Option<&Value>,
 ) -> Result<Value> {
     let Some(credential) = &config.credential else {
-        let mut request = client()?.request(method, url);
-        if config.api == ProviderApi::Anthropic {
-            request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        let negotiate = Negotiation::for_config(config);
+        let mut retried = false;
+        loop {
+            let mut request = client()?.request(method.clone(), url.clone());
+            if config.api == ProviderApi::Anthropic {
+                request = request.header("anthropic-version", ANTHROPIC_VERSION);
+            }
+            let sent_msgpack = match &negotiate {
+                Some(negotiate) => {
+                    request = request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_JSON);
+                    let attached = negotiate.attach(request, body)?;
+                    request = attached.0;
+                    attached.1
+                }
+                None => {
+                    if let Some(body) = body {
+                        request = request.json(body);
+                    }
+                    false
+                }
+            };
+            let response = request.send().await.map_err(transport)?;
+            let refused = negotiate
+                .as_ref()
+                .is_some_and(|negotiate| negotiate.answered(&response, sent_msgpack));
+            if refused && !retried {
+                retried = true;
+                continue;
+            }
+            return response_json(response).await;
         }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        return response_json(request.send().await.map_err(transport)?).await;
     };
     brokered(config, broker, credential, method, url, body).await
 }
@@ -1501,7 +1575,7 @@ pub async fn complete(
     let mut attempt = 1;
     loop {
         let mut sink = Sink {
-            decoder: crate::sse::Decoder::default(),
+            format: Format::default(),
             reply: StreamedReply::new(config.api),
             progress,
             received: false,
@@ -1801,9 +1875,21 @@ fn gemini_content(message: &Message, images: &ImageData, out: &mut Vec<Value>) {
         Role::System | Role::Tool => {}
     }
 }
+/// How a streamed reply's events are framed.
+enum Format {
+    /// Server-sent events, each `data` one JSON value.
+    Sse(crate::sse::Decoder),
+    /// Concatenated MessagePack values, one per event (RUN-102).
+    MsgPack(crate::msgpack::Frames),
+}
+impl Default for Format {
+    fn default() -> Self {
+        Self::Sse(crate::sse::Decoder::default())
+    }
+}
 /// Decodes a response body as it arrives and forwards checked text deltas.
 struct Sink<'a> {
-    decoder: crate::sse::Decoder,
+    format: Format,
     reply: StreamedReply,
     progress: &'a tokio::sync::mpsc::Sender<crate::backends::Progress>,
     /// Any response bytes arrived.
@@ -1812,29 +1898,46 @@ struct Sink<'a> {
 impl Sink<'_> {
     async fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         self.received |= !bytes.is_empty();
-        let mut events = vec![];
         // Text completed before a decoding error is still forwarded, so what
         // survives a failure does not depend on network read boundaries.
-        let decoded = self.decoder.feed_into(bytes, &mut events);
-        for event in events {
-            let appended = self.reply.event(&event)?;
-            // A closed receiver means nobody is watching this run any more;
-            // the reply is still returned to whoever awaits it.
-            if appended.reasoning.is_some() || appended.shortened {
-                let reasoning = crate::backends::Progress::Reasoning {
-                    text: appended.reasoning.unwrap_or_default(),
-                    shortened: appended.shortened,
-                };
-                self.progress.send(reasoning).await.ignore();
+        match &mut self.format {
+            Format::Sse(decoder) => {
+                let mut events = vec![];
+                let decoded = decoder.feed_into(bytes, &mut events);
+                for event in events {
+                    let appended = self.reply.event(&event)?;
+                    self.forward(appended).await;
+                }
+                decoded.map_err(ProviderError::Sse)
             }
-            if let Some(delta) = appended.text {
-                self.progress
-                    .send(crate::backends::Progress::Delta(delta))
-                    .await
-                    .ignore();
+            Format::MsgPack(frames) => {
+                let mut values = vec![];
+                let decoded = frames.feed_into(bytes, &mut values);
+                for value in values {
+                    let appended = self.reply.frame(value)?;
+                    self.forward(appended).await;
+                }
+                decoded.map_err(ProviderError::MsgPack)
             }
         }
-        decoded.map_err(ProviderError::Sse)
+    }
+    /// Send what one event appended to whoever watches the run. A closed
+    /// receiver means nobody is watching any more; the reply is still
+    /// returned to whoever awaits it.
+    async fn forward(&self, appended: Appended) {
+        if appended.reasoning.is_some() || appended.shortened {
+            let reasoning = crate::backends::Progress::Reasoning {
+                text: appended.reasoning.unwrap_or_default(),
+                shortened: appended.shortened,
+            };
+            self.progress.send(reasoning).await.ignore();
+        }
+        if let Some(delta) = appended.text {
+            self.progress
+                .send(crate::backends::Progress::Delta(delta))
+                .await
+                .ignore();
+        }
     }
     /// The stream ended: text the markup filter held back is the last delta.
     async fn finish(mut self) -> Result<Turn> {
@@ -1856,11 +1959,30 @@ async fn stream_direct(
     body: &Value,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
-    let mut request = stream_client()?.post(url).json(body);
-    if config.api == ProviderApi::Anthropic {
-        request = request.header("anthropic-version", ANTHROPIC_VERSION);
-    }
-    let response = request.send().await.map_err(transport)?;
+    let negotiate = Negotiation::for_config(config);
+    let mut retried = false;
+    let response = loop {
+        let mut request = stream_client()?.post(url.clone());
+        if config.api == ProviderApi::Anthropic {
+            request = request.header("anthropic-version", ANTHROPIC_VERSION);
+        }
+        let Some(negotiate) = &negotiate else {
+            break request.json(body).send().await.map_err(transport)?;
+        };
+        let (request, sent_msgpack) = negotiate.attach(
+            request.header(reqwest::header::ACCEPT, crate::msgpack::ACCEPT_STREAM),
+            Some(body),
+        )?;
+        let response = request.send().await.map_err(transport)?;
+        if negotiate.answered(&response, sent_msgpack) && !retried {
+            retried = true;
+            continue;
+        }
+        if crate::msgpack::is_msgpack_reply(response.headers()) {
+            sink.format = Format::MsgPack(crate::msgpack::Frames::default());
+        }
+        break response;
+    };
     let status = response.status();
     if !status.is_success() {
         let retry_after = crate::retry::retry_after(response.headers());
@@ -1986,6 +2108,22 @@ impl StreamedReply {
             return Ok(Appended::default());
         }
         let value: Value = serde_json::from_str(&event.data).map_err(ProviderError::Event)?;
+        self.value(value)
+    }
+    /// Apply one MessagePack-framed event: the value its SSE `data` would
+    /// hold as JSON, and OpenAI's `[DONE]` as a string.
+    fn frame(&mut self, value: Value) -> Result<Appended> {
+        if self.ended {
+            return Ok(Appended::default());
+        }
+        if self.api == ProviderApi::OpenAi && value.as_str() == Some("[DONE]") {
+            self.ended = true;
+            return Ok(Appended::default());
+        }
+        self.value(value)
+    }
+    /// Apply one decoded event.
+    fn value(&mut self, value: Value) -> Result<Appended> {
         let tokens = |pointer: &str| value.pointer(pointer).and_then(Value::as_u64);
         let mut thought: Option<String> = None;
         let delta = match self.api {
@@ -2278,6 +2416,7 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 /// The machine code of a failed response's body, read up to
 /// [`MAX_ERROR_BODY`]. Nothing else of the body is kept.
 async fn error_code(response: reqwest::Response) -> Option<String> {
+    let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     while let Some(Ok(part)) = stream.next().await {
@@ -2286,7 +2425,14 @@ async fn error_code(response: reqwest::Response) -> Option<String> {
             return None;
         }
     }
-    body_error_code(&body)
+    if msgpack {
+        short_code(
+            crate::msgpack::decode(&body).ok()?.get("error")?,
+            &["code", "type"],
+        )
+    } else {
+        body_error_code(&body)
+    }
 }
 /// `error.code`, else `error.type`, of an OpenAI- or Anthropic-style error
 /// body, when it is a short machine code.

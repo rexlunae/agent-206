@@ -60,3 +60,4 @@ later decision can change.
 | Gemini 2 effort maps to thinking budgets of 1024, 8192 and 24576 tokens; later Gemini models get only `low` and `high` | RUN-091, RUN-092 | Gemini 2 takes a budget, not a level; `low` and `high` are the levels every later Gemini model accepts |
 | Joshua lists only the efforts that change what a model does; a template with only an on/off switch lists `none` and `high` | RUN-095 | Listing `low` or `medium` where the template ignores them would offer choices that do nothing |
 | Project workspaces are not sealed | ENV-005 | Tools and builds need ordinary files; encrypted volumes are platform-specific and left for later |
+| MessagePack bodies go only to endpoints that answered in MessagePack; replies are always negotiated | RUN-100, RUN-103 | An `Accept` preference is harmless to a server that ignores it, but a body it cannot read fails the request; there is no capability endpoint, so the reply's `Content-Type` is the evidence |
