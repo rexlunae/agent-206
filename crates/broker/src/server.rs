@@ -1942,6 +1942,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
     let cancel = shared.in_flight(epoch);
     let relayed = session.relay.is_some();
     // A relayed send also ends with the environment's run (ENV-017).
+    let mut watch = None;
     let cancel = match session.relay {
         Some((environment, serial)) => {
             let own = cancel.child_token();
@@ -1950,6 +1951,8 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
                 .run_ended(environment, serial)
                 .ok_or(BrokerError::Environment(EnvironmentFailure::Locked))?;
             let ended = own.clone();
+            // Any refusal below ends the watch with it.
+            watch = Some(own.clone().drop_guard());
             tokio::spawn(async move {
                 tokio::select! {
                     () = run.cancelled() => ended.cancel(),
@@ -1992,6 +1995,8 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         HttpMethod::Put => reqwest::Method::PUT,
     };
     let finished = relayed.then(|| cancel.clone());
+    // From here the send's own guard ends the watch.
+    watch.map(tokio_util::sync::DropGuard::disarm);
     Ok(Outcome::Send(Box::new(Outbound {
         method,
         url,

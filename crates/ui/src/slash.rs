@@ -238,10 +238,19 @@ fn connection(snapshot: &Snapshot, model: &ModelInfo) -> String {
         .providers
         .iter()
         .find(|p| p.id == model.key.provider)
-        .map_or_else(
-            || "Unavailable connection".to_owned(),
-            |p| crate::shared_providers::named(p, p.label.clone()),
-        )
+        .map_or_else(|| "Unavailable connection".to_owned(), |p| p.label.clone())
+}
+
+/// `Connection/name`, as `/model` accepts it, marked where the connection is
+/// the main profile's (ENV-018).
+fn friendly(snapshot: &Snapshot, model: &ModelInfo) -> String {
+    let spelled = format!("{}/{}", connection(snapshot, model), model.name);
+    match snapshot.provider(model.key.provider) {
+        Some(provider) if provider.shared => {
+            format!("{spelled} ({})", crate::shared_providers::LABEL)
+        }
+        _ => spelled,
+    }
 }
 
 /// The key the model selector stores: unique even when connections share a
@@ -280,7 +289,7 @@ fn find_model<'a>(snapshot: &'a Snapshot, query: &str) -> Result<&'a ModelInfo, 
         [one] => Ok(one),
         [] => Err(refused("No connected model matches that name")),
         many => {
-            let friendly = |m: &ModelInfo| format!("{}/{}", connection(snapshot, m), m.name);
+            let friendly = |m: &ModelInfo| friendly(snapshot, m);
             let shown: Vec<_> = many
                 .iter()
                 .map(|m| {
@@ -764,7 +773,8 @@ mod tests {
                 base_url: text(),
                 credential: None,
                 api: ProviderApi::default(),
-                shared: false,
+                // The second is the main profile's (ENV-018).
+                shared: *label == labels[1],
             });
         }
         let thread = Thread::new(text(), Mode::Chat);
@@ -773,7 +783,7 @@ mod tests {
         assert!(
             shared
                 .message
-                .contains(&format!("{}/{}", labels[1], first.name))
+                .contains(&format!("{}/{} (Not secured)", labels[1], first.name))
         );
         assert_eq!(
             configured(chosen(format!("{}/{}", labels[1], first.name))).1,
