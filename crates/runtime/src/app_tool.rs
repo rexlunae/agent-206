@@ -18,7 +18,7 @@ use crate::{
     tools::{ToolHost, ToolListing, ToolOutput, ToolRequest, ToolScope, ToolSpec},
 };
 use a206_core::{
-    Capability, ErrorKind, ErrorReport, Id, RunState, Snapshot, ToolPermission,
+    Capability, ErrorKind, ErrorReport, EventKind, Id, RunState, Snapshot, ToolPermission,
     app::{
         self, ChangeRequest, Guard, MAX_CHANGES, MAX_DETAILS, MAX_VALUE, MAX_WHY, Opening, Place,
         Setting, SettingError, Takes,
@@ -219,6 +219,7 @@ impl AppHost {
                 value["recent"] = Value::Array(
                     events
                         .iter()
+                        .filter(|event| shown_to_agents(&event.kind))
                         .map(|event| {
                             json!({
                                 "at": event.at,
@@ -257,9 +258,9 @@ impl AppHost {
             }
             Place::Agent => {
                 if let Some(id) = id {
-                    value["agent"] = match self.desk.agent(id) {
+                    value["agent"] = match self.desk.agent(id)? {
                         Ok(agent) => described(&agent),
-                        Err(report) => json!({"id": id, "unusable": report.message}),
+                        Err(reasons) => json!({"id": id, "unusable_because": reasons}),
                     };
                 }
             }
@@ -517,6 +518,38 @@ fn your_requests(state: &Snapshot, thread: Id, place: Place) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Whether an Activity event may be shown to any agent. Events scoped to
+/// an owner (decision graphs belong to one agent, project or the gateway,
+/// GRF-010) are left out; a new event kind must choose here.
+fn shown_to_agents(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::GraphChanged { .. } => false,
+        EventKind::ThreadChanged { .. }
+        | EventKind::ThreadCreated { .. }
+        | EventKind::ThreadRenamed { .. }
+        | EventKind::RunEnded { .. }
+        | EventKind::CatalogChanged { .. }
+        | EventKind::SettingsChanged
+        | EventKind::BackendActivity { .. }
+        | EventKind::ProjectChanged { .. }
+        | EventKind::MessengerChanged { .. }
+        | EventKind::McpServerChanged { .. }
+        | EventKind::ExtensionChanged { .. }
+        | EventKind::ApprovalRequested { .. }
+        | EventKind::ApprovalResolved { .. }
+        | EventKind::PromptRequested { .. }
+        | EventKind::PromptResolved { .. }
+        | EventKind::AppRequested { .. }
+        | EventKind::AppRequestSettled { .. }
+        | EventKind::JobChanged { .. }
+        | EventKind::GoalChanged { .. }
+        | EventKind::WorkItemChanged { .. }
+        | EventKind::JoshuaChanged { .. }
+        | EventKind::JoshuaRemoved { .. }
+        | EventKind::DownloadChanged(_) => true,
+    }
 }
 
 /// An agent as its page shows it: what it is for and what it may do. Its

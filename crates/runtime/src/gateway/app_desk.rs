@@ -11,6 +11,9 @@ use a206_core::{
 };
 use serde_json::Value;
 
+/// Longest line of why an agent's file cannot be used, in characters.
+const MAX_REASON: usize = 240;
+
 /// The state and settings the app tools read and change through.
 #[derive(Clone)]
 pub struct AppDesk {
@@ -104,13 +107,32 @@ impl AppDesk {
         crate::agents::load(&dir).map_err(|error| crate::error::report(&error))
     }
 
-    /// The agent `id` as its file defines it.
-    pub fn agent(&self, id: &str) -> std::result::Result<a206_core::Agent, ErrorReport> {
+    /// The agent `id` as its file defines it, or why its file cannot be
+    /// used: each cause's first line only, so a parse error never quotes
+    /// the file's text (its personality or instructions).
+    pub fn agent(
+        &self,
+        id: &str,
+    ) -> std::result::Result<std::result::Result<a206_core::Agent, Vec<String>>, ErrorReport> {
         let dir = self
             .base
             .state_dir(a206_core::agents::DIRECTORY)
             .map_err(|error| crate::error::report(&error))?;
-        crate::agents::find(&dir, id).map_err(|error| crate::error::report(&error))
+        match crate::agents::find(&dir, id) {
+            Ok(agent) => Ok(Ok(agent)),
+            Err(crate::agents::AgentError::Unusable(_, cause)) => {
+                let mut reasons = Vec::new();
+                let mut next: Option<&dyn std::error::Error> = Some(cause.as_ref());
+                while let Some(error) = next {
+                    let text = error.to_string();
+                    let line = text.lines().next().unwrap_or_default();
+                    reasons.push(line.chars().take(MAX_REASON).collect());
+                    next = error.source();
+                }
+                Ok(Err(reasons))
+            }
+            Err(error) => Err(crate::error::report(&error)),
+        }
     }
 
     /// Keep `request`, made by tool call `call`, on `thread` until the user

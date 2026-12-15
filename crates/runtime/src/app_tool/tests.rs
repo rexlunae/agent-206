@@ -613,3 +613,33 @@ async fn reading_covers_activity_agents_and_files() {
     let files = call(&host, app::READ, json!({"place": "documents"})).unwrap();
     assert!(files["projects"].is_array() && files["see_also"].is_string());
 }
+
+/// Activity leaves out events scoped to an owner, such as another agent's
+/// decision graphs.
+#[test]
+fn activity_leaves_out_owned_graphs() {
+    assert!(!shown_to_agents(&a206_core::EventKind::GraphChanged {
+        owner: a206_core::graphs::GraphOwner::Gateway,
+        name: word(),
+    }));
+    assert!(shown_to_agents(&a206_core::EventKind::SettingsChanged));
+}
+
+/// An agent whose file cannot be used is read with why, without quoting
+/// the file.
+#[test]
+fn an_unusable_agent_says_why_without_its_text() {
+    let (dir, _gateway, host) = rig();
+    let agents = dir.path().join(a206_core::agents::DIRECTORY);
+    std::fs::create_dir_all(&agents).unwrap();
+    let secret = word();
+    std::fs::write(
+        agents.join("broken.toml"),
+        format!("name = \"x\"\npersonality = \"{secret}\"\nrole = [\n"),
+    )
+    .unwrap();
+    let read = call(&host, app::READ, json!({"place": "agent", "id": "broken"})).unwrap();
+    let reasons = read["agent"]["unusable_because"].as_array().unwrap();
+    assert!(!reasons.is_empty(), "{read}");
+    assert!(!read.to_string().contains(&secret), "{read}");
+}
