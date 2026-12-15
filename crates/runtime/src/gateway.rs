@@ -2091,7 +2091,17 @@ impl Gateway {
                 },
                 Err(_) => None,
             };
+            // A server Agent 206 started is restarted on the new build; one
+            // started elsewhere can only be restarted by whoever started it.
+            let managed = match gateway.joshua.lock().await.check_instance(id) {
+                Ok(pid) => pid.is_some(),
+                Err(err) => {
+                    crate::error::handle("check_joshua_after_install", &err);
+                    false
+                }
+            };
 
+            let mut restart = false;
             if let Ok(mut store) = gateway.lock()
                 && let Some(inst) = store
                     .state
@@ -2099,10 +2109,10 @@ impl Gateway {
                     .iter_mut()
                     .find(|i| i.config.id == id)
             {
-                inst.deploy_running = false;
                 // An install for an account the instance has since left
                 // says nothing about where it runs now.
                 let moved = !crate::joshua::same_account(&inst.config.host, &host);
+                let installed_ok = result.is_ok() && !moved;
                 match result {
                     Ok(_) if moved => {
                         inst.push_deploy_line(
@@ -2128,6 +2138,42 @@ impl Gateway {
                         inst.push_deploy_line(format!("Install failed: {err}"));
                     }
                 }
+                if installed_ok && managed {
+                    restart = true;
+                    inst.push_deploy_line("Restarting joshua on the new build…".to_owned());
+                } else if installed_ok && inst.run_state.is_external() {
+                    inst.push_deploy_line(
+                        "This server was started outside Agent 206; restart it to use the new build."
+                            .to_owned(),
+                    );
+                }
+                // The deploy stays running through the restart, so a second
+                // install cannot start under it.
+                inst.deploy_running = restart;
+                if let Err(err) = store.persist(Some(EventKind::JoshuaChanged { id })) {
+                    crate::error::handle("persist_joshua_deploy", &err);
+                }
+            }
+            if !restart {
+                return;
+            }
+
+            let line = match gateway.restart_joshua_instance(id).await {
+                Ok(_) => "Joshua restarted on the new build.".to_owned(),
+                Err(err) => {
+                    crate::error::handle("restart_joshua_after_install", &err);
+                    format!("Restart failed: {err}")
+                }
+            };
+            if let Ok(mut store) = gateway.lock()
+                && let Some(inst) = store
+                    .state
+                    .joshua_instances
+                    .iter_mut()
+                    .find(|i| i.config.id == id)
+            {
+                inst.deploy_running = false;
+                inst.push_deploy_line(line);
                 if let Err(err) = store.persist(Some(EventKind::JoshuaChanged { id })) {
                     crate::error::handle("persist_joshua_deploy", &err);
                 }
