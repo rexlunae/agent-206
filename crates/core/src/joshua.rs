@@ -17,6 +17,14 @@ pub const DEFAULT_JOSHUA_MODELS_DIR: &str = "~/models";
 /// Joshua's "Prompt too long". This is a launch setting, not a model fact:
 /// Joshua still reports each loaded model's real window through its API.
 pub const DEFAULT_JOSHUA_N_CTX: u32 = 16384;
+/// Expert placement (`--expert-placement`) a managed instance is started with
+/// when its configuration sets none. Joshua's own `auto` uploads the routed
+/// experts to the GPU whenever the probe says the whole model fits; `host`
+/// keeps them in host RAM and runs only the dense set on the GPU, so a MoE
+/// model larger than VRAM runs with the accelerator instead of streaming
+/// experts through device memory or refusing the extra bytes. Like `--n-ctx`
+/// this is a launch setting, not a model fact.
+pub const DEFAULT_JOSHUA_EXPERT_PLACEMENT: &str = "host";
 /// Lowest unprivileged port allowed for Joshua instances.
 pub const MIN_JOSHUA_PORT: u16 = 1025;
 /// Maximum lines retained in an instance's deploy/install output tail.
@@ -66,6 +74,11 @@ pub struct JoshuaServeOptions {
     /// Context window override (`--n-ctx`).
     #[serde(default)]
     pub n_ctx: Option<u32>,
+    /// Where a MoE model's routed experts live on a GPU (`--expert-placement`:
+    /// `auto`, `device` or `host`). `None` passes
+    /// [`DEFAULT_JOSHUA_EXPERT_PLACEMENT`].
+    #[serde(default)]
+    pub expert_placement: Option<String>,
     /// Tool-call parser override (`--tool-call-parser`).
     #[serde(default)]
     pub tool_call_parser: Option<String>,

@@ -18,6 +18,7 @@ use tokio::io::AsyncWriteExt;
 mod app_desk;
 pub(crate) mod browse;
 mod compaction;
+mod folder_grants;
 mod mcp_servers;
 mod memory_flush;
 mod run;
@@ -322,6 +323,10 @@ pub enum GatewayError {
     #[error(transparent)]
     Prompt(#[from] crate::prompt_tool::PromptError),
     #[error(transparent)]
+    FolderRequest(#[from] crate::folder_tool::FolderRequestError),
+    #[error(transparent)]
+    Folder(#[from] crate::folders::FolderError),
+    #[error(transparent)]
     Programs(#[from] crate::exec_tool::programs::ProgramsError),
     #[error(transparent)]
     Browse(#[from] browse::BrowseError),
@@ -534,6 +539,8 @@ impl crate::error::Classified for GatewayError {
             Self::ImportReader(error) => return classify(error),
             Self::OutputRules(error) => return classify(error),
             Self::Prompt(error) => return classify(error),
+            Self::FolderRequest(error) => return classify(error),
+            Self::Folder(error) => return classify(error),
             Self::Programs(error) => return classify(error),
             Self::Browse(error) => return classify(error),
             Self::Schedule(error) => return classify(error),
@@ -719,6 +726,8 @@ pub struct Gateway {
     approvals: Arc<Mutex<BTreeMap<Id, run::Waiter>>>,
     /// Questions `ask_user` calls are waiting on. Only `AnswerPrompt` answers them.
     prompts: Arc<crate::prompt_tool::Prompts>,
+    /// Folder requests waiting for the user (FILE-020).
+    folder_requests: Arc<crate::folder_tool::FolderRequests>,
     /// Bumped whenever a tool permission, grant or mode changes, so running
     /// tool calls and approval waits re-check their authority at once.
     policy: Arc<tokio::sync::watch::Sender<u64>>,
@@ -1040,6 +1049,7 @@ impl Gateway {
         let mcp_tools: Arc<dyn crate::tools::ToolHost> =
             Arc::new(crate::mcp_tools::McpToolHost::new(mcp.clone()));
         let prompts = Arc::new(crate::prompt_tool::Prompts::new(store.clone()));
+        let folder_requests = Arc::new(crate::folder_tool::FolderRequests::new(store.clone()));
         // Approved skills; each conversation still denies the tools until the
         // user permits them.
         let skill_tools: Arc<dyn crate::tools::ToolHost> =
@@ -1088,12 +1098,17 @@ impl Gateway {
                 mcp_tools,
                 Arc::new(crate::exec_tool::ExecHost::new(root)),
                 Arc::new(crate::prompt_tool::PromptHost::new(prompts.clone())),
+                Arc::new(crate::folder_tool::FolderRequestHost::new(
+                    folder_requests.clone(),
+                    crate::folders::Protected::new(root),
+                )),
                 skill_tools,
                 propose_tools,
                 list_tools,
             ]),
             approvals: Arc::new(Mutex::new(BTreeMap::new())),
             prompts,
+            folder_requests,
             policy: Arc::new(tokio::sync::watch::Sender::new(0)),
             pairings: tokio::sync::watch::Sender::new(0),
             messengers: tokio::sync::watch::Sender::new(desired),
@@ -1502,7 +1517,14 @@ impl Gateway {
                 existing.binary_path = None;
                 existing.host_backends = None;
             }
-            existing.config = config.clone();
+            // A client from before expert placement existed sends none; the
+            // stored choice survives its edits. The current editor always
+            // states a placement, so it can still go back to the default.
+            let mut config = config.clone();
+            if config.options.expert_placement.is_none() {
+                config.options.expert_placement = existing.config.options.expert_placement.clone();
+            }
+            existing.config = config;
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
         } else {
@@ -2428,6 +2450,7 @@ impl Gateway {
                     request.body,
                     Command::ResolveApproval { .. }
                         | Command::AnswerPrompt { .. }
+                        | Command::AnswerFolderRequest { .. }
                         | Command::CancelRun { .. }
                         | Command::CancelRunOf { .. }
                         | Command::Steer { .. }
@@ -2708,6 +2731,8 @@ impl Gateway {
         // Skill approval is its own user operation, never a settings edit.
         settings.enabled_skills = store.state.settings.enabled_skills.clone();
         settings.enabled_project_skills = store.state.settings.enabled_project_skills.clone();
+        // So are folder grants (FILE-031).
+        settings.folder_grants = store.state.settings.folder_grants.clone();
         let mcp_servers = Self::mcp_statuses(
             &store.state,
             &settings.mcp_servers,
@@ -3834,6 +3859,16 @@ impl Gateway {
                 self.prompts.answer(thread, prompt, answer)?;
                 Ok(Reply::Ok)
             }
+            Command::AnswerFolderRequest {
+                thread,
+                request,
+                answer,
+            } => {
+                self.folder_requests.answer(thread, request, answer)?;
+                Ok(Reply::Ok)
+            }
+            Command::GrantFolder { grant } => self.grant_folder(grant),
+            Command::RevokeFolder { id } => self.revoke_folder(id),
             Command::SettleAppRequest {
                 thread,
                 request,
@@ -4448,6 +4483,7 @@ impl Gateway {
             ceiling: None,
             current: None,
             project_skills: None,
+            folders: None,
         })
     }
     /// The extension host the run engine calls tools through.

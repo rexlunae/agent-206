@@ -397,6 +397,7 @@ impl ToolHost for SkillToolHost {
                         // when the call began.
                         current: Some(self.current(scope.thread)),
                         project_skills,
+                        folders: None,
                     },
                 )
                 .await

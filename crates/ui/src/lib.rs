@@ -24,6 +24,7 @@ mod error;
 mod extensions;
 mod files;
 mod folder_picker;
+mod folders;
 mod forms;
 mod fresh;
 mod gateway_link;

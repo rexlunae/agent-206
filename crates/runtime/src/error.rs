@@ -97,6 +97,8 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         crate::exec_tool::programs::ProgramsError,
         crate::gateway::browse::BrowseError,
         crate::prompt_tool::PromptError,
+        crate::folder_tool::FolderRequestError,
+        crate::folders::FolderError,
         crate::extension_list_tool::ListError,
         crate::propose_tool::ProposeError,
         crate::gateway::GatewayError,

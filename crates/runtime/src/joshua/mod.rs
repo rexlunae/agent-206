@@ -7,9 +7,9 @@
 pub mod client;
 
 use a206_core::{
-    DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaBackend, JoshuaHost, JoshuaHostBackends,
-    JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT,
-    ProviderConfig,
+    DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaBackend,
+    JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState,
+    JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
 };
 use client::JoshuaClient;
 use std::{
@@ -23,6 +23,9 @@ use tokio::{
 };
 
 const VALID_DEVICES: &[&str] = &["auto", "cpu", "metal", "cuda", "opencl", "vulkan", "sycl"];
+/// Joshua's `--expert-placement` values, including its aliases
+/// (`gpu`/`vram` for `device`, `cpu`/`ram` for `host`).
+const VALID_EXPERT_PLACEMENTS: &[&str] = &["auto", "device", "gpu", "vram", "host", "cpu", "ram"];
 const JOSHUA_REPO_URL: &str = "https://github.com/rexlunae/joshua";
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +42,8 @@ pub enum JoshuaError {
     InvalidRequest,
     #[error("unsupported Joshua device '{device}'")]
     InvalidDevice { device: String },
+    #[error("unsupported Joshua expert placement '{placement}' (expected auto, device or host)")]
+    InvalidExpertPlacement { placement: String },
     #[error("invalid worker address '{worker}' (expected host:port)")]
     InvalidWorker { worker: String },
     #[error("invalid models directory '{dir}'")]
@@ -114,6 +119,7 @@ impl crate::error::Classified for JoshuaError {
             Self::NotFound => ErrorKind::NotFound,
             Self::InvalidRequest
             | Self::InvalidDevice { .. }
+            | Self::InvalidExpertPlacement { .. }
             | Self::InvalidWorker { .. }
             | Self::InvalidModelsDir { .. }
             | Self::Endpoint(_)
@@ -242,6 +248,17 @@ pub fn validate_serve_options(opts: &JoshuaServeOptions) -> Result<()> {
             device: device.to_owned(),
         });
     }
+    if let Some(placement) = opts
+        .expert_placement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !VALID_EXPERT_PLACEMENTS.contains(&placement)
+    {
+        return Err(JoshuaError::InvalidExpertPlacement {
+            placement: placement.to_owned(),
+        });
+    }
     if let Some(parser) = opts
         .tool_call_parser
         .as_deref()
@@ -321,6 +338,16 @@ fn build_serve_args(
         .unwrap_or(DEFAULT_JOSHUA_N_CTX);
     args.push("--n-ctx".to_owned());
     args.push(n_ctx.to_string());
+    // Always explicit: keep routed experts in host RAM by default so a MoE
+    // model larger than VRAM still runs with the GPU-built dense set.
+    let expert_placement = options
+        .expert_placement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_JOSHUA_EXPERT_PLACEMENT);
+    args.push("--expert-placement".to_owned());
+    args.push(expert_placement.to_owned());
     if let Some(parser) = options
         .tool_call_parser
         .as_deref()
@@ -345,6 +372,20 @@ const CUDA_BIN: &str = "/usr/local/cuda/bin:/opt/cuda/bin";
 /// Where the CUDA runtime libraries a CUDA build links usually live when the
 /// host's loader is not configured for them.
 const CUDA_LIB: &str = "/usr/local/cuda/lib64:/opt/cuda/lib64";
+
+/// The `PATH` a local `cargo install` runs with: the host's own `PATH` behind
+/// `~/.cargo/bin` (a gateway started outside a login shell does not have it)
+/// and, for a CUDA build, the CUDA toolkit's directory.
+fn local_install_path(home: &Path, cuda: bool) -> std::ffi::OsString {
+    let mut path = home.join(".cargo/bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    if cuda {
+        path.push(":");
+        path.push(CUDA_BIN);
+    }
+    path
+}
 
 /// The name of a build with `backends`: its sorted feature names, or `cpu`.
 fn build_key(backends: &[JoshuaBackend]) -> String {
@@ -1226,17 +1267,12 @@ where
     let root = build_root(backends);
     let mut cmd = match host {
         JoshuaHost::Local => {
-            let home = std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?;
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or(JoshuaError::NoHome)?);
             let mut c = Command::new("cargo");
             c.args(&args)
                 .arg("--root")
-                .arg(PathBuf::from(home).join(&root));
-            if cuda && let Some(path) = std::env::var_os("PATH") {
-                let mut path = path;
-                path.push(":");
-                path.push(CUDA_BIN);
-                c.env("PATH", path);
-            }
+                .arg(home.join(&root))
+                .env("PATH", local_install_path(&home, cuda));
             c
         }
         JoshuaHost::Ssh { endpoint, .. } => {
@@ -1600,6 +1636,7 @@ mod tests {
             options: JoshuaServeOptions {
                 device: Some("cuda".into()),
                 n_ctx: Some(8192),
+                expert_placement: Some("host".into()),
                 tool_call_parser: Some("hermes".into()),
                 workers: vec!["10.0.0.2:9000".into()],
             },
@@ -1617,6 +1654,20 @@ mod tests {
         assert!(validate_instance_config(&cfg).is_err());
         cfg.options.device = Some("auto".into());
 
+        cfg.options.expert_placement = Some("sideways".into());
+        assert!(matches!(
+            validate_instance_config(&cfg),
+            Err(JoshuaError::InvalidExpertPlacement { .. })
+        ));
+        for placement in ["auto", "device", "gpu", "vram", "host", "cpu", "ram", ""] {
+            cfg.options.expert_placement = Some(placement.into());
+            assert!(
+                validate_instance_config(&cfg).is_ok(),
+                "expected valid expert placement: {placement}"
+            );
+        }
+        cfg.options.expert_placement = None;
+
         cfg.options.workers = vec!["bad;worker".into()];
         assert!(validate_instance_config(&cfg).is_err());
     }
@@ -1629,6 +1680,7 @@ mod tests {
             &JoshuaServeOptions {
                 device: Some("metal".into()),
                 n_ctx: Some(16384),
+                expert_placement: Some("device".into()),
                 tool_call_parser: None,
                 workers: vec!["10.0.0.5:9001".into()],
             },
@@ -1645,6 +1697,8 @@ mod tests {
                 "metal",
                 "--n-ctx",
                 "16384",
+                "--expert-placement",
+                "device",
                 "--worker",
                 "10.0.0.5:9001",
             ]
@@ -1772,6 +1826,26 @@ mod tests {
     }
 
     #[test]
+    fn local_install_path_finds_cargo_and_the_cuda_toolkit() {
+        let home = Path::new("/home/someone");
+        let plain = local_install_path(home, false);
+        let plain = plain.to_string_lossy();
+        assert!(
+            plain.starts_with("/home/someone/.cargo/bin:"),
+            "cargo bin must lead PATH: {plain}"
+        );
+        assert!(!plain.contains(CUDA_BIN));
+
+        let cuda = local_install_path(home, true);
+        let cuda = cuda.to_string_lossy();
+        assert!(cuda.starts_with("/home/someone/.cargo/bin:"));
+        assert!(
+            cuda.ends_with(&format!(":{CUDA_BIN}")),
+            "CUDA toolkit must be on PATH: {cuda}"
+        );
+    }
+
+    #[test]
     fn build_serve_args_defaults_the_context_window_when_unset() {
         // Joshua's own 4096-token default fails every run with "Prompt too long".
         for n_ctx in [None, Some(0)] {
@@ -1786,6 +1860,40 @@ mod tests {
             let at = args.iter().position(|arg| arg == "--n-ctx").unwrap();
             assert_eq!(args[at + 1], DEFAULT_JOSHUA_N_CTX.to_string());
         }
+    }
+
+    #[test]
+    fn build_serve_args_defaults_expert_placement_to_host() {
+        // Joshua's `auto` uploads experts when the probe says the model fits;
+        // host keeps a model larger than VRAM runnable with the GPU dense set.
+        for placement in [None, Some(String::new()), Some("  ".into())] {
+            let args = build_serve_args(
+                "/srv/models",
+                8331,
+                &JoshuaServeOptions {
+                    expert_placement: placement,
+                    ..Default::default()
+                },
+            );
+            let at = args
+                .iter()
+                .position(|arg| arg == "--expert-placement")
+                .unwrap();
+            assert_eq!(args[at + 1], DEFAULT_JOSHUA_EXPERT_PLACEMENT);
+        }
+        let args = build_serve_args(
+            "/srv/models",
+            8331,
+            &JoshuaServeOptions {
+                expert_placement: Some("auto".into()),
+                ..Default::default()
+            },
+        );
+        let at = args
+            .iter()
+            .position(|arg| arg == "--expert-placement")
+            .unwrap();
+        assert_eq!(args[at + 1], "auto");
     }
 
     #[test]

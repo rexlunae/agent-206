@@ -3,10 +3,10 @@
 
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
-    Command, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, Download,
-    DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id, JoshuaBackend, JoshuaHost,
-    JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState,
-    JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+    Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
+    DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id,
+    JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState,
+    JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
 use fc_dioxus::prelude::*;
 
@@ -19,6 +19,12 @@ const DEVICE_CHOICES: &[(&str, &str)] = &[
     ("vulkan", "Vulkan"),
     ("opencl", "OpenCL"),
     ("sycl", "SYCL"),
+];
+
+const EXPERT_PLACEMENT_CHOICES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("device", "Device (GPU)"),
+    ("host", "Host (RAM, default)"),
 ];
 
 /// Validation problem for the instance add/edit form.
@@ -44,6 +50,7 @@ struct InstanceDraft {
     models_dir: String,
     device: String,
     n_ctx: String,
+    expert_placement: String,
     tool_call_parser: String,
     workers: String,
     credential: String,
@@ -66,6 +73,7 @@ impl InstanceDraft {
             models_dir: DEFAULT_JOSHUA_MODELS_DIR.to_owned(),
             device: String::new(),
             n_ctx: String::new(),
+            expert_placement: "host".to_owned(),
             tool_call_parser: String::new(),
             workers: String::new(),
             credential: String::new(),
@@ -112,6 +120,14 @@ impl InstanceDraft {
                 .n_ctx
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
+            // A missing placement is the default, host, shown as chosen so
+            // saving states it; the CLI's aliases (`gpu`, `vram`, `cpu`,
+            // `ram`) map to the options the picker offers.
+            expert_placement: match config.options.expert_placement.as_deref().map(str::trim) {
+                Some("gpu" | "vram") => "device".to_owned(),
+                Some("cpu" | "ram") | None => "host".to_owned(),
+                Some(placement) => placement.to_owned(),
+            },
             tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
             workers: config.options.workers.join(", "),
             credential: config.credential.clone().unwrap_or_default(),
@@ -171,6 +187,8 @@ impl InstanceDraft {
             }
         };
         let device = (!self.device.trim().is_empty()).then(|| self.device.trim().to_owned());
+        let expert_placement = (!self.expert_placement.trim().is_empty())
+            .then(|| self.expert_placement.trim().to_owned());
         let tool_call_parser = (!self.tool_call_parser.trim().is_empty())
             .then(|| self.tool_call_parser.trim().to_owned());
         let workers = self
@@ -191,6 +209,7 @@ impl InstanceDraft {
             options: JoshuaServeOptions {
                 device,
                 n_ctx,
+                expert_placement,
                 tool_call_parser,
                 workers,
             },
@@ -1420,6 +1439,10 @@ fn DeployTab(
                             Some(n_ctx) => rsx! { DescriptionItem { term: rsx! { "Default context window (--n-ctx)" }, "{n_ctx}" } },
                             None => rsx! { DescriptionItem { term: rsx! { "Default context window (--n-ctx)" }, "{DEFAULT_JOSHUA_N_CTX} (default)" } },
                         }
+                        match instance.config.options.expert_placement.as_deref() {
+                            Some(placement) => rsx! { DescriptionItem { term: rsx! { "Expert placement (--expert-placement)" }, "{placement}" } },
+                            None => rsx! { DescriptionItem { term: rsx! { "Expert placement (--expert-placement)" }, "{DEFAULT_JOSHUA_EXPERT_PLACEMENT} (default)" } },
+                        }
                         DescriptionItem { term: rsx! { "GPU backends (build)" }, "{build_summary(&instance.config, instance.host_backends.as_ref())}" }
                         if let Some(ref parser) = instance.config.options.tool_call_parser {
                             DescriptionItem { term: rsx! { "Tool-call parser" }, "{parser}" }
@@ -1458,6 +1481,7 @@ fn InstanceFormDialog(
     let mut models_dir = use_signal(|| initial.models_dir);
     let mut device = use_signal(|| initial.device);
     let mut n_ctx = use_signal(|| initial.n_ctx);
+    let mut expert_placement = use_signal(|| initial.expert_placement);
     let mut tool_call_parser = use_signal(|| initial.tool_call_parser);
     let mut workers = use_signal(|| initial.workers);
     let mut credential = use_signal(|| initial.credential);
@@ -1493,6 +1517,7 @@ fn InstanceFormDialog(
             models_dir: models_dir(),
             device: device(),
             n_ctx: n_ctx(),
+            expert_placement: expert_placement(),
             tool_call_parser: tool_call_parser(),
             workers: workers(),
             credential: credential(),
@@ -1538,8 +1563,13 @@ fn InstanceFormDialog(
         .iter()
         .map(|(val, label)| SelectChoice::new(*val, *label))
         .collect();
+    let expert_placement_options: Vec<SelectChoice> = EXPERT_PLACEMENT_CHOICES
+        .iter()
+        .map(|(val, label)| SelectChoice::new(*val, *label))
+        .collect();
     let host_mode_opt = use_memo(move || Some(host_mode()));
     let device_opt = use_memo(move || Some(device()));
+    let expert_placement_opt = use_memo(move || Some(expert_placement()));
     let auto_register_state = use_memo(move || CheckState::from(auto_register()));
     let start_after_save_state = use_memo(move || CheckState::from(start_after_save()));
 
@@ -1685,7 +1715,7 @@ fn InstanceFormDialog(
                 }
                 Disclosure {
                     summary: rsx! { "Engine launch options" },
-                    hint: rsx! { "Device, context window, tool parser, and distributed workers" },
+                    hint: rsx! { "Device, context window, expert placement, tool parser, and distributed workers" },
                     Stack {
                         Field { label: rsx! { "Compute device" },
                             Select {
@@ -1693,6 +1723,16 @@ fn InstanceFormDialog(
                                 value: ReadSignal::from(device_opt),
                                 options: device_options,
                                 onchange: move |v| device.set(v),
+                            }
+                        }
+                        Field {
+                            label: rsx! { "Expert placement (--expert-placement)" },
+                            hint: rsx! { "Where a MoE model's routed experts run on a GPU. Host (the default) keeps them in RAM so a model larger than VRAM runs with only the dense layers on the GPU; Device uploads the whole model; Auto picks Device only when it fits." },
+                            Select {
+                                label: name!("Joshua expert placement"),
+                                value: ReadSignal::from(expert_placement_opt),
+                                options: expert_placement_options,
+                                onchange: move |v| expert_placement.set(v),
                             }
                         }
                         Field {
@@ -1781,6 +1821,49 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn instance_draft_passes_expert_placement() {
+        let mut draft = InstanceDraft::local_preset(8331);
+        assert_eq!(
+            draft
+                .validate()
+                .unwrap()
+                .options
+                .expert_placement
+                .as_deref(),
+            Some("host")
+        );
+        draft.expert_placement = " auto ".into();
+        assert_eq!(
+            draft
+                .validate()
+                .unwrap()
+                .options
+                .expert_placement
+                .as_deref(),
+            Some("auto")
+        );
+        draft.expert_placement = "host".into();
+        let config = draft.validate().unwrap();
+        assert_eq!(config.options.expert_placement.as_deref(), Some("host"));
+        assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
+        // Aliases the CLI stores verbatim open on the option they mean, so
+        // tabbing past the picker keeps them.
+        for (stored, shown) in [
+            ("gpu", "device"),
+            (" vram ", "device"),
+            ("cpu", "host"),
+            ("ram", "host"),
+        ] {
+            let mut config = config.clone();
+            config.options.expert_placement = Some(stored.into());
+            assert_eq!(InstanceDraft::from_config(&config).expert_placement, shown);
+        }
+        let mut config = config;
+        config.options.expert_placement = None;
+        assert_eq!(InstanceDraft::from_config(&config).expert_placement, "host");
     }
 
     #[test]
@@ -2075,5 +2158,6 @@ mod tests {
         let html = dioxus_ssr::render(&dom);
         assert!(html.contains("Save and start"));
         assert!(html.contains("Start engine immediately after saving"));
+        assert!(html.contains("Expert placement"), "{html}");
     }
 }

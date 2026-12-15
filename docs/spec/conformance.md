@@ -27,6 +27,7 @@ structure:
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
 | Authority | 33 | 9 | 1 | 0 |
+| Folders outside projects | 12 | 0 | 0 | 0 |
 | Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
@@ -258,6 +259,15 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Conforms | Each model response's tokens are added to the agent's count on the conversation's project for the day (`store/day_tokens.rs`), in the zone of the computer the gateway runs on, which stands for the user's. Once the count reaches `daily_tokens`, a message, compaction or ticket news to that agent there is refused (news waits), and a Ready ticket it would start goes to Waiting on the user with the reason. Summaries count like replies. A response that reports no token figures fails the run under way and leaves the day unmeasured, which counts as used up (as AUTH-051 fails an unmeasured run); a request that ended without a response is not counted. A count that cannot be saved fails the run rather than leave the day short |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
+| FILE-001 | Conforms | `Settings::folder_grants` (`a206_core::folders`); `SaveSettings` keeps the stored grants; `GrantFolder`, `AnswerFolderRequest`, `RevokeFolder` change them |
+| FILE-002 | Conforms | `folders::Protected` (hidden home paths, state root, `/proc`, home and state not inside), test `grants_never_cover_credentials_or_gateway_data_nor_contain_home` |
+| FILE-003, FILE-004 | Conforms | `folders::accessible`, test `each_holder_reaches_only_its_own_conversations`; expired and orphaned grants are pruned on the next change |
+| FILE-010, FILE-011 | Conforms | `folder_tool.rs`; extension_tools test `an_agent_asks_for_a_folder_and_the_user_grants_it`; requests are cleared on restart |
+| FILE-020 | Conforms | `FolderRequest::check`, `folder_tool::grant`; chat and Inbox card `folders::PendingFolderRequest` |
+| FILE-030 | Conforms | Settings, Commands & git lists, grants and revokes (desktop and web share the page; agents read it as the `folder_grants` setting, a user-only one, and open it with `app_open`); `agent206 folders`, `folders grant`, `folders revoke` |
+| FILE-031 | Conforms | Each host call reads the grants again (`HostCalls::route`); revoking also rescopes running work |
+| FILE-040, FILE-041 | Conforms | `extension_host/folders.rs` routes paths; folders opened with cap-std like projects; extension_tools test `a_granted_folder_is_reachable_without_the_project`. Commands (`execute_command`) and coding backends do not reach granted folders yet |
+| FILE-042 | Conforms | `folders::note` in each round's system prompt |
 | AUTH-080 | Partial | Each credential has an agent access list with use/lease/lend levels, kept encrypted in the vault beside it and deleted with it; empty lets no agent use it. Tool uses made for an agent check it (AUTH-081). Deleting an agent leaves the vault alone and marks its id retired; creating an agent with a retired id first asks the broker whether any list still names it or any open lease is given by or to it (`AgentNamed`, gateway role, v26) and is refused until the user takes it off with `agent206 vault forget-agent` (`ForgetAgent`, user role with step-up, which also ends those leases) |
 | AUTH-081 | Partial | Switch, enabled flag, destination and policy are checked (`CredentialMeta::authorize`). A use that names an agent also needs the agent listed `use` or `lend` with its entry enabled and the credential's policy to pass (`Vault::check_agent_use`); no approval, authentication, skill or trigger travels with an agent's use yet, so only `Always` credentials pass; `lease`, or an agent not on the list, needs a live lease for the use's ticket and destination (`a206_vault_types::may_use`); a disabled entry refuses even a leased use. A gateway too old to name agents may not use a credential whose list names any agent |
 | AUTH-082 | Partial | Provider, git and SSH-agent requests made by a tool for an agent's conversation carry `UseFor` (agent, conversation, and the open ticket that agent holds and works in the conversation carrying it; broker v26) and the broker records it. No conversation is started for a ticket yet (TKT-020), so no use names a ticket in practice and no leased use succeeds until one is; an agent's `send_message` has the broker check and record its use of the messenger credential, and that the messenger still goes to a destination bound to it, before each part (`AgentUse`, v26). Model calls, scheduled replies and messenger connections are the gateway's own uses and name no agent |

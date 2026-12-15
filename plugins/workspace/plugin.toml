@@ -1,7 +1,7 @@
 id = "agent206.workspace"
 name = "Workspace files"
-description = "Lists, finds, searches, reads and edits files in a project workspace, and shows an overview panel."
-version = "0.7.0"
+description = "Lists, finds, searches, reads and edits files in a project workspace or a folder the user granted, and shows an overview panel."
+version = "0.8.0"
 abi = 2
 capabilities = ["read_workspace", "write_workspace"]
 
@@ -13,7 +13,7 @@ capabilities = ["read_workspace"]
 [[tools.params]]
 name = "path"
 type = "string"
-description = "Directory relative to the workspace root. Defaults to the root."
+description = "Directory relative to the workspace root (defaults to the root), or an absolute path in a folder the user granted."
 
 [[tools]]
 name = "read_text_file"
@@ -23,7 +23,7 @@ capabilities = ["read_workspace"]
 [[tools.params]]
 name = "path"
 type = "string"
-description = "File path relative to the workspace root."
+description = "File path relative to the workspace root, or an absolute path in a folder the user granted."
 required = true
 
 [[tools]]
@@ -40,7 +40,7 @@ required = true
 [[tools.params]]
 name = "path"
 type = "string"
-description = "Directory to look in, relative to the workspace root. Defaults to the root."
+description = "Directory to look in, relative to the workspace root (defaults to the root), or an absolute path in a folder the user granted."
 
 [[tools.params]]
 name = "include_ignored"
@@ -81,7 +81,7 @@ description = "Search only files matching this glob, read like find_files' patte
 [[tools.params]]
 name = "path"
 type = "string"
-description = "Directory to search, relative to the workspace root. Defaults to the root."
+description = "Directory to search, relative to the workspace root (defaults to the root), or an absolute path in a folder the user granted."
 
 [[tools.params]]
 name = "include_ignored"
@@ -101,7 +101,7 @@ capabilities = ["write_workspace"]
 [[tools.params]]
 name = "path"
 type = "string"
-description = "File path relative to the workspace root."
+description = "File path relative to the workspace root, or an absolute path in a folder the user granted."
 required = true
 
 [[tools.params]]
@@ -123,7 +123,7 @@ capabilities = ["write_workspace"]
 [[tools.params]]
 name = "path"
 type = "string"
-description = "File path relative to the workspace root."
+description = "File path relative to the workspace root, or an absolute path in a folder the user granted."
 required = true
 
 [[tools.params]]

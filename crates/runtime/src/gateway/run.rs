@@ -191,6 +191,8 @@ struct View {
     thread: Thread,
     ancestors: Vec<Thread>,
     scope: ToolScope,
+    /// The folders outside its project the conversation may use now.
+    folders: Vec<a206_core::folders::FolderAccess>,
 }
 /// Whether this run's usage so far, `total`, leaves room for another request
 /// within the token budget `limit`. Unknown usage never passes a limit.
@@ -313,16 +315,18 @@ fn view(store: &Store, id: Id) -> Result<View> {
         agent: carrier.map(|(_, agent)| agent),
         ticket,
     };
+    let folders = crate::folders::current(&store.state, id, crate::provider::now());
     Ok(View {
         thread,
         ancestors,
         scope,
+        folders,
     })
 }
 impl View {
     fn decide(&self, spec: &ToolSpec) -> (ToolPermission, BTreeSet<Capability>) {
         let ancestors: Vec<_> = self.ancestors.iter().collect();
-        tools::decide(spec, &self.thread, &ancestors)
+        tools::decide_with(spec, &self.thread, &ancestors, &self.folders)
     }
 }
 /// How the user answered an approval request, if they did.
@@ -386,6 +390,7 @@ impl Gateway {
             &catalog,
             &view.thread,
             &ancestors,
+            &view.folders,
         )))
     }
     pub(super) fn set_tool_permission(
@@ -695,14 +700,15 @@ impl Gateway {
             // none can say what would help rather than that it has no tools.
             let withheld = {
                 let ancestors: Vec<_> = view.ancestors.iter().collect();
-                tools::withheld(&catalog, &view.thread, &ancestors)
+                tools::withheld(&catalog, &view.thread, &ancestors, &view.folders)
             };
             // Read every round, so a skill whose approval was withdrawn
             // meanwhile is no longer offered.
             let Some(skills) = self.offered_skills(run.thread, &run.cancel).await? else {
                 return Ok(Ended::Cancelled);
             };
-            let round_prompt = format!("{prompt}{skills}{plan}{flushing}{withheld}");
+            let folders = crate::folders::note(&view.folders);
+            let round_prompt = format!("{prompt}{skills}{plan}{flushing}{withheld}{folders}");
             let broker = provider::Broker {
                 root: &run.root,
                 pairing: pairing.as_ref(),

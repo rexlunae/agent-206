@@ -11,6 +11,7 @@ pub mod browse;
 pub mod doctor;
 pub mod error;
 pub mod extension;
+pub mod folders;
 pub mod graphs;
 pub mod ignore;
 pub mod imports;
@@ -35,10 +36,11 @@ pub use audit::{AuditBuilder, AuditField, AuditFinding, AuditLocation, AuditRepo
 pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
-    DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, HubGgufFile,
-    HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend, JoshuaHost, JoshuaHostBackends,
-    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions,
-    MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
+    DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
+    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend,
+    JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
+    JoshuaRunState, JoshuaServeOptions, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT,
+    UnknownJoshuaBackend, joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
@@ -625,6 +627,11 @@ pub struct Settings {
     /// whose conversation is gone is ignored.
     #[serde(default)]
     pub pinned_threads: Vec<Id>,
+    /// Folders agents may use outside a project (FILE-001). Changed only by
+    /// the user's own grant, answer and revoke commands, never a settings
+    /// save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_grants: Vec<folders::FolderGrant>,
     pub prompts: Vec<ModePrompt>,
     /// Optional user-selected default model for new conversations (API-discovered, never hardcoded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -652,6 +659,7 @@ impl Default for Settings {
             program_directories: vec![],
             git_credentials: vec![],
             pinned_threads: vec![],
+            folder_grants: vec![],
             prompts: Mode::ALL
                 .into_iter()
                 .map(|mode| ModePrompt {
@@ -1155,6 +1163,9 @@ pub struct Thread {
     /// Questions the current run asked the user and is waiting on.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+    /// Folders the current run asked the user for and is waiting on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folder_requests: Vec<folders::FolderRequest>,
     /// Changes the conversation's agent asked the user for with
     /// `app_request`: open ones until the user settles them, then the
     /// newest settled ones (docs/spec/app.md, APP-022).
@@ -1382,6 +1393,7 @@ impl Thread {
             tool_budget: ToolBudget::default(),
             approvals: vec![],
             prompts: vec![],
+            folder_requests: vec![],
             app_requests: vec![],
             chat: None,
             instructions: vec![],
@@ -2087,6 +2099,20 @@ pub enum Command {
         prompt: Id,
         answer: PromptAnswer,
     },
+    /// Answer an agent's request for a folder in `thread` (FILE-020).
+    AnswerFolderRequest {
+        thread: Id,
+        request: Id,
+        answer: folders::FolderAnswer,
+    },
+    /// Let agents use a folder outside a project (FILE-030).
+    GrantFolder {
+        grant: folders::FolderGrantDraft,
+    },
+    /// Withdraw a folder grant (FILE-031).
+    RevokeFolder {
+        id: Id,
+    },
     /// Settle a change an agent asked for in `thread` (APP-022): apply its
     /// proposed values, mark it done or dismiss it. Only a client sends it.
     SettleAppRequest {
@@ -2608,6 +2634,9 @@ impl Command {
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",
             Self::AnswerPrompt { .. } => "answer_prompt",
+            Self::AnswerFolderRequest { .. } => "answer_folder_request",
+            Self::GrantFolder { .. } => "grant_folder",
+            Self::RevokeFolder { .. } => "revoke_folder",
             Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",

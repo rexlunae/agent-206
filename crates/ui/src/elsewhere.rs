@@ -50,7 +50,7 @@ fn entry(thread: &a206_core::Thread) -> Entry {
         thread: thread.id,
         title: thread.title.clone(),
         approvals: thread.approvals.len(),
-        questions: thread.prompts.len(),
+        questions: thread.prompts.len() + thread.folder_requests.len(),
     }
 }
 

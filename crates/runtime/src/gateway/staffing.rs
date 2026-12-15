@@ -808,16 +808,39 @@ impl Gateway {
                 changed.push(thread.id);
             }
         }
+        // Its folder grants go with it, so an agent later created with the
+        // same id starts without them (FILE-004).
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(
+            &mut store.state.settings.folder_grants,
+        )
+        .into_iter()
+        .partition(|grant| {
+            matches!(&grant.holder, a206_core::folders::FolderHolder::Agent { id: holder } if *holder == id)
+        });
+        store.state.settings.folder_grants = kept;
+        let mut events: Vec<EventKind> = changed
+            .into_iter()
+            .map(|id| EventKind::ThreadChanged { id })
+            .collect();
+        if !removed.is_empty() {
+            events.push(EventKind::SettingsChanged);
+        }
         // Persisted before the file goes: a failure in between leaves the
-        // agent in place with its conversations already stopped, never the
-        // reverse.
-        store.persist_all(
-            changed
-                .into_iter()
-                .map(|id| EventKind::ThreadChanged { id })
-                .collect(),
-        )?;
-        crate::agents::delete(&agents, &id, &expected_digest)?;
+        // agent in place with its conversations already stopped and its
+        // grants gone, never the reverse.
+        store.persist_all(events)?;
+        if let Err(error) = crate::agents::delete(&agents, &id, &expected_digest) {
+            // Only an agent still there gets its folder grants back (a
+            // failure after its file went keeps them gone); still under the
+            // state lock, so no agent with its id can take them meanwhile.
+            if !removed.is_empty() && crate::agents::find(&agents, &id).is_ok() {
+                store.state.settings.folder_grants.extend(removed);
+                if let Err(restoring) = store.persist(Some(EventKind::SettingsChanged)) {
+                    tracing::error!(error = %restoring, agent = %id, "the folder grants of an agent whose deletion failed could not be saved again");
+                }
+            }
+            return Err(error.into());
+        }
         // Its graphs go once it has (GRF-010), so a failed delete keeps
         // them; any a failure here leaves are removed before the id is
         // used again ([`Self::save_agent`]).

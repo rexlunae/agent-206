@@ -195,9 +195,14 @@ async fn patches_need_the_write_grant_and_stay_inside_the_workspace() {
         "a/.GIT/x",
         "",
     ] {
+        let expected = if path.starts_with('/') {
+            HostErrorCode::Denied
+        } else {
+            HostErrorCode::Invalid
+        };
         assert_eq!(
             code(host.handle(patch(vec![add(path)], false)).await),
-            Some(HostErrorCode::Invalid),
+            Some(expected),
             "{path}"
         );
     }

@@ -12,7 +12,10 @@ pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
         .threads
         .iter()
         .filter(|t| {
-            !t.approvals.is_empty() || !t.prompts.is_empty() || open_requests(t).next().is_some()
+            !t.approvals.is_empty()
+                || !t.prompts.is_empty()
+                || !t.folder_requests.is_empty()
+                || open_requests(t).next().is_some()
         })
         .collect();
     waiting.sort_by_key(|t| oldest(t));
@@ -22,9 +25,11 @@ pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
 fn oldest(thread: &Thread) -> u64 {
     let approvals = thread.approvals.iter().map(|a| a.requested_at);
     let prompts = thread.prompts.iter().map(|p| p.requested_at);
+    let folders = thread.folder_requests.iter().map(|r| r.requested_at);
     let requests = open_requests(thread).map(|r| r.at);
     approvals
         .chain(prompts)
+        .chain(folders)
         .chain(requests)
         .min()
         .unwrap_or(u64::MAX)
@@ -44,7 +49,9 @@ pub(crate) fn count(snapshot: &Snapshot) -> usize {
     snapshot
         .threads
         .iter()
-        .map(|t| t.approvals.len() + t.prompts.len() + open_requests(t).count())
+        .map(|t| {
+            t.approvals.len() + t.prompts.len() + t.folder_requests.len() + open_requests(t).count()
+        })
         .sum()
 }
 
@@ -98,6 +105,7 @@ pub(crate) fn Inbox() -> Element {
                     CardBody {
                         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
                         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
+                        for request in &thread.folder_requests { crate::folders::PendingFolderRequest { key: "{request.id}", thread: id, request: request.clone() } }
                         for request in open_requests(thread) { crate::app_requests::RequestCard { key: "{request.id}", thread: id, title: thread.title.clone(), request: request.clone() } }
                     }
                 } } }
