@@ -71,6 +71,9 @@ struct Shared {
     /// On an environment's broker: the one step-up token the main broker
     /// vouched for, with when it expires (ENV-015).
     vouch: Mutex<Option<(Zeroizing<String>, Instant)>>,
+    /// On an environment's broker: how to reach the main broker for the
+    /// main profile's providers (ENV-017), set once as it opens.
+    relay: std::sync::OnceLock<environments::RelayTo>,
 }
 
 /// How many withdrawn lease IDs the broker remembers. A withdrawal follows
@@ -151,6 +154,9 @@ struct Session {
     anchor: Option<u64>,
     /// The connected process, from the kernel's socket credentials.
     peer: Option<i32>,
+    /// On the main broker: the environment, and its run, this connection
+    /// relays shared provider calls for (ENV-017). It may do nothing else.
+    relay: Option<(uuid::Uuid, u64)>,
 }
 
 struct Outbound {
@@ -196,6 +202,8 @@ enum Outcome {
     Environment(Box<environments::Unlock>),
     /// A vouched step-up token from the unlocked environment's broker.
     Vouch(uuid::Uuid),
+    /// On an environment's broker: ask the main broker (ENV-017).
+    Forward(Box<environments::Forward>),
 }
 
 type Handled = Result<Outcome, BrokerError>;
@@ -309,6 +317,13 @@ fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
 
 fn environments_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::ENVIRONMENTS_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
+fn shared_providers_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::SHARED_PROVIDERS_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
     }
     Ok(())
@@ -610,7 +625,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                     Outcome::Send(_)
                     | Outcome::Socket(_)
                     | Outcome::Environment(_)
-                    | Outcome::Vouch(_) => Reply::Error(BrokerError::Forbidden),
+                    | Outcome::Vouch(_)
+                    | Outcome::Forward(_) => Reply::Error(BrokerError::Forbidden),
                 }));
                 let bytes = channel
                     .seal(&reply)
@@ -648,7 +664,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
             | Request::AgentNamed { .. }
-            | Request::StoreKey,
+            | Request::StoreKey
+            | Request::EnvironmentRelay { .. }
+            | Request::SharedProviders,
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
         (Role::Gateway, _)
@@ -674,11 +692,26 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
             | Request::AgentNamed { .. }
-            | Request::StoreKey,
+            | Request::StoreKey
+            | Request::EnvironmentRelay { .. }
+            | Request::SharedProviders,
         ) => {
             return Err(BrokerError::Forbidden);
         }
         _ => {}
+    }
+    // A relay connection lists shared providers and makes their calls,
+    // nothing else (ENV-017).
+    if session.relay.is_some()
+        && !matches!(
+            request,
+            Request::Status
+                | Request::Provider(_)
+                | Request::ProviderStream(_)
+                | Request::SharedProviders
+        )
+    {
+        return Err(BrokerError::Forbidden);
     }
     if shared.sealed {
         match request {
@@ -701,7 +734,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::LockEnvironment { .. }
             | Request::LockEnvironments
             | Request::EnvironmentInput { .. }
-            | Request::VouchEnvironment { .. } => {
+            | Request::VouchEnvironment { .. }
+            | Request::EnvironmentRelay { .. } => {
                 return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
             }
             // A locked environment cannot be unlocked here: it ends.
@@ -809,6 +843,25 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             environments_version(session)?;
             shared.environments.lock_all();
             ok()
+        }
+        Request::EnvironmentRelay { environment, token } => {
+            shared_providers_version(session)?;
+            let serial = shared
+                .environments
+                .relay(environment, token.expose())
+                .ok_or(BrokerError::Forbidden)?;
+            session.relay = Some((environment, serial));
+            ok()
+        }
+        Request::SharedProviders => {
+            shared_providers_version(session)?;
+            if shared.sealed {
+                drop(paired(shared, session)?);
+                return Ok(Outcome::Forward(Box::new(environments::Forward::List)));
+            }
+            drop(relayed(shared, session)?);
+            environments::main_providers(&shared.root)
+                .map(|providers| Outcome::Reply(Reply::SharedProviders(providers)))
         }
         Request::VouchEnvironment { id } => {
             inactivity_version(session)?;
@@ -1624,6 +1677,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             ok()
         }
+        Request::Provider(call) if call.shared => forward(shared, session, call, false),
+        Request::ProviderStream(call) if call.shared => forward(shared, session, call, true),
         Request::Provider(call) => provider(shared, session, call, false),
         Request::ProviderStream(call) => provider(shared, session, call, true),
         Request::McpStream(call) => mcp(shared, session, call),
@@ -1658,6 +1713,41 @@ fn paired<'a>(
         return Err(BrokerError::GatewayNotPaired);
     }
     Ok((vault, epoch))
+}
+
+/// On the main broker, for a relay connection (ENV-017): the unlocked
+/// vault and its epoch, while the environment it relays for is still the
+/// same unlocked run.
+fn relayed<'a>(
+    shared: &'a Shared,
+    session: &Session,
+) -> Result<(MutexGuard<'a, Vault>, u64), BrokerError> {
+    let Some((environment, serial)) = session.relay else {
+        return Err(BrokerError::Forbidden);
+    };
+    let vault = shared.vault();
+    if vault.is_locked() {
+        return Err(BrokerError::Locked);
+    }
+    if !shared.environments.relaying(environment, serial) {
+        return Err(BrokerError::Environment(EnvironmentFailure::Locked));
+    }
+    let epoch = shared.epoch(vault.generation());
+    Ok((vault, epoch))
+}
+
+/// On an environment's broker: a shared provider's call from its paired
+/// gateway, sent on to the main broker (ENV-017).
+fn forward(shared: &Shared, session: &Session, call: ProviderCall, stream: bool) -> Handled {
+    shared_providers_version(session)?;
+    if !shared.sealed {
+        return Err(BrokerError::Forbidden);
+    }
+    drop(paired(shared, session)?);
+    Ok(Outcome::Forward(Box::new(environments::Forward::Call {
+        call,
+        stream,
+    })))
 }
 
 /// An HTTPS (or loopback HTTP) URL without credentials or a fragment.
@@ -1710,7 +1800,18 @@ fn socket(shared: &Shared, session: &Session, call: SocketCall) -> Handled {
 
 /// Validate a provider call and attach its credential for the exact origin.
 fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool) -> Handled {
-    let (mut vault, epoch) = paired(shared, session)?;
+    let (mut vault, epoch) = if session.relay.is_some() {
+        relayed(shared, session)?
+    } else {
+        paired(shared, session)?
+    };
+    // A relayed call is the user's own use: an environment's agents are not
+    // the main vault's to know (ENV-017).
+    let on_behalf = if session.relay.is_some() {
+        None
+    } else {
+        call.on_behalf.as_ref()
+    };
     let url = request_url(&call.url)?;
     if call
         .body
@@ -1723,13 +1824,10 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         return Err(BrokerError::Invalid(InvalidRequest::WebhookPath));
     }
     let origin = url.origin().ascii_serialization();
-    agent_use(
-        &mut vault,
-        session,
-        &call.credential,
-        &origin,
-        call.on_behalf.as_ref(),
-    )?;
+    if session.relay.is_some() {
+        environments::shared_call(&shared.root, &call.credential, &origin)?;
+    }
+    agent_use(&mut vault, session, &call.credential, &origin, on_behalf)?;
     // The epoch was read with the pairing check, so a later lock,
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
@@ -2426,6 +2524,12 @@ async fn session(
             Ok(Outcome::Vouch(id)) => environments::vouch(shared, id)
                 .await
                 .unwrap_or_else(Reply::Error),
+            Ok(Outcome::Forward(job)) => {
+                if environments::forward(shared, *job, request.id, &mut writer, &mut inbox).await? {
+                    continue;
+                }
+                return Ok(());
+            }
             Ok(Outcome::Socket(out)) => {
                 // The session is the rest of this connection.
                 socket::tunnel(shared, *out, request.id, &mut writer, &mut inbox).await?;
@@ -2523,6 +2627,7 @@ fn bind_with(
         revocations: std::sync::atomic::AtomicU64::new(0),
         withdrawn: Mutex::default(),
         vouch: Mutex::default(),
+        relay: std::sync::OnceLock::new(),
     });
     Ok((lock, listener, shared))
 }

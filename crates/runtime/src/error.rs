@@ -307,7 +307,7 @@ impl Classified for a206_broker::BrokerError {
                     E::NameTaken | E::TooMany => ErrorKind::Conflict,
                     E::NotFound => ErrorKind::NotFound,
                     E::Sealed => ErrorKind::PermissionDenied,
-                    E::Start | E::Open | E::Locked => ErrorKind::Unavailable,
+                    E::Start | E::Open | E::Locked | E::Relay => ErrorKind::Unavailable,
                     E::Remove => ErrorKind::Storage,
                 }
             }

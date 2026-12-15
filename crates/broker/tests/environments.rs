@@ -2,7 +2,7 @@
 //! Sealed environments through the real main broker, with each
 //! environment's broker started in process on its private pipe.
 use a206_broker::*;
-use a206_vault::EnvironmentDraft;
+use a206_vault::{AccessPolicy, CredentialKind, CredentialMeta, EnvironmentDraft};
 use std::{path::Path, time::Duration};
 
 fn random() -> String {
@@ -567,4 +567,180 @@ async fn locking_while_an_environment_starts_voids_the_unlock() {
         .await
         .unwrap();
     assert!(list(&mut other).await.iter().all(|e| !e.unlocked));
+}
+
+/// A provider call to `url` with `credential`, marked shared or not.
+fn shared_call(credential: &str, url: String, shared: bool) -> ProviderCall {
+    ProviderCall {
+        credential: credential.into(),
+        method: HttpMethod::Get,
+        url,
+        auth: AuthScheme::Bearer,
+        anthropic_version: None,
+        body: None,
+        // The environment's agents are not the main vault's to know.
+        on_behalf: Some(UseFor {
+            agent: "inside".into(),
+            conversation: uuid::Uuid::new_v4(),
+            ticket: None,
+        }),
+        shared,
+    }
+}
+
+/// ENV-017: an environment's gateway lists the main profile's providers and
+/// calls them through its own broker. The main broker attaches the key,
+/// which the environment never holds, and only for a shared provider's own
+/// credential and origin, while the environment stays unlocked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_environment_uses_the_main_providers_without_their_keys() {
+    use axum::{Router, http::HeaderMap, routing::get};
+    let app = Router::new().route(
+        "/v1/echo",
+        get(|headers: HeaderMap| async move {
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (_dir, root) = start().await;
+    let (mut user, _) = unlocked(&root).await;
+    let key = random();
+    for (name, value) in [("shared-key", key.clone()), ("private-key", random())] {
+        user.call(Request::PutCredential {
+            name: name.into(),
+            meta: CredentialMeta {
+                label: name.into(),
+                kind: CredentialKind::ApiKey,
+                policy: AccessPolicy::Always,
+                description: None,
+                disabled: false,
+                destinations: vec![origin.clone()],
+            },
+            value: WireValue::Single(WireSecret::new(value)),
+            replace: false,
+        })
+        .await
+        .unwrap();
+    }
+    let provider = a206_core::ProviderConfig {
+        id: uuid::Uuid::new_v4(),
+        label: "Main AI".into(),
+        base_url: format!("{origin}/v1"),
+        credential: Some("shared-key".into()),
+        api: Default::default(),
+    };
+    #[derive(serde::Serialize)]
+    struct Main<'a> {
+        providers: &'a [a206_core::ProviderConfig],
+    }
+    std::fs::write(
+        root.join("settings.toml"),
+        toml::to_string(&Main {
+            providers: std::slice::from_ref(&provider),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+
+    let environment = create(&mut user, "Alpha").await;
+    let token = unlock_environment(&mut user, environment.id).await;
+    let inside = environment_root(&root, environment.id);
+    let mut gateway = Client::connect(&inside, Role::Gateway).await.unwrap();
+    gateway.call(Request::GatewayAuth { token }).await.unwrap();
+
+    match gateway.call(Request::SharedProviders).await.unwrap() {
+        Reply::SharedProviders(providers) => assert_eq!(providers, [provider.clone()]),
+        other => panic!("unexpected {other:?}"),
+    }
+    let echo = format!("{origin}/v1/echo");
+    match gateway
+        .call(Request::Provider(shared_call("shared-key", echo.clone(), true)))
+        .await
+        .unwrap()
+    {
+        Reply::Provider { status, body } => {
+            assert_eq!(status, 200);
+            assert_eq!(body, format!("Bearer {key}").into_bytes());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Streamed the same way.
+    let mut body = gateway
+        .provider_stream(shared_call("shared-key", echo.clone(), true))
+        .await
+        .unwrap();
+    assert_eq!(body.status(), 200);
+    let mut streamed = vec![];
+    while let Some(part) = body.next().await.unwrap() {
+        streamed.extend(part);
+    }
+    drop(body);
+    assert_eq!(streamed, format!("Bearer {key}").into_bytes());
+    // The environment's own vault holds no such credential.
+    let own = ProviderCall {
+        on_behalf: None,
+        ..shared_call("shared-key", echo.clone(), false)
+    };
+    assert_eq!(
+        denied(gateway.call(Request::Provider(own)).await),
+        BrokerError::NotFound
+    );
+    // Only a shared provider's credential, and only for its own origin.
+    assert_eq!(
+        denied(
+            gateway
+                .call(Request::Provider(shared_call("private-key", echo.clone(), true)))
+                .await
+        ),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(
+            gateway
+                .call(Request::Provider(shared_call(
+                    "shared-key",
+                    "http://127.0.0.1:9/v1/echo".into(),
+                    true
+                )))
+                .await
+        ),
+        BrokerError::Forbidden
+    );
+
+    // On the main broker, a relay needs the token sent over the pipe, and an
+    // unrelayed gateway connection may not list or call shared providers.
+    let mut outside = Client::connect(&root, Role::Gateway).await.unwrap();
+    assert_eq!(
+        denied(
+            outside
+                .call(Request::EnvironmentRelay {
+                    environment: environment.id,
+                    token: WireSecret::new(random()),
+                })
+                .await
+        ),
+        BrokerError::Forbidden
+    );
+    assert_eq!(
+        denied(outside.call(Request::SharedProviders).await),
+        BrokerError::Forbidden
+    );
+    // The user's connection may not either.
+    assert_eq!(
+        denied(user.call(Request::SharedProviders).await),
+        BrokerError::Forbidden
+    );
+
+    // Locked, the environment's broker ends and nothing reaches the keys.
+    user.call(Request::LockEnvironment { id: environment.id })
+        .await
+        .unwrap();
+    ended(&inside).await;
 }

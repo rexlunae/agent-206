@@ -516,6 +516,7 @@ fn provider_call(
             .then(|| ANTHROPIC_VERSION.to_owned()),
         body: body.map(bounded_json).transpose()?,
         on_behalf: None,
+        shared: false,
     })
 }
 /// Open a gateway-role broker connection and prove this unlock's pairing.
