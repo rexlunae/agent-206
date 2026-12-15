@@ -117,8 +117,10 @@ pub struct AgentDraft {
     pub model: Option<AgentModel>,
     /// The reasoning effort its conversations start with on that model,
     /// when the model's API offers it (RUN-094); unset leaves the
-    /// provider's own default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// provider's own default. Always sent and required even when unset,
+    /// like `everywhere`: a client that does not know it cannot save an
+    /// agent and so erase it.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub effort: Option<String>,
     /// Models its helpers may use.
     pub helper_models: Vec<AgentModel>,
@@ -474,5 +476,38 @@ mod tests {
         }
         .prompt();
         assert!(!plain.contains("## Personality") && !plain.contains("## Instructions"));
+    }
+
+    #[test]
+    fn a_draft_without_effort_is_refused_so_an_older_client_cannot_erase_it() {
+        let draft = AgentDraft {
+            id: "r".into(),
+            name: "R".into(),
+            role: "r".into(),
+            personality: None,
+            function: Function::Research,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: BTreeSet::new(),
+            tool_permissions: BTreeMap::new(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            effort: None,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let mut sent = serde_json::to_value(&draft).unwrap();
+        assert_eq!(sent["effort"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_value::<AgentDraft>(sent.clone()).unwrap(),
+            draft
+        );
+        sent.as_object_mut().unwrap().remove("effort");
+        assert!(serde_json::from_value::<AgentDraft>(sent).is_err());
     }
 }

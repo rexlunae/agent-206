@@ -4746,7 +4746,6 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
         "connect a provider and select a model first",
     ))?;
     validate_model(snapshot, key)?;
-    validate_effort(snapshot, Some(key), thread.effort.as_deref())?;
     let info = snapshot
         .catalogs
         .iter()

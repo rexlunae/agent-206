@@ -1391,6 +1391,14 @@ pub async fn complete(
     } = ask;
     let model = thread.model.as_ref().ok_or(ProviderError::NoModel)?;
     check(model == &info.key, ProviderError::ModelMismatch)?;
+    // An effort the model's current listing no longer offers (a Joshua
+    // model that was unloaded lists none) is left out, so the provider's own
+    // default applies instead of the run being refused (RUN-092).
+    let effort = thread.effort.as_deref().filter(|effort| {
+        info.reasoning_efforts
+            .iter()
+            .any(|offered| offered == effort)
+    });
     let build = |images: &ImageData| -> Result<(Url, Value)> {
         Ok(match config.api {
             ProviderApi::OpenAi => {
@@ -1401,7 +1409,7 @@ pub async fn complete(
                 // Usage arrives in a final chunk only when asked for.
                 let mut body = json!({"model": model.model, "messages": messages, "stream": true,
                 "stream_options": {"include_usage": true}});
-                openai_effort(&mut body, info, thread.effort.as_deref());
+                openai_effort(&mut body, info, effort);
                 if !tools.is_empty() {
                     body["tools"] = tools
                     .iter()
@@ -1419,7 +1427,7 @@ pub async fn complete(
                 }
                 let mut body = json!({"model": model.model, "system": prompt, "max_tokens": budget, "stream": true,
                 "messages": messages });
-                if let Some(effort) = &thread.effort {
+                if let Some(effort) = effort {
                     body["output_config"] = json!({"effort": effort});
                 }
                 if !tools.is_empty() {
@@ -1459,9 +1467,7 @@ pub async fn complete(
                 // models the API reports as thinking accept the request.
                 if info.reasoning == Some(true) {
                     body["generationConfig"] = json!({"thinkingConfig":
-                        gemini_thinking(&model.model, thread.effort.as_deref())?});
-                } else {
-                    check(thread.effort.is_none(), ProviderError::GeminiEffort)?;
+                        gemini_thinking(&model.model, effort)?});
                 }
                 if !tools.is_empty() {
                     let declarations: Vec<_> = tools
