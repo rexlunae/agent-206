@@ -493,6 +493,7 @@ mod tests {
             base_url: text(),
             credential: None,
             api: ProviderApi::default(),
+            shared: false,
         });
         snapshot.catalogs.push(Catalog {
             provider,

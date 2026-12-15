@@ -29,6 +29,7 @@ fn snapshot() -> (Snapshot, Uuid) {
         base_url: "http://127.0.0.1:11434".to_string(),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     let project = Project {
         id: Uuid::new_v4(),

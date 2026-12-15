@@ -130,6 +130,7 @@ impl JoshuaClient {
             base_url: format!("{}/v1", self.base_url),
             credential: Some(auth.credential.clone()),
             api: ProviderApi::OpenAi,
+            shared: false,
         };
         let broker = crate::provider::Broker {
             root: &auth.root,

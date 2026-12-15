@@ -1431,6 +1431,7 @@ impl Api {
                 body,
                 on_behalf: None,
                 msgpack: a206_broker::MsgPack::Off,
+                shared: false,
             }))
             .await
             .map_err(MessengerError::Broker)?;

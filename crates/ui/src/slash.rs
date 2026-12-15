@@ -232,13 +232,24 @@ fn models(snapshot: &Snapshot) -> impl Iterator<Item = &ModelInfo> {
     snapshot.models()
 }
 
-fn connection<'a>(snapshot: &'a Snapshot, model: &ModelInfo) -> &'a str {
+fn connection(snapshot: &Snapshot, model: &ModelInfo) -> String {
     snapshot
         .settings
         .providers
         .iter()
         .find(|p| p.id == model.key.provider)
-        .map_or("Unavailable connection", |p| p.label.as_str())
+        .map_or_else(|| "Unavailable connection".to_owned(), |p| p.label.clone())
+}
+
+/// `argument`, followed outside it by the mark where the model's connection
+/// is the main profile's (ENV-018).
+fn marked(snapshot: &Snapshot, model: &ModelInfo, argument: String) -> String {
+    match snapshot.provider(model.key.provider) {
+        Some(provider) if provider.shared => {
+            format!("{argument} ({})", crate::shared_providers::LABEL)
+        }
+        _ => argument,
+    }
 }
 
 /// The key the model selector stores: unique even when connections share a
@@ -277,17 +288,19 @@ fn find_model<'a>(snapshot: &'a Snapshot, query: &str) -> Result<&'a ModelInfo, 
         [one] => Ok(one),
         [] => Err(refused("No connected model matches that name")),
         many => {
-            let friendly = |m: &ModelInfo| format!("{}/{}", connection(snapshot, m), m.name);
+            let spelled = |m: &ModelInfo| format!("{}/{}", connection(snapshot, m), m.name);
             let shown: Vec<_> = many
                 .iter()
                 .map(|m| {
-                    let name = friendly(m);
-                    let shared = many
+                    // The argument that selects it, chosen undecorated.
+                    let name = spelled(m);
+                    let alike = many
                         .iter()
-                        .filter(|other| friendly(other).eq_ignore_ascii_case(&name))
+                        .filter(|other| spelled(other).eq_ignore_ascii_case(&name))
                         .count()
                         > 1;
-                    if shared { key_name(m) } else { name }
+                    let argument = if alike { key_name(m) } else { name };
+                    marked(snapshot, m, argument)
                 })
                 .collect();
             Err(refused(&format!(
@@ -761,6 +774,8 @@ mod tests {
                 base_url: text(),
                 credential: None,
                 api: ProviderApi::default(),
+                // The second is the main profile's (ENV-018).
+                shared: *label == labels[1],
             });
         }
         let thread = Thread::new(text(), Mode::Chat);
@@ -769,7 +784,7 @@ mod tests {
         assert!(
             shared
                 .message
-                .contains(&format!("{}/{}", labels[1], first.name))
+                .contains(&format!("{}/{} (Not secured)", labels[1], first.name))
         );
         assert_eq!(
             configured(chosen(format!("{}/{}", labels[1], first.name))).1,
@@ -779,6 +794,42 @@ mod tests {
             configured(chosen(format!("{}/{}", labels[0], first.key.model))).1,
             Some(first.key.clone())
         );
+    }
+
+    /// A local and a shared connection with one name are told apart by key,
+    /// and every suggested argument selects its own model.
+    #[test]
+    fn alike_local_and_shared_connections_suggest_keys() {
+        let first = model(vec![]);
+        let mut second = model(vec![]);
+        second.name = first.name.clone();
+        second.key.model = first.key.model.clone();
+        let mut snapshot = listing(vec![first.clone(), second.clone()]);
+        let label = text();
+        for (model, shared) in [(&first, false), (&second, true)] {
+            snapshot.settings.providers.push(ProviderConfig {
+                id: model.key.provider,
+                label: label.clone(),
+                base_url: text(),
+                credential: None,
+                api: ProviderApi::default(),
+                shared,
+            });
+        }
+        let thread = Thread::new(text(), Mode::Chat);
+        let chosen = |query: String| resolve(Slash::Model(query), &thread, &snapshot, true);
+        let refusal = chosen(first.name.clone()).expect_err("two connections list it");
+        assert!(
+            refusal
+                .message
+                .contains(&format!("{} (Not secured)", key_name(&second)))
+        );
+        for model in [&first, &second] {
+            assert_eq!(
+                configured(chosen(key_name(model))).1,
+                Some(model.key.clone())
+            );
+        }
     }
 
     #[test]
@@ -852,6 +903,7 @@ mod tests {
                 base_url: text(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
         }
         let thread = Thread::new(text(), Mode::Chat);

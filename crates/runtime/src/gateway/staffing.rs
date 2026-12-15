@@ -1268,6 +1268,7 @@ mod tests {
             base_url: String::new(),
             credential: None,
             api: Default::default(),
+            shared: false,
         }
     }
     fn catalog(provider: Id, model: &str, expires_at: u64) -> Catalog {

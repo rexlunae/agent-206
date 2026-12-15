@@ -127,6 +127,7 @@ impl ProviderPreset {
             api: self.api,
             base_url,
             credential: None,
+            shared: false,
         }
     }
     pub fn builtins() -> Vec<Self> {

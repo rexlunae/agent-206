@@ -1180,6 +1180,7 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1:11434".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         snapshot
     }
@@ -1412,6 +1413,7 @@ pub(crate) mod tests {
             base_url: "http://127.0.0.1:11434".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         let pinned = a206_core::Thread::new("Pinned plan".into(), a206_core::Mode::Chat);
         let other = a206_core::Thread::new("Other chat".into(), a206_core::Mode::Chat);

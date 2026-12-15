@@ -14,6 +14,7 @@ fn provider(id: Id, label: &str) -> ProviderConfig {
         base_url: String::new(),
         credential: None,
         api: Default::default(),
+        shared: false,
     }
 }
 fn draft(id: &str, name: &str) -> AgentProfileDraft {

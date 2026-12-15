@@ -798,6 +798,7 @@ mod tests {
             base_url: format!("https://{}.example", random()),
             credential,
             api: ProviderApi::OpenAi,
+            shared: false,
         }
     }
 

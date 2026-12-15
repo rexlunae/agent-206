@@ -98,6 +98,7 @@ fn target_settings(settings: &Settings) -> Settings {
                 base_url: provider.base_url.clone(),
                 label: String::new(),
                 credential: None,
+                shared: false,
             })
             .collect(),
         messengers: settings
@@ -470,6 +471,7 @@ mod tests {
             base_url: "https://example.test".into(),
             credential: Some(private.clone()),
             api: Default::default(),
+            shared: false,
         });
         settings.prompts[0].prompt = private.clone();
         let mut messenger =

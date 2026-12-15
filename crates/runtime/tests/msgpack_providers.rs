@@ -177,6 +177,7 @@ async fn start_keyed(speaks: bool, key: Option<String>) -> (Server, ProviderConf
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: ProviderApi::OpenAi,
+        shared: false,
     };
     (server, config)
 }

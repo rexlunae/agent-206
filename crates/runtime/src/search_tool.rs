@@ -568,6 +568,7 @@ async fn search(
             body: body.map(|b| b.to_string().into_bytes()),
             on_behalf,
             msgpack: a206_broker::MsgPack::Off,
+            shared: false,
         }))
         .await
         .map_err(SearchToolError::Broker)?;

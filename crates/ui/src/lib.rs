@@ -58,6 +58,7 @@ mod search_services;
 mod settings;
 mod settings_hub;
 mod setup;
+mod shared_providers;
 mod shell;
 #[cfg(target_arch = "wasm32")]
 mod sign_in;

@@ -350,6 +350,7 @@ impl Preview {
                 base_url: import.base_url.clone(),
                 credential: import.credential.clone(),
                 api: import.api,
+                shared: false,
             };
             added.push(config.id);
             settings.providers.push(config);

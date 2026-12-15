@@ -211,6 +211,7 @@ mod tests {
             base_url: "https://localhost/v1".into(),
             api: Default::default(),
             credential: None,
+            shared: false,
         };
         let mut settings = Settings::default();
         settings.providers.push(account.clone());

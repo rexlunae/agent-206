@@ -135,6 +135,7 @@ async fn vault_setup_key_is_persisted_and_used_only_for_its_enabled_destination(
         base_url: format!("{origin}/v1"),
         credential: Some(name.clone()),
         api: ProviderApi::OpenAi,
+        shared: false,
     });
     assert!(!format!("{settings:?}").contains(&key));
     assert_eq!(
@@ -234,6 +235,7 @@ async fn shutdown_cancels_active_inference_and_rejects_new_work() {
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     assert_eq!(
         run(&gateway, Command::SaveSettings(Box::new(settings))).await,
@@ -345,6 +347,7 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     assert_eq!(
         run(&gateway, Command::SaveSettings(Box::new(settings))).await,
@@ -959,6 +962,7 @@ async fn images_are_staged_checked_against_the_models_api_and_kept_only_when_sen
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     assert_eq!(
         run(&gateway, Command::SaveSettings(Box::new(settings))).await,

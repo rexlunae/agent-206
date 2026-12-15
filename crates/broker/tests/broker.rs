@@ -188,6 +188,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         body: None,
         on_behalf: None,
         msgpack: MsgPack::Off,
+        shared: false,
     };
     assert_eq!(
         denied(a.call(Request::Provider(call())).await),
@@ -503,6 +504,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             body: None,
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
@@ -590,6 +592,7 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             body,
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
@@ -738,6 +741,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             body: None,
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     let paired = |r: Result<Reply, ClientError>| {
@@ -891,6 +895,7 @@ async fn spends(gateway: &mut Client) -> bool {
         body: None,
         on_behalf: None,
         msgpack: MsgPack::Off,
+        shared: false,
     });
     match denied(gateway.call(call).await) {
         BrokerError::GatewayNotPaired => false,
@@ -1071,6 +1076,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         body: None,
         on_behalf: None,
         msgpack: MsgPack::Off,
+        shared: false,
     }
 }
 
@@ -1452,6 +1458,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             body: None,
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     assert!(matches!(
@@ -1538,6 +1545,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             body: Some(body.clone()),
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     assert!(matches!(
@@ -1622,6 +1630,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             body: Some(body.clone()),
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         }))
         .await
         .unwrap();
@@ -1694,6 +1703,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             body: None,
             on_behalf: None,
             msgpack: MsgPack::Off,
+            shared: false,
         }))
         .await
         .unwrap();
@@ -4960,6 +4970,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
                 ticket: Some(uuid::Uuid::new_v4()),
             }),
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {
@@ -5335,6 +5346,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
                 ticket: Some(ticket),
             }),
             msgpack: MsgPack::Off,
+            shared: false,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {
@@ -6270,6 +6282,7 @@ async fn provider_calls_relay_messagepack_negotiation() {
         anthropic_version: None,
         body: Some(vec![0x80]),
         on_behalf: None,
+        shared: false,
         msgpack,
     };
     let take = || std::mem::take(&mut *seen.lock().unwrap());
