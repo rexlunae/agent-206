@@ -37,6 +37,8 @@ pub const MAX_LISTED_NAME: usize = 128;
 pub const MAX_ACTIVE: u8 = 16;
 /// Longest avatar, in bytes.
 pub const MAX_AVATAR: usize = 16;
+/// Longest reasoning effort name, in bytes, as a provider's listing names it.
+pub const MAX_EFFORT: usize = 64;
 /// Largest agent file read or written, in bytes: room for every field at
 /// its limit (AGT-002) with TOML's quoting.
 pub const MAX_FILE: u64 = 128 * 1024;
@@ -113,6 +115,13 @@ pub struct AgentDraft {
     pub instructions: String,
     /// The model it uses; unset until the user chooses one (AGT-004).
     pub model: Option<AgentModel>,
+    /// The reasoning effort its conversations start with on that model,
+    /// when the model's API offers it (RUN-094); unset leaves the
+    /// provider's own default. Always sent and required even when unset,
+    /// like `everywhere`: a client that does not know it cannot save an
+    /// agent and so erase it.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub effort: Option<String>,
     /// Models its helpers may use.
     pub helper_models: Vec<AgentModel>,
     /// The most it may hold anywhere; absent means its function's ceiling.
@@ -345,6 +354,7 @@ mod tests {
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,
@@ -466,5 +476,38 @@ mod tests {
         }
         .prompt();
         assert!(!plain.contains("## Personality") && !plain.contains("## Instructions"));
+    }
+
+    #[test]
+    fn a_draft_without_effort_is_refused_so_an_older_client_cannot_erase_it() {
+        let draft = AgentDraft {
+            id: "r".into(),
+            name: "R".into(),
+            role: "r".into(),
+            personality: None,
+            function: Function::Research,
+            instructions: String::new(),
+            model: None,
+            helper_models: vec![],
+            capabilities: None,
+            everywhere: BTreeSet::new(),
+            tool_permissions: BTreeMap::new(),
+            routes: vec![],
+            reviewers: vec![],
+            skills: vec![],
+            max_active: 1,
+            effort: None,
+            accepts_from: vec![],
+            avatar: None,
+            disabled: false,
+        };
+        let mut sent = serde_json::to_value(&draft).unwrap();
+        assert_eq!(sent["effort"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_value::<AgentDraft>(sent.clone()).unwrap(),
+            draft
+        );
+        sent.as_object_mut().unwrap().remove("effort");
+        assert!(serde_json::from_value::<AgentDraft>(sent).is_err());
     }
 }

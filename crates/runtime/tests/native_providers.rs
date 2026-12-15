@@ -291,6 +291,33 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
             }
             _ => unreachable!(),
         }
+        // Once the listing no longer offers the conversation's effort (a
+        // model unloaded since), the request leaves it out (RUN-092).
+        let mut unlisted = model.clone();
+        unlisted.reasoning_efforts.clear();
+        provider::complete(
+            &config,
+            broker,
+            provider::Ask {
+                thread: &thread,
+                prompt: &prompt,
+                info: &unlisted,
+                tools: &[],
+                images: &provider::ImageData::default(),
+            },
+            &progress,
+            &RetryPolicy::NONE,
+        )
+        .await
+        .unwrap();
+        let request = api.requests.lock().unwrap()[1].clone();
+        assert!(request.get("output_config").is_none());
+        assert_eq!(
+            request.pointer("/generationConfig/thinkingConfig"),
+            (protocol == ProviderApi::Gemini)
+                .then(|| json!({"includeThoughts": true}))
+                .as_ref()
+        );
         task.abort();
     }
 }

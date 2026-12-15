@@ -1340,6 +1340,17 @@ fn gemini_thinking(model: &str, effort: Option<&str>) -> Result<Value> {
     }
     Ok(config)
 }
+/// `effort` if the model's current listing still offers it. One it no
+/// longer offers (a Joshua model that was unloaded lists none) is left out,
+/// so the provider's or runtime's own default applies instead of the run
+/// being refused (RUN-092).
+pub(crate) fn offered_effort<'a>(effort: Option<&'a str>, info: &ModelInfo) -> Option<&'a str> {
+    effort.filter(|effort| {
+        info.reasoning_efforts
+            .iter()
+            .any(|offered| offered == effort)
+    })
+}
 fn valid_effort(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && !value.chars().any(char::is_control)
 }
@@ -1391,6 +1402,7 @@ pub async fn complete(
     } = ask;
     let model = thread.model.as_ref().ok_or(ProviderError::NoModel)?;
     check(model == &info.key, ProviderError::ModelMismatch)?;
+    let effort = offered_effort(thread.effort.as_deref(), info);
     let build = |images: &ImageData| -> Result<(Url, Value)> {
         Ok(match config.api {
             ProviderApi::OpenAi => {
@@ -1401,7 +1413,7 @@ pub async fn complete(
                 // Usage arrives in a final chunk only when asked for.
                 let mut body = json!({"model": model.model, "messages": messages, "stream": true,
                 "stream_options": {"include_usage": true}});
-                openai_effort(&mut body, info, thread.effort.as_deref());
+                openai_effort(&mut body, info, effort);
                 if !tools.is_empty() {
                     body["tools"] = tools
                     .iter()
@@ -1419,7 +1431,7 @@ pub async fn complete(
                 }
                 let mut body = json!({"model": model.model, "system": prompt, "max_tokens": budget, "stream": true,
                 "messages": messages });
-                if let Some(effort) = &thread.effort {
+                if let Some(effort) = effort {
                     body["output_config"] = json!({"effort": effort});
                 }
                 if !tools.is_empty() {
@@ -1459,9 +1471,7 @@ pub async fn complete(
                 // models the API reports as thinking accept the request.
                 if info.reasoning == Some(true) {
                     body["generationConfig"] = json!({"thinkingConfig":
-                        gemini_thinking(&model.model, thread.effort.as_deref())?});
-                } else {
-                    check(thread.effort.is_none(), ProviderError::GeminiEffort)?;
+                        gemini_thinking(&model.model, effort)?});
                 }
                 if !tools.is_empty() {
                     let declarations: Vec<_> = tools
@@ -2474,6 +2484,30 @@ mod tests {
                 .reasoning_efforts
                 .is_empty()
         );
+    }
+    #[test]
+    fn only_an_effort_the_listing_still_offers_is_sent() {
+        let mut info = ModelInfo {
+            key: ModelKey {
+                provider: Id::new_v4(),
+                model: Id::new_v4().to_string(),
+            },
+            name: String::new(),
+            context_limit: None,
+            output_limit: None,
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            reasoning: Some(true),
+            reasoning_efforts: vec!["none".into(), "high".into()],
+            reasoning_object: false,
+            image_input: None,
+        };
+        assert_eq!(offered_effort(Some("high"), &info), Some("high"));
+        assert_eq!(offered_effort(Some("low"), &info), None);
+        assert_eq!(offered_effort(None, &info), None);
+        // An unloaded Joshua model lists none: the default applies.
+        info.reasoning_efforts.clear();
+        assert_eq!(offered_effort(Some("high"), &info), None);
     }
     #[test]
     fn gemini_effort_becomes_a_budget_or_a_level() {

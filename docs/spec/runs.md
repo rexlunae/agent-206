@@ -239,13 +239,18 @@ today's subagents, kept separate from tickets (decision D-05).
   Gemini 2 models (1024, 8192 or 24576 tokens for `low`, `medium`, `high`) and
   `thinkingLevel` otherwise, always asking for thought summaries, and its
   thought tokens MUST count as output for budgets and usage. A coding
-  backend MUST pass the effort to its runtime.
+  backend MUST pass the effort to its runtime. A conversation's effort that
+  its model's current listing no longer offers (a Joshua model that was
+  unloaded lists none) MUST be left out of the request or runtime call, not
+  refused, so the provider's or runtime's own default applies.
 - **RUN-093** Where a listing offers `none`, clients MUST show it as turning
   reasoning off, and `/effort off` MUST choose it unless the listing has its
   own `off`.
-- **RUN-094** An agent and an agent profile SHOULD be able to name a default
-  effort for the model they name, used when a conversation starts on that
-  model and only if the model offers it.
+- **RUN-094** An agent MUST be able to name a default effort for its model
+  (AGT-002 `effort`). A conversation that starts on that model, or moves to
+  it when the agent's model changes, MUST start at that effort when the
+  model's listing offers it and at the provider's default otherwise; a
+  conversation that keeps its model keeps the effort it chose.
 - **RUN-095** Joshua's model listing MUST report, for each loaded model,
   whether it reasons and the efforts that change what it does, from its chat
   template (`none` when thinking can be turned off, then the levels the
