@@ -13,6 +13,7 @@ mod environments_cli;
 mod extension_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod folders_cli;
+#[cfg(not(target_arch = "wasm32"))]
 mod graph_cli;
 #[cfg(not(target_arch = "wasm32"))]
 mod messenger_cli;
