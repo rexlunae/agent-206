@@ -1332,13 +1332,22 @@ impl Gateway {
         if current == listed {
             return Ok(());
         }
-        // A changed or removed provider's facts came from the old source.
-        store.state.catalogs.retain(|c| {
-            !current.iter().any(|p| p.id == c.provider)
-                || listed
-                    .iter()
-                    .any(|p| p.id == c.provider && current.contains(p))
-        });
+        // A changed or removed provider's facts came from the old source,
+        // and its runs stop: they hold its old definition.
+        let gone: Vec<Id> = (current.iter())
+            .filter(|p| !listed.contains(p))
+            .map(|p| p.id)
+            .collect();
+        for id in &gone {
+            self.cancel_runs_for_provider(&store, *id)?;
+        }
+        {
+            let mut refreshed = self.refreshed.lock().map_err(poisoned("catalog refresh"))?;
+            for id in &gone {
+                refreshed.remove(id);
+            }
+        }
+        store.state.catalogs.retain(|c| !gone.contains(&c.provider));
         store.state.settings.providers.retain(|p| !p.shared);
         store.state.settings.providers.extend(listed);
         store.persist(Some(EventKind::SettingsChanged))?;
@@ -2813,8 +2822,15 @@ impl Gateway {
     ) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         // The main profile's providers come from the main broker, never
-        // from a settings edit (ENV-017): kept as they are below.
-        settings.providers.retain(|p| !p.shared);
+        // from a settings edit (ENV-017): kept as they are below, and their
+        // ids stay theirs whatever the edit marks.
+        let shared_ids: BTreeSet<Id> = (self.lock()?.state.settings.providers.iter())
+            .filter(|p| p.shared)
+            .map(|p| p.id)
+            .collect();
+        settings
+            .providers
+            .retain(|p| !p.shared && !shared_ids.contains(&p.id));
         messengers::validate(&settings.messengers)?;
         // A messenger chat starts a plain conversation (INT-070 binds it to
         // an agent later), which never runs in an agent-only mode.
@@ -2890,8 +2906,18 @@ impl Gateway {
                 .filter(|p| p.shared && !ids.contains(&p.id))
                 .cloned(),
         );
+        // A default whose provider is gone is cleared, unless it was already
+        // gone before this edit and the edit kept it: a shared provider the
+        // environment cannot list for now comes back with its default.
         if let Some(ref model) = settings.default_model
             && !settings.providers.iter().any(|p| p.id == model.provider)
+            && (store.state.settings.default_model.as_ref() != Some(model)
+                || store
+                    .state
+                    .settings
+                    .providers
+                    .iter()
+                    .any(|p| p.id == model.provider))
         {
             settings.default_model = None;
         }
@@ -5429,9 +5455,10 @@ mod tests {
         let settings = gateway.snapshot().unwrap().settings;
         assert_eq!(settings.providers, std::slice::from_ref(&shared));
         assert!(settings.default_model.is_some());
-        // Changing it, or forging another, changes nothing.
+        // Changing it, even unmarked, or forging another, changes nothing.
         let mut edited = settings.clone();
         edited.providers[0].credential = Some("other".into());
+        edited.providers[0].shared = false;
         edited.providers.push(ProviderConfig {
             id: Id::new_v4(),
             ..shared.clone()
@@ -5443,7 +5470,24 @@ mod tests {
         );
         // Outside an environment, sync lists nothing and leaves it alone.
         gateway.sync_shared_providers().await.unwrap();
-        assert_eq!(gateway.snapshot().unwrap().settings.providers, [shared]);
+        assert_eq!(
+            gateway.snapshot().unwrap().settings.providers,
+            std::slice::from_ref(&shared)
+        );
+        // While it cannot be listed, an unrelated edit keeps its default.
+        gateway.replace_shared_providers(vec![]).unwrap();
+        let mut settings = gateway.snapshot().unwrap().settings;
+        settings.prompts[0].prompt = "edited".into();
+        assert!(matches!(save(&gateway, settings).await, Reply::Ok));
+        assert_eq!(
+            gateway
+                .snapshot()
+                .unwrap()
+                .settings
+                .default_model
+                .map(|key| key.provider),
+            Some(shared.id)
+        );
     }
 
     /// ENV-017: a sealed gateway that cannot list the main profile's

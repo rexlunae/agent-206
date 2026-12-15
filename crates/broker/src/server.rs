@@ -180,6 +180,9 @@ struct Outbound {
     mcp: Option<McpOut>,
     /// Removes the credential from the reply wherever it appears.
     redact: Option<Redactor>,
+    /// A relayed send's own token, cancelled once it is done so its watch
+    /// on the environment's run ends too.
+    finished: Option<CancellationToken>,
 }
 
 /// The shortest key a relay connection may use (ENV-017): any shorter
@@ -190,18 +193,40 @@ const MIN_RELAYED_SECRET: usize = 16;
 /// What a redacted credential becomes in a reply.
 const REDACTED: &[u8] = b"[redacted]";
 
-/// Removes a secret from a body that arrives in parts: it holds back the
-/// last bytes of each part that could begin the secret until the next part
-/// shows whether they do.
+/// Whether a relay may use `secret`: long enough not to match a reply's
+/// own protocol words, and printable ASCII without the characters JSON
+/// writes another way except `/`, whose escaped form is removed too.
+fn relayable(secret: &[u8]) -> bool {
+    secret.len() >= MIN_RELAYED_SECRET
+        && secret
+            .iter()
+            .all(|byte| (0x20..0x7f).contains(byte) && !matches!(byte, b'"' | b'\\'))
+}
+
+/// Removes a secret, as written and as JSON escapes it, from a body that
+/// arrives in parts: it holds back only a tail of each part that could
+/// begin one until the next part shows whether it does.
 struct Redactor {
-    secret: Zeroizing<Vec<u8>>,
+    forms: Vec<Zeroizing<Vec<u8>>>,
     held: Zeroizing<Vec<u8>>,
 }
 
 impl Redactor {
     fn new(secret: Zeroizing<Vec<u8>>) -> Self {
+        let mut forms = vec![];
+        if secret.contains(&b'/') {
+            let mut escaped = Zeroizing::new(Vec::with_capacity(secret.len() * 2));
+            for &byte in secret.iter() {
+                if byte == b'/' {
+                    escaped.push(b'\\');
+                }
+                escaped.push(byte);
+            }
+            forms.push(escaped);
+        }
+        forms.push(secret);
         Self {
-            secret,
+            forms,
             held: Zeroizing::new(vec![]),
         }
     }
@@ -209,8 +234,22 @@ impl Redactor {
     /// `part`, with every whole secret replaced, less what is held back.
     fn feed(&mut self, part: &[u8]) -> Vec<u8> {
         self.held.extend_from_slice(part);
-        let replaced = replace(&self.held, &self.secret);
-        let keep = (self.secret.len() - 1).min(replaced.len());
+        let mut replaced = Zeroizing::new(self.held.to_vec());
+        for form in &self.forms {
+            *replaced = replace(&replaced, form);
+        }
+        // The longest tail that a form begins with.
+        let keep = self
+            .forms
+            .iter()
+            .map(|form| {
+                (1..form.len().min(replaced.len() + 1))
+                    .rev()
+                    .find(|&n| replaced.ends_with(&form[..n]))
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
         let (out, rest) = replaced.split_at(replaced.len() - keep);
         let out = out.to_vec();
         *self.held = rest.to_vec();
@@ -1809,10 +1848,14 @@ fn forward(shared: &Shared, session: &Session, call: ProviderCall, stream: bool)
     if !shared.sealed {
         return Err(BrokerError::Forbidden);
     }
-    drop(paired(shared, session)?);
+    let (vault, epoch) = paired(shared, session)?;
+    drop(vault);
+    // A lock, or the gateway's pairing replaced or voided, ends it.
+    let cancel = shared.in_flight(epoch);
     Ok(Outcome::Forward(Box::new(environments::Forward::Call {
         call,
         stream,
+        cancel,
     })))
 }
 
@@ -1898,6 +1941,25 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
     let relayed = session.relay.is_some();
+    // A relayed send also ends with the environment's run (ENV-017).
+    let cancel = match session.relay {
+        Some((environment, serial)) => {
+            let own = cancel.child_token();
+            let run = shared
+                .environments
+                .run_ended(environment, serial)
+                .ok_or(BrokerError::Environment(EnvironmentFailure::Locked))?;
+            let ended = own.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = run.cancelled() => ended.cancel(),
+                    () = ended.cancelled() => {}
+                }
+            });
+            own
+        }
+        None => cancel,
+    };
     let (value, redact) = vault
         .use_for_destination(&call.credential, &origin, |s| {
             let value = Zeroizing::new(match call.auth {
@@ -1912,13 +1974,9 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         })
         .map_err(vault_error)?;
     drop(vault);
-    // A key so short it could be a word of the reply's own protocol cannot
-    // be removed from it safely, so it is not relayed at all.
-    if redact
-        .as_ref()
-        .is_some_and(|secret| secret.len() < MIN_RELAYED_SECRET)
-    {
-        return Err(BrokerError::Environment(EnvironmentFailure::ShortKey));
+    // A key that cannot be removed from a reply safely is not relayed.
+    if redact.as_ref().is_some_and(|secret| !relayable(secret)) {
+        return Err(BrokerError::Environment(EnvironmentFailure::UnsharableKey));
     }
     let (url, header) = match call.auth {
         AuthScheme::Bearer | AuthScheme::DiscordBot => (url, Some(("authorization", value))),
@@ -1933,6 +1991,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         HttpMethod::Post => reqwest::Method::POST,
         HttpMethod::Put => reqwest::Method::PUT,
     };
+    let finished = relayed.then(|| cancel.clone());
     Ok(Outcome::Send(Box::new(Outbound {
         method,
         url,
@@ -1946,6 +2005,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         stream,
         mcp: None,
         redact: redact.map(Redactor::new),
+        finished,
     })))
 }
 
@@ -2017,6 +2077,7 @@ fn mcp(shared: &Shared, session: &Session, call: McpCall) -> Handled {
             headers,
         }),
         redact: None,
+        finished: None,
     })))
 }
 
@@ -2180,6 +2241,7 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         stream: false,
         mcp: None,
         redact: None,
+        finished: None,
     })))
 }
 
@@ -2294,7 +2356,8 @@ fn revoked(shared: &Shared) -> BrokerError {
 
 /// Send a prepared request unless its epoch ended first; a lock, pairing
 /// replacement or pairing void while it is in flight abandons it.
-async fn send(shared: &Shared, out: Outbound) -> Result<Reply, BrokerError> {
+async fn send(shared: &Shared, mut out: Outbound) -> Result<Reply, BrokerError> {
+    let _finished = out.finished.take().map(CancellationToken::drop_guard);
     let cancel = out.cancel.clone();
     if !cancel.is_cancelled() {
         tokio::select! {
@@ -2396,6 +2459,7 @@ async fn relay(
     writer: &mut OwnedWriteHalf,
     inbox: &mut Inbox,
 ) -> std::io::Result<bool> {
+    let _finished = out.finished.take().map(CancellationToken::drop_guard);
     let cancel = out.cancel.clone();
     let mut redact = out.redact.take();
     let mcp = out.mcp.is_some();
@@ -2812,6 +2876,28 @@ mod redact_tests {
         }
         let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
         assert_eq!(redactor.whole(body), want);
+        // Nothing is held back that could not begin the secret.
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(redactor.feed(b"data: {}\n\n"), b"data: {}\n\n");
+        assert_eq!(redactor.feed(b"x sk-1"), b"x ");
+        assert_eq!(redactor.finish(), b"sk-1");
+    }
+
+    /// The key is removed as JSON escapes it too, and a key JSON would
+    /// write some other way is not relayed.
+    #[test]
+    fn escaped_echoes_are_redacted_and_unsafe_keys_refused() {
+        let secret = b"abc/def/ghi/jkl/mno";
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(
+            redactor.whole(br#"{"k":"abc\/def\/ghi\/jkl\/mno","r":"abc/def/ghi/jkl/mno"}"#),
+            br#"{"k":"[redacted]","r":"[redacted]"}"#.to_vec()
+        );
+        assert!(relayable(secret));
+        assert!(!relayable(b"short"));
+        assert!(!relayable(b"0123456789abcdef\""));
+        assert!(!relayable("0123456789abcdefé".as_bytes()));
+        assert!(!relayable(b"0123456789abcdef\n"));
     }
 }
 

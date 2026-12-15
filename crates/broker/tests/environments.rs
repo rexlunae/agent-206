@@ -743,7 +743,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
                 )))
                 .await
         ),
-        BrokerError::Environment(EnvironmentFailure::ShortKey)
+        BrokerError::Environment(EnvironmentFailure::UnsharableKey)
     );
     // Once the main gateway lists its providers, that list alone counts.
     std::fs::write(

@@ -116,7 +116,8 @@ flowchart LR
   own.
   The key MUST NOT reach the environment's broker, gateway or window, not
   even echoed in a reply: the main broker removes it from relayed replies,
-  and relays no key shorter than 16 bytes, which it could not remove safely
+  also as JSON escapes it, and relays no key it could not remove safely
+  (shorter than 16 bytes, or with characters JSON writes another way)
   (refused with a reason the user can act on). Once the main gateway has
   listed its providers, a missing listing means none. Shared
   providers work only while the main vault is unlocked; a call is refused, not

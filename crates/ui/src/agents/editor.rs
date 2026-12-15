@@ -123,7 +123,11 @@ fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
                             model: model.key.model.clone(),
                             connection: Some(provider.label.clone()),
                         },
-                        format!("{} on {}", model.name, provider.label),
+                        format!(
+                            "{} on {}",
+                            model.name,
+                            crate::shared_providers::named(provider, provider.label.clone())
+                        ),
                     )
                 })
         })

@@ -232,13 +232,16 @@ fn models(snapshot: &Snapshot) -> impl Iterator<Item = &ModelInfo> {
     snapshot.models()
 }
 
-fn connection<'a>(snapshot: &'a Snapshot, model: &ModelInfo) -> &'a str {
+fn connection(snapshot: &Snapshot, model: &ModelInfo) -> String {
     snapshot
         .settings
         .providers
         .iter()
         .find(|p| p.id == model.key.provider)
-        .map_or("Unavailable connection", |p| p.label.as_str())
+        .map_or_else(
+            || "Unavailable connection".to_owned(),
+            |p| crate::shared_providers::named(p, p.label.clone()),
+        )
 }
 
 /// The key the model selector stores: unique even when connections share a

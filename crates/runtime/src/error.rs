@@ -308,7 +308,7 @@ impl Classified for a206_broker::BrokerError {
                     E::NotFound => ErrorKind::NotFound,
                     E::Sealed => ErrorKind::PermissionDenied,
                     E::Start | E::Open | E::Locked | E::Relay => ErrorKind::Unavailable,
-                    E::ShortKey => ErrorKind::InvalidRequest,
+                    E::UnsharableKey => ErrorKind::InvalidRequest,
                     E::Remove => ErrorKind::Storage,
                 }
             }

@@ -402,6 +402,7 @@ impl Store {
         settled: Option<&JobRun>,
         tickets: &tickets::Batch<'_>,
     ) -> Result<()> {
+        self.narrow_listing();
         let result = self.persist_inner(kinds, settled, tickets);
         if result.is_ok() {
             self.export_providers();
@@ -429,11 +430,32 @@ impl Store {
         if self.sealer.is_some() || self.exported.as_ref() == Some(&self.state.settings.providers) {
             return;
         }
+        self.write_listing(self.state.settings.providers.clone());
+    }
+    /// Before a change commits that removes or changes a listed provider,
+    /// narrow the listing to what both the old and new state hold, so no
+    /// moment, a crash included, lists more than the committed state.
+    fn narrow_listing(&mut self) {
+        if self.sealer.is_some() {
+            return;
+        }
+        let Some(old) = &self.exported else {
+            return;
+        };
+        let new = &self.state.settings.providers;
+        if old.iter().all(|p| new.contains(p)) {
+            return;
+        }
+        let narrowed = old.iter().filter(|p| new.contains(p)).cloned().collect();
+        self.write_listing(narrowed);
+    }
+    /// Replace the listing with `providers`; on failure remove it, so the
+    /// broker lists none rather than an outdated set.
+    fn write_listing(&mut self, providers: Vec<ProviderConfig>) {
         #[derive(serde::Serialize)]
         struct Shared<'a> {
             providers: Vec<&'a ProviderConfig>,
         }
-        let providers = &self.state.settings.providers;
         let shared = Shared {
             providers: providers.iter().filter(|p| !p.shared).collect(),
         };
@@ -448,7 +470,7 @@ impl Store {
             });
         match written {
             Ok(()) => {
-                self.exported = Some(providers.clone());
+                self.exported = Some(providers);
                 // From now on the broker trusts only the listing.
                 let marker = self.root.join(a206_broker::SHARED_PROVIDERS_MARKER);
                 if !marker.exists()
@@ -1343,6 +1365,21 @@ mod tests {
         store.persist(Some(EventKind::SettingsChanged)).unwrap();
         assert!(!listed().contains(&id.to_string()));
 
+        // Narrowed before a removal commits: a crash meanwhile lists less.
+        store.state.settings.providers.push(ProviderConfig {
+            id,
+            label: "Joshua".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: Some("joshua-key".into()),
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(None).unwrap();
+        assert!(listed().contains(&id.to_string()));
+        store.state.settings.providers.clear();
+        store.narrow_listing();
+        assert!(!listed().contains(&id.to_string()));
+        store.persist(None).unwrap();
         // A listing that cannot be replaced is removed, never left outdated.
         std::fs::create_dir(path.with_extension("toml.new")).unwrap();
         store.state.settings.providers.push(ProviderConfig {

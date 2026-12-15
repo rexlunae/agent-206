@@ -1160,12 +1160,13 @@ pub enum EnvironmentFailure {
     /// vault broker, or the environment may not use shared providers.
     #[error("the main profile's providers are not available to this environment now")]
     Relay,
-    /// A shared provider's key is too short to be kept out of its replies
+    /// A shared provider's key cannot be kept out of its replies: it is
+    /// too short, or has characters a reply could write another way
     /// (ENV-017).
     #[error(
-        "this main profile provider's key is too short to share with an environment; give it a longer key in the main profile, or add the provider inside the environment"
+        "this main profile provider's key can't be shared with an environment safely; give it a longer, plain key in the main profile, or add the provider inside the environment"
     )]
-    ShortKey,
+    UnsharableKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

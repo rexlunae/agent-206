@@ -87,9 +87,10 @@ fn edit_list(
 fn model_choices(snapshot: &Snapshot, now: u64) -> Vec<SelectChoice> {
     current_models(snapshot, now)
         .map(|model| {
-            let provider = snapshot
-                .provider(model.key.provider)
-                .map_or("Unavailable connection", |p| p.label.as_str());
+            let provider = snapshot.provider(model.key.provider).map_or_else(
+                || "Unavailable connection".to_owned(),
+                |p| crate::shared_providers::named(p, p.label.clone()),
+            );
             SelectChoice::new(model_value(&model.key), &model.name).in_group(provider)
         })
         .collect()

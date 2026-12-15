@@ -149,6 +149,14 @@ struct Running {
     input: Moment,
     /// Its lock period (ENV-021).
     lock_after: Duration,
+    /// Cancelled once this run is over, which ends its relayed calls.
+    ended: CancellationToken,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.ended.cancel();
+    }
 }
 
 /// A point in time on both clocks: the monotonic clock does not count
@@ -229,6 +237,14 @@ impl Environments {
             .filter(|running| !running.pair.is_closed())
             .filter(|running| same_secret(running.relay.expose(), token))
             .map(|running| running.serial)
+    }
+
+    /// While `id`'s run `serial` is unlocked: cancelled once it ends.
+    pub(super) fn run_ended(&self, id: uuid::Uuid, serial: u64) -> Option<CancellationToken> {
+        self.running()
+            .get(&id)
+            .filter(|running| running.serial == serial && !running.pair.is_closed())
+            .map(|running| running.ended.clone())
     }
 
     /// Whether `id`'s run `serial` is still the unlocked one.
@@ -426,6 +442,7 @@ async fn start(
                     pair: pair.clone(),
                     input: Moment::now(),
                     lock_after: job.lock_after,
+                    ended: CancellationToken::new(),
                 },
             );
             drop(vault);
@@ -699,7 +716,12 @@ pub(super) struct RelayTo {
 /// What an environment's broker asks the main broker for its gateway.
 pub(super) enum Forward {
     List,
-    Call { call: ProviderCall, stream: bool },
+    Call {
+        call: ProviderCall,
+        stream: bool,
+        /// Cancelled when the gateway's pairing or this vault's unlock ends.
+        cancel: CancellationToken,
+    },
 }
 
 /// The main profile's provider accounts, without secrets, as its gateway
@@ -811,7 +833,7 @@ pub(super) async fn forward(
         Ok(client) => client,
         Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
     };
-    let (mut call, stream) = match job {
+    let (mut call, stream, cancel) = match job {
         Forward::List => {
             let reply = client
                 .call(Request::SharedProviders)
@@ -819,7 +841,11 @@ pub(super) async fn forward(
                 .unwrap_or_else(|error| Reply::Error(relay_failure(error)));
             return write(writer, id, reply).await.map(|()| true);
         }
-        Forward::Call { call, stream } => (call, stream),
+        Forward::Call {
+            call,
+            stream,
+            cancel,
+        } => (call, stream, cancel),
     };
     // The main broker attaches its own credential; to it this is an
     // ordinary call.
@@ -828,6 +854,7 @@ pub(super) async fn forward(
         let reply = tokio::select! {
             biased;
             _ = shared.stop.cancelled() => return Ok(false),
+            _ = cancel.cancelled() => return Ok(false),
             closed = inbox.closed() => return closed.map(|()| false),
             reply = client.call(Request::Provider(call)) => reply,
         };
@@ -837,6 +864,7 @@ pub(super) async fn forward(
     let started = tokio::select! {
         biased;
         _ = shared.stop.cancelled() => return Ok(false),
+        _ = cancel.cancelled() => return Ok(false),
         closed = inbox.closed() => return closed.map(|()| false),
         started = client.provider_stream(call) => started,
     };
@@ -861,6 +889,7 @@ pub(super) async fn forward(
         let part = tokio::select! {
             biased;
             _ = shared.stop.cancelled() => return Ok(false),
+            _ = cancel.cancelled() => return Ok(false),
             closed = inbox.closed() => return closed.map(|()| false),
             part = body.next() => part,
         };
@@ -907,6 +936,7 @@ mod idle_tests {
                 pair,
                 input,
                 lock_after: lock_period(minutes),
+                ended: CancellationToken::new(),
             },
         );
         requests

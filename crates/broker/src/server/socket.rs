@@ -252,6 +252,7 @@ async fn open(shared: &super::Shared, out: &SocketOut, web: Web) -> Result<Opene
             stream: false,
             mcp: None,
             redact: None,
+            finished: None,
         },
     )
     .await?;
