@@ -1136,20 +1136,33 @@ const LATEST_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// git or network does not wait on every refresh. `None` when git is
 /// missing, the network is unreachable or the answer is not a commit.
 pub async fn latest_commit() -> Option<String> {
-    type Cached = Option<(std::time::Instant, Option<String>)>;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<Cached>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    if let Ok(cached) = cache.lock()
+    if let Ok(cached) = latest_commit_cache().lock()
         && let Some((at, commit)) = cached.as_ref()
         && at.elapsed() < LATEST_COMMIT_TTL
     {
         return commit.clone();
     }
     let commit = ls_remote_head().await;
-    if let Ok(mut cached) = cache.lock() {
+    if let Ok(mut cached) = latest_commit_cache().lock() {
         *cached = Some((std::time::Instant::now(), commit.clone()));
     }
     commit
+}
+
+/// Record a commit just built from joshua's repository as its newest, so a
+/// refresh right after an install does not compare it with an older cached
+/// answer and recommend reinstalling again.
+pub fn note_latest_commit(commit: &str) {
+    if let Ok(mut cached) = latest_commit_cache().lock() {
+        *cached = Some((std::time::Instant::now(), Some(commit.to_ascii_lowercase())));
+    }
+}
+
+type LatestCommit = Option<(std::time::Instant, Option<String>)>;
+
+fn latest_commit_cache() -> &'static std::sync::Mutex<LatestCommit> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<LatestCommit>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
 }
 
 async fn ls_remote_head() -> Option<String> {
@@ -2163,6 +2176,16 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+    }
+
+    #[tokio::test]
+    async fn an_install_becomes_the_newest_commit() {
+        let built = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        note_latest_commit(built);
+        assert_eq!(
+            latest_commit().await.as_deref(),
+            Some(&*built.to_ascii_lowercase())
+        );
     }
 
     #[test]

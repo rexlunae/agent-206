@@ -1997,9 +1997,22 @@ impl Gateway {
             let mut manager = self.joshua.lock().await;
             manager.check_instance(id)?
         };
-        let auth = self.joshua_auth(&config)?;
-        let (probed_state, probed_models) =
-            crate::joshua::probe_instance(&config, managed_pid, auth).await?;
+        // A probe that fails (an API key the server rejects, say) keeps the
+        // last known state: the install itself does not talk to the server.
+        let probed: Result<_> = match self.joshua_auth(&config) {
+            Ok(auth) => crate::joshua::probe_instance(&config, managed_pid, auth)
+                .await
+                .map_err(GatewayError::from),
+            Err(err) => Err(err),
+        };
+        let probed = probed
+            .inspect_err(|err| {
+                tracing::warn!(
+                    error = err as &dyn std::error::Error,
+                    "joshua probe before install failed; installing anyway"
+                );
+            })
+            .ok();
         // An instance that chose no backends builds what this host supports
         // now; the probe runs before the deploy is marked running.
         let host_backends = match &config.build_backends {
@@ -2024,8 +2037,10 @@ impl Gateway {
             if instance.deploy_running {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
-            instance.run_state = probed_state;
-            instance.models = probed_models;
+            if let Some((probed_state, probed_models)) = probed {
+                instance.run_state = probed_state;
+                instance.models = probed_models;
+            }
             instance.deploy_running = true;
             instance.deploy_log.clear();
             if host_backends.is_some() {
@@ -2099,9 +2114,12 @@ impl Gateway {
                         inst.installed_version = detection.installed_version;
                         inst.binary_path = detection.binary_path;
                         inst.installed_backends = Some(installed);
-                        // A fresh install is the newest commit at the time.
-                        if built_commit.is_some() {
-                            inst.latest_commit.clone_from(&built_commit);
+                        // A fresh install is the newest commit at the time;
+                        // the shared lookup learns it too, so the next
+                        // refresh does not bring back an older cached answer.
+                        if let Some(commit) = &built_commit {
+                            crate::joshua::note_latest_commit(commit);
+                            inst.latest_commit = Some(commit.clone());
                         }
                         inst.installed_commit = built_commit;
                         inst.push_deploy_line("Install complete.".to_owned());
