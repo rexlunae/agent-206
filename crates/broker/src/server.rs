@@ -182,6 +182,11 @@ struct Outbound {
     redact: Option<Redactor>,
 }
 
+/// The shortest key a relay connection may use (ENV-017): any shorter
+/// could match a protocol word such as `data`, and removing it would break
+/// the reply.
+const MIN_RELAYED_SECRET: usize = 16;
+
 /// What a redacted credential becomes in a reply.
 const REDACTED: &[u8] = b"[redacted]";
 
@@ -1907,6 +1912,14 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         })
         .map_err(vault_error)?;
     drop(vault);
+    // A key so short it could be a word of the reply's own protocol cannot
+    // be removed from it safely, so it is not relayed at all.
+    if redact
+        .as_ref()
+        .is_some_and(|secret| secret.len() < MIN_RELAYED_SECRET)
+    {
+        return Err(BrokerError::Forbidden);
+    }
     let (url, header) = match call.auth {
         AuthScheme::Bearer | AuthScheme::DiscordBot => (url, Some(("authorization", value))),
         AuthScheme::ApiKeyHeader => (url, Some(("x-api-key", value))),
@@ -1932,9 +1945,7 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         cancel,
         stream,
         mcp: None,
-        redact: redact
-            .filter(|secret| !secret.is_empty())
-            .map(Redactor::new),
+        redact: redact.map(Redactor::new),
     })))
 }
 

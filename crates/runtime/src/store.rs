@@ -451,6 +451,17 @@ impl Store {
             Err(error) => {
                 let error: &(dyn std::error::Error + 'static) = &error;
                 tracing::warn!(error, "could not write the providers environments may use");
+                // An outdated listing must not keep a removed provider
+                // usable: without one, the broker reads the last settings
+                // save, which a removal through settings wrote first.
+                let path = self.root.join(a206_broker::SHARED_PROVIDERS_FILE);
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    let error: &(dyn std::error::Error + 'static) = &error;
+                    tracing::error!(error, "could not remove the outdated provider listing");
+                }
+                self.exported = None;
             }
         }
     }
@@ -1322,6 +1333,19 @@ mod tests {
         store.state.settings.providers.clear();
         store.persist(Some(EventKind::SettingsChanged)).unwrap();
         assert!(!listed().contains(&id.to_string()));
+
+        // A listing that cannot be replaced is removed, never left outdated.
+        std::fs::create_dir(path.with_extension("toml.new")).unwrap();
+        store.state.settings.providers.push(ProviderConfig {
+            id: Id::new_v4(),
+            label: "Other".into(),
+            base_url: "https://api.example.com/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(!path.exists());
 
         let sealed = tempfile::tempdir().unwrap();
         let mut store = Store::open_sealed(sealed.path(), &key()).unwrap();

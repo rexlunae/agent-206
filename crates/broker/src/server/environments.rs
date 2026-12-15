@@ -710,7 +710,17 @@ pub(super) fn main_providers(root: &Path) -> Result<Vec<a206_core::ProviderConfi
         #[serde(default)]
         providers: Vec<a206_core::ProviderConfig>,
     }
-    let text = match std::fs::read_to_string(root.join(crate::proto::SHARED_PROVIDERS_FILE)) {
+    let read = |name: &str| std::fs::read_to_string(root.join(name));
+    // A profile whose gateway has not run since this listing began, or
+    // whose last listing could not be written and was removed, falls back
+    // to the providers its last settings save wrote.
+    let text = match read(crate::proto::SHARED_PROVIDERS_FILE).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            read("settings.toml")
+        } else {
+            Err(error)
+        }
+    }) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
         Err(error) => {

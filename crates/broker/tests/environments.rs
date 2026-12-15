@@ -612,7 +612,11 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     let (_dir, root) = start().await;
     let (mut user, _) = unlocked(&root).await;
     let key = random();
-    for (name, value) in [("shared-key", key.clone()), ("private-key", random())] {
+    for (name, value) in [
+        ("shared-key", key.clone()),
+        ("private-key", random()),
+        ("short-key", "data".into()),
+    ] {
         user.call(Request::PutCredential {
             name: name.into(),
             meta: CredentialMeta {
@@ -641,12 +645,17 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     struct Main<'a> {
         providers: &'a [a206_core::ProviderConfig],
     }
+    // Before the main gateway lists its providers, its last settings save
+    // stands in.
+    let short = a206_core::ProviderConfig {
+        id: uuid::Uuid::new_v4(),
+        credential: Some("short-key".into()),
+        ..provider.clone()
+    };
+    let both = [provider.clone(), short];
     std::fs::write(
-        root.join(SHARED_PROVIDERS_FILE),
-        toml::to_string(&Main {
-            providers: std::slice::from_ref(&provider),
-        })
-        .unwrap(),
+        root.join("settings.toml"),
+        toml::to_string(&Main { providers: &both }).unwrap(),
     )
     .unwrap();
 
@@ -657,7 +666,7 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
     gateway.call(Request::GatewayAuth { token }).await.unwrap();
 
     match gateway.call(Request::SharedProviders).await.unwrap() {
-        Reply::SharedProviders(providers) => assert_eq!(providers, std::slice::from_ref(&provider)),
+        Reply::SharedProviders(providers) => assert_eq!(providers, both),
         other => panic!("unexpected {other:?}"),
     }
     let echo = format!("{origin}/v1/echo");
@@ -716,6 +725,42 @@ async fn an_environment_uses_the_main_providers_without_their_keys() {
                 .call(Request::Provider(shared_call(
                     "shared-key",
                     "http://127.0.0.1:9/v1/echo".into(),
+                    true
+                )))
+                .await
+        ),
+        BrokerError::Forbidden
+    );
+
+    // A key too short to remove safely from replies is not relayed.
+    assert_eq!(
+        denied(
+            gateway
+                .call(Request::Provider(shared_call(
+                    "short-key",
+                    echo.clone(),
+                    true
+                )))
+                .await
+        ),
+        BrokerError::Forbidden
+    );
+    // Once the main gateway lists its providers, that list alone counts.
+    std::fs::write(
+        root.join(SHARED_PROVIDERS_FILE),
+        toml::to_string(&Main { providers: &[] }).unwrap(),
+    )
+    .unwrap();
+    match gateway.call(Request::SharedProviders).await.unwrap() {
+        Reply::SharedProviders(providers) => assert!(providers.is_empty()),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        denied(
+            gateway
+                .call(Request::Provider(shared_call(
+                    "shared-key",
+                    echo.clone(),
                     true
                 )))
                 .await
