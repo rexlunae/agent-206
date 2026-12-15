@@ -215,11 +215,10 @@ impl AppHost {
     ) -> Result<(), ErrorReport> {
         match place {
             Place::Activity => {
-                let events = self.desk.activity(MAX_LISTED as u32)?;
+                let events = self.desk.activity(MAX_LISTED, shown_to_agents)?;
                 value["recent"] = Value::Array(
                     events
                         .iter()
-                        .filter(|event| shown_to_agents(&event.kind))
                         .map(|event| {
                             json!({
                                 "at": event.at,

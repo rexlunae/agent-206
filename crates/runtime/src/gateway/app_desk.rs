@@ -115,14 +115,33 @@ impl AppDesk {
         }
     }
 
-    /// The newest `limit` events of the Activity page, newest first.
-    pub fn activity(&self, limit: u32) -> std::result::Result<Vec<a206_core::Event>, ErrorReport> {
+    /// The newest `limit` events of the Activity page that `shown` keeps,
+    /// newest first: events left out do not take a place.
+    pub fn activity(
+        &self,
+        limit: usize,
+        shown: impl Fn(&EventKind) -> bool,
+    ) -> std::result::Result<Vec<a206_core::Event>, ErrorReport> {
         let report = |error: GatewayError| crate::error::report(&error);
         let store = self.base.lock().map_err(report)?;
-        let page = store
-            .activity(None, limit)
-            .map_err(|error| report(error.into()))?;
-        Ok(page.events)
+        let mut kept = Vec::with_capacity(limit);
+        let mut before = None;
+        while kept.len() < limit {
+            let page = store
+                .activity(before, a206_core::MAX_ACTIVITY)
+                .map_err(|error| report(error.into()))?;
+            before = page.events.last().map(|event| event.sequence);
+            kept.extend(
+                page.events
+                    .into_iter()
+                    .filter(|event| shown(&event.kind))
+                    .take(limit - kept.len()),
+            );
+            if !page.more || before.is_none() {
+                break;
+            }
+        }
+        Ok(kept)
     }
 
     /// Every agent this gateway defines, and the files it could not read.
@@ -317,6 +336,27 @@ fn settle_in(store: &mut Store, thread: Id, request: Id, outcome: AppRequestStat
 mod tests {
     use super::*;
     use a206_core::app::ChangeRequest;
+
+    /// Events Activity leaves out do not take the place of older ones.
+    #[test]
+    fn left_out_events_take_no_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path()).unwrap();
+        {
+            let mut store = gateway.lock().unwrap();
+            store.persist(Some(EventKind::SettingsChanged)).unwrap();
+            store
+                .persist(Some(EventKind::GraphChanged {
+                    owner: a206_core::graphs::GraphOwner::Gateway,
+                    name: "hidden".into(),
+                }))
+                .unwrap();
+        }
+        let shown = |kind: &EventKind| !matches!(kind, EventKind::GraphChanged { .. });
+        let kept = gateway.app_desk().activity(1, shown).unwrap();
+        let kinds: Vec<_> = kept.into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [EventKind::SettingsChanged]);
+    }
 
     /// APP-023: applying checks the request again under the lock the
     /// settings are saved under, so a request settled after Apply read it
