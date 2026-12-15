@@ -1155,6 +1155,11 @@ pub struct Thread {
     /// Questions the current run asked the user and is waiting on.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+    /// Changes the conversation's agent asked the user for with
+    /// `app_request`: open ones until the user settles them, then the
+    /// newest settled ones (docs/spec/app.md, APP-022).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_requests: Vec<app::AppRequest>,
     /// The messenger chat this thread converses with, if any.
     #[serde(default)]
     pub chat: Option<Box<ChatBinding>>,
@@ -1377,6 +1382,7 @@ impl Thread {
             tool_budget: ToolBudget::default(),
             approvals: vec![],
             prompts: vec![],
+            app_requests: vec![],
             chat: None,
             instructions: vec![],
             compacting: None,
@@ -1765,6 +1771,17 @@ pub enum EventKind {
         prompt: Id,
         outcome: PromptOutcome,
     },
+    /// An agent asked the user for a change; it is in the thread.
+    AppRequested {
+        thread: Id,
+        request: Id,
+    },
+    /// The user settled an agent's request.
+    AppRequestSettled {
+        thread: Id,
+        request: Id,
+        state: app::AppRequestState,
+    },
     /// A scheduled message was added, changed, ran or was removed.
     JobChanged {
         id: Id,
@@ -2069,6 +2086,13 @@ pub enum Command {
         thread: Id,
         prompt: Id,
         answer: PromptAnswer,
+    },
+    /// Settle a change an agent asked for in `thread` (APP-022): apply its
+    /// proposed values, mark it done or dismiss it. Only a client sends it.
+    SettleAppRequest {
+        thread: Id,
+        request: Id,
+        settle: app::Settle,
     },
     /// Create a project whose workspace is `root`, an absolute path (or
     /// one starting with `~`) on the gateway host. With `create`, a folder
@@ -2584,6 +2608,7 @@ impl Command {
             Self::UpdateToolBudget { .. } => "update_tool_budget",
             Self::ResolveApproval { .. } => "resolve_approval",
             Self::AnswerPrompt { .. } => "answer_prompt",
+            Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",
             Self::CreateFolder { .. } => "create_folder",

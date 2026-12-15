@@ -13,12 +13,26 @@ fn rig() -> (tempfile::TempDir, Gateway, AppHost) {
     (dir, gateway, host)
 }
 fn call(host: &AppHost, name: &str, arguments: Value) -> Result<Value, ErrorReport> {
-    host.run(&ToolRequest {
-        call: word(),
-        name: name.into(),
-        arguments: arguments.as_object().unwrap().clone(),
-        approved: false,
-    })
+    call_in(host, Id::new_v4(), name, arguments)
+}
+fn call_in(host: &AppHost, thread: Id, name: &str, arguments: Value) -> Result<Value, ErrorReport> {
+    let scope = ToolScope {
+        thread,
+        workspace: None,
+        capabilities: BTreeSet::new(),
+        programs: vec![],
+        agent: None,
+        ticket: None,
+    };
+    host.run(
+        &scope,
+        &ToolRequest {
+            call: word(),
+            name: name.into(),
+            arguments: arguments.as_object().unwrap().clone(),
+            approved: false,
+        },
+    )
 }
 
 /// APP-010, AUTH-031: only `app_change` changes anything; it needs
@@ -142,14 +156,65 @@ fn an_agent_cannot_change_what_only_the_user_changes() {
     assert_eq!(gateway.snapshot().unwrap().settings, before);
 }
 
-/// APP-021: a request may propose user-only values; it is checked against
-/// the place and changes nothing.
-#[test]
-fn a_request_is_checked_and_changes_nothing() {
+async fn send(gateway: &Gateway, body: Command) -> Reply {
+    gateway
+        .request(Request {
+            id: Id::new_v4(),
+            body,
+        })
+        .await
+        .body
+}
+async fn conversation(gateway: &Gateway) -> Id {
+    match send(
+        gateway,
+        Command::CreateThread {
+            title: word(),
+            mode: a206_core::Mode::Chat,
+        },
+    )
+    .await
+    {
+        Reply::Thread(thread) => thread.id,
+        other => panic!("{other:?}"),
+    }
+}
+fn requests(gateway: &Gateway, thread: Id) -> Vec<a206_core::app::AppRequest> {
+    gateway
+        .snapshot()
+        .unwrap()
+        .thread(thread)
+        .unwrap()
+        .app_requests
+        .clone()
+}
+async fn settle(
+    gateway: &Gateway,
+    thread: Id,
+    request: Id,
+    settle: a206_core::app::Settle,
+) -> Reply {
+    send(
+        gateway,
+        Command::SettleAppRequest {
+            thread,
+            request,
+            settle,
+        },
+    )
+    .await
+}
+
+/// APP-021, APP-022: a request is checked, kept on its conversation and
+/// changes nothing until the user settles it.
+#[tokio::test]
+async fn a_request_is_checked_kept_and_changes_nothing() {
     let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
     let before = gateway.snapshot().unwrap().settings;
-    let shown = call(
+    let shown = call_in(
         &host,
+        thread,
         app::REQUEST,
         json!({
             "place": "settings.tools",
@@ -159,13 +224,27 @@ fn a_request_is_checked_and_changes_nothing() {
     )
     .unwrap();
     assert!(shown["shown"].as_str().unwrap().contains("Commands & git"));
-    let vault = call(
+    let vault = call_in(
         &host,
+        thread,
         app::REQUEST,
         json!({"place": "settings.security", "why": word(), "details": word()}),
     );
     assert!(vault.is_ok());
     assert_eq!(gateway.snapshot().unwrap().settings, before);
+    let kept = requests(&gateway, thread);
+    assert_eq!(kept.len(), 2);
+    assert!(kept[0].request.applies());
+    assert!(!kept[1].request.applies());
+    // The agent reads what became of its requests at that place.
+    let read = call_in(
+        &host,
+        thread,
+        app::READ,
+        json!({"place": "settings.security"}),
+    )
+    .unwrap();
+    assert_eq!(read["your_requests"][0]["state"], json!("open"));
     let refusals = [
         // Neither changes nor details.
         json!({"place": "settings.security", "why": word()}),
@@ -183,9 +262,169 @@ fn a_request_is_checked_and_changes_nothing() {
         json!({"place": "settings.security", "why": word(), "details": word(), "approve": true}),
     ];
     for arguments in refusals {
-        let refused = call(&host, app::REQUEST, arguments.clone()).unwrap_err();
+        let refused = call_in(&host, thread, app::REQUEST, arguments.clone()).unwrap_err();
         assert_eq!(refused.kind, ErrorKind::InvalidRequest, "{arguments}");
     }
+    assert_eq!(requests(&gateway, thread).len(), 2);
+    // At most eight wait at once.
+    for _ in 2..app::MAX_OPEN_REQUESTS {
+        call_in(
+            &host,
+            thread,
+            app::REQUEST,
+            json!({"place": "home", "why": word(), "details": word()}),
+        )
+        .unwrap();
+    }
+    let full = call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "home", "why": word(), "details": word()}),
+    )
+    .unwrap_err();
+    assert_eq!(full.kind, ErrorKind::Conflict);
+}
+
+/// APP-023: the user applies what the gateway can apply, marks the rest
+/// done or dismisses it; each request settles once.
+#[tokio::test]
+async fn the_user_settles_a_request() {
+    use a206_core::app::{AppRequestState, Settle};
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let before = gateway.snapshot().unwrap().settings;
+    let rounds = before.default_tool_budget.rounds % 200 + 3;
+    let scheme = if before.theme_scheme == "dark" {
+        "light"
+    } else {
+        "dark"
+    };
+    call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "settings.general", "why": word(), "changes": [
+            {"setting": "default_tool_budget", "value": {"rounds": rounds}}]}),
+    )
+    .unwrap();
+    call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "settings.appearance", "why": word(), "changes": [
+            {"setting": "theme_scheme", "value": scheme}]}),
+    )
+    .unwrap();
+    call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "settings.messengers", "why": word(), "changes": [
+            {"setting": "messengers", "value": []}]}),
+    )
+    .unwrap();
+    let [budget, theme, messengers] = <[_; 3]>::try_from(requests(&gateway, thread)).unwrap();
+    // Nothing is applied that the gateway cannot apply from a value.
+    let refused = settle(&gateway, thread, messengers.id, Settle::Apply).await;
+    assert!(
+        matches!(refused, Reply::Error(ref e) if e.kind == ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    assert_eq!(gateway.snapshot().unwrap().settings, before);
+
+    assert_eq!(
+        settle(&gateway, thread, budget.id, Settle::Apply).await,
+        Reply::Ok
+    );
+    let after = gateway.snapshot().unwrap().settings;
+    assert_eq!(after.default_tool_budget.rounds, rounds);
+    assert_eq!(
+        after.default_tool_budget.tool_calls,
+        before.default_tool_budget.tool_calls
+    );
+    assert_eq!(
+        settle(&gateway, thread, theme.id, Settle::Dismiss).await,
+        Reply::Ok
+    );
+    assert_eq!(
+        gateway.snapshot().unwrap().settings.theme_scheme,
+        before.theme_scheme
+    );
+    assert_eq!(
+        settle(&gateway, thread, messengers.id, Settle::Done).await,
+        Reply::Ok
+    );
+    let states: Vec<_> = requests(&gateway, thread).iter().map(|r| r.state).collect();
+    assert_eq!(
+        states,
+        [
+            AppRequestState::Applied,
+            AppRequestState::Dismissed,
+            AppRequestState::Done
+        ]
+    );
+    let again = settle(&gateway, thread, budget.id, Settle::Dismiss).await;
+    assert!(
+        matches!(again, Reply::Error(ref e) if e.kind == ErrorKind::Conflict),
+        "{again:?}"
+    );
+    let unknown = settle(&gateway, thread, Id::new_v4(), Settle::Done).await;
+    assert!(
+        matches!(unknown, Reply::Error(ref e) if e.kind == ErrorKind::NotFound),
+        "{unknown:?}"
+    );
+}
+
+/// APP-023: a request that also asks for something in words is not
+/// applied, since applying would settle what it leaves undone.
+#[tokio::test]
+async fn a_request_with_words_is_not_applied() {
+    use a206_core::app::Settle;
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let before = gateway.snapshot().unwrap().settings;
+    call_in(
+        &host,
+        thread,
+        app::REQUEST,
+        json!({"place": "settings.general", "why": word(), "details": word(), "changes": [
+            {"setting": "default_tool_budget", "value": {"rounds": before.default_tool_budget.rounds % 200 + 3}}]}),
+    )
+    .unwrap();
+    let [both] = <[_; 1]>::try_from(requests(&gateway, thread)).unwrap();
+    assert!(!both.request.applies());
+    let refused = settle(&gateway, thread, both.id, Settle::Apply).await;
+    assert!(
+        matches!(refused, Reply::Error(ref e) if e.kind == ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    assert_eq!(gateway.snapshot().unwrap().settings, before);
+}
+
+/// APP-022: the conversation keeps the requests settled most recently,
+/// whenever they were made.
+#[tokio::test]
+async fn the_latest_settled_requests_are_kept() {
+    use a206_core::app::{AppRequestState, Settle};
+    let (_dir, gateway, host) = rig();
+    let thread = conversation(&gateway).await;
+    let ask = || json!({"place": "home", "why": word(), "details": word()});
+    call_in(&host, thread, app::REQUEST, ask()).unwrap();
+    let old = requests(&gateway, thread)[0].id;
+    for _ in 0..app::MAX_SETTLED_REQUESTS {
+        call_in(&host, thread, app::REQUEST, ask()).unwrap();
+        let newest = requests(&gateway, thread).last().unwrap().id;
+        assert_eq!(
+            settle(&gateway, thread, newest, Settle::Dismiss).await,
+            Reply::Ok
+        );
+    }
+    assert_eq!(settle(&gateway, thread, old, Settle::Done).await, Reply::Ok);
+    let kept = requests(&gateway, thread);
+    assert_eq!(kept.len(), app::MAX_SETTLED_REQUESTS);
+    let last = kept.last().unwrap();
+    assert_eq!((last.id, last.state), (old, AppRequestState::Done));
 }
 
 #[test]

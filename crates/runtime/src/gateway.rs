@@ -280,6 +280,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Setting(#[from] a206_core::app::SettingError),
+    #[error(transparent)]
     Joshua(#[from] crate::joshua::JoshuaError),
     #[error(transparent)]
     Hub(#[from] crate::hub::HubError),
@@ -513,6 +515,7 @@ impl crate::error::Classified for GatewayError {
             }
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
+            Self::Setting(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
             Self::Hub(error) => return classify(error),
             Self::Provider(error) => return classify(error),
@@ -2598,7 +2601,19 @@ impl Gateway {
         self.grants_changed()?;
         Ok(Reply::Ok)
     }
-    fn save_settings(&self, mut settings: Box<Settings>) -> Result<Reply> {
+    fn save_settings(&self, settings: Box<Settings>) -> Result<Reply> {
+        self.save_settings_with(settings, |_| Ok(|_: &mut Store| Vec::new()))
+    }
+    /// [`Gateway::save_settings`], also checking `also` under the same lock
+    /// after every other check and before anything is written: its refusal
+    /// leaves everything as it was. The change it returns runs once the
+    /// settings are written, and its events are persisted in the settings'
+    /// own transaction.
+    fn save_settings_with<M: FnOnce(&mut Store) -> Vec<EventKind>>(
+        &self,
+        mut settings: Box<Settings>,
+        also: impl FnOnce(&Store) -> Result<M>,
+    ) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         messengers::validate(&settings.messengers)?;
         // A messenger chat starts a plain conversation (INT-070 binds it to
@@ -2735,6 +2750,9 @@ impl Gateway {
                 ),
             )?;
         }
+        // Last of the checks, so nothing it changes is left unsaved by a
+        // later refusal.
+        let also = also(&store)?;
         let programs_changed =
             settings.program_directories != store.state.settings.program_directories;
         // Revocation also stops already-running inference and coding backends.
@@ -2784,7 +2802,9 @@ impl Gateway {
             Self::messenger_statuses(&store.state.messengers, &settings.messengers);
         let previous = std::mem::replace(&mut store.state.settings, *settings);
         store.state.mcp_servers = mcp_servers;
-        store.persist(Some(EventKind::SettingsChanged))?;
+        let mut events = vec![EventKind::SettingsChanged];
+        events.extend(also(&mut store));
+        store.persist_all(events)?;
         self.stop_changed_mcp(
             &previous.mcp_servers,
             &store.state.settings.mcp_servers,
@@ -3814,6 +3834,11 @@ impl Gateway {
                 self.prompts.answer(thread, prompt, answer)?;
                 Ok(Reply::Ok)
             }
+            Command::SettleAppRequest {
+                thread,
+                request,
+                settle,
+            } => self.settle_app_request(thread, request, settle),
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)

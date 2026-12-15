@@ -31,7 +31,7 @@ structure:
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
 | Environments | 14 | 12 | 4 | 0 |
-| The application as agents see it | 8 | 2 | 1 | 0 |
+| The application as agents see it | 12 | 1 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
 
 ## Restructuring
@@ -382,10 +382,12 @@ credentials in do not. The order to build the rest is step 13 below.
 | APP-010 | Conforms | `app_change` needs ChangeSettings (in Chat, Operate and Manage ceilings, no default grant) and declares side effects (runtime test `only_changing_needs_change_settings_and_asks`); only `Guard::Agent` settings change (core test `agents_change_only_their_users_view`). Design and palette names are those the toolkit offers (`THEME_DESIGNS`/`THEME_PALETTES`, UI test `agent_theme_names_are_the_toolkits`), and the app applies a saved theme whenever it changes, not only on its first snapshot |
 | APP-011 | Conforms | `AppDesk::change` applies one setting to a copy at the revision it read and saves it through `save_settings`, the user's path |
 | APP-020 | Conforms | `app_change` refuses every other setting with `PermissionDenied` and nothing changes (runtime test `an_agent_cannot_change_what_only_the_user_changes`); no app tool reaches the vault, agents, staffing or permissions |
-| APP-021 | Conforms | `app_request` checks place, settings and shapes, changes nothing and returns at once (runtime test `a_request_is_checked_and_changes_nothing`) |
+| APP-021 | Conforms | `app_request` checks place, settings and shapes, changes nothing and returns at once (runtime test `a_request_is_checked_kept_and_changes_nothing`) |
+| APP-022 | Conforms | `Thread::app_requests` (`a206_core::app::AppRequest`), recorded by `AppDesk::record` (8 open at most), settled by `Command::SettleAppRequest`, the 16 newest settled kept; `app_read` lists `your_requests` with their states (runtime tests `a_request_is_checked_kept_and_changes_nothing`, `the_user_settles_a_request`, `the_latest_settled_requests_are_kept`: settled requests are kept in the order they were settled) |
+| APP-023 | Conforms | `Setting::user_applies`/`apply_for_user`; `Gateway::settle_app_request` applies to a copy and saves through `save_settings`, refusing a request with any other setting or with details in words (runtime tests `the_user_settles_a_request`, `a_request_with_words_is_not_applied`); the request is checked again and settled under the settings' own lock and transaction (`save_settings_with`, test `a_request_settled_meanwhile_applies_nothing`) |
 | APP-030 | Conforms | `app_open`; the conversation shows a link that the router opens (UI test `an_opening_links_to_the_place`) |
-| APP-031 | Partial | The card shows each proposed value beside the value now, marks user-only places and links to the place, with no control that applies anything (UI test `a_request_shows_the_proposal_and_opens_the_place`). Not yet listed in the Inbox |
-| APP-032 | Missing | The opened page does not yet carry the proposed values |
+| APP-031 | Conforms | The conversation's card links to the place and settles nothing (UI test `a_request_shows_the_proposal_and_opens_the_place`); `app_requests::RequestCard` lists open requests in the Inbox, on pages (`PageFrame`) and in Settings sections, offers Apply only when the gateway can apply every value, with a confirming step and whole values (UI tests `a_page_lists_only_its_own_open_requests_oldest_first`, `only_values_the_app_can_apply_are_offered_for_applying`, `inbox::tests::a_change_request_waits_in_the_inbox`) |
+| APP-032 | Conforms | `RequestsAt` shows the place's open requests above its controls: pages through `PageFrame` or `RequestsOnPage` and the shell's `PlaceHere` (Home, Chat, agent pages included), the work board for the project it shows, Settings sections, Appearance and the Import dialog directly (UI tests `home_lists_its_requests`, `the_default_work_board_lists_its_projects_requests`) |
 | APP-033 | Conforms | Rendered as text by `tools/views/app.rs` under the agent's tool call, titled as the agent's suggestion or request |
 
 ## Decision graphs
@@ -461,10 +463,9 @@ replacement works. Each step is one or more pull requests.
     (ENV-020–ENV-026); the CLI (ENV-040); then environment windows, band and
     unlock dialog (ENV-030–ENV-036), as Dioxus desktop windows (D-16).
 14. **The application as agents see it** (APP-001–APP-033, decision D-17):
-    places, `app_read`, `app_open`, `app_change` and `app_request` (done);
-    then the opened page carrying a request's proposed values for the user to
-    confirm (APP-032), requests listed in the Inbox (APP-031), and reading
-    Activity, files and agent definitions (APP-003).
+    places, `app_read`, `app_open`, `app_change` and `app_request`; requests
+    kept until the user settles them, listed on their page and in the Inbox
+    (done); then reading Activity, files and agent definitions (APP-003).
 15. **Decision graphs** (GRF-001–GRF-070, decision D-22): storage, `graph_*`
     tools, the runner, the CLI and the app's Graphs page (done); then
     triggers that run a graph (GRF-070).

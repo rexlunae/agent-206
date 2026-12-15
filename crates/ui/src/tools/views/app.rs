@@ -4,13 +4,10 @@
 //! The card only opens the place through the router. Nothing on it changes
 //! anything: the user makes any change on the page it opens, where the
 //! usual confirmations apply (APP-021).
-use crate::{State, route::Route};
+use crate::{app_requests::Proposed, route::Route};
 use a206_core::app::{self, ChangeRequest, Opening, Place, Setting};
 use fc_dioxus::prelude::*;
 use serde_json::Value;
-
-/// Longest value text shown before it is cut.
-const SHOWN_VALUE: usize = 240;
 
 /// The card for an `app_open` or `app_request` call that succeeded.
 #[component]
@@ -63,7 +60,7 @@ pub(crate) fn PlaceCard(tool: String, arguments: String) -> Element {
                 }
                 if asking {
                     Text { tone: TextTone::Muted,
-                        "Nothing changes from this card. Review the request on the page it opens and make any change there yourself." }
+                        "Nothing changes from this card. The request waits on the page it opens and in the Inbox, where you can apply it, make the change yourself or dismiss it." }
                 }
             }
             CardFooter {
@@ -72,49 +69,5 @@ pub(crate) fn PlaceCard(tool: String, arguments: String) -> Element {
                 }
             }
         }
-    }
-}
-
-/// Each proposed setting, beside its value now when the app has one.
-#[component]
-fn Proposed(proposed: Vec<(Setting, Value)>) -> Element {
-    let settings: Vec<Setting> = proposed.iter().map(|(setting, _)| *setting).collect();
-    let state = try_use_context::<State>();
-    let now = use_memo(move || {
-        state.map(|state| {
-            let data = state.data.read();
-            settings
-                .iter()
-                .map(|setting| setting.read(&data.settings))
-                .collect::<Vec<_>>()
-        })
-    });
-    let now = now();
-    rsx! {
-        DescriptionList { layout: DlLayout::Stacked,
-            for (index, (setting, value)) in proposed.into_iter().enumerate() {
-                DescriptionItem { key: "{setting.name()}", term: rsx! { "{setting.label()}" },
-                    if let Some(current) = now.as_ref().and_then(|now| now.get(index)) {
-                        "Now {shown(current)}; proposed {shown(&value)}"
-                    } else {
-                        "Proposed {shown(&value)}"
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A value as the user reads it: text as it is, nothing as "none", the rest
-/// as compact JSON, cut when long.
-fn shown(value: &Value) -> String {
-    let text = match value {
-        Value::Null => "none".to_owned(),
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
-    match text.char_indices().nth(SHOWN_VALUE) {
-        Some((cut, _)) => format!("{}…", &text[..cut]),
-        None => text,
     }
 }

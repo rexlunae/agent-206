@@ -53,11 +53,20 @@ pub(crate) fn PageFrame(
     title: String,
     description: String,
     #[props(default)] actions: Option<Element>,
+    /// The place whose requests the page lists, when the route alone does
+    /// not say (the work board's default project).
+    #[props(default)]
+    requests: Option<(a206_core::app::Place, Option<String>)>,
     children: Element,
 ) -> Element {
     rsx! { View { icon, title, actions,
         PageColumn {
             PageLead { "{description}" }
+            if let Some((place, id)) = requests {
+                crate::app_requests::RequestsAt { place, id }
+            } else {
+                crate::app_requests::RequestsOnPage {}
+            }
             {children}
         }
     } }
