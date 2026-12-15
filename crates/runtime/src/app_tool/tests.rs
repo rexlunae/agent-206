@@ -639,7 +639,22 @@ fn an_unusable_agent_says_why_without_its_text() {
     )
     .unwrap();
     let read = call(&host, app::READ, json!({"place": "agent", "id": "broken"})).unwrap();
+    // A value of the wrong type is named by its type, never quoted.
+    std::fs::write(
+        agents.join("typed.toml"),
+        format!("name = \"x\"\nrole = \"r\"\nfunction = \"{secret}\"\n"),
+    )
+    .unwrap();
+    let typed = call(&host, app::READ, json!({"place": "agent", "id": "typed"})).unwrap();
+    assert!(!typed.to_string().contains(&secret), "{typed}");
     let reasons = read["agent"]["unusable_because"].as_array().unwrap();
-    assert!(!reasons.is_empty(), "{read}");
+    // It says what is wrong, not only where.
+    assert!(reasons.len() >= 2, "{read}");
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("array")),
+        "{read}"
+    );
     assert!(!read.to_string().contains(&secret), "{read}");
 }

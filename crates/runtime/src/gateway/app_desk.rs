@@ -14,6 +14,33 @@ use serde_json::Value;
 /// Longest line of why an agent's file cannot be used, in characters.
 const MAX_REASON: usize = 240;
 
+/// `text` with whatever it quotes ("…", '…' or `…`) left out, so a parser's
+/// message names what is wrong without repeating the file's values.
+fn unquoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut open: Option<char> = None;
+    for c in text.chars() {
+        match open {
+            Some(quote) if c == quote => {
+                out.push('…');
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if matches!(c, '"' | '\'' | '`') {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push('…');
+    }
+    out
+}
+
 /// The state and settings the app tools read and change through.
 #[derive(Clone)]
 pub struct AppDesk {
@@ -108,8 +135,9 @@ impl AppDesk {
     }
 
     /// The agent `id` as its file defines it, or why its file cannot be
-    /// used: each cause's first line only, so a parse error never quotes
-    /// the file's text (its personality or instructions).
+    /// used: each cause's first line, and for a TOML error its message
+    /// without what it quotes, so nothing repeats the file's text (its
+    /// personality or instructions).
     pub fn agent(
         &self,
         id: &str,
@@ -124,7 +152,12 @@ impl AppDesk {
                 let mut reasons = Vec::new();
                 let mut next: Option<&dyn std::error::Error> = Some(cause.as_ref());
                 while let Some(error) = next {
-                    let text = error.to_string();
+                    // A TOML error's own text quotes the file; its message
+                    // alone says what is wrong, with quoted values removed.
+                    let text = match error.downcast_ref::<toml::de::Error>() {
+                        Some(parse) => unquoted(parse.message()),
+                        None => error.to_string(),
+                    };
                     let line = text.lines().next().unwrap_or_default();
                     reasons.push(line.chars().take(MAX_REASON).collect());
                     next = error.source();
@@ -339,5 +372,23 @@ mod tests {
             .map(|r| r.state)
             .collect();
         assert_eq!(states, [AppRequestState::Dismissed]);
+    }
+}
+
+#[cfg(test)]
+mod quoting {
+    use super::unquoted;
+
+    #[test]
+    fn quoted_values_are_left_out() {
+        assert_eq!(
+            unquoted("invalid type: string \"secret\", expected a sequence"),
+            "invalid type: string \"…\", expected a sequence"
+        );
+        assert_eq!(
+            unquoted("unknown field `pass`, expected one of `a`"),
+            "unknown field `…`, expected one of `…`"
+        );
+        assert_eq!(unquoted("unclosed 'tail"), "unclosed '…");
     }
 }
