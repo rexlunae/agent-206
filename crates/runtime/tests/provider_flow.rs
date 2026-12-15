@@ -568,7 +568,8 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
     let held = grants(&gateway);
     assert_eq!(held.len(), 1);
     assert!(held[0].write);
-    // A timed write grant stays beside the lasting read one.
+    // A timed write grant stays beside the lasting read one, and the same
+    // folder attached twice in one message adds one read grant.
     let timed = tempfile::tempdir().unwrap();
     let timed_path = std::fs::canonicalize(timed.path()).unwrap();
     let attach = |path: &std::path::Path| Command::AttachPaths {
@@ -600,10 +601,9 @@ async fn discovers_models_from_api_then_sends_and_persists_a_conversation() {
         attachments,
         images: vec![],
     };
-    assert!(matches!(
-        run(&gateway, send(timed_read.attachments)).await,
-        Reply::Thread(_)
-    ));
+    let twice = [timed_read.attachments.clone(), timed_read.attachments].concat();
+    let sent_twice = run(&gateway, send(twice)).await;
+    assert!(matches!(sent_twice, Reply::Thread(_)), "{sent_twice:?}");
     let mut on_timed: Vec<_> = grants(&gateway)
         .into_iter()
         .filter(|grant| grant.path == timed_path)

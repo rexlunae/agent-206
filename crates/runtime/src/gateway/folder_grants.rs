@@ -142,7 +142,9 @@ impl Gateway {
         for path in granted {
             let holder = FolderHolder::Conversation { id: thread };
             // Only a lasting grant already gives what attaching gives.
-            let held = previous.iter().any(|grant| {
+            // Read the live list, so a folder attached twice in one message
+            // gets one grant; `previous` stays the rollback snapshot.
+            let held = store.state.settings.folder_grants.iter().any(|grant| {
                 grant.holder == holder
                     && grant.expires_at.is_none()
                     && path.starts_with(&grant.path)
@@ -153,7 +155,7 @@ impl Gateway {
             // A timed write grant on the same folder stays beside the lasting
             // read one, so writing ends when it was meant to and reading
             // does not; `add` would replace it.
-            let timed_write = previous.iter().any(|grant| {
+            let timed_write = store.state.settings.folder_grants.iter().any(|grant| {
                 grant.holder == holder && grant.path == path && grant.write && grant.current(at)
             });
             let grant = crate::folders::for_conversation(thread, path, false, None, None, at);
