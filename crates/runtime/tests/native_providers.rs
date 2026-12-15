@@ -12,6 +12,8 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+/// Thought tokens the scripted Gemini stream reports beside its answer.
+const THOUGHTS: u64 = 7;
 #[derive(Clone)]
 struct Api {
     id: String,
@@ -151,7 +153,7 @@ async fn generate(
     let (head, tail) = api.text.split_at(api.text.len() / 2);
     sse([
         event(None, json!({"candidates": [{"content": {"parts": [{"thought": true, "text": Id::new_v4().to_string()}, {"text": head}]}}]})),
-        event(None, json!({"candidates": [{"content": {"parts": [{"text": tail}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": api.limit, "candidatesTokenCount": api.output}})),
+        event(None, json!({"candidates": [{"content": {"parts": [{"text": tail}]}, "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": api.limit, "candidatesTokenCount": api.output, "thoughtsTokenCount": THOUGHTS}})),
     ].concat())
 }
 #[tokio::test]
@@ -238,6 +240,10 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
         if protocol == ProviderApi::Anthropic {
             thread.effort = Some(api.effort.clone());
             assert_eq!(model.reasoning_efforts, vec![api.effort.clone()]);
+        } else {
+            // A thinking Gemini 3 model takes `thinkingLevel`.
+            assert_eq!(model.reasoning_efforts, ["low", "high"]);
+            thread.effort = Some("high".into());
         }
         let prompt = Id::new_v4().to_string();
         let (progress, mut deltas) = tokio::sync::mpsc::channel(64);
@@ -260,7 +266,13 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
         let (streamed, ..) = drain(&mut deltas);
         assert_eq!(streamed, api.text);
         assert_eq!(usage.input_tokens, Some(api.limit));
-        assert_eq!(usage.output_tokens, Some(api.output));
+        // Gemini counts thought tokens apart; they are output too.
+        let thoughts = if protocol == ProviderApi::Gemini {
+            THOUGHTS
+        } else {
+            0
+        };
+        assert_eq!(usage.output_tokens, Some(api.output + thoughts));
         let request = api.requests.lock().unwrap()[0].clone();
         match protocol {
             ProviderApi::Anthropic => {
@@ -272,9 +284,40 @@ async fn paginates_native_catalogs_and_dispatches_protocol_specific_text() {
             ProviderApi::Gemini => {
                 assert_eq!(request["systemInstruction"]["parts"][0]["text"], prompt);
                 assert_eq!(request["contents"][0]["parts"][0]["text"], api.text);
+                assert_eq!(
+                    request["generationConfig"]["thinkingConfig"],
+                    json!({"includeThoughts": true, "thinkingLevel": "high"})
+                );
             }
             _ => unreachable!(),
         }
+        // Once the listing no longer offers the conversation's effort (a
+        // model unloaded since), the request leaves it out (RUN-092).
+        let mut unlisted = model.clone();
+        unlisted.reasoning_efforts.clear();
+        provider::complete(
+            &config,
+            broker,
+            provider::Ask {
+                thread: &thread,
+                prompt: &prompt,
+                info: &unlisted,
+                tools: &[],
+                images: &provider::ImageData::default(),
+            },
+            &progress,
+            &RetryPolicy::NONE,
+        )
+        .await
+        .unwrap();
+        let request = api.requests.lock().unwrap()[1].clone();
+        assert!(request.get("output_config").is_none());
+        assert_eq!(
+            request.pointer("/generationConfig/thinkingConfig"),
+            (protocol == ProviderApi::Gemini)
+                .then(|| json!({"includeThoughts": true}))
+                .as_ref()
+        );
         task.abort();
     }
 }
@@ -694,6 +737,7 @@ fn model_info(api: ProviderApi, provider: Id) -> ModelInfo {
         output_cost_per_token: None,
         reasoning: None,
         reasoning_efforts: vec![],
+        reasoning_object: false,
         image_input: None,
     }
 }

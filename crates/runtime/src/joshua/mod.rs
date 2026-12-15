@@ -402,7 +402,7 @@ fn build_key(backends: &[JoshuaBackend]) -> String {
 /// Each build installs under its own Cargo root, relative to `$HOME`, so two
 /// instances on one host account never replace each other's executable.
 fn build_root(backends: &[JoshuaBackend]) -> String {
-    format!(".cargo/joshua-builds/{}", build_key(backends))
+    format!("{}/{}", a206_core::JOSHUA_BUILDS_DIR, build_key(backends))
 }
 
 /// The shell lines that set up `PATH` (and, for CUDA, the loader path) for a

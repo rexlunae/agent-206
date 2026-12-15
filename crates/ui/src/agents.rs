@@ -185,6 +185,7 @@ pub(crate) mod tests {
                 reviewers: Vec::new(),
                 skills: Vec::new(),
                 max_active: 2,
+                effort: None,
                 accepts_from: Vec::new(),
                 avatar: None,
                 disabled: false,

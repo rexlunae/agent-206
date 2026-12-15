@@ -699,9 +699,15 @@ route (`ui/src/route.rs`, `Route::of_place`).
   `PermissionDenied`.
 - `app_request` (ReadHarness, Allow) asks the user for a change at a place:
   proposed values for the settings shown there and `details` in words for
-  anything else, such as a credential's agent access list. It is checked and
-  shown as a card with the proposed values beside the current ones and a link
-  to the place; it changes nothing and does not wait.
+  anything else, such as a credential's agent access list. It is checked,
+  kept on the conversation (`Thread::app_requests`, at most 8 open) and shown
+  as a card with the proposed values beside the current ones and a link to
+  the place; it changes nothing and does not wait. The app lists open
+  requests on the page they concern and in the Inbox, where the user settles
+  each with `Command::SettleAppRequest`: apply (only when every value is a
+  theme, pin, default model, default tool budget or program directory
+  setting, saved through `save_settings`), done, or dismiss. `app_read` of
+  the place shows the conversation's requests and what became of them.
 
 ## Messages out (`send_message`)
 

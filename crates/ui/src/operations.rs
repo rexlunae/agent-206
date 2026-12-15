@@ -111,6 +111,7 @@ fn WorkBoard(project: Option<Uuid>) -> Element {
             icon: IconName::Check,
             title: "Work board",
             description: "A project's tickets, who holds each one now, and its goals, work items and delegation tree.",
+            requests: (a206_core::app::Place::Work, project.map(|id| id.to_string())),
             {body}
         } }
     };

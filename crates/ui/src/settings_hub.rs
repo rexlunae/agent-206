@@ -51,6 +51,7 @@ pub(crate) fn SettingsBody(section: SettingsSection) -> Element {
                     }
                 }
                 div { class: "a206-settings-panel",
+                    crate::app_requests::RequestsAt { place: crate::app_requests::section_place(active) }
                     match active {
                         SettingsSection::General => rsx! { GeneralContent {} },
                         SettingsSection::Connections => rsx! { crate::settings::ProvidersContent {} },

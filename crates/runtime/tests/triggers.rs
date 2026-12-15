@@ -106,6 +106,7 @@ async fn setup() -> Setup {
         reviewers: vec![],
         skills: vec![],
         max_active: 2,
+        effort: None,
         accepts_from: vec![],
         avatar: None,
         disabled: false,

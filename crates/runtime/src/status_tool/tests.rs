@@ -59,6 +59,7 @@ async fn a_conversation_reads_its_model_limits_permissions_and_subagents() {
             output_cost_per_token: None,
             reasoning: None,
             reasoning_efforts: vec![],
+            reasoning_object: false,
             image_input: None,
         }],
         balance: None,

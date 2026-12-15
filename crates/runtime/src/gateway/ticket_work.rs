@@ -1641,6 +1641,7 @@ mod tests {
             reviewers: vec![],
             skills: vec![],
             max_active: 1,
+            effort: None,
             accepts_from: vec![],
             avatar: None,
             disabled: false,
@@ -2011,6 +2012,7 @@ mod tests {
             output_cost_per_token: None,
             reasoning: None,
             reasoning_efforts: vec![],
+            reasoning_object: false,
             image_input: None,
         };
         {

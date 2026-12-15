@@ -27,6 +27,7 @@ fn draft(id: &str) -> AgentDraft {
         reviewers: vec![],
         skills: vec![],
         max_active: 1,
+        effort: None,
         accepts_from: vec![],
         avatar: None,
         disabled: false,
@@ -291,7 +292,37 @@ fn full(id: &str) -> AgentDraft {
         .map(|i| name("g", i, MAX_LISTED_NAME))
         .collect();
     full.avatar = Some("v".repeat(MAX_AVATAR));
+    full.effort = Some("e".repeat(MAX_EFFORT));
     full
+}
+
+#[test]
+fn an_effort_goes_with_a_model() {
+    let model = nonce();
+    let agent = parse(source(
+        "e",
+        &format!("name = \"E\"\nrole = \"e\"\nfunction = \"chat\"\nmodel = \"{model}\"\neffort = \" high \"\n"),
+    ))
+    .unwrap();
+    assert_eq!(agent.definition.effort.as_deref(), Some("high"));
+    assert!(
+        to_toml(agent.definition)
+            .unwrap()
+            .contains("effort = \"high\"")
+    );
+    // Without a model it is for nothing; past the limit it is no level.
+    for text in [
+        "name = \"E\"\nrole = \"e\"\nfunction = \"chat\"\neffort = \"high\"\n".to_owned(),
+        format!(
+            "name = \"E\"\nrole = \"e\"\nfunction = \"chat\"\nmodel = \"{model}\"\neffort = \"{}\"\n",
+            "e".repeat(MAX_EFFORT + 1)
+        ),
+    ] {
+        assert!(
+            matches!(parse(source("e", &text)), Err(AgentError::Effort)),
+            "{text}"
+        );
+    }
 }
 
 #[test]

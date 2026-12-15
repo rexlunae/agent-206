@@ -63,6 +63,7 @@ impl Desk {
             reviewers: vec![],
             skills: vec![],
             max_active: 1,
+            effort: None,
             accepts_from: vec![],
             avatar: None,
             disabled: false,
