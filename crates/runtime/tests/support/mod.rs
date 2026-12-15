@@ -423,6 +423,7 @@ pub async fn connect_reporting(
         base_url: format!("http://{address}/v1"),
         credential: None,
         api,
+        shared: false,
     });
     assert_eq!(
         request(gateway, Command::SaveSettings(Box::new(settings))).await,

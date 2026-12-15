@@ -288,6 +288,7 @@ mod tests {
             base_url: format!("http://{address}/v1"),
             credential: None,
             api: ProviderApi::OpenAi,
+            shared: false,
         };
         let info = crate::provider::catalog(
             &config,

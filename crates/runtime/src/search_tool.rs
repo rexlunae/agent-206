@@ -567,6 +567,7 @@ async fn search(
             anthropic_version: None,
             body: body.map(|b| b.to_string().into_bytes()),
             on_behalf,
+            shared: false,
         }))
         .await
         .map_err(SearchToolError::Broker)?;

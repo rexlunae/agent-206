@@ -1251,6 +1251,12 @@ impl Gateway {
     /// Refresh each stale catalog not attempted within `REFRESH_RETRY`.
     /// Failed refreshes keep the expired cache and are recorded, not returned.
     pub async fn refresh_stale_catalogs(&self) -> Result<()> {
+        if let Err(error) = self.sync_shared_providers().await {
+            tracing::info!(
+                error = &error as &dyn std::error::Error,
+                "could not list the main profile's providers"
+            );
+        }
         let snapshot = self.snapshot()?;
         let now = provider::now();
         for config in snapshot.settings.providers {
@@ -1284,6 +1290,67 @@ impl Gateway {
                 }
             }
         }
+        Ok(())
+    }
+    /// In a sealed environment: replace the main profile's providers with
+    /// those the main broker lists now, each marked shared (ENV-017). Their
+    /// calls go through the main vault; their keys never come here.
+    pub async fn sync_shared_providers(&self) -> Result<()> {
+        if !self.sealed {
+            return Ok(());
+        }
+        let root = self.lock()?.root.clone();
+        let pairing = self.pairing()?;
+        // Fails closed: what cannot be listed now is not offered (ENV-017).
+        let (listed, failed) = match provider::shared_providers(&root, pairing.as_ref()).await {
+            Ok(listed) => (listed, None),
+            Err(error) => (vec![], Some(error)),
+        };
+        self.replace_shared_providers(listed)?;
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+    /// Replace the shared providers with `listed`, marked shared, leaving
+    /// the environment's own as they are.
+    fn replace_shared_providers(&self, listed: Vec<ProviderConfig>) -> Result<()> {
+        let mut store = self.lock()?;
+        let own: BTreeSet<Id> = (store.state.settings.providers.iter())
+            .filter(|p| !p.shared)
+            .map(|p| p.id)
+            .collect();
+        let listed: Vec<ProviderConfig> = listed
+            .into_iter()
+            .filter(|p| !own.contains(&p.id))
+            .map(|p| ProviderConfig { shared: true, ..p })
+            .collect();
+        let current: Vec<ProviderConfig> = (store.state.settings.providers.iter())
+            .filter(|p| p.shared)
+            .cloned()
+            .collect();
+        if current == listed {
+            return Ok(());
+        }
+        // A changed or removed provider's facts came from the old source,
+        // and its runs stop: they hold its old definition.
+        let gone: Vec<Id> = (current.iter())
+            .filter(|p| !listed.contains(p))
+            .map(|p| p.id)
+            .collect();
+        for id in &gone {
+            self.cancel_runs_for_provider(&store, *id)?;
+        }
+        {
+            let mut refreshed = self.refreshed.lock().map_err(poisoned("catalog refresh"))?;
+            for id in &gone {
+                refreshed.remove(id);
+            }
+        }
+        store.state.catalogs.retain(|c| !gone.contains(&c.provider));
+        store.state.settings.providers.retain(|p| !p.shared);
+        store.state.settings.providers.extend(listed);
+        store.persist(Some(EventKind::SettingsChanged))?;
         Ok(())
     }
     pub fn stop_signal(&self) -> tokio_util::sync::CancellationToken {
@@ -1419,6 +1486,7 @@ impl Gateway {
                 base_url,
                 credential: config.credential,
                 api: ProviderApi::default(),
+                shared: false,
             });
             store.state.joshua_instances[idx].provider_id = Some(id);
             id
@@ -2753,6 +2821,16 @@ impl Gateway {
         also: impl FnOnce(&Store) -> Result<M>,
     ) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
+        // The main profile's providers come from the main broker, never
+        // from a settings edit (ENV-017): kept as they are below, and their
+        // ids stay theirs whatever the edit marks.
+        let shared_ids: BTreeSet<Id> = (self.lock()?.state.settings.providers.iter())
+            .filter(|p| p.shared)
+            .map(|p| p.id)
+            .collect();
+        settings
+            .providers
+            .retain(|p| !p.shared && !shared_ids.contains(&p.id));
         messengers::validate(&settings.messengers)?;
         // A messenger chat starts a plain conversation (INT-070 binds it to
         // an agent later), which never runs in an agent-only mode.
@@ -2821,13 +2899,28 @@ impl Gateway {
                 "default tool budget rounds and tool calls must be 1..=256 and tokens nonzero",
             ),
         )?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut store = self.lock()?;
+        settings.providers.extend(
+            (store.state.settings.providers.iter())
+                .filter(|p| p.shared && !ids.contains(&p.id))
+                .cloned(),
+        );
+        // A default whose provider is gone is cleared, unless it was already
+        // gone before this edit and the edit kept it: a shared provider the
+        // environment cannot list for now comes back with its default.
         if let Some(ref model) = settings.default_model
             && !settings.providers.iter().any(|p| p.id == model.provider)
+            && (store.state.settings.default_model.as_ref() != Some(model)
+                || store
+                    .state
+                    .settings
+                    .providers
+                    .iter()
+                    .any(|p| p.id == model.provider))
         {
             settings.default_model = None;
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let mut store = self.lock()?;
         let mut hidden = a206_sandbox::hidden_home_paths();
         hidden.push(store.root.clone());
         settings.program_directories = crate::exec_tool::programs::validate(
@@ -5318,6 +5411,118 @@ mod tests {
         assert!(!Gateway::open(plain.path()).unwrap().sealed);
     }
 
+    /// ENV-017: the main profile's providers come only from the main broker;
+    /// a settings edit can neither add, change nor remove one.
+    #[tokio::test]
+    async fn settings_edits_keep_the_shared_providers_as_listed() {
+        let shared = ProviderConfig {
+            id: Id::new_v4(),
+            label: "Main".into(),
+            base_url: "https://api.example.com/v1".into(),
+            credential: Some("main-key".into()),
+            api: ProviderApi::OpenAi,
+            shared: true,
+        };
+        let save = |gateway: &Gateway, settings: Settings| {
+            let gateway = gateway.clone();
+            async move {
+                gateway
+                    .request(Request {
+                        id: Id::new_v4(),
+                        body: Command::SaveSettings(Box::new(settings)),
+                    })
+                    .await
+                    .body
+            }
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(directory.path()).unwrap();
+        gateway
+            .lock()
+            .unwrap()
+            .state
+            .settings
+            .providers
+            .push(shared.clone());
+        // Removing it and choosing it as the default keeps both.
+        let mut settings = gateway.snapshot().unwrap().settings;
+        settings.providers.clear();
+        settings.default_model = Some(ModelKey {
+            provider: shared.id,
+            model: "m".into(),
+        });
+        assert!(matches!(save(&gateway, settings).await, Reply::Ok));
+        let settings = gateway.snapshot().unwrap().settings;
+        assert_eq!(settings.providers, std::slice::from_ref(&shared));
+        assert!(settings.default_model.is_some());
+        // Changing it, even unmarked, or forging another, changes nothing.
+        let mut edited = settings.clone();
+        edited.providers[0].credential = Some("other".into());
+        edited.providers[0].shared = false;
+        edited.providers.push(ProviderConfig {
+            id: Id::new_v4(),
+            ..shared.clone()
+        });
+        assert!(matches!(save(&gateway, edited).await, Reply::Ok));
+        assert_eq!(
+            gateway.snapshot().unwrap().settings.providers,
+            std::slice::from_ref(&shared)
+        );
+        // Outside an environment, sync lists nothing and leaves it alone.
+        gateway.sync_shared_providers().await.unwrap();
+        assert_eq!(
+            gateway.snapshot().unwrap().settings.providers,
+            std::slice::from_ref(&shared)
+        );
+        // While it cannot be listed, an unrelated edit keeps its default.
+        gateway.replace_shared_providers(vec![]).unwrap();
+        let mut settings = gateway.snapshot().unwrap().settings;
+        settings.prompts[0].prompt = "edited".into();
+        assert!(matches!(save(&gateway, settings).await, Reply::Ok));
+        assert_eq!(
+            gateway
+                .snapshot()
+                .unwrap()
+                .settings
+                .default_model
+                .map(|key| key.provider),
+            Some(shared.id)
+        );
+    }
+
+    /// ENV-017: a sealed gateway that cannot list the main profile's
+    /// providers drops them; its own stay.
+    #[tokio::test]
+    async fn shared_providers_are_dropped_when_they_cannot_be_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let key = crate::store::StoreKey::new(format!(
+            "{}{}",
+            Id::new_v4().simple(),
+            Id::new_v4().simple()
+        ))
+        .unwrap();
+        let gateway = Gateway::open_sealed(directory.path(), &key).unwrap();
+        let provider = |shared| ProviderConfig {
+            id: Id::new_v4(),
+            label: "P".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared,
+        };
+        let own = provider(false);
+        gateway
+            .lock()
+            .unwrap()
+            .state
+            .settings
+            .providers
+            .extend([own.clone(), provider(true)]);
+        // No broker answers here.
+        assert!(gateway.sync_shared_providers().await.is_err());
+        assert_eq!(gateway.snapshot().unwrap().settings.providers, [own]);
+    }
+
     /// ENV-022: runs in progress when an environment locks are recorded as
     /// stopped by the lock, kept through the restart that follows unlock,
     /// and cleared by the conversation's next run, never resumed unasked.
@@ -6339,6 +6544,7 @@ mod tests {
                 base_url: "http://127.0.0.1:9999/v1".into(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
             store.persist(None).unwrap();
         }
@@ -6665,6 +6871,7 @@ mod tests {
                 base_url: "http://127.0.0.1:1/v1".into(),
                 credential: None,
                 api: Default::default(),
+                shared: false,
             });
             store.state.catalogs.push(Catalog {
                 provider: provider_id,
@@ -6802,6 +7009,7 @@ mod tests {
                 base_url: "http://127.0.0.1:18331/v1".into(),
                 credential: None,
                 api: Default::default(),
+                shared: false,
             });
             let now = now();
             store.state.catalogs.push(Catalog {
@@ -7014,6 +7222,7 @@ mod tests {
                 base_url: "http://127.0.0.1:18332/v1".into(),
                 credential: None,
                 api: Default::default(),
+                shared: false,
             });
             let ts = now();
             store.state.catalogs.push(Catalog {

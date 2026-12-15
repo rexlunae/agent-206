@@ -274,8 +274,10 @@ fn costs_label(total: &UsageTotal, providers: &[a206_core::ProviderConfig]) -> O
             let name = providers
                 .iter()
                 .find(|p| p.id == cost.provider)
-                .map(|p| p.label.as_str())
-                .unwrap_or("Removed connection");
+                .map_or_else(
+                    || "Removed connection".to_owned(),
+                    |p| crate::shared_providers::named(p, p.label.clone()),
+                );
             format!("{name}: {value}")
         })
         .collect::<Vec<_>>()

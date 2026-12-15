@@ -184,9 +184,10 @@ fn ConversationDefaultsCard() -> Element {
     let catalog_models = crate::use_snapshot(|s| {
         let mut items: Vec<(String, String, a206_core::ModelKey)> = Vec::new();
         for catalog in &s.catalogs {
-            let provider_label = s
-                .provider(catalog.provider)
-                .map_or("Connection", |p| p.label.as_str());
+            let provider_label = s.provider(catalog.provider).map_or_else(
+                || "Connection".to_owned(),
+                |p| crate::shared_providers::named(p, p.label.clone()),
+            );
             for model in &catalog.models {
                 let encoded = format!("{}::{}", model.key.provider, model.key.model);
                 let label = format!("{provider_label} · {}", model.name);
@@ -544,6 +545,7 @@ mod tests {
             base_url: "http://127.0.0.1:11434".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         });
         let mut page = Live::page(snapshot, || rsx! { ProviderRemovalHost {} });
         page.click_id(&format!("edit-provider-{id}"));

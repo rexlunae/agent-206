@@ -758,6 +758,7 @@ impl Forge {
                 anthropic_version: None,
                 body,
                 on_behalf: None,
+                shared: false,
             })
             .await?)
     }

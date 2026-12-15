@@ -510,6 +510,7 @@ async fn web_controls_require_authority_and_deduplicate_restart() -> Result<()> 
         base_url: format!("http://{address}/v1"),
         credential: None,
         api: Default::default(),
+        shared: false,
     });
     ensure!(
         socket_request(

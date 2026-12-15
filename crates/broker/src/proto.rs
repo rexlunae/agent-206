@@ -43,12 +43,15 @@ use zeroize::Zeroizing;
 /// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]); 38 adds sealed
 /// environments ([`Request::Environments`] and the requests after it); 39
 /// locks idle environments and adds [`Request::EnvironmentInput`],
-/// [`Request::VouchEnvironment`] and [`Request::VouchedStepUp`].
+/// [`Request::VouchEnvironment`] and [`Request::VouchedStepUp`]; 40 lets
+/// an environment use the main profile's providers
+/// ([`Request::EnvironmentRelay`], [`Request::SharedProviders`],
+/// [`ProviderCall::shared`]).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 39;
+pub const BROKER_VERSION: u16 = 40;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -128,6 +131,17 @@ pub const ENVIRONMENTS_VERSION: u16 = 38;
 /// First version that locks an environment after its lock period without
 /// user input (ENV-021) and takes [`Request::EnvironmentInput`].
 pub const INACTIVITY_VERSION: u16 = 39;
+/// First version that lets a sealed environment use the main profile's
+/// providers (ENV-017): [`Request::EnvironmentRelay`],
+/// [`Request::SharedProviders`] and [`ProviderCall::shared`].
+pub const SHARED_PROVIDERS_VERSION: u16 = 40;
+/// The file in a profile's directory where its gateway writes its model
+/// providers, without secrets, for its vault broker to list to sealed
+/// environments (ENV-017).
+pub const SHARED_PROVIDERS_FILE: &str = "shared-providers.toml";
+/// Written beside [`SHARED_PROVIDERS_FILE`] once the gateway has written it:
+/// from then on a missing listing means none, never an older source.
+pub const SHARED_PROVIDERS_MARKER: &str = "shared-providers.listed";
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -382,6 +396,12 @@ pub struct ProviderCall {
     /// Since [`AGENT_USE_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf: Option<UseFor>,
+    /// Since [`SHARED_PROVIDERS_VERSION`], from a sealed environment's
+    /// gateway to its own broker only: `credential` is one of the main
+    /// vault's, and the call goes to the main broker, which attaches it
+    /// (ENV-017). The key never reaches the environment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// One HTTP exchange of MCP's Streamable HTTP transport with a server the
@@ -840,6 +860,21 @@ pub enum Request {
     /// broker: the key that seals the environment's state (ENV-013), held
     /// only in the gateway's memory. Answered `StoreKey`.
     StoreKey,
+    /// Gateway role, version 40, on the main broker only: an environment's
+    /// broker proves the relay token the main broker gave it over its pipe.
+    /// The connection may then only list shared providers and make their
+    /// calls, as the user's own use, while that environment stays unlocked
+    /// (ENV-017).
+    EnvironmentRelay {
+        environment: uuid::Uuid,
+        token: WireSecret,
+    },
+    /// Gateway role, version 40: the main profile's provider accounts an
+    /// environment may use (ENV-017), without secrets. Asked of an
+    /// environment's broker by its paired gateway, which asks the main
+    /// broker on a relay connection. Answered `SharedProviders`; refused
+    /// with `Environment(Relay)` when the environment may not use them.
+    SharedProviders,
 }
 
 // Native authentication codes retain their existing string wire representation.
@@ -873,6 +908,8 @@ impl std::fmt::Debug for Request {
             Self::VouchEnvironment { .. } => "VouchEnvironment",
             Self::VouchedStepUp { .. } => "VouchedStepUp",
             Self::StoreKey => "StoreKey",
+            Self::EnvironmentRelay { .. } => "EnvironmentRelay",
+            Self::SharedProviders => "SharedProviders",
             Self::Shutdown => "Shutdown",
             Self::StepUp { .. } => "StepUp",
             Self::BeginTotp { .. } => "BeginTotp",
@@ -1119,6 +1156,17 @@ pub enum EnvironmentFailure {
     /// Since version 39.
     #[error("the environment is locked")]
     Locked,
+    /// Since version 40: a shared provider's call could not reach the main
+    /// vault broker, or the environment may not use shared providers.
+    #[error("the main profile's providers are not available to this environment now")]
+    Relay,
+    /// A shared provider's key cannot be kept out of its replies: it is
+    /// too short, or has characters a reply could write another way
+    /// (ENV-017).
+    #[error(
+        "this main profile provider's key can't be shared with an environment safely; give it a longer, plain key in the main profile, or add the provider inside the environment"
+    )]
+    UnsharableKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -1221,6 +1269,8 @@ pub enum Reply {
     },
     /// A token that steps up on the environment's own broker, since
     /// version 39.
+    /// The main profile's provider accounts, without secrets (ENV-017).
+    SharedProviders(Vec<a206_core::ProviderConfig>),
     EnvironmentVouch {
         token: WireSecret,
     },

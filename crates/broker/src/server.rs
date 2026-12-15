@@ -71,6 +71,9 @@ struct Shared {
     /// On an environment's broker: the one step-up token the main broker
     /// vouched for, with when it expires (ENV-015).
     vouch: Mutex<Option<(Zeroizing<String>, Instant)>>,
+    /// On an environment's broker: how to reach the main broker for the
+    /// main profile's providers (ENV-017), set once as it opens.
+    relay: std::sync::OnceLock<environments::RelayTo>,
 }
 
 /// How many withdrawn lease IDs the broker remembers. A withdrawal follows
@@ -151,6 +154,9 @@ struct Session {
     anchor: Option<u64>,
     /// The connected process, from the kernel's socket credentials.
     peer: Option<i32>,
+    /// On the main broker: the environment, and its run, this connection
+    /// relays shared provider calls for (ENV-017). It may do nothing else.
+    relay: Option<(uuid::Uuid, u64)>,
 }
 
 struct Outbound {
@@ -172,6 +178,111 @@ struct Outbound {
     stream: bool,
     /// An MCP exchange: its session and extra headers. Always streamed.
     mcp: Option<McpOut>,
+    /// Removes the credential from the reply wherever it appears.
+    redact: Option<Redactor>,
+    /// A relayed send's own token, cancelled once it is done so its watch
+    /// on the environment's run ends too.
+    finished: Option<CancellationToken>,
+}
+
+/// The shortest key a relay connection may use (ENV-017): any shorter
+/// could match a protocol word such as `data`, and removing it would break
+/// the reply.
+const MIN_RELAYED_SECRET: usize = 16;
+
+/// What a redacted credential becomes in a reply.
+const REDACTED: &[u8] = b"[redacted]";
+
+/// Whether a relay may use `secret`: long enough not to match a reply's
+/// own protocol words, and printable ASCII without the characters JSON
+/// writes another way except `/`, whose escaped form is removed too.
+fn relayable(secret: &[u8]) -> bool {
+    secret.len() >= MIN_RELAYED_SECRET
+        && secret
+            .iter()
+            .all(|byte| (0x20..0x7f).contains(byte) && !matches!(byte, b'"' | b'\\'))
+}
+
+/// Removes a secret, as written and as JSON escapes it, from a body that
+/// arrives in parts: it holds back only a tail of each part that could
+/// begin one until the next part shows whether it does.
+struct Redactor {
+    forms: Vec<Zeroizing<Vec<u8>>>,
+    held: Zeroizing<Vec<u8>>,
+}
+
+impl Redactor {
+    fn new(secret: Zeroizing<Vec<u8>>) -> Self {
+        let mut forms = vec![];
+        if secret.contains(&b'/') {
+            let mut escaped = Zeroizing::new(Vec::with_capacity(secret.len() * 2));
+            for &byte in secret.iter() {
+                if byte == b'/' {
+                    escaped.push(b'\\');
+                }
+                escaped.push(byte);
+            }
+            forms.push(escaped);
+        }
+        forms.push(secret);
+        Self {
+            forms,
+            held: Zeroizing::new(vec![]),
+        }
+    }
+
+    /// `part`, with every whole secret replaced, less what is held back.
+    fn feed(&mut self, part: &[u8]) -> Vec<u8> {
+        self.held.extend_from_slice(part);
+        let mut replaced = Zeroizing::new(self.held.to_vec());
+        for form in &self.forms {
+            *replaced = replace(&replaced, form);
+        }
+        // The longest tail that a form begins with.
+        let keep = self
+            .forms
+            .iter()
+            .map(|form| {
+                (1..form.len().min(replaced.len() + 1))
+                    .rev()
+                    .find(|&n| replaced.ends_with(&form[..n]))
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let (out, rest) = replaced.split_at(replaced.len() - keep);
+        let out = out.to_vec();
+        *self.held = rest.to_vec();
+        out
+    }
+
+    /// What was held back: too short to hold the secret.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut *self.held)
+    }
+
+    /// A whole body, redacted.
+    fn whole(&mut self, body: &[u8]) -> Vec<u8> {
+        let mut out = self.feed(body);
+        out.extend(self.finish());
+        out
+    }
+}
+
+/// `body` with every `secret` replaced by [`REDACTED`].
+fn replace(body: &[u8], secret: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut at = 0;
+    while at < body.len() {
+        if body[at..].starts_with(secret) {
+            out.extend_from_slice(REDACTED);
+            at += secret.len();
+        } else {
+            out.push(body[at]);
+            at += 1;
+        }
+    }
+    out
 }
 
 /// What an MCP exchange sends besides an ordinary call.
@@ -196,6 +307,8 @@ enum Outcome {
     Environment(Box<environments::Unlock>),
     /// A vouched step-up token from the unlocked environment's broker.
     Vouch(uuid::Uuid),
+    /// On an environment's broker: ask the main broker (ENV-017).
+    Forward(Box<environments::Forward>),
 }
 
 type Handled = Result<Outcome, BrokerError>;
@@ -309,6 +422,13 @@ fn agent_list_version(session: &Session) -> Result<(), BrokerError> {
 
 fn environments_version(session: &Session) -> Result<(), BrokerError> {
     if session.version < crate::proto::ENVIRONMENTS_VERSION {
+        return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+    }
+    Ok(())
+}
+
+fn shared_providers_version(session: &Session) -> Result<(), BrokerError> {
+    if session.version < crate::proto::SHARED_PROVIDERS_VERSION {
         return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
     }
     Ok(())
@@ -610,7 +730,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                     Outcome::Send(_)
                     | Outcome::Socket(_)
                     | Outcome::Environment(_)
-                    | Outcome::Vouch(_) => Reply::Error(BrokerError::Forbidden),
+                    | Outcome::Vouch(_)
+                    | Outcome::Forward(_) => Reply::Error(BrokerError::Forbidden),
                 }));
                 let bytes = channel
                     .seal(&reply)
@@ -648,7 +769,9 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
             | Request::AgentNamed { .. }
-            | Request::StoreKey,
+            | Request::StoreKey
+            | Request::EnvironmentRelay { .. }
+            | Request::SharedProviders,
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
         (Role::Gateway, _)
@@ -674,11 +797,26 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::ChangeOwned { .. }
             | Request::StoreOwned { .. }
             | Request::AgentNamed { .. }
-            | Request::StoreKey,
+            | Request::StoreKey
+            | Request::EnvironmentRelay { .. }
+            | Request::SharedProviders,
         ) => {
             return Err(BrokerError::Forbidden);
         }
         _ => {}
+    }
+    // A relay connection lists shared providers and makes their calls,
+    // nothing else (ENV-017).
+    if session.relay.is_some()
+        && !matches!(
+            request,
+            Request::Status
+                | Request::Provider(_)
+                | Request::ProviderStream(_)
+                | Request::SharedProviders
+        )
+    {
+        return Err(BrokerError::Forbidden);
     }
     if shared.sealed {
         match request {
@@ -701,7 +839,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::LockEnvironment { .. }
             | Request::LockEnvironments
             | Request::EnvironmentInput { .. }
-            | Request::VouchEnvironment { .. } => {
+            | Request::VouchEnvironment { .. }
+            | Request::EnvironmentRelay { .. } => {
                 return Err(BrokerError::Environment(EnvironmentFailure::Sealed));
             }
             // A locked environment cannot be unlocked here: it ends.
@@ -809,6 +948,25 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             environments_version(session)?;
             shared.environments.lock_all();
             ok()
+        }
+        Request::EnvironmentRelay { environment, token } => {
+            shared_providers_version(session)?;
+            let serial = shared
+                .environments
+                .relay(environment, token.expose())
+                .ok_or(BrokerError::Forbidden)?;
+            session.relay = Some((environment, serial));
+            ok()
+        }
+        Request::SharedProviders => {
+            shared_providers_version(session)?;
+            if shared.sealed {
+                drop(paired(shared, session)?);
+                return Ok(Outcome::Forward(Box::new(environments::Forward::List)));
+            }
+            drop(relayed(shared, session)?);
+            environments::main_providers(&shared.root)
+                .map(|providers| Outcome::Reply(Reply::SharedProviders(providers)))
         }
         Request::VouchEnvironment { id } => {
             inactivity_version(session)?;
@@ -1624,6 +1782,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             }
             ok()
         }
+        Request::Provider(call) if call.shared => forward(shared, session, call, false),
+        Request::ProviderStream(call) if call.shared => forward(shared, session, call, true),
         Request::Provider(call) => provider(shared, session, call, false),
         Request::ProviderStream(call) => provider(shared, session, call, true),
         Request::McpStream(call) => mcp(shared, session, call),
@@ -1658,6 +1818,45 @@ fn paired<'a>(
         return Err(BrokerError::GatewayNotPaired);
     }
     Ok((vault, epoch))
+}
+
+/// On the main broker, for a relay connection (ENV-017): the unlocked
+/// vault and its epoch, while the environment it relays for is still the
+/// same unlocked run.
+fn relayed<'a>(
+    shared: &'a Shared,
+    session: &Session,
+) -> Result<(MutexGuard<'a, Vault>, u64), BrokerError> {
+    let Some((environment, serial)) = session.relay else {
+        return Err(BrokerError::Forbidden);
+    };
+    let vault = shared.vault();
+    if vault.is_locked() {
+        return Err(BrokerError::Locked);
+    }
+    if !shared.environments.relaying(environment, serial) {
+        return Err(BrokerError::Environment(EnvironmentFailure::Locked));
+    }
+    let epoch = shared.epoch(vault.generation());
+    Ok((vault, epoch))
+}
+
+/// On an environment's broker: a shared provider's call from its paired
+/// gateway, sent on to the main broker (ENV-017).
+fn forward(shared: &Shared, session: &Session, call: ProviderCall, stream: bool) -> Handled {
+    shared_providers_version(session)?;
+    if !shared.sealed {
+        return Err(BrokerError::Forbidden);
+    }
+    let (vault, epoch) = paired(shared, session)?;
+    drop(vault);
+    // A lock, or the gateway's pairing replaced or voided, ends it.
+    let cancel = shared.in_flight(epoch);
+    Ok(Outcome::Forward(Box::new(environments::Forward::Call {
+        call,
+        stream,
+        cancel,
+    })))
 }
 
 /// An HTTPS (or loopback HTTP) URL without credentials or a fragment.
@@ -1710,7 +1909,18 @@ fn socket(shared: &Shared, session: &Session, call: SocketCall) -> Handled {
 
 /// Validate a provider call and attach its credential for the exact origin.
 fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool) -> Handled {
-    let (mut vault, epoch) = paired(shared, session)?;
+    let (mut vault, epoch) = if session.relay.is_some() {
+        relayed(shared, session)?
+    } else {
+        paired(shared, session)?
+    };
+    // A relayed call is the user's own use: an environment's agents are not
+    // the main vault's to know (ENV-017).
+    let on_behalf = if session.relay.is_some() {
+        None
+    } else {
+        call.on_behalf.as_ref()
+    };
     let url = request_url(&call.url)?;
     if call
         .body
@@ -1723,26 +1933,54 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         return Err(BrokerError::Invalid(InvalidRequest::WebhookPath));
     }
     let origin = url.origin().ascii_serialization();
-    agent_use(
-        &mut vault,
-        session,
-        &call.credential,
-        &origin,
-        call.on_behalf.as_ref(),
-    )?;
+    if session.relay.is_some() {
+        environments::shared_call(&shared.root, &call.credential, &origin)?;
+    }
+    agent_use(&mut vault, session, &call.credential, &origin, on_behalf)?;
     // The epoch was read with the pairing check, so a later lock,
     // replacement or void always cancels this send.
     let cancel = shared.in_flight(epoch);
-    let value = vault
+    let relayed = session.relay.is_some();
+    // A relayed send also ends with the environment's run (ENV-017).
+    let mut watch = None;
+    let cancel = match session.relay {
+        Some((environment, serial)) => {
+            let own = cancel.child_token();
+            let run = shared
+                .environments
+                .run_ended(environment, serial)
+                .ok_or(BrokerError::Environment(EnvironmentFailure::Locked))?;
+            let ended = own.clone();
+            // Any refusal below ends the watch with it.
+            watch = Some(own.clone().drop_guard());
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = run.cancelled() => ended.cancel(),
+                    () = ended.cancelled() => {}
+                }
+            });
+            own
+        }
+        None => cancel,
+    };
+    let (value, redact) = vault
         .use_for_destination(&call.credential, &origin, |s| {
-            Zeroizing::new(match call.auth {
+            let value = Zeroizing::new(match call.auth {
                 AuthScheme::Bearer => format!("Bearer {}", s.expose(str::to_owned)),
                 AuthScheme::DiscordBot => format!("Bot {}", s.expose(str::to_owned)),
                 _ => s.expose(str::to_owned),
-            })
+            });
+            // A relayed reply crosses into an environment, which must never
+            // see the main vault's key, even echoed back (ENV-017).
+            let redact = relayed.then(|| Zeroizing::new(s.expose(|s| s.as_bytes().to_vec())));
+            (value, redact)
         })
         .map_err(vault_error)?;
     drop(vault);
+    // A key that cannot be removed from a reply safely is not relayed.
+    if redact.as_ref().is_some_and(|secret| !relayable(secret)) {
+        return Err(BrokerError::Environment(EnvironmentFailure::UnsharableKey));
+    }
     let (url, header) = match call.auth {
         AuthScheme::Bearer | AuthScheme::DiscordBot => (url, Some(("authorization", value))),
         AuthScheme::ApiKeyHeader => (url, Some(("x-api-key", value))),
@@ -1756,6 +1994,9 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         HttpMethod::Post => reqwest::Method::POST,
         HttpMethod::Put => reqwest::Method::PUT,
     };
+    let finished = relayed.then(|| cancel.clone());
+    // From here the send's own guard ends the watch.
+    watch.map(tokio_util::sync::DropGuard::disarm);
     Ok(Outcome::Send(Box::new(Outbound {
         method,
         url,
@@ -1768,6 +2009,8 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         cancel,
         stream,
         mcp: None,
+        redact: redact.map(Redactor::new),
+        finished,
     })))
 }
 
@@ -1838,6 +2081,8 @@ fn mcp(shared: &Shared, session: &Session, call: McpCall) -> Handled {
             session: call.session,
             headers,
         }),
+        redact: None,
+        finished: None,
     })))
 }
 
@@ -2000,6 +2245,8 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         cancel,
         stream: false,
         mcp: None,
+        redact: None,
+        finished: None,
     })))
 }
 
@@ -2114,7 +2361,8 @@ fn revoked(shared: &Shared) -> BrokerError {
 
 /// Send a prepared request unless its epoch ended first; a lock, pairing
 /// replacement or pairing void while it is in flight abandons it.
-async fn send(shared: &Shared, out: Outbound) -> Result<Reply, BrokerError> {
+async fn send(shared: &Shared, mut out: Outbound) -> Result<Reply, BrokerError> {
+    let _finished = out.finished.take().map(CancellationToken::drop_guard);
     let cancel = out.cancel.clone();
     if !cancel.is_cancelled() {
         tokio::select! {
@@ -2166,8 +2414,9 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
     request.send().await.map_err(upstream)
 }
 
-async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, BrokerError> {
+async fn transmit(http: &reqwest::Client, mut out: Outbound) -> Result<Reply, BrokerError> {
     let expect = out.expect;
+    let redact = out.redact.take();
     let response = request(http, out).await?;
     let status = response.status().as_u16();
     // Never relay upstream error bodies: they can echo credentials or prompts.
@@ -2198,6 +2447,9 @@ async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, Broker
         }
         body.extend_from_slice(&part);
     }
+    if let Some(mut redact) = redact {
+        body = redact.whole(&body);
+    }
     Ok(Reply::Provider { status, body })
 }
 
@@ -2207,12 +2459,14 @@ async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, Broker
 /// broker is stopping, or a revocation interrupted a frame mid-write.
 async fn relay(
     shared: &Shared,
-    out: Outbound,
+    mut out: Outbound,
     id: uuid::Uuid,
     writer: &mut OwnedWriteHalf,
     inbox: &mut Inbox,
 ) -> std::io::Result<bool> {
+    let _finished = out.finished.take().map(CancellationToken::drop_guard);
     let cancel = out.cancel.clone();
+    let mut redact = out.redact.take();
     let mcp = out.mcp.is_some();
     let response = tokio::select! {
         biased;
@@ -2240,7 +2494,8 @@ async fn relay(
         return write(writer, id, end).await.map(|()| true);
     }
     let mut body = response.bytes_stream();
-    let (mut chunks, mut total) = (0u64, 0usize);
+    // `total` counts what upstream sent, `sent` what this relays.
+    let (mut chunks, mut total, mut sent) = (0u64, 0usize, 0u64);
     let error = loop {
         let part = tokio::select! {
             biased;
@@ -2249,21 +2504,29 @@ async fn relay(
             closed = inbox.closed() => return closed.map(|()| false),
             part = body.next() => part,
         };
-        let part = match part {
-            None => {
-                let end = Reply::ProviderEnd {
-                    chunks,
-                    bytes: total as u64,
-                };
-                return write(writer, id, end).await.map(|()| true);
-            }
+        let (part, last) = match part {
+            None => match redact.as_mut().map(Redactor::finish) {
+                Some(rest) if !rest.is_empty() => (rest, true),
+                _ => {
+                    let end = Reply::ProviderEnd {
+                        chunks,
+                        bytes: sent,
+                    };
+                    return write(writer, id, end).await.map(|()| true);
+                }
+            },
             Some(Err(error)) => break upstream(error),
-            Some(Ok(part)) => part,
+            Some(Ok(part)) => {
+                total += part.len();
+                if total > MAX_PROVIDER_BODY {
+                    break BrokerError::Upstream(UpstreamFailure::TooLarge);
+                }
+                match redact.as_mut() {
+                    Some(redact) => (redact.feed(&part), false),
+                    None => (part.to_vec(), false),
+                }
+            }
         };
-        total += part.len();
-        if total > MAX_PROVIDER_BODY {
-            break BrokerError::Upstream(UpstreamFailure::TooLarge);
-        }
         for piece in part.chunks(MAX_STREAM_CHUNK) {
             let frame = Reply::ProviderChunk {
                 seq: chunks,
@@ -2276,6 +2539,14 @@ async fn relay(
                 written = write(writer, id, frame) => written?,
             }
             chunks += 1;
+            sent += piece.len() as u64;
+        }
+        if last {
+            let end = Reply::ProviderEnd {
+                chunks,
+                bytes: sent,
+            };
+            return write(writer, id, end).await.map(|()| true);
         }
     };
     tracing::info!(
@@ -2426,6 +2697,12 @@ async fn session(
             Ok(Outcome::Vouch(id)) => environments::vouch(shared, id)
                 .await
                 .unwrap_or_else(Reply::Error),
+            Ok(Outcome::Forward(job)) => {
+                if environments::forward(shared, *job, request.id, &mut writer, &mut inbox).await? {
+                    continue;
+                }
+                return Ok(());
+            }
             Ok(Outcome::Socket(out)) => {
                 // The session is the rest of this connection.
                 socket::tunnel(shared, *out, request.id, &mut writer, &mut inbox).await?;
@@ -2523,6 +2800,7 @@ fn bind_with(
         revocations: std::sync::atomic::AtomicU64::new(0),
         withdrawn: Mutex::default(),
         vouch: Mutex::default(),
+        relay: std::sync::OnceLock::new(),
     });
     Ok((lock, listener, shared))
 }
@@ -2579,6 +2857,53 @@ fn validate_socket_path(path: &Path) -> std::io::Result<()> {
                 error.into()
             }
         })
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::*;
+
+    /// A relayed reply never carries the key, however upstream splits it.
+    #[test]
+    fn a_secret_is_redacted_across_any_split() {
+        let secret = b"sk-123456";
+        let body = b"a sk-123456 b sk-12345 c sk-123456";
+        let want = b"a [redacted] b sk-12345 c [redacted]".to_vec();
+        for split in 0..body.len() {
+            for second in split..body.len() {
+                let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+                let mut out = redactor.feed(&body[..split]);
+                out.extend(redactor.feed(&body[split..second]));
+                out.extend(redactor.feed(&body[second..]));
+                out.extend(redactor.finish());
+                assert_eq!(out, want, "split at {split} and {second}");
+            }
+        }
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(redactor.whole(body), want);
+        // Nothing is held back that could not begin the secret.
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(redactor.feed(b"data: {}\n\n"), b"data: {}\n\n");
+        assert_eq!(redactor.feed(b"x sk-1"), b"x ");
+        assert_eq!(redactor.finish(), b"sk-1");
+    }
+
+    /// The key is removed as JSON escapes it too, and a key JSON would
+    /// write some other way is not relayed.
+    #[test]
+    fn escaped_echoes_are_redacted_and_unsafe_keys_refused() {
+        let secret = b"abc/def/ghi/jkl/mno";
+        let mut redactor = Redactor::new(Zeroizing::new(secret.to_vec()));
+        assert_eq!(
+            redactor.whole(br#"{"k":"abc\/def\/ghi\/jkl\/mno","r":"abc/def/ghi/jkl/mno"}"#),
+            br#"{"k":"[redacted]","r":"[redacted]"}"#.to_vec()
+        );
+        assert!(relayable(secret));
+        assert!(!relayable(b"short"));
+        assert!(!relayable(b"0123456789abcdef\""));
+        assert!(!relayable("0123456789abcdefé".as_bytes()));
+        assert!(!relayable(b"0123456789abcdef\n"));
+    }
 }
 
 #[cfg(test)]

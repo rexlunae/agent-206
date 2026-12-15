@@ -31,7 +31,7 @@ structure:
 | Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
 | Integrations | 32 | 6 | 3 | 0 |
-| Environments | 14 | 12 | 6 | 0 |
+| Environments | 14 | 14 | 4 | 0 |
 | The application as agents see it | 13 | 0 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
 
@@ -365,8 +365,8 @@ credentials in do not. The order to build the rest is step 13 below.
 | ENV-014 | Missing | Isolation profiles do not yet exclude other environments' and the main profile's directories |
 | ENV-015 | Partial | An environment holds its own credentials: the main broker, after a step-up there, vouches for one step-up on the environment's broker (`VouchEnvironment`, `VouchedStepUp`, one use, 60 seconds, failures throttled; `a_vouched_step_up_lets_an_environment_hold_its_own_keys`), so `agent206 vault --environment NAME add …` works; copying a credential from the main vault is missing |
 | ENV-016 | Partial | Delete locks, forgets the keys, then removes the directory; leftovers of an interrupted delete are not yet offered for removal |
-| ENV-017 | Missing | Environments cannot yet use the main profile's providers |
-| ENV-018 | Missing | No shared providers to mark yet |
+| ENV-017 | Partial | Broker v40: the environment's broker relays a shared provider's calls to the main broker on a connection opened with a token from the private pipe, which may only list the main profile's providers and call each with its own credential for its own origin, as the user's own use, while the main vault and the environment stay unlocked; the sealed gateway lists them on each catalog pass and settings edits keep them as listed. No per-environment off switch yet |
+| ENV-018 | Partial | "Not secured" mark with its reason on Settings connections (no edit or removal there), the chat's provider choices and badge, and subagent models. The icon set has no open padlock yet, so a warning sign stands in; the CLI lists no providers to mark |
 | ENV-020 | Partial | Unlock needs the main vault unlocked and a step-up, and unlocks only that environment; the step-up window is the broker's usual 120 seconds, not a fresh one per environment |
 | ENV-021 | Conforms | The main broker locks an environment once its lock period passes without `EnvironmentInput` (broker v39), counting time asleep through the wall clock (`Moment`, `idle_tests`), and applies a changed period at once (`input_restarts_the_lock_period`); an environment's window reports only key, pointer, wheel and touch input, at most every 5 seconds (`EnvironmentChrome` in `crates/ui/src/environment.rs`) |
 | ENV-022 | Partial | On lock the sealed gateway records each conversation whose run was in progress (`Thread::stopped_by_lock`, `Gateway::record_lock`), then stops, and the environment's vault locks; the flag survives the restart and clears only when the conversation's next run starts (`a_lock_records_the_runs_it_stops`). Runs stop at once rather than at their next round, since the broker their rounds need is gone; no client offers to resume yet |

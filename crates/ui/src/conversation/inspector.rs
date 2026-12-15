@@ -156,7 +156,7 @@ fn SubagentModel(thread: Uuid, model: ModelInfo) -> Element {
     let provider = use_snapshot(move |snapshot| {
         snapshot
             .provider(connection)
-            .map(|p| p.label.clone())
+            .map(|p| crate::shared_providers::named(p, p.label.clone()))
             .unwrap_or_else(|| "Unavailable connection".into())
     })();
     let observed = model.key.clone();

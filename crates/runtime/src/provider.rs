@@ -516,6 +516,7 @@ fn provider_call(
             .then(|| ANTHROPIC_VERSION.to_owned()),
         body: body.map(bounded_json).transpose()?,
         on_behalf: None,
+        shared: config.shared,
     })
 }
 /// Open a gateway-role broker connection and prove this unlock's pairing.
@@ -604,6 +605,33 @@ pub async fn agent_named(
     _: Option<&a206_core::BrokerPairing>,
     _: &str,
 ) -> Result<bool, ProviderError> {
+    Err(ProviderError::NoBroker)
+}
+/// In a sealed environment: the main profile's providers, as the main
+/// broker lists them through this environment's broker (ENV-017).
+#[cfg(unix)]
+pub async fn shared_providers(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+) -> Result<Vec<ProviderConfig>, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::SHARED_PROVIDERS_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::SharedProviders)
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::SharedProviders(providers) => Ok(providers),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
+#[cfg(not(unix))]
+pub async fn shared_providers(
+    _: &std::path::Path,
+    _: Option<&a206_core::BrokerPairing>,
+) -> Result<Vec<ProviderConfig>, ProviderError> {
     Err(ProviderError::NoBroker)
 }
 /// Disable every credential `agent` owns, because it is being disabled, or
@@ -2390,6 +2418,7 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             credential: None,
             api,
+            shared: false,
         }
     }
     #[test]

@@ -134,6 +134,8 @@ pub struct Store {
     /// Seals the files a sealed environment keeps beside its database;
     /// `None` in an ordinary profile.
     pub sealer: Option<std::sync::Arc<crate::sealed::Sealer>>,
+    /// The providers last written to [`a206_broker::SHARED_PROVIDERS_FILE`].
+    exported: Option<Vec<ProviderConfig>>,
     // Last, so the database is closed before another owner may open it.
     _lock: Held,
 }
@@ -283,6 +285,7 @@ impl Store {
             root: root.to_owned(),
             sealer: key
                 .map(|key| std::sync::Arc::new(crate::sealed::Sealer::new(key.0.as_bytes()))),
+            exported: None,
             _lock: lock,
         };
         crate::provider::validate_presets(&store.state.settings.provider_presets)
@@ -399,7 +402,11 @@ impl Store {
         settled: Option<&JobRun>,
         tickets: &tickets::Batch<'_>,
     ) -> Result<()> {
+        self.narrow_listing();
         let result = self.persist_inner(kinds, settled, tickets);
+        if result.is_ok() {
+            self.export_providers();
+        }
         if result.is_err() {
             // Restore the committed snapshot after a rejected or failed mutation.
             let data: Option<Vec<u8>> = self
@@ -413,6 +420,81 @@ impl Store {
             }
         }
         result
+    }
+    /// Write the profile's providers, without secrets, where its vault
+    /// broker reads them for sealed environments (ENV-017), whenever they
+    /// changed. A sealed store has none to share. A failed write is logged:
+    /// the state it follows is already committed, and the next change
+    /// writes again.
+    fn export_providers(&mut self) {
+        if self.sealer.is_some() || self.exported.as_ref() == Some(&self.state.settings.providers) {
+            return;
+        }
+        self.write_listing(self.state.settings.providers.clone());
+    }
+    /// Before a change commits that removes or changes a listed provider,
+    /// narrow the listing to what both the old and new state hold, so no
+    /// moment, a crash included, lists more than the committed state.
+    fn narrow_listing(&mut self) {
+        if self.sealer.is_some() {
+            return;
+        }
+        let Some(old) = &self.exported else {
+            return;
+        };
+        let new = &self.state.settings.providers;
+        if old.iter().all(|p| new.contains(p)) {
+            return;
+        }
+        let narrowed = old.iter().filter(|p| new.contains(p)).cloned().collect();
+        self.write_listing(narrowed);
+    }
+    /// Replace the listing with `providers`; on failure remove it, so the
+    /// broker lists none rather than an outdated set.
+    fn write_listing(&mut self, providers: Vec<ProviderConfig>) {
+        #[derive(serde::Serialize)]
+        struct Shared<'a> {
+            providers: Vec<&'a ProviderConfig>,
+        }
+        let shared = Shared {
+            providers: providers.iter().filter(|p| !p.shared).collect(),
+        };
+        let written = toml::to_string(&shared)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                let path = self.root.join(a206_broker::SHARED_PROVIDERS_FILE);
+                let temporary = path.with_extension("toml.new");
+                std::fs::write(&temporary, text)?;
+                std::fs::File::open(&temporary)?.sync_all()?;
+                std::fs::rename(&temporary, path)
+            });
+        match written {
+            Ok(()) => {
+                self.exported = Some(providers);
+                // From now on the broker trusts only the listing.
+                let marker = self.root.join(a206_broker::SHARED_PROVIDERS_MARKER);
+                if !marker.exists()
+                    && let Err(error) = std::fs::write(marker, b"")
+                {
+                    let error: &(dyn std::error::Error + 'static) = &error;
+                    tracing::warn!(error, "could not mark the provider listing as written");
+                }
+            }
+            Err(error) => {
+                let error: &(dyn std::error::Error + 'static) = &error;
+                tracing::warn!(error, "could not write the providers environments may use");
+                // An outdated listing must not keep a removed provider
+                // usable: once a listing was written, none means none.
+                let path = self.root.join(a206_broker::SHARED_PROVIDERS_FILE);
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    let error: &(dyn std::error::Error + 'static) = &error;
+                    tracing::error!(error, "could not remove the outdated provider listing");
+                }
+                self.exported = None;
+            }
+        }
     }
     /// Bytes the snapshot can still grow by before a persist is refused as
     /// [`StoreError::Full`].
@@ -989,6 +1071,7 @@ mod tests {
             base_url: "http://127.0.0.1:9876/v1".into(),
             credential: None,
             api: Default::default(),
+            shared: false,
         };
         let owned = make_provider();
         let user = make_provider();
@@ -1254,6 +1337,76 @@ mod tests {
             }
         }
         bytes
+    }
+
+    /// ENV-017: every committed change to the providers, whatever wrote it,
+    /// reaches the file the vault broker lists to environments; a sealed
+    /// store writes none.
+    #[test]
+    fn committed_providers_are_written_for_environments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(a206_broker::SHARED_PROVIDERS_FILE);
+        let mut store = Store::open(dir.path()).unwrap();
+        let listed = || std::fs::read_to_string(&path).unwrap();
+        assert!(!listed().contains("base_url"));
+        let id = Id::new_v4();
+        store.state.settings.providers.push(ProviderConfig {
+            id,
+            label: "Joshua".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: Some("joshua-key".into()),
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(listed().contains(&id.to_string()), "{}", listed());
+        assert!(listed().contains("joshua-key"));
+        store.state.settings.providers.clear();
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(!listed().contains(&id.to_string()));
+
+        // Narrowed before a removal commits: a crash meanwhile lists less.
+        store.state.settings.providers.push(ProviderConfig {
+            id,
+            label: "Joshua".into(),
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            credential: Some("joshua-key".into()),
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(None).unwrap();
+        assert!(listed().contains(&id.to_string()));
+        store.state.settings.providers.clear();
+        store.narrow_listing();
+        assert!(!listed().contains(&id.to_string()));
+        store.persist(None).unwrap();
+        // A listing that cannot be replaced is removed, never left outdated.
+        std::fs::create_dir(path.with_extension("toml.new")).unwrap();
+        store.state.settings.providers.push(ProviderConfig {
+            id: Id::new_v4(),
+            label: "Other".into(),
+            base_url: "https://api.example.com/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared: false,
+        });
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(!path.exists());
+        assert!(
+            dir.path()
+                .join(a206_broker::SHARED_PROVIDERS_MARKER)
+                .exists()
+        );
+
+        let sealed = tempfile::tempdir().unwrap();
+        let mut store = Store::open_sealed(sealed.path(), &key()).unwrap();
+        store.persist(Some(EventKind::SettingsChanged)).unwrap();
+        assert!(
+            !sealed
+                .path()
+                .join(a206_broker::SHARED_PROVIDERS_FILE)
+                .exists()
+        );
     }
 
     /// ENV-003, ENV-006: a sealed store keeps its content encrypted on disk,

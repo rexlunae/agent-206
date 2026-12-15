@@ -123,7 +123,11 @@ fn model_choices(snapshot: &Snapshot) -> Vec<(AgentModel, String)> {
                             model: model.key.model.clone(),
                             connection: Some(provider.label.clone()),
                         },
-                        format!("{} on {}", model.name, provider.label),
+                        format!(
+                            "{} on {}",
+                            model.name,
+                            crate::shared_providers::named(provider, provider.label.clone())
+                        ),
                     )
                 })
         })
@@ -838,6 +842,7 @@ mod typing_tests {
                 base_url: "https://p.test/v1".into(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
             snapshot.catalogs.push(Catalog {
                 provider: id,
@@ -923,6 +928,7 @@ mod typing_tests {
                 base_url: "https://work.test/v1".into(),
                 credential: None,
                 api: ProviderApi::default(),
+                shared: false,
             });
             ambiguous.catalogs.push(Catalog {
                 provider: id,

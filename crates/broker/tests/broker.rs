@@ -187,6 +187,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        shared: false,
     };
     assert_eq!(
         denied(a.call(Request::Provider(call())).await),
@@ -501,6 +502,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            shared: false,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
@@ -585,6 +587,7 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             anthropic_version: None,
             body,
             on_behalf: None,
+            shared: false,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
@@ -732,6 +735,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            shared: false,
         })
     };
     let paired = |r: Result<Reply, ClientError>| {
@@ -884,6 +888,7 @@ async fn spends(gateway: &mut Client) -> bool {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        shared: false,
     });
     match denied(gateway.call(call).await) {
         BrokerError::GatewayNotPaired => false,
@@ -1063,6 +1068,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        shared: false,
     }
 }
 
@@ -1440,6 +1446,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            shared: false,
         })
     };
     assert!(matches!(
@@ -1525,6 +1532,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            shared: false,
         })
     };
     assert!(matches!(
@@ -1608,6 +1616,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            shared: false,
         }))
         .await
         .unwrap();
@@ -1679,6 +1688,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            shared: false,
         }))
         .await
         .unwrap();
@@ -4944,6 +4954,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(uuid::Uuid::new_v4()),
             }),
+            shared: false,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {
@@ -5318,6 +5329,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(ticket),
             }),
+            shared: false,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {

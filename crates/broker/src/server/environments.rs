@@ -26,8 +26,16 @@ pub fn environment_root(main_root: &Path, id: uuid::Uuid) -> std::path::PathBuf 
 
 #[derive(Serialize, Deserialize)]
 enum ToEnvironment {
-    /// The environment key; sent once, first.
-    Open { key: WireSecret },
+    /// The environment key; sent once, first. With it, since version 40,
+    /// the environment's id and the token that opens a relay connection to
+    /// the main broker for shared providers (ENV-017).
+    Open {
+        key: WireSecret,
+        #[serde(default)]
+        id: Option<uuid::Uuid>,
+        #[serde(default)]
+        relay: Option<WireSecret>,
+    },
     /// Replace the environment gateway's pairing and return the new one.
     Pair,
     /// Accept `token` once, within [`VOUCH_LIFETIME`], as a user step-up
@@ -134,11 +142,21 @@ pub(super) struct Environments {
 
 struct Running {
     serial: u64,
+    /// The token its broker proves on a relay connection (ENV-017).
+    relay: WireSecret,
     pair: mpsc::Sender<PipeJob>,
     /// The user's last input in one of its windows, or its unlock.
     input: Moment,
     /// Its lock period (ENV-021).
     lock_after: Duration,
+    /// Cancelled once this run is over, which ends its relayed calls.
+    ended: CancellationToken,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.ended.cancel();
+    }
 }
 
 /// A point in time on both clocks: the monotonic clock does not count
@@ -210,6 +228,30 @@ impl Environments {
     /// Close every environment's pipe (ENV-024).
     pub(super) fn lock_all(&self) {
         self.running().clear();
+    }
+
+    /// The run of `id` whose relay token is `token`, if it is unlocked.
+    pub(super) fn relay(&self, id: uuid::Uuid, token: &str) -> Option<u64> {
+        self.running()
+            .get(&id)
+            .filter(|running| !running.pair.is_closed())
+            .filter(|running| same_secret(running.relay.expose(), token))
+            .map(|running| running.serial)
+    }
+
+    /// While `id`'s run `serial` is unlocked: cancelled once it ends.
+    pub(super) fn run_ended(&self, id: uuid::Uuid, serial: u64) -> Option<CancellationToken> {
+        self.running()
+            .get(&id)
+            .filter(|running| running.serial == serial && !running.pair.is_closed())
+            .map(|running| running.ended.clone())
+    }
+
+    /// Whether `id`'s run `serial` is still the unlocked one.
+    pub(super) fn relaying(&self, id: uuid::Uuid, serial: u64) -> bool {
+        self.running()
+            .get(&id)
+            .is_some_and(|running| running.serial == serial && !running.pair.is_closed())
     }
 
     pub(super) fn any(&self) -> bool {
@@ -342,9 +384,12 @@ async fn start(
         .launcher
         .launch(root)
         .map_err(start_failed)?;
+    let relay = random_token();
     let open = key.expose(|key| {
         a206_protocol::encode(&ToEnvironment::Open {
             key: WireSecret::new(key.to_owned()),
+            id: Some(id),
+            relay: Some(WireSecret::new(relay.expose().to_owned())),
         })
     });
     drop(key);
@@ -393,9 +438,11 @@ async fn start(
                 id,
                 Running {
                     serial,
+                    relay,
                     pair: pair.clone(),
                     input: Moment::now(),
                     lock_after: job.lock_after,
+                    ended: CancellationToken::new(),
                 },
             );
             drop(vault);
@@ -547,7 +594,7 @@ pub async fn serve_environment(
     mut to_parent: impl AsyncWrite + Send + Unpin + 'static,
 ) -> std::io::Result<()> {
     let mut parent = Frames::<ToEnvironment>::new(Box::new(from_parent));
-    let Some(ToEnvironment::Open { key }) = parent.next().await? else {
+    let Some(ToEnvironment::Open { key, id, relay }) = parent.next().await? else {
         return Err(std::io::Error::other(
             "the main broker did not send the environment's key first",
         ));
@@ -599,6 +646,19 @@ pub async fn serve_environment(
             return Ok(());
         }
     };
+    // The main profile sits two levels up: `<main>/env/<id>` (ENV-017).
+    if let (Some(id), Some(token), Some(main_root)) =
+        (id, relay, root.parent().and_then(Path::parent))
+    {
+        shared
+            .relay
+            .set(RelayTo {
+                main_root: main_root.to_owned(),
+                id,
+                token,
+            })
+            .ignore();
+    }
     tell(&mut to_parent, &FromEnvironment::Paired { token }).await?;
     let (asked, mut asks) = mpsc::channel::<ToEnvironment>(4);
     // Reads the pipe; detached, it ends with the pipe. Its end stops the
@@ -645,6 +705,218 @@ pub async fn serve_environment(
     served
 }
 
+/// On an environment's broker: how it reaches the main broker for shared
+/// providers (ENV-017).
+pub(super) struct RelayTo {
+    main_root: std::path::PathBuf,
+    id: uuid::Uuid,
+    token: WireSecret,
+}
+
+/// What an environment's broker asks the main broker for its gateway.
+pub(super) enum Forward {
+    List,
+    Call {
+        call: ProviderCall,
+        stream: bool,
+        /// Cancelled when the gateway's pairing or this vault's unlock ends.
+        cancel: CancellationToken,
+    },
+}
+
+/// The main profile's provider accounts, without secrets, as its gateway
+/// last wrote them: they name only credentials, never their values.
+pub(super) fn main_providers(root: &Path) -> Result<Vec<a206_core::ProviderConfig>, BrokerError> {
+    #[derive(Deserialize)]
+    struct Main {
+        #[serde(default)]
+        providers: Vec<a206_core::ProviderConfig>,
+    }
+    let read = |name: &str| std::fs::read_to_string(root.join(name));
+    // A profile whose gateway has never written the listing falls back to
+    // the providers its last settings save wrote. Once written, a missing
+    // listing (one that could not be replaced and was removed) means none.
+    let listed_once = root.join(crate::proto::SHARED_PROVIDERS_MARKER).exists();
+    let text = match read(crate::proto::SHARED_PROVIDERS_FILE).or_else(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound && !listed_once {
+            read("settings.toml")
+        } else {
+            Err(error)
+        }
+    }) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(error) => {
+            let error: &(dyn std::error::Error + 'static) = &error;
+            tracing::warn!(error, "could not read the main profile's settings");
+            return Err(BrokerError::Environment(EnvironmentFailure::Relay));
+        }
+    };
+    toml::from_str::<Main>(&text)
+        .map(|main| main.providers)
+        .map_err(|error| {
+            let error: &(dyn std::error::Error + 'static) = &error;
+            tracing::warn!(error, "could not read the main profile's providers");
+            BrokerError::Environment(EnvironmentFailure::Relay)
+        })
+}
+
+/// Refuse a relayed call unless a main profile provider names `credential`
+/// and its base URL has `origin`: a relay connection reaches only the
+/// shared providers' credentials, each for its own provider (ENV-017).
+pub(super) fn shared_call(root: &Path, credential: &str, origin: &str) -> Result<(), BrokerError> {
+    let shares = main_providers(root)?.iter().any(|provider| {
+        provider.credential.as_deref() == Some(credential)
+            && url::Url::parse(&provider.base_url)
+                .is_ok_and(|url| url.origin().ascii_serialization() == origin)
+    });
+    if shares {
+        Ok(())
+    } else {
+        Err(BrokerError::Forbidden)
+    }
+}
+
+/// A relay connection to the main broker, proven with this environment's
+/// token (ENV-017).
+async fn relay_client(relay: &RelayTo) -> Result<crate::Client, BrokerError> {
+    let failed = |error: crate::ClientError| match error {
+        crate::ClientError::Broker(error) => error,
+        other => {
+            let error: &(dyn std::error::Error + 'static) = &other;
+            tracing::info!(error, "could not reach the main vault broker");
+            BrokerError::Environment(EnvironmentFailure::Relay)
+        }
+    };
+    let mut client = crate::Client::connect(&relay.main_root, Role::Gateway)
+        .await
+        .map_err(failed)?;
+    if client.version() < SHARED_PROVIDERS_VERSION {
+        return Err(BrokerError::Environment(EnvironmentFailure::Relay));
+    }
+    client
+        .call(Request::EnvironmentRelay {
+            environment: relay.id,
+            token: WireSecret::new(relay.token.expose().to_owned()),
+        })
+        .await
+        .map_err(failed)?;
+    Ok(client)
+}
+
+fn relay_failure(error: crate::ClientError) -> BrokerError {
+    match error {
+        crate::ClientError::Broker(error) => error,
+        other => {
+            let error: &(dyn std::error::Error + 'static) = &other;
+            tracing::info!(error, "a shared provider's call ended early");
+            BrokerError::Environment(EnvironmentFailure::Relay)
+        }
+    }
+}
+
+/// Answer `job` for this environment's gateway through the main broker,
+/// writing every reply under request `id`. `false` when this connection
+/// ended meanwhile.
+pub(super) async fn forward(
+    shared: &Arc<Shared>,
+    job: Forward,
+    id: uuid::Uuid,
+    writer: &mut OwnedWriteHalf,
+    inbox: &mut Inbox,
+) -> std::io::Result<bool> {
+    let Some(relay) = shared.relay.get() else {
+        let error = BrokerError::Environment(EnvironmentFailure::Relay);
+        return write(writer, id, Reply::Error(error)).await.map(|()| true);
+    };
+    let mut client = match relay_client(relay).await {
+        Ok(client) => client,
+        Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
+    };
+    let (mut call, stream, cancel) = match job {
+        Forward::List => {
+            let reply = client
+                .call(Request::SharedProviders)
+                .await
+                .unwrap_or_else(|error| Reply::Error(relay_failure(error)));
+            return write(writer, id, reply).await.map(|()| true);
+        }
+        Forward::Call {
+            call,
+            stream,
+            cancel,
+        } => (call, stream, cancel),
+    };
+    // The main broker attaches its own credential; to it this is an
+    // ordinary call.
+    call.shared = false;
+    if !stream {
+        let reply = tokio::select! {
+            biased;
+            _ = shared.stop.cancelled() => return Ok(false),
+            _ = cancel.cancelled() => return Ok(false),
+            closed = inbox.closed() => return closed.map(|()| false),
+            reply = client.call(Request::Provider(call)) => reply,
+        };
+        let reply = reply.unwrap_or_else(|error| Reply::Error(relay_failure(error)));
+        return write(writer, id, reply).await.map(|()| true);
+    }
+    let started = tokio::select! {
+        biased;
+        _ = shared.stop.cancelled() => return Ok(false),
+        _ = cancel.cancelled() => return Ok(false),
+        closed = inbox.closed() => return closed.map(|()| false),
+        started = client.provider_stream(call) => started,
+    };
+    let mut body = match started {
+        Ok(body) => body,
+        Err(error) => {
+            return write(writer, id, Reply::Error(relay_failure(error)))
+                .await
+                .map(|()| true);
+        }
+    };
+    write(
+        writer,
+        id,
+        Reply::ProviderHead {
+            status: body.status(),
+        },
+    )
+    .await?;
+    let (mut chunks, mut bytes) = (0u64, 0u64);
+    loop {
+        let part = tokio::select! {
+            biased;
+            _ = shared.stop.cancelled() => return Ok(false),
+            _ = cancel.cancelled() => return Ok(false),
+            closed = inbox.closed() => return closed.map(|()| false),
+            part = body.next() => part,
+        };
+        let frame = match part {
+            Ok(Some(part)) => {
+                bytes += part.len() as u64;
+                let frame = Reply::ProviderChunk {
+                    seq: chunks,
+                    bytes: part,
+                };
+                chunks += 1;
+                frame
+            }
+            Ok(None) => {
+                let end = Reply::ProviderEnd { chunks, bytes };
+                return write(writer, id, end).await.map(|()| true);
+            }
+            Err(error) => {
+                return write(writer, id, Reply::Error(relay_failure(error)))
+                    .await
+                    .map(|()| true);
+            }
+        };
+        write(writer, id, frame).await?;
+    }
+}
+
 #[cfg(test)]
 mod idle_tests {
     use super::*;
@@ -660,9 +932,11 @@ mod idle_tests {
             id,
             Running {
                 serial: 0,
+                relay: random_token(),
                 pair,
                 input,
                 lock_after: lock_period(minutes),
+                ended: CancellationToken::new(),
             },
         );
         requests

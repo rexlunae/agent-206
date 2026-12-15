@@ -106,14 +106,23 @@ flowchart LR
   accounts as shared providers, beside any of its own, unless the user turned
   them off for that environment. Its gateway learns their non-secret
   definitions (name, protocol, endpoint, credential name) from the main
-  broker, and sends each call through its own broker, which relays it to the
+  broker, and sends each call that needs a credential through its own
+  broker, which relays it to the
   main broker on a connection that only a token handed over the private pipe
   of ENV-012 opens, and that may only list shared providers and make their
   calls; the main broker attaches the main vault's credential under that
-  credential's own policy and destinations.
-  The key MUST NOT reach the environment's broker, gateway or window. Shared
+  credential's own policy and destinations. A shared provider without a
+  credential has no key to keep, so the gateway calls it as it would its
+  own.
+  The key MUST NOT reach the environment's broker, gateway or window, not
+  even echoed in a reply: the main broker removes it from relayed replies,
+  also as JSON escapes it, and relays no key it could not remove safely
+  (shorter than 16 bytes, or with characters JSON writes another way)
+  (refused with a reason the user can act on). Once the main gateway has
+  listed its providers, a missing listing means none. Shared
   providers work only while the main vault is unlocked; a call is refused, not
-  queued, while it is locked. A shared provider MUST NOT carry an environment
+  queued, while it is locked, and a gateway that cannot list them drops
+  them. A shared provider MUST NOT carry an environment
   agent's identity into the main vault's access lists: the main broker treats
   every relayed call as the user's own use.
 - **ENV-018** A shared provider is not secured by the environment: its
