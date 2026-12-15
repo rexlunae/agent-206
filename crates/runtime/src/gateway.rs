@@ -686,6 +686,9 @@ pub struct Gateway {
     started: std::time::Instant,
     stop: tokio_util::sync::CancellationToken,
     joshua: Arc<tokio::sync::Mutex<crate::joshua::Manager>>,
+    /// One lock per Joshua instance, held across a whole start, stop or
+    /// restart, so a Stop cannot slip between a restart's stop and start.
+    joshua_lifecycle: Arc<Mutex<std::collections::HashMap<Id, Arc<tokio::sync::Mutex<()>>>>>,
     store: Arc<Mutex<Store>>,
     /// Image bytes of messages, kept outside the snapshot.
     images: crate::images::Images,
@@ -1077,6 +1080,7 @@ impl Gateway {
             started: std::time::Instant::now(),
             stop: tokio_util::sync::CancellationToken::new(),
             joshua: Arc::new(tokio::sync::Mutex::new(crate::joshua::Manager::default())),
+            joshua_lifecycle: Arc::default(),
             extensions,
             store,
             images,
@@ -1675,7 +1679,35 @@ impl Gateway {
         Ok(())
     }
 
+    /// The lifecycle lock of instance `id`.
+    fn joshua_lifecycle(&self, id: Id) -> Result<Arc<tokio::sync::Mutex<()>>> {
+        let mut locks = self
+            .joshua_lifecycle
+            .lock()
+            .map_err(poisoned("joshua_lifecycle"))?;
+        Ok(locks.entry(id).or_default().clone())
+    }
+
     async fn start_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let lifecycle = self.joshua_lifecycle(id)?;
+        let _held = lifecycle.lock().await;
+        self.start_joshua_locked(id).await
+    }
+
+    async fn stop_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let lifecycle = self.joshua_lifecycle(id)?;
+        let _held = lifecycle.lock().await;
+        self.stop_joshua_locked(id).await
+    }
+
+    async fn restart_joshua_instance(&self, id: Id) -> Result<Reply> {
+        let lifecycle = self.joshua_lifecycle(id)?;
+        let _held = lifecycle.lock().await;
+        self.stop_joshua_locked(id).await?;
+        self.start_joshua_locked(id).await
+    }
+
+    async fn start_joshua_locked(&self, id: Id) -> Result<Reply> {
         let (config, build, root) = {
             let store = self.lock()?;
             let instance = store
@@ -1846,7 +1878,7 @@ impl Gateway {
         Ok(Reply::JoshuaInstance(Box::new(updated)))
     }
 
-    async fn stop_joshua_instance(&self, id: Id) -> Result<Reply> {
+    async fn stop_joshua_locked(&self, id: Id) -> Result<Reply> {
         let config = {
             let store = self.lock()?;
             let instance = store
@@ -1880,7 +1912,14 @@ impl Gateway {
         } else {
             self.clear_joshua_instance_provider(id)?;
         }
-        let (run_state, models) = crate::joshua::probe_instance(&config, None, auth).await?;
+        // A server this gateway just stopped is stopped, whatever a probe of
+        // its closed port says (the broker reports a refused connection as
+        // an error for an instance with a credential).
+        let (run_state, models) = match crate::joshua::probe_instance(&config, None, auth).await {
+            Ok(probed) => probed,
+            Err(_) if stopped => (JoshuaRunState::Stopped, Vec::new()),
+            Err(err) => return Err(err.into()),
+        };
         let updated = {
             let mut store = self.lock()?;
             let instance = store
@@ -1896,11 +1935,6 @@ impl Gateway {
             copy
         };
         Ok(Reply::JoshuaInstance(Box::new(updated)))
-    }
-
-    async fn restart_joshua_instance(&self, id: Id) -> Result<Reply> {
-        self.stop_joshua_instance(id).await?;
-        self.start_joshua_instance(id).await
     }
 
     async fn refresh_joshua_instance(&self, id: Id) -> Result<Reply> {
@@ -1984,8 +2018,13 @@ impl Gateway {
             if instance.deploy_running {
                 return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
             }
-            instance.config.clone()
+            (
+                instance.config.clone(),
+                instance.installed_commit.clone(),
+                instance.binary_path.clone(),
+            )
         };
+        let (config, commit_before, binary_before) = config;
 
         // Probe the configured endpoint first, so the instance's state is
         // current. An install is offered even beside an externally started
@@ -2113,6 +2152,14 @@ impl Gateway {
                 // says nothing about where it runs now.
                 let moved = !crate::joshua::same_account(&inst.config.host, &host);
                 let installed_ok = result.is_ok() && !moved;
+                // Without `--force`, Cargo leaves a build of the same commit
+                // in place; the server already runs it, so it is left alone.
+                let unchanged = !update
+                    && commit_before.is_some()
+                    && commit_before == built_commit
+                    && result
+                        .as_ref()
+                        .is_ok_and(|d| d.binary_path == binary_before);
                 match result {
                     Ok(_) if moved => {
                         inst.push_deploy_line(
@@ -2138,7 +2185,11 @@ impl Gateway {
                         inst.push_deploy_line(format!("Install failed: {err}"));
                     }
                 }
-                if installed_ok && managed {
+                if installed_ok && managed && unchanged {
+                    inst.push_deploy_line(
+                        "Joshua already runs this build; not restarting it.".to_owned(),
+                    );
+                } else if installed_ok && managed {
                     restart = true;
                     inst.push_deploy_line("Restarting joshua on the new build…".to_owned());
                 } else if installed_ok && inst.run_state.is_external() {
