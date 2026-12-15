@@ -214,3 +214,44 @@ today's subagents, kept separate from tickets (decision D-05).
   over the time from first output to the end of the response; a speed shown
   while a reply streams MUST be marked as an estimate. A coding backend's run
   reports one token total over its tool use as well, so it shows no speed.
+
+## Reasoning
+
+- **RUN-090** The user MUST be able to choose, per conversation, a reasoning
+  effort among those the selected model's API offers, or leave it automatic
+  (the provider's own default). Choosing another model MUST clear it.
+- **RUN-091** Effort choices MUST come from the provider's model listing:
+  `supported_reasoning_efforts`, `effort.supported_levels` or
+  `reasoning.supported_efforts` on an OpenAI-compatible API, and the effort
+  capabilities on Anthropic's. OpenRouter's `reasoning` object with
+  `supported_efforts: null` offers every level it maps, and one without the
+  list offers none. When that object says reasoning is `mandatory`, `none`
+  MUST NOT be offered, whatever the list says. A listing that says only that a model reasons (a
+  `reasoning` entry in `supported_parameters` alone, or Gemini's `thinking`)
+  MUST offer the levels that API documents for it: `low`, `medium` and `high`
+  on an OpenAI-compatible API and on Gemini 2 models, `low` and `high` on
+  later Gemini models. A model whose listing says neither offers no choice,
+  and the gateway MUST refuse an effort its model does not offer.
+- **RUN-092** The chosen effort MUST reach the model the way its API takes it:
+  `reasoning_effort` on an OpenAI-compatible API, or `reasoning: {effort}`
+  when its listing described reasoning as an object (OpenRouter);
+  `output_config.effort` on Anthropic's; on Gemini, a thinking budget for
+  Gemini 2 models (1024, 8192 or 24576 tokens for `low`, `medium`, `high`) and
+  `thinkingLevel` otherwise, always asking for thought summaries, and its
+  thought tokens MUST count as output for budgets and usage. A coding
+  backend MUST pass the effort to its runtime. A conversation's effort that
+  its model's current listing no longer offers (a Joshua model that was
+  unloaded lists none) MUST be left out of the request or runtime call, not
+  refused, so the provider's or runtime's own default applies.
+- **RUN-093** Where a listing offers `none`, clients MUST show it as turning
+  reasoning off, and `/effort off` MUST choose it unless the listing has its
+  own `off`.
+- **RUN-094** An agent MUST be able to name a default effort for its model
+  (AGT-002 `effort`). A conversation that starts on that model, or moves to
+  it when the agent's model changes, MUST start at that effort when the
+  model's listing offers it and at the provider's default otherwise; a
+  conversation that keeps its model keeps the effort it chose.
+- **RUN-095** Joshua's model listing MUST report, for each loaded model,
+  whether it reasons and the efforts that change what it does, from its chat
+  template (`none` when thinking can be turned off, then the levels the
+  template tells apart), so Joshua models get the same choice as hosted ones.

@@ -56,4 +56,6 @@ later decision can change.
 | Environments are local only; the web client never shows them | ENV-007 | The browser never handles vault passwords; remote hosting would put keys on another machine |
 | Output speed is measured from the first streamed output, not the request | RUN-084 | Waiting for the first token is latency, not writing speed; a response with no streamed text is measured from its request |
 | Live elapsed times use the client's clock | RUN-084 | Finished steps carry the gateway's own times; only a running step needs "now", and the client's is the one it has |
+| Gemini 2 effort maps to thinking budgets of 1024, 8192 and 24576 tokens; later Gemini models get only `low` and `high` | RUN-091, RUN-092 | Gemini 2 takes a budget, not a level; `low` and `high` are the levels every later Gemini model accepts |
+| Joshua lists only the efforts that change what a model does; a template with only an on/off switch lists `none` and `high` | RUN-095 | Listing `low` or `medium` where the template ignores them would offer choices that do nothing |
 | Project workspaces are not sealed | ENV-005 | Tools and builds need ordinary files; encrypted volumes are platform-specific and left for later |

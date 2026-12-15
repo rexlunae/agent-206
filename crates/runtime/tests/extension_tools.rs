@@ -1662,6 +1662,7 @@ async fn an_extension_check_trigger_acts_on_its_report_under_the_staffing() {
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,

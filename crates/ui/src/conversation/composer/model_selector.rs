@@ -526,6 +526,7 @@ mod tests {
                 image_input: None,
                 reasoning: None,
                 reasoning_efforts: vec![],
+                reasoning_object: false,
             }],
             balance: None,
             balance_currency: None,

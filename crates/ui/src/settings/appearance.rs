@@ -21,6 +21,7 @@ pub(crate) fn AppearanceBody() -> Element {
         if let Some(report) = state.error.read().clone() {
             crate::error::ErrorNotice { report, title: "Could not complete request".to_string(), dismiss: move |_| state.error.set(None) }
         }
+        crate::app_requests::RequestsAt { place: a206_core::app::Place::Appearance }
         if !ready { p { role: "status", "Connect to the gateway and wait for settings to load before changing appearance." } }
         Fieldset { legend: rsx! { "Theme settings" }, disabled: !ready,
             ThemePicker { value: ReadSignal::from(state.theme), onchange: move |choice: ThemeChoice| {

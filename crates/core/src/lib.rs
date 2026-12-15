@@ -37,9 +37,9 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PORT, HubGgufFile,
-    HubModelSummary, JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
-    JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MAX_DEPLOY_LOG_LINES,
-    MIN_JOSHUA_PORT, UnknownJoshuaBackend,
+    HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend, JoshuaHost, JoshuaHostBackends,
+    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions,
+    MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
@@ -480,6 +480,11 @@ pub struct ModelInfo {
     pub reasoning: Option<bool>,
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// The API takes the effort as a `reasoning: {effort}` object
+    /// (OpenRouter's catalog describes reasoning that way) rather than as a
+    /// top-level `reasoning_effort` (OpenAI and most compatible servers).
+    #[serde(default)]
+    pub reasoning_object: bool,
     /// Whether the models API reports that the model accepts images;
     /// `None` when it does not say.
     #[serde(default)]
@@ -1160,6 +1165,11 @@ pub struct Thread {
     /// Folders the current run asked the user for and is waiting on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folder_requests: Vec<folders::FolderRequest>,
+    /// Changes the conversation's agent asked the user for with
+    /// `app_request`: open ones until the user settles them, then the
+    /// newest settled ones (docs/spec/app.md, APP-022).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_requests: Vec<app::AppRequest>,
     /// The messenger chat this thread converses with, if any.
     #[serde(default)]
     pub chat: Option<Box<ChatBinding>>,
@@ -1383,6 +1393,7 @@ impl Thread {
             approvals: vec![],
             prompts: vec![],
             folder_requests: vec![],
+            app_requests: vec![],
             chat: None,
             instructions: vec![],
             compacting: None,
@@ -1771,6 +1782,17 @@ pub enum EventKind {
         prompt: Id,
         outcome: PromptOutcome,
     },
+    /// An agent asked the user for a change; it is in the thread.
+    AppRequested {
+        thread: Id,
+        request: Id,
+    },
+    /// The user settled an agent's request.
+    AppRequestSettled {
+        thread: Id,
+        request: Id,
+        state: app::AppRequestState,
+    },
     /// A scheduled message was added, changed, ran or was removed.
     JobChanged {
         id: Id,
@@ -2089,6 +2111,13 @@ pub enum Command {
     /// Withdraw a folder grant (FILE-031).
     RevokeFolder {
         id: Id,
+    },
+    /// Settle a change an agent asked for in `thread` (APP-022): apply its
+    /// proposed values, mark it done or dismiss it. Only a client sends it.
+    SettleAppRequest {
+        thread: Id,
+        request: Id,
+        settle: app::Settle,
     },
     /// Create a project whose workspace is `root`, an absolute path (or
     /// one starting with `~`) on the gateway host. With `create`, a folder
@@ -2607,6 +2636,7 @@ impl Command {
             Self::AnswerFolderRequest { .. } => "answer_folder_request",
             Self::GrantFolder { .. } => "grant_folder",
             Self::RevokeFolder { .. } => "revoke_folder",
+            Self::SettleAppRequest { .. } => "settle_app_request",
             Self::CreateProject { .. } => "create_project",
             Self::ListFolders { .. } => "list_folders",
             Self::CreateFolder { .. } => "create_folder",

@@ -322,6 +322,22 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
             Some(agent)
         }
     };
+    // A coding runtime gets only an effort the listing still offers, as a
+    // native request does (RUN-092); the conversation keeps its own choice.
+    let filtered;
+    let thread = match &selection {
+        Some(Selection { info, .. })
+            if thread.effort.is_some()
+                && crate::provider::offered_effort(thread.effort.as_deref(), info).is_none() =>
+        {
+            filtered = Thread {
+                effort: None,
+                ..thread.clone()
+            };
+            &filtered
+        }
+        _ => thread,
+    };
     let mut input = transcript(thread)?;
     // Only the message being answered sends its images; earlier ones are
     // named in the transcript.

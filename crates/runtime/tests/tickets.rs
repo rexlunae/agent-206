@@ -86,6 +86,7 @@ fn agent_draft(id: &str) -> AgentDraft {
         reviewers: vec![],
         skills: vec![],
         max_active: 2,
+        effort: None,
         accepts_from: vec![],
         avatar: None,
         disabled: false,

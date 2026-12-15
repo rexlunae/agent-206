@@ -1,8 +1,8 @@
-//! Every tool approval and `ask_user` question waiting on the user, across
-//! conversations, answered in place with the same trusted cards the
-//! conversation shows.
+//! Every tool approval, `ask_user` question and change an agent asked for
+//! that is waiting on the user, across conversations, answered in place with
+//! the same trusted cards the conversation and the page show.
 use crate::{PageFrame, State, route::Route};
-use a206_core::{Snapshot, Thread};
+use a206_core::{Snapshot, Thread, app::AppRequestState};
 use fc_dioxus::prelude::*;
 
 /// Conversations with an approval or question waiting, the longest-waiting
@@ -12,7 +12,10 @@ pub(crate) fn waiting(snapshot: &Snapshot) -> Vec<&Thread> {
         .threads
         .iter()
         .filter(|t| {
-            !t.approvals.is_empty() || !t.prompts.is_empty() || !t.folder_requests.is_empty()
+            !t.approvals.is_empty()
+                || !t.prompts.is_empty()
+                || !t.folder_requests.is_empty()
+                || open_requests(t).next().is_some()
         })
         .collect();
     waiting.sort_by_key(|t| oldest(t));
@@ -23,19 +26,32 @@ fn oldest(thread: &Thread) -> u64 {
     let approvals = thread.approvals.iter().map(|a| a.requested_at);
     let prompts = thread.prompts.iter().map(|p| p.requested_at);
     let folders = thread.folder_requests.iter().map(|r| r.requested_at);
+    let requests = open_requests(thread).map(|r| r.at);
     approvals
         .chain(prompts)
         .chain(folders)
+        .chain(requests)
         .min()
         .unwrap_or(u64::MAX)
 }
 
-/// How many approvals and questions are waiting, for the sidebar.
+/// Changes the conversation's agent asked for that the user has not settled.
+fn open_requests(thread: &Thread) -> impl Iterator<Item = &a206_core::app::AppRequest> {
+    thread
+        .app_requests
+        .iter()
+        .filter(|r| r.state == AppRequestState::Open)
+}
+
+/// How many approvals, questions and change requests are waiting, for the
+/// sidebar.
 pub(crate) fn count(snapshot: &Snapshot) -> usize {
     snapshot
         .threads
         .iter()
-        .map(|t| t.approvals.len() + t.prompts.len() + t.folder_requests.len())
+        .map(|t| {
+            t.approvals.len() + t.prompts.len() + t.folder_requests.len() + open_requests(t).count()
+        })
         .sum()
 }
 
@@ -59,14 +75,14 @@ pub(crate) fn Inbox() -> Element {
     });
     let waiting = items.read();
     let here = crate::elsewhere::use_label_here()();
-    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval and questions agents asked, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
+    rsx! { PageFrame { icon: IconName::Bell, title: "Inbox", description: "Tool calls asking for approval, questions agents asked and changes they asked you to make, from every conversation and subagent, oldest first. Each answer goes to the conversation that asked.",
         if !connected {
             // The cards would only fail; the last report may be stale too.
             Alert { tone: AlertTone::Warning, title: rsx! { "The gateway is not connected" }, "Approvals and questions can be answered once it reconnects." }
         } else if waiting.is_empty() {
             EmptyState {
                 title: rsx! { "Nothing is waiting on you" },
-                body: rsx! { "When an agent asks to run a tool or asks you a question, it appears here and in its conversation." },
+                body: rsx! { "When an agent asks to run a tool, asks you a question or asks you to change a setting, it appears here and in its conversation." },
                 actions: rsx! {
                     Cluster {
                         LinkButton { size: ButtonSize::Sm, variant: ButtonVariant::Secondary, href: Route::Conversations {}.to_string(), "Open conversations" }
@@ -90,6 +106,7 @@ pub(crate) fn Inbox() -> Element {
                         for request in &thread.approvals { crate::tools::PendingApproval { key: "{request.id}", thread: id, request: request.clone() } }
                         for question in &thread.prompts { crate::prompts::PendingPrompt { key: "{question.id}", thread: id, question: question.clone() } }
                         for request in &thread.folder_requests { crate::folders::PendingFolderRequest { key: "{request.id}", thread: id, request: request.clone() } }
+                        for request in open_requests(thread) { crate::app_requests::RequestCard { key: "{request.id}", thread: id, title: thread.title.clone(), request: request.clone() } }
                     }
                 } } }
             }
@@ -210,5 +227,39 @@ mod tests {
         assert!(html.contains("The gateway is not connected"));
         assert!(!html.contains("Allow once"));
         assert!(render(true, vec![]).contains("Nothing is waiting on you"));
+    }
+
+    #[test]
+    fn a_change_request_waits_in_the_inbox_until_settled() {
+        use a206_core::app::{AppRequest, ChangeRequest, Place};
+        let mut thread = Thread::new(text(), Mode::Chat);
+        let open = AppRequest {
+            id: Uuid::new_v4(),
+            call: text(),
+            at: 7,
+            request: ChangeRequest {
+                place: Place::Security.name().to_owned(),
+                id: None,
+                why: text(),
+                changes: vec![],
+                details: Some(text()),
+            },
+            state: AppRequestState::Open,
+        };
+        let mut settled = open.clone();
+        settled.id = Uuid::new_v4();
+        settled.request.why = text();
+        settled.state = AppRequestState::Done;
+        thread.app_requests = vec![open.clone(), settled.clone()];
+        let mut snapshot = crate::empty_snapshot();
+        snapshot.threads = vec![thread.clone()];
+        assert_eq!(count(&snapshot), 1);
+        assert_eq!(oldest(&thread), 7);
+        let html = render(true, vec![thread.clone()]);
+        assert!(html.contains(&open.request.why), "{html}");
+        assert!(html.contains("Mark done") && html.contains("Open Security"));
+        assert!(!html.contains(&settled.request.why));
+        thread.app_requests = vec![settled];
+        assert!(render(true, vec![thread]).contains("Nothing is waiting on you"));
     }
 }

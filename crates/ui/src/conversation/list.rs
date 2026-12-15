@@ -299,6 +299,7 @@ pub(crate) fn Start() -> Element {
     let state = use_context::<State>();
     rsx! { View { icon: Route::Conversations {}.icon(), title: Route::Conversations {}.label().to_string(),
         PageColumn {
+            crate::app_requests::RequestsOnPage {}
             EmptyState { title: rsx! { "Choose a conversation" },
                 body: rsx! { "Pick one from the list, or start a new one. Each conversation keeps its own model, mode and tool grants." },
                 icon: rsx! { Icon { name: IconName::Sparkles } },

@@ -281,6 +281,8 @@ pub enum GatewayError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
+    Setting(#[from] a206_core::app::SettingError),
+    #[error(transparent)]
     Joshua(#[from] crate::joshua::JoshuaError),
     #[error(transparent)]
     Hub(#[from] crate::hub::HubError),
@@ -518,6 +520,7 @@ impl crate::error::Classified for GatewayError {
             }
             // `transparent` hides these from the chain, so classify them here.
             Self::Store(error) => return classify(error),
+            Self::Setting(error) => return classify(error),
             Self::Joshua(error) => return classify(error),
             Self::Hub(error) => return classify(error),
             Self::Provider(error) => return classify(error),
@@ -2614,7 +2617,19 @@ impl Gateway {
         self.grants_changed()?;
         Ok(Reply::Ok)
     }
-    fn save_settings(&self, mut settings: Box<Settings>) -> Result<Reply> {
+    fn save_settings(&self, settings: Box<Settings>) -> Result<Reply> {
+        self.save_settings_with(settings, |_| Ok(|_: &mut Store| Vec::new()))
+    }
+    /// [`Gateway::save_settings`], also checking `also` under the same lock
+    /// after every other check and before anything is written: its refusal
+    /// leaves everything as it was. The change it returns runs once the
+    /// settings are written, and its events are persisted in the settings'
+    /// own transaction.
+    fn save_settings_with<M: FnOnce(&mut Store) -> Vec<EventKind>>(
+        &self,
+        mut settings: Box<Settings>,
+        also: impl FnOnce(&Store) -> Result<M>,
+    ) -> Result<Reply> {
         provider::validate_presets(&settings.provider_presets)?;
         messengers::validate(&settings.messengers)?;
         // A messenger chat starts a plain conversation (INT-070 binds it to
@@ -2753,6 +2768,9 @@ impl Gateway {
                 ),
             )?;
         }
+        // Last of the checks, so nothing it changes is left unsaved by a
+        // later refusal.
+        let also = also(&store)?;
         let programs_changed =
             settings.program_directories != store.state.settings.program_directories;
         // Revocation also stops already-running inference and coding backends.
@@ -2802,7 +2820,9 @@ impl Gateway {
             Self::messenger_statuses(&store.state.messengers, &settings.messengers);
         let previous = std::mem::replace(&mut store.state.settings, *settings);
         store.state.mcp_servers = mcp_servers;
-        store.persist(Some(EventKind::SettingsChanged))?;
+        let mut events = vec![EventKind::SettingsChanged];
+        events.extend(also(&mut store));
+        store.persist_all(events)?;
         self.stop_changed_mcp(
             &previous.mcp_servers,
             &store.state.settings.mcp_servers,
@@ -3842,6 +3862,11 @@ impl Gateway {
             }
             Command::GrantFolder { grant } => self.grant_folder(grant),
             Command::RevokeFolder { id } => self.revoke_folder(id),
+            Command::SettleAppRequest {
+                thread,
+                request,
+                settle,
+            } => self.settle_app_request(thread, request, settle),
             Command::CancelRun { thread } => delegation::cancel_run(self, thread),
             Command::CancelRunOf { thread, message } => {
                 delegation::cancel_run_of(self, thread, message)
@@ -4775,7 +4800,6 @@ fn native_model(snapshot: &Snapshot, thread: &Thread) -> Result<(ProviderConfig,
         "connect a provider and select a model first",
     ))?;
     validate_model(snapshot, key)?;
-    validate_effort(snapshot, Some(key), thread.effort.as_deref())?;
     let info = snapshot
         .catalogs
         .iter()
@@ -4894,6 +4918,20 @@ where
     Ok(())
 }
 
+/// `effort` when the listing of `model` in `catalogs` offers it, for a conversation that
+/// starts on `model` with a default its agent names (RUN-094). An effort the
+/// model does not offer is left out rather than refused: the provider's own
+/// default applies, as it would for an agent that names none.
+fn offered_effort(catalogs: &[Catalog], model: &ModelKey, effort: Option<&str>) -> Option<String> {
+    let effort = effort?;
+    catalogs
+        .iter()
+        .flat_map(|c| &c.models)
+        .find(|m| &m.key == model)
+        .and_then(|m| m.reasoning_efforts.iter().find(|e| *e == effort))
+        .cloned()
+}
+
 fn validate_effort(
     snapshot: &Snapshot,
     model: Option<&ModelKey>,
@@ -5003,6 +5041,7 @@ mod tests {
                 reviewers: vec![],
                 skills: vec![],
                 max_active: 1,
+                effort: None,
                 accepts_from: vec![],
                 avatar: None,
                 disabled: false,
@@ -6740,6 +6779,7 @@ mod tests {
                     output_cost_per_token: None,
                     reasoning: None,
                     reasoning_efforts: vec![],
+                    reasoning_object: false,
                     image_input: None,
                 }],
                 balance: None,
@@ -6952,6 +6992,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                     ModelInfo {
@@ -6963,6 +7004,7 @@ mod tests {
                         output_cost_per_token: None,
                         reasoning: None,
                         reasoning_efforts: vec![],
+                        reasoning_object: false,
                         image_input: None,
                     },
                 ],
