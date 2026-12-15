@@ -187,6 +187,7 @@ async fn roles_creation_step_up_reveal_and_lock_revocation() {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
     };
     assert_eq!(
         denied(a.call(Request::Provider(call())).await),
@@ -501,10 +502,13 @@ async fn provider_calls_are_destination_bound_and_value_free() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
         })
     };
     match gateway.call(call(&bound, "/ok")).await.unwrap() {
-        Reply::Provider { status, body: got } => {
+        Reply::Provider {
+            status, body: got, ..
+        } => {
             assert_eq!(status, 200);
             assert_eq!(got, body.as_bytes());
         }
@@ -512,7 +516,7 @@ async fn provider_calls_are_destination_bound_and_value_free() {
     }
     assert_eq!(*seen.lock().unwrap(), [format!("Bearer {value}")]);
     match gateway.call(call(&bound, "/fail")).await.unwrap() {
-        Reply::Provider { status, body } => {
+        Reply::Provider { status, body, .. } => {
             assert_eq!(status, 401);
             assert!(body.is_empty());
         }
@@ -585,11 +589,12 @@ async fn lock_cancels_in_flight_sends_and_body_limits_are_structured() {
             anthropic_version: None,
             body,
             on_behalf: None,
+            msgpack: MsgPack::Off,
         })
     };
     let mut gateway = paired_gateway(&mut a, &root).await;
     match gateway.call(call("/full", None)).await.unwrap() {
-        Reply::Provider { status, body } => {
+        Reply::Provider { status, body, .. } => {
             assert_eq!(status, 200);
             assert_eq!(body.len(), MAX_PROVIDER_BODY);
         }
@@ -732,6 +737,7 @@ async fn only_a_paired_gateway_spends_credentials_and_lock_voids_pairing() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
         })
     };
     let paired = |r: Result<Reply, ClientError>| {
@@ -884,6 +890,7 @@ async fn spends(gateway: &mut Client) -> bool {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
     });
     match denied(gateway.call(call).await) {
         BrokerError::GatewayNotPaired => false,
@@ -1063,6 +1070,7 @@ fn stream_call(credential: &str, url: String) -> ProviderCall {
         anthropic_version: None,
         body: None,
         on_behalf: None,
+        msgpack: MsgPack::Off,
     }
 }
 
@@ -1304,7 +1312,10 @@ async fn clients_negotiate_down_and_refuse_malformed_stream_frames() {
         Err(ClientError::StreamUnsupported)
     ));
     let piece = || random().into_bytes();
-    let head = || Reply::ProviderHead { status: 200 };
+    let head = || Reply::ProviderHead {
+        status: 200,
+        msgpack: false,
+    };
     let chunk = |seq, bytes| Reply::ProviderChunk { seq, bytes };
     let cases = [
         (
@@ -1440,6 +1451,7 @@ async fn telegram_tokens_go_in_the_path_and_odd_tokens_are_refused() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
         })
     };
     assert!(matches!(
@@ -1525,6 +1537,7 @@ async fn webhook_urls_stay_in_the_vault_and_must_stay_on_their_origin() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            msgpack: MsgPack::Off,
         })
     };
     assert!(matches!(
@@ -1608,6 +1621,7 @@ async fn put_requests_carry_their_body_and_the_bearer_token() {
             anthropic_version: None,
             body: Some(body.clone()),
             on_behalf: None,
+            msgpack: MsgPack::Off,
         }))
         .await
         .unwrap();
@@ -1679,6 +1693,7 @@ async fn search_keys_go_in_the_subscription_header_and_ask_for_json() {
             anthropic_version: None,
             body: None,
             on_behalf: None,
+            msgpack: MsgPack::Off,
         }))
         .await
         .unwrap();
@@ -3989,7 +4004,7 @@ async fn git_calls_send_the_token_as_basic_auth_to_the_service_they_name() {
     );
     let mut gateway = paired_gateway(&mut a, &root).await;
     let reply = |reply| match reply {
-        Reply::Provider { status, body } => (status, body),
+        Reply::Provider { status, body, .. } => (status, body),
         other => panic!("unexpected {other:?}"),
     };
     let advertisement = gateway
@@ -4944,6 +4959,7 @@ async fn an_agents_use_needs_agent_access_and_its_entry_on_the_list() {
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(uuid::Uuid::new_v4()),
             }),
+            msgpack: MsgPack::Off,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {
@@ -5318,6 +5334,7 @@ async fn a_lease_lets_its_recipient_use_a_credential_for_one_ticket_until_revoke
                 conversation: uuid::Uuid::new_v4(),
                 ticket: Some(ticket),
             }),
+            msgpack: MsgPack::Off,
         })
     };
     let ok = |reply: Result<Reply, ClientError>| {

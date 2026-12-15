@@ -1430,11 +1430,12 @@ impl Api {
                 anthropic_version: None,
                 body,
                 on_behalf: None,
+                msgpack: a206_broker::MsgPack::Off,
             }))
             .await
             .map_err(MessengerError::Broker)?;
         match reply {
-            BrokerReply::Provider { status, body } => Ok((status, body)),
+            BrokerReply::Provider { status, body, .. } => Ok((status, body)),
             _ => Err(MessengerError::UnexpectedReply),
         }
     }

@@ -836,7 +836,7 @@ impl Broker {
             .call(request)
             .await
             .map_err(RemoteError::Broker)?;
-        let a206_broker::Reply::Provider { status, body } = reply else {
+        let a206_broker::Reply::Provider { status, body, .. } = reply else {
             return Err(RemoteError::UnexpectedReply);
         };
         match status {
@@ -903,7 +903,7 @@ impl Broker {
             .call(a206_broker::Request::Provider(call))
             .await
             .map_err(RemoteError::Broker)?;
-        let a206_broker::Reply::Provider { status, body } = reply else {
+        let a206_broker::Reply::Provider { status, body, .. } = reply else {
             return Err(RemoteError::UnexpectedReply);
         };
         Ok((status, body))

@@ -196,12 +196,13 @@ impl Client {
             return Err(ClientError::StreamUnsupported);
         }
         let id = self.send(Request::ProviderStream(call)).await?;
-        let Reply::ProviderHead { status } = self.recv(id).await? else {
+        let Reply::ProviderHead { status, msgpack } = self.recv(id).await? else {
             return Err(StreamViolation::Unexpected.into());
         };
         Ok(ProviderStream {
             client: self,
             status,
+            msgpack,
             body: Body::new(id),
         })
     }
@@ -238,12 +239,19 @@ impl Client {
 pub struct ProviderStream<'a> {
     client: &'a mut Client,
     status: u16,
+    msgpack: bool,
     body: Body,
 }
 
 impl ProviderStream<'_> {
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// The upstream reply is MessagePack; only ever true when the call
+    /// asked for it ([`crate::ProviderCall::msgpack`]).
+    pub fn msgpack(&self) -> bool {
+        self.msgpack
     }
 
     /// The next body slice, or `None` once the broker confirmed the end.

@@ -258,12 +258,14 @@ today's subagents, kept separate from tickets (decision D-05).
 
 ## Wire format
 
-- **RUN-100** A model request sent directly (without a vault credential) to an
-  OpenAI-compatible API MUST ask for a MessagePack reply through ordinary
-  content negotiation: `Accept: application/msgpack,
+- **RUN-100** A model request to an OpenAI-compatible API, sent directly or
+  through the vault broker to a loopback endpoint (a token-protected server,
+  local or forwarded over SSH), MUST ask for a MessagePack reply through
+  ordinary content negotiation: `Accept: application/msgpack,
   application/json;q=0.9` for a one-shot request and `Accept:
   application/msgpack, text/event-stream;q=0.9` for a stream. A server that
-  does not offer MessagePack answers JSON or SSE as before.
+  does not offer MessagePack answers JSON or SSE as before. Brokered calls to
+  hosted APIs do not negotiate: they gain nothing from it.
 - **RUN-101** A reply MUST be decoded by the `Content-Type` it carries
   (`application/msgpack`, `application/x-msgpack` or
   `application/vnd.msgpack`), never by what was asked for; error bodies too.
@@ -279,5 +281,9 @@ today's subagents, kept separate from tickets (decision D-05).
 - **RUN-104** When an endpoint refuses a MessagePack body with an error that is
   not itself MessagePack (a server replaced by an older version), the gateway
   MUST send the same request once more as JSON before reporting a failure.
-- **RUN-105** Requests through the vault broker stay JSON until the broker
-  protocol carries the negotiated content type.
+- **RUN-105** The vault broker MUST relay the negotiation of a brokered call
+  (broker v40, `ProviderCall::msgpack`): it sends the `Accept` header and the
+  body's MessagePack `Content-Type`, and reports whether the reply was
+  MessagePack in `Reply::Provider` and `Reply::ProviderHead`, error replies
+  included, though it still relays no error body. A gateway MUST NOT ask an
+  older broker to negotiate, since it would label a MessagePack body as JSON.

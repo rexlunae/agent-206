@@ -159,8 +159,11 @@ struct Outbound {
     /// The credential header, or `None` when the credential is in `url`.
     header: Option<(&'static str, Zeroizing<String>)>,
     anthropic_version: Option<String>,
-    /// Ask for a JSON response (`Accept: application/json`).
-    accept_json: bool,
+    /// The `Accept` header to send, if any.
+    accept: Option<&'static str>,
+    /// The call asked for MessagePack, so a MessagePack reply is reported
+    /// as one (RUN-105).
+    msgpack: bool,
     body: Option<Vec<u8>>,
     /// Sent as the body's `Content-Type`.
     content_type: &'static str,
@@ -1761,9 +1764,24 @@ fn provider(shared: &Shared, session: &Session, call: ProviderCall, stream: bool
         url,
         header,
         anthropic_version: call.anthropic_version,
-        accept_json: call.auth == AuthScheme::SubscriptionToken,
+        accept: if call.msgpack != MsgPack::Off {
+            Some(if stream {
+                "application/msgpack, text/event-stream;q=0.9"
+            } else {
+                "application/msgpack, application/json;q=0.9"
+            })
+        } else if call.auth == AuthScheme::SubscriptionToken {
+            Some("application/json")
+        } else {
+            None
+        },
+        msgpack: call.msgpack != MsgPack::Off,
         body: call.body,
-        content_type: "application/json",
+        content_type: if call.msgpack == MsgPack::Body {
+            "application/msgpack"
+        } else {
+            "application/json"
+        },
         expect: None,
         cancel,
         stream,
@@ -1828,7 +1846,8 @@ fn mcp(shared: &Shared, session: &Session, call: McpCall) -> Handled {
         url,
         header,
         anthropic_version: None,
-        accept_json: false,
+        accept: None,
+        msgpack: false,
         body: call.body,
         content_type: "application/json",
         expect: None,
@@ -1873,10 +1892,17 @@ fn mcp_header(
 
 /// The head of a relayed response: an MCP exchange also learns its media
 /// type and session.
-fn stream_head(mcp: bool, response: &reqwest::Response) -> Result<Reply, BrokerError> {
+fn stream_head(
+    mcp: bool,
+    msgpack: bool,
+    response: &reqwest::Response,
+) -> Result<Reply, BrokerError> {
     let status = response.status().as_u16();
     if !mcp {
-        return Ok(Reply::ProviderHead { status });
+        return Ok(Reply::ProviderHead {
+            status,
+            msgpack: msgpack_reply(msgpack, response),
+        });
     }
     let header = |name| {
         response
@@ -1993,7 +2019,8 @@ fn git(shared: &Shared, session: &Session, call: GitCall, service: GitService) -
         url,
         header: Some(("authorization", value)),
         anthropic_version: None,
-        accept_json: false,
+        accept: None,
+        msgpack: false,
         body: call.request,
         content_type,
         expect: Some(expect),
@@ -2137,8 +2164,8 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
     if let Some(version) = out.anthropic_version {
         request = request.header("anthropic-version", version);
     }
-    if out.accept_json {
-        request = request.header(reqwest::header::ACCEPT, "application/json");
+    if let Some(accept) = out.accept {
+        request = request.header(reqwest::header::ACCEPT, accept);
     }
     if let Some(expect) = out.expect {
         // Some forges serve git only to clients that name themselves git.
@@ -2166,15 +2193,37 @@ async fn request(http: &reqwest::Client, out: Outbound) -> Result<reqwest::Respo
     request.send().await.map_err(upstream)
 }
 
+/// Whether a reply to a call that asked for MessagePack is MessagePack.
+fn msgpack_reply(asked: bool, response: &reqwest::Response) -> bool {
+    asked
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| {
+                [
+                    "application/msgpack",
+                    "application/x-msgpack",
+                    "application/vnd.msgpack",
+                ]
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(value.trim()))
+            })
+}
+
 async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, BrokerError> {
     let expect = out.expect;
+    let asked = out.msgpack;
     let response = request(http, out).await?;
     let status = response.status().as_u16();
+    let msgpack = msgpack_reply(asked, &response);
     // Never relay upstream error bodies: they can echo credentials or prompts.
     if !response.status().is_success() {
         return Ok(Reply::Provider {
             status,
             body: vec![],
+            msgpack,
         });
     }
     // A sign-in page or a dumb HTTP server is not git's answer.
@@ -2198,7 +2247,11 @@ async fn transmit(http: &reqwest::Client, out: Outbound) -> Result<Reply, Broker
         }
         body.extend_from_slice(&part);
     }
-    Ok(Reply::Provider { status, body })
+    Ok(Reply::Provider {
+        status,
+        body,
+        msgpack,
+    })
 }
 
 /// Relay a streamed provider call as `ProviderHead`, `ProviderChunk`s and a
@@ -2214,6 +2267,7 @@ async fn relay(
 ) -> std::io::Result<bool> {
     let cancel = out.cancel.clone();
     let mcp = out.mcp.is_some();
+    let msgpack = out.msgpack;
     let response = tokio::select! {
         biased;
         _ = cancel.cancelled() => Err(revoked(shared)),
@@ -2226,7 +2280,7 @@ async fn relay(
         Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
     };
     let status = response.status();
-    let head = match stream_head(mcp, &response) {
+    let head = match stream_head(mcp, msgpack, &response) {
         Ok(head) => head,
         Err(error) => return write(writer, id, Reply::Error(error)).await.map(|()| true),
     };

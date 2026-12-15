@@ -567,10 +567,11 @@ async fn search(
             anthropic_version: None,
             body: body.map(|b| b.to_string().into_bytes()),
             on_behalf,
+            msgpack: a206_broker::MsgPack::Off,
         }))
         .await
         .map_err(SearchToolError::Broker)?;
-    let Reply::Provider { status, body } = reply else {
+    let Reply::Provider { status, body, .. } = reply else {
         return Err(SearchToolError::UnexpectedReply);
     };
     let service_name = || service.label.clone();

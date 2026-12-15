@@ -32,6 +32,8 @@ struct Server {
     model: String,
     text: Vec<String>,
     seen: Arc<Mutex<Vec<Seen>>>,
+    /// The bearer token the broker must attach, for a brokered server.
+    key: Option<String>,
 }
 
 async fn handle(
@@ -49,6 +51,9 @@ async fn handle(
     };
     let speaks = server.speaks.load(Ordering::SeqCst);
     let msgpack_body = msgpack::is_msgpack(&header("content-type"));
+    if let Some(key) = &server.key {
+        assert_eq!(header("authorization"), format!("Bearer {key}"));
+    }
     if msgpack_body && !speaks {
         // What a JSON-only extractor answers.
         return (
@@ -114,11 +119,16 @@ async fn handle(
 }
 
 async fn start(speaks: bool) -> (Server, ProviderConfig) {
+    start_keyed(speaks, None).await
+}
+
+async fn start_keyed(speaks: bool, key: Option<String>) -> (Server, ProviderConfig) {
     let server = Server {
         speaks: Arc::new(AtomicBool::new(speaks)),
         model: Id::new_v4().to_string(),
         text: vec![Id::new_v4().to_string(), Id::new_v4().to_string()],
         seen: Arc::default(),
+        key,
     };
     let router = Router::new().fallback(handle).with_state(server.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -175,15 +185,21 @@ fn conversation(info: &ModelInfo) -> Thread {
 
 /// Run one completion and return its text, the deltas streamed, and usage.
 async fn complete(server: &Server, config: &ProviderConfig) -> (String, String, Usage) {
+    complete_with(server, config, std::path::Path::new("/nonexistent"), None).await
+}
+
+async fn complete_with(
+    server: &Server,
+    config: &ProviderConfig,
+    root: &std::path::Path,
+    pairing: Option<&BrokerPairing>,
+) -> (String, String, Usage) {
     let info = info(server, config);
     let thread = conversation(&info);
     let (progress, mut deltas) = tokio::sync::mpsc::channel(64);
     let turn = provider::complete(
         config,
-        provider::Broker {
-            root: std::path::Path::new("/nonexistent"),
-            pairing: None,
-        },
+        provider::Broker { root, pairing },
         provider::Ask {
             thread: &thread,
             prompt: "system",
@@ -288,4 +304,83 @@ async fn a_json_only_server_is_spoken_to_in_json() {
         assert!(!seen[0].msgpack_body);
         assert!(!seen[0].msgpack_reply);
     }
+}
+
+/// An unlocked vault holding `key` for `origin`, and a gateway pairing.
+async fn start_broker(origin: &str, key: &str) -> (tempfile::TempDir, String, BrokerPairing) {
+    use a206_broker::*;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_owned();
+    let serving = root.clone();
+    // Detached: the broker lives as long as the test's runtime.
+    tokio::spawn(async move { serve(&serving).await.unwrap() });
+    while !socket_path(&root).exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let mut user = Client::connect(&root, Role::User).await.unwrap();
+    user.call(Request::Unlock {
+        password: WireSecret::new(Id::new_v4().to_string()),
+        totp: None,
+        create: true,
+    })
+    .await
+    .unwrap();
+    let name = Id::new_v4().to_string();
+    user.call(Request::PutCredential {
+        name: name.clone(),
+        meta: a206_vault::CredentialMeta {
+            label: name.clone(),
+            kind: a206_vault::CredentialKind::ApiKey,
+            policy: a206_vault::AccessPolicy::Always,
+            description: None,
+            disabled: false,
+            destinations: vec![origin.to_owned()],
+        },
+        value: WireValue::Single(WireSecret::new(key.to_owned())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let Reply::GatewayPairing { token } = user.call(Request::PairGateway).await.unwrap() else {
+        panic!("expected a pairing");
+    };
+    (dir, name, BrokerPairing::new(token.expose().to_owned()))
+}
+
+#[tokio::test]
+async fn a_token_protected_local_server_negotiates_through_the_broker() {
+    let key = Id::new_v4().to_string();
+    let (server, mut config) = start_keyed(true, Some(key.clone())).await;
+    let origin = config.base_url.trim_end_matches("/v1").to_owned();
+    let (dir, credential, pairing) = start_broker(&origin, &key).await;
+    config.credential = Some(credential);
+    // The gateway holds the pairing's anchor for as long as it uses it.
+    let _anchor = provider::verify_pairing(dir.path(), &pairing)
+        .await
+        .unwrap();
+    let expected = server.text.concat();
+
+    let broker = provider::Broker {
+        root: dir.path(),
+        pairing: Some(&pairing),
+    };
+    let catalog = provider::catalog(&config, broker).await.unwrap();
+    assert_eq!(catalog.models[0].key.model, server.model);
+    assert!(take(&server)[0].msgpack_reply);
+
+    let (text, streamed, usage) = complete_with(&server, &config, dir.path(), Some(&pairing)).await;
+    assert_eq!(text, expected);
+    assert_eq!(streamed, expected);
+    assert_eq!(usage.output_tokens, Some(2));
+    let seen = take(&server);
+    assert!(seen[0].msgpack_body, "learned from the catalog");
+    assert!(seen[0].msgpack_reply);
+
+    server.speaks.store(false, Ordering::SeqCst);
+    let (text, _, _) = complete_with(&server, &config, dir.path(), Some(&pairing)).await;
+    assert_eq!(text, expected);
+    let seen = take(&server);
+    assert_eq!(seen.len(), 1);
+    assert!(!seen[0].msgpack_body);
+    assert!(!seen[0].msgpack_reply);
 }

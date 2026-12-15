@@ -43,12 +43,13 @@ use zeroize::Zeroizing;
 /// ([`a206_vault_channel::AGENT_LISTS_BROKER_VERSION`]); 38 adds sealed
 /// environments ([`Request::Environments`] and the requests after it); 39
 /// locks idle environments and adds [`Request::EnvironmentInput`],
-/// [`Request::VouchEnvironment`] and [`Request::VouchedStepUp`].
+/// [`Request::VouchEnvironment`] and [`Request::VouchedStepUp`]; 40
+/// negotiates MessagePack bodies for provider calls ([`ProviderCall::msgpack`]).
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 39;
+pub const BROKER_VERSION: u16 = 40;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -128,6 +129,11 @@ pub const ENVIRONMENTS_VERSION: u16 = 38;
 /// First version that locks an environment after its lock period without
 /// user input (ENV-021) and takes [`Request::EnvironmentInput`].
 pub const INACTIVITY_VERSION: u16 = 39;
+/// First version that negotiates MessagePack for provider calls
+/// ([`ProviderCall::msgpack`], RUN-105). An older broker would ignore the
+/// field and send a MessagePack body labelled as JSON, so a gateway never
+/// sets it for one.
+pub const MSGPACK_VERSION: u16 = 40;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -376,12 +382,34 @@ pub struct ProviderCall {
     pub auth: AuthScheme,
     /// The only extra header the broker forwards (Anthropic's API version).
     pub anthropic_version: Option<String>,
-    /// JSON request body, sent with `content-type: application/json`.
+    /// Request body, sent with `content-type: application/json`, or
+    /// `application/msgpack` when [`Self::msgpack`] says the body is.
     #[serde(with = "serde_bytes")]
     pub body: Option<Vec<u8>>,
     /// Since [`AGENT_USE_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf: Option<UseFor>,
+    /// MessagePack negotiation, since [`MSGPACK_VERSION`].
+    #[serde(default, skip_serializing_if = "MsgPack::is_off")]
+    pub msgpack: MsgPack,
+}
+
+/// How a provider call negotiates MessagePack (RUN-100 – RUN-105).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MsgPack {
+    /// Plain JSON: no preference is stated and the body is JSON.
+    #[default]
+    Off,
+    /// Prefer a MessagePack reply; the body is JSON.
+    Accept,
+    /// Prefer a MessagePack reply; the body is MessagePack.
+    Body,
+}
+
+impl MsgPack {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
 }
 
 /// One HTTP exchange of MCP's Streamable HTTP transport with a server the
@@ -1233,6 +1261,10 @@ pub enum Reply {
         status: u16,
         #[serde(with = "serde_bytes")]
         body: Vec<u8>,
+        /// The upstream reply was MessagePack (only when the call asked
+        /// for it, since [`MSGPACK_VERSION`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        msgpack: bool,
     },
     /// An SSH key's public key and, when asked for, a signature, both in SSH
     /// wire format.
@@ -1247,6 +1279,10 @@ pub enum Reply {
     /// error bodies are never relayed.
     ProviderHead {
         status: u16,
+        /// The upstream reply is MessagePack (only when the call asked for
+        /// it, since [`MSGPACK_VERSION`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        msgpack: bool,
     },
     /// The upstream status of an `McpStream` exchange, with the response's
     /// media type (lowercase, without parameters) and the `Mcp-Session-Id`
