@@ -107,8 +107,10 @@ flowchart LR
   them off for that environment. Its gateway learns their non-secret
   definitions (name, protocol, endpoint, credential name) from the main
   broker, and sends each call through its own broker, which relays it to the
-  main broker over the private pipe of ENV-012; the main broker attaches the
-  main vault's credential under that credential's own policy and destinations.
+  main broker on a connection that only a token handed over the private pipe
+  of ENV-012 opens, and that may only list shared providers and make their
+  calls; the main broker attaches the main vault's credential under that
+  credential's own policy and destinations.
   The key MUST NOT reach the environment's broker, gateway or window. Shared
   providers work only while the main vault is unlocked; a call is refused, not
   queued, while it is locked. A shared provider MUST NOT carry an environment
