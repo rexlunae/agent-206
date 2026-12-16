@@ -38,7 +38,7 @@ const ENTRY_OVERHEAD: usize = 64;
 pub const MAX_IGNORE_RULES: usize = 4_096;
 pub const MAX_IGNORE_LINE: usize = 4096;
 
-fn io_failure(error: &std::io::Error) -> HostFailure {
+pub(super) fn io_failure(error: &std::io::Error) -> HostFailure {
     use std::io::ErrorKind as Io;
     match error.kind() {
         Io::NotFound => failure(HostErrorCode::NotFound, "no such file or directory"),
@@ -896,7 +896,7 @@ pub(super) fn tracked(root: PathBuf, path: &str) -> Result<Option<Tracked>, Host
     Ok(Some(Tracked::File { bytes, executable }))
 }
 /// The parent directory and file name of a path the guest may write.
-fn writable(root: impl Into<Root>, path: &str) -> Result<(Dir, String), HostFailure> {
+pub(super) fn writable(root: impl Into<Root>, path: &str) -> Result<(Dir, String), HostFailure> {
     let relative = writable_path(path)?;
     let name = relative
         .file_name()
@@ -953,6 +953,19 @@ pub(super) fn stage<'a>(
     overwrite: bool,
     editing: bool,
 ) -> Result<Staged<'a>, HostFailure> {
+    let (staged, file) = stage_open(directory, name, overwrite, editing)?;
+    fill(file, contents)?;
+    Ok(staged)
+}
+/// [`stage`] without writing: the empty temporary file, open for writing,
+/// for a caller that writes it in parts. It must sync the file before
+/// publishing.
+pub(super) fn stage_open<'a>(
+    directory: &'a Dir,
+    name: &'a str,
+    overwrite: bool,
+    editing: bool,
+) -> Result<(Staged<'a>, File), HostFailure> {
     let existing = match directory.symlink_metadata(name) {
         Ok(metadata) if !metadata.is_file() => return Err(not_regular()),
         Ok(_) if !overwrite => {
@@ -979,14 +992,11 @@ pub(super) fn stage<'a>(
         temporary,
         existing: existing.is_some(),
     };
-    match &existing {
-        Some(permissions) => file
-            .set_permissions(permissions.clone())
-            .map_err(|e| io_failure(&e))
-            .and_then(|()| fill(file, contents)),
-        None => fill(file, contents),
-    }?;
-    Ok(staged)
+    if let Some(permissions) = existing {
+        file.set_permissions(permissions)
+            .map_err(|e| io_failure(&e))?;
+    }
+    Ok((staged, file))
 }
 impl Staged<'_> {
     /// Put the staged contents in place; see [`replace`].

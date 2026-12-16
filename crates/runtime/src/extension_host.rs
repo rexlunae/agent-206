@@ -35,6 +35,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Wall-clock bound on one git host call, metadata checks included.
 /// Time a web search leaves the guest to format its results.
 const SEARCH_RESERVE: Duration = Duration::from_secs(1);
+/// Time a download leaves the guest to report what it wrote.
+const DOWNLOAD_RESERVE: Duration = Duration::from_secs(1);
 /// The bundled extension that searches the web.
 pub const WEB_EXTENSION: &str = "agent206.web";
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1423,6 +1425,16 @@ impl HostCalls {
                 .await
             }
             HostRequest::WebSearch(request) => self.web_search(request).await,
+            HostRequest::WebDownload {
+                url,
+                path,
+                overwrite,
+            } => {
+                let root = self.root()?;
+                // Leave the guest time to report what was written.
+                let deadline = self.deadline - DOWNLOAD_RESERVE;
+                download::download(self.net.as_ref(), root, &url, path, overwrite, deadline).await
+            }
             HostRequest::StateGet { key } => {
                 check_key(&key)?;
                 let value = self
@@ -1607,6 +1619,7 @@ impl Drop for Interrupt {
         self.set();
     }
 }
+mod download;
 mod fetch;
 mod folders;
 mod git;

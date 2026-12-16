@@ -3,6 +3,7 @@
 use super::*;
 use crate::network::{Net, Pending};
 use a206_extensions::abi::{WebResult, WebResults, WebSearchRequest};
+use sha2::Digest;
 use std::{collections::HashMap, net::SocketAddr};
 
 /// A scripted response: status, headers and body.
@@ -407,4 +408,128 @@ async fn only_the_bundled_web_extension_searches_and_it_names_the_agent() {
         Some(HostErrorCode::Unsupported)
     );
     assert_eq!(searcher.seen.lock().unwrap().len(), seen);
+}
+
+#[tokio::test]
+async fn downloads_stream_to_the_workspace_whole_or_not_at_all() {
+    let (dir, store) = store();
+    let workspace = dir.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let site = host();
+    let mut net = FakeNet::default();
+    net.dns.insert(site.clone(), vec![public()]);
+    let url = |path: &str| format!("https://{site}/{path}");
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    net.routes.insert(
+        url("data.bin"),
+        (
+            200,
+            vec![("content-type", "application/octet-stream".into())],
+            body.clone(),
+        ),
+    );
+    net.routes.insert(
+        url("huge"),
+        (
+            200,
+            vec![],
+            vec![0; crate::extension_host::download::MAX_DOWNLOAD as usize + 1],
+        ),
+    );
+    let net = Arc::new(net);
+    let both = [Capability::Web, Capability::WriteWorkspace];
+    let web = |granted: &[Capability]| {
+        let mut calls = calls_for(WEB_EXTENSION, &store, Some(workspace.clone()), granted);
+        grant(&store, WEB_EXTENSION, granted);
+        calls.net = Arc::clone(&net) as Arc<dyn Net>;
+        calls
+    };
+    let download = |from: &str, to: &str, overwrite: bool| HostRequest::WebDownload {
+        url: url(from),
+        path: to.into(),
+        overwrite,
+    };
+    let leftovers = || {
+        std::fs::read_dir(&workspace)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".tmp"))
+            .count()
+    };
+
+    let HostReply::Downloaded(saved) = web(&both)
+        .handle(download("data.bin", "data.bin", false))
+        .await
+    else {
+        panic!("a public file is saved under web and write_workspace");
+    };
+    assert_eq!(std::fs::read(workspace.join("data.bin")).unwrap(), body);
+    assert_eq!(saved.bytes, body.len() as u64);
+    assert_eq!(saved.status, 200);
+    assert_eq!(
+        saved.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        saved.sha256,
+        crate::instructions::hex(&sha2::Sha256::digest(&body))
+    );
+
+    // An existing file is refused before any request, unless overwritten.
+    let requested = net.seen.lock().unwrap().len();
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("data.bin", "data.bin", false))
+                .await
+        ),
+        Some(HostErrorCode::Exists)
+    );
+    assert_eq!(net.seen.lock().unwrap().len(), requested);
+    std::fs::write(workspace.join("data.bin"), b"old").unwrap();
+    assert!(matches!(
+        web(&both)
+            .handle(download("data.bin", "data.bin", true))
+            .await,
+        HostReply::Downloaded(_)
+    ));
+    assert_eq!(std::fs::read(workspace.join("data.bin")).unwrap(), body);
+
+    // A failed status or a body over the bound writes nothing.
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("missing", "missing", false))
+                .await
+        ),
+        Some(HostErrorCode::NotFound)
+    );
+    assert_eq!(
+        code(web(&both).handle(download("huge", "huge", false)).await),
+        Some(HostErrorCode::TooLarge)
+    );
+    assert!(!workspace.join("missing").exists());
+    assert!(!workspace.join("huge").exists());
+    assert_eq!(leftovers(), 0);
+
+    // A path outside the workspace is refused, and so is either grant alone.
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("data.bin", "../out", false))
+                .await
+        ),
+        Some(HostErrorCode::Invalid)
+    );
+    for granted in [&[Capability::Web][..], &[Capability::WriteWorkspace]] {
+        assert_eq!(
+            code(
+                web(granted)
+                    .handle(download("data.bin", "other", false))
+                    .await
+            ),
+            Some(HostErrorCode::Denied)
+        );
+    }
+    assert!(!workspace.join("other").exists());
 }

@@ -42,6 +42,7 @@ pub fn required_capabilities(request: &abi::HostRequest) -> &'static [Capability
         R::GitSwitchBranch { .. } => &[GitWrite, WriteWorkspace],
         R::Fetch { .. } => &[Network],
         R::WebFetch { .. } | R::WebSearch(_) => &[Web],
+        R::WebDownload { .. } => &[Web, WriteWorkspace],
         R::StateGet { .. }
         | R::StatePut { .. }
         | R::Log { .. }

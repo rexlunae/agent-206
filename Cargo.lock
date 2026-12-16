@@ -276,6 +276,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "bytes",
  "cap-fs-ext",
  "cap-std",
  "chacha20poly1305",

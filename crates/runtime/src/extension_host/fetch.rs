@@ -12,7 +12,7 @@ pub const MAX_FETCH: usize = 512 * 1024;
 /// The whole fetch, redirects included, within the invocation's own budget.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest `Content-Type` value passed on.
-const MAX_CONTENT_TYPE: usize = 256;
+pub(super) const MAX_CONTENT_TYPE: usize = 256;
 
 pub(super) async fn fetch(
     net: &dyn Net,
@@ -56,7 +56,7 @@ pub(super) async fn fetch(
     }
 }
 
-fn fetch_failure(error: &DownloadError) -> HostFailure {
+pub(super) fn fetch_failure(error: &DownloadError) -> HostFailure {
     use DownloadError as E;
     tracing::warn!(
         error = error as &dyn std::error::Error,

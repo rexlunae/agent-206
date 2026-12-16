@@ -765,10 +765,24 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
             let earlier = previous.iter().find(|p| {
                 p.id == builtin.manifest.id && p.source == a206_core::PluginSource::Bundled
             });
+            let offered = |c: &&Capability| {
+                !matches!(c, Capability::UseSecret | Capability::ManageCredentials)
+            };
             let granted = match earlier {
-                // Network carries Web, which agent206.web now asks for (D-24).
                 Some(prev) => {
                     let mut granted = prev.granted.clone();
+                    // A capability the update newly asks for is granted as
+                    // on a fresh install: the user never saw it to withhold
+                    // it. Web is the exception: Network carries it (D-24),
+                    // so withholding Network keeps it withheld.
+                    granted.extend(
+                        builtin
+                            .manifest
+                            .capabilities
+                            .iter()
+                            .filter(offered)
+                            .filter(|c| **c != Capability::Web && !prev.capabilities.contains(c)),
+                    );
                     Capability::implied(&mut granted);
                     granted
                 }
@@ -776,8 +790,8 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
                     .manifest
                     .capabilities
                     .iter()
+                    .filter(offered)
                     .copied()
-                    .filter(|c| !matches!(c, Capability::UseSecret | Capability::ManageCredentials))
                     .collect(),
             };
             builtin
@@ -851,6 +865,41 @@ fn record_run(tx: &rusqlite::Transaction<'_>, state: &Snapshot, job: Id) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_bundled_update_grants_what_it_newly_asks_for_but_not_what_was_withheld() {
+        use Capability::{Network, Web, WriteWorkspace};
+        use std::collections::BTreeSet;
+        let fresh = bundled_plugins(&[]).unwrap();
+        let web = |plugins: &[PluginSummary]| {
+            plugins
+                .iter()
+                .find(|p| p.id == crate::extension_host::WEB_EXTENSION)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(web(&fresh).granted, [Web, WriteWorkspace].into());
+        // Saved by a version that asked only for `network`.
+        let saved = |granted: BTreeSet<Capability>| PluginSummary {
+            capabilities: [Network].into(),
+            granted,
+            ..web(&fresh)
+        };
+        let updated = web(&bundled_plugins(&[saved([Network].into())]).unwrap());
+        assert_eq!(updated.granted, [Web, WriteWorkspace].into());
+        // Withholding `network` withholds `web`, but not what is new.
+        let updated = web(&bundled_plugins(&[saved(BTreeSet::new())]).unwrap());
+        assert_eq!(updated.granted, [WriteWorkspace].into());
+        // Asked for before and withheld: stays withheld.
+        let seen = PluginSummary {
+            capabilities: [Web, WriteWorkspace].into(),
+            granted: [Web].into(),
+            ..web(&fresh)
+        };
+        assert_eq!(
+            web(&bundled_plugins(&[seen]).unwrap()).granted,
+            [Web].into()
+        );
+    }
     #[test]
     fn a_trigger_table_made_before_cutoffs_is_brought_up_to_date() {
         use a206_core::{
