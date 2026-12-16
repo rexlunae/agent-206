@@ -1580,6 +1580,21 @@ impl Gateway {
             .iter_mut()
             .find(|i| i.config.id == config.id)
         {
+            // A client from before expert placement existed sends none; the
+            // stored choice survives its edits. The current editor always
+            // states a placement, so it can still go back to the default.
+            // Likewise a client from before the full option list sends no
+            // list at all (an empty one clears it). What is kept is checked
+            // with the rest, against the host it will now run on, before
+            // anything stored changes.
+            let mut config = config.clone();
+            if config.options.expert_placement.is_none() {
+                config.options.expert_placement = existing.config.options.expert_placement.clone();
+            }
+            if config.options.flags.is_none() {
+                config.options.flags = existing.config.options.flags.clone();
+            }
+            crate::joshua::validate_instance_config(&config)?;
             let active_owned = owned_alive
                 || existing.run_state.is_managed_running()
                 || matches!(existing.run_state, JoshuaRunState::Starting);
@@ -1599,18 +1614,6 @@ impl Gateway {
                 existing.installed_version = None;
                 existing.binary_path = None;
                 existing.host_backends = None;
-            }
-            // A client from before expert placement existed sends none; the
-            // stored choice survives its edits. The current editor always
-            // states a placement, so it can still go back to the default.
-            let mut config = config.clone();
-            if config.options.expert_placement.is_none() {
-                config.options.expert_placement = existing.config.options.expert_placement.clone();
-            }
-            // Likewise a client from before the full option list sends no
-            // list at all; an empty one clears it.
-            if config.options.flags.is_none() {
-                config.options.flags = existing.config.options.flags.clone();
             }
             existing.config = config;
             let linked = existing.provider_id;
@@ -7617,6 +7620,37 @@ mod tests {
         assert_eq!(save(config(None)).await, Some(temp));
         // The current editor clears them with an empty list.
         assert_eq!(save(config(Some(Vec::new()))).await, Some(Vec::new()));
+
+        // Kept flags are checked against the host the instance moves to: a
+        // multi-line template cannot go to an SSH host, so an older client
+        // moving the instance there is refused and nothing changes.
+        let template = vec![JoshuaFlag {
+            name: "chat-template".into(),
+            values: vec!["{{ a }}\n{{ b }}".into()],
+        }];
+        assert_eq!(
+            save(config(Some(template.clone()))).await,
+            Some(template.clone())
+        );
+        let mut moved = config(None);
+        moved.host = JoshuaHost::Ssh {
+            endpoint: "me@gpu-box".into(),
+            remote_port: 18472,
+        };
+        let refused = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: moved },
+            })
+            .await
+            .body;
+        assert!(
+            matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+            "{refused:?}"
+        );
+        let stored = g.lock().unwrap().state.joshua_instance(id).unwrap().clone();
+        assert_eq!(stored.config.host, JoshuaHost::Local);
+        assert_eq!(stored.config.options.flags, Some(template));
     }
 
     #[tokio::test]
