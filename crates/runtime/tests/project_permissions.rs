@@ -156,9 +156,11 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     let (on_first, on_second) = (start(first).await, start(second).await);
     assert_eq!(
         grant_of(&gateway, on_first),
+        // Network carries Web (D-24).
         [
             Capability::ReadWorkspace,
             Capability::Network,
+            Capability::Web,
             Capability::SpawnAgent
         ]
         .into()
@@ -166,7 +168,7 @@ async fn an_agent_holds_its_projects_grant_there_and_its_own_grant_everywhere() 
     // Every agent may start helpers without a grant (RUN-058).
     assert_eq!(
         grant_of(&gateway, on_second),
-        [Capability::Network, Capability::SpawnAgent].into()
+        [Capability::Network, Capability::Web, Capability::SpawnAgent].into()
     );
 
     // Taking the network off the agent takes it from every conversation

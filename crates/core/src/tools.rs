@@ -147,13 +147,15 @@ impl ApprovalMode {
 
 /// Tools that were renamed, old name to new (RUN-054): a permission the
 /// user saved under an old name keeps applying under the new one.
-pub const RENAMED_TOOLS: [(&str, &str); 6] = [
+pub const RENAMED_TOOLS: [(&str, &str); 7] = [
     ("subagent_spawn", "helper_spawn"),
     ("subagent_send", "helper_send"),
     ("subagent_list", "helper_list"),
     ("subagent_status", "helper_status"),
     ("subagent_wait", "helper_wait"),
     ("subagent_cancel", "helper_cancel"),
+    // Moved into the bundled web extension (D-24).
+    ("web_search", "ext__agent206_web__web_search"),
 ];
 
 /// The tool's current name: the new name of a [renamed](RENAMED_TOOLS)

@@ -33,8 +33,13 @@ the user for such a folder. It also bundles
 `git_tags` and `git_diff` tools under the `git_read` grant, `git_stage`,
 `git_commit`, `git_branch_create` and `git_tag_create` tools under their own
 `git_write` grant, and `git_switch`,
-which needs `git_write` and `write_workspace` together, and `agent206.web` (`plugins/web`) with `fetch_url` (the
-raw response) and `read_web_page` tools under the `network` grant.
+which needs `git_write` and `write_workspace` together, and `agent206.web` (`plugins/web`) with `web_search`
+(the user's search services, docs/run-engine.md), `fetch_url` (the raw
+response) and `read_web_page` tools under the `web` grant. `web` (D-24) lets
+an extension fetch any public HTTPS page through the `web_fetch` host call,
+which goes through the same guard as `fetch` but needs no `hosts`; `network`
+with declared `hosts` stays the way to reach only named hosts. Only the bundled
+web extension may make the `web_search` host call.
 `read_web_page` reads HTML in one pass in the guest, without a DOM: it drops
 scripts, styles, navigation, headers, footers, asides, forms and similar
 chrome; keeps only `<main>`/`<article>` content when that content has text;
@@ -234,6 +239,11 @@ IP literals, ports, wildcards inside a name, single-label names and
 duplicates are refused. The Extensions page shows the hosts beside the
 permission.
 
+`web` (D-24) needs no `hosts`: it reaches any public HTTPS host through the
+`web_fetch` host call. Conversations hold it by default in every mode, and
+holding `network` implies it, so an extension that only reads public pages
+should request `web` rather than `network` with `hosts = ["*"]`.
+
 ### Authority
 
 A call runs only when the effective grant holds every capability the tool,
@@ -254,7 +264,8 @@ against the stored grant at the moment of the call. Revoking stops an
 invocation already running, and disabling refuses every host call, state and
 logs included. A grant
 is always a subset of what the current manifest requests, so an updated
-extension never inherits a newly requested capability. Disabling an extension
+extension never inherits a newly requested capability, except that a grant
+of `network` carries `web` (D-24). Disabling an extension
 stops all of its calls. Agents cannot grant, enable or approve anything.
 
 ### Guest exports and imports
@@ -328,6 +339,8 @@ unsafe operation.
 | `git_commit { message, paths }` | `git_write` + a project | the new commit: id, summary, author name, time | 1 to 100 paths, 16 KiB message, 512 KiB per file and 8 MiB together; 5 s and 3 s before the invocation's deadline, but once the commit is written it is reported, even past that; see [Commits](#commits) |
 | `git_commit_staged { message }` | `git_write` + a project | the new commit, as `git_commit` | 16 KiB message; the same deadline as `git_commit`; see [Commits](#commits) |
 | `fetch { url }` | `network` + a declared host | final status (any, not only 2xx), `Content-Type`, body, whether it was cut, whether a redirect was followed | 512 KiB body; 8 s including redirects; 5 redirects |
+| `web_fetch { url }` | `web` | as `fetch`, for any public host | as `fetch` |
+| `web_search { query, count, service, freshness, country, mode, category }` | `web`; bundled `agent206.web` only | the answering service and its results: title, URL, snippet or page text, date, author | as the `web_search` tool (docs/run-engine.md); the invocation's time less 1 s |
 | `state_get { key }` | nothing | the extension's own value | — |
 | `state_put { key, value }` | nothing | done (`value = None` deletes) | 64 keys, 256 KiB per extension |
 | `log { level, message }` | nothing | done; recorded through tracing | 32 per call, 1 KiB each |

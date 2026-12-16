@@ -501,6 +501,22 @@ pub mod host {
             _ => Err(unexpected()),
         }
     }
+    /// `GET` a public HTTPS URL on any host, under the `web` capability.
+    /// Any final status is a response, not a failure.
+    pub fn web_fetch(url: &str) -> Result<FetchResponse, HostFailure> {
+        match call(&HostRequest::WebFetch { url: url.into() })? {
+            HostReply::Fetched(response) => Ok(response),
+            _ => Err(unexpected()),
+        }
+    }
+    /// Search the web with one of the user's search services. Only the
+    /// bundled `agent206.web` is answered.
+    pub fn web_search(request: WebSearchRequest) -> Result<WebResults, HostFailure> {
+        match call(&HostRequest::WebSearch(request))? {
+            HostReply::WebResults(results) => Ok(results),
+            _ => Err(unexpected()),
+        }
+    }
     fn done(reply: HostReply) -> Result<(), HostFailure> {
         match reply {
             HostReply::Done => Ok(()),

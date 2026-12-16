@@ -59,12 +59,16 @@ fn calls_for(
         store: Arc::clone(store),
         hosts: Vec::new(),
         net: Arc::new(crate::network::Internet),
+        searcher: None,
+        use_for: None,
         // Tests never read the machine's own git configuration.
         user_git: || Ok(super::git_commit::UserGit::default()),
         deadline: tokio::time::Instant::now() + TIMEOUT,
         source: PluginSource::Bundled,
         logs: 0,
         last_failure: None,
+        last_report: None,
+        pending_report: None,
     }
 }
 fn code(reply: HostReply) -> Option<HostErrorCode> {
@@ -1111,6 +1115,7 @@ async fn policy_is_checked_before_the_guest_runs() {
         current: None,
         project_skills: None,
         folders: None,
+        use_for: None,
     };
     let kind = |error: ExtensionError| crate::error::report(&error).kind;
     use a206_core::extension::Value;

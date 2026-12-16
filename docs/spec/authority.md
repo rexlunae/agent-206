@@ -5,7 +5,7 @@ This document states the rules every other part of the spec relies on.
 
 ## Capabilities and grants
 
-Capabilities: ReadHarness, ReadWorkspace, WriteWorkspace, Execute, Network,
+Capabilities: ReadHarness, ReadWorkspace, WriteWorkspace, Execute, Network, Web,
 GitRead, GitWrite, ReviewPullRequests, Download, Browser, UseSecret,
 ManageCredentials, SpawnAgent, ChangeSettings. A grant is a set of capabilities and a set of models. Neither has
 wildcards; empty means none.
@@ -310,3 +310,8 @@ also be changed, who holds it and until when.
 - **AUTH-072** Extensions MUST run with no ambient WASI, bounded fuel, memory,
   output and time, and reach the host only through calls the gateway authorizes
   per invocation.
+- **AUTH-073** Web (D-24) MUST allow only searching through the user's search
+  services and reading public pages through the gateway's guarded fetcher
+  (INT-081); it MUST NOT give commands, MCP servers or coding backends any
+  network. Network MUST imply Web: a grant holding Network holds Web, and
+  withdrawing Web withdraws Network.

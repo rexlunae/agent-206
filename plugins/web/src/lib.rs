@@ -1,9 +1,10 @@
 //! Bundled web extension. Every request is a host call that the gateway
-//! authorizes against the caller's `network` grant and sends through its
-//! SSRF guard.
+//! authorizes against the caller's `web` grant: fetches go through its SSRF
+//! guard, and searches through the user's search services, whose keys the
+//! vault broker spends.
 use a206_extension_sdk::{
-    Args, ByteBuf, Extension, FetchResponse, GuestError, ToolOutput, TriggerOutput, bool_arg,
-    fingerprint, host, int_arg, prefix, string_arg,
+    Args, ByteBuf, Extension, FetchResponse, GuestError, ToolOutput, TriggerOutput, WebResults,
+    WebSearchRequest, bool_arg, fingerprint, host, int_arg, prefix, string_arg,
 };
 use extract::Format;
 
@@ -21,6 +22,9 @@ const REPORT_TEXT: usize = 8 * 1024;
 
 impl Extension for Web {
     fn tool(name: &str, args: &Args) -> Result<ToolOutput, GuestError> {
+        if name == "web_search" {
+            return web_search(args);
+        }
         if !matches!(name, "fetch_url" | "read_web_page") {
             return Err(GuestError::new("unknown_tool", format!("no tool `{name}`")));
         }
@@ -55,7 +59,7 @@ impl Extension for Web {
 /// Fire when the page's readable text no longer has the fingerprint the
 /// previous check kept. The first check keeps one and does not fire.
 fn page_changed(url: &str, cursor: Option<&[u8]>) -> Result<TriggerOutput, GuestError> {
-    let response = host::fetch(url)?;
+    let response = host::web_fetch(url)?;
     if !(200..300).contains(&response.status) {
         return Err(GuestError::new(
             "http_status",
@@ -93,7 +97,7 @@ fn page_changed(url: &str, cursor: Option<&[u8]>) -> Result<TriggerOutput, Guest
 }
 
 fn fetch_url(url: &str) -> Result<ToolOutput, GuestError> {
-    let response = host::fetch(url)?;
+    let response = host::web_fetch(url)?;
     let mut text = status(&response);
     match readable(&response.body, response.truncated) {
         Some(body) => {
@@ -122,7 +126,7 @@ fn read_web_page(url: &str, args: &Args) -> Result<ToolOutput, GuestError> {
     let metadata = bool_arg(args, "include_metadata")?.unwrap_or(false);
     let max = int_arg(args, "max_bytes")?.unwrap_or(DEFAULT_BYTES);
     let max = usize::try_from(max.clamp(1, MAX_TEXT as i64)).unwrap_or(MAX_TEXT);
-    let response = host::fetch(url)?;
+    let response = host::web_fetch(url)?;
     let mut text = status(&response);
     let Some(body) = readable(&response.body, response.truncated) else {
         text.push_str(&binary(&response));
@@ -158,6 +162,62 @@ fn read_web_page(url: &str, args: &Args) -> Result<ToolOutput, GuestError> {
         text.push_str(CUT);
     }
     Ok(ToolOutput { text })
+}
+
+fn web_search(args: &Args) -> Result<ToolOutput, GuestError> {
+    let text = |name: &str| -> Result<Option<String>, GuestError> {
+        Ok(string_arg(args, name)?.map(str::to_owned))
+    };
+    let query =
+        text("query")?.ok_or_else(|| GuestError::new("invalid_argument", "`query` is required"))?;
+    let count = int_arg(args, "count")?
+        .map(|count| {
+            u64::try_from(count)
+                .map_err(|_| GuestError::new("invalid_argument", "`count` must be positive"))
+        })
+        .transpose()?;
+    let found = host::web_search(WebSearchRequest {
+        query: query.clone(),
+        count,
+        service: text("service")?,
+        freshness: text("freshness")?,
+        country: text("country")?,
+        mode: text("type")?,
+        category: text("category")?,
+    })?;
+    Ok(ToolOutput {
+        text: results(&query, &found),
+    })
+}
+
+/// The results as the model reads them, and as clients show their sources:
+/// JSON naming the service and the query, each result with only the fields
+/// the service returned.
+fn results(query: &str, found: &WebResults) -> String {
+    use serde_json::{Map, Value, json};
+    let results: Vec<Value> = found
+        .results
+        .iter()
+        .map(|result| {
+            let mut entry = Map::new();
+            if let Some(title) = &result.title {
+                entry.insert("title".into(), json!(title));
+            }
+            entry.insert("url".into(), json!(result.url));
+            for (name, value) in [
+                ("snippet", &result.snippet),
+                ("text", &result.text),
+                ("published", &result.published),
+                ("author", &result.author),
+            ] {
+                if let Some(value) = value {
+                    entry.insert(name.into(), json!(value));
+                }
+            }
+            Value::Object(entry)
+        })
+        .collect();
+    json!({"service": found.service, "query": query, "results": results}).to_string()
 }
 
 fn status(response: &FetchResponse) -> String {

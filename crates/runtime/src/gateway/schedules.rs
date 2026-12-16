@@ -426,6 +426,7 @@ impl Gateway {
         let thread = job.thread;
         let scope = self.scope(thread)?;
         let gateway = self.clone();
+        let use_for = scope.use_for();
         let scope = crate::extension_host::Scope {
             workspace: scope.workspace,
             ceiling: Some(scope.capabilities),
@@ -436,6 +437,7 @@ impl Gateway {
             })),
             project_skills: None,
             folders: None,
+            use_for,
         };
         let output = self
             .extensions

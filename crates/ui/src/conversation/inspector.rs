@@ -213,7 +213,7 @@ fn BackendControls(thread: Thread) -> Element {
     let eligible_defaults: BTreeSet<Capability> = grantable_defaults
         .iter()
         .copied()
-        .filter(|c| thread.project.is_some() || *c == Capability::Network)
+        .filter(|c| thread.project.is_some() || !c.toward_project())
         .collect();
     let defaults_need_project = !grantable_defaults.is_empty() && eligible_defaults.is_empty();
     rsx! { Stack {
@@ -262,7 +262,7 @@ fn BackendControls(thread: Thread) -> Element {
                             let allowed: BTreeSet<Capability> = defaults
                                 .into_iter()
                                 .filter(|c| t.backend.grantable().contains(c))
-                                .filter(|c| t.project.is_some() || *c == Capability::Network)
+                                .filter(|c| t.project.is_some() || !c.toward_project())
                                 .collect();
                             (t.backend, t.acp_agent.clone(), allowed)
                         })
@@ -302,7 +302,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
     let granted = use_thread(thread, move |t| t.grant.capabilities.contains(&capability));
     let checked = use_memo(move || check_state(granted().unwrap_or(false)));
     let enabled = use_thread(thread, move |t| {
-        (t.project.is_some() || capability == Capability::Network)
+        (t.project.is_some() || !capability.toward_project())
             && t.parent.is_none()
             && t.state != RunState::Running
             && t.mode.ceiling().contains(&capability)
@@ -317,7 +317,7 @@ fn BackendGrant(thread: Uuid, capability: Capability) -> Element {
                 .iter()
                 .copied()
                 .filter(|c| t.backend.grantable().contains(c))
-                .filter(|c| t.project.is_some() || *c == Capability::Network)
+                .filter(|c| t.project.is_some() || !c.toward_project())
                 .collect();
             (t.backend, t.acp_agent.clone(), editable)
         });

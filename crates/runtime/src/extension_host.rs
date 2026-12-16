@@ -8,6 +8,7 @@
 //! relays is checked here against the call's effective grant, which is the
 //! intersection of the user's grant to the extension, the caller's scope and
 //! what the tool or panel declares.
+use crate::search_tool::WebSearcher;
 use crate::store::{StatePut, StateQuota, Store, StoreError};
 use a206_core::{
     Capability, ErrorKind, ErrorReport, Id, PluginSource, PluginSummary,
@@ -17,7 +18,7 @@ use a206_extensions::{
     ArgError, Limits, Manifest, ManifestError,
     abi::{
         ABI, Call, HostErrorCode, HostFailure, HostReply, HostRequest, Invocation, LogLevel,
-        Outcome, PatchFailure, PatchResult,
+        Outcome, PatchFailure, PatchResult, WebSearchRequest,
     },
     worker::{Frame, Start},
 };
@@ -32,6 +33,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// Wall-clock bound on one invocation, host calls included.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Wall-clock bound on one git host call, metadata checks included.
+/// Time a web search leaves the guest to format its results.
+const SEARCH_RESERVE: Duration = Duration::from_secs(1);
+/// The bundled extension that searches the web.
+pub const WEB_EXTENSION: &str = "agent206.web";
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time a git write keeps in reserve before the invocation's deadline, for
 /// the commit and index write after its point of no return and the reply.
@@ -114,7 +119,7 @@ pub enum ExtensionError {
         code: String,
         message: String,
         #[source]
-        cause: Option<HostFailure>,
+        cause: Option<Box<HostCause>>,
     },
     #[error("extension answered with the wrong kind of result")]
     Unexpected,
@@ -143,6 +148,24 @@ impl crate::error::Classified for ExtensionError {
             Self::Call(error) => return classify(error),
             Self::Failed(_) | Self::Guest { .. } => return None,
         })
+    }
+}
+/// A host call's failure as the guest heard it, with the gateway's own
+/// report of it when it has one (a web search's typed failure, say), so its
+/// kind and causes reach the client unchanged.
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}")]
+pub struct HostCause {
+    pub failure: HostFailure,
+    #[source]
+    pub report: Option<ErrorReport>,
+}
+impl crate::error::Classified for HostCause {
+    fn kind(&self) -> Option<ErrorKind> {
+        match &self.report {
+            Some(report) => Some(report.kind),
+            None => crate::error::classify(&self.failure),
+        }
     }
 }
 impl crate::error::Classified for HostFailure {
@@ -185,6 +208,9 @@ pub struct Scope {
     /// (FILE-040); read again for every call, so a revoked grant stops the
     /// next one. `None` for callers that are not a conversation.
     pub folders: Option<Id>,
+    /// The agent, conversation and ticket a brokered credential is used for
+    /// (AUTH-082), when an agent's conversation calls; `None` for the user.
+    pub use_for: Option<a206_broker::UseFor>,
 }
 
 /// Reads a caller's current ceiling; `None` once the caller is gone.
@@ -195,7 +221,10 @@ impl CurrentCeiling {
         Self(Arc::new(read))
     }
     fn read(&self) -> Option<BTreeSet<Capability>> {
-        (self.0)()
+        (self.0)().map(|mut ceiling| {
+            Capability::implied(&mut ceiling);
+            ceiling
+        })
     }
 }
 impl std::fmt::Debug for CurrentCeiling {
@@ -241,6 +270,9 @@ pub struct ExtensionHost {
     data_dir: PathBuf,
     /// Serializes changes to the package store.
     packages: Arc<Mutex<()>>,
+    /// Answers `agent206.web`'s web searches; set once the gateway that
+    /// holds the search settings exists.
+    searcher: Arc<std::sync::OnceLock<Arc<dyn WebSearcher>>>,
 }
 /// What an update keeps of the grants the user gave the version it replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +297,7 @@ impl ExtensionHost {
             net: Arc::new(crate::network::Internet),
             data_dir,
             packages: Arc::default(),
+            searcher: Arc::default(),
         };
         if let Err(error) = host.prune() {
             // Leftover files only take space; the next start tries again.
@@ -299,6 +332,22 @@ impl ExtensionHost {
             &packages::directory(&self.data_dir),
             &keep,
         )?)
+    }
+
+    /// Let `agent206.web` search through `searcher`. Only the first call
+    /// counts: the gateway makes it once, as it starts.
+    pub(crate) fn set_searcher(&self, searcher: Arc<dyn WebSearcher>) {
+        if self.searcher.set(searcher).is_err() {
+            tracing::warn!("the web searcher was already set");
+        }
+    }
+
+    /// The search services `agent206.web` can use, in the user's order.
+    pub(crate) fn search_services(&self) -> Vec<a206_core::web_search::SearchConfig> {
+        self.searcher
+            .get()
+            .map(|searcher| searcher.services())
+            .unwrap_or_default()
     }
 
     /// Tools of enabled extensions whose declared capabilities the user has
@@ -617,8 +666,11 @@ impl ExtensionHost {
         loaded: Loaded,
         declared: &BTreeSet<Capability>,
         call: Call,
-        scope: Scope,
+        mut scope: Scope,
     ) -> Result<Outcome, ExtensionError> {
+        if let Some(ceiling) = &mut scope.ceiling {
+            Capability::implied(ceiling);
+        }
         let Loaded {
             manifest,
             module,
@@ -697,11 +749,15 @@ impl ExtensionHost {
             store: Arc::clone(&self.store),
             hosts: manifest.hosts.clone(),
             net: Arc::clone(&self.net),
+            searcher: self.searcher.get().cloned(),
+            use_for: scope.use_for,
             user_git: git_commit::UserGit::load,
             deadline,
             source,
             logs: 0,
             last_failure: None,
+            last_report: None,
+            pending_report: None,
         };
         let start = Start {
             extension: manifest.id.clone(),
@@ -760,7 +816,12 @@ impl ExtensionHost {
             Outcome::Failed(guest) => Err(ExtensionError::Guest {
                 code: guest.code,
                 message: guest.message,
-                cause: host.last_failure,
+                cause: host.last_failure.map(|failure| {
+                    Box::new(HostCause {
+                        failure,
+                        report: host.last_report,
+                    })
+                }),
             }),
             outcome => Ok(outcome),
         }
@@ -877,6 +938,10 @@ struct HostCalls {
     /// The manifest's network destinations.
     hosts: Vec<String>,
     net: Arc<dyn crate::network::Net>,
+    /// Answers web searches, for the bundled `agent206.web` only.
+    searcher: Option<Arc<dyn WebSearcher>>,
+    /// Whom a brokered credential is used for (AUTH-082).
+    use_for: Option<a206_broker::UseFor>,
     /// Reads the user's own git settings for a commit.
     user_git: fn() -> Result<git_commit::UserGit, HostFailure>,
     /// When the whole invocation times out and its pending replies are lost.
@@ -885,6 +950,10 @@ struct HostCalls {
     source: PluginSource,
     logs: u32,
     last_failure: Option<HostFailure>,
+    /// The gateway's report of `last_failure`, when it has one.
+    last_report: Option<ErrorReport>,
+    /// The report of the host call being executed, if it failed with one.
+    pending_report: Option<ErrorReport>,
 }
 fn failure(code: HostErrorCode, message: &str) -> HostFailure {
     HostFailure {
@@ -914,10 +983,12 @@ impl HostCalls {
             Ok(routed) => routed,
             Err(failure) => {
                 self.last_failure = Some(failure.clone());
+                self.last_report = None;
                 return HostReply::Failed(failure);
             }
         };
         self.folder = routed.folder;
+        self.pending_report = None;
         let result = self.execute(request).await;
         self.folder = None;
         match result {
@@ -933,11 +1004,13 @@ impl HostCalls {
                 }) = &reply
                 {
                     self.last_failure = Some(failure.clone());
+                    self.last_report = None;
                 }
                 reply
             }
             Err(failure) => {
                 self.last_failure = Some(failure.clone());
+                self.last_report = self.pending_report.take();
                 HostReply::Failed(failure)
             }
         }
@@ -1023,6 +1096,46 @@ impl HostCalls {
             ));
         }
         Ok(HostReply::File(text.into_bytes().into()))
+    }
+    /// Search through the user's search services, whose keys the vault
+    /// broker spends. Only the bundled web extension may, as only the
+    /// skills builtin reads skills: no installed package spends them.
+    async fn web_search(&mut self, request: WebSearchRequest) -> Result<HostReply, HostFailure> {
+        if self.extension != WEB_EXTENSION || self.source != PluginSource::Bundled {
+            return Err(failure(
+                HostErrorCode::Denied,
+                "web searches are restricted to the bundled web extension",
+            ));
+        }
+        let Some(searcher) = &self.searcher else {
+            return Err(failure(
+                HostErrorCode::Unsupported,
+                "this gateway does not search the web",
+            ));
+        };
+        // Leave the guest time to read the results before the invocation ends.
+        let budget = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(SEARCH_RESERVE);
+        match tokio::time::timeout(budget, searcher.search(request, self.use_for.clone())).await {
+            Ok(Ok(results)) => Ok(HostReply::WebResults(results)),
+            Ok(Err(error)) => {
+                let report = crate::error::handle("web_search", &error);
+                let code = match report.kind {
+                    ErrorKind::InvalidRequest => HostErrorCode::Invalid,
+                    ErrorKind::NotFound => HostErrorCode::NotFound,
+                    ErrorKind::PermissionDenied => HostErrorCode::Denied,
+                    ErrorKind::Unavailable | ErrorKind::Provider => HostErrorCode::Network,
+                    _ => HostErrorCode::Other,
+                };
+                let refused = failure(code, &report.message);
+                // The client hears the search's own kind and causes.
+                self.pending_report = Some(report);
+                Err(refused)
+            }
+            Err(_) => Err(failure(HostErrorCode::Timeout, "the search timed out")),
+        }
     }
     /// Where a file call goes: the project, or a granted folder.
     fn route(&self, request: &mut HostRequest) -> Result<folders::Routed, HostFailure> {
@@ -1300,6 +1413,16 @@ impl HostCalls {
                 .await
             }
             HostRequest::Fetch { url } => fetch::fetch(self.net.as_ref(), &self.hosts, &url).await,
+            // `web` reaches any public host; the guard still checks each.
+            HostRequest::WebFetch { url } => {
+                fetch::fetch(
+                    self.net.as_ref(),
+                    &[a206_extensions::ANY_HOST.to_owned()],
+                    &url,
+                )
+                .await
+            }
+            HostRequest::WebSearch(request) => self.web_search(request).await,
             HostRequest::StateGet { key } => {
                 check_key(&key)?;
                 let value = self

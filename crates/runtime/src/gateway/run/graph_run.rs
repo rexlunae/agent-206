@@ -407,6 +407,10 @@ impl Gateway {
                 return Ok(Walked::HandedBack(HandBack::TooLarge { node: at }));
             }
             // A graph never runs another (GRF-028), whatever it was saved as.
+            // A step saved under a tool's old name runs, and is decided, as
+            // the tool now named.
+            let renamed = a206_core::tools::current_tool_name(tool).to_owned();
+            let tool = &renamed;
             let routed = catalog.tools.get(tool).filter(|_| tool != TOOL);
             let Some(routed) = routed else {
                 return Ok(Walked::HandedBack(HandBack::Unavailable {

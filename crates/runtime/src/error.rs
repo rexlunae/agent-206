@@ -133,6 +133,8 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         a206_broker::BrokerError,
         a206_broker::ClientError,
         crate::extension_host::ExtensionError,
+        crate::extension_host::HostCause,
+        Box<crate::extension_host::HostCause>,
         crate::extension_host::packages::PackageError,
         crate::extension_tools::ExtensionToolError,
         crate::mcp_tools::McpToolError,

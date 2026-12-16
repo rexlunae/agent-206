@@ -595,6 +595,16 @@ fn switch_model(thread: &mut Thread, model: Option<a206_core::ModelKey>) {
     }
     thread.model = model;
 }
+/// The Web grant a new conversation in `mode` starts with: Web when the
+/// mode's defaults, as the user set them, include it (D-24).
+pub(crate) fn web_default(settings: &a206_core::Settings, mode: Mode) -> BTreeSet<Capability> {
+    settings
+        .default_capabilities_for(mode)
+        .into_iter()
+        .filter(|c| *c == Capability::Web)
+        .collect()
+}
+
 fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
     move |_| GatewayError::Poisoned { lock }
 }
@@ -1150,11 +1160,11 @@ impl Gateway {
         // permits it.
         let forge_tools = Arc::new(crate::forge::ForgeHost::new(gateway.pushes()));
         Arc::make_mut(&mut gateway.tool_hosts).push(forge_tools);
-        // Web search, offered once the user adds a search service; each
-        // conversation still denies it until the user permits it, and it
-        // needs the conversation's network grant.
-        let search_tools = Arc::new(crate::search_tool::SearchHost::new(gateway.searcher()));
-        Arc::make_mut(&mut gateway.tool_hosts).push(search_tools);
+        // Web search is a tool of the bundled `agent206.web` extension,
+        // which asks the gateway to search through its host call (D-24).
+        gateway
+            .extensions
+            .set_searcher(Arc::new(gateway.searcher()));
         // The plan tool, denied in each conversation until the user permits it.
         let plan_tools = Arc::new(crate::plan_tool::PlanHost::new(gateway.plans()));
         Arc::make_mut(&mut gateway.tool_hosts).push(plan_tools);
@@ -2738,8 +2748,9 @@ impl Gateway {
         id: Id,
         backend: CodingBackend,
         agent: Option<String>,
-        capabilities: BTreeSet<Capability>,
+        mut capabilities: BTreeSet<Capability>,
     ) -> Result<Reply> {
+        Capability::implied(&mut capabilities);
         let mut store = self.lock()?;
         let thread = store.thread(id)?;
         staffing::check_not_staffed(thread)?;
@@ -2769,9 +2780,12 @@ impl Gateway {
                 || capabilities.contains(&Capability::GitRead),
             GatewayError::Invalid("staging and committing in git also require reading it"),
         )?;
-        // Only the network reaches beyond the project.
+        // Only the network and the web reach beyond the project.
         check(
-            capabilities.iter().all(|c| *c == Capability::Network) || thread.project.is_some(),
+            capabilities
+                .iter()
+                .all(|c| matches!(c, Capability::Network | Capability::Web))
+                || thread.project.is_some(),
             GatewayError::Invalid("associate a project before granting workspace tools"),
         )?;
         if backend != CodingBackend::Native {
@@ -2877,6 +2891,7 @@ impl Gateway {
         }
         for prompt in &mut settings.prompts {
             if let Some(custom) = &mut prompt.default_capabilities {
+                Capability::implied(custom);
                 let ceiling = prompt.mode.ceiling();
                 custom.retain(|c| ceiling.contains(c));
                 check(
@@ -3847,7 +3862,12 @@ impl Gateway {
                     .settings
                     .default_capabilities_for(mode)
                     .into_iter()
-                    .filter(|c| matches!(c, Capability::ReadHarness | Capability::Network))
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            Capability::ReadHarness | Capability::Network | Capability::Web
+                        )
+                    })
                     .collect();
                 let budget = store.state.settings.default_tool_budget;
                 thread.tool_budget = if (1..=ToolBudget::MAX).contains(&budget.rounds)
@@ -4107,6 +4127,9 @@ impl Gateway {
                     manager: manager.id,
                 };
                 let mut store = self.lock()?;
+                // Reading the web is on wherever the mode's defaults have it
+                // (D-24); project access stays the user's to grant.
+                manager.grant.capabilities = web_default(&store.state.settings, manager.mode);
                 store.state.projects.push(project.clone());
                 store.state.threads.push(manager);
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
@@ -4697,6 +4720,7 @@ impl Gateway {
             current: None,
             project_skills: None,
             folders: None,
+            use_for: None,
         })
     }
     /// The extension host the run engine calls tools through.
@@ -6933,6 +6957,17 @@ mod tests {
             project.root,
             std::fs::canonicalize(&wanted).unwrap().to_string_lossy()
         );
+        // Its coordinator reads the web from the start (D-24); the project
+        // itself stays the user's to grant.
+        assert_eq!(
+            g.snapshot()
+                .unwrap()
+                .thread(project.manager)
+                .unwrap()
+                .grant
+                .capabilities,
+            [Capability::Web].into()
+        );
         let inside = root.path().join("projects/sneaky");
         let refused = g.request(ask(&inside, true)).await.body;
         let Reply::Error(report) = refused else {
@@ -7057,9 +7092,13 @@ mod tests {
 
         assert_eq!(
             thread.grant.capabilities,
-            [Capability::ReadHarness, Capability::Network]
-                .into_iter()
-                .collect()
+            [
+                Capability::ReadHarness,
+                Capability::Network,
+                Capability::Web
+            ]
+            .into_iter()
+            .collect()
         );
         assert_eq!(thread.tool_budget.rounds, 12);
         assert_eq!(thread.tool_budget.tool_calls, 40);

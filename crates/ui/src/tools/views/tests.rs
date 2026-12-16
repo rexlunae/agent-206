@@ -34,7 +34,14 @@ fn render(call: ToolCall) -> String {
 
 #[test]
 fn the_names_are_the_ones_the_gateway_offers() {
-    assert_eq!(WEB_SEARCH, a206_runtime::search_tool::SEARCH);
+    assert_eq!(
+        WEB_SEARCH,
+        a206_runtime::extension_tools::tool_name("agent206.web", a206_runtime::search_tool::SEARCH)
+    );
+    assert_eq!(
+        a206_core::tools::current_tool_name(a206_runtime::search_tool::SEARCH),
+        WEB_SEARCH
+    );
     for (name, tool) in [
         (EDIT_FILE, "edit_text_file"),
         (WRITE_FILE, "write_text_file"),

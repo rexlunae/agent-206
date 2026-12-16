@@ -295,6 +295,9 @@ impl Store {
         // (RUN-054); the next save stores them so.
         for thread in &mut store.state.threads {
             a206_core::tools::rename_tools(&mut thread.tool_permissions);
+            a206_core::tools::rename_tools(&mut thread.agent_tool_permissions);
+            // A grant saved before Web existed keeps reading the web (D-24).
+            Capability::implied(&mut thread.grant.capabilities);
         }
         for staffing in &mut store.state.staffing {
             a206_core::tools::rename_tools(&mut staffing.tool_permissions);
@@ -763,7 +766,12 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
                 p.id == builtin.manifest.id && p.source == a206_core::PluginSource::Bundled
             });
             let granted = match earlier {
-                Some(prev) => prev.granted.clone(),
+                // Network carries Web, which agent206.web now asks for (D-24).
+                Some(prev) => {
+                    let mut granted = prev.granted.clone();
+                    Capability::implied(&mut granted);
+                    granted
+                }
                 None => builtin
                     .manifest
                     .capabilities

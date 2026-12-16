@@ -283,13 +283,27 @@ impl ToolHost for ExtensionToolHost {
     fn list<'a>(&'a self, _: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
         Box::pin(async move {
             let offers = self.offers();
+            let search = tool_name(crate::extension_host::WEB_EXTENSION, "web_search");
             ToolListing {
                 tools: offers
                     .tools
                     .into_iter()
                     .map(|(name, offered)| ToolSpec {
+                        parameters: {
+                            let mut schema = parameters_schema(&offered.spec);
+                            // Ids differing only in `.` and `_` share a
+                            // name: check the extension, not the name.
+                            if name == search
+                                && offered.extension == crate::extension_host::WEB_EXTENSION
+                            {
+                                crate::search_tool::describe_services(
+                                    &mut schema,
+                                    &self.extensions.search_services(),
+                                );
+                            }
+                            schema
+                        },
                         name,
-                        parameters: parameters_schema(&offered.spec),
                         description: offered.spec.description,
                         capabilities: offered.spec.capabilities,
                         // Extensions add no policy of their own; the user's
@@ -328,6 +342,7 @@ impl ToolHost for ExtensionToolHost {
                 // The skills builtin is offered by its own host, never here.
                 project_skills: None,
                 folders: Some(scope.thread),
+                use_for: scope.use_for(),
             };
             let output = self
                 .extensions

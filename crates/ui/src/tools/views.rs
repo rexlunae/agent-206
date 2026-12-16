@@ -12,8 +12,9 @@ mod app;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-/// The gateway's web search tool.
-pub(crate) const WEB_SEARCH: &str = "web_search";
+/// The bundled web extension's search tool, by its model-facing name; calls
+/// saved under the old native name show the same way.
+pub(crate) const WEB_SEARCH: &str = "ext__agent206_web__web_search";
 /// The bundled workspace extension's file tools, by their model-facing names.
 pub(crate) const EDIT_FILE: &str = "ext__agent206_workspace__edit_text_file";
 pub(crate) const WRITE_FILE: &str = "ext__agent206_workspace__write_text_file";

@@ -692,6 +692,10 @@ mod native {
             /// Agent 206 backend only: fetch from the network; commands may use it too.
             #[arg(long)]
             network: bool,
+            /// Agent 206 backend only: no searching or reading the web, which
+            /// is on otherwise (and with --network, always).
+            #[arg(long)]
+            no_web: bool,
         },
     }
     /// The bundled ACP agent presets, as TOML; they need no gateway.
@@ -1708,8 +1712,11 @@ mod native {
                                 git_read,
                                 git_write,
                                 network,
+                                no_web,
                             },
                     } => {
+                        let backend = backend_kind(&kind)?;
+                        let web = backend == CodingBackend::Native && !no_web;
                         let capabilities = [
                             (read || write, Capability::ReadWorkspace),
                             (write, Capability::WriteWorkspace),
@@ -1717,11 +1724,12 @@ mod native {
                             (git_read || git_write, Capability::GitRead),
                             (git_write, Capability::GitWrite),
                             (network, Capability::Network),
+                            (web || network, Capability::Web),
                         ]
                         .into_iter()
                         .filter_map(|(allowed, capability)| allowed.then_some(capability))
                         .collect();
-                        match (backend_kind(&kind)?, agent) {
+                        match (backend, agent) {
                             (CodingBackend::Acp, Some(agent)) => Command::SetAcpAgent {
                                 thread,
                                 agent,
