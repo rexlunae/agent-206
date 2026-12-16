@@ -1607,6 +1607,11 @@ impl Gateway {
             if config.options.expert_placement.is_none() {
                 config.options.expert_placement = existing.config.options.expert_placement.clone();
             }
+            // Likewise a client from before the full option list sends no
+            // list at all; an empty one clears it.
+            if config.options.flags.is_none() {
+                config.options.flags = existing.config.options.flags.clone();
+            }
             existing.config = config;
             let linked = existing.provider_id;
             (existing.clone(), linked, prev_auto)
@@ -7568,6 +7573,50 @@ mod tests {
         );
         let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
         assert!(rebound.is_ok(), "the port was not released: {rebound:?}");
+    }
+
+    #[tokio::test]
+    async fn a_save_without_a_flag_list_keeps_the_stored_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let config = |flags: Option<Vec<JoshuaFlag>>| JoshuaInstanceConfig {
+            id,
+            name: "Workstation".into(),
+            host: JoshuaHost::Local,
+            embedded: false,
+            local_port: 18471,
+            models_dir: root.path().join("models").to_string_lossy().into_owned(),
+            options: JoshuaServeOptions {
+                flags,
+                ..Default::default()
+            },
+            credential: None,
+            auto_register_provider: false,
+            build_backends: None,
+        };
+        let save = |config: JoshuaInstanceConfig| async {
+            match g
+                .request(Request {
+                    id: Id::new_v4(),
+                    body: Command::SaveJoshuaInstance { config },
+                })
+                .await
+                .body
+            {
+                Reply::JoshuaInstance(saved) => saved.config.options.flags,
+                other => panic!("expected JoshuaInstance, got {other:?}"),
+            }
+        };
+        let temp = vec![JoshuaFlag {
+            name: "temp".into(),
+            values: vec!["0.5".into()],
+        }];
+        assert_eq!(save(config(Some(temp.clone()))).await, Some(temp.clone()));
+        // A client from before the option list renames it: the flags stay.
+        assert_eq!(save(config(None)).await, Some(temp));
+        // The current editor clears them with an empty list.
+        assert_eq!(save(config(Some(Vec::new()))).await, Some(Vec::new()));
     }
 
     #[tokio::test]

@@ -331,10 +331,10 @@ mod tests {
             JoshuaServeOptions {
                 device: Some(" cpu ".into()),
                 n_ctx: Some(4096),
-                flags: vec![JoshuaFlag {
+                flags: Some(vec![JoshuaFlag {
                     name: "prefix-cache-mib".into(),
                     values: vec!["0".into()],
-                }],
+                }]),
                 ..Default::default()
             },
         );
@@ -376,7 +376,7 @@ mod tests {
             let mut config = config(
                 0,
                 JoshuaServeOptions {
-                    flags,
+                    flags: Some(flags),
                     ..Default::default()
                 },
             );
@@ -407,7 +407,7 @@ mod tests {
             config(
                 0,
                 JoshuaServeOptions {
-                    flags,
+                    flags: Some(flags),
                     ..Default::default()
                 },
             )
@@ -474,7 +474,7 @@ mod tests {
             },
         ] {
             let err = refused(JoshuaServeOptions {
-                flags: vec![flag],
+                flags: Some(vec![flag]),
                 ..Default::default()
             });
             assert!(matches!(err, EmbeddedError::Flags(_)), "{err:?}");

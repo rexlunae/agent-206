@@ -87,9 +87,12 @@ pub struct JoshuaServeOptions {
     pub workers: Vec<String>,
     /// Every other `joshua serve` flag the instance sets, by its long name,
     /// in the order given. The fields above and the flags Agent 206 sets
-    /// itself ([`MANAGED_JOSHUA_FLAGS`]) are never among them.
+    /// itself ([`MANAGED_JOSHUA_FLAGS`]) are never among them. `None` is a
+    /// save from a client that predates these flags: the gateway keeps the
+    /// stored list rather than erase it; the current editor always sends
+    /// one, empty to clear them.
     #[serde(default)]
-    pub flags: Vec<JoshuaFlag>,
+    pub flags: Option<Vec<JoshuaFlag>>,
 }
 
 impl JoshuaServeOptions {
@@ -138,7 +141,15 @@ impl JoshuaServeOptions {
 
     /// The command-line form of [`JoshuaServeOptions::flags`].
     pub fn flag_args(&self) -> Vec<String> {
-        self.flags.iter().flat_map(JoshuaFlag::to_args).collect()
+        self.flag_list()
+            .iter()
+            .flat_map(JoshuaFlag::to_args)
+            .collect()
+    }
+
+    /// The flags set, none when the list was not stated.
+    pub fn flag_list(&self) -> &[JoshuaFlag] {
+        self.flags.as_deref().unwrap_or_default()
     }
 }
 

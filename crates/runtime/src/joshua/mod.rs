@@ -331,7 +331,7 @@ pub fn validate_serve_options(opts: &JoshuaServeOptions) -> Result<()> {
             });
         }
     }
-    for flag in &opts.flags {
+    for flag in opts.flag_list() {
         let name = flag.name.as_str();
         if name.is_empty()
             || name.starts_with('-')
@@ -397,7 +397,7 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
         let _ = crate::transport::ssh_command(endpoint)?;
         if let Some(flag) = config
             .options
-            .flags
+            .flag_list()
             .iter()
             .find(|flag| !flag.values.iter().all(|value| remote_safe(value)))
         {
@@ -1928,10 +1928,10 @@ mod tests {
                 expert_placement: Some("host".into()),
                 tool_call_parser: Some("hermes".into()),
                 workers: vec!["10.0.0.2:9000".into()],
-                flags: vec![JoshuaFlag {
+                flags: Some(vec![JoshuaFlag {
                     name: "chat-template".into(),
                     values: vec!["{{ messages }}\n".into()],
-                }],
+                }]),
             },
             credential: None,
             auto_register_provider: true,
@@ -1982,7 +1982,7 @@ mod tests {
             ("n-ctx", true),
             ("tls-cert", true),
         ] {
-            cfg.options.flags = vec![flag(bad, "1")];
+            cfg.options.flags = Some(vec![flag(bad, "1")]);
             let err = validate_instance_config(&cfg).unwrap_err();
             if want_managed {
                 assert!(
@@ -1996,14 +1996,14 @@ mod tests {
                 );
             }
         }
-        cfg.options.flags = vec![flag("temp", "0\u{0}")];
+        cfg.options.flags = Some(vec![flag("temp", "0\u{0}")]);
         assert!(matches!(
             validate_instance_config(&cfg),
             Err(JoshuaError::FlagValue { .. })
         ));
         // Locally any other text is passed as one argument; over SSH, text the
         // remote shell would interpret is refused.
-        cfg.options.flags = vec![flag("chat-template", "{{ \"$x\" }}\n")];
+        cfg.options.flags = Some(vec![flag("chat-template", "{{ \"$x\" }}\n")]);
         assert!(validate_instance_config(&cfg).is_ok());
         cfg.host = JoshuaHost::Ssh {
             endpoint: "ssh://user@gpu-box".into(),
@@ -2013,10 +2013,10 @@ mod tests {
             validate_instance_config(&cfg),
             Err(JoshuaError::RemoteFlagValue { .. })
         ));
-        cfg.options.flags = vec![
+        cfg.options.flags = Some(vec![
             flag("temp", "-0.5"),
             flag("cors-origin", "https://a.example"),
-        ];
+        ]);
         assert!(validate_instance_config(&cfg).is_ok());
     }
 
@@ -2031,7 +2031,7 @@ mod tests {
                 expert_placement: Some("device".into()),
                 tool_call_parser: None,
                 workers: vec!["10.0.0.5:9001".into()],
-                flags: vec![
+                flags: Some(vec![
                     JoshuaFlag {
                         name: "mmap".into(),
                         values: Vec::new(),
@@ -2044,7 +2044,7 @@ mod tests {
                         name: "lora-scaled".into(),
                         values: vec!["a.gguf".into(), "0.5".into()],
                     },
-                ],
+                ]),
             },
         );
         assert_eq!(
