@@ -2692,6 +2692,7 @@ impl Gateway {
                 | Command::Drain
                 | Command::CancelDrain
                 | Command::JoshuaStatus
+                | Command::JoshuaOptions
                 | Command::SearchModelHub { .. }
                 | Command::ListHubModelFiles { .. }
                 | Command::Events { .. }
@@ -3808,6 +3809,9 @@ impl Gateway {
             Command::DeleteJoshuaModel { instance_id, path } => {
                 self.delete_joshua_model(instance_id, path).await
             }
+            Command::JoshuaOptions => Ok(Reply::JoshuaOptions(Box::new(
+                crate::joshua::option_catalog(),
+            ))),
             Command::SearchModelHub { query, limit } => {
                 let hub = crate::hub::HubClient::default_hub()?;
                 let results = hub.search_gguf_models(&query, limit).await?;

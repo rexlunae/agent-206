@@ -184,3 +184,18 @@ the contract; the feature documents linked give the current detail.
   instance has no binary to install or detect, cannot carry a vault-credentialed
   API token and does not support distributed workers. Readiness MUST mean a
   successful catalog fetch, not a running process.
+- **INT-111** Every `joshua serve` option MUST be settable per instance in the
+  app, described by Joshua's own option catalog (help, heading, kind, choices,
+  defaults, the cargo feature it needs) rather than a copy kept in Agent 206.
+  The options Agent 206 sets itself (model directory, address, API key, TLS,
+  and the context window, device, expert placement, tool-call parser and
+  workers, which have settings of their own) are not among them. An embedded
+  and an external instance with the same settings MUST be given the same
+  flags, and saving MUST refuse flags that cannot work: an embedded instance's
+  are checked by Joshua's own parser, ignoring the gateway's environment.
+- **INT-112** The embedded engine MUST be built with every joshua cargo feature
+  that needs only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal
+  on macOS); features that need a vendor toolkit at link time (CUDA, OpenCL,
+  SYCL) are build options of Agent 206. Installs of an external joshua MUST
+  build the toolchain-only features beside the chosen GPU backends. The app
+  MUST show which features a build has and what each needs.

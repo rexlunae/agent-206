@@ -349,6 +349,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-100, INT-101, INT-103 | Conforms | |
 | INT-102 | Partial | RustyClaw's `SOUL.md`/`IDENTITY.md` are offered as the personality of a project's default agent on import (AGT-024); RustyClaw agents and swarms are not imported |
 | INT-110 | Conforms | |
+| INT-111 | Conforms | `Command::JoshuaOptions` returns `joshua::serve_cli::catalog()` of the embedded engine (`a206_joshua::option_catalog`); `JoshuaServeOptions::flags` beside the managed fields (`MANAGED_JOSHUA_FLAGS`), one `serve_flags` list for both modes; `validate_serve_options` refuses managed, malformed and NUL-carrying flags and shell-active text for SSH; `a206_joshua::check` parses an embedded instance's flags with `serve_cli::parse_flags(.., false)`; Settings → Joshua → All Joshua options (`joshua_options.rs`). External instances are offered the embedded build's catalog, not their own binary's |
+| INT-112 | Conforms | `a206-joshua` enables joshua `pull`, `tls`, `distributed`, `vulkan` (and `metal` on macOS); `cuda`, `opencl`, `sycl` remain its features; `install_args` adds `distributed,tls`; Compile features panel |
 | INT-120 | Partial | MCP servers and extensions exist; credentials are not per agent |
 | INT-121 | Missing | No email messenger |
 | INT-122 | Partial | Text documents and previews only; no spreadsheet or office-format extension |

@@ -7,9 +7,9 @@
 pub mod client;
 
 use a206_core::{
-    DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, ErrorKind, Id, JoshuaBackend,
-    JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaModelInfo, JoshuaRunState,
-    JoshuaServeOptions, MIN_JOSHUA_PORT, ProviderConfig,
+    ErrorKind, Id, JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
+    JoshuaModelInfo, JoshuaOptionCatalog, JoshuaRunState, JoshuaServeOptions, MANAGED_JOSHUA_FLAGS,
+    MIN_JOSHUA_PORT, ProviderConfig,
 };
 use client::JoshuaClient;
 use std::{
@@ -46,6 +46,16 @@ pub enum JoshuaError {
     InvalidExpertPlacement { placement: String },
     #[error("invalid worker address '{worker}' (expected host:port)")]
     InvalidWorker { worker: String },
+    #[error("'--{name}' is not a joshua serve flag name")]
+    InvalidFlag { name: String },
+    #[error("'--{name}' is set by Agent 206 itself; use the instance's own setting")]
+    ManagedFlag { name: String },
+    #[error(
+        "the value of '--{name}' has a quote, backslash, '$', backtick or line break, which cannot be passed to a Joshua over SSH"
+    )]
+    RemoteFlagValue { name: String },
+    #[error("a value of '--{name}' has a NUL character")]
+    FlagValue { name: String },
     #[error("invalid models directory '{dir}'")]
     InvalidModelsDir { dir: String },
     #[error("API port {port} is already in use")]
@@ -135,6 +145,10 @@ impl crate::error::Classified for JoshuaError {
             | Self::InvalidDevice { .. }
             | Self::InvalidExpertPlacement { .. }
             | Self::InvalidWorker { .. }
+            | Self::InvalidFlag { .. }
+            | Self::ManagedFlag { .. }
+            | Self::RemoteFlagValue { .. }
+            | Self::FlagValue { .. }
             | Self::InvalidModelsDir { .. }
             | Self::Endpoint(_)
             | Self::ModelEscapes
@@ -317,7 +331,51 @@ pub fn validate_serve_options(opts: &JoshuaServeOptions) -> Result<()> {
             });
         }
     }
+    for flag in &opts.flags {
+        let name = flag.name.as_str();
+        if name.is_empty()
+            || name.starts_with('-')
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            return Err(JoshuaError::InvalidFlag {
+                name: flag.name.clone(),
+            });
+        }
+        if MANAGED_JOSHUA_FLAGS.contains(&name) {
+            return Err(JoshuaError::ManagedFlag {
+                name: flag.name.clone(),
+            });
+        }
+        if flag.values.iter().any(|value| value.contains('\0')) {
+            return Err(JoshuaError::FlagValue {
+                name: flag.name.clone(),
+            });
+        }
+    }
     Ok(())
+}
+
+/// Whether a flag value can be passed through the remote supervisor's
+/// `sh -c '...'` command, which double-quotes each argument inside a
+/// single-quoted script.
+fn remote_safe(value: &str) -> bool {
+    !value.contains(['\'', '"', '$', '`', '\\', '\n', '\r'])
+}
+
+/// Every `joshua serve` flag and joshua cargo feature of the embedded
+/// engine, from Joshua's own option catalog; empty where there is no
+/// embedded engine.
+pub fn option_catalog() -> JoshuaOptionCatalog {
+    #[cfg(unix)]
+    {
+        a206_joshua::option_catalog()
+    }
+    #[cfg(not(unix))]
+    {
+        JoshuaOptionCatalog::default()
+    }
 }
 
 /// Validate a [`JoshuaInstanceConfig`] before saving or starting.
@@ -337,6 +395,16 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
         }
         // Validate SSH destination syntax using Agent 206's transport validator.
         let _ = crate::transport::ssh_command(endpoint)?;
+        if let Some(flag) = config
+            .options
+            .flags
+            .iter()
+            .find(|flag| !flag.values.iter().all(|value| remote_safe(value)))
+        {
+            return Err(JoshuaError::RemoteFlagValue {
+                name: flag.name.clone(),
+            });
+        }
     }
     if config.embedded {
         // The engine runs in this gateway process: there is no SSH account to
@@ -358,6 +426,11 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
                 worker: worker.trim().to_owned(),
             });
         }
+        // The embedded engine parses the flags with Joshua's own definition:
+        // an unknown flag, a bad value or a GPU this build lacks is refused
+        // when the instance is saved, not when it starts.
+        #[cfg(unix)]
+        a206_joshua::check(config)?;
         #[cfg(not(unix))]
         return Err(JoshuaError::EmbeddedUnsupported);
     }
@@ -377,48 +450,7 @@ fn build_serve_args(
         "--addr".to_owned(),
         format!("127.0.0.1:{bind_port}"),
     ];
-    if let Some(device) = options
-        .device
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--device".to_owned());
-        args.push(device.to_owned());
-    }
-    // Always explicit: Joshua's own default window cannot hold a run's prompt.
-    let n_ctx = options
-        .n_ctx
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_JOSHUA_N_CTX);
-    args.push("--n-ctx".to_owned());
-    args.push(n_ctx.to_string());
-    // Always explicit: keep routed experts in host RAM by default so a MoE
-    // model larger than VRAM still runs with the GPU-built dense set.
-    let expert_placement = options
-        .expert_placement
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_JOSHUA_EXPERT_PLACEMENT);
-    args.push("--expert-placement".to_owned());
-    args.push(expert_placement.to_owned());
-    if let Some(parser) = options
-        .tool_call_parser
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        args.push("--tool-call-parser".to_owned());
-        args.push(parser.to_owned());
-    }
-    for worker in &options.workers {
-        let trimmed = worker.trim();
-        if !trimmed.is_empty() {
-            args.push("--worker".to_owned());
-            args.push(trimmed.to_owned());
-        }
-    }
+    args.extend(options.serve_flags());
     args
 }
 
@@ -1461,19 +1493,23 @@ pub async fn detect_backends(host: &JoshuaHost) -> Result<JoshuaHostBackends> {
     Ok(parse_backend_probe(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// The `cargo install` arguments for `joshua` with `backends` enabled; the
-/// caller adds `--root` for the host.
+/// joshua cargo features every install builds besides its default `pull`:
+/// they need no GPU toolkit, so an external joshua offers every serve option
+/// the embedded engine does (HTTPS and distributed placement).
+const TOOLCHAIN_FEATURES: [&str; 2] = ["distributed", "tls"];
+
+/// The `cargo install` arguments for `joshua` with `backends` and
+/// [`TOOLCHAIN_FEATURES`] enabled; the caller adds `--root` for the host.
 fn install_args(update: bool, backends: &[JoshuaBackend]) -> Vec<String> {
     let mut args: Vec<String> = ["install", "--git", JOSHUA_REPO_URL, "joshua"]
         .map(str::to_owned)
         .into();
     let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
+    features.extend(TOOLCHAIN_FEATURES);
     features.sort_unstable();
     features.dedup();
-    if !features.is_empty() {
-        args.push("--features".to_owned());
-        args.push(features.join(","));
-    }
+    args.push("--features".to_owned());
+    args.push(features.join(","));
     if update {
         args.push("--force".to_owned());
     }
@@ -1827,6 +1863,7 @@ pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use a206_core::{DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, JoshuaFlag};
     use uuid::Uuid;
 
     #[test]
@@ -1871,6 +1908,10 @@ mod tests {
                 expert_placement: Some("host".into()),
                 tool_call_parser: Some("hermes".into()),
                 workers: vec!["10.0.0.2:9000".into()],
+                flags: vec![JoshuaFlag {
+                    name: "chat-template".into(),
+                    values: vec!["{{ messages }}\n".into()],
+                }],
             },
             credential: None,
             auto_register_provider: true,
@@ -1902,6 +1943,61 @@ mod tests {
 
         cfg.options.workers = vec!["bad;worker".into()];
         assert!(validate_instance_config(&cfg).is_err());
+        cfg.options.workers.clear();
+
+        // Other serve flags: a plain long name, never one Agent 206 sets
+        // itself, and no NUL in a value.
+        let flag = |name: &str, value: &str| JoshuaFlag {
+            name: name.into(),
+            values: vec![value.into()],
+        };
+        for (bad, want_managed) in [
+            ("--temp", false),
+            ("Temp", false),
+            ("te mp", false),
+            ("", false),
+            ("addr", true),
+            ("api-key", true),
+            ("model-dir", true),
+            ("n-ctx", true),
+            ("tls-cert", true),
+        ] {
+            cfg.options.flags = vec![flag(bad, "1")];
+            let err = validate_instance_config(&cfg).unwrap_err();
+            if want_managed {
+                assert!(
+                    matches!(err, JoshuaError::ManagedFlag { .. }),
+                    "{bad}: {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, JoshuaError::InvalidFlag { .. }),
+                    "{bad}: {err:?}"
+                );
+            }
+        }
+        cfg.options.flags = vec![flag("temp", "0\u{0}")];
+        assert!(matches!(
+            validate_instance_config(&cfg),
+            Err(JoshuaError::FlagValue { .. })
+        ));
+        // Locally any other text is passed as one argument; over SSH, text the
+        // remote shell would interpret is refused.
+        cfg.options.flags = vec![flag("chat-template", "{{ \"$x\" }}\n")];
+        assert!(validate_instance_config(&cfg).is_ok());
+        cfg.host = JoshuaHost::Ssh {
+            endpoint: "ssh://user@gpu-box".into(),
+            remote_port: 8331,
+        };
+        assert!(matches!(
+            validate_instance_config(&cfg),
+            Err(JoshuaError::RemoteFlagValue { .. })
+        ));
+        cfg.options.flags = vec![
+            flag("temp", "-0.5"),
+            flag("cors-origin", "https://a.example"),
+        ];
+        assert!(validate_instance_config(&cfg).is_ok());
     }
 
     #[test]
@@ -1915,6 +2011,20 @@ mod tests {
                 expert_placement: Some("device".into()),
                 tool_call_parser: None,
                 workers: vec!["10.0.0.5:9001".into()],
+                flags: vec![
+                    JoshuaFlag {
+                        name: "mmap".into(),
+                        values: Vec::new(),
+                    },
+                    JoshuaFlag {
+                        name: "presence-penalty".into(),
+                        values: vec!["-0.5".into()],
+                    },
+                    JoshuaFlag {
+                        name: "lora-scaled".into(),
+                        values: vec!["a.gguf".into(), "0.5".into()],
+                    },
+                ],
             },
         );
         assert_eq!(
@@ -1933,6 +2043,11 @@ mod tests {
                 "device",
                 "--worker",
                 "10.0.0.5:9001",
+                "--mmap",
+                "--presence-penalty=-0.5",
+                "--lora-scaled",
+                "a.gguf",
+                "0.5",
             ]
         );
     }
@@ -2043,7 +2158,9 @@ mod tests {
 
     #[test]
     fn install_args_enable_each_chosen_backend_once() {
-        assert!(!install_args(false, &[]).contains(&"--features".to_owned()));
+        let cpu = install_args(false, &[]);
+        let at = cpu.iter().position(|a| a == "--features").unwrap();
+        assert_eq!(cpu[at + 1], "distributed,tls");
         let args = install_args(
             true,
             &[
@@ -2053,7 +2170,7 @@ mod tests {
             ],
         );
         let at = args.iter().position(|a| a == "--features").unwrap();
-        assert_eq!(args[at + 1], "cuda,vulkan");
+        assert_eq!(args[at + 1], "cuda,distributed,tls,vulkan");
         assert_eq!(args.last().map(String::as_str), Some("--force"));
     }
 
