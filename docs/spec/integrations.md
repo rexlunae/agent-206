@@ -192,7 +192,13 @@ the contract; the feature documents linked give the current detail.
   workers, which have settings of their own) are not among them. An embedded
   and an external instance with the same settings MUST be given the same
   flags, and saving MUST refuse flags that cannot work: an embedded instance's
-  are checked by Joshua's own parser, ignoring the gateway's environment.
+  are checked by Joshua's own parser, ignoring the gateway's environment, and
+  so are an external instance's, except a flag the embedded build does not
+  know (a newer daemon may). LoRA adapters need a startup model, which a
+  served model directory never has, so they are not offered; an embedded
+  instance's isolated NPU plugin needs Joshua's helper executable to be
+  found. A managed launch MUST NOT inherit the gateway's own Joshua startup
+  model or TLS variables.
 - **INT-112** The embedded engine MUST be built with every joshua cargo feature
   that needs only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal
   on macOS); features that need a vendor toolkit at link time (CUDA, OpenCL,

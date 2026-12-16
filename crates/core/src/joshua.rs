@@ -148,7 +148,9 @@ impl JoshuaServeOptions {
 /// `expert-placement`, `tool-call-parser` and `worker` have fields of their
 /// own; `model-dir` and `addr` come from the instance; `api-key` is a vault
 /// credential; `model` would start every launch on one model and TLS would
-/// stop the gateway's plain-HTTP loopback client.
+/// stop the gateway's plain-HTTP loopback client. `lora` and `lora-scaled`
+/// apply adapters to a startup model, which a served model directory never
+/// has, so Joshua refuses them at launch.
 pub const MANAGED_JOSHUA_FLAGS: &[&str] = &[
     "model",
     "model-dir",
@@ -161,6 +163,8 @@ pub const MANAGED_JOSHUA_FLAGS: &[&str] = &[
     "api-key",
     "tls-cert",
     "tls-key",
+    "lora",
+    "lora-scaled",
     "help",
 ];
 

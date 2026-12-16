@@ -18,5 +18,5 @@ mod embedded;
 
 #[cfg(unix)]
 pub use embedded::{
-    EmbeddedError, EmbeddedServer, check, gpu_backends, option_catalog, serve_flags,
+    EmbeddedError, EmbeddedServer, check, check_daemon, gpu_backends, option_catalog, serve_flags,
 };

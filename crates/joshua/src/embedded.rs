@@ -31,6 +31,10 @@ pub enum EmbeddedError {
     WorkersUnsupported,
     #[error("Joshua refused the instance's serve flags")]
     Flags(#[source] clap::Error),
+    #[error(
+        "an embedded engine cannot find joshua-npu-shim to isolate the NPU plugin ({detail}); set --npu-in-process, set JOSHUA_NPU_SHIM for the gateway, or run joshua as a daemon"
+    )]
+    NpuShim { detail: String },
     #[error("the embedded Joshua server state could not be built")]
     Prepare(#[source] serve_cli::ServeError),
     #[error("the embedded Joshua server state could not be built")]
@@ -50,9 +54,10 @@ impl EmbeddedError {
     pub fn kind(&self) -> a206_core::ErrorKind {
         use a206_core::ErrorKind;
         match self {
-            Self::DeviceNotBuilt { .. } | Self::WorkersUnsupported | Self::Flags(_) => {
-                ErrorKind::InvalidRequest
-            }
+            Self::DeviceNotBuilt { .. }
+            | Self::WorkersUnsupported
+            | Self::Flags(_)
+            | Self::NpuShim { .. } => ErrorKind::InvalidRequest,
             Self::Prepare(_) | Self::PrepareTask(_) => ErrorKind::Unavailable,
             Self::ModelsDirectory(_) => ErrorKind::Storage,
             Self::Bind { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
@@ -100,6 +105,15 @@ fn parse(config: &JoshuaInstanceConfig, models_dir: &Path) -> Result<ServeArgs, 
             device: device.to_owned(),
         });
     }
+    // An isolated NPU plugin runs in Joshua's helper executable, which Joshua
+    // looks for beside the running program: Agent 206 here, which does not
+    // ship one.
+    if let Some(plugin) = &args.load.npu_plugin
+        && !args.load.npu_in_process
+    {
+        joshua::npu::ShimBackend::locate(plugin.clone())
+            .map_err(|detail| EmbeddedError::NpuShim { detail })?;
+    }
     Ok(args)
 }
 
@@ -107,6 +121,19 @@ fn parse(config: &JoshuaInstanceConfig, models_dir: &Path) -> Result<ServeArgs, 
 /// flags parse, and name no GPU this build lacks.
 pub fn check(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
     parse(config, Path::new(&config.models_dir)).map(drop)
+}
+
+/// Check an external `joshua serve`'s flags with the same definition, so a
+/// value Joshua refuses (`--mirostat=3`) is refused when the instance is
+/// saved rather than when it starts. A flag this build does not know is let
+/// through: the daemon may be a newer joshua that has it.
+pub fn check_daemon(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
+    let flags = serve_flags(config, Path::new(&config.models_dir));
+    match serve_cli::parse_flags(flags, false) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument => Ok(()),
+        Err(err) => Err(EmbeddedError::Flags(err)),
+    }
 }
 
 /// A running embedded Joshua server in this process.
@@ -337,6 +364,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(args.load.n_ctx, DEFAULT_JOSHUA_N_CTX);
+    }
+
+    #[test]
+    fn a_daemons_flags_are_checked_but_flags_a_newer_joshua_may_know_pass() {
+        let flag = |name: &str, value: &str| JoshuaFlag {
+            name: name.into(),
+            values: vec![value.into()],
+        };
+        let daemon = |flags: Vec<JoshuaFlag>| {
+            let mut config = config(
+                0,
+                JoshuaServeOptions {
+                    flags,
+                    ..Default::default()
+                },
+            );
+            config.embedded = false;
+            check_daemon(&config)
+        };
+        assert!(matches!(
+            daemon(vec![flag("mirostat", "3")]),
+            Err(EmbeddedError::Flags(_))
+        ));
+        assert!(daemon(vec![flag("mirostat", "2")]).is_ok());
+        assert!(daemon(vec![flag("from-a-newer-joshua", "1")]).is_ok());
+    }
+
+    #[test]
+    fn an_isolated_npu_plugin_needs_the_helper_an_embedded_engine_lacks() {
+        let flags = |in_process: bool| {
+            let mut flags = vec![JoshuaFlag {
+                name: "npu-plugin".into(),
+                values: vec!["/opt/vendor/libnpu.so".into()],
+            }];
+            if in_process {
+                flags.push(JoshuaFlag {
+                    name: "npu-in-process".into(),
+                    values: Vec::new(),
+                });
+            }
+            config(
+                0,
+                JoshuaServeOptions {
+                    flags,
+                    ..Default::default()
+                },
+            )
+        };
+        // The test binary has no joshua-npu-shim beside it.
+        if std::env::var_os("JOSHUA_NPU_SHIM").is_none() {
+            assert!(matches!(
+                check(&flags(false)),
+                Err(EmbeddedError::NpuShim { .. })
+            ));
+        }
+        assert!(check(&flags(true)).is_ok());
     }
 
     #[test]

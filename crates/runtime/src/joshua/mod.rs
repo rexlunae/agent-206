@@ -434,6 +434,12 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
         #[cfg(not(unix))]
         return Err(JoshuaError::EmbeddedUnsupported);
     }
+    // A daemon's flags are checked with the same definition where this
+    // build carries it, so a value Joshua refuses is refused on save.
+    #[cfg(unix)]
+    if !config.embedded {
+        a206_joshua::check_daemon(config)?;
+    }
     Ok(())
 }
 
@@ -607,8 +613,18 @@ fn build_local_serve_command(
         // enabling auth on an unauthenticated managed server.
         cmd.env_remove("JOSHUA_API_KEY");
     }
+    // The gateway owns what these would set (a startup model, TLS on the
+    // loopback port its plain-HTTP client probes), so its own environment
+    // must not set them for the child.
+    for name in INHERITED_MANAGED_ENV {
+        cmd.env_remove(name);
+    }
     cmd
 }
+
+/// `JOSHUA_*` variables of managed flags that a launch never passes, so an
+/// ambient value would otherwise reach the server.
+const INHERITED_MANAGED_ENV: [&str; 3] = ["JOSHUA_MODEL_PATH", "JOSHUA_TLS_CERT", "JOSHUA_TLS_KEY"];
 
 /// Build the remote POSIX shell supervisor for SSH `joshua serve`.
 ///
@@ -626,11 +642,15 @@ fn build_remote_serve_command(
         .map(|a| format!("\"{a}\""))
         .collect::<Vec<_>>()
         .join(" ");
-    let env_prefix = if clear_api_key {
-        "unset JOSHUA_API_KEY; "
-    } else {
-        ""
-    };
+    let env_prefix = format!(
+        "unset {}; ",
+        clear_api_key
+            .then_some("JOSHUA_API_KEY")
+            .into_iter()
+            .chain(INHERITED_MANAGED_ENV)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let env = remote_env(build);
     format!(
         "sh -c '\
@@ -2308,14 +2328,20 @@ mod tests {
     fn remote_commands_include_cargo_path_supervision_and_symlink_guards() {
         let serve = build_remote_serve_command("$HOME/models", &["serve".into()], true, None);
         assert!(serve.contains("PATH=\"$HOME/.cargo/bin:$PATH\""));
-        assert!(serve.contains("unset JOSHUA_API_KEY;"));
+        assert!(
+            serve
+                .contains("unset JOSHUA_API_KEY JOSHUA_MODEL_PATH JOSHUA_TLS_CERT JOSHUA_TLS_KEY;")
+        );
         assert!(serve.contains("mkdir -p \"$HOME/models\" || exit;"));
         assert!(serve.contains("cat >/dev/null"));
         assert!(serve.contains("kill $pid"));
 
         let serve_with_cred =
             build_remote_serve_command("$HOME/models", &["serve".into()], false, None);
-        assert!(!serve_with_cred.contains("unset JOSHUA_API_KEY"));
+        assert!(!serve_with_cred.contains("JOSHUA_API_KEY"));
+        assert!(
+            serve_with_cred.contains("unset JOSHUA_MODEL_PATH JOSHUA_TLS_CERT JOSHUA_TLS_KEY;")
+        );
 
         let local_unauth = build_local_serve_command(
             "/srv/models",
@@ -2345,6 +2371,17 @@ mod tests {
                 .any(|(k, v)| k == "JOSHUA_API_KEY" && v.is_none()),
             "credential-configured local Joshua should not remove JOSHUA_API_KEY"
         );
+        // Whatever the credential, the gateway's own startup model and TLS
+        // settings never reach a managed server.
+        for name in INHERITED_MANAGED_ENV {
+            assert!(
+                local_auth
+                    .as_std()
+                    .get_envs()
+                    .any(|(k, v)| k == name && v.is_none()),
+                "{name} must be removed"
+            );
+        }
 
         let del = build_remote_delete_command("$HOME/models", "sub/a.gguf");
         assert!(del.contains("cd -P"));
