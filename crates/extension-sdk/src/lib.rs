@@ -509,6 +509,19 @@ pub mod host {
             _ => Err(unexpected()),
         }
     }
+    /// Download a public HTTPS URL into the workspace at `path`, under the
+    /// `web` and `write_workspace` capabilities. A non-2xx status is a
+    /// failure and writes nothing.
+    pub fn web_download(url: &str, path: &str, overwrite: bool) -> Result<Download, HostFailure> {
+        match call(&HostRequest::WebDownload {
+            url: url.into(),
+            path: path.into(),
+            overwrite,
+        })? {
+            HostReply::Downloaded(download) => Ok(download),
+            _ => Err(unexpected()),
+        }
+    }
     /// Search the web with one of the user's search services. Only the
     /// bundled `agent206.web` is answered.
     pub fn web_search(request: WebSearchRequest) -> Result<WebResults, HostFailure> {

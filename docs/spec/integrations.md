@@ -117,6 +117,19 @@ the contract; the feature documents linked give the current detail.
   the user can deny or disable them. Every mode's ceiling MUST include Web, and
   every mode a conversation without an agent may choose MUST grant it by
   default (D-24).
+- **INT-084** Downloading a page or file into the workspace MUST be a tool of
+  the bundled web extension that needs Web and WriteWorkspace together, so it
+  asks before it runs unless the user allows it (AUTH-030). The gateway MUST
+  stream the body straight to the file through the same fetch guard
+  (INT-081), bounded in size, and write it whole or not at all: a failed
+  status, an oversized body or an interrupted transfer leaves the path as it
+  was, and so is a partial (206) answer or a file still being saved when
+  the call ends. An absolute path in the project or in a folder granted for
+  writing MUST be accepted as for other file tools (FILE-040); a folder never
+  stands in for Web. A capability a bundled extension newly declares on
+  update MUST be granted as on a fresh install (the project owner's choice,
+  2026-12-16), while one the user saw and withheld stays withheld and Web
+  stays carried only by Network.
 - **INT-081** Fetching pages MUST check every resolved address and redirect,
   pin the connection, and refuse non-public destinations (AUTH-071).
 - **INT-082** Interactive browsing by agents, when built, MUST use an isolated

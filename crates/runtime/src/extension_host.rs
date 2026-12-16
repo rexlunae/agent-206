@@ -35,6 +35,8 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// Wall-clock bound on one git host call, metadata checks included.
 /// Time a web search leaves the guest to format its results.
 const SEARCH_RESERVE: Duration = Duration::from_secs(1);
+/// Time a download leaves the guest to report what it wrote.
+const DOWNLOAD_RESERVE: Duration = Duration::from_secs(1);
 /// The bundled extension that searches the web.
 pub const WEB_EXTENSION: &str = "agent206.web";
 pub const GIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -339,6 +341,14 @@ impl ExtensionHost {
     pub(crate) fn set_searcher(&self, searcher: Arc<dyn WebSearcher>) {
         if self.searcher.set(searcher).is_err() {
             tracing::warn!("the web searcher was already set");
+        }
+    }
+
+    /// The folders `thread` holds now (FILE-040).
+    pub(crate) fn folders_of(&self, thread: Id) -> Vec<a206_core::folders::FolderAccess> {
+        match self.store.lock() {
+            Ok(store) => crate::folders::current(&store.state, thread, crate::provider::now()),
+            Err(_) => vec![],
         }
     }
 
@@ -690,10 +700,7 @@ impl ExtensionHost {
         // A file tool may run without the project's capabilities when the
         // conversation holds folders: its calls then reach only those
         // folders, checked path by path (FILE-040).
-        let files_only = !declared.is_empty()
-            && declared
-                .iter()
-                .all(|c| matches!(c, Capability::ReadWorkspace | Capability::WriteWorkspace));
+        let files_only = crate::tools::folder_tool(declared);
         let by_folders = match scope.folders {
             Some(thread) if files_only => {
                 let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
@@ -1137,6 +1144,49 @@ impl HostCalls {
             Err(_) => Err(failure(HostErrorCode::Timeout, "the search timed out")),
         }
     }
+    /// Whether a download may still be published where it was routed, asked
+    /// again at its point of no return: a transfer can outlive a revoked
+    /// folder grant, extension grant or conversation ceiling.
+    fn download_permit(&self) -> download::Permit {
+        let store = Arc::clone(&self.store);
+        let (extension, source) = (self.extension.clone(), self.source.clone());
+        let (folder, folders) = (self.folder.clone(), self.folders);
+        let current = self.current.clone();
+        Box::new(move || {
+            let needed = [Capability::Web, Capability::WriteWorkspace];
+            {
+                let Ok(store) = store.lock() else {
+                    return false;
+                };
+                let granted = store.state.plugins.iter().any(|p| {
+                    p.id == extension
+                        && p.source == source
+                        && p.enabled
+                        && needed.iter().all(|c| p.granted.contains(c))
+                });
+                let in_folder = match (&folder, folders) {
+                    (None, _) => true,
+                    (Some(folder), Some(thread)) => {
+                        crate::folders::current(&store.state, thread, crate::provider::now())
+                            .iter()
+                            .any(|held| held.write && folder.starts_with(&held.path))
+                    }
+                    (Some(_), None) => false,
+                };
+                if !granted || !in_folder {
+                    return false;
+                }
+            }
+            // Read outside the store lock: the caller's ceiling may take it.
+            match &current {
+                None => true,
+                Some(current) => current.read().is_some_and(|ceiling| {
+                    ceiling.contains(&Capability::Web)
+                        && (folder.is_some() || ceiling.contains(&Capability::WriteWorkspace))
+                }),
+            }
+        })
+    }
     /// Where a file call goes: the project, or a granted folder.
     fn route(&self, request: &mut HostRequest) -> Result<folders::Routed, HostFailure> {
         let write =
@@ -1180,12 +1230,14 @@ impl HostCalls {
                 // In a granted folder, routing already found the grant
                 // under the store lock; the user's grant to the extension
                 // and the invoked tool's own declaration still apply.
+                // Web is never a folder's to give: it stays checked
+                // against the caller's own ceiling.
                 Some(plugin) => required
                     .iter()
                     .find(|c| {
                         let allowed = match self.folder {
-                            Some(_) => self.declared.contains(c),
-                            None => self.effective.contains(c),
+                            Some(_) if file_capability(c) => self.declared.contains(c),
+                            _ => self.effective.contains(c),
                         };
                         !(plugin.granted.contains(c) && allowed)
                     })
@@ -1196,18 +1248,27 @@ impl HostCalls {
             return Err(failure(HostErrorCode::Denied, &message));
         }
         // Read outside the store lock: the caller's ceiling may take it.
-        if let Some(current) = self.current.as_ref().filter(|_| self.folder.is_none()) {
+        let from_ceiling: Vec<Capability> = required
+            .iter()
+            .filter(|c| self.folder.is_none() || !file_capability(c))
+            .copied()
+            .collect();
+        // In a folder only what the folder can't give is checked here.
+        let checked = self.folder.is_none() || !from_ceiling.is_empty();
+        if let Some(current) = self.current.as_ref().filter(|_| checked) {
             let message = match current.read() {
                 None => Some("the conversation this runs for is gone".to_owned()),
-                Some(ceiling) => required
-                    .iter()
-                    .find(|c| !ceiling.contains(c))
-                    .map(|missing| {
-                        format!(
-                            "the conversation this runs for no longer allows \"{}\"",
-                            missing.label()
-                        )
-                    }),
+                Some(ceiling) => {
+                    from_ceiling
+                        .iter()
+                        .find(|c| !ceiling.contains(c))
+                        .map(|missing| {
+                            format!(
+                                "the conversation this runs for no longer allows \"{}\"",
+                                missing.label()
+                            )
+                        })
+                }
             };
             if let Some(message) = message {
                 return Err(failure(HostErrorCode::Denied, &message));
@@ -1423,6 +1484,26 @@ impl HostCalls {
                 .await
             }
             HostRequest::WebSearch(request) => self.web_search(request).await,
+            HostRequest::WebDownload {
+                url,
+                path,
+                overwrite,
+            } => {
+                let root = self.root()?;
+                // Leave the guest time to report what was written.
+                let deadline = self.deadline - DOWNLOAD_RESERVE;
+                let permit = self.download_permit();
+                download::download(
+                    self.net.as_ref(),
+                    root,
+                    &url,
+                    path,
+                    overwrite,
+                    deadline,
+                    permit,
+                )
+                .await
+            }
             HostRequest::StateGet { key } => {
                 check_key(&key)?;
                 let value = self
@@ -1490,6 +1571,14 @@ impl HostCalls {
             .lock()
             .map_err(|_| failure(HostErrorCode::Io, "extension state is unavailable"))
     }
+}
+
+/// What a granted folder may stand in for (FILE-040).
+fn file_capability(capability: &Capability) -> bool {
+    matches!(
+        capability,
+        Capability::ReadWorkspace | Capability::WriteWorkspace
+    )
 }
 
 /// A store failure is the gateway's problem, not the guest's: record it here,
@@ -1607,6 +1696,7 @@ impl Drop for Interrupt {
         self.set();
     }
 }
+mod download;
 mod fetch;
 mod folders;
 mod git;

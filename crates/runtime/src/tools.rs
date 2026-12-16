@@ -408,6 +408,21 @@ pub(crate) fn folder_capabilities(folders: &[FolderAccess]) -> BTreeSet<Capabili
     granted
 }
 
+/// Whether granted folders may stand in for a tool's workspace
+/// capabilities: it declares one, and nothing else but Web, which never
+/// touches files and is still checked against the conversation (FILE-040).
+pub(crate) fn folder_tool(declared: &BTreeSet<Capability>) -> bool {
+    declared
+        .iter()
+        .any(|c| matches!(c, Capability::ReadWorkspace | Capability::WriteWorkspace))
+        && declared.iter().all(|c| {
+            matches!(
+                c,
+                Capability::ReadWorkspace | Capability::WriteWorkspace | Capability::Web
+            )
+        })
+}
+
 /// [`decide`] for a conversation that holds `folders`.
 pub(crate) fn decide_with(
     spec: &ToolSpec,
@@ -416,8 +431,7 @@ pub(crate) fn decide_with(
     folders: &[FolderAccess],
 ) -> (ToolPermission, BTreeSet<Capability>) {
     let mut granted = scope_capabilities(thread, ancestors);
-    let files = [Capability::ReadWorkspace, Capability::WriteWorkspace];
-    if !spec.capabilities.is_empty() && spec.capabilities.iter().all(|c| files.contains(c)) {
+    if folder_tool(&spec.capabilities) {
         granted.extend(folder_capabilities(folders));
     }
     let missing: BTreeSet<_> = spec.capabilities.difference(&granted).copied().collect();

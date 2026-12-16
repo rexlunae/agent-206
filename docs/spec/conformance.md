@@ -30,7 +30,7 @@ structure:
 | Folders outside projects | 12 | 0 | 0 | 0 |
 | Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
-| Integrations | 33 | 6 | 3 | 0 |
+| Integrations | 34 | 6 | 3 | 0 |
 | Environments | 14 | 14 | 4 | 0 |
 | The application as agents see it | 13 | 0 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
@@ -343,6 +343,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-071 | Conforms | |
 | INT-080, INT-081 | Conforms | Brave, Exa and SearXNG (keyless, asked directly; a bearer token through the broker when set); `web_search` is a tool of `agent206.web`, which asks through the `web_search` host call (`HostRequest::WebSearch`, refused to any other extension and to installed packages under its id); the gateway checks it against the chosen service and sends it through the broker naming the conversation's agent (`Scope::use_for`) |
 | INT-083 | Conforms | `agent206.web` declares `web` for `web_search`, `fetch_url`, `read_web_page` and `page_changed`; bundled extensions start enabled with their capabilities granted, and an earlier `network` grant carries to `web` (`store::bundled_plugins`); `Mode::ceiling` and `Mode::default_capabilities` include Web; the old native `web_search` setting moves to `ext__agent206_web__web_search` (`RENAMED_TOOLS`) |
+| INT-084 | Conforms | `agent206.web` `download_file` declares `web` and `write_workspace`; host call `web_download` (`extension_host/download.rs`) stages the temporary file before any request, streams chunks to it from a blocking writer, publishes only a complete non-206 2xx body of at most 32 MiB, and only before the deadline while the call still waits (checked under the write lock), and reports size, type and SHA-256; paths routed by `folders::route`, folders stand in only for file capabilities (`tools::folder_tool`); `store::bundled_plugins` grants capabilities a bundled update newly declares, except Web, and keeps withheld ones withheld |
 | INT-082 | Missing | |
 | INT-090 – INT-092 | Conforms | |
 | INT-100, INT-101, INT-103 | Conforms | |

@@ -129,8 +129,10 @@ impl ListHost {
         } else {
             ToolListing::default()
         };
+        let folders = self.extensions.folders_of(scope.thread);
         let context = Context {
             scope,
+            folders: &folders,
             names: &names,
             unavailable: &unavailable,
             skills: &skills,
@@ -155,6 +157,9 @@ const BUDGET: usize = tools::MAX_OUTPUT - 8 * 1024;
 /// What a tool's availability depends on besides its extension's record.
 struct Context<'a> {
     scope: &'a ToolScope,
+    /// The folders the conversation holds, which stand in for a file
+    /// tool's workspace capabilities (FILE-040).
+    folders: &'a [a206_core::folders::FolderAccess],
     names: &'a BTreeMap<(String, String), String>,
     unavailable: &'a [UnavailableTools],
     /// What the skill tool host offers this conversation.
@@ -223,7 +228,7 @@ fn extension(context: &Context<'_>, plugin: &PluginSummary, detailed: bool) -> V
         .tools
         .iter()
         .map(|tool| {
-            let mut blocked = blocked(plugin, &tool.capabilities, context.scope);
+            let mut blocked = blocked(plugin, &tool.capabilities, context.scope, context.folders);
             let name = if skills {
                 // Offered under its stable names, only while an approved
                 // skill is unchanged; the skill host decides.
@@ -312,7 +317,21 @@ fn shortened(text: &str, limit: usize) -> &str {
 }
 
 /// What keeps a tool needing `needs` from being called in `scope`.
-fn blocked(plugin: &PluginSummary, needs: &BTreeSet<Capability>, scope: &ToolScope) -> Vec<String> {
+fn blocked(
+    plugin: &PluginSummary,
+    needs: &BTreeSet<Capability>,
+    scope: &ToolScope,
+    folders: &[a206_core::folders::FolderAccess],
+) -> Vec<String> {
+    // As the run decides it (`tools::decide_with`): folders give a file
+    // tool their workspace capabilities, never anything else.
+    let by_folders = if tools::folder_tool(needs) {
+        tools::folder_capabilities(folders)
+    } else {
+        BTreeSet::new()
+    };
+    let mut allowed = scope.capabilities.clone();
+    allowed.extend(by_folders.iter().copied());
     let mut reasons = vec![];
     if !plugin.enabled {
         reasons.push("The user has not enabled this extension.".into());
@@ -324,14 +343,17 @@ fn blocked(plugin: &PluginSummary, needs: &BTreeSet<Capability>, scope: &ToolSco
             labels(&ungranted).join(", ")
         ));
     }
-    let disallowed: BTreeSet<_> = needs.difference(&scope.capabilities).copied().collect();
+    let disallowed: BTreeSet<_> = needs.difference(&allowed).copied().collect();
     if !disallowed.is_empty() {
         reasons.push(format!(
             "This conversation does not allow: {}.",
             labels(&disallowed).join(", ")
         ));
     }
-    if scope.workspace.is_none() && PROJECT_CAPABILITIES.iter().any(|c| needs.contains(c)) {
+    if scope.workspace.is_none()
+        && by_folders.is_empty()
+        && PROJECT_CAPABILITIES.iter().any(|c| needs.contains(c))
+    {
         reasons.push("This conversation has no project.".into());
     }
     reasons

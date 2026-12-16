@@ -1,7 +1,8 @@
 //! Bundled web extension. Every request is a host call that the gateway
 //! authorizes against the caller's `web` grant: fetches go through its SSRF
 //! guard, and searches through the user's search services, whose keys the
-//! vault broker spends.
+//! vault broker spends. Downloads are written by the host, under the
+//! caller's `write_workspace` grant too.
 use a206_extension_sdk::{
     Args, ByteBuf, Extension, FetchResponse, GuestError, ToolOutput, TriggerOutput, WebResults,
     WebSearchRequest, bool_arg, fingerprint, host, int_arg, prefix, string_arg,
@@ -24,6 +25,9 @@ impl Extension for Web {
     fn tool(name: &str, args: &Args) -> Result<ToolOutput, GuestError> {
         if name == "web_search" {
             return web_search(args);
+        }
+        if name == "download_file" {
+            return download_file(args);
         }
         if !matches!(name, "fetch_url" | "read_web_page") {
             return Err(GuestError::new("unknown_tool", format!("no tool `{name}`")));
@@ -94,6 +98,31 @@ fn page_changed(url: &str, cursor: Option<&[u8]>) -> Result<TriggerOutput, Guest
         fired,
         cursor: Some(ByteBuf::from(print.to_vec())),
     })
+}
+
+/// Save a URL's body into the workspace; the host streams it to the file.
+fn download_file(args: &Args) -> Result<ToolOutput, GuestError> {
+    let required = |name: &str| {
+        string_arg(args, name)?
+            .ok_or_else(|| GuestError::new("invalid_argument", format!("`{name}` is required")))
+    };
+    let url = required("url")?;
+    let path = required("path")?;
+    let overwrite = bool_arg(args, "overwrite")?.unwrap_or(false);
+    let url = url.split('#').next().unwrap_or_default();
+    let saved = host::web_download(url, path, overwrite)?;
+    let mut text = format!(
+        "Saved {} bytes to {path} (status {}",
+        saved.bytes, saved.status
+    );
+    if let Some(kind) = &saved.content_type {
+        text.push_str(&format!(", {kind}"));
+    }
+    if saved.redirected {
+        text.push_str(", after a redirect");
+    }
+    text.push_str(&format!(").\nSHA-256: {}", saved.sha256));
+    Ok(ToolOutput { text })
 }
 
 fn fetch_url(url: &str) -> Result<ToolOutput, GuestError> {

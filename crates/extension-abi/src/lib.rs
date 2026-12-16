@@ -308,6 +308,17 @@ pub enum HostRequest {
     /// Search the web with one of the user's search services, whose key
     /// the vault broker attaches. Only the bundled `agent206.web` may ask.
     WebSearch(WebSearchRequest),
+    /// `GET` a public HTTPS URL, as [`Self::WebFetch`], and write the body to
+    /// `path` in the workspace: the host streams it to the file, so the body
+    /// never passes through the guest and is not bound by the fetch limit.
+    /// Only a 2xx response is written, whole or not at all; without
+    /// `overwrite`, an existing file is refused with
+    /// [`HostErrorCode::Exists`]. The reply is [`HostReply::Downloaded`].
+    WebDownload {
+        url: String,
+        path: String,
+        overwrite: bool,
+    },
     /// Read this extension's own persisted state.
     StateGet { key: String },
     /// Replace (`Some`) or delete (`None`) this extension's state entry.
@@ -345,6 +356,8 @@ pub enum HostReply {
     Fetched(FetchResponse),
     /// What a [`HostRequest::WebSearch`] found.
     WebResults(WebResults),
+    /// What a [`HostRequest::WebDownload`] wrote.
+    Downloaded(Download),
     State(Option<ByteBuf>),
     Done,
     Failed(HostFailure),
@@ -370,6 +383,19 @@ pub struct FetchResponse {
     /// (which, like the request's, is never returned). Absent from older
     /// hosts.
     #[serde(default)]
+    pub redirected: bool,
+}
+/// A file a [`HostRequest::WebDownload`] wrote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Download {
+    pub status: u16,
+    /// The `Content-Type` header, when present and valid text.
+    pub content_type: Option<String>,
+    /// Bytes written.
+    pub bytes: u64,
+    /// Lowercase hex SHA-256 of what was written.
+    pub sha256: String,
+    /// A redirect was followed; see [`FetchResponse::redirected`].
     pub redirected: bool,
 }
 /// A web search. Options the chosen service does not support are refused,

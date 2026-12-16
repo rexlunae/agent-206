@@ -3,6 +3,7 @@
 use super::*;
 use crate::network::{Net, Pending};
 use a206_extensions::abi::{WebResult, WebResults, WebSearchRequest};
+use sha2::Digest;
 use std::{collections::HashMap, net::SocketAddr};
 
 /// A scripted response: status, headers and body.
@@ -407,4 +408,245 @@ async fn only_the_bundled_web_extension_searches_and_it_names_the_agent() {
         Some(HostErrorCode::Unsupported)
     );
     assert_eq!(searcher.seen.lock().unwrap().len(), seen);
+}
+
+#[tokio::test]
+async fn downloads_stream_to_the_workspace_whole_or_not_at_all() {
+    let (dir, store) = store();
+    let workspace = dir.path().join("work");
+    std::fs::create_dir(&workspace).unwrap();
+    let site = host();
+    let mut net = FakeNet::default();
+    net.dns.insert(site.clone(), vec![public()]);
+    let url = |path: &str| format!("https://{site}/{path}");
+    let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    net.routes.insert(
+        url("data.bin"),
+        (
+            200,
+            vec![("content-type", "application/octet-stream".into())],
+            body.clone(),
+        ),
+    );
+    net.routes.insert(
+        url("huge"),
+        (
+            200,
+            vec![],
+            vec![0; crate::extension_host::download::MAX_DOWNLOAD as usize + 1],
+        ),
+    );
+    let net = Arc::new(net);
+    let both = [Capability::Web, Capability::WriteWorkspace];
+    let web = |granted: &[Capability]| {
+        let mut calls = calls_for(WEB_EXTENSION, &store, Some(workspace.clone()), granted);
+        grant(&store, WEB_EXTENSION, granted);
+        calls.net = Arc::clone(&net) as Arc<dyn Net>;
+        calls
+    };
+    let download = |from: &str, to: &str, overwrite: bool| HostRequest::WebDownload {
+        url: url(from),
+        path: to.into(),
+        overwrite,
+    };
+    let leftovers = || {
+        std::fs::read_dir(&workspace)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".tmp"))
+            .count()
+    };
+
+    let HostReply::Downloaded(saved) = web(&both)
+        .handle(download("data.bin", "data.bin", false))
+        .await
+    else {
+        panic!("a public file is saved under web and write_workspace");
+    };
+    assert_eq!(std::fs::read(workspace.join("data.bin")).unwrap(), body);
+    assert_eq!(saved.bytes, body.len() as u64);
+    assert_eq!(saved.status, 200);
+    assert_eq!(
+        saved.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        saved.sha256,
+        crate::instructions::hex(&sha2::Sha256::digest(&body))
+    );
+
+    // An existing file is refused before any request, unless overwritten.
+    let requested = net.seen.lock().unwrap().len();
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("data.bin", "data.bin", false))
+                .await
+        ),
+        Some(HostErrorCode::Exists)
+    );
+    assert_eq!(net.seen.lock().unwrap().len(), requested);
+    std::fs::write(workspace.join("data.bin"), b"old").unwrap();
+    assert!(matches!(
+        web(&both)
+            .handle(download("data.bin", "data.bin", true))
+            .await,
+        HostReply::Downloaded(_)
+    ));
+    assert_eq!(std::fs::read(workspace.join("data.bin")).unwrap(), body);
+
+    // A failed status or a body over the bound writes nothing.
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("missing", "missing", false))
+                .await
+        ),
+        Some(HostErrorCode::NotFound)
+    );
+    assert_eq!(
+        code(web(&both).handle(download("huge", "huge", false)).await),
+        Some(HostErrorCode::TooLarge)
+    );
+    assert!(!workspace.join("missing").exists());
+    assert!(!workspace.join("huge").exists());
+    assert_eq!(leftovers(), 0);
+
+    // A path outside the workspace is refused, and so is either grant alone.
+    assert_eq!(
+        code(
+            web(&both)
+                .handle(download("data.bin", "../out", false))
+                .await
+        ),
+        Some(HostErrorCode::Invalid)
+    );
+    for granted in [&[Capability::Web][..], &[Capability::WriteWorkspace]] {
+        assert_eq!(
+            code(
+                web(granted)
+                    .handle(download("data.bin", "other", false))
+                    .await
+            ),
+            Some(HostErrorCode::Denied)
+        );
+    }
+    assert!(!workspace.join("other").exists());
+}
+
+#[tokio::test]
+async fn downloads_take_absolute_paths_in_the_project_or_a_writable_granted_folder() {
+    let (dir, store) = store();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let project = base.join("project");
+    let (writable, readable) = (base.join("writable"), base.join("readable"));
+    for folder in [&project, &writable, &readable] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let site = host();
+    let mut net = FakeNet::default();
+    net.dns.insert(site.clone(), vec![public()]);
+    let url = |path: &str| format!("https://{site}/{path}");
+    net.routes
+        .insert(url("file"), (200, vec![], b"whole".to_vec()));
+    net.routes.insert(
+        url("part"),
+        (
+            206,
+            vec![("content-range", "bytes 0-3/100".into())],
+            b"part".to_vec(),
+        ),
+    );
+    let net = Arc::new(net);
+    let thread = a206_core::Thread::new("t".into(), a206_core::Mode::Chat);
+    let id = thread.id;
+    {
+        let mut held = store.lock().unwrap();
+        held.state.threads.push(thread);
+        for (folder, write) in [(&writable, true), (&readable, false)] {
+            held.state
+                .settings
+                .folder_grants
+                .push(crate::folders::for_conversation(
+                    id,
+                    folder.clone(),
+                    write,
+                    None,
+                    None,
+                    0,
+                ));
+        }
+    }
+    let both = [Capability::Web, Capability::WriteWorkspace];
+    let web = |workspace: Option<PathBuf>, effective: &[Capability]| {
+        let mut calls = calls_for(WEB_EXTENSION, &store, workspace, effective);
+        grant(&store, WEB_EXTENSION, &both);
+        calls.declared = both.into();
+        calls.folders = Some(id);
+        calls.net = Arc::clone(&net) as Arc<dyn Net>;
+        calls
+    };
+    let download = |from: &str, to: &std::path::Path, overwrite: bool| HostRequest::WebDownload {
+        url: url(from),
+        path: to.display().to_string(),
+        overwrite,
+    };
+
+    // An absolute path inside the project is the project's file.
+    let saved = web(Some(project.clone()), &both)
+        .handle(download("file", &project.join("a.bin"), false))
+        .await;
+    assert!(matches!(saved, HostReply::Downloaded(_)), "{saved:?}");
+    assert_eq!(std::fs::read(project.join("a.bin")).unwrap(), b"whole");
+
+    // Without a project, a writable granted folder stands in for writing;
+    // Web still comes from the conversation.
+    let saved = web(None, &[Capability::Web])
+        .handle(download("file", &writable.join("b.bin"), false))
+        .await;
+    assert!(matches!(saved, HostReply::Downloaded(_)), "{saved:?}");
+    assert_eq!(std::fs::read(writable.join("b.bin")).unwrap(), b"whole");
+    assert_ne!(
+        web(None, &[Capability::Web])
+            .handle(download("file", &readable.join("c.bin"), false))
+            .await,
+        HostReply::Done
+    );
+    assert!(!readable.join("c.bin").exists());
+    assert_eq!(
+        code(
+            web(None, &[])
+                .handle(download("file", &writable.join("d.bin"), false))
+                .await
+        ),
+        Some(HostErrorCode::Denied),
+        "a folder never gives Web"
+    );
+    assert!(!writable.join("d.bin").exists());
+
+    // Part of a file is never saved as the file, even over an old one.
+    std::fs::write(project.join("old.bin"), b"old").unwrap();
+    assert_eq!(
+        code(
+            web(Some(project.clone()), &both)
+                .handle(download("part", &project.join("old.bin"), true))
+                .await
+        ),
+        Some(HostErrorCode::Network)
+    );
+    assert_eq!(std::fs::read(project.join("old.bin")).unwrap(), b"old");
+
+    // A grant withdrawn during the transfer stops the publish.
+    let refused = crate::extension_host::download::download(
+        net.as_ref(),
+        crate::extension_host::workspace::Root::from(project.clone()),
+        &url("file"),
+        "withdrawn.bin".into(),
+        false,
+        tokio::time::Instant::now() + TIMEOUT,
+        Box::new(|| false),
+    )
+    .await;
+    assert_eq!(refused.err().map(|f| f.code), Some(HostErrorCode::Denied));
+    assert!(!project.join("withdrawn.bin").exists());
 }
