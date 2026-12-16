@@ -692,10 +692,7 @@ impl ExtensionHost {
         // A file tool may run without the project's capabilities when the
         // conversation holds folders: its calls then reach only those
         // folders, checked path by path (FILE-040).
-        let files_only = !declared.is_empty()
-            && declared
-                .iter()
-                .all(|c| matches!(c, Capability::ReadWorkspace | Capability::WriteWorkspace));
+        let files_only = crate::tools::folder_tool(declared);
         let by_folders = match scope.folders {
             Some(thread) if files_only => {
                 let store = self.store.lock().map_err(|_| ExtensionError::Poisoned)?;
@@ -1182,12 +1179,14 @@ impl HostCalls {
                 // In a granted folder, routing already found the grant
                 // under the store lock; the user's grant to the extension
                 // and the invoked tool's own declaration still apply.
+                // Web is never a folder's to give: it stays checked
+                // against the caller's own ceiling.
                 Some(plugin) => required
                     .iter()
                     .find(|c| {
                         let allowed = match self.folder {
-                            Some(_) => self.declared.contains(c),
-                            None => self.effective.contains(c),
+                            Some(_) if file_capability(c) => self.declared.contains(c),
+                            _ => self.effective.contains(c),
                         };
                         !(plugin.granted.contains(c) && allowed)
                     })
@@ -1198,18 +1197,27 @@ impl HostCalls {
             return Err(failure(HostErrorCode::Denied, &message));
         }
         // Read outside the store lock: the caller's ceiling may take it.
-        if let Some(current) = self.current.as_ref().filter(|_| self.folder.is_none()) {
+        let from_ceiling: Vec<Capability> = required
+            .iter()
+            .filter(|c| self.folder.is_none() || !file_capability(c))
+            .copied()
+            .collect();
+        // In a folder only what the folder can't give is checked here.
+        let checked = self.folder.is_none() || !from_ceiling.is_empty();
+        if let Some(current) = self.current.as_ref().filter(|_| checked) {
             let message = match current.read() {
                 None => Some("the conversation this runs for is gone".to_owned()),
-                Some(ceiling) => required
-                    .iter()
-                    .find(|c| !ceiling.contains(c))
-                    .map(|missing| {
-                        format!(
-                            "the conversation this runs for no longer allows \"{}\"",
-                            missing.label()
-                        )
-                    }),
+                Some(ceiling) => {
+                    from_ceiling
+                        .iter()
+                        .find(|c| !ceiling.contains(c))
+                        .map(|missing| {
+                            format!(
+                                "the conversation this runs for no longer allows \"{}\"",
+                                missing.label()
+                            )
+                        })
+                }
             };
             if let Some(message) = message {
                 return Err(failure(HostErrorCode::Denied, &message));
@@ -1502,6 +1510,14 @@ impl HostCalls {
             .lock()
             .map_err(|_| failure(HostErrorCode::Io, "extension state is unavailable"))
     }
+}
+
+/// What a granted folder may stand in for (FILE-040).
+fn file_capability(capability: &Capability) -> bool {
+    matches!(
+        capability,
+        Capability::ReadWorkspace | Capability::WriteWorkspace
+    )
 }
 
 /// A store failure is the gateway's problem, not the guest's: record it here,

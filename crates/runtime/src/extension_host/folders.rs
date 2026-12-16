@@ -26,7 +26,8 @@ fn paths(request: &mut HostRequest) -> Vec<&mut String> {
         | HostRequest::Find { path, .. }
         | HostRequest::WriteFile { path, .. }
         | HostRequest::EditFile { path, .. }
-        | HostRequest::CreateDirectory { path } => vec![path],
+        | HostRequest::CreateDirectory { path }
+        | HostRequest::WebDownload { path, .. } => vec![path],
         HostRequest::PatchFiles { files, .. } => files.iter_mut().map(|f| &mut f.path).collect(),
         _ => vec![],
     }

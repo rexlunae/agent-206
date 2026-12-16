@@ -123,9 +123,12 @@ the contract; the feature documents linked give the current detail.
   stream the body straight to the file through the same fetch guard
   (INT-081), bounded in size, and write it whole or not at all: a failed
   status, an oversized body or an interrupted transfer leaves the path as it
-  was. A capability a bundled extension newly declares on update MUST be
-  granted as on a fresh install, while one the user saw and withheld stays
-  withheld.
+  was, and so is a partial (206) answer or a file still being saved when
+  the call ends. An absolute path in the project or in a folder granted for
+  writing MUST be accepted as for other file tools (FILE-040); a folder never
+  stands in for Web. An update MUST NOT widen what the user granted the
+  extension: existing installs get the new capability only when the user
+  grants it.
 - **INT-081** Fetching pages MUST check every resolved address and redirect,
   pin the connection, and refuse non-public destinations (AUTH-071).
 - **INT-082** Interactive browsing by agents, when built, MUST use an isolated

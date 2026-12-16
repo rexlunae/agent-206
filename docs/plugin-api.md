@@ -37,7 +37,9 @@ which needs `git_write` and `write_workspace` together, and `agent206.web` (`plu
 (the user's search services, docs/run-engine.md), `fetch_url` (the raw
 response) and `read_web_page` tools under the `web` grant, and
 `download_file`, which needs `web` and `write_workspace` together and so asks
-before it runs unless the user allows it. `web` (D-24) lets
+before it runs unless the user allows it. A fresh install grants both;
+an existing install offers `download_file` once the user grants
+`write_workspace` to the extension on the Extensions page. `web` (D-24) lets
 an extension fetch any public HTTPS page through the `web_fetch` host call,
 which goes through the same guard as `fetch` but needs no `hosts`; `network`
 with declared `hosts` stays the way to reach only named hosts. Only the bundled
@@ -266,11 +268,8 @@ against the stored grant at the moment of the call. Revoking stops an
 invocation already running, and disabling refuses every host call, state and
 logs included. A grant
 is always a subset of what the current manifest requests, so an updated
-installed extension never inherits a newly requested capability. A bundled
-extension, which ships with the gateway, is granted a capability it newly
-requests as on a fresh install, since the user never saw it to withhold it;
-one the user saw and withheld stays withheld, and `web` is carried only by a
-grant of `network` (D-24, INT-084). Disabling an extension
+extension, bundled or installed, never inherits a newly requested
+capability, except that a grant of `network` carries `web` (D-24, INT-084). Disabling an extension
 stops all of its calls. Agents cannot grant, enable or approve anything.
 
 ### Guest exports and imports
@@ -346,7 +345,7 @@ unsafe operation.
 | `fetch { url }` | `network` + a declared host | final status (any, not only 2xx), `Content-Type`, body, whether it was cut, whether a redirect was followed | 512 KiB body; 8 s including redirects; 5 redirects |
 | `web_fetch { url }` | `web` | as `fetch`, for any public host | as `fetch` |
 | `web_search { query, count, service, freshness, country, mode, category }` | `web`; bundled `agent206.web` only | the answering service and its results: title, URL, snippet or page text, date, author | as the `web_search` tool (docs/run-engine.md); the invocation's time less 1 s |
-| `web_download { url, path, overwrite }` | `web` + `write_workspace` | status, `Content-Type`, bytes written, their SHA-256, whether a redirect was followed | 32 MiB; streamed by the host into the file, never through the guest; only a 2xx body, written whole or not at all; an existing file is refused without `overwrite` before any request; the invocation's time less 1 s |
+| `web_download { url, path, overwrite }` | `web` + `write_workspace` | status, `Content-Type`, bytes written, their SHA-256, whether a redirect was followed | 32 MiB; streamed by the host into the file, never through the guest; only a 2xx body other than 206, written whole or not at all, and never once the call has ended; an absolute path may name the project or a folder granted for writing; an existing file is refused without `overwrite` before any request; the invocation's time less 1 s |
 | `state_get { key }` | nothing | the extension's own value | — |
 | `state_put { key, value }` | nothing | done (`value = None` deletes) | 64 keys, 256 KiB per extension |
 | `log { level, message }` | nothing | done; recorded through tracing | 32 per call, 1 KiB each |

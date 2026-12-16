@@ -16,6 +16,10 @@ use crate::network::{DownloadError, Net, public_request};
 use a206_extensions::abi::{Download, HostErrorCode, HostFailure, HostReply};
 use sha2::{Digest, Sha256};
 use std::io::Write;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// The most bytes one download writes; a larger body writes nothing.
@@ -32,6 +36,28 @@ enum Stopped {
 impl From<HostFailure> for Stopped {
     fn from(failure: HostFailure) -> Self {
         Self::Refused(failure)
+    }
+}
+
+/// When the writer may still publish: before `by`, and only while the
+/// call waits for it.
+struct Commit {
+    by: std::time::Instant,
+    abandoned: Arc<AtomicBool>,
+}
+/// Raises its flag when dropped before [`Abandon::finished`].
+#[derive(Default)]
+struct Abandon(Arc<AtomicBool>, bool);
+impl Abandon {
+    fn finished(mut self) {
+        self.1 = true;
+    }
+}
+impl Drop for Abandon {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -52,8 +78,15 @@ pub(super) async fn download(
 ) -> Result<HostReply, HostFailure> {
     let (parts, received) = mpsc::channel(QUEUED_CHUNKS);
     let (ready, staged) = oneshot::channel();
+    // Raised when this call ends without waiting for the writer, so a file
+    // still being synced is never published for a call already over.
+    let abandon = Abandon::default();
+    let commit = Commit {
+        by: deadline.into_std(),
+        abandoned: Arc::clone(&abandon.0),
+    };
     let writer =
-        tokio::task::spawn_blocking(move || write(root, &path, overwrite, ready, received));
+        tokio::task::spawn_blocking(move || write(root, &path, overwrite, ready, received, commit));
     // A path that can't be written is refused before any request.
     if staged.await.is_err() {
         drop(parts);
@@ -85,6 +118,7 @@ pub(super) async fn download(
     }
     drop(parts);
     let written = joined(writer.await)?;
+    abandon.finished();
     Ok(HostReply::Downloaded(Download {
         status,
         content_type,
@@ -106,6 +140,13 @@ async fn send_body(
         .await
         .map_err(|e| fetch_failure(&e))?;
     let status = response.status();
+    // A plain GET asked for no range: part of a file is never the file.
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(Stopped::Refused(failure(
+            HostErrorCode::Network,
+            "the server answered with part of the file (206): nothing was written",
+        )));
+    }
     if !status.is_success() {
         return Err(Stopped::Refused(HostFailure {
             code: if status == reqwest::StatusCode::NOT_FOUND {
@@ -153,6 +194,7 @@ fn write(
     overwrite: bool,
     ready: oneshot::Sender<()>,
     mut received: mpsc::Receiver<Part>,
+    commit: Commit,
 ) -> Result<(u64, String), HostFailure> {
     let (directory, name) = workspace::writable(root, path)?;
     let (staged, file) = workspace::stage_open(&directory, &name, overwrite, false)?;
@@ -180,6 +222,14 @@ fn write(
         .sync_all()
         .map_err(|e| workspace::io_failure(&e))?;
     let _writing = workspace::write_lock();
+    // The point of no return: past it the file is published and reported.
+    // A call that ended or ran out of time first leaves the path as it was.
+    if commit.abandoned.load(Ordering::SeqCst) || std::time::Instant::now() >= commit.by {
+        return Err(failure(
+            HostErrorCode::Network,
+            "the download timed out before it was saved: nothing was written",
+        ));
+    }
     staged.publish(None)?;
     Ok((written, crate::instructions::hex(&hash.finalize())))
 }

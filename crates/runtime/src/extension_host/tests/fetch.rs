@@ -533,3 +533,106 @@ async fn downloads_stream_to_the_workspace_whole_or_not_at_all() {
     }
     assert!(!workspace.join("other").exists());
 }
+
+#[tokio::test]
+async fn downloads_take_absolute_paths_in_the_project_or_a_writable_granted_folder() {
+    let (dir, store) = store();
+    let base = std::fs::canonicalize(dir.path()).unwrap();
+    let project = base.join("project");
+    let (writable, readable) = (base.join("writable"), base.join("readable"));
+    for folder in [&project, &writable, &readable] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let site = host();
+    let mut net = FakeNet::default();
+    net.dns.insert(site.clone(), vec![public()]);
+    let url = |path: &str| format!("https://{site}/{path}");
+    net.routes
+        .insert(url("file"), (200, vec![], b"whole".to_vec()));
+    net.routes.insert(
+        url("part"),
+        (
+            206,
+            vec![("content-range", "bytes 0-3/100".into())],
+            b"part".to_vec(),
+        ),
+    );
+    let net = Arc::new(net);
+    let thread = a206_core::Thread::new("t".into(), a206_core::Mode::Chat);
+    let id = thread.id;
+    {
+        let mut held = store.lock().unwrap();
+        held.state.threads.push(thread);
+        for (folder, write) in [(&writable, true), (&readable, false)] {
+            held.state
+                .settings
+                .folder_grants
+                .push(crate::folders::for_conversation(
+                    id,
+                    folder.clone(),
+                    write,
+                    None,
+                    None,
+                    0,
+                ));
+        }
+    }
+    let both = [Capability::Web, Capability::WriteWorkspace];
+    let web = |workspace: Option<PathBuf>, effective: &[Capability]| {
+        let mut calls = calls_for(WEB_EXTENSION, &store, workspace, effective);
+        grant(&store, WEB_EXTENSION, &both);
+        calls.declared = both.into();
+        calls.folders = Some(id);
+        calls.net = Arc::clone(&net) as Arc<dyn Net>;
+        calls
+    };
+    let download = |from: &str, to: &std::path::Path, overwrite: bool| HostRequest::WebDownload {
+        url: url(from),
+        path: to.display().to_string(),
+        overwrite,
+    };
+
+    // An absolute path inside the project is the project's file.
+    let saved = web(Some(project.clone()), &both)
+        .handle(download("file", &project.join("a.bin"), false))
+        .await;
+    assert!(matches!(saved, HostReply::Downloaded(_)), "{saved:?}");
+    assert_eq!(std::fs::read(project.join("a.bin")).unwrap(), b"whole");
+
+    // Without a project, a writable granted folder stands in for writing;
+    // Web still comes from the conversation.
+    let saved = web(None, &[Capability::Web])
+        .handle(download("file", &writable.join("b.bin"), false))
+        .await;
+    assert!(matches!(saved, HostReply::Downloaded(_)), "{saved:?}");
+    assert_eq!(std::fs::read(writable.join("b.bin")).unwrap(), b"whole");
+    assert_ne!(
+        web(None, &[Capability::Web])
+            .handle(download("file", &readable.join("c.bin"), false))
+            .await,
+        HostReply::Done
+    );
+    assert!(!readable.join("c.bin").exists());
+    assert_eq!(
+        code(
+            web(None, &[])
+                .handle(download("file", &writable.join("d.bin"), false))
+                .await
+        ),
+        Some(HostErrorCode::Denied),
+        "a folder never gives Web"
+    );
+    assert!(!writable.join("d.bin").exists());
+
+    // Part of a file is never saved as the file, even over an old one.
+    std::fs::write(project.join("old.bin"), b"old").unwrap();
+    assert_eq!(
+        code(
+            web(Some(project.clone()), &both)
+                .handle(download("part", &project.join("old.bin"), true))
+                .await
+        ),
+        Some(HostErrorCode::Network)
+    );
+    assert_eq!(std::fs::read(project.join("old.bin")).unwrap(), b"old");
+}

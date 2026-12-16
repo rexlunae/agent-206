@@ -769,20 +769,11 @@ fn bundled_plugins(previous: &[PluginSummary]) -> Result<Vec<PluginSummary>> {
                 !matches!(c, Capability::UseSecret | Capability::ManageCredentials)
             };
             let granted = match earlier {
+                // An update never widens what the user granted: a newly
+                // requested capability waits for the user (INT-084).
+                // Network carries Web (D-24).
                 Some(prev) => {
                     let mut granted = prev.granted.clone();
-                    // A capability the update newly asks for is granted as
-                    // on a fresh install: the user never saw it to withhold
-                    // it. Web is the exception: Network carries it (D-24),
-                    // so withholding Network keeps it withheld.
-                    granted.extend(
-                        builtin
-                            .manifest
-                            .capabilities
-                            .iter()
-                            .filter(offered)
-                            .filter(|c| **c != Capability::Web && !prev.capabilities.contains(c)),
-                    );
                     Capability::implied(&mut granted);
                     granted
                 }
@@ -866,7 +857,7 @@ fn record_run(tx: &rusqlite::Transaction<'_>, state: &Snapshot, job: Id) -> Resu
 mod tests {
     use super::*;
     #[test]
-    fn a_bundled_update_grants_what_it_newly_asks_for_but_not_what_was_withheld() {
+    fn a_bundled_update_keeps_the_users_grant_and_network_carries_web() {
         use Capability::{Network, Web, WriteWorkspace};
         use std::collections::BTreeSet;
         let fresh = bundled_plugins(&[]).unwrap();
@@ -877,28 +868,19 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        // A fresh install gets everything the manifest asks for.
         assert_eq!(web(&fresh).granted, [Web, WriteWorkspace].into());
-        // Saved by a version that asked only for `network`.
+        // Saved by a version that asked only for `network`: the newly
+        // requested `write_workspace` waits for the user.
         let saved = |granted: BTreeSet<Capability>| PluginSummary {
             capabilities: [Network].into(),
             granted,
             ..web(&fresh)
         };
         let updated = web(&bundled_plugins(&[saved([Network].into())]).unwrap());
-        assert_eq!(updated.granted, [Web, WriteWorkspace].into());
-        // Withholding `network` withholds `web`, but not what is new.
+        assert_eq!(updated.granted, [Web].into());
         let updated = web(&bundled_plugins(&[saved(BTreeSet::new())]).unwrap());
-        assert_eq!(updated.granted, [WriteWorkspace].into());
-        // Asked for before and withheld: stays withheld.
-        let seen = PluginSummary {
-            capabilities: [Web, WriteWorkspace].into(),
-            granted: [Web].into(),
-            ..web(&fresh)
-        };
-        assert_eq!(
-            web(&bundled_plugins(&[seen]).unwrap()).granted,
-            [Web].into()
-        );
+        assert!(updated.granted.is_empty());
     }
     #[test]
     fn a_trigger_table_made_before_cutoffs_is_brought_up_to_date() {
