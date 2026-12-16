@@ -446,3 +446,35 @@ async fn a_large_catalog_fits_one_result_and_names_what_it_left_out() {
     assert!(entry["description"].as_str().unwrap().len() < tools::MAX_OUTPUT);
     assert_eq!(entry["tools"].as_array().unwrap().len(), base.tools.len());
 }
+
+/// A writable granted folder stands in for a download's workspace write,
+/// as the run decides it, but never for Web (FILE-040).
+#[test]
+fn granted_folders_count_for_a_downloads_workspace_but_not_for_the_web() {
+    let rig = rig();
+    let web = rig.plugin(crate::extension_host::WEB_EXTENSION);
+    let needs: BTreeSet<_> = [Capability::Web, Capability::WriteWorkspace].into();
+    let scope = |capabilities: &[Capability]| ToolScope {
+        agent: None,
+        ticket: None,
+        thread: rig.thread,
+        workspace: None,
+        capabilities: capabilities.iter().copied().collect(),
+        programs: vec![],
+    };
+    let folder = |write| a206_core::folders::FolderAccess {
+        path: rig.dir.path().into(),
+        write,
+    };
+    assert!(super::blocked(&web, &needs, &scope(&[Capability::Web]), &[folder(true)]).is_empty());
+    let reasons = super::blocked(&web, &needs, &scope(&[Capability::Web]), &[folder(false)]);
+    assert!(
+        reasons.len() == 1 && reasons[0].contains(Capability::WriteWorkspace.label()),
+        "{reasons:?}"
+    );
+    let reasons = super::blocked(&web, &needs, &scope(&[]), &[folder(true)]);
+    assert!(
+        reasons.len() == 1 && reasons[0].contains(Capability::Web.label()),
+        "{reasons:?}"
+    );
+}

@@ -635,4 +635,18 @@ async fn downloads_take_absolute_paths_in_the_project_or_a_writable_granted_fold
         Some(HostErrorCode::Network)
     );
     assert_eq!(std::fs::read(project.join("old.bin")).unwrap(), b"old");
+
+    // A grant withdrawn during the transfer stops the publish.
+    let refused = crate::extension_host::download::download(
+        net.as_ref(),
+        crate::extension_host::workspace::Root::from(project.clone()),
+        &url("file"),
+        "withdrawn.bin".into(),
+        false,
+        tokio::time::Instant::now() + TIMEOUT,
+        Box::new(|| false),
+    )
+    .await;
+    assert_eq!(refused.err().map(|f| f.code), Some(HostErrorCode::Denied));
+    assert!(!project.join("withdrawn.bin").exists());
 }

@@ -44,7 +44,12 @@ impl From<HostFailure> for Stopped {
 struct Commit {
     by: std::time::Instant,
     abandoned: Arc<AtomicBool>,
+    /// Whether the caller may still write there now.
+    permit: Permit,
 }
+/// Asked at the point of no return whether the grants that let the call
+/// write there still hold.
+pub(super) type Permit = Box<dyn Fn() -> bool + Send>;
 /// Raises its flag when dropped before [`Abandon::finished`].
 #[derive(Default)]
 struct Abandon(Arc<AtomicBool>, bool);
@@ -75,6 +80,7 @@ pub(super) async fn download(
     path: String,
     overwrite: bool,
     deadline: tokio::time::Instant,
+    permit: Permit,
 ) -> Result<HostReply, HostFailure> {
     let (parts, received) = mpsc::channel(QUEUED_CHUNKS);
     let (ready, staged) = oneshot::channel();
@@ -84,6 +90,7 @@ pub(super) async fn download(
     let commit = Commit {
         by: deadline.into_std(),
         abandoned: Arc::clone(&abandon.0),
+        permit,
     };
     let writer =
         tokio::task::spawn_blocking(move || write(root, &path, overwrite, ready, received, commit));
@@ -228,6 +235,13 @@ fn write(
         return Err(failure(
             HostErrorCode::Network,
             "the download timed out before it was saved: nothing was written",
+        ));
+    }
+    // Under the write lock, so no grant check of a later write interleaves.
+    if !(commit.permit)() {
+        return Err(failure(
+            HostErrorCode::Denied,
+            "permission to write there was withdrawn during the download: nothing was written",
         ));
     }
     staged.publish(None)?;

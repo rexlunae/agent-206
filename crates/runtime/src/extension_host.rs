@@ -344,6 +344,14 @@ impl ExtensionHost {
         }
     }
 
+    /// The folders `thread` holds now (FILE-040).
+    pub(crate) fn folders_of(&self, thread: Id) -> Vec<a206_core::folders::FolderAccess> {
+        match self.store.lock() {
+            Ok(store) => crate::folders::current(&store.state, thread, crate::provider::now()),
+            Err(_) => vec![],
+        }
+    }
+
     /// The search services `agent206.web` can use, in the user's order.
     pub(crate) fn search_services(&self) -> Vec<a206_core::web_search::SearchConfig> {
         self.searcher
@@ -1136,6 +1144,49 @@ impl HostCalls {
             Err(_) => Err(failure(HostErrorCode::Timeout, "the search timed out")),
         }
     }
+    /// Whether a download may still be published where it was routed, asked
+    /// again at its point of no return: a transfer can outlive a revoked
+    /// folder grant, extension grant or conversation ceiling.
+    fn download_permit(&self) -> download::Permit {
+        let store = Arc::clone(&self.store);
+        let (extension, source) = (self.extension.clone(), self.source.clone());
+        let (folder, folders) = (self.folder.clone(), self.folders);
+        let current = self.current.clone();
+        Box::new(move || {
+            let needed = [Capability::Web, Capability::WriteWorkspace];
+            {
+                let Ok(store) = store.lock() else {
+                    return false;
+                };
+                let granted = store.state.plugins.iter().any(|p| {
+                    p.id == extension
+                        && p.source == source
+                        && p.enabled
+                        && needed.iter().all(|c| p.granted.contains(c))
+                });
+                let in_folder = match (&folder, folders) {
+                    (None, _) => true,
+                    (Some(folder), Some(thread)) => {
+                        crate::folders::current(&store.state, thread, crate::provider::now())
+                            .iter()
+                            .any(|held| held.write && folder.starts_with(&held.path))
+                    }
+                    (Some(_), None) => false,
+                };
+                if !granted || !in_folder {
+                    return false;
+                }
+            }
+            // Read outside the store lock: the caller's ceiling may take it.
+            match &current {
+                None => true,
+                Some(current) => current.read().is_some_and(|ceiling| {
+                    ceiling.contains(&Capability::Web)
+                        && (folder.is_some() || ceiling.contains(&Capability::WriteWorkspace))
+                }),
+            }
+        })
+    }
     /// Where a file call goes: the project, or a granted folder.
     fn route(&self, request: &mut HostRequest) -> Result<folders::Routed, HostFailure> {
         let write =
@@ -1441,7 +1492,17 @@ impl HostCalls {
                 let root = self.root()?;
                 // Leave the guest time to report what was written.
                 let deadline = self.deadline - DOWNLOAD_RESERVE;
-                download::download(self.net.as_ref(), root, &url, path, overwrite, deadline).await
+                let permit = self.download_permit();
+                download::download(
+                    self.net.as_ref(),
+                    root,
+                    &url,
+                    path,
+                    overwrite,
+                    deadline,
+                    permit,
+                )
+                .await
             }
             HostRequest::StateGet { key } => {
                 check_key(&key)?;
