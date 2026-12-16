@@ -318,6 +318,18 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     let task = send(&gateway, thread);
     let first = next_request(&mut requests).await;
     assert!(offered(api, &first.body).contains(&tool.to_owned()));
+    // The schema names the configured services, so the model need not guess.
+    let schema = first.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == *tool)
+        .map(|t| t["function"]["parameters"]["properties"]["service"].clone())
+        .unwrap();
+    let names = schema["enum"].as_array().unwrap();
+    for label in [&brave, &exa, &refused, &searxng] {
+        assert!(names.contains(&json!(label)), "{schema}");
+    }
     let mut seen = vec![first.body.to_string()];
     let (q1, q2, q3, q4) = (nonce(), nonce(), nonce(), nonce());
     let calls = [

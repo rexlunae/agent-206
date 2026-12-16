@@ -342,6 +342,14 @@ impl ExtensionHost {
         }
     }
 
+    /// The search services `agent206.web` can use, in the user's order.
+    pub(crate) fn search_services(&self) -> Vec<a206_core::web_search::SearchConfig> {
+        self.searcher
+            .get()
+            .map(|searcher| searcher.services())
+            .unwrap_or_default()
+    }
+
     /// Tools of enabled extensions whose declared capabilities the user has
     /// granted. A caller still checks its own ceiling with [`Self::call_tool`].
     pub fn tools(&self) -> Result<Vec<ExtensionTool>, ExtensionError> {

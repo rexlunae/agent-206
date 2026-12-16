@@ -275,6 +275,9 @@ struct FakeSearcher {
     seen: Mutex<Vec<(WebSearchRequest, Option<a206_broker::UseFor>)>>,
 }
 impl crate::search_tool::WebSearcher for FakeSearcher {
+    fn services(&self) -> Vec<a206_core::web_search::SearchConfig> {
+        Vec::new()
+    }
     fn search(
         &self,
         request: WebSearchRequest,

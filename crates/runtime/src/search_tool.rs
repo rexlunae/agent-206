@@ -182,6 +182,34 @@ pub struct Found {
     pub author: Option<String>,
 }
 
+/// Names the configured services in a `web_search` schema's `service`
+/// parameter, so the model can pick one without guessing.
+pub fn describe_services(schema: &mut serde_json::Value, services: &[SearchConfig]) {
+    let Some(service) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.get_mut("service"))
+    else {
+        return;
+    };
+    let Some(first) = services.first() else {
+        service["description"] = serde_json::Value::from(
+            "No search service is configured yet: the user adds one on the Connections page.",
+        );
+        return;
+    };
+    let names: Vec<&str> = services.iter().map(|s| s.label.as_str()).collect();
+    let listed: Vec<String> = services
+        .iter()
+        .map(|s| format!("`{}` ({})", s.label, s.api.label()))
+        .collect();
+    service["description"] = serde_json::Value::from(format!(
+        "The search service to use: {}. Without it, `{}` is used.",
+        listed.join(", "),
+        first.label
+    ));
+    service["enum"] = serde_json::json!(names);
+}
+
 /// Answers the `web_search` host call of the bundled web extension.
 pub trait WebSearcher: Send + Sync {
     /// Search on behalf of `on_behalf`'s agent, or of the user when `None`.
@@ -190,8 +218,17 @@ pub trait WebSearcher: Send + Sync {
         request: WebSearchRequest,
         on_behalf: Option<a206_broker::UseFor>,
     ) -> BoxFuture<'_, Result<WebResults>>;
+    /// The configured services, in the user's order, so the tool's schema
+    /// can name them. Empty when none are configured or they can't be read.
+    fn services(&self) -> Vec<SearchConfig>;
 }
 impl WebSearcher for Searcher {
+    fn services(&self) -> Vec<SearchConfig> {
+        Searcher::services(self).unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "the search services could not be read");
+            Vec::new()
+        })
+    }
     fn search(
         &self,
         request: WebSearchRequest,
@@ -712,6 +749,35 @@ mod tests {
     }
     fn args(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_schema_names_the_configured_services_or_where_to_add_one() {
+        let services = [service(SearchApi::Brave), service(SearchApi::SearXng)];
+        let mut schema = json!({"properties": {"service": {"type": "string"}}});
+        describe_services(&mut schema, &services);
+        let service = &schema["properties"]["service"];
+        assert_eq!(
+            service["enum"],
+            json!([services[0].label, services[1].label])
+        );
+        let text = service["description"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("Without it, `{}`", services[0].label)),
+            "{text}"
+        );
+        assert!(text.contains("SearXNG"), "{text}");
+
+        let mut schema = json!({"properties": {"service": {"type": "string"}}});
+        describe_services(&mut schema, &[]);
+        let service = &schema["properties"]["service"];
+        assert!(service.get("enum").is_none());
+        assert!(
+            service["description"]
+                .as_str()
+                .unwrap()
+                .contains("Connections")
+        );
     }
 
     #[test]

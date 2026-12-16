@@ -283,13 +283,25 @@ impl ToolHost for ExtensionToolHost {
     fn list<'a>(&'a self, _: &'a ToolScope) -> BoxFuture<'a, ToolListing> {
         Box::pin(async move {
             let offers = self.offers();
+            let search = tool_name(crate::extension_host::WEB_EXTENSION, "web_search");
             ToolListing {
                 tools: offers
                     .tools
                     .into_iter()
                     .map(|(name, offered)| ToolSpec {
+                        parameters: {
+                            let mut schema = parameters_schema(&offered.spec);
+                            // `agent206.` ids are reserved for bundled
+                            // extensions, so the name alone is the web one.
+                            if name == search {
+                                crate::search_tool::describe_services(
+                                    &mut schema,
+                                    &self.extensions.search_services(),
+                                );
+                            }
+                            schema
+                        },
                         name,
-                        parameters: parameters_schema(&offered.spec),
                         description: offered.spec.description,
                         capabilities: offered.spec.capabilities,
                         // Extensions add no policy of their own; the user's
