@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "crates/runtime", "crates/ui", "crates/app"]
+members = ["crates/vault-types", "crates/vault-channel", "crates/core", "crates/audit", "crates/protocol", "crates/vault", "crates/broker", "crates/import", "crates/extension-abi", "crates/extension-sdk", "crates/extensions", "crates/sandbox", "crates/mcp", "crates/skills", "crates/output-rules", "crates/leak-scan", "crates/injection-scan", "crates/git-push", "crates/forge", "crates/joshua", "plugins/workspace", "plugins/git", "plugins/skills", "plugins/web", "plugins/memory", "plugins/worklog", "crates/runtime", "crates/ui", "crates/app"]
 default-members = ["crates/app"]
 resolver = "3"
 
@@ -28,6 +28,7 @@ a206-leak-scan = { path = "crates/leak-scan" }
 a206-injection-scan = { path = "crates/injection-scan" }
 a206-git-push = { path = "crates/git-push" }
 a206-forge = { path = "crates/forge" }
+a206-joshua = { path = "crates/joshua" }
 a206-runtime = { path = "crates/runtime" }
 a206-ui = { path = "crates/ui" }
 serde = { version = "1", features = ["derive"] }
@@ -77,3 +78,14 @@ strip = true
 [profile.wasm-dev]
 inherits = "dev"
 opt-level = 1
+
+# The joshua crate (the embedded inference engine) patches candle with its own
+# vendored forks, whose quantized loaders and kernels it builds against. A
+# dependency's [patch] does not apply to us, so the same revision is patched
+# here; nothing else in the workspace uses candle.
+[patch.crates-io]
+candle-core = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0" }
+candle-nn = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0" }
+candle-kernels = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0" }
+candle-metal-kernels = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0" }
+candle-transformers = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0" }

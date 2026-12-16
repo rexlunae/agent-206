@@ -11,6 +11,10 @@ Inspected on 2026-10-15:
   theme system and dual-audience state attributes, through the toolkit's own pin.
 - [Joshua](https://github.com/rexlunae/joshua): `serve --model ... --addr ...` and
   the standard `/v1/models` / `/v1/chat/completions` APIs. No model catalog copied.
+  An embedded instance uses the `joshua` library crate (MIT, pinned git revision)
+  in-process — its `Engine` options, `ServerState`, `create_router` and
+  `axum::serve`; the workspace `[patch.crates-io]` points candle at the same
+  revision's vendored forks because a dependency's `[patch]` does not apply here.
 - [Dioxus TUI fork](https://github.com/JakkuSakura/dioxus-tui): Dioxus 0.7-compatible
   renderer. The registry's old alpha is incompatible with this component tree.
 - [ACP official Rust SDK](https://github.com/agentclientprotocol/rust-sdk): ACP v1

@@ -189,6 +189,12 @@ pub struct JoshuaInstanceConfig {
     /// Display name (also used as the auto-registered ProviderConfig label).
     pub name: String,
     pub host: JoshuaHost,
+    /// Run Joshua as a library in the gateway process (its router served from
+    /// our own Tokio runtime on the loopback port) instead of spawning the
+    /// `joshua` executable. Local host only: an embedded engine has no SSH
+    /// account, no installed binary and no vault-credentialed API token.
+    #[serde(default)]
+    pub embedded: bool,
     /// Local loopback port (`1025..=65535`). For SSH, this is the `-L` forwarded port.
     pub local_port: u16,
     /// Directory containing GGUF models on the target host (default `~/models`).

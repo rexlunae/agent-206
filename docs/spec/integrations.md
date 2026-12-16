@@ -177,6 +177,10 @@ the contract; the feature documents linked give the current detail.
 
 ## Local inference
 
-- **INT-110** Joshua MUST be managed as an owned child process or an SSH session
-  with explicit ownership; Agent 206 MUST NOT stop or update services it did not
-  start. Readiness MUST mean a successful catalog fetch, not a running process.
+- **INT-110** Joshua MUST be managed as an owned child process, an SSH session
+  or — for a local instance configured as embedded — the `joshua` library served
+  in the gateway process, with explicit ownership (a deliberate Stop persists);
+  Agent 206 MUST NOT stop or update services it did not start. An embedded
+  instance has no binary to install or detect, cannot carry a vault-credentialed
+  API token and does not support distributed workers. Readiness MUST mean a
+  successful catalog fetch, not a running process.

@@ -85,6 +85,45 @@ pub fn checked(output: std::process::Output) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
+/// Send one gateway protocol command over the profile's socket, as the desktop
+/// and web clients do. A `Reply::Error` is reported as an error.
+///
+/// Not every test binary that includes `support` drives the gateway socket
+/// directly; the ones that do use this helper.
+#[allow(dead_code)]
+pub async fn gateway_call(
+    root: &std::path::Path,
+    body: a206_core::Command,
+) -> Result<a206_core::Reply> {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::UnixStream::connect(root.join("gateway.sock"))
+        .await
+        .context("connect gateway socket")?;
+    let frame = a206_protocol::encode(&a206_protocol::Request {
+        id: uuid::Uuid::new_v4(),
+        body,
+    })?;
+    stream.write_all(&frame).await?;
+    stream.flush().await?;
+    let mut header = [0u8; a206_protocol::HEADER];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut header))
+        .await
+        .context("gateway header timed out")??;
+    let size = a206_protocol::payload_size(&header)?;
+    let mut payload = vec![0u8; size];
+    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut payload))
+        .await
+        .context("gateway payload timed out")??;
+    let response: a206_protocol::Response<a206_core::Reply> =
+        a206_protocol::decode_payload(&payload)?;
+    match response.body {
+        a206_core::Reply::Error(report) => {
+            anyhow::bail!("gateway rejected command: {}", report.message)
+        }
+        reply => Ok(reply),
+    }
+}
+
 /// Own the gateway explicitly so a failing assertion cannot leave an auto-started daemon.
 pub struct App {
     daemon: std::process::Child,

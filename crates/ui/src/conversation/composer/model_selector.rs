@@ -845,6 +845,7 @@ mod tests {
             id: Uuid::new_v4(),
             name: "Local Joshua".into(),
             host: a206_core::JoshuaHost::Local,
+            embedded: false,
             local_port: 8331,
             models_dir: "~/models".into(),
             options: a206_core::JoshuaServeOptions::default(),
