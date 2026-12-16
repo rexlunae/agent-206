@@ -106,6 +106,20 @@ pub enum JoshuaError {
     DeployFailed { status: i32 },
     #[error("could not run remote or local command")]
     CommandIo(#[source] std::io::Error),
+    #[error("an embedded Joshua runs on the local gateway host only")]
+    EmbeddedHost,
+    #[error(
+        "an embedded Joshua cannot use a vault-credentialed API token; run it as a process instead"
+    )]
+    EmbeddedCredential,
+    #[error("an embedded Joshua is built into Agent 206; there is no binary to install or update")]
+    EmbeddedInstall,
+    #[cfg(not(unix))]
+    #[error("an embedded Joshua is not supported on this platform")]
+    EmbeddedUnsupported,
+    #[cfg(unix)]
+    #[error("the embedded Joshua server failed")]
+    Embedded(#[from] a206_joshua::EmbeddedError),
 }
 
 impl crate::error::Classified for JoshuaError {
@@ -123,9 +137,16 @@ impl crate::error::Classified for JoshuaError {
             | Self::InvalidWorker { .. }
             | Self::InvalidModelsDir { .. }
             | Self::Endpoint(_)
-            | Self::ModelEscapes => ErrorKind::InvalidRequest,
+            | Self::ModelEscapes
+            | Self::EmbeddedHost
+            | Self::EmbeddedCredential
+            | Self::EmbeddedInstall => ErrorKind::InvalidRequest,
             Self::MissingModel(_) => return None,
             Self::Api(err) => return crate::error::classify(err),
+            #[cfg(unix)]
+            Self::Embedded(err) => err.kind(),
+            #[cfg(not(unix))]
+            Self::EmbeddedUnsupported => ErrorKind::Unavailable,
             Self::StartupTimeout | Self::ProbeTimeout => ErrorKind::Timeout,
             Self::NoHome
             | Self::ModelsDirectory(_)
@@ -151,11 +172,22 @@ pub struct BinaryDetection {
     pub binary_path: Option<String>,
 }
 
+/// What a gateway-owned instance runs as: a child process or an engine
+/// embedded in this gateway process.
+enum ManagedKind {
+    Child {
+        child: Child,
+        /// Kept open for SSH instances so closing stdin signals the remote supervisor
+        /// to terminate its exact owned `joshua` PID without touching other servers.
+        stdin: Option<tokio::process::ChildStdin>,
+    },
+    /// A Joshua engine hosted in this process; no OS process of its own.
+    #[cfg(unix)]
+    Embedded(a206_joshua::EmbeddedServer),
+}
+
 struct ManagedProcess {
-    child: Child,
-    /// Kept open for SSH instances so closing stdin signals the remote supervisor
-    /// to terminate its exact owned `joshua` PID without touching other servers.
-    stdin: Option<tokio::process::ChildStdin>,
+    kind: ManagedKind,
     label: String,
     #[allow(dead_code)]
     port: u16,
@@ -305,6 +337,29 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
         }
         // Validate SSH destination syntax using Agent 206's transport validator.
         let _ = crate::transport::ssh_command(endpoint)?;
+    }
+    if config.embedded {
+        // The engine runs in this gateway process: there is no SSH account to
+        // embed it on, and no vault-brokered token can be handed to an
+        // in-process server without reading the secret into our memory.
+        if !matches!(config.host, JoshuaHost::Local) {
+            return Err(JoshuaError::EmbeddedHost);
+        }
+        if config.credential.is_some() {
+            return Err(JoshuaError::EmbeddedCredential);
+        }
+        if let Some(worker) = config
+            .options
+            .workers
+            .iter()
+            .find(|worker| !worker.trim().is_empty())
+        {
+            return Err(JoshuaError::InvalidWorker {
+                worker: worker.trim().to_owned(),
+            });
+        }
+        #[cfg(not(unix))]
+        return Err(JoshuaError::EmbeddedUnsupported);
     }
     Ok(())
 }
@@ -592,19 +647,34 @@ impl Manager {
         self.processes.contains_key(&id)
     }
 
-    /// Poll `try_wait` on one managed instance; returns `Some(pid)` if still alive.
+    /// Poll a managed instance; returns its owning pid while it is alive.
+    ///
+    /// For a child process that is the child's pid (a child that has exited is
+    /// removed); for an embedded server it is this gateway's own pid while the
+    /// server task is still serving, `None` once it has ended.
     pub fn check_instance(&mut self, id: Id) -> Result<Option<u32>> {
         let Some(proc) = self.processes.get_mut(&id) else {
             return Ok(None);
         };
-        if let Some(_status) = proc.child.try_wait().map_err(JoshuaError::Wait)? {
+        let alive = match &mut proc.kind {
+            ManagedKind::Child { child, .. } => {
+                match child.try_wait().map_err(JoshuaError::Wait)? {
+                    Some(_status) => None,
+                    None => child.id(),
+                }
+            }
+            // An embedded server is gone when its task finished (an accept
+            // error, or an abort); like an exited child it is forgotten then.
+            #[cfg(unix)]
+            ManagedKind::Embedded(server) => server.is_alive().then_some(std::process::id()),
+        };
+        if alive.is_none() {
             self.processes.remove(&id);
             if self.legacy_id == Some(id) {
                 self.legacy_id = None;
             }
-            return Ok(None);
         }
-        Ok(proc.child.id())
+        Ok(alive)
     }
 
     /// Return the active launch generation for `id`, if a managed process is tracked.
@@ -641,6 +711,41 @@ impl Manager {
 
         let is_ssh = matches!(config.host, JoshuaHost::Ssh { .. });
         let clear_api_key = config.credential.is_none();
+        drop(probe);
+        if config.embedded {
+            // The engine runs in this process: its own axum router on our
+            // Tokio runtime, serving the instance's loopback port. It owns no
+            // OS process, so its "pid" is this gateway's own.
+            #[cfg(unix)]
+            {
+                let dir = resolve_local_models_dir(&config.models_dir)?;
+                let server = a206_joshua::EmbeddedServer::start(config, &dir)
+                    .await
+                    .map_err(|err| match err {
+                        // The port was taken between the probe and the bind.
+                        a206_joshua::EmbeddedError::Bind { port, source } => {
+                            JoshuaError::PortInUse { port, source }
+                        }
+                        other => JoshuaError::Embedded(other),
+                    })?;
+                self.next_generation = self.next_generation.wrapping_add(1);
+                let generation = self.next_generation;
+                self.processes.insert(
+                    config.id,
+                    ManagedProcess {
+                        kind: ManagedKind::Embedded(server),
+                        label: config.name.clone(),
+                        port: config.local_port,
+                        generation,
+                    },
+                );
+                return Ok((std::process::id(), generation));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(JoshuaError::EmbeddedUnsupported);
+            }
+        }
         let mut command = match &config.host {
             JoshuaHost::Local => {
                 let dir = resolve_local_models_dir(&config.models_dir)?;
@@ -676,7 +781,6 @@ impl Manager {
             .append(true)
             .open(log_path)
             .map_err(JoshuaError::Log)?;
-        drop(probe);
 
         let mut child = command
             .stdin(if is_ssh {
@@ -696,8 +800,7 @@ impl Manager {
         self.processes.insert(
             config.id,
             ManagedProcess {
-                child,
-                stdin,
+                kind: ManagedKind::Child { child, stdin },
                 label: config.name.clone(),
                 port: config.local_port,
                 generation,
@@ -715,28 +818,39 @@ impl Manager {
         self.stop_instance(id).await
     }
 
-    /// Stop a gateway-owned Joshua instance. Returns `Ok(true)` if a managed process was stopped.
+    /// Stop a gateway-owned Joshua instance. Returns `Ok(true)` if a managed instance was stopped.
     pub async fn stop_instance(&mut self, id: Id) -> Result<bool> {
-        let Some(mut proc) = self.processes.remove(&id) else {
+        let Some(proc) = self.processes.remove(&id) else {
             return Ok(false);
         };
         if self.legacy_id == Some(id) {
             self.legacy_id = None;
         }
-        // For SSH instances, closing stdin triggers EOF in the remote supervisor
-        // so it cleanly terminates its exact owned `joshua` PID before we tear down SSH.
-        if let Some(stdin) = proc.stdin.take() {
-            drop(stdin);
-            if tokio::time::timeout(std::time::Duration::from_secs(3), proc.child.wait())
-                .await
-                .is_ok()
-            {
-                return Ok(true);
+        match proc.kind {
+            ManagedKind::Child { mut child, stdin } => {
+                // For SSH instances, closing stdin triggers EOF in the remote supervisor
+                // so it cleanly terminates its exact owned `joshua` PID before we tear down SSH.
+                if let Some(stdin) = stdin {
+                    drop(stdin);
+                    if tokio::time::timeout(std::time::Duration::from_secs(3), child.wait())
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(true);
+                    }
+                }
+                child.kill().await.map_err(JoshuaError::Stop)?;
+                child.wait().await.map_err(JoshuaError::Wait)?;
+                Ok(true)
+            }
+            // An embedded server stops by cancelling its serve future and
+            // awaiting the task; the port is released when that returns.
+            #[cfg(unix)]
+            ManagedKind::Embedded(server) => {
+                server.stop().await;
+                Ok(true)
             }
         }
-        proc.child.kill().await.map_err(JoshuaError::Stop)?;
-        proc.child.wait().await.map_err(JoshuaError::Wait)?;
-        Ok(true)
     }
 
     /// Stop all gateway-owned Joshua processes (called during gateway shutdown).
@@ -759,7 +873,15 @@ impl Manager {
             self.legacy_id = None;
             return Ok("No managed Joshua process is running.".into());
         };
-        if let Some(status) = proc.child.try_wait().map_err(JoshuaError::Wait)? {
+        // Only single-model launches use the legacy paths; they are always
+        // child processes, never embedded instances.
+        let ManagedKind::Child { child, .. } = &mut proc.kind else {
+            return Ok(format!(
+                "{} is running (in this gateway process)",
+                proc.label
+            ));
+        };
+        if let Some(status) = child.try_wait().map_err(JoshuaError::Wait)? {
             self.processes.remove(&id);
             self.legacy_id = None;
             return Ok(format!("Managed process exited: {status}"));
@@ -767,7 +889,7 @@ impl Manager {
         Ok(format!(
             "{} is running (owned process {})",
             proc.label,
-            proc.child.id().unwrap_or_default()
+            child.id().unwrap_or_default()
         ))
     }
 
@@ -834,8 +956,7 @@ impl Manager {
         self.processes.insert(
             id,
             ManagedProcess {
-                child,
-                stdin: None,
+                kind: ManagedKind::Child { child, stdin: None },
                 label: label.clone(),
                 port,
                 generation,
@@ -1741,6 +1862,7 @@ mod tests {
             id: Id::new_v4(),
             name: format!("inst-{}", Uuid::new_v4().simple()),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: 8331,
             models_dir: "~/models".into(),
             options: JoshuaServeOptions {
@@ -2360,8 +2482,7 @@ mod tests {
         manager.processes.insert(
             id,
             ManagedProcess {
-                child,
-                stdin: None,
+                kind: ManagedKind::Child { child, stdin: None },
                 label: "replacement".into(),
                 port: 18331,
                 generation: 2,

@@ -1585,6 +1585,7 @@ impl Gateway {
                 || matches!(existing.run_state, JoshuaRunState::Starting);
             if active_owned
                 && (existing.config.host != config.host
+                    || existing.config.embedded != config.embedded
                     || existing.config.local_port != config.local_port
                     || existing.config.models_dir != config.models_dir
                     || existing.config.credential != config.credential)
@@ -1881,9 +1882,15 @@ impl Gateway {
                     return Err(err.into());
                 }
             };
-        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
-            .await
-            .unwrap_or_default();
+        // An embedded instance runs the joshua crate already in this build:
+        // there is no executable on a host to detect.
+        let detection = if config.embedded {
+            crate::joshua::BinaryDetection::default()
+        } else {
+            crate::joshua::detect_binary(&config.host, build.as_deref())
+                .await
+                .unwrap_or_default()
+        };
 
         // Distinguish exited process vs. readiness timeout vs. genuinely ready.
         if !run_state.is_running() {
@@ -2033,20 +2040,34 @@ impl Gateway {
         };
         let auth = self.joshua_auth(&config)?;
         let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
-        let detection = crate::joshua::detect_binary(&config.host, build.as_deref())
-            .await
-            .unwrap_or_default();
+        // An embedded instance runs the joshua crate already in this build:
+        // there is no executable, installation or host build to detect.
+        let detection = if config.embedded {
+            crate::joshua::BinaryDetection::default()
+        } else {
+            crate::joshua::detect_binary(&config.host, build.as_deref())
+                .await
+                .unwrap_or_default()
+        };
         let installed_commit = match detection.binary_path.as_deref() {
             Some(path) => crate::joshua::detect_installed_commit(&config.host, path).await,
             None => None,
         };
-        let latest_commit = crate::joshua::latest_commit().await;
+        let latest_commit = if config.embedded {
+            None
+        } else {
+            crate::joshua::latest_commit().await
+        };
         // Shown as a recommendation only; a failed probe leaves the last one.
-        let host_backends = match crate::joshua::detect_backends(&config.host).await {
-            Ok(found) => Some(found),
-            Err(err) => {
-                crate::error::handle("detect_joshua_backends", &err);
-                None
+        let host_backends = if config.embedded {
+            None
+        } else {
+            match crate::joshua::detect_backends(&config.host).await {
+                Ok(found) => Some(found),
+                Err(err) => {
+                    crate::error::handle("detect_joshua_backends", &err);
+                    None
+                }
             }
         };
 
@@ -2101,6 +2122,11 @@ impl Gateway {
             }
             instance.config.clone()
         };
+        // An embedded engine is compiled into Agent 206: updating it means
+        // updating Agent 206, never installing a `joshua` binary on a host.
+        if config.embedded {
+            return Err(crate::joshua::JoshuaError::EmbeddedInstall.into());
+        }
 
         // Probe the configured endpoint first, so the instance's state is
         // current. An install is offered even beside an externally started
@@ -5212,6 +5238,11 @@ fn project_root(store: &Store, id: Id) -> Result<PathBuf> {
 
 /// The build a Joshua instance launches; see [`crate::joshua::launch_build`].
 fn joshua_launch_build(instance: &JoshuaInstanceState) -> Option<Vec<a206_core::JoshuaBackend>> {
+    // An embedded instance runs the joshua crate already compiled into this
+    // gateway; there is no installed build to choose.
+    if instance.config.embedded {
+        return None;
+    }
     let preferred = instance.config.build_backends.clone().or_else(|| {
         instance
             .host_backends
@@ -6364,6 +6395,7 @@ mod tests {
             id: local_id,
             name: "Local Engine".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: 18331,
             models_dir: root.path().join("models").to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
@@ -6390,6 +6422,7 @@ mod tests {
                 endpoint: "ssh://user@gpu-box.example".into(),
                 remote_port: 8331,
             },
+            embedded: false,
             local_port: 18331,
             models_dir: "~/models".into(),
             options: JoshuaServeOptions::default(),
@@ -6417,6 +6450,7 @@ mod tests {
                 endpoint: "ssh://user@gpu-box.example".into(),
                 remote_port: 8331,
             },
+            embedded: false,
             local_port: 18332,
             models_dir: "~/models".into(),
             options: JoshuaServeOptions {
@@ -6463,6 +6497,7 @@ mod tests {
             id,
             name: "Persistent External".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: unused_port,
             models_dir: root.path().to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
@@ -6578,6 +6613,7 @@ mod tests {
             id,
             name: "Opt Out Engine".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: 18345,
             models_dir: root.path().to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
@@ -6663,6 +6699,7 @@ mod tests {
             id,
             name: "Port A".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: live_port,
             models_dir: root.path().to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
@@ -6767,6 +6804,7 @@ mod tests {
             id,
             name: "External Server".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: port,
             models_dir: root.path().to_string_lossy().into_owned(),
             options: JoshuaServeOptions::default(),
@@ -6851,6 +6889,7 @@ mod tests {
                     id,
                     name: "Live Engine".into(),
                     host: JoshuaHost::Local,
+                    embedded: false,
                     local_port: port,
                     models_dir: models_dir.to_string_lossy().into_owned(),
                     options: JoshuaServeOptions::default(),
@@ -7367,6 +7406,7 @@ mod tests {
             id,
             name: "Local Joshua".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: 18440,
             models_dir: "~/models".into(),
             options: Default::default(),
@@ -7414,5 +7454,170 @@ mod tests {
         assert_eq!(provider.label, "Local Joshua");
         assert_eq!(provider.base_url, "http://127.0.0.1:18440/v1");
         assert_eq!(provider.credential.as_deref(), Some("joshua-token"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_embedded_joshua_instance_runs_in_this_process_and_stops_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        let models_dir = root.path().join("models");
+        let port = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let cfg = JoshuaInstanceConfig {
+            id,
+            name: "Embedded Joshua".into(),
+            host: JoshuaHost::Local,
+            embedded: true,
+            local_port: port,
+            models_dir: models_dir.to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: true,
+            build_backends: None,
+        };
+        let Reply::JoshuaInstance(saved) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        else {
+            panic!("expected JoshuaInstance");
+        };
+        let provider_id = saved.provider_id.expect("auto-registered provider id");
+
+        // Start runs the engine and Joshua's router in this gateway process,
+        // answering on the instance's loopback port.
+        let Reply::JoshuaInstance(started) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StartJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected started JoshuaInstance");
+        };
+        assert!(
+            started.run_state.is_managed_running(),
+            "embedded instance should be managed running, got {:?}",
+            started.run_state
+        );
+        assert!(
+            matches!(
+                started.run_state,
+                JoshuaRunState::Running { pid: Some(pid), .. } if pid == std::process::id()
+            ),
+            "an embedded server belongs to the gateway's own process: {:?}",
+            started.run_state
+        );
+        assert_eq!(started.provider_id, Some(provider_id));
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let models: serde_json::Value = http
+            .get(format!("http://127.0.0.1:{port}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(models["object"], "list");
+
+        // The engine is compiled into this build: installing a binary is refused.
+        let install = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::InstallJoshua { id, update: true },
+            })
+            .await
+            .body;
+        assert!(
+            matches!(install, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+            "an embedded instance has no binary to install: {install:?}"
+        );
+
+        // Stop shuts the embedded server down and releases its port.
+        let Reply::JoshuaInstance(stopped) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StopJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected stopped JoshuaInstance");
+        };
+        assert!(
+            !stopped.run_state.is_running(),
+            "embedded instance should stop, got {:?}",
+            stopped.run_state
+        );
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "the port was not released: {rebound:?}");
+    }
+
+    #[tokio::test]
+    async fn embedded_joshua_refuses_a_remote_host_a_token_and_workers() {
+        let root = tempfile::tempdir().unwrap();
+        let g = Gateway::open(root.path()).unwrap();
+        let base = |port| JoshuaInstanceConfig {
+            id: Id::new_v4(),
+            name: "Embedded Joshua".into(),
+            host: JoshuaHost::Local,
+            embedded: true,
+            local_port: port,
+            models_dir: root.path().join("models").to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: false,
+            build_backends: None,
+        };
+        let save = async |cfg: JoshuaInstanceConfig| {
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+            .await
+            .body
+        };
+        let refused = |reply: Reply, what: &str| {
+            assert!(
+                matches!(reply, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+                "{what} must be refused as InvalidRequest, got {reply:?}"
+            );
+        };
+
+        let mut ssh = base(18551);
+        ssh.host = JoshuaHost::Ssh {
+            endpoint: "ssh://user@gpu-box.example".into(),
+            remote_port: 8331,
+        };
+        refused(save(ssh).await, "an embedded SSH instance");
+
+        let mut token = base(18552);
+        token.credential = Some("joshua-token".into());
+        refused(
+            save(token).await,
+            "an embedded instance with a vault credential",
+        );
+
+        let mut workers = base(18553);
+        workers.options.workers = vec!["10.0.0.2:9000".into()];
+        refused(
+            save(workers).await,
+            "an embedded instance with distributed workers",
+        );
+
+        assert_eq!(g.snapshot().unwrap().joshua_instances.len(), 0);
     }
 }

@@ -756,6 +756,11 @@ mod native {
             /// Remote SSH destination (e.g. ssh://user@host).
             #[arg(long)]
             remote: Option<String>,
+            /// Run Joshua as a library in the gateway process instead of
+            /// spawning the joshua executable (local host only; CPU unless the
+            /// agent206 binary was built with a Joshua GPU backend feature).
+            #[arg(long, conflicts_with = "remote")]
+            embedded: bool,
             /// Port on the remote host when --remote is set.
             #[arg(long, default_value_t = a206_core::DEFAULT_JOSHUA_PORT)]
             remote_port: u16,
@@ -1940,6 +1945,7 @@ mod native {
                             no_provider,
                             gpu_backends,
                             cpu_only,
+                            embedded,
                         } => {
                             let host = match remote {
                                 Some(endpoint) => a206_core::JoshuaHost::Ssh {
@@ -1953,6 +1959,7 @@ mod native {
                                     id: uuid::Uuid::new_v4(),
                                     name,
                                     host,
+                                    embedded,
                                     local_port: port,
                                     models_dir,
                                     options: a206_core::JoshuaServeOptions {
@@ -2484,6 +2491,34 @@ mod native {
                     command: JoshuaAction::Add { port: 8332, .. }
                 })
             ));
+            // An embedded instance is local-only: the flag parses on its own
+            // and conflicts with --remote.
+            let embedded =
+                Args::try_parse_from(["agent206", "joshua", "add", "In-process", "--embedded"])
+                    .unwrap();
+            assert!(matches!(
+                embedded.command,
+                Some(Action::Joshua {
+                    command: JoshuaAction::Add {
+                        embedded: true,
+                        remote: None,
+                        ..
+                    }
+                })
+            ));
+            assert!(
+                Args::try_parse_from([
+                    "agent206",
+                    "joshua",
+                    "add",
+                    "In-process",
+                    "--embedded",
+                    "--remote",
+                    "ssh://me@gpu.example",
+                ])
+                .is_err(),
+                "--embedded and --remote must conflict"
+            );
             let search = Args::try_parse_from([
                 "agent206", "joshua", "hub", "search", "gguf", "--limit", "5",
             ])

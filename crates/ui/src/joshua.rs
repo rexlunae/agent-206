@@ -36,6 +36,12 @@ enum FormProblem {
     RemotePort,
     ModelsDir,
     ContextLength,
+    /// Embedded execution needs the local host.
+    EmbeddedHost,
+    /// An embedded instance cannot use a vault-credentialed API token.
+    EmbeddedCredential,
+    /// An embedded instance does not support distributed workers.
+    EmbeddedWorkers,
 }
 
 /// Draft state for adding or editing a Joshua instance.
@@ -44,6 +50,9 @@ struct InstanceDraft {
     id: Option<Id>,
     name: String,
     is_ssh: bool,
+    /// Run Joshua as a library in the gateway process instead of as a
+    /// separate `joshua` executable (local host only).
+    embedded: bool,
     ssh_endpoint: String,
     remote_port: String,
     local_port: String,
@@ -67,6 +76,7 @@ impl InstanceDraft {
             id: None,
             name: "Local Joshua".to_owned(),
             is_ssh: false,
+            embedded: false,
             ssh_endpoint: String::new(),
             remote_port: DEFAULT_JOSHUA_PORT.to_string(),
             local_port: next_port.to_string(),
@@ -110,6 +120,7 @@ impl InstanceDraft {
             id: Some(config.id),
             name: config.name.clone(),
             is_ssh,
+            embedded: config.embedded,
             ssh_endpoint,
             remote_port,
             local_port: config.local_port.to_string(),
@@ -191,7 +202,7 @@ impl InstanceDraft {
             .then(|| self.expert_placement.trim().to_owned());
         let tool_call_parser = (!self.tool_call_parser.trim().is_empty())
             .then(|| self.tool_call_parser.trim().to_owned());
-        let workers = self
+        let workers: Vec<String> = self
             .workers
             .split(',')
             .map(str::trim)
@@ -200,10 +211,25 @@ impl InstanceDraft {
             .collect();
         let credential =
             (!self.credential.trim().is_empty()).then(|| self.credential.trim().to_owned());
+        if self.embedded {
+            // The engine runs inside the gateway: there is no SSH account to
+            // embed it on, no vault-brokered token to hand it, and no
+            // distributed workers.
+            if self.is_ssh {
+                return Err(FormProblem::EmbeddedHost);
+            }
+            if credential.is_some() {
+                return Err(FormProblem::EmbeddedCredential);
+            }
+            if !workers.is_empty() {
+                return Err(FormProblem::EmbeddedWorkers);
+            }
+        }
         Ok(JoshuaInstanceConfig {
             id: self.id.unwrap_or_else(Id::new_v4),
             name: name.to_owned(),
             host,
+            embedded: self.embedded,
             local_port,
             models_dir: models_dir.to_owned(),
             options: JoshuaServeOptions {
@@ -287,6 +313,11 @@ fn build_flags(backends: &[JoshuaBackend]) -> String {
 /// without the backends this instance now wants, or outside Agent 206 (so
 /// its GPU support is unknown) on a host where a GPU backend is wanted.
 fn rebuild_reason(instance: &JoshuaInstanceState) -> Option<String> {
+    // An embedded engine is compiled into Agent 206: there is no installed
+    // binary to rebuild.
+    if instance.config.embedded {
+        return None;
+    }
     instance.installed_version.as_ref()?;
     if instance.behind_latest()
         && let (Some(installed), Some(latest)) =
@@ -599,6 +630,9 @@ fn InstanceWorkspace(
                                 CardTitle { "{instance.config.name}" }
                                 Badge { tone, dot: true, "{status_label}" }
                                 Badge { tone: BadgeTone::Neutral, "{instance.config.host.summary()}" }
+                                if instance.config.embedded {
+                                    Badge { tone: BadgeTone::Accent, "Embedded" }
+                                }
                                 if let Some(ref ver) = instance.installed_version {
                                     Badge { tone: BadgeTone::Accent, "{ver}" }
                                 }
@@ -648,17 +682,20 @@ fn InstanceWorkspace(
                             onclick: move |_| run_cmd.call(Command::RefreshJoshuaInstance { id }),
                             "Refresh"
                         }
-                        // Always offered: a rebuild is the fix for a broken,
-                        // stale or wrongly built joshua, whatever its state.
-                        Button {
-                            variant: ButtonVariant::Ghost,
-                            busy: instance.deploy_running,
-                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
-                            onclick: move |_| {
-                                active_tab.set("deploy".to_owned());
-                                run_cmd.call(Command::InstallJoshua { id, update: true });
-                            },
-                            if instance.installed_version.is_some() { "Reinstall Joshua" } else { "Install Joshua" }
+                        // Always offered for a process instance: a rebuild is
+                        // the fix for a broken, stale or wrongly built joshua,
+                        // whatever its state. An embedded engine is this build.
+                        if !instance.config.embedded {
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                busy: instance.deploy_running,
+                                availability: Availability::enabled_when(!busy() && !instance.deploy_running),
+                                onclick: move |_| {
+                                    active_tab.set("deploy".to_owned());
+                                    run_cmd.call(Command::InstallJoshua { id, update: true });
+                                },
+                                if instance.installed_version.is_some() { "Reinstall Joshua" } else { "Install Joshua" }
+                            }
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
@@ -728,7 +765,7 @@ fn InstanceWorkspace(
                 Text { tag: HtmlTag::P, tone: TextTone::Muted, role: "status",
                     "An externally-started Joshua server is answering on this port. Agent 206 will not stop it. You can still install or reinstall Joshua; the server picks up the new build when it restarts."
                 }
-            } else if !running && !starting && instance.installed_version.is_none() && !instance.deploy_running {
+            } else if !running && !starting && !instance.config.embedded && instance.installed_version.is_none() && !instance.deploy_running {
                 Alert {
                     tone: AlertTone::Info,
                     title: rsx! { "Joshua binary not detected yet" },
@@ -1340,115 +1377,139 @@ fn DeployTab(
 
     rsx! {
         Stack {
-            Card {
-                CardHeader { CardTitle { "Engine binary" } }
-                CardBody {
-                    Stack { gap: StackGap::S2,
-                        Cluster {
-                            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Installed version:" }
-                            strong {
-                                "{instance.installed_version.as_deref().unwrap_or(\"Not detected\")}"
-                            }
-                        }
-                        if let Some(ref path) = instance.binary_path {
-                            Cluster {
-                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Binary path:" }
-                                code { "{path}" }
-                            }
-                        }
-                        if installed {
-                            Cluster {
-                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Built with:" }
-                                strong { "{installed_build}" }
-                            }
-                        }
-                        if installed {
-                            Cluster {
-                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Commit:" }
-                                strong { "{commit_line}" }
-                            }
-                        }
-                        Cluster {
-                            Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Recommended build:" }
-                            strong { "{recommended}" }
-                        }
-                        if let Some(missing) = missing_toolkit.clone() {
-                            Text { tone: TextTone::Muted,
-                                "GPU found but its build toolkit is missing: {missing}. Install the toolkit (for CUDA, nvcc from the CUDA toolkit), then click Detect binary and reinstall."
-                            }
-                        }
-                        if let Some(reason) = rebuild.clone() {
-                            Alert {
-                                tone: AlertTone::Warning,
-                                title: rsx! { "Reinstall recommended" },
-                                p { "{reason}" }
+            if instance.config.embedded {
+                Card {
+                    CardHeader { CardTitle { "Embedded engine" } }
+                    CardBody {
+                        Stack { gap: StackGap::S2,
+                            Text { "Joshua runs as a library inside the gateway process from this build of Agent 206: there is no joshua binary to install, detect or update." }
+                            Text { tone: TextTone::Muted, "Models from the configured directory and their context windows are managed on the Models tab. Embedded instances use the CPU unless this build of Agent 206 was compiled with a Joshua GPU backend." }
+                            if !instance.run_state.is_running() && !matches!(instance.run_state, JoshuaRunState::Starting) {
                                 Cluster {
                                     Button {
-                                        size: ButtonSize::Sm,
                                         variant: ButtonVariant::Primary,
-                                        busy: instance.deploy_running,
-                                        availability: Availability::enabled_when(
-                                            !busy() && !instance.deploy_running,
-                                        ),
-                                        onclick: move |_| run_cmd(Command::InstallJoshua { id, update: true }),
-                                        "Reinstall Joshua"
+                                        busy: busy(),
+                                        availability: Availability::enabled_when(!busy()),
+                                        onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                        "Start engine"
                                     }
                                 }
                             }
                         }
-                        Checkbox {
-                            label: rsx! { "Force reinstall (--force)" },
-                            checked: ReadSignal::from(force_checked),
-                            availability: Availability::enabled_when(
-                                !busy() && !instance.deploy_running,
-                            ),
-                            onchange: move |checked| force_install.set(checked),
-                        }
-                        if !instance.deploy_log.is_empty() {
-                            pre { class: "a206-joshua-log",
-                                "{instance.deploy_log.join(\"\\n\")}"
-                            }
-                        }
                     }
                 }
-                CardFooter {
-                    Cluster {
-                        if installed
-                            && !instance.run_state.is_running()
-                            && !matches!(instance.run_state, JoshuaRunState::Starting)
-                        {
-                            Button {
-                                variant: ButtonVariant::Primary,
-                                busy: busy(),
+            } else {
+                Card {
+                    CardHeader { CardTitle { "Engine binary" } }
+                    CardBody {
+                        Stack { gap: StackGap::S2,
+                            Cluster {
+                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Installed version:" }
+                                strong {
+                                    "{instance.installed_version.as_deref().unwrap_or(\"Not detected\")}"
+                                }
+                            }
+                            if let Some(ref path) = instance.binary_path {
+                                Cluster {
+                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Binary path:" }
+                                    code { "{path}" }
+                                }
+                            }
+                            if installed {
+                                Cluster {
+                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Built with:" }
+                                    strong { "{installed_build}" }
+                                }
+                            }
+                            if installed {
+                                Cluster {
+                                    Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Commit:" }
+                                    strong { "{commit_line}" }
+                                }
+                            }
+                            Cluster {
+                                Text { tag: HtmlTag::Span, tone: TextTone::Muted, "Recommended build:" }
+                                strong { "{recommended}" }
+                            }
+                            if let Some(missing) = missing_toolkit.clone() {
+                                Text { tone: TextTone::Muted,
+                                    "GPU found but its build toolkit is missing: {missing}. Install the toolkit (for CUDA, nvcc from the CUDA toolkit), then click Detect binary and reinstall."
+                                }
+                            }
+                            if let Some(reason) = rebuild.clone() {
+                                Alert {
+                                    tone: AlertTone::Warning,
+                                    title: rsx! { "Reinstall recommended" },
+                                    p { "{reason}" }
+                                    Cluster {
+                                        Button {
+                                            size: ButtonSize::Sm,
+                                            variant: ButtonVariant::Primary,
+                                            busy: instance.deploy_running,
+                                            availability: Availability::enabled_when(
+                                                !busy() && !instance.deploy_running,
+                                            ),
+                                            onclick: move |_| run_cmd(Command::InstallJoshua { id, update: true }),
+                                            "Reinstall Joshua"
+                                        }
+                                    }
+                                }
+                            }
+                            Checkbox {
+                                label: rsx! { "Force reinstall (--force)" },
+                                checked: ReadSignal::from(force_checked),
                                 availability: Availability::enabled_when(
                                     !busy() && !instance.deploy_running,
                                 ),
-                                onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
-                                "Start engine"
+                                onchange: move |checked| force_install.set(checked),
+                            }
+                            if !instance.deploy_log.is_empty() {
+                                pre { class: "a206-joshua-log",
+                                    "{instance.deploy_log.join(\"\\n\")}"
+                                }
                             }
                         }
-                        Button {
-                            variant: ButtonVariant::Secondary,
-                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
-                            onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
-                            "Detect binary"
-                        }
-                        Button {
-                            variant: if installed
+                    }
+                    CardFooter {
+                        Cluster {
+                            if installed
                                 && !instance.run_state.is_running()
                                 && !matches!(instance.run_state, JoshuaRunState::Starting)
                             {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Primary
-                            },
-                            busy: instance.deploy_running,
-                            availability: Availability::enabled_when(!busy() && !instance.deploy_running),
-                            onclick: move |_| run_cmd(Command::InstallJoshua { id, update: force_install() }),
-                            if installed { "Reinstall / Update Joshua" } else { "Install Joshua" }
+                                Button {
+                                    variant: ButtonVariant::Primary,
+                                    busy: busy(),
+                                    availability: Availability::enabled_when(
+                                        !busy() && !instance.deploy_running,
+                                    ),
+                                    onclick: move |_| run_cmd(Command::StartJoshuaInstance { id }),
+                                    "Start engine"
+                                }
+                            }
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                availability: Availability::enabled_when(!busy() && !instance.deploy_running),
+                                onclick: move |_| run_cmd(Command::RefreshJoshuaInstance { id }),
+                                "Detect binary"
+                            }
+                            Button {
+                                variant: if installed
+                                    && !instance.run_state.is_running()
+                                    && !matches!(instance.run_state, JoshuaRunState::Starting)
+                                {
+                                    ButtonVariant::Secondary
+                                } else {
+                                    ButtonVariant::Primary
+                                },
+                                busy: instance.deploy_running,
+                                availability: Availability::enabled_when(!busy() && !instance.deploy_running),
+                                onclick: move |_| run_cmd(Command::InstallJoshua { id, update: force_install() }),
+                                if installed { "Reinstall / Update Joshua" } else { "Install Joshua" }
+                            }
                         }
                     }
                 }
+
             }
 
             Card {
@@ -1469,6 +1530,10 @@ fn DeployTab(
                 CardBody {
                     DescriptionList {
                         DescriptionItem { term: rsx! { "Host" }, "{instance.config.host.summary()}" }
+                        DescriptionItem {
+                            term: rsx! { "Execution" },
+                            if instance.config.embedded { "Embedded in the gateway process" } else { "Separate joshua process" }
+                        }
                         DescriptionItem { term: rsx! { "Local API port" }, "{instance.config.local_port}" }
                         DescriptionItem { term: rsx! { "Models directory" }, "{instance.config.models_dir}" }
                         DescriptionItem {
@@ -1521,6 +1586,7 @@ fn InstanceFormDialog(
             "local".to_owned()
         }
     });
+    let mut embedded = use_signal(|| initial.embedded);
     let mut ssh_endpoint = use_signal(|| initial.ssh_endpoint);
     let mut remote_port = use_signal(|| initial.remote_port);
     let mut local_port = use_signal(|| initial.local_port);
@@ -1557,6 +1623,7 @@ fn InstanceFormDialog(
             id: existing_id,
             name: name_sig(),
             is_ssh: host_mode() == "ssh",
+            embedded: embedded(),
             ssh_endpoint: ssh_endpoint(),
             remote_port: remote_port(),
             local_port: local_port(),
@@ -1618,6 +1685,7 @@ fn InstanceFormDialog(
     let expert_placement_opt = use_memo(move || Some(expert_placement()));
     let auto_register_state = use_memo(move || CheckState::from(auto_register()));
     let start_after_save_state = use_memo(move || CheckState::from(start_after_save()));
+    let embedded_state = use_memo(move || CheckState::from(embedded()));
 
     rsx! {
         Dialog {
@@ -1662,7 +1730,32 @@ fn InstanceFormDialog(
                         label: name!("Joshua host type"),
                         value: ReadSignal::from(host_mode_opt),
                         options: host_options,
-                        onchange: move |v| { host_mode.set(v); problem.set(None); },
+                        onchange: move |v| {
+                            if v == "ssh" {
+                                embedded.set(false);
+                            }
+                            host_mode.set(v);
+                            problem.set(None);
+                        },
+                    }
+                }
+                if host_mode() != "ssh" {
+                    Field {
+                        label: rsx! { "Execution" },
+                        hint: rsx! { "Embedded runs Joshua's engine as a library inside the gateway process, on the same async runtime: no joshua executable, CPU unless agent206 was built with a Joshua GPU backend feature, and no vault-credentialed token. Off spawns joshua on this host." },
+                        error: match problem() {
+                            Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or run it as a process." }),
+                            Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or run it as a process." }),
+                            _ => None,
+                        },
+                        Checkbox {
+                            label: rsx! { "Run inside the gateway process (embedded)" },
+                            checked: ReadSignal::from(embedded_state),
+                            onchange: move |on: bool| {
+                                embedded.set(on);
+                                problem.set(None);
+                            },
+                        }
                     }
                 }
                 if host_mode() == "ssh" {
@@ -1870,6 +1963,33 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_draft_is_local_only_and_carries_no_token_or_workers() {
+        let mut draft = InstanceDraft::local_preset(8331);
+        assert!(!draft.validate().unwrap().embedded, "process by default");
+        draft.embedded = true;
+        let config = draft.validate().unwrap();
+        assert!(config.embedded);
+        assert!(InstanceDraft::from_config(&config).embedded);
+
+        // Remote hosts cannot embed the engine in this gateway process.
+        draft.is_ssh = true;
+        draft.ssh_endpoint = "ssh://me@gpu-box".into();
+        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedHost));
+        draft.is_ssh = false;
+
+        // A vault-credentialed token cannot be handed to an in-process server.
+        draft.credential = "joshua-token".into();
+        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedCredential));
+        draft.credential.clear();
+
+        // Distributed workers belong to a spawned server.
+        draft.workers = "10.0.0.2:9000".into();
+        assert_eq!(draft.validate(), Err(FormProblem::EmbeddedWorkers));
+        draft.workers.clear();
+        assert!(draft.validate().is_ok());
+    }
+
+    #[test]
     fn instance_draft_passes_expert_placement() {
         let mut draft = InstanceDraft::local_preset(8331);
         assert_eq!(
@@ -1957,6 +2077,7 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             name: "Local".into(),
             host: JoshuaHost::Local,
+            embedded: false,
             local_port: 18080,
             models_dir: "~/models".into(),
             auto_register_provider: true,
@@ -2028,6 +2149,7 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 name: "Local".into(),
                 host: JoshuaHost::Local,
+                embedded: false,
                 local_port: 18080,
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
@@ -2074,6 +2196,7 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 name: "Local".into(),
                 host: JoshuaHost::Local,
+                embedded: false,
                 local_port: 18080,
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
@@ -2113,6 +2236,7 @@ mod tests {
                 id: uuid::Uuid::new_v4(),
                 name: "Local".into(),
                 host: JoshuaHost::Local,
+                embedded: false,
                 local_port: 18080,
                 models_dir: "~/models".into(),
                 auto_register_provider: true,

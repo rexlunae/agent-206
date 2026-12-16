@@ -1,0 +1,38 @@
+[package]
+name = "a206-joshua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# An embedded Joshua engine: the joshua crate (MIT) runs in this process,
+# serving its OpenAI-compatible API from our own axum router and Tokio runtime.
+# Unix only (libc/mmap); the gateway refuses embedded instances elsewhere.
+[target.'cfg(unix)'.dependencies]
+a206-core.workspace = true
+axum = "0.8"
+tokio = { workspace = true }
+tokio-util = { version = "0.7", features = ["rt"] }
+thiserror.workspace = true
+tracing.workspace = true
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0", default-features = false }
+
+[features]
+# GPUs the embedded engine is built for. Off by default: CPU inference needs
+# only a Rust toolchain; CUDA/Metal/OpenCL/Vulkan/SYCL need the matching
+# toolkit or system library at link time. Each forwards to the joshua crate.
+cuda = ["joshua/cuda"]
+metal = ["joshua/metal"]
+opencl = ["joshua/opencl"]
+vulkan = ["joshua/vulkan"]
+sycl = ["joshua/sycl"]
+distributed = ["joshua/distributed"]
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -80,8 +80,16 @@ the call. On Windows the worker is still only interpreter-sandboxed and
 process-separated. Only the bundled capability-free
 extension can be launched in this build.
 
-Joshua is started as an owned child process or an SSH session with a loopback
-forward. We never search for or kill unrelated processes. Stopping a remote SSH
+Joshua is started as an owned child process, an SSH session with a loopback
+forward, or — for a local instance configured as embedded — as the `joshua`
+crate inside the gateway process: its engine loads models from the configured
+directory and its own `axum` router is served by the gateway's Tokio runtime on
+the instance's loopback port, with the same OpenAI-compatible API, provider
+registration, catalog discovery and MessagePack negotiation. An embedded
+instance has no executable to install or detect, refuses a vault-credentialed
+token (the gateway never reads the secret into its memory) and refuses
+distributed workers; it uses the CPU unless Agent 206 was built with a Joshua
+GPU backend feature. We never search for or kill unrelated processes. Stopping a remote SSH
 session does not establish a verified remote-process shutdown; remote supervision
 and signed installers need additional work. The process running is not equivalent
 to model readiness: readiness is established by a successful catalog API fetch.
