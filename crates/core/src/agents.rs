@@ -170,7 +170,11 @@ impl Agent {
     pub fn ceiling(&self) -> BTreeSet<Capability> {
         let ceiling = self.definition.function.ceiling();
         match &self.definition.capabilities {
-            Some(own) => ceiling.intersection(own).copied().collect(),
+            Some(own) => {
+                let mut own = own.clone();
+                Capability::implied(&mut own);
+                ceiling.intersection(&own).copied().collect()
+            }
             None => ceiling,
         }
     }
@@ -181,13 +185,15 @@ impl Agent {
     /// Starting helpers is on unless its own `capabilities` leave it out
     /// (RUN-058): it needs no grant in `everywhere`.
     pub fn holds(&self, project: &BTreeSet<Capability>) -> BTreeSet<Capability> {
+        let mut everywhere = self.definition.everywhere.clone();
+        Capability::implied(&mut everywhere);
         self.ceiling()
             .into_iter()
             .filter(|c| {
                 if c.toward_project() {
                     project.contains(c)
                 } else {
-                    *c == Capability::SpawnAgent || self.definition.everywhere.contains(c)
+                    *c == Capability::SpawnAgent || everywhere.contains(c)
                 }
             })
             .collect()
@@ -365,19 +371,21 @@ mod tests {
         // A project's grant of the network counts for nothing; reading the
         // project comes only from the project's grant.
         let project: BTreeSet<_> = [Capability::ReadWorkspace, Capability::Download].into();
-        // Starting helpers is on without a grant (RUN-058).
+        // Starting helpers is on without a grant (RUN-058), and the network
+        // carries reading the web (D-24).
         assert_eq!(
             networked.holds(&project),
             [
                 Capability::ReadWorkspace,
                 Capability::Network,
+                Capability::Web,
                 Capability::SpawnAgent
             ]
             .into()
         );
         assert_eq!(
             networked.holds(&BTreeSet::new()),
-            [Capability::Network, Capability::SpawnAgent].into()
+            [Capability::Network, Capability::Web, Capability::SpawnAgent].into()
         );
         assert!(networked.starts_helpers());
         // Its own capabilities and its function's ceiling bound both.
@@ -388,7 +396,7 @@ mod tests {
         // Its own capabilities leave out starting helpers: that turns it off.
         assert_eq!(
             narrowed.holds(&[Capability::ReadWorkspace, Capability::Execute].into()),
-            [Capability::Network].into()
+            [Capability::Network, Capability::Web].into()
         );
         assert!(!narrowed.starts_helpers());
         for capability in [

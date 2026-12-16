@@ -2,6 +2,7 @@
 //! scripted, and nothing leaves the process.
 use super::*;
 use crate::network::{Net, Pending};
+use a206_extensions::abi::{WebResult, WebResults, WebSearchRequest};
 use std::{collections::HashMap, net::SocketAddr};
 
 /// A scripted response: status, headers and body.
@@ -217,4 +218,149 @@ async fn fetch_returns_any_status_and_bounds_the_body() {
         panic!("fetch failed");
     };
     assert_eq!(unchanged.status, 304);
+}
+
+#[tokio::test]
+async fn web_fetch_needs_web_and_reaches_any_public_host() {
+    let (_dir, store) = store();
+    let (site, private) = (host(), host());
+    let mut net = FakeNet::default();
+    net.dns.insert(site.clone(), vec![public()]);
+    net.dns
+        .insert(private.clone(), vec!["10.0.0.1".parse().unwrap()]);
+    let page = format!("https://{site}/page");
+    net.routes
+        .insert(page.clone(), (200, vec![], b"hello".to_vec()));
+    let net = Arc::new(net);
+    // The bundled web extension declares no hosts: `web` reaches any.
+    let web = |granted: &[Capability]| {
+        let mut calls = calls_for(WEB_EXTENSION, &store, None, granted);
+        grant(&store, WEB_EXTENSION, granted);
+        calls.net = Arc::clone(&net) as Arc<dyn Net>;
+        calls
+    };
+    let web_fetch = |url: &str| HostRequest::WebFetch { url: url.into() };
+
+    let HostReply::Fetched(fetched) = web(&[Capability::Web]).handle(web_fetch(&page)).await else {
+        panic!("a public page is fetched under `web`");
+    };
+    assert_eq!(
+        (fetched.status, fetched.body.as_slice()),
+        (200, &b"hello"[..])
+    );
+    // The guard still refuses a private address.
+    assert_eq!(
+        code(
+            web(&[Capability::Web])
+                .handle(web_fetch(&format!("https://{private}/")))
+                .await
+        ),
+        Some(HostErrorCode::Denied)
+    );
+    // Without `web` nothing is requested, and `network` with no declared
+    // host does not stand in for it.
+    let before = net.seen.lock().unwrap().len();
+    for grant in [&[][..], &[Capability::Network]] {
+        assert_eq!(
+            code(web(grant).handle(web_fetch(&page)).await),
+            Some(HostErrorCode::Denied)
+        );
+    }
+    assert_eq!(net.seen.lock().unwrap().len(), before);
+}
+
+/// A searcher that records whom each search was for.
+#[derive(Default)]
+struct FakeSearcher {
+    seen: Mutex<Vec<(WebSearchRequest, Option<a206_broker::UseFor>)>>,
+}
+impl crate::search_tool::WebSearcher for FakeSearcher {
+    fn search(
+        &self,
+        request: WebSearchRequest,
+        on_behalf: Option<a206_broker::UseFor>,
+    ) -> futures_util::future::BoxFuture<'_, crate::search_tool::Result<WebResults>> {
+        let service = request.service.clone();
+        self.seen.lock().unwrap().push((request, on_behalf));
+        Box::pin(async move {
+            match service.as_deref() {
+                Some("missing") => Err(crate::search_tool::SearchToolError::NoServices),
+                _ => Ok(WebResults {
+                    service: "brave".into(),
+                    results: vec![WebResult {
+                        url: "https://example.com/".into(),
+                        ..Default::default()
+                    }],
+                }),
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn only_the_bundled_web_extension_searches_and_it_names_the_agent() {
+    let (_dir, store) = store();
+    let searcher = Arc::new(FakeSearcher::default());
+    let use_for = a206_broker::UseFor {
+        agent: "researcher".into(),
+        conversation: uuid::Uuid::new_v4(),
+        ticket: None,
+    };
+    let search = |service: Option<&str>| {
+        HostRequest::WebSearch(WebSearchRequest {
+            query: "rust".into(),
+            service: service.map(str::to_owned),
+            ..Default::default()
+        })
+    };
+    let web = || {
+        let mut calls = calls_for(WEB_EXTENSION, &store, None, &[Capability::Web]);
+        calls.searcher = Some(Arc::clone(&searcher) as Arc<dyn crate::search_tool::WebSearcher>);
+        calls.use_for = Some(use_for.clone());
+        calls
+    };
+
+    let HostReply::WebResults(found) = web().handle(search(None)).await else {
+        panic!("the bundled web extension searches");
+    };
+    assert_eq!(found.results[0].url, "https://example.com/");
+    assert_eq!(searcher.seen.lock().unwrap()[0].1.as_ref(), Some(&use_for));
+    // The searcher's failure reaches the guest with its kind.
+    assert_eq!(
+        code(web().handle(search(Some("missing"))).await),
+        Some(HostErrorCode::NotFound)
+    );
+
+    // Another extension granted `web`, or a package installed under the
+    // bundled id, never reaches the searcher.
+    let mut other = host_calls(&store, None, &[Capability::Web]);
+    grant(&store, &other.extension.clone(), &[Capability::Web]);
+    other.searcher = Some(Arc::clone(&searcher) as Arc<dyn crate::search_tool::WebSearcher>);
+    let mut installed = web();
+    installed.source = PluginSource::Installed {
+        digest: "0".repeat(64),
+    };
+    let seen = searcher.seen.lock().unwrap().len();
+    for mut calls in [other, installed] {
+        assert_eq!(
+            code(calls.handle(search(None)).await),
+            Some(HostErrorCode::Denied)
+        );
+    }
+    assert_eq!(searcher.seen.lock().unwrap().len(), seen);
+
+    // Without the grant, or without a searcher, nothing is searched.
+    let mut ungranted = calls_for(WEB_EXTENSION, &store, None, &[]);
+    ungranted.searcher = Some(Arc::clone(&searcher) as Arc<dyn crate::search_tool::WebSearcher>);
+    assert_eq!(
+        code(ungranted.handle(search(None)).await),
+        Some(HostErrorCode::Denied)
+    );
+    let mut unwired = web();
+    unwired.searcher = None;
+    assert_eq!(
+        code(unwired.handle(search(None)).await),
+        Some(HostErrorCode::Unsupported)
+    );
+    assert_eq!(searcher.seen.lock().unwrap().len(), seen);
 }

@@ -436,7 +436,65 @@ fn web_tool_reports_status_type_and_text() {
         )
     );
     // The fragment never reaches the host call.
-    assert_eq!(*seen.borrow(), vec![HostRequest::Fetch { url }]);
+    assert_eq!(*seen.borrow(), vec![HostRequest::WebFetch { url }]);
+}
+
+#[test]
+fn web_search_tool_asks_the_host_and_lists_what_it_found() {
+    let builtin = builtin("agent206.web").unwrap().unwrap();
+    let (query, title, snippet) = (unique("query"), unique("title"), unique("snippet"));
+    let results = abi::WebResults {
+        service: "brave".into(),
+        results: vec![
+            abi::WebResult {
+                title: Some(title.clone()),
+                url: "https://a.example/".into(),
+                snippet: Some(snippet.clone()),
+                published: Some("2026-12-01".into()),
+                ..Default::default()
+            },
+            abi::WebResult {
+                url: "https://b.example/".into(),
+                ..Default::default()
+            },
+        ],
+    };
+    let (bridge, seen) = mock(move |_| HostReply::WebResults(results.clone()));
+    let invocation = tool(
+        "web_search",
+        &[
+            ("query", Value::Str(query.clone())),
+            ("count", Value::Int(2)),
+            ("type", Value::Str("neural".into())),
+        ],
+    );
+    let (outcome, _) = engine::run(builtin.wasm, &invocation, Limits::default(), bridge);
+    let Ok(Outcome::Tool(output)) = outcome else {
+        panic!("expected tool output, got {outcome:?}");
+    };
+    let shown: serde_json::Value = serde_json::from_str(&output.text).unwrap();
+    // Only what the service returned, in its order.
+    assert_eq!(
+        shown,
+        serde_json::json!({
+            "service": "brave",
+            "query": query,
+            "results": [
+                {"title": title, "url": "https://a.example/", "snippet": snippet, "published": "2026-12-01"},
+                {"url": "https://b.example/"},
+            ],
+        })
+    );
+    // `type` reaches the host as the search mode; nothing else is guessed.
+    assert_eq!(
+        *seen.borrow(),
+        vec![HostRequest::WebSearch(abi::WebSearchRequest {
+            query,
+            count: Some(2),
+            mode: Some("neural".into()),
+            ..Default::default()
+        })]
+    );
 }
 
 /// A body the host cut inside a multibyte character is still shown as text.
@@ -1100,7 +1158,7 @@ fn page_reader_returns_readable_markdown_and_metadata() {
         )
     );
     assert!(!output.text.contains(&script));
-    assert_eq!(*seen.borrow(), vec![HostRequest::Fetch { url }]);
+    assert_eq!(*seen.borrow(), vec![HostRequest::WebFetch { url }]);
 
     // Plain text is returned as it is, and `max_bytes` cuts it.
     let (bridge, _) = mock(web_page(
@@ -1274,7 +1332,7 @@ fn page_trigger_fires_only_when_the_readable_text_changes() {
         let (outcome, _) = engine::run(builtin.wasm, &invocation, Limits::default(), bridge);
         assert_eq!(
             *seen.borrow(),
-            vec![HostRequest::Fetch { url: url.clone() }]
+            vec![HostRequest::WebFetch { url: url.clone() }]
         );
         match outcome {
             Ok(Outcome::Trigger(output)) => output,

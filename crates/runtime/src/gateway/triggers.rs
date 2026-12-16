@@ -1021,6 +1021,9 @@ impl Gateway {
             })),
             project_skills: None,
             folders: None,
+            // A trigger check runs for no conversation; nothing it may call
+            // spends a credential.
+            use_for: None,
         };
         let output = self
             .extensions

@@ -398,6 +398,7 @@ impl ToolHost for SkillToolHost {
                         current: Some(self.current(scope.thread)),
                         project_skills,
                         folders: None,
+                        use_for: scope.use_for(),
                     },
                 )
                 .await

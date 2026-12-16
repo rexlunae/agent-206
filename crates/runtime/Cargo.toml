@@ -114,5 +114,9 @@ harness = false
 [[test]]
 name = "worklog_tools"
 harness = false
+# And for the bundled web extension's search.
+[[test]]
+name = "web_search"
+harness = false
 [lints]
 workspace = true

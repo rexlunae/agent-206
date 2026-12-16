@@ -107,8 +107,16 @@ the contract; the feature documents linked give the current detail.
 
 ## Web
 
-- **INT-080** `web_search` MUST use a search service the user added (Brave or
-  Exa today), its key spent by the broker, under the Network capability.
+- **INT-080** `web_search` MUST use a search service the user added (Brave,
+  Exa or a keyless SearXNG instance today), any key spent by the broker for the agent the call is for
+  (AUTH-082), under the Web capability. Only the bundled web extension MAY
+  ask the gateway to search.
+- **INT-083** Searching the web and reading pages MUST be tools of the bundled
+  web extension (`agent206.web`), enabled and granted Web when the gateway
+  first starts, governed like every extension tool (AUTH-002, AUTH-030), so
+  the user can deny or disable them. Every mode's ceiling MUST include Web, and
+  every mode a conversation without an agent may choose MUST grant it by
+  default (D-24).
 - **INT-081** Fetching pages MUST check every resolved address and redirect,
   pin the connection, and refuse non-public destinations (AUTH-071).
 - **INT-082** Interactive browsing by agents, when built, MUST use an isolated

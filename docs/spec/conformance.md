@@ -26,11 +26,11 @@ structure:
 | Tickets | 22 | 15 | 8 | 0 |
 | Triggers | 25 | 5 | 2 | 1 |
 | Runs | 34 | 3 | 0 | 1 |
-| Authority | 33 | 9 | 1 | 0 |
+| Authority | 34 | 9 | 1 | 0 |
 | Folders outside projects | 12 | 0 | 0 | 0 |
 | Gateways, clients | 16 | 7 | 0 | 0 |
 | Events between gateways | 0 | 2 | 11 | 0 |
-| Integrations | 32 | 6 | 3 | 0 |
+| Integrations | 33 | 6 | 3 | 0 |
 | Environments | 14 | 14 | 4 | 0 |
 | The application as agents see it | 13 | 0 | 0 | 0 |
 | Decision graphs | 20 | 0 | 1 | 0 |
@@ -265,6 +265,7 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | AUTH-052 | Conforms | Each model response's tokens are added to the agent's count on the conversation's project for the day (`store/day_tokens.rs`), in the zone of the computer the gateway runs on, which stands for the user's. Once the count reaches `daily_tokens`, a message, compaction or ticket news to that agent there is refused (news waits), and a Ready ticket it would start goes to Waiting on the user with the reason. Summaries count like replies. A response that reports no token figures fails the run under way and leaves the day unmeasured, which counts as used up (as AUTH-051 fails an unmeasured run); a request that ended without a response is not counted. A count that cannot be saved fails the run rather than leave the day short |
 | AUTH-060 – AUTH-062 | Conforms | Remote events do not exist yet |
 | AUTH-070 – AUTH-072 | Conforms | Windows refuses |
+| AUTH-073 | Conforms | `Capability::Web`; only the `web_fetch` and `web_search` host calls require it, and command and MCP sandboxes read only Network; `Capability::implied` applied to stored grants on load, to agents' `everywhere` and own capabilities, to mode defaults, to backend grants as set, and to every ceiling the run engine and extension host check; `Capability::toggle_in` withdraws Network with Web |
 | FILE-001 | Conforms | `Settings::folder_grants` (`a206_core::folders`); `SaveSettings` keeps the stored grants; `GrantFolder`, `AnswerFolderRequest`, `RevokeFolder` change them |
 | FILE-002 | Conforms | `folders::Protected` (hidden home paths, state root, `/proc`, home and state not inside), test `grants_never_cover_credentials_or_gateway_data_nor_contain_home` |
 | FILE-003, FILE-004 | Conforms | `folders::accessible`, test `each_holder_reaches_only_its_own_conversations`; expired and orphaned grants are pruned on the next change |
@@ -340,7 +341,8 @@ The structural changes in [overview.md](overview.md#how-todays-features-fold-int
 | INT-060, INT-061 | Conforms | Beeper does not keep positions across restarts |
 | INT-070 | Partial | Each chat gets one conversation; no agent |
 | INT-071 | Conforms | |
-| INT-080, INT-081 | Conforms | |
+| INT-080, INT-081 | Conforms | Brave, Exa and SearXNG (keyless, asked directly; a bearer token through the broker when set); `web_search` is a tool of `agent206.web`, which asks through the `web_search` host call (`HostRequest::WebSearch`, refused to any other extension and to installed packages under its id); the gateway checks it against the chosen service and sends it through the broker naming the conversation's agent (`Scope::use_for`) |
+| INT-083 | Conforms | `agent206.web` declares `web` for `web_search`, `fetch_url`, `read_web_page` and `page_changed`; bundled extensions start enabled with their capabilities granted, and an earlier `network` grant carries to `web` (`store::bundled_plugins`); `Mode::ceiling` and `Mode::default_capabilities` include Web; the old native `web_search` setting moves to `ext__agent206_web__web_search` (`RENAMED_TOOLS`) |
 | INT-082 | Missing | |
 | INT-090 – INT-092 | Conforms | |
 | INT-100, INT-101, INT-103 | Conforms | |

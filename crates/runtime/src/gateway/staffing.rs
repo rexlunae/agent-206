@@ -1110,7 +1110,7 @@ mod tests {
 
     #[test]
     fn agent_conversations_narrow_at_once_and_widen_only_when_they_run() {
-        use a206_core::Capability::{Network, ReadWorkspace, SpawnAgent};
+        use a206_core::Capability::{Network, ReadWorkspace, SpawnAgent, Web};
         let dir = tempfile::tempdir().unwrap();
         let draft = |everywhere: &[a206_core::Capability]| a206_core::AgentDraft {
             id: "r".into(),
@@ -1173,14 +1173,15 @@ mod tests {
             crate::agents::save(dir.path(), draft(&[Network]), Some(&saved.digest)).unwrap();
         assert!(regrant(&mut state, &saved).is_empty());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
-        // Starting helpers comes with it: every agent may (RUN-058).
+        // Starting helpers comes with it: every agent may (RUN-058); and
+        // the network carries the web (D-24).
         let held = grant_for_run(&state, dir.path(), state.thread(id).unwrap()).unwrap();
-        assert_eq!(held.0, [ReadWorkspace, Network, SpawnAgent].into());
+        assert_eq!(held.0, [ReadWorkspace, Network, Web, SpawnAgent].into());
         assert_eq!(grant(&state, id), [ReadWorkspace].into());
         swap_grant(&mut state.threads[0], held);
         assert_eq!(
             grant(&state, id),
-            [ReadWorkspace, Network, SpawnAgent].into()
+            [ReadWorkspace, Network, Web, SpawnAgent].into()
         );
         // Withdrawn, it goes at once.
         let saved = crate::agents::save(dir.path(), draft(&[]), Some(&saved.digest)).unwrap();

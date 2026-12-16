@@ -1,9 +1,11 @@
-//! Web search services the native `web_search` tool sends queries to.
+//! Web search services the bundled web extension's `web_search` tool sends
+//! queries to.
 //!
 //! A service is configured like a model provider: a name the user chose, the
 //! service's API, its endpoint and the vault credential the broker attaches.
-//! The bundled defaults name only each service's official endpoint and how
-//! to get a key; nothing is enabled until the user adds a service.
+//! A SearXNG instance needs no key, so its credential may be empty. The
+//! bundled defaults name only each service's official endpoint and how to get
+//! a key; nothing is enabled until the user adds a service.
 use crate::Id;
 use serde::{Deserialize, Serialize};
 
@@ -20,20 +22,31 @@ pub enum SearchApi {
     Brave,
     /// Exa's search API: semantic search that returns page text.
     Exa,
+    /// A SearXNG metasearch instance's JSON search API: no key.
+    #[serde(rename = "searxng")]
+    SearXng,
 }
 impl SearchApi {
-    pub const ALL: [Self; 2] = [Self::Brave, Self::Exa];
+    pub const ALL: [Self; 3] = [Self::Brave, Self::Exa, Self::SearXng];
     pub fn label(self) -> &'static str {
         match self {
             Self::Brave => "Brave Search",
             Self::Exa => "Exa",
+            Self::SearXng => "SearXNG",
         }
+    }
+    /// Whether a search needs a key from the vault. A SearXNG instance
+    /// takes one only when it sits behind a bearer token.
+    pub fn needs_key(self) -> bool {
+        !matches!(self, Self::SearXng)
     }
     /// The service's official API endpoint.
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Brave => "https://api.search.brave.com/res/v1",
             Self::Exa => "https://api.exa.ai",
+            // No official instance: SearXNG's own default local address.
+            Self::SearXng => "http://127.0.0.1:8888",
         }
     }
     /// How to get and store a key for the service.
@@ -44,6 +57,9 @@ impl SearchApi {
             }
             Self::Exa => {
                 "Create an API key in the Exa dashboard, store it in the vault and bind it to https://api.exa.ai."
+            }
+            Self::SearXng => {
+                "Run a SearXNG instance, or use one you trust, and add json to search.formats in its settings.yml. No key is needed: leave the credential empty unless the instance wants a bearer token, which goes in the vault bound to its address."
             }
         }
     }
@@ -58,7 +74,8 @@ pub struct SearchConfig {
     pub api: SearchApi,
     /// HTTPS (or loopback HTTP) endpoint; see [`SearchApi::default_base_url`].
     pub base_url: String,
-    /// The vault credential holding the key, bound to the endpoint's origin.
+    /// The vault credential holding the key, bound to the endpoint's origin;
+    /// empty for a service that takes none ([`SearchApi::needs_key`]).
     pub credential: String,
 }
 impl SearchConfig {
@@ -98,7 +115,7 @@ pub enum SearchConfigError {
 }
 
 /// Check services before they are saved: names unique and short, a
-/// credential for each, endpoints the gateway would call.
+/// credential for each that needs a key, endpoints the gateway would call.
 pub fn validate(services: &[SearchConfig]) -> Result<(), SearchConfigError> {
     if services.len() > MAX_SERVICES {
         return Err(SearchConfigError::TooMany);
@@ -116,7 +133,7 @@ pub fn validate(services: &[SearchConfig]) -> Result<(), SearchConfigError> {
         if !ids.insert(service.id) {
             return Err(SearchConfigError::DuplicateId);
         }
-        if service.credential.trim().is_empty() {
+        if service.api.needs_key() && service.credential.trim().is_empty() {
             return Err(SearchConfigError::Credential(label.to_owned()));
         }
         if has_dot_segment(&service.base_url) {
@@ -197,6 +214,17 @@ mod tests {
             validate(&[keyless]),
             Err(SearchConfigError::Credential(_))
         ));
+        // A SearXNG instance takes no key, at its local default or over HTTPS.
+        let searxng = SearchConfig {
+            credential: String::new(),
+            ..service(SearchApi::SearXng)
+        };
+        validate(std::slice::from_ref(&searxng)).unwrap();
+        validate(&[SearchConfig {
+            base_url: format!("https://{}.example/searx", Id::new_v4().simple()),
+            ..searxng
+        }])
+        .unwrap();
         let plain = SearchConfig {
             base_url: format!("http://{}.example", Id::new_v4().simple()),
             ..brave.clone()

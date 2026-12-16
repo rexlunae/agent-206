@@ -8,7 +8,7 @@ pub mod worker;
 
 pub use a206_extension_abi as abi;
 pub use engine::{AbiViolation, BridgeError, EngineError, HostBridge, Limits};
-pub use manifest::{ArgError, Manifest, ManifestError, allows_host, check_args};
+pub use manifest::{ANY_HOST, ArgError, Manifest, ManifestError, allows_host, check_args};
 
 use a206_core::{Capability, ErrorKind};
 use std::error::Error;
@@ -41,6 +41,7 @@ pub fn required_capabilities(request: &abi::HostRequest) -> &'static [Capability
         // A switch rewrites project files as well as git state.
         R::GitSwitchBranch { .. } => &[GitWrite, WriteWorkspace],
         R::Fetch { .. } => &[Network],
+        R::WebFetch { .. } | R::WebSearch(_) => &[Web],
         R::StateGet { .. }
         | R::StatePut { .. }
         | R::Log { .. }

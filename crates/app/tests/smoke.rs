@@ -264,23 +264,17 @@ async fn extension_smoke(app: &App) -> Result<()> {
         "--args",
         "url = \"https://127.0.0.1/\"",
     ];
-    // Bundled, it starts with the network grant; the user takes it away.
+    // Bundled, it starts with the web grant; the user takes it away.
     app.cli(&["extension", "grant", "agent206.web"]).await?;
     let ungranted = capture(app.command(&fetch)).await?;
     ensure!(
         !ungranted.status.success()
-            && String::from_utf8_lossy(&ungranted.stderr).contains("Use the network"),
-        "fetch without the network grant: {}",
+            && String::from_utf8_lossy(&ungranted.stderr).contains("Search and read the web"),
+        "fetch without the web grant: {}",
         String::from_utf8_lossy(&ungranted.stderr)
     );
-    app.cli(&[
-        "extension",
-        "grant",
-        "agent206.web",
-        "--capability",
-        "network",
-    ])
-    .await?;
+    app.cli(&["extension", "grant", "agent206.web", "--capability", "web"])
+        .await?;
     let private = capture(app.command(&fetch)).await?;
     ensure!(
         !private.status.success()

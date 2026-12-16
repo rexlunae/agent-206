@@ -1018,20 +1018,32 @@ yet: line comments on renamed files on GitLab, comments over a range of lines, r
 
 ## Web search (`web_search`)
 
-`runtime/src/search_tool.rs` offers `web_search`, after RustyClaw's tool of
-the same name, while the user has a search service in
-`Settings::search_services` (`a206_core::web_search`): Brave Search or Exa, a
-name, an endpoint (the service's official one unless the user changes it; an
+The bundled `agent206.web` extension (`plugins/web`) offers `web_search`,
+after RustyClaw's tool of the same name, as `ext__agent206_web__web_search`
+(a setting saved for the old native `web_search` moves to it). The guest
+sends a `web_search` host call; `runtime/src/search_tool.rs` answers it from
+the user's search services in
+`Settings::search_services` (`a206_core::web_search`): Brave Search, Exa or a
+SearXNG instance, a name, an endpoint (the service's official one unless the user changes it; an
 endpoint path with `.` or `..` segments is refused, since parsing would
 resolve it to a different path) and the vault credential holding its key. A
+SearXNG instance needs no key: with no credential the gateway asks it
+directly (`GET …/search?q=…&format=json`, no redirects, response read up to
+4 MiB), and a 403 says to add `json` to `search.formats` in its
+`settings.yml`; with a credential the broker sends it as a bearer token. Its
+default endpoint is SearXNG's own local address, `http://127.0.0.1:8888`, and
+like every service it must be HTTPS or loopback HTTP. A
 response without its results list is a protocol error, not an empty answer.
-If the gateway cannot read its search settings, tool diagnostics show an
-unavailable `web_search` source with the structured failure and its correlation
-ID. Other hosts can still list their tools.
+Only the bundled extension, never a package installed under its id or another
+extension, may make the call, and it names the conversation's agent to the
+broker as every brokered use does (AUTH-082). The tool is offered even with no
+search service; a call then fails as not found and says to add one on the
+Connections page. A wrong `service` is answered with the names there are.
 The tool declares
-`Capability::Network`, so a conversation needs the network grant (Research
-mode, or `backend select … native --network`) and, like every tool, must
-permit it; calls are not approved one by one. Arguments are `query` (at most
+`Capability::Web` (D-24), which every mode grants by default and which gives
+commands and servers no network; `Capability::Network` implies it. As a tool
+that only reads it runs without asking unless the user sets it otherwise.
+Arguments are `query` (at most
 400 characters), `count` (1 to 10, default 5), `service` (by name; the first
 service otherwise), and per service `freshness` and `country` (Brave) or
 `type` and `category` (Exa). An option the chosen service does not support is
@@ -1045,7 +1057,8 @@ URL, a snippet (Brave, tags removed) or up to 4,000 characters of page text
 (HTTP 401 or 403) fails the call as permission denied, 429 as rate limited.
 Results pass through the same credential redaction and injection scan as every
 tool result. The gateway never holds the key, so it cannot reach the
-listing, the result or the conversation. RustyClaw read the keys from `BRAVE_API_KEY` and
+listing, the result or the conversation. The search must finish within the
+extension invocation's 10 seconds, less a second the guest keeps to format it. RustyClaw read the keys from `BRAVE_API_KEY` and
 `EXA_API_KEY`; they are not imported, since environment variables are not
 part of its stored configuration.
 

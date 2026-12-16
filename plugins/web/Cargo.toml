@@ -4,13 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Bundled Agent 206 extension: fetch public HTTPS pages through the gateway."
+description = "Bundled Agent 206 extension: search the web and fetch public HTTPS pages through the gateway."
 publish = false
 [lib]
 crate-type = ["cdylib"]
 [dependencies]
 a206-extension-sdk = { path = "../../crates/extension-sdk" }
 url = { workspace = true }
+serde_json = { workspace = true }
 # See crates/extension-sdk/Cargo.toml: only the SDK's export macro needs unsafe attributes.
 [lints.rust]
 unsafe_code = "deny"

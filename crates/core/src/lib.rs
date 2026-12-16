@@ -70,7 +70,15 @@ pub enum Capability {
     ReadWorkspace,
     WriteWorkspace,
     Execute,
+    /// Everything [`Self::Web`] allows, and network access for the
+    /// commands and servers the conversation runs. Holding it implies
+    /// holding [`Self::Web`].
     Network,
+    /// Search the web and read public pages through the gateway's guarded
+    /// fetcher (D-24): only public HTTPS destinations, every address and
+    /// redirect checked. Unlike [`Self::Network`], it gives commands and
+    /// servers no network.
+    Web,
     GitRead,
     GitWrite,
     ReviewPullRequests,
@@ -103,7 +111,9 @@ impl Capability {
             | Self::ManageCredentials
             | Self::SpawnAgent
             | Self::ChangeSettings => true,
-            Self::ReadWorkspace | Self::Network | Self::GitRead | Self::ReadHarness => false,
+            Self::ReadWorkspace | Self::Network | Self::Web | Self::GitRead | Self::ReadHarness => {
+                false
+            }
         }
     }
     /// It acts on one project: its files, commands, repository or pull
@@ -119,6 +129,7 @@ impl Capability {
             | Self::GitWrite
             | Self::ReviewPullRequests => true,
             Self::Network
+            | Self::Web
             | Self::Download
             | Self::Browser
             | Self::UseSecret
@@ -141,6 +152,9 @@ impl Capability {
                 Self::GitWrite => {
                     capabilities.insert(Self::GitRead);
                 }
+                Self::Network => {
+                    capabilities.insert(Self::Web);
+                }
                 _ => {}
             }
         } else {
@@ -153,8 +167,19 @@ impl Capability {
                 Self::GitRead => {
                     capabilities.remove(&Self::GitWrite);
                 }
+                Self::Web => {
+                    capabilities.remove(&Self::Network);
+                }
                 _ => {}
             }
+        }
+    }
+    /// Add what the capabilities held imply: [`Self::Network`] implies
+    /// [`Self::Web`]. Grants saved before Web existed gain it this way, so
+    /// nothing that could read the web before stops being able to.
+    pub fn implied(capabilities: &mut BTreeSet<Self>) {
+        if capabilities.contains(&Self::Network) {
+            capabilities.insert(Self::Web);
         }
     }
     pub fn label(self) -> &'static str {
@@ -163,6 +188,7 @@ impl Capability {
             Self::WriteWorkspace => "Edit project files",
             Self::Execute => "Run project commands",
             Self::Network => "Use the network",
+            Self::Web => "Search and read the web",
             Self::GitRead => "Read git history",
             Self::GitWrite => {
                 "Commit, branch, push and fetch in git, and open and merge pull requests"
@@ -226,8 +252,8 @@ impl Mode {
         // Every function may start helpers (RUN-058): a helper never holds
         // more than its parent, so the capability widens no authority.
         let grants: &[Capability] = match self {
-            Self::Chat => &[ReadHarness, SpawnAgent, ChangeSettings],
-            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead, SpawnAgent],
+            Self::Chat => &[ReadHarness, Web, SpawnAgent, ChangeSettings],
+            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead, Web, SpawnAgent],
             Self::Code => &[
                 ReadHarness,
                 ReadWorkspace,
@@ -235,6 +261,7 @@ impl Mode {
                 Execute,
                 GitRead,
                 GitWrite,
+                Web,
                 SpawnAgent,
             ],
             Self::Review => &[
@@ -242,12 +269,14 @@ impl Mode {
                 ReadWorkspace,
                 GitRead,
                 ReviewPullRequests,
+                Web,
                 SpawnAgent,
             ],
             Self::Research => &[
                 ReadHarness,
                 ReadWorkspace,
                 Network,
+                Web,
                 Download,
                 Browser,
                 SpawnAgent,
@@ -257,6 +286,7 @@ impl Mode {
                 ReadWorkspace,
                 WriteWorkspace,
                 Network,
+                Web,
                 Download,
                 Browser,
                 UseSecret,
@@ -267,6 +297,7 @@ impl Mode {
                 ReadHarness,
                 ReadWorkspace,
                 GitRead,
+                Web,
                 SpawnAgent,
                 ManageCredentials,
                 ChangeSettings,
@@ -282,8 +313,8 @@ impl Mode {
     pub fn default_capabilities(self) -> BTreeSet<Capability> {
         use Capability::*;
         let grants: &[Capability] = match self {
-            Self::Chat => &[ReadHarness],
-            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead],
+            Self::Chat => &[ReadHarness, Web],
+            Self::Plan => &[ReadHarness, ReadWorkspace, GitRead, Web],
             Self::Code => &[
                 ReadHarness,
                 ReadWorkspace,
@@ -291,9 +322,10 @@ impl Mode {
                 Execute,
                 GitRead,
                 GitWrite,
+                Web,
             ],
-            Self::Review => &[ReadHarness, ReadWorkspace, GitRead],
-            Self::Research => &[ReadHarness, ReadWorkspace, Network],
+            Self::Review => &[ReadHarness, ReadWorkspace, GitRead, Web],
+            Self::Research => &[ReadHarness, ReadWorkspace, Network, Web],
             // An agent's conversation takes its grant from its staffing.
             Self::Operate | Self::Manage => &[ReadHarness],
         };
@@ -422,6 +454,7 @@ impl CodingBackend {
                 GitRead,
                 GitWrite,
                 Network,
+                Web,
             ],
             // An ACP agent reaches only its vendor's hosts, through a
             // tunnel proxy, whatever it is granted.
@@ -528,7 +561,11 @@ impl ModePrompt {
     pub fn effective_capabilities(&self) -> BTreeSet<Capability> {
         let ceiling = self.mode.ceiling();
         match &self.default_capabilities {
-            Some(custom) => custom.intersection(&ceiling).copied().collect(),
+            Some(custom) => {
+                let mut custom = custom.clone();
+                Capability::implied(&mut custom);
+                custom.intersection(&ceiling).copied().collect()
+            }
             None => self
                 .mode
                 .default_capabilities()
@@ -3487,6 +3524,55 @@ mod tests {
         assert_eq!(recovered.message, report.detail());
         assert_eq!(rmp_serde::from_slice::<Download>(&bytes).unwrap(), download);
         assert_eq!(download.failure_report(), Some(report));
+    }
+    #[test]
+    fn every_mode_reads_the_web_by_default_and_the_network_carries_it() {
+        // D-24: Web in every ceiling, and by default wherever a plain
+        // conversation starts; only where Network already was does it bring
+        // network to commands.
+        for mode in [
+            Mode::Chat,
+            Mode::Plan,
+            Mode::Code,
+            Mode::Review,
+            Mode::Research,
+            Mode::Operate,
+            Mode::Manage,
+        ] {
+            assert!(mode.ceiling().contains(&Capability::Web), "{mode:?}");
+            assert_eq!(
+                mode.default_capabilities().contains(&Capability::Web),
+                !mode.agent_only(),
+                "{mode:?}"
+            );
+        }
+        assert!(!Mode::Code.ceiling().contains(&Capability::Network));
+        assert!(!Capability::Web.changes_things());
+        assert!(!Capability::Web.toward_project());
+
+        let mut held: BTreeSet<Capability> = [Capability::Network].into();
+        Capability::implied(&mut held);
+        assert_eq!(held, [Capability::Network, Capability::Web].into());
+        let mut held = BTreeSet::new();
+        Capability::Network.toggle_in(&mut held, true);
+        assert_eq!(held, [Capability::Network, Capability::Web].into());
+        // Withdrawing the web withdraws the network that implies it.
+        Capability::Web.toggle_in(&mut held, false);
+        assert!(held.is_empty());
+
+        // A custom default that grants the network grants the web with it.
+        let mut settings = Settings::default();
+        if let Some(research) = settings
+            .prompts
+            .iter_mut()
+            .find(|p| p.mode == Mode::Research)
+        {
+            research.default_capabilities = Some([Capability::Network].into());
+        }
+        assert_eq!(
+            settings.default_capabilities_for(Mode::Research),
+            [Capability::Network, Capability::Web].into()
+        );
     }
     #[test]
     fn mode_default_capabilities_stay_within_ceiling_and_exclude_secrets() {

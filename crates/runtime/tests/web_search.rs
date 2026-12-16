@@ -1,7 +1,12 @@
-//! A model searches the web with `web_search`: the vault broker attaches
-//! each service's key, the model reads only the results, and the tool needs
-//! the conversation's network grant. Every identifier, query, key and result
-//! is generated at runtime.
+//! A model searches the web with the bundled web extension's `web_search`:
+//! the vault broker attaches each service's key, the model reads only the
+//! results, and the tool needs the conversation's Web grant (D-24). Every
+//! identifier, query, key and result is generated at runtime.
+//!
+//! The tool runs in the real extension worker, which the gateway starts as
+//! `current_exe() ... extension-worker`: this binary has its own `main`
+//! (`harness = false`) that serves that, and the sandbox helper, as the
+//! `agent206` binary does (see `extension_tools.rs`).
 mod support;
 
 use a206_core::{web_search::*, *};
@@ -11,6 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -18,6 +24,53 @@ use std::time::Duration;
 use support::*;
 
 type Gateway = a206_runtime::gateway::Gateway;
+
+type Test = fn() -> BoxFuture<'static, ()>;
+const TESTS: &[(&str, Test)] = &[
+    (
+        "a_model_searches_through_the_broker_and_never_sees_the_keys",
+        || Box::pin(a_model_searches_through_the_broker_and_never_sees_the_keys()),
+    ),
+    (
+        "services_with_bad_endpoints_or_shared_names_are_refused",
+        || Box::pin(services_with_bad_endpoints_or_shared_names_are_refused()),
+    ),
+];
+
+fn main() -> std::process::ExitCode {
+    if let Some(result) = a206_sandbox::dispatch() {
+        return result.expect("sandbox helper could not report to the gateway");
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "extension-worker") {
+        a206_extensions::worker::serve(std::io::stdin(), std::io::stdout()).unwrap();
+        return std::process::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--list") {
+        for (name, _) in TESTS {
+            println!("{name}: test");
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
+    let filter = args.iter().skip(1).find(|a| !a.starts_with('-'));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut ran = 0;
+    for (name, test) in TESTS {
+        if filter.is_some_and(|f| !name.contains(f.as_str())) {
+            continue;
+        }
+        println!("test {name} ...");
+        // A failing test panics, which fails this binary.
+        runtime.block_on(test());
+        println!("test {name} ... ok");
+        ran += 1;
+    }
+    println!("test result: ok. {ran} passed");
+    std::process::ExitCode::SUCCESS
+}
 
 /// Stand-ins for Brave Search and Exa that answer only their own key, with
 /// one result naming the query, and record what each was asked.
@@ -63,6 +116,21 @@ async fn serve(services: Services) -> String {
                     let q = body["query"].as_str().unwrap().to_owned();
                     services.asked.lock().unwrap().push(q.clone());
                     Ok(Json(json!({"results": [{"title": q, "url": result_url(&q), "text": q}]})))
+                },
+            )
+            // A SearXNG instance: no key, JSON only when asked for.
+            .get(
+                |State(services): State<Services>,
+                 headers: HeaderMap,
+                 Query(query): Query<HashMap<String, String>>| async move {
+                    if headers.contains_key("authorization")
+                        || query.get("format").map(String::as_str) != Some("json")
+                    {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                    let q = query["q"].clone();
+                    services.asked.lock().unwrap().push(q.clone());
+                    Ok(Json(json!({"results": [{"title": q, "url": result_url(&q), "content": q}]})))
                 },
             ),
         )
@@ -127,7 +195,6 @@ async fn ok(gateway: &Gateway, command: Command) {
     assert!(matches!(reply, Reply::Ok | Reply::Thread(_)), "{reply:?}");
 }
 
-#[tokio::test]
 async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     let api = ProviderApi::OpenAi;
     let services = Services {
@@ -141,7 +208,7 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
         broker(&origin, &[&services.brave_key, &services.exa_key, &wrong]).await;
     let gateway = Gateway::open(state.path()).unwrap();
     let (model, mut requests) = connect(&gateway, api).await;
-    let tool = a206_runtime::search_tool::SEARCH;
+    let tool = &a206_runtime::extension_tools::tool_name("agent206.web", "web_search");
 
     let Reply::Thread(thread) = request(
         &gateway,
@@ -176,14 +243,29 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     .await;
     ok(&gateway, Command::PairBroker { pairing }).await;
 
-    // With no search service there is nothing to offer.
+    // With no search service the tool is offered, and a call says where the
+    // user adds one.
     let task = send(&gateway, thread);
     let first = next_request(&mut requests).await;
-    assert!(!offered(api, &first.body).contains(&tool.to_owned()));
-    first.respond(text_response(api, &nonce())).await;
-    finished(task).await;
+    assert!(offered(api, &first.body).contains(&tool.to_owned()));
+    let unconfigured = Call::new(tool, json!({"query": nonce()}));
+    first
+        .respond(calls_response(
+            api,
+            std::slice::from_ref(&unconfigured),
+            &nonce(),
+        ))
+        .await;
+    let second = next_request(&mut requests).await;
+    let said = result_for(api, &second.body, &unconfigured.id).unwrap();
+    assert!(said.contains("Connections"), "{said}");
+    second.respond(text_response(api, &nonce())).await;
+    let done = finished(task).await;
+    let failed = calls_of(&done);
+    assert_eq!(failed[0].state, ToolCallState::Failed);
+    assert_eq!(error_kind(&failed[0]), ErrorKind::NotFound);
 
-    let (brave, exa, refused) = (nonce(), nonce(), nonce());
+    let (brave, exa, refused, searxng) = (nonce(), nonce(), nonce(), nonce());
     let mut settings = gateway.snapshot().unwrap().settings;
     settings.search_services = vec![
         SearchConfig {
@@ -198,11 +280,16 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
             base_url: origin.clone(),
             ..SearchConfig::new(refused.clone(), SearchApi::Exa, names[2].clone())
         },
+        // Keyless: the gateway asks it directly, with no credential.
+        SearchConfig {
+            base_url: origin.clone(),
+            ..SearchConfig::new(searxng.clone(), SearchApi::SearXng, String::new())
+        },
     ];
     ok(&gateway, Command::SaveSettings(Box::new(settings))).await;
 
-    // A service alone is not enough: Research grants the network by
-    // default, and once the user takes that grant away nothing is offered.
+    // A service alone is not enough: Research grants the web by default,
+    // and once the user takes that grant away nothing is offered.
     ok(
         &gateway,
         Command::SetBackend {
@@ -223,7 +310,8 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
         Command::SetBackend {
             thread,
             backend: CodingBackend::Native,
-            capabilities: [Capability::Network].into(),
+            // Web alone is enough: no network for anything else (D-24).
+            capabilities: [Capability::Web].into(),
         },
     )
     .await;
@@ -231,11 +319,12 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     let first = next_request(&mut requests).await;
     assert!(offered(api, &first.body).contains(&tool.to_owned()));
     let mut seen = vec![first.body.to_string()];
-    let (q1, q2, q3) = (nonce(), nonce(), nonce());
+    let (q1, q2, q3, q4) = (nonce(), nonce(), nonce(), nonce());
     let calls = [
         Call::new(tool, json!({"query": q1})),
         Call::new(tool, json!({"query": q2, "service": exa})),
         Call::new(tool, json!({"query": q3, "service": refused})),
+        Call::new(tool, json!({"query": q4, "service": searxng})),
     ];
     first.respond(calls_response(api, &calls, &nonce())).await;
     let second = next_request(&mut requests).await;
@@ -244,7 +333,8 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
         let text = result_for(api, &second.body, &call.id).unwrap();
         serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text))
     };
-    // The first configured service answers when none is named.
+    // The first configured service answers when none is named, and Brave's
+    // markup is gone from the title.
     let by_brave = read(&calls[0]);
     assert_eq!(by_brave["service"], brave);
     assert_eq!(by_brave["results"][0]["url"], result_url(&q1));
@@ -252,6 +342,9 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     let by_exa = read(&calls[1]);
     assert_eq!(by_exa["service"], exa);
     assert_eq!(by_exa["results"][0]["text"], q2);
+    let by_searxng = read(&calls[3]);
+    assert_eq!(by_searxng["service"], searxng);
+    assert_eq!(by_searxng["results"][0]["snippet"], q4);
     second.respond(text_response(api, &nonce())).await;
     let done = finished(task).await;
     assert_eq!(done.state, RunState::Complete);
@@ -261,7 +354,11 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     let failed = records.iter().find(|c| c.id == calls[2].id).unwrap();
     assert_eq!(failed.state, ToolCallState::Failed);
     assert_eq!(error_kind(failed), ErrorKind::PermissionDenied);
-    assert_eq!(*services.asked.lock().unwrap(), [q1, q2]);
+    let mut asked = services.asked.lock().unwrap().clone();
+    asked.sort();
+    let mut expected = vec![q1, q2, q4];
+    expected.sort();
+    assert_eq!(asked, expected);
 
     // No key reached the model.
     for body in &seen {
@@ -271,7 +368,6 @@ async fn a_model_searches_through_the_broker_and_never_sees_the_keys() {
     }
 }
 
-#[tokio::test]
 async fn services_with_bad_endpoints_or_shared_names_are_refused() {
     let state = tempfile::tempdir().unwrap();
     let gateway = Gateway::open(state.path()).unwrap();

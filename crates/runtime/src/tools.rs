@@ -264,12 +264,10 @@ pub(crate) async fn catalog(hosts: &[Arc<dyn ToolHost>], scope: &ToolScope) -> C
 pub(crate) fn scope_capabilities(thread: &Thread, ancestors: &[&Thread]) -> BTreeSet<Capability> {
     let own = |t: &Thread| -> BTreeSet<Capability> {
         let ceiling = t.mode.ceiling();
-        t.grant
-            .capabilities
-            .iter()
-            .filter(|c| ceiling.contains(c))
-            .copied()
-            .collect()
+        let mut held = t.grant.capabilities.clone();
+        Capability::implied(&mut held);
+        held.retain(|c| ceiling.contains(c));
+        held
     };
     ancestors.iter().fold(own(thread), |granted, ancestor| {
         granted.intersection(&own(ancestor)).copied().collect()

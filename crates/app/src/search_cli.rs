@@ -1,4 +1,4 @@
-//! `agent206 search-services`: the web search services the native
+//! `agent206 search-services`: the web search services the web extension's
 //! `web_search` tool may query. Every change is a `SaveSettings` through the
 //! gateway, which validates it; a key is named by its vault credential,
 //! never given here.
@@ -14,12 +14,15 @@ use clap::{Subcommand, ValueEnum};
 pub enum Api {
     Brave,
     Exa,
+    /// A SearXNG instance: no key.
+    Searxng,
 }
 impl From<Api> for SearchApi {
     fn from(api: Api) -> Self {
         match api {
             Api::Brave => SearchApi::Brave,
             Api::Exa => SearchApi::Exa,
+            Api::Searxng => SearchApi::SearXng,
         }
     }
 }
@@ -34,9 +37,10 @@ pub enum SearchAction {
         name: String,
         #[arg(long, value_enum)]
         api: Api,
-        /// Vault credential holding the key, bound to the endpoint's origin.
+        /// Vault credential holding the key, bound to the endpoint's origin;
+        /// SearXNG needs none.
         #[arg(long)]
-        credential: String,
+        credential: Option<String>,
         #[arg(long)]
         endpoint: Option<String>,
     },
@@ -54,7 +58,7 @@ fn edit(mut settings: Settings, action: SearchAction) -> Result<Option<Settings>
             credential,
             endpoint,
         } => {
-            let mut service = SearchConfig::new(name, api.into(), credential);
+            let mut service = SearchConfig::new(name, api.into(), credential.unwrap_or_default());
             if let Some(endpoint) = endpoint {
                 service.base_url = endpoint;
             }
@@ -117,7 +121,7 @@ mod tests {
             SearchAction::Add {
                 name: name.clone(),
                 api: Api::Exa,
-                credential: credential.clone(),
+                credential: Some(credential.clone()),
                 endpoint: None,
             },
         )
@@ -140,7 +144,7 @@ mod tests {
             SearchAction::Add {
                 name: random(),
                 api: Api::Brave,
-                credential: random(),
+                credential: Some(random()),
                 endpoint: Some(endpoint.clone()),
             },
         )

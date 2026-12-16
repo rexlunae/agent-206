@@ -302,6 +302,12 @@ pub enum HostRequest {
     /// every redirect's, must be one the manifest declares, and every
     /// resolved address must be public. No cookies, credentials or proxies.
     Fetch { url: String },
+    /// As [`Self::Fetch`], to any public host: allowed by the `web`
+    /// capability rather than by the manifest's `hosts`.
+    WebFetch { url: String },
+    /// Search the web with one of the user's search services, whose key
+    /// the vault broker attaches. Only the bundled `agent206.web` may ask.
+    WebSearch(WebSearchRequest),
     /// Read this extension's own persisted state.
     StateGet { key: String },
     /// Replace (`Some`) or delete (`None`) this extension's state entry.
@@ -337,6 +343,8 @@ pub enum HostReply {
     Tag(GitTag),
     Patched(PatchResult),
     Fetched(FetchResponse),
+    /// What a [`HostRequest::WebSearch`] found.
+    WebResults(WebResults),
     State(Option<ByteBuf>),
     Done,
     Failed(HostFailure),
@@ -363,6 +371,51 @@ pub struct FetchResponse {
     /// hosts.
     #[serde(default)]
     pub redirected: bool,
+}
+/// A web search. Options the chosen service does not support are refused,
+/// not ignored.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSearchRequest {
+    pub query: String,
+    /// Results wanted; the host's default when absent.
+    #[serde(default)]
+    pub count: Option<u64>,
+    /// The service's name; the first configured one when absent.
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Brave Search: `pd`, `pw`, `pm` or `py`.
+    #[serde(default)]
+    pub freshness: Option<String>,
+    /// Brave Search: a two-letter country code.
+    #[serde(default)]
+    pub country: Option<String>,
+    /// Exa: the search mode.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Exa: the kind of page.
+    #[serde(default)]
+    pub category: Option<String>,
+}
+/// The results of a [`HostRequest::WebSearch`], text already bounded.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebResults {
+    /// The service that answered.
+    pub service: String,
+    pub results: Vec<WebResult>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebResult {
+    pub title: Option<String>,
+    pub url: String,
+    #[serde(default)]
+    pub snippet: Option<String>,
+    /// Page text, from services that return it (Exa).
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub published: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResult {
