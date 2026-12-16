@@ -484,7 +484,13 @@ pub(crate) fn parse(source: Source) -> Result<Agent, AgentError> {
             helper_models,
             capabilities: file.capabilities,
             everywhere: file.everywhere,
-            tool_permissions: file.tools,
+            // A setting saved under a tool's old name applies under its new
+            // one (RUN-054), so a saved Deny keeps denying.
+            tool_permissions: {
+                let mut tools = file.tools;
+                a206_core::tools::rename_tools(&mut tools);
+                tools
+            },
             routes,
             reviewers,
             skills,

@@ -285,6 +285,10 @@ impl crate::search_tool::WebSearcher for FakeSearcher {
         Box::pin(async move {
             match service.as_deref() {
                 Some("missing") => Err(crate::search_tool::SearchToolError::NoServices),
+                Some("malformed") => Err(crate::search_tool::SearchToolError::Malformed {
+                    service: "brave".into(),
+                    source: serde_json::from_str::<serde_json::Value>("{").unwrap_err(),
+                }),
                 _ => Ok(WebResults {
                     service: "brave".into(),
                     results: vec![WebResult {
@@ -325,11 +329,35 @@ async fn only_the_bundled_web_extension_searches_and_it_names_the_agent() {
     };
     assert_eq!(found.results[0].url, "https://example.com/");
     assert_eq!(searcher.seen.lock().unwrap()[0].1.as_ref(), Some(&use_for));
-    // The searcher's failure reaches the guest with its kind.
+    // The searcher's failure reaches the guest with its kind, and the
+    // gateway keeps its own report for the client.
+    let mut failing = web();
     assert_eq!(
-        code(web().handle(search(Some("missing"))).await),
+        code(failing.handle(search(Some("missing"))).await),
         Some(HostErrorCode::NotFound)
     );
+    let kept = failing.last_report.take().expect("the search's report");
+    assert_eq!(kept.kind, a206_core::ErrorKind::NotFound);
+    assert!(kept.message.contains("Connections"), "{}", kept.message);
+    let cause = HostCause {
+        failure: failing.last_failure.take().unwrap(),
+        report: Some(kept),
+    };
+    assert_eq!(
+        crate::error::report(&ExtensionError::Guest {
+            code: "x".into(),
+            message: "x".into(),
+            cause: Some(Box::new(cause)),
+        })
+        .kind,
+        a206_core::ErrorKind::NotFound
+    );
+    // A service's malformed answer stays a protocol error with its cause,
+    // whatever code the guest heard.
+    let mut malformed = web();
+    malformed.handle(search(Some("malformed"))).await;
+    let kept = malformed.last_report.take().expect("the search's report");
+    assert_eq!(kept.kind, a206_core::ErrorKind::Protocol);
 
     // Another extension granted `web`, or a package installed under the
     // bundled id, never reaches the searcher.

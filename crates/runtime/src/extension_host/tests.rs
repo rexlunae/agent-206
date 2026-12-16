@@ -67,6 +67,8 @@ fn calls_for(
         source: PluginSource::Bundled,
         logs: 0,
         last_failure: None,
+        last_report: None,
+        pending_report: None,
     }
 }
 fn code(reply: HostReply) -> Option<HostErrorCode> {

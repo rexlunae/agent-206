@@ -481,7 +481,7 @@ pub(crate) fn AgentDialog(
                             }) }
                         for capability in beyond.iter().copied() {
                             Toggle { key: "everywhere-{capability:?}", label: rsx! { "{capability.label()}" }, selected: everywhere.read().contains(&capability),
-                                onchange: move |on: bool| everywhere.with_mut(|set| if on { set.insert(capability); } else { set.remove(&capability); }) }
+                                onchange: move |on: bool| everywhere.with_mut(|set| capability.toggle_in(set, on)) }
                         }
                       }
                     }
@@ -536,14 +536,12 @@ fn everywhere_within(
         .collect()
 }
 
-/// Add `capability` to the agent's own set, or take it out.
+/// Add `capability` to the agent's own set, or take it out, with what it
+/// implies or what depends on it ([`Capability::toggle_in`]): taking out the
+/// web takes out the network, which would bring it back.
 fn choose(own: &mut Option<BTreeSet<Capability>>, capability: Capability, on: bool) {
     if let Some(set) = own {
-        if on {
-            set.insert(capability);
-        } else {
-            set.remove(&capability);
-        }
+        capability.toggle_in(set, on);
     }
 }
 

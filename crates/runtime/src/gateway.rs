@@ -595,6 +595,16 @@ fn switch_model(thread: &mut Thread, model: Option<a206_core::ModelKey>) {
     }
     thread.model = model;
 }
+/// The Web grant a new conversation in `mode` starts with: Web when the
+/// mode's defaults, as the user set them, include it (D-24).
+pub(crate) fn web_default(settings: &a206_core::Settings, mode: Mode) -> BTreeSet<Capability> {
+    settings
+        .default_capabilities_for(mode)
+        .into_iter()
+        .filter(|c| *c == Capability::Web)
+        .collect()
+}
+
 fn poisoned<T>(lock: &'static str) -> impl FnOnce(T) -> GatewayError {
     move |_| GatewayError::Poisoned { lock }
 }
@@ -4117,6 +4127,9 @@ impl Gateway {
                     manager: manager.id,
                 };
                 let mut store = self.lock()?;
+                // Reading the web is on wherever the mode's defaults have it
+                // (D-24); project access stays the user's to grant.
+                manager.grant.capabilities = web_default(&store.state.settings, manager.mode);
                 store.state.projects.push(project.clone());
                 store.state.threads.push(manager);
                 store.persist(Some(EventKind::ProjectChanged { id }))?;
@@ -6943,6 +6956,17 @@ mod tests {
         assert_eq!(
             project.root,
             std::fs::canonicalize(&wanted).unwrap().to_string_lossy()
+        );
+        // Its coordinator reads the web from the start (D-24); the project
+        // itself stays the user's to grant.
+        assert_eq!(
+            g.snapshot()
+                .unwrap()
+                .thread(project.manager)
+                .unwrap()
+                .grant
+                .capabilities,
+            [Capability::Web].into()
         );
         let inside = root.path().join("projects/sneaky");
         let refused = g.request(ask(&inside, true)).await.body;

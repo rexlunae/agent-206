@@ -304,7 +304,13 @@ pub(crate) fn unset_permission(
 /// setting on `t` still wins over this.
 pub(crate) fn task_scope(t: &Thread, tool: &str) -> Option<ToolPermission> {
     match &t.named_tools {
-        Some(named) if !named.contains(tool) && tool != crate::delegation_tool::REPORT => {
+        // A name saved before a tool was renamed still names it.
+        Some(named)
+            if !named
+                .iter()
+                .any(|n| a206_core::tools::current_tool_name(n) == tool)
+                && tool != crate::delegation_tool::REPORT =>
+        {
             Some(ToolPermission::Deny)
         }
         _ => None,

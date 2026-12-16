@@ -295,6 +295,7 @@ impl Store {
         // (RUN-054); the next save stores them so.
         for thread in &mut store.state.threads {
             a206_core::tools::rename_tools(&mut thread.tool_permissions);
+            a206_core::tools::rename_tools(&mut thread.agent_tool_permissions);
             // A grant saved before Web existed keeps reading the web (D-24).
             Capability::implied(&mut thread.grant.capabilities);
         }

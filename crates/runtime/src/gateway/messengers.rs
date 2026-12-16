@@ -282,6 +282,8 @@ impl Host for Gateway {
             return Ok(thread.id);
         }
         let mut thread = Thread::new(title.chars().take(512).collect(), config.mode);
+        // Reading the web, as every new conversation in the mode (D-24).
+        thread.grant.capabilities = super::web_default(&store.state.settings, config.mode);
         if let Some(model) = &config.model {
             super::validate_model(&store.state, model).map_err(conversation)?;
             thread.grant.models.insert(model.clone());
@@ -585,5 +587,55 @@ impl Outbox {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_chat_conversation_reads_the_web_as_its_mode_does() {
+        let root = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(root.path()).unwrap();
+        let mut config = MessengerConfig::new("chat".into(), MessengerKind::Telegram);
+        let chat = |id: &str| a206_core::messengers::ChatBinding {
+            messenger: "chat".into(),
+            chat: id.into(),
+        };
+        let grant = |config: &MessengerConfig, id: &str| {
+            let id = Host::thread_for(&gateway, config, &chat(id), "t").unwrap();
+            gateway
+                .snapshot()
+                .unwrap()
+                .thread(id)
+                .unwrap()
+                .grant
+                .capabilities
+                .clone()
+        };
+        // Only the web: nothing the chat's senders could use on the
+        // gateway's network or files comes by default, even in Research.
+        for mode in [Mode::Chat, Mode::Research] {
+            config.mode = mode;
+            assert_eq!(
+                grant(&config, &format!("{mode:?}")),
+                [Capability::Web].into()
+            );
+        }
+        // Defaults the user narrowed are kept.
+        config.mode = Mode::Chat;
+        {
+            let mut store = gateway.lock().unwrap();
+            let prompt = store
+                .state
+                .settings
+                .prompts
+                .iter_mut()
+                .find(|p| p.mode == Mode::Chat)
+                .unwrap();
+            prompt.default_capabilities = Some(BTreeSet::new());
+        }
+        assert!(grant(&config, "narrowed").is_empty());
     }
 }

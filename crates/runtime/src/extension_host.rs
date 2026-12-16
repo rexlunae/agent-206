@@ -119,7 +119,7 @@ pub enum ExtensionError {
         code: String,
         message: String,
         #[source]
-        cause: Option<HostFailure>,
+        cause: Option<Box<HostCause>>,
     },
     #[error("extension answered with the wrong kind of result")]
     Unexpected,
@@ -148,6 +148,24 @@ impl crate::error::Classified for ExtensionError {
             Self::Call(error) => return classify(error),
             Self::Failed(_) | Self::Guest { .. } => return None,
         })
+    }
+}
+/// A host call's failure as the guest heard it, with the gateway's own
+/// report of it when it has one (a web search's typed failure, say), so its
+/// kind and causes reach the client unchanged.
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}")]
+pub struct HostCause {
+    pub failure: HostFailure,
+    #[source]
+    pub report: Option<ErrorReport>,
+}
+impl crate::error::Classified for HostCause {
+    fn kind(&self) -> Option<ErrorKind> {
+        match &self.report {
+            Some(report) => Some(report.kind),
+            None => crate::error::classify(&self.failure),
+        }
     }
 }
 impl crate::error::Classified for HostFailure {
@@ -730,6 +748,8 @@ impl ExtensionHost {
             source,
             logs: 0,
             last_failure: None,
+            last_report: None,
+            pending_report: None,
         };
         let start = Start {
             extension: manifest.id.clone(),
@@ -788,7 +808,12 @@ impl ExtensionHost {
             Outcome::Failed(guest) => Err(ExtensionError::Guest {
                 code: guest.code,
                 message: guest.message,
-                cause: host.last_failure,
+                cause: host.last_failure.map(|failure| {
+                    Box::new(HostCause {
+                        failure,
+                        report: host.last_report,
+                    })
+                }),
             }),
             outcome => Ok(outcome),
         }
@@ -917,6 +942,10 @@ struct HostCalls {
     source: PluginSource,
     logs: u32,
     last_failure: Option<HostFailure>,
+    /// The gateway's report of `last_failure`, when it has one.
+    last_report: Option<ErrorReport>,
+    /// The report of the host call being executed, if it failed with one.
+    pending_report: Option<ErrorReport>,
 }
 fn failure(code: HostErrorCode, message: &str) -> HostFailure {
     HostFailure {
@@ -946,10 +975,12 @@ impl HostCalls {
             Ok(routed) => routed,
             Err(failure) => {
                 self.last_failure = Some(failure.clone());
+                self.last_report = None;
                 return HostReply::Failed(failure);
             }
         };
         self.folder = routed.folder;
+        self.pending_report = None;
         let result = self.execute(request).await;
         self.folder = None;
         match result {
@@ -965,11 +996,13 @@ impl HostCalls {
                 }) = &reply
                 {
                     self.last_failure = Some(failure.clone());
+                    self.last_report = None;
                 }
                 reply
             }
             Err(failure) => {
                 self.last_failure = Some(failure.clone());
+                self.last_report = self.pending_report.take();
                 HostReply::Failed(failure)
             }
         }
@@ -1059,7 +1092,7 @@ impl HostCalls {
     /// Search through the user's search services, whose keys the vault
     /// broker spends. Only the bundled web extension may, as only the
     /// skills builtin reads skills: no installed package spends them.
-    async fn web_search(&self, request: WebSearchRequest) -> Result<HostReply, HostFailure> {
+    async fn web_search(&mut self, request: WebSearchRequest) -> Result<HostReply, HostFailure> {
         if self.extension != WEB_EXTENSION || self.source != PluginSource::Bundled {
             return Err(failure(
                 HostErrorCode::Denied,
@@ -1086,9 +1119,12 @@ impl HostCalls {
                     ErrorKind::NotFound => HostErrorCode::NotFound,
                     ErrorKind::PermissionDenied => HostErrorCode::Denied,
                     ErrorKind::Unavailable | ErrorKind::Provider => HostErrorCode::Network,
-                    _ => HostErrorCode::Io,
+                    _ => HostErrorCode::Other,
                 };
-                Err(failure(code, &report.message))
+                let refused = failure(code, &report.message);
+                // The client hears the search's own kind and causes.
+                self.pending_report = Some(report);
+                Err(refused)
             }
             Err(_) => Err(failure(HostErrorCode::Timeout, "the search timed out")),
         }
