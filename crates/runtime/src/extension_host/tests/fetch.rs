@@ -355,6 +355,19 @@ async fn only_the_bundled_web_extension_searches_and_it_names_the_agent() {
         .kind,
         a206_core::ErrorKind::NotFound
     );
+    // A host failure without a report is classified by its own code.
+    let bare = ExtensionError::Guest {
+        code: "x".into(),
+        message: "x".into(),
+        cause: Some(Box::new(HostCause {
+            failure: failure(HostErrorCode::Invalid, "not https"),
+            report: None,
+        })),
+    };
+    assert_eq!(
+        crate::error::report(&bare).kind,
+        a206_core::ErrorKind::InvalidRequest
+    );
     // A service's malformed answer stays a protocol error with its cause,
     // whatever code the guest heard.
     let mut malformed = web();

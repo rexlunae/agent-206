@@ -247,7 +247,16 @@ async fn a_reviewed_migration_is_applied_and_its_old_files_removed_on_confirmati
         .expect("the carrier is staffed");
     assert_eq!(staffed.project, project.id);
     assert!(staffed.default);
-    assert_eq!(staffed.capabilities, manager.grant.capabilities);
+    // The staffing holds what the conversation held toward the project; the
+    // rest, such as the coordinator's Web default (D-24), goes on the agent.
+    let toward: std::collections::BTreeSet<_> = manager
+        .grant
+        .capabilities
+        .iter()
+        .filter(|c| c.toward_project())
+        .copied()
+        .collect();
+    assert_eq!(staffed.capabilities, toward);
     // Nothing is left to apply.
     let again = send(
         &gateway,

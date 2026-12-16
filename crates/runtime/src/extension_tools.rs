@@ -291,9 +291,11 @@ impl ToolHost for ExtensionToolHost {
                     .map(|(name, offered)| ToolSpec {
                         parameters: {
                             let mut schema = parameters_schema(&offered.spec);
-                            // `agent206.` ids are reserved for bundled
-                            // extensions, so the name alone is the web one.
-                            if name == search {
+                            // Ids differing only in `.` and `_` share a
+                            // name: check the extension, not the name.
+                            if name == search
+                                && offered.extension == crate::extension_host::WEB_EXTENSION
+                            {
                                 crate::search_tool::describe_services(
                                     &mut schema,
                                     &self.extensions.search_services(),
