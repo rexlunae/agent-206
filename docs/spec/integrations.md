@@ -194,7 +194,8 @@ the contract; the feature documents linked give the current detail.
   flags, and saving MUST refuse flags that cannot work: an embedded instance's
   are checked by Joshua's own parser, ignoring the gateway's environment, and
   so are an external instance's, except a flag the embedded build does not
-  know (a newer daemon may). LoRA adapters need a startup model, which a
+  know (a newer daemon may) or a prerequisite the daemon may take from its
+  own environment. LoRA adapters need a startup model, which a
   served model directory never has, so they are not offered; an embedded
   instance's isolated NPU plugin needs Joshua's helper executable to be
   found. A managed launch MUST NOT inherit the gateway's own Joshua startup
