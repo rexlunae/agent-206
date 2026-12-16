@@ -126,12 +126,24 @@ pub fn check(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
 /// Check an external `joshua serve`'s flags with the same definition, so a
 /// value Joshua refuses (`--mirostat=3`) is refused when the instance is
 /// saved rather than when it starts. A flag this build does not know is let
-/// through: the daemon may be a newer joshua that has it.
+/// through (the daemon may be a newer joshua that has it), and so is a
+/// missing prerequisite the daemon may read from its own environment.
 pub fn check_daemon(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
     let flags = serve_flags(config, Path::new(&config.models_dir));
     match serve_cli::parse_flags(flags, false) {
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument => Ok(()),
+        // A flag a newer daemon may know, or a prerequisite the daemon may
+        // take from its own environment (`JOSHUA_MLOCK_HOT_WEIGHTS` for
+        // `--mlock-weight-budget`), which may be another host's.
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument
+                    | clap::error::ErrorKind::MissingRequiredArgument
+            ) =>
+        {
+            Ok(())
+        }
         Err(err) => Err(EmbeddedError::Flags(err)),
     }
 }
@@ -389,6 +401,12 @@ mod tests {
         ));
         assert!(daemon(vec![flag("mirostat", "2")]).is_ok());
         assert!(daemon(vec![flag("from-a-newer-joshua", "1")]).is_ok());
+        // `--mlock-hot-weights` may come from the daemon's environment.
+        assert!(daemon(vec![flag("mlock-weight-budget", "1024")]).is_ok());
+        assert!(matches!(
+            daemon(vec![flag("mlock-weight-budget", "0")]),
+            Err(EmbeddedError::Flags(_))
+        ));
     }
 
     #[test]
