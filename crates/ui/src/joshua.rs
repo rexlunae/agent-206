@@ -1532,7 +1532,7 @@ fn DeployTab(
                         DescriptionItem { term: rsx! { "Host" }, "{instance.config.host.summary()}" }
                         DescriptionItem {
                             term: rsx! { "Execution" },
-                            if instance.config.embedded { "Embedded in the gateway process" } else { "Separate joshua process" }
+                            if instance.config.embedded { "Embedded in the gateway process" } else { "External daemon (separate joshua process)" }
                         }
                         DescriptionItem { term: rsx! { "Local API port" }, "{instance.config.local_port}" }
                         DescriptionItem { term: rsx! { "Models directory" }, "{instance.config.models_dir}" }
@@ -1586,7 +1586,13 @@ fn InstanceFormDialog(
             "local".to_owned()
         }
     });
-    let mut embedded = use_signal(|| initial.embedded);
+    let mut exec_mode = use_signal(|| {
+        if initial.embedded {
+            "embedded".to_owned()
+        } else {
+            "daemon".to_owned()
+        }
+    });
     let mut ssh_endpoint = use_signal(|| initial.ssh_endpoint);
     let mut remote_port = use_signal(|| initial.remote_port);
     let mut local_port = use_signal(|| initial.local_port);
@@ -1623,7 +1629,7 @@ fn InstanceFormDialog(
             id: existing_id,
             name: name_sig(),
             is_ssh: host_mode() == "ssh",
-            embedded: embedded(),
+            embedded: exec_mode() == "embedded",
             ssh_endpoint: ssh_endpoint(),
             remote_port: remote_port(),
             local_port: local_port(),
@@ -1685,7 +1691,14 @@ fn InstanceFormDialog(
     let expert_placement_opt = use_memo(move || Some(expert_placement()));
     let auto_register_state = use_memo(move || CheckState::from(auto_register()));
     let start_after_save_state = use_memo(move || CheckState::from(start_after_save()));
-    let embedded_state = use_memo(move || CheckState::from(embedded()));
+    let exec_mode_opt = use_memo(move || Some(exec_mode()));
+    let exec_options = vec![
+        SelectChoice::new("daemon", "External daemon (separate joshua process)"),
+        SelectChoice::new(
+            "embedded",
+            "Embedded in the gateway process (library, same async runtime)",
+        ),
+    ];
 
     rsx! {
         Dialog {
@@ -1732,7 +1745,7 @@ fn InstanceFormDialog(
                         options: host_options,
                         onchange: move |v| {
                             if v == "ssh" {
-                                embedded.set(false);
+                                exec_mode.set("daemon".to_owned());
                             }
                             host_mode.set(v);
                             problem.set(None);
@@ -1742,17 +1755,18 @@ fn InstanceFormDialog(
                 if host_mode() != "ssh" {
                     Field {
                         label: rsx! { "Execution" },
-                        hint: rsx! { "Embedded runs Joshua's engine as a library inside the gateway process, on the same async runtime: no joshua executable, CPU unless agent206 was built with a Joshua GPU backend feature, and no vault-credentialed token. Off spawns joshua on this host." },
+                        hint: rsx! { "External daemon: the gateway spawns joshua as its own process on this host. Embedded: the joshua library runs inside the gateway process on the same async runtime, so there is no joshua executable, no vault-credentialed token, no distributed workers, and the CPU is used unless agent206 was built with a Joshua GPU backend feature." },
                         error: match problem() {
-                            Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or run it as a process." }),
-                            Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or run it as a process." }),
+                            Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or use an external daemon." }),
+                            Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or use an external daemon." }),
                             _ => None,
                         },
-                        Checkbox {
-                            label: rsx! { "Run inside the gateway process (embedded)" },
-                            checked: ReadSignal::from(embedded_state),
-                            onchange: move |on: bool| {
-                                embedded.set(on);
+                        Select {
+                            label: name!("Joshua execution mode"),
+                            value: ReadSignal::from(exec_mode_opt),
+                            options: exec_options,
+                            onchange: move |v| {
+                                exec_mode.set(v);
                                 problem.set(None);
                             },
                         }

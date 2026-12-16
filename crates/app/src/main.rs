@@ -83,9 +83,10 @@ mod native {
         /// Launch the shared terminal client.
         #[command(visible_alias = "ui")]
         Tui,
-        Joshua {
+        /// Search Hugging Face Hub for GGUF models, list a repository's files and download one into a configured Joshua instance.
+        Hub {
             #[command(subcommand)]
-            command: JoshuaAction,
+            command: HubAction,
         },
         Acp {
             thread: uuid::Uuid,
@@ -743,103 +744,7 @@ mod native {
         }
     }
     #[derive(Subcommand)]
-    enum JoshuaAction {
-        /// List configured Joshua engine instances and their status.
-        List,
-        /// Add a local or SSH Joshua engine instance.
-        Add {
-            name: String,
-            #[arg(long, default_value_t = a206_core::DEFAULT_JOSHUA_PORT)]
-            port: u16,
-            #[arg(long, default_value = a206_core::DEFAULT_JOSHUA_MODELS_DIR)]
-            models_dir: String,
-            /// Remote SSH destination (e.g. ssh://user@host).
-            #[arg(long)]
-            remote: Option<String>,
-            /// Run Joshua as a library in the gateway process instead of
-            /// spawning the joshua executable (local host only; CPU unless the
-            /// agent206 binary was built with a Joshua GPU backend feature).
-            #[arg(long, conflicts_with = "remote")]
-            embedded: bool,
-            /// Port on the remote host when --remote is set.
-            #[arg(long, default_value_t = a206_core::DEFAULT_JOSHUA_PORT)]
-            remote_port: u16,
-            #[arg(long)]
-            device: Option<String>,
-            #[arg(long)]
-            n_ctx: Option<u32>,
-            /// Where a MoE model's routed experts live on a GPU: `host` (the
-            /// default when omitted), `auto`, or `device`. Host keeps experts
-            /// in RAM so a model larger than VRAM runs with the GPU dense set.
-            #[arg(long)]
-            expert_placement: Option<String>,
-            #[arg(long)]
-            tool_call_parser: Option<String>,
-            #[arg(long = "worker")]
-            workers: Vec<String>,
-            /// Optional vault credential name presented as Bearer token to Joshua (--api-key).
-            #[arg(long)]
-            credential: Option<String>,
-            /// Do not automatically register a chat provider when running.
-            #[arg(long)]
-            no_provider: bool,
-            /// GPU backend to build joshua with (cuda, metal, opencl, vulkan,
-            /// sycl); repeat for several. Without it or --cpu-only, install
-            /// builds the supported backends it finds on the host.
-            #[arg(long = "gpu-backend", conflicts_with = "cpu_only")]
-            gpu_backends: Vec<a206_core::JoshuaBackend>,
-            /// Build joshua without GPU backends.
-            #[arg(long)]
-            cpu_only: bool,
-        },
-        /// Remove a stopped Joshua engine instance by id or name.
-        Remove { instance: String },
-        /// Start a configured instance (by id/name) or legacy single-model server.
-        Start {
-            target: String,
-            model_file: Option<String>,
-            #[arg(long)]
-            port: Option<u16>,
-        },
-        /// Stop a managed Joshua instance (by id/name) or legacy process.
-        Stop { instance: Option<String> },
-        /// Restart a managed Joshua instance.
-        Restart { instance: String },
-        /// Refresh and show status for one instance or the legacy process.
-        Status { instance: Option<String> },
-        /// Install or reinstall the joshua binary on an instance's host.
-        /// Passes `--force` to `cargo install` by default; pass `--no-force` to
-        /// fail if `joshua` is already installed.
-        Install {
-            instance: String,
-            /// Kept for compatibility; `--force` is enabled by default.
-            #[arg(long)]
-            update: bool,
-            /// Do not pass `--force` to `cargo install`.
-            #[arg(long)]
-            no_force: bool,
-        },
-        /// List models available and loaded on a Joshua instance.
-        Models { instance: String },
-        /// Load a model on a running Joshua instance.
-        Load {
-            instance: String,
-            model: String,
-            #[arg(long)]
-            n_ctx: Option<u32>,
-        },
-        /// Unload a model on a running Joshua instance.
-        Unload { instance: String, model_id: String },
-        /// Delete an unloaded GGUF file from an instance's model directory.
-        DeleteModel { instance: String, path: String },
-        /// Browse and download GGUF models from Hugging Face Hub.
-        Hub {
-            #[command(subcommand)]
-            command: JoshuaHubAction,
-        },
-    }
-    #[derive(Subcommand)]
-    enum JoshuaHubAction {
+    enum HubAction {
         /// Search Hugging Face Hub for GGUF repositories.
         Search {
             query: String,
@@ -1137,59 +1042,10 @@ mod native {
             _ => anyhow::bail!("not a profile command"),
         }
     }
-    /// `joshua add --remote HOST` names the host of the engine, not a
-    /// gateway. Both arguments share clap's id `remote` (clap refuses two
-    /// arguments with one long name in a command), so clap copies either
-    /// value into both fields. Where it was written tells them apart: before
-    /// the subcommand it names the gateway, after it the engine's host.
-    fn engine_host_is_not_a_gateway(
-        args: &mut Args,
-        argv: &[std::ffi::OsString],
-    ) -> anyhow::Result<()> {
-        let Some(Action::Joshua {
-            command: JoshuaAction::Add { remote: engine, .. },
-        }) = &mut args.command
-        else {
-            return Ok(());
-        };
-        let (mut gateway, mut host, mut in_subcommand) = (false, false, false);
-        let mut words = argv.iter().skip(1).map(|word| word.to_string_lossy());
-        while let Some(word) = words.next() {
-            if word == "--" {
-                break;
-            }
-            if word == "--remote" || word.starts_with("--remote=") {
-                if in_subcommand {
-                    host = true;
-                } else {
-                    gateway = true;
-                }
-            }
-            if !in_subcommand {
-                if ["--remote", "--gateway", "--data-dir"].contains(&word.as_ref()) {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    in_subcommand = true;
-                }
-            }
-        }
-        match (gateway, host) {
-            (true, true) => anyhow::bail!(
-                "`--remote` before `joshua` names a gateway and after `joshua add` the engine's host; clap keeps only one, so name the gateway with --gateway NAME"
-            ),
-            (true, false) => *engine = None,
-            (false, true) => args.remote = None,
-            (false, false) => {}
-        }
-        Ok(())
-    }
     pub fn run() -> anyhow::Result<()> {
         let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-        let mut args = Args::parse_from(&argv);
-        engine_host_is_not_a_gateway(&mut args, &argv)?;
+        let args = Args::parse_from(&argv);
         let root = args.data_dir.map(Ok).unwrap_or_else(default_root)?;
-        // Checked here rather than by clap: `joshua add --remote` shares the
-        // global flag's id, so clap cannot tell the two apart.
         anyhow::ensure!(
             args.gateway.is_none() || args.remote.is_none(),
             "choose one gateway: --gateway NAME or --remote ENDPOINT"
@@ -1912,184 +1768,25 @@ mod native {
                             Command::DisconnectMcpServer { name }
                         }
                     },
-                    Action::Joshua { command } => match command {
-                        JoshuaAction::List => {
-                            let Reply::Snapshot(snapshot) = client.call(Command::Snapshot).await?
-                            else {
-                                anyhow::bail!("failed to read Joshua instances");
-                            };
-                            #[derive(serde::Serialize)]
-                            struct List {
-                                instances: Vec<a206_core::JoshuaInstanceState>,
-                            }
-                            print!(
-                                "{}",
-                                toml::to_string_pretty(&List {
-                                    instances: snapshot.joshua_instances,
-                                })?
-                            );
-                            return Ok(());
+                    Action::Hub { command } => match command {
+                        HubAction::Search { query, limit } => {
+                            Command::SearchModelHub { query, limit }
                         }
-                        JoshuaAction::Add {
-                            name,
-                            port,
-                            models_dir,
-                            remote,
-                            remote_port,
-                            device,
-                            n_ctx,
-                            expert_placement,
-                            tool_call_parser,
-                            workers,
-                            credential,
-                            no_provider,
-                            gpu_backends,
-                            cpu_only,
-                            embedded,
-                        } => {
-                            let host = match remote {
-                                Some(endpoint) => a206_core::JoshuaHost::Ssh {
-                                    endpoint,
-                                    remote_port,
-                                },
-                                None => a206_core::JoshuaHost::Local,
-                            };
-                            Command::SaveJoshuaInstance {
-                                config: a206_core::JoshuaInstanceConfig {
-                                    id: uuid::Uuid::new_v4(),
-                                    name,
-                                    host,
-                                    embedded,
-                                    local_port: port,
-                                    models_dir,
-                                    options: a206_core::JoshuaServeOptions {
-                                        device,
-                                        n_ctx,
-                                        expert_placement,
-                                        tool_call_parser,
-                                        workers,
-                                    },
-                                    credential,
-                                    auto_register_provider: !no_provider,
-                                    build_backends: (cpu_only || !gpu_backends.is_empty())
-                                        .then_some(gpu_backends),
-                                },
-                            }
+                        HubAction::Files { repo_id } => {
+                            Command::ListHubModelFiles { repo_id }
                         }
-                        JoshuaAction::Remove { instance } => {
-                            let id = joshua_instance_id(&client, &instance).await?;
-                            Command::DeleteJoshuaInstance { id }
-                        }
-                        JoshuaAction::Start {
-                            target,
-                            model_file,
-                            port,
-                        } => {
-                            if let (Some(model_file), Some(port)) = (model_file, port) {
-                                Command::StartJoshua {
-                                    label: target,
-                                    model_file,
-                                    port,
-                                    remote: None,
-                                }
-                            } else {
-                                let id = joshua_instance_id(&client, &target).await?;
-                                Command::StartJoshuaInstance { id }
-                            }
-                        }
-                        JoshuaAction::Stop { instance } => match instance {
-                            Some(selector) => {
-                                let id = joshua_instance_id(&client, &selector).await?;
-                                Command::StopJoshuaInstance { id }
-                            }
-                            None => Command::StopJoshua,
-                        },
-                        JoshuaAction::Restart { instance } => {
-                            let id = joshua_instance_id(&client, &instance).await?;
-                            Command::RestartJoshuaInstance { id }
-                        }
-                        JoshuaAction::Status { instance } => match instance {
-                            Some(selector) => {
-                                let id = joshua_instance_id(&client, &selector).await?;
-                                Command::RefreshJoshuaInstance { id }
-                            }
-                            None => Command::JoshuaStatus,
-                        },
-                        JoshuaAction::Install {
+                        HubAction::Download {
                             instance,
-                            update: _,
-                            no_force,
-                        } => {
-                            let id = joshua_instance_id(&client, &instance).await?;
-                            Command::InstallJoshua {
-                                id,
-                                update: !no_force,
-                            }
-                        }
-                        JoshuaAction::Models { instance } => {
-                            let id = joshua_instance_id(&client, &instance).await?;
-                            let Reply::JoshuaInstance(inst) = client
-                                .call(Command::RefreshJoshuaInstance { id })
-                                .await?
-                                .into_result()?
-                            else {
-                                anyhow::bail!("failed to read Joshua instance models");
-                            };
-                            #[derive(serde::Serialize)]
-                            struct Models {
-                                models: Vec<a206_core::JoshuaModelInfo>,
-                            }
-                            print!(
-                                "{}",
-                                toml::to_string_pretty(&Models {
-                                    models: inst.models
-                                })?
-                            );
-                            return Ok(());
-                        }
-                        JoshuaAction::Load {
-                            instance,
-                            model,
-                            n_ctx,
+                            repo_id,
+                            file_path,
                         } => {
                             let instance_id = joshua_instance_id(&client, &instance).await?;
-                            Command::LoadJoshuaModel {
+                            Command::DownloadHubModel {
                                 instance_id,
-                                model,
-                                n_ctx,
-                            }
-                        }
-                        JoshuaAction::Unload { instance, model_id } => {
-                            let instance_id = joshua_instance_id(&client, &instance).await?;
-                            Command::UnloadJoshuaModel {
-                                instance_id,
-                                model_id,
-                            }
-                        }
-                        JoshuaAction::DeleteModel { instance, path } => {
-                            let instance_id = joshua_instance_id(&client, &instance).await?;
-                            Command::DeleteJoshuaModel { instance_id, path }
-                        }
-                        JoshuaAction::Hub { command } => match command {
-                            JoshuaHubAction::Search { query, limit } => {
-                                Command::SearchModelHub { query, limit }
-                            }
-                            JoshuaHubAction::Files { repo_id } => {
-                                Command::ListHubModelFiles { repo_id }
-                            }
-                            JoshuaHubAction::Download {
-                                instance,
                                 repo_id,
                                 file_path,
-                            } => {
-                                let instance_id = joshua_instance_id(&client, &instance).await?;
-                                Command::DownloadHubModel {
-                                    instance_id,
-                                    repo_id,
-                                    file_path,
-                                }
                             }
-                        },
+                        }
                     },
                     Action::Snapshot => Command::Snapshot,
                     Action::New { title, mode } => Command::CreateThread {
@@ -2469,133 +2166,25 @@ mod native {
             );
         }
         #[test]
-        fn joshua_cli_parses_multi_instance_and_hub_subcommands() {
-            use super::{Action, Args, JoshuaAction, JoshuaHubAction};
+        fn hub_cli_parses_search_and_files() {
+            use super::{Action, Args, HubAction};
             use clap::Parser;
-            let add = Args::try_parse_from([
-                "agent206",
-                "joshua",
-                "add",
-                "GPU Box",
-                "--remote",
-                "ssh://me@gpu.example",
-                "--port",
-                "8332",
-                "--device",
-                "cuda",
-            ])
-            .unwrap();
-            assert!(matches!(
-                add.command,
-                Some(Action::Joshua {
-                    command: JoshuaAction::Add { port: 8332, .. }
-                })
-            ));
-            // An embedded instance is local-only: the flag parses on its own
-            // and conflicts with --remote.
-            let embedded =
-                Args::try_parse_from(["agent206", "joshua", "add", "In-process", "--embedded"])
+            let search =
+                Args::try_parse_from(["agent206", "hub", "search", "gguf", "--limit", "5"])
                     .unwrap();
             assert!(matches!(
-                embedded.command,
-                Some(Action::Joshua {
-                    command: JoshuaAction::Add {
-                        embedded: true,
-                        remote: None,
-                        ..
-                    }
-                })
-            ));
-            assert!(
-                Args::try_parse_from([
-                    "agent206",
-                    "joshua",
-                    "add",
-                    "In-process",
-                    "--embedded",
-                    "--remote",
-                    "ssh://me@gpu.example",
-                ])
-                .is_err(),
-                "--embedded and --remote must conflict"
-            );
-            let search = Args::try_parse_from([
-                "agent206", "joshua", "hub", "search", "gguf", "--limit", "5",
-            ])
-            .unwrap();
-            assert!(matches!(
                 search.command,
-                Some(Action::Joshua {
-                    command: JoshuaAction::Hub {
-                        command: JoshuaHubAction::Search { limit: 5, .. }
-                    }
+                Some(Action::Hub {
+                    command: HubAction::Search { limit: 5, .. }
                 })
             ));
-        }
-        #[test]
-        fn joshuas_engine_host_is_not_taken_for_a_gateway() {
-            use super::{Action, Args, JoshuaAction, engine_host_is_not_a_gateway};
-            use clap::Parser;
-            let parse = |words: &[&str]| {
-                let argv: Vec<std::ffi::OsString> = std::iter::once("agent206")
-                    .chain(words.iter().copied())
-                    .map(Into::into)
-                    .collect();
-                let mut args = Args::try_parse_from(&argv).unwrap();
-                engine_host_is_not_a_gateway(&mut args, &argv).map(|()| args)
-            };
-            let engine = |args: &Args| match &args.command {
-                Some(Action::Joshua {
-                    command: JoshuaAction::Add { remote, .. },
-                }) => remote.clone(),
-                _ => panic!("not joshua add"),
-            };
-            // The engine's host only, beside a named gateway.
-            let add = parse(&[
-                "--gateway",
-                "lab",
-                "joshua",
-                "add",
-                "GPU",
-                "--remote",
-                "ssh://me@gpu",
-            ])
-            .unwrap();
-            assert_eq!(add.gateway.as_deref(), Some("lab"));
-            assert_eq!(add.remote, None);
-            assert_eq!(engine(&add).as_deref(), Some("ssh://me@gpu"));
-            // A gateway only: the engine runs on that gateway's own computer.
-            for words in [
-                &["--remote", "ssh://me@gw", "joshua", "add", "GPU"][..],
-                &[
-                    "--remote=ssh://me@gw",
-                    "--data-dir",
-                    "/p",
-                    "joshua",
-                    "add",
-                    "GPU",
-                ][..],
-            ] {
-                let add = parse(words).unwrap();
-                assert_eq!(add.remote.as_deref(), Some("ssh://me@gw"), "{words:?}");
-                assert_eq!(engine(&add), None, "{words:?}");
-            }
-            // Both: clap kept only one, so neither can be trusted.
-            assert!(
-                parse(&[
-                    "--remote",
-                    "ssh://me@gw",
-                    "joshua",
-                    "add",
-                    "GPU",
-                    "--remote",
-                    "ssh://me@gpu",
-                ])
-                .is_err()
-            );
-            // Any other command keeps its gateway endpoint wherever written.
-            let status = parse(&["status", "--remote", "ssh://me@gw"]).unwrap();
-            assert_eq!(status.remote.as_deref(), Some("ssh://me@gw"));
+            let files = Args::try_parse_from(["agent206", "hub", "files", "org/repo"]).unwrap();
+            assert!(matches!(
+                files.command,
+                Some(Action::Hub {
+                    command: HubAction::Files { .. }
+                })
+            ));
         }
         #[test]
         fn gateway_setup_takes_a_name_and_gateway_is_global() {

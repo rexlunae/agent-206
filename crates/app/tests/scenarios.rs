@@ -7,8 +7,10 @@
 #![forbid(unsafe_code)]
 mod support;
 
-use a206_core::{Command as GatewayCommand, JoshuaRunState, Mode, ModelKey, Reply, Role};
-use a206_protocol::{HEADER, Request, Response, decode_payload, encode, payload_size};
+use a206_core::{
+    Command as GatewayCommand, JoshuaHost, JoshuaInstanceConfig, JoshuaRunState, Mode, ModelKey,
+    Reply, Role,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,12 +18,8 @@ use std::{
     path::Path,
     time::Duration,
 };
-use support::{App, TIMEOUT, capture, checked};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-    process::Command,
-};
+use support::{App, TIMEOUT, capture, checked, gateway_call};
+use tokio::process::Command;
 use uuid::Uuid;
 
 async fn compile_joshua_twin(directory: &Path) -> Result<()> {
@@ -39,32 +37,6 @@ fn available_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port())
-}
-
-async fn gateway_call(root: &Path, body: GatewayCommand) -> Result<Reply> {
-    let mut stream = UnixStream::connect(root.join("gateway.sock"))
-        .await
-        .context("connect gateway socket")?;
-    let frame = encode(&Request {
-        id: Uuid::new_v4(),
-        body,
-    })?;
-    stream.write_all(&frame).await?;
-    stream.flush().await?;
-    let mut header = [0u8; HEADER];
-    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut header))
-        .await
-        .context("gateway header timed out")??;
-    let size = payload_size(&header)?;
-    let mut payload = vec![0u8; size];
-    tokio::time::timeout(TIMEOUT, stream.read_exact(&mut payload))
-        .await
-        .context("gateway payload timed out")??;
-    let response: Response<Reply> = decode_payload(&payload)?;
-    match response.body {
-        Reply::Error(report) => anyhow::bail!("gateway rejected command: {}", report.message),
-        reply => Ok(reply),
-    }
 }
 
 /// Journey: dirty shell environment with ambient `JOSHUA_API_KEY` ->
@@ -117,18 +89,34 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
     let port = available_port()?;
     let instance_name = format!("Local Joshua {}", Uuid::new_v4().simple());
 
-    app.cli(&[
-        "joshua",
-        "add",
-        &instance_name,
-        "--port",
-        &port.to_string(),
-        "--models-dir",
-        models_dir.to_str().context("models_dir utf8")?,
-    ])
-    .await?;
+    let Reply::JoshuaInstance(instance) = gateway_call(
+        &app.root,
+        GatewayCommand::SaveJoshuaInstance {
+            config: JoshuaInstanceConfig {
+                id: Uuid::new_v4(),
+                name: instance_name.clone(),
+                host: JoshuaHost::Local,
+                embedded: false,
+                local_port: port,
+                models_dir: models_dir.to_str().context("models_dir utf8")?.to_owned(),
+                options: Default::default(),
+                credential: None,
+                auto_register_provider: true,
+                build_backends: None,
+            },
+        },
+    )
+    .await?
+    else {
+        anyhow::bail!("expected Joshua instance reply");
+    };
+    let instance_id = instance.config.id;
 
-    app.cli(&["joshua", "start", &instance_name]).await?;
+    gateway_call(
+        &app.root,
+        GatewayCommand::StartJoshuaInstance { id: instance_id },
+    )
+    .await?;
 
     let snapshot = app.snapshot().await?;
     let inst = snapshot
@@ -164,14 +152,14 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
     // Explicitly load the model through the management API with its own context
     // window and verify both live status and the provider catalog see it.
     let load_ctx = 2048u64;
-    app.cli(&[
-        "joshua",
-        "load",
-        &instance_name,
-        &model_stem,
-        "--n-ctx",
-        &load_ctx.to_string(),
-    ])
+    gateway_call(
+        &app.root,
+        GatewayCommand::LoadJoshuaModel {
+            instance_id,
+            model: model_stem.clone(),
+            n_ctx: Some(load_ctx as u32),
+        },
+    )
     .await?;
     let loaded_snapshot = app.snapshot().await?;
     let loaded_inst = loaded_snapshot
@@ -240,9 +228,19 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
     .context("timed out waiting for Joshua chat reply")?;
     reply_arrived?;
 
-    app.cli(&["joshua", "unload", &instance_name, &model_stem])
-        .await?;
-    app.cli(&["joshua", "stop", &instance_name]).await?;
+    gateway_call(
+        &app.root,
+        GatewayCommand::UnloadJoshuaModel {
+            instance_id,
+            model_id: model_stem.clone(),
+        },
+    )
+    .await?;
+    gateway_call(
+        &app.root,
+        GatewayCommand::StopJoshuaInstance { id: instance_id },
+    )
+    .await?;
     let stopped = app.snapshot().await?;
     let stopped_inst = stopped
         .joshua_instances
@@ -295,22 +293,34 @@ async fn scenario_stopped_joshua_reports_unavailable_until_started() -> Result<(
     let port = available_port()?;
     let instance_name = format!("Stopped Joshua {}", Uuid::new_v4().simple());
 
-    app.cli(&[
-        "joshua",
-        "add",
-        &instance_name,
-        "--port",
-        &port.to_string(),
-        "--models-dir",
-        models_dir.to_str().context("models_dir utf8")?,
-    ])
-    .await?;
+    let Reply::JoshuaInstance(created) = gateway_call(
+        &app.root,
+        GatewayCommand::SaveJoshuaInstance {
+            config: JoshuaInstanceConfig {
+                id: Uuid::new_v4(),
+                name: instance_name.clone(),
+                host: JoshuaHost::Local,
+                embedded: false,
+                local_port: port,
+                models_dir: models_dir.to_str().context("models_dir utf8")?.to_owned(),
+                options: Default::default(),
+                credential: None,
+                auto_register_provider: true,
+                build_backends: None,
+            },
+        },
+    )
+    .await?
+    else {
+        anyhow::bail!("expected Joshua instance reply");
+    };
+    let instance_id = created.config.id;
 
     let before = app.snapshot().await?;
     let inst = before
         .joshua_instances
         .iter()
-        .find(|i| i.config.name == instance_name)
+        .find(|i| i.config.id == instance_id)
         .context("Joshua instance missing")?;
     ensure!(
         matches!(inst.run_state, JoshuaRunState::Stopped),
@@ -327,7 +337,11 @@ async fn scenario_stopped_joshua_reports_unavailable_until_started() -> Result<(
     );
 
     // Once started, refreshing immediately discovers the live model catalog.
-    app.cli(&["joshua", "start", &instance_name]).await?;
+    gateway_call(
+        &app.root,
+        GatewayCommand::StartJoshuaInstance { id: instance_id },
+    )
+    .await?;
     let Reply::Catalog(catalog) = toml::from_str(
         &app.cli(&["refresh-models", &provider_id.to_string()])
             .await?,
@@ -341,7 +355,11 @@ async fn scenario_stopped_joshua_reports_unavailable_until_started() -> Result<(
         catalog.models
     );
 
-    app.cli(&["joshua", "stop", &instance_name]).await?;
+    gateway_call(
+        &app.root,
+        GatewayCommand::StopJoshuaInstance { id: instance_id },
+    )
+    .await?;
     app.shutdown().await
 }
 

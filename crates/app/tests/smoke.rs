@@ -7,11 +7,11 @@ mod support;
 #[path = "fixtures/joshua.rs"]
 #[allow(dead_code)]
 mod joshua_fixture;
-use a206_core::Reply;
+use a206_core::{Command as GatewayCommand, Reply};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, ffi::OsString, path::Path, process::Stdio, time::Duration};
-use support::{App, TIMEOUT, capture, checked};
+use support::{App, TIMEOUT, capture, checked, gateway_call};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -511,14 +511,15 @@ async fn joshua_lifecycle_smoke() -> Result<()> {
     let user = app.snapshot().await?.settings.providers.remove(0);
     let mut previous_model = None;
     for _ in 0..2 {
-        app.cli(&[
-            "joshua",
-            "start",
-            &uuid::Uuid::new_v4().to_string(),
-            &filename,
-            "--port",
-            &available_port()?.to_string(),
-        ])
+        gateway_call(
+            &app.root,
+            GatewayCommand::StartJoshua {
+                label: uuid::Uuid::new_v4().to_string(),
+                model_file: filename.clone(),
+                port: available_port()?,
+                remote: None,
+            },
+        )
         .await?;
         let current = app.snapshot().await?;
         let managed = current
@@ -574,7 +575,7 @@ async fn joshua_lifecycle_smoke() -> Result<()> {
             app.snapshot().await?.settings.providers,
             current.settings.providers
         );
-        app.cli(&["joshua", "stop"]).await?;
+        gateway_call(&app.root, GatewayCommand::StopJoshua).await?;
         let stopped = app.snapshot().await?;
         assert_eq!(stopped.settings.providers, vec![user.clone()]);
         ensure!(
