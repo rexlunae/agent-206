@@ -37,9 +37,8 @@ which needs `git_write` and `write_workspace` together, and `agent206.web` (`plu
 (the user's search services, docs/run-engine.md), `fetch_url` (the raw
 response) and `read_web_page` tools under the `web` grant, and
 `download_file`, which needs `web` and `write_workspace` together and so asks
-before it runs unless the user allows it. A fresh install grants both;
-an existing install offers `download_file` once the user grants
-`write_workspace` to the extension on the Extensions page. `web` (D-24) lets
+before it runs unless the user allows it. Fresh installs and updates
+grant both, unless the user withheld `network` (and so `web`). `web` (D-24) lets
 an extension fetch any public HTTPS page through the `web_fetch` host call,
 which goes through the same guard as `fetch` but needs no `hosts`; `network`
 with declared `hosts` stays the way to reach only named hosts. Only the bundled
@@ -268,8 +267,11 @@ against the stored grant at the moment of the call. Revoking stops an
 invocation already running, and disabling refuses every host call, state and
 logs included. A grant
 is always a subset of what the current manifest requests, so an updated
-extension, bundled or installed, never inherits a newly requested
-capability, except that a grant of `network` carries `web` (D-24, INT-084). Disabling an extension
+installed extension never inherits a newly requested capability. A bundled
+extension, which ships with the gateway, is granted a capability it newly
+requests as on a fresh install, since the user never saw it to withhold it;
+one the user saw and withheld stays withheld, and `web` is carried only by a
+grant of `network` (D-24, INT-084). Disabling an extension
 stops all of its calls. Agents cannot grant, enable or approve anything.
 
 ### Guest exports and imports
