@@ -15,8 +15,12 @@
 
 #[cfg(unix)]
 mod embedded;
+#[cfg(unix)]
+mod exposure;
 
 #[cfg(unix)]
 pub use embedded::{
     EmbeddedError, EmbeddedServer, check, check_daemon, gpu_backends, option_catalog, serve_flags,
 };
+#[cfg(unix)]
+pub use exposure::{KeyCheck, KeyVerdict};

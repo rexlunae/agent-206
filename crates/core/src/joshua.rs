@@ -399,6 +399,10 @@ pub struct JoshuaInstanceConfig {
     /// builds the host's recommended backends, probed at install time.
     #[serde(default)]
     pub build_backends: Option<Vec<JoshuaBackend>>,
+    /// Serve some of an embedded instance's API to outside tools on an
+    /// address of the user's choosing (INT-113). Embedded instances only.
+    #[serde(default)]
+    pub expose: Option<JoshuaExposure>,
 }
 
 impl JoshuaInstanceConfig {
@@ -410,6 +414,177 @@ impl JoshuaInstanceConfig {
     /// OpenAI-compatible API base URL (`http://127.0.0.1:<local_port>/v1`).
     pub fn api_base_url(&self) -> String {
         format!("http://127.0.0.1:{}/v1", self.local_port)
+    }
+}
+
+/// One family of Joshua's routes, served or not as a whole (Joshua's own
+/// `server::ApiFamily`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoshuaApi {
+    /// OpenAI: models, chat and text completions, embeddings, responses.
+    OpenAi,
+    /// Anthropic: messages and token counting.
+    Anthropic,
+    /// Ollama: chat, generate, embeddings, tags, ps, show, version.
+    Ollama,
+    /// llama.cpp's server: completion, infill, tokenize, props, slots.
+    LlamaCpp,
+    /// Reranking and scoring (vLLM, Jina, Cohere).
+    Rerank,
+    /// Whisper transcription and translation.
+    Audio,
+    /// Status and metrics.
+    Ops,
+    /// Loading, unloading, pulling and deleting models.
+    Management,
+    /// Server-wide LoRA adapters.
+    Lora,
+}
+
+impl JoshuaApi {
+    pub const ALL: [Self; 9] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Ollama,
+        Self::LlamaCpp,
+        Self::Rerank,
+        Self::Audio,
+        Self::Ops,
+        Self::Management,
+        Self::Lora,
+    ];
+
+    /// The families an exposure serves unless the user picks others: the
+    /// inference APIs outside tools speak. Status, model management and LoRA
+    /// adapters change or reveal the server itself, so they are off.
+    pub const COMPATIBLE: [Self; 6] = [
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Ollama,
+        Self::LlamaCpp,
+        Self::Rerank,
+        Self::Audio,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Ollama => "Ollama",
+            Self::LlamaCpp => "llama.cpp server",
+            Self::Rerank => "Rerank and score",
+            Self::Audio => "Audio transcription",
+            Self::Ops => "Status and metrics",
+            Self::Management => "Model management",
+            Self::Lora => "LoRA adapters",
+        }
+    }
+
+    /// Whether serving this family lets a caller change the server (load,
+    /// pull or delete models, swap adapters) rather than only use it.
+    pub fn changes_server(self) -> bool {
+        matches!(self, Self::Management | Self::Lora)
+    }
+}
+
+/// The certificate an exposure serves HTTPS with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoshuaExposureTls {
+    /// Self-signed for the listen address, generated once and kept in the
+    /// profile, so its fingerprint stays the same across restarts.
+    #[default]
+    Generated,
+    /// The user's own PEM certificate chain and private key.
+    Files { cert: String, key: String },
+    /// Plain HTTP: only for a loopback listen address.
+    Off,
+}
+
+/// Serving an embedded instance's API to outside tools (INT-113).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaExposure {
+    /// `host:port` to listen on, such as `0.0.0.0:11500` or `[::]:11500`.
+    pub listen: String,
+    /// The route families served there.
+    pub apis: Vec<JoshuaApi>,
+    /// Vault credential (an API key or token) callers present as
+    /// `Authorization: Bearer` or `x-api-key`. The broker compares it; the
+    /// gateway never holds its value. It must be bound to [`Self::origin`].
+    pub credential: String,
+    #[serde(default)]
+    pub tls: JoshuaExposureTls,
+}
+
+/// Where a running instance is served to outside tools, as its start found.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaExposed {
+    /// The base URL outside tools use, such as `https://0.0.0.0:11500`.
+    pub url: String,
+    /// The SHA-256 fingerprint of the HTTPS certificate (`AB:CD:…`), to
+    /// compare with what a client is shown; `None` over plain HTTP.
+    pub fingerprint: Option<String>,
+}
+
+/// Why an exposure's settings cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JoshuaExposureError {
+    #[error("`{0}` is not a host:port address to listen on")]
+    Listen(String),
+    #[error("choose at least one API to serve")]
+    NoApis,
+    #[error("name the vault credential outside tools must present")]
+    NoCredential,
+    #[error("plain HTTP is allowed only on a loopback address; use HTTPS for {0}")]
+    PlainHttp(String),
+    #[error("give both a certificate and a key file")]
+    TlsFiles,
+    #[error("only an embedded Joshua can be served to outside tools")]
+    NotEmbedded,
+}
+
+impl JoshuaExposure {
+    /// The parsed listen address.
+    pub fn address(&self) -> Result<std::net::SocketAddr, JoshuaExposureError> {
+        self.listen
+            .trim()
+            .parse()
+            .map_err(|_| JoshuaExposureError::Listen(self.listen.clone()))
+    }
+
+    /// `https://host:port` (or `http://` without TLS): the origin the
+    /// credential must be bound to in the vault.
+    pub fn origin(&self) -> Result<String, JoshuaExposureError> {
+        let addr = self.address()?;
+        let scheme = if self.tls == JoshuaExposureTls::Off {
+            "http"
+        } else {
+            "https"
+        };
+        Ok(format!("{scheme}://{addr}"))
+    }
+
+    /// Check the settings on their own.
+    pub fn validate(&self) -> Result<(), JoshuaExposureError> {
+        let addr = self.address()?;
+        if self.apis.is_empty() {
+            return Err(JoshuaExposureError::NoApis);
+        }
+        if self.credential.trim().is_empty() {
+            return Err(JoshuaExposureError::NoCredential);
+        }
+        match &self.tls {
+            JoshuaExposureTls::Off if !addr.ip().is_loopback() => {
+                Err(JoshuaExposureError::PlainHttp(self.listen.clone()))
+            }
+            JoshuaExposureTls::Files { cert, key }
+                if cert.trim().is_empty() || key.trim().is_empty() =>
+            {
+                Err(JoshuaExposureError::TlsFiles)
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -488,6 +663,10 @@ pub struct JoshuaInstanceState {
     pub config: JoshuaInstanceConfig,
     #[serde(default)]
     pub run_state: JoshuaRunState,
+    /// Where the last start served the instance to outside tools (INT-113);
+    /// meaningful only while it is running.
+    #[serde(default)]
+    pub exposed: Option<JoshuaExposed>,
     /// Detected `joshua --version` output on this host, if checked.
     #[serde(default)]
     pub installed_version: Option<String>,
@@ -571,6 +750,7 @@ impl JoshuaInstanceState {
         Self {
             config,
             run_state: JoshuaRunState::Stopped,
+            exposed: None,
             installed_version: None,
             binary_path: None,
             provider_id: None,

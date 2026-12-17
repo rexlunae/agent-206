@@ -774,7 +774,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::AgentNamed { .. }
             | Request::StoreKey
             | Request::EnvironmentRelay { .. }
-            | Request::SharedProviders,
+            | Request::SharedProviders
+            | Request::CheckInbound { .. },
         )
         | (Role::Gateway | Role::User, Request::RevokeLease { .. }) => {}
         (Role::Gateway, _)
@@ -802,7 +803,8 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
             | Request::AgentNamed { .. }
             | Request::StoreKey
             | Request::EnvironmentRelay { .. }
-            | Request::SharedProviders,
+            | Request::SharedProviders
+            | Request::CheckInbound { .. },
         ) => {
             return Err(BrokerError::Forbidden);
         }
@@ -1569,6 +1571,30 @@ fn handle(shared: &Shared, session: &mut Session, request: Request) -> Handled {
                 .check_destination(&credential, &destination)
                 .map_err(vault_error)?;
             ok()
+        }
+        Request::CheckInbound {
+            credential,
+            destination,
+            presented,
+        } => {
+            if session.version < crate::proto::INBOUND_VERSION {
+                return Err(BrokerError::Invalid(InvalidRequest::UnsupportedVersion));
+            }
+            let (vault, _) = paired(shared, session)?;
+            // Bound like a provider call: only a credential the user bound to
+            // this server's origin opens it.
+            let matched = vault
+                .use_for_destination(&credential, &destination, |secret| {
+                    secret.expose(|value| inbound_matches(value, presented.expose()))
+                })
+                .map_err(vault_error)?;
+            if !matched {
+                tracing::info!(
+                    destination = destination.as_str(),
+                    "outside caller presented a key that does not match"
+                );
+            }
+            Ok(Outcome::Reply(Reply::Inbound(matched)))
         }
         Request::AgentNamed { agent } => {
             if session.version < crate::proto::AGENT_USE_VERSION {
@@ -2911,6 +2937,14 @@ fn validate_socket_path(path: &Path) -> std::io::Result<()> {
                 error.into()
             }
         })
+}
+
+/// Whether a presented key equals the stored one. Both are hashed first and
+/// the digests compared, so response timing reveals nothing about which
+/// bytes of the stored value a guess got right.
+fn inbound_matches(stored: &str, presented: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(stored.as_bytes()) == Sha256::digest(presented.as_bytes())
 }
 
 #[cfg(test)]

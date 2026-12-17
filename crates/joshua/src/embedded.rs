@@ -47,6 +47,12 @@ pub enum EmbeddedError {
         #[source]
         source: std::io::Error,
     },
+    #[error("could not listen on {addr} to serve Joshua to outside tools")]
+    ExposeBind {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 impl EmbeddedError {
@@ -64,6 +70,10 @@ impl EmbeddedError {
                 ErrorKind::Conflict
             }
             Self::Bind { .. } => ErrorKind::Unavailable,
+            Self::ExposeBind { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
+                ErrorKind::Conflict
+            }
+            Self::ExposeBind { .. } => ErrorKind::Unavailable,
         }
     }
 }
@@ -151,9 +161,23 @@ pub fn check_daemon(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> 
 /// A running embedded Joshua server in this process.
 pub struct EmbeddedServer {
     addr: SocketAddr,
+    /// The served state, shared with any router exposed to outside tools.
+    state: joshua::server::AppState,
     shutdown: CancellationToken,
     task: JoinHandle<Result<(), std::io::Error>>,
+    /// The listener serving outside tools, while there is one (INT-113).
+    exposed: Option<Exposed>,
 }
+
+/// A listener serving some of the API to outside tools.
+struct Exposed {
+    addr: SocketAddr,
+    handle: axum_server::Handle<SocketAddr>,
+    task: JoinHandle<Result<(), std::io::Error>>,
+}
+
+/// How long a stop waits for in-flight requests before it cuts them off.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl EmbeddedServer {
     /// Start serving `models_dir` (already resolved on this host) on the
@@ -186,7 +210,8 @@ impl EmbeddedServer {
             .await
             .map_err(EmbeddedError::PrepareTask)?
             .map_err(EmbeddedError::Prepare)?;
-        let router = joshua::server::create_router(prepared.state);
+        let state = prepared.state;
+        let router = joshua::server::create_router(state.clone());
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -201,14 +226,75 @@ impl EmbeddedServer {
         );
         Ok(Self {
             addr,
+            state,
             shutdown,
             task,
+            exposed: None,
         })
     }
 
     /// The loopback address the embedded server is bound to.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// A router for outside tools (INT-113): this server's own state, so the
+    /// same models and caches, with only `apis` mounted and every request
+    /// behind `check`. The caller serves it on the listener it chose.
+    pub fn exposed_router(
+        &self,
+        apis: &[a206_core::JoshuaApi],
+        check: std::sync::Arc<dyn crate::KeyCheck>,
+    ) -> axum::Router {
+        crate::exposure::router(self.state.clone(), apis, check)
+    }
+
+    /// Serve [`Self::exposed_router`] on `addr`, over HTTPS with `tls` when
+    /// given, until this server stops (INT-113). Replaces an earlier one.
+    /// Returns the bound address (a port of 0 asks the system for one).
+    pub async fn expose(
+        &mut self,
+        addr: SocketAddr,
+        tls: Option<axum_server::tls_rustls::RustlsConfig>,
+        apis: &[a206_core::JoshuaApi],
+        check: std::sync::Arc<dyn crate::KeyCheck>,
+    ) -> Result<SocketAddr, EmbeddedError> {
+        if let Some(earlier) = self.exposed.take() {
+            earlier.stop().await;
+        }
+        let bound = std::net::TcpListener::bind(addr)
+            .and_then(|listener| {
+                listener.set_nonblocking(true)?;
+                let bound = listener.local_addr()?;
+                Ok((listener, bound))
+            })
+            .map_err(|source| EmbeddedError::ExposeBind { addr, source });
+        let (listener, bound) = bound?;
+        let router = self.exposed_router(apis, check);
+        let handle = axum_server::Handle::new();
+        let server = match tls {
+            Some(tls) => axum_server::from_tcp_rustls(listener, tls).map(|server| {
+                let server = server.handle(handle.clone());
+                tokio::spawn(async move { server.serve(router.into_make_service()).await })
+            }),
+            None => axum_server::from_tcp(listener).map(|server| {
+                let server = server.handle(handle.clone());
+                tokio::spawn(async move { server.serve(router.into_make_service()).await })
+            }),
+        };
+        let task = server.map_err(|source| EmbeddedError::ExposeBind { addr, source })?;
+        tracing::info!(addr = %bound, "embedded Joshua served to outside tools");
+        self.exposed = Some(Exposed {
+            addr: bound,
+            handle,
+            task,
+        });
+        Ok(bound)
+    }
+
+    /// Where outside tools reach this server, while it is exposed.
+    pub fn exposed_addr(&self) -> Option<SocketAddr> {
+        self.exposed.as_ref().map(|exposed| exposed.addr)
     }
 
     /// Whether the server task is still serving (not finished or aborted).
@@ -218,17 +304,19 @@ impl EmbeddedServer {
 
     /// Gracefully stop serving and wait for the accept loop to end.
     pub async fn stop(mut self) {
+        if let Some(exposed) = self.exposed.take() {
+            exposed.stop().await;
+        }
         self.shutdown.cancel();
         // Bounded: graceful shutdown can wait on in-flight requests, and a
         // stop must not hang the gateway. An unfinished task is aborted.
-        let joined =
-            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut self.task).await {
-                Ok(joined) => joined,
-                Err(_) => {
-                    self.task.abort();
-                    (&mut self.task).await
-                }
-            };
+        let joined = match tokio::time::timeout(STOP_GRACE, &mut self.task).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                self.task.abort();
+                (&mut self.task).await
+            }
+        };
         match joined {
             Ok(Ok(())) => {}
             Ok(Err(err)) => tracing::warn!(
@@ -247,8 +335,32 @@ impl Drop for EmbeddedServer {
     /// Dropping an embedded server without `stop` (a gateway dropped or
     /// reopened) still releases its port and ends its task.
     fn drop(&mut self) {
+        if let Some(exposed) = &self.exposed {
+            exposed.handle.shutdown();
+            exposed.task.abort();
+        }
         self.shutdown.cancel();
         self.task.abort();
+    }
+}
+
+impl Exposed {
+    /// Stop accepting, give in-flight requests [`STOP_GRACE`], then end.
+    async fn stop(mut self) {
+        self.handle.graceful_shutdown(Some(STOP_GRACE));
+        let joined = match tokio::time::timeout(STOP_GRACE * 2, &mut self.task).await {
+            Ok(joined) => joined,
+            Err(_) => {
+                self.task.abort();
+                (&mut self.task).await
+            }
+        };
+        if let Ok(Err(err)) = joined {
+            tracing::warn!(
+                error = &err as &dyn std::error::Error,
+                "Joshua's listener for outside tools stopped with an I/O error"
+            );
+        }
     }
 }
 
@@ -333,6 +445,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         }
     }
 
@@ -597,5 +710,85 @@ mod tests {
         };
         assert!(matches!(err, EmbeddedError::Bind { port: p, .. } if p == port));
         assert_eq!(err.kind(), a206_core::ErrorKind::Conflict);
+    }
+
+    /// Lets through one key, and reports the vault locked for another.
+    struct Fixed;
+    impl crate::KeyCheck for Fixed {
+        fn check(
+            &self,
+            presented: zeroize::Zeroizing<String>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::KeyVerdict> + Send>>
+        {
+            let verdict = match presented.as_str() {
+                "right" => crate::KeyVerdict::Accepted,
+                "locked" => crate::KeyVerdict::Unavailable,
+                _ => crate::KeyVerdict::Refused,
+            };
+            Box::pin(async move { verdict })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exposed_router_serves_only_its_apis_and_only_to_the_right_key() {
+        use a206_core::JoshuaApi;
+        let dir = tempfile::tempdir().unwrap();
+        let port = free_port().await;
+        let mut server = EmbeddedServer::start(
+            &config(port, JoshuaServeOptions::default()),
+            &dir.path().join("models"),
+        )
+        .await
+        .unwrap();
+        let exposed = server
+            .expose(
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+                &[JoshuaApi::OpenAi],
+                std::sync::Arc::new(Fixed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(server.exposed_addr(), Some(exposed));
+        let base = format!("http://{exposed}");
+        let http = reqwest::Client::new();
+        let get = |path: &str, key: Option<&str>| {
+            let request = http.get(format!("{base}{path}"));
+            let request = match key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            };
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(get("/v1/models", None).await, 401);
+        assert_eq!(get("/v1/models", Some("wrong")).await, 401);
+        assert_eq!(get("/v1/models", Some("locked")).await, 503);
+        assert_eq!(get("/v1/models", Some("right")).await, 200);
+        let anthropic_header = http
+            .get(format!("{base}/v1/models"))
+            .header("x-api-key", "right")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(anthropic_header.as_u16(), 200);
+        // Families left out are not there, even with the right key, and an
+        // unknown route reveals nothing without one.
+        assert_eq!(get("/api/tags", Some("right")).await, 404);
+        assert_eq!(get("/status", Some("right")).await, 404);
+        assert_eq!(get("/api/tags", None).await, 401);
+        // The loopback server the gateway itself uses is unchanged.
+        assert_eq!(
+            http.get(format!("http://127.0.0.1:{port}/api/tags"))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            200
+        );
+        // Stopping the server ends the outside listener too.
+        server.stop().await;
+        assert!(TcpListener::bind(exposed).await.is_ok());
     }
 }

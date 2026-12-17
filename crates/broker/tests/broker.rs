@@ -6356,3 +6356,49 @@ async fn provider_calls_relay_messagepack_negotiation() {
     assert!(stream.msgpack());
     assert!(stream.next().await.unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outside_key_is_checked_against_a_credential_bound_to_the_server() {
+    use a206_vault::Denial;
+    let origin = "https://0.0.0.0:11500".to_owned();
+    let (_dir, root, _task) = start().await;
+    let mut a = user(&root).await;
+    a.call(unlock(&random(), None, true)).await.unwrap();
+    let (name, key) = (random(), random());
+    a.call(Request::PutCredential {
+        name: name.clone(),
+        meta: meta(vec![origin.clone()]),
+        value: WireValue::Single(WireSecret::new(key.clone())),
+        replace: false,
+    })
+    .await
+    .unwrap();
+    let mut gateway = paired_gateway(&mut a, &root).await;
+    let check = |destination: &str, presented: &str| Request::CheckInbound {
+        credential: name.clone(),
+        destination: destination.to_owned(),
+        presented: WireSecret::new(presented.to_owned()),
+    };
+    assert!(matches!(
+        gateway.call(check(&origin, &key)).await,
+        Ok(Reply::Inbound(true))
+    ));
+    assert!(matches!(
+        gateway.call(check(&origin, &format!("{key}x"))).await,
+        Ok(Reply::Inbound(false))
+    ));
+    assert!(matches!(
+        gateway.call(check(&origin, "")).await,
+        Ok(Reply::Inbound(false))
+    ));
+    // Only a credential the user bound to this server's origin opens it.
+    assert_eq!(
+        denied(gateway.call(check("https://elsewhere.test", &key)).await),
+        BrokerError::Denied(Denial::DestinationNotBound)
+    );
+    // Only the paired gateway may ask.
+    assert_eq!(
+        denied(a.call(check(&origin, &key)).await),
+        BrokerError::Forbidden
+    );
+}

@@ -47,12 +47,12 @@ use zeroize::Zeroizing;
 /// an environment use the main profile's providers
 /// ([`Request::EnvironmentRelay`], [`Request::SharedProviders`],
 /// [`ProviderCall::shared`]); 41 negotiates MessagePack bodies for provider calls
-/// ([`ProviderCall::msgpack`]).
+/// ([`ProviderCall::msgpack`]); 42 adds [`Request::CheckInbound`].
 /// A broker accepts greetings from
 /// [`MIN_BROKER_VERSION`] up to this version, and a client falls back to the
 /// newest version an older broker accepts (see `Client::version`), so streams
 /// are only requested from brokers that understand them.
-pub const BROKER_VERSION: u16 = 41;
+pub const BROKER_VERSION: u16 = 42;
 pub use a206_vault_channel::CREDENTIALS_BROKER_VERSION as CREDENTIALS_VERSION;
 /// First version with connection-held source reviews and guarded vault import.
 pub use a206_vault_channel::REVIEWED_IMPORT_BROKER_VERSION as REVIEWED_IMPORT_VERSION;
@@ -148,6 +148,9 @@ pub const SHARED_PROVIDERS_MARKER: &str = "shared-providers.listed";
 /// field and send a MessagePack body labelled as JSON, so a gateway never
 /// sets it for one.
 pub const MSGPACK_VERSION: u16 = 41;
+/// First version that checks a key an outside caller presented to a server
+/// the gateway exposes ([`Request::CheckInbound`], INT-113).
+pub const INBOUND_VERSION: u16 = 42;
 
 /// Whose work a brokered use is for (AUTH-082): the agent, its conversation
 /// and the ticket, if any. The broker refuses the use unless agent access
@@ -903,6 +906,16 @@ pub enum Request {
     /// broker on a relay connection. Answered `SharedProviders`; refused
     /// with `Environment(Relay)` when the environment may not use them.
     SharedProviders,
+    /// Gateway role, version 42: whether `presented`, a key an outside
+    /// caller sent to a server the gateway exposes (INT-113), equals the
+    /// value of `credential`, an API key or token bound to `destination`,
+    /// that server's own origin. Compared in constant time inside the
+    /// broker; the value never leaves it. Answered `Inbound`.
+    CheckInbound {
+        credential: String,
+        destination: String,
+        presented: WireSecret,
+    },
 }
 
 // Native authentication codes retain their existing string wire representation.
@@ -938,6 +951,7 @@ impl std::fmt::Debug for Request {
             Self::StoreKey => "StoreKey",
             Self::EnvironmentRelay { .. } => "EnvironmentRelay",
             Self::SharedProviders => "SharedProviders",
+            Self::CheckInbound { .. } => "CheckInbound",
             Self::Shutdown => "Shutdown",
             Self::StepUp { .. } => "StepUp",
             Self::BeginTotp { .. } => "BeginTotp",
@@ -1275,6 +1289,8 @@ pub enum Reply {
     },
     /// Whether any access list names the agent asked about, since version 26.
     AgentNamed(bool),
+    /// Whether the key an outside caller presented matched, since version 42.
+    Inbound(bool),
     /// Agent-owned credentials by name, with their owner, since version 32.
     Owners(std::collections::BTreeMap<String, String>),
     /// Agent-stored credentials by name, with the agent that stored them,

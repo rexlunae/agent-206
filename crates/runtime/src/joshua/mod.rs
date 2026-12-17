@@ -130,6 +130,10 @@ pub enum JoshuaError {
     #[cfg(unix)]
     #[error("the embedded Joshua server failed")]
     Embedded(#[from] a206_joshua::EmbeddedError),
+    #[error("the settings for serving Joshua to outside tools cannot be used")]
+    Exposure(#[from] a206_core::JoshuaExposureError),
+    #[error("the certificate for serving Joshua to outside tools could not be prepared")]
+    ExposureTls(#[source] crate::web::tls::TlsError),
 }
 
 impl crate::error::Classified for JoshuaError {
@@ -154,7 +158,9 @@ impl crate::error::Classified for JoshuaError {
             | Self::ModelEscapes
             | Self::EmbeddedHost
             | Self::EmbeddedCredential
-            | Self::EmbeddedInstall => ErrorKind::InvalidRequest,
+            | Self::EmbeddedInstall
+            | Self::Exposure(_) => ErrorKind::InvalidRequest,
+            Self::ExposureTls(err) => return crate::error::classify(err),
             Self::MissingModel(_) => return None,
             Self::Api(err) => return crate::error::classify(err),
             #[cfg(unix)]
@@ -405,6 +411,14 @@ pub fn validate_instance_config(config: &JoshuaInstanceConfig) -> Result<()> {
                 name: flag.name.clone(),
             });
         }
+    }
+    if let Some(expose) = &config.expose {
+        // Only an engine in this process has a router the gateway can serve
+        // on another listener; a separate process serves its own.
+        if !config.embedded {
+            return Err(a206_core::JoshuaExposureError::NotEmbedded.into());
+        }
+        expose.validate()?;
     }
     if config.embedded {
         // The engine runs in this gateway process: there is no SSH account to
@@ -868,6 +882,70 @@ impl Manager {
             return Ok(false);
         }
         self.stop_instance(id).await
+    }
+
+    /// Serve a running embedded instance to outside tools as its settings
+    /// say (INT-113), every request's key checked by `check`. `None` when
+    /// the instance has no exposure or is not running embedded here.
+    #[cfg(unix)]
+    pub async fn expose_instance(
+        &mut self,
+        config: &JoshuaInstanceConfig,
+        root: &Path,
+        check: std::sync::Arc<dyn a206_joshua::KeyCheck>,
+    ) -> Result<Option<a206_core::JoshuaExposed>> {
+        let Some(expose) = &config.expose else {
+            return Ok(None);
+        };
+        expose.validate()?;
+        let Some(ManagedProcess {
+            kind: ManagedKind::Embedded(server),
+            ..
+        }) = self.processes.get_mut(&config.id)
+        else {
+            return Ok(None);
+        };
+        let addr = expose.address()?;
+        let certificate = match &expose.tls {
+            a206_core::JoshuaExposureTls::Off => None,
+            a206_core::JoshuaExposureTls::Generated => {
+                Some(crate::web::tls::Certificate::Generated)
+            }
+            a206_core::JoshuaExposureTls::Files { cert, key } => {
+                Some(crate::web::tls::Certificate::Files {
+                    cert: cert.trim().into(),
+                    key: key.trim().into(),
+                })
+            }
+        };
+        let (tls, fingerprint) = match certificate {
+            Some(certificate) => {
+                let loaded = crate::web::tls::load(
+                    root,
+                    &certificate_names(addr),
+                    &certificate,
+                    std::time::SystemTime::now(),
+                )
+                .map_err(JoshuaError::ExposureTls)?;
+                (
+                    Some(axum_server::tls_rustls::RustlsConfig::from_config(
+                        loaded.config,
+                    )),
+                    Some(loaded.fingerprint),
+                )
+            }
+            None => (None, None),
+        };
+        let bound = server.expose(addr, tls, &expose.apis, check).await?;
+        let scheme = if fingerprint.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        Ok(Some(a206_core::JoshuaExposed {
+            url: format!("{scheme}://{bound}"),
+            fingerprint,
+        }))
     }
 
     /// Stop a gateway-owned Joshua instance. Returns `Ok(true)` if a managed instance was stopped.
@@ -1880,6 +1958,17 @@ pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
     valid_filename(&folder).then_some(folder)
 }
 
+/// The names a generated certificate for an exposure covers: its address,
+/// or `localhost` and the loopback addresses when it listens on all of them.
+#[cfg(unix)]
+fn certificate_names(addr: std::net::SocketAddr) -> Vec<String> {
+    if addr.ip().is_unspecified() {
+        vec!["localhost".into(), "127.0.0.1".into(), "::1".into()]
+    } else {
+        vec![addr.ip().to_string()]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1936,6 +2025,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         assert!(validate_instance_config(&cfg).is_ok());
 

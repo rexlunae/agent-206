@@ -796,6 +796,52 @@ pub struct Gateway {
     lends: lending::InFlight,
 }
 /// The broker pairing this gateway holds, with the connection that anchors it.
+/// Checks the keys outside tools present to an exposed Joshua (INT-113)
+/// with the vault broker, through whatever pairing the gateway holds when
+/// each request arrives. The credential's value stays in the broker.
+#[cfg(unix)]
+struct VaultKeyCheck {
+    root: std::path::PathBuf,
+    pairing: Arc<Mutex<Option<Paired>>>,
+    credential: String,
+    destination: String,
+}
+
+#[cfg(unix)]
+impl a206_joshua::KeyCheck for VaultKeyCheck {
+    fn check(
+        &self,
+        presented: zeroize::Zeroizing<String>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = a206_joshua::KeyVerdict> + Send>> {
+        let pairing = self
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|paired| paired.as_ref().map(|paired| paired.pairing.clone()));
+        let root = self.root.clone();
+        let credential = self.credential.clone();
+        let destination = self.destination.clone();
+        Box::pin(async move {
+            match provider::check_inbound(
+                &root,
+                pairing.as_ref(),
+                credential,
+                destination,
+                presented,
+            )
+            .await
+            {
+                Ok(true) => a206_joshua::KeyVerdict::Accepted,
+                Ok(false) => a206_joshua::KeyVerdict::Refused,
+                Err(err) => {
+                    crate::error::handle("check_joshua_outside_key", &err);
+                    a206_joshua::KeyVerdict::Unavailable
+                }
+            }
+        })
+    }
+}
+
 struct Paired {
     pairing: BrokerPairing,
     _anchor: provider::PairingAnchor,
@@ -1810,11 +1856,43 @@ impl Gateway {
 
         let auth = self.joshua_auth(&config)?;
 
-        let (pid, generation) = {
+        let (pid, generation, exposed) = {
             let mut manager = self.joshua.lock().await;
-            manager
+            let (pid, generation) = manager
                 .start_instance(&config, build.as_deref(), &root)
-                .await?
+                .await?;
+            // Serving it to outside tools is part of the start: a listener
+            // that cannot open stops the instance rather than leave it
+            // running without what its settings ask for (INT-113).
+            #[cfg(unix)]
+            let exposed = {
+                let check = std::sync::Arc::new(VaultKeyCheck {
+                    root: root.clone(),
+                    pairing: self.pairing.clone(),
+                    credential: config
+                        .expose
+                        .as_ref()
+                        .map(|expose| expose.credential.trim().to_owned())
+                        .unwrap_or_default(),
+                    destination: config
+                        .expose
+                        .as_ref()
+                        .and_then(|expose| expose.origin().ok())
+                        .unwrap_or_default(),
+                });
+                match manager.expose_instance(&config, &root, check).await {
+                    Ok(exposed) => exposed,
+                    Err(err) => {
+                        if let Err(stop) = manager.stop_instance(id).await {
+                            crate::error::handle("stop_joshua_after_exposure", &stop);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            };
+            #[cfg(not(unix))]
+            let exposed = None;
+            (pid, generation, exposed)
         };
 
         // Mark Starting immediately so the process stays controllable even if interrupted.
@@ -1952,6 +2030,7 @@ impl Gateway {
                 .find(|i| i.config.id == id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
             instance.run_state = run_state;
+            instance.exposed = exposed;
             instance.models = models;
             if detection.installed_version.is_some() {
                 instance.installed_version = detection.installed_version;
@@ -2023,6 +2102,7 @@ impl Gateway {
                 .find(|i| i.config.id == id)
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
             instance.run_state = run_state;
+            instance.exposed = None;
             if let Some(models) = models {
                 instance.models = models;
             }
@@ -6414,6 +6494,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let reply = g
             .request(Request {
@@ -6441,6 +6522,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let err = g
             .request(Request {
@@ -6473,6 +6555,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let reply = g
             .request(Request {
@@ -6516,6 +6599,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -6632,6 +6716,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -6718,6 +6803,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -6823,6 +6909,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         g.request(Request {
             id: Id::new_v4(),
@@ -6908,6 +6995,7 @@ mod tests {
                     credential: None,
                     auto_register_provider: false,
                     build_backends: None,
+                    expose: None,
                 },
             },
         })
@@ -7425,6 +7513,7 @@ mod tests {
             credential: Some("joshua-token".into()),
             auto_register_provider: false,
             build_backends: None,
+            expose: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -7490,6 +7579,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         };
         let Reply::JoshuaInstance(saved) = g
             .request(Request {
@@ -7578,6 +7668,116 @@ mod tests {
         assert!(rebound.is_ok(), "the port was not released: {rebound:?}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exposed_embedded_joshua_checks_outside_keys_and_closes_with_the_instance() {
+        let root = tempfile::tempdir().unwrap();
+        let free = || {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let (port, outside) = (free(), free());
+        let g = Gateway::open(root.path()).unwrap();
+        let id = Id::new_v4();
+        let mut cfg = JoshuaInstanceConfig {
+            id,
+            name: "Exposed Joshua".into(),
+            host: JoshuaHost::Local,
+            embedded: true,
+            local_port: port,
+            models_dir: root.path().join("models").to_string_lossy().into_owned(),
+            options: JoshuaServeOptions::default(),
+            credential: None,
+            auto_register_provider: false,
+            build_backends: None,
+            expose: Some(JoshuaExposure {
+                listen: format!("0.0.0.0:{outside}"),
+                apis: JoshuaApi::COMPATIBLE.to_vec(),
+                credential: "outside-tools".into(),
+                tls: JoshuaExposureTls::Off,
+            }),
+        };
+        let save = |cfg: JoshuaInstanceConfig| {
+            g.request(Request {
+                id: Id::new_v4(),
+                body: Command::SaveJoshuaInstance { config: cfg },
+            })
+        };
+        // Plain HTTP is for loopback only, and only an embedded instance
+        // has a router to serve.
+        let refused = save(cfg.clone()).await.body;
+        assert!(
+            matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+            "{refused:?}"
+        );
+        let mut external = cfg.clone();
+        external.embedded = false;
+        if let Some(expose) = &mut external.expose {
+            expose.listen = format!("127.0.0.1:{outside}");
+        }
+        let refused = save(external).await.body;
+        assert!(
+            matches!(refused, Reply::Error(ref r) if r.kind == ErrorKind::InvalidRequest),
+            "{refused:?}"
+        );
+        if let Some(expose) = &mut cfg.expose {
+            expose.listen = format!("127.0.0.1:{outside}");
+        }
+        assert!(matches!(save(cfg).await.body, Reply::JoshuaInstance(_)));
+
+        let Reply::JoshuaInstance(started) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StartJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected started JoshuaInstance");
+        };
+        let base = format!("http://127.0.0.1:{outside}");
+        assert_eq!(
+            started.exposed,
+            Some(JoshuaExposed {
+                url: base.clone(),
+                fingerprint: None
+            })
+        );
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let status = |key: Option<&'static str>| {
+            let request = http.get(format!("{base}/v1/models"));
+            let request = match key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            };
+            async move { request.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(status(None).await, 401);
+        // No vault broker answers here, so no key can be checked: the
+        // request is turned away for now rather than let through.
+        assert_eq!(status(Some("anything")).await, 503);
+
+        let Reply::JoshuaInstance(stopped) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::StopJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected stopped JoshuaInstance");
+        };
+        assert_eq!(stopped.exposed, None);
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", outside));
+        assert!(
+            rebound.is_ok(),
+            "the outside port was not released: {rebound:?}"
+        );
+    }
+
     #[tokio::test]
     async fn a_save_without_a_flag_list_keeps_the_stored_flags() {
         let root = tempfile::tempdir().unwrap();
@@ -7597,6 +7797,7 @@ mod tests {
             credential: None,
             auto_register_provider: false,
             build_backends: None,
+            expose: None,
         };
         let save = |config: JoshuaInstanceConfig| async {
             match g
@@ -7668,6 +7869,7 @@ mod tests {
             credential: None,
             auto_register_provider: false,
             build_backends: None,
+            expose: None,
         };
         let save = async |cfg: JoshuaInstanceConfig| {
             g.request(Request {

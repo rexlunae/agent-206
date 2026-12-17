@@ -64,7 +64,7 @@ impl crate::error::Classified for TlsError {
 }
 
 /// A ready server configuration and the SHA-256 fingerprint of its certificate.
-pub(super) struct Loaded {
+pub(crate) struct Loaded {
     pub config: Arc<rustls::ServerConfig>,
     pub fingerprint: String,
 }
@@ -75,7 +75,7 @@ const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// this also stays within the limit for public certificates.
 const VALIDITY: Duration = Duration::from_secs(397 * 24 * 60 * 60);
 
-pub(super) fn load(
+pub(crate) fn load(
     root: &Path,
     names: &[String],
     certificate: &Certificate,

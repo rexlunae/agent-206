@@ -103,6 +103,7 @@ async fn scenario_joshua_dirty_env_setup_to_chat() -> Result<()> {
                 credential: None,
                 auto_register_provider: true,
                 build_backends: None,
+                expose: None,
             },
         },
     )
@@ -307,6 +308,7 @@ async fn scenario_stopped_joshua_reports_unavailable_until_started() -> Result<(
                 credential: None,
                 auto_register_provider: true,
                 build_backends: None,
+                expose: None,
             },
         },
     )
