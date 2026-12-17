@@ -67,6 +67,16 @@ let_underscore_must_use = "deny"
 debug = 0
 incremental = false
 
+# Optimize external dependencies (especially embedded Joshua, Candle, GEMM,
+# Pulp, Rayon, and CUDA/Metal bindings) so dev builds match standalone release
+# inference throughput without slowing down incremental rebuilds of workspace
+# crates. Workspace crates stay unoptimized with debug assertions enabled.
+[profile.dev.package."*"]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+codegen-units = 16
+
 [profile.test]
 debug = 0
 incremental = false

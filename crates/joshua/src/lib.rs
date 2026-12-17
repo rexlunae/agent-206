@@ -2,11 +2,11 @@
 //!
 //! Where a configured Joshua instance normally runs `joshua serve` as a child
 //! process (local or over SSH), an embedded instance runs the `joshua` crate
-//! itself: its `Engine` loads models from the configured directory, and its
-//! `axum` router is served on the instance's loopback port by our own Tokio
-//! runtime. Everything else — the loopback API, provider registration,
-//! catalog discovery, MessagePack negotiation and model load/unload — is
-//! unchanged, because the embedded server answers the same API.
+//! itself: its `Engine` loads models from the configured directory, and the
+//! gateway dispatches directly into Joshua's `axum::Router` in-process via
+//! [`EmbeddedHandle`] without binding or traversing a loopback TCP socket.
+//! Outside tools (INT-113) are served on an explicit authenticated listener
+//! only when `expose` is enabled.
 //!
 //! The engine's blocking work (model loading and inference) runs inside
 //! `spawn_blocking`, as Joshua's server already does, so it integrates with
@@ -20,7 +20,8 @@ mod exposure;
 
 #[cfg(unix)]
 pub use embedded::{
-    EmbeddedError, EmbeddedServer, check, check_daemon, gpu_backends, option_catalog, serve_flags,
+    EmbeddedDispatchError, EmbeddedError, EmbeddedHandle, EmbeddedServer, check, check_daemon,
+    gpu_backends, option_catalog, serve_flags,
 };
 #[cfg(unix)]
 pub use exposure::{KeyCheck, KeyVerdict};

@@ -1,24 +1,31 @@
 //! The embedded server: Joshua's engine and router hosted on our async runtime.
 //!
-//! `start` binds the instance's loopback port, parses the instance's serve
-//! flags with Joshua's own definition (`joshua::serve_cli`, the same flags an
-//! external `joshua serve` gets), builds the server state those flags
-//! describe (a model directory manager, no startup model: the first request
-//! naming a model loads it) and serves Joshua's own router on that listener.
-//! The returned [`EmbeddedServer`] owns the task: `is_alive` reports whether
-//! the server is still serving, and `stop` gracefully shuts the listener down.
+//! `start` parses the instance's serve flags with Joshua's own definition
+//! (`joshua::serve_cli`, the same flags an external `joshua serve` gets),
+//! builds the server state those flags describe (a model directory manager, no
+//! startup model: the first request naming a model loads it), and exposes an
+//! in-process [`EmbeddedHandle`] that calls Joshua's `axum::Router` directly
+//! via `tower::ServiceExt::oneshot` without binding or traversing a loopback
+//! TCP socket. An authenticated TCP listener is opened only when
+//! [`EmbeddedServer::expose`] is called for outside tools (INT-113).
 
 use a206_core::{
     JoshuaBackend, JoshuaChoice, JoshuaFeature, JoshuaInstanceConfig, JoshuaOptionCatalog,
     JoshuaOptionSpec, JoshuaValueKind,
 };
+use axum::{body::Body, http::Request, response::Response};
 use joshua::serve_cli::{self, ServeArgs, ValueKind};
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::Path,
-};
-use tokio::{net::TcpListener, task::JoinHandle};
+use std::{net::SocketAddr, path::Path};
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+
+/// Why an in-process dispatch to an embedded Joshua router failed.
+#[derive(Debug, thiserror::Error)]
+pub enum EmbeddedDispatchError {
+    #[error("the embedded Joshua server has stopped")]
+    Stopped,
+}
 
 /// Why an embedded Joshua server could not start or serve.
 #[derive(Debug, thiserror::Error)]
@@ -41,12 +48,6 @@ pub enum EmbeddedError {
     PrepareTask(#[source] tokio::task::JoinError),
     #[error("the configured model directory could not be created")]
     ModelsDirectory(#[source] std::io::Error),
-    #[error("could not listen on 127.0.0.1:{port} for the embedded Joshua server")]
-    Bind {
-        port: u16,
-        #[source]
-        source: std::io::Error,
-    },
     #[error("could not listen on {addr} to serve Joshua to outside tools")]
     ExposeBind {
         addr: SocketAddr,
@@ -66,10 +67,6 @@ impl EmbeddedError {
             | Self::NpuShim { .. } => ErrorKind::InvalidRequest,
             Self::Prepare(_) | Self::PrepareTask(_) => ErrorKind::Unavailable,
             Self::ModelsDirectory(_) => ErrorKind::Storage,
-            Self::Bind { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
-                ErrorKind::Conflict
-            }
-            Self::Bind { .. } => ErrorKind::Unavailable,
             Self::ExposeBind { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
                 ErrorKind::Conflict
             }
@@ -158,13 +155,58 @@ pub fn check_daemon(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> 
     }
 }
 
+/// In-process handle to a running embedded Joshua router.
+///
+/// Cheap to clone (`Arc`-backed `axum::Router`) and safe to hold across
+/// `.await` without keeping the gateway's Joshua manager locked.
+#[derive(Clone)]
+pub struct EmbeddedHandle {
+    router: axum::Router,
+    shutdown: CancellationToken,
+}
+
+impl EmbeddedHandle {
+    /// Wrap an existing `axum::Router` and shutdown token as an in-process handle.
+    pub fn from_router(router: axum::Router, shutdown: CancellationToken) -> Self {
+        Self { router, shutdown }
+    }
+
+    /// Whether the underlying embedded server is still running.
+    pub fn is_alive(&self) -> bool {
+        !self.shutdown.is_cancelled()
+    }
+
+    /// Resolves once the underlying embedded server has been stopped.
+    pub async fn cancelled(&self) {
+        self.shutdown.cancelled().await;
+    }
+
+    /// Dispatch one HTTP request directly into Joshua's `axum::Router`
+    /// in-process, with zero loopback TCP sockets or port binding.
+    pub async fn call(&self, request: Request<Body>) -> Result<Response, EmbeddedDispatchError> {
+        if self.shutdown.is_cancelled() {
+            return Err(EmbeddedDispatchError::Stopped);
+        }
+        // `axum::Router` implements `Service<Request<Body>, Error = Infallible>`.
+        let router = self.router.clone();
+        let response = tokio::select! {
+            res = router.oneshot(request) => match res {
+                Ok(response) => response,
+                Err(infallible) => match infallible {},
+            },
+            _ = self.shutdown.cancelled() => return Err(EmbeddedDispatchError::Stopped),
+        };
+        Ok(response)
+    }
+}
+
 /// A running embedded Joshua server in this process.
 pub struct EmbeddedServer {
-    addr: SocketAddr,
     /// The served state, shared with any router exposed to outside tools.
     state: joshua::server::AppState,
+    /// The in-process router served to the gateway via [`Self::handle`].
+    router: axum::Router,
     shutdown: CancellationToken,
-    task: JoinHandle<Result<(), std::io::Error>>,
     /// The listener serving outside tools, while there is one (INT-113).
     exposed: Option<Exposed>,
 }
@@ -180,12 +222,12 @@ struct Exposed {
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl EmbeddedServer {
-    /// Start serving `models_dir` (already resolved on this host) on the
-    /// instance's loopback port.
+    /// Start an embedded Joshua instance for `models_dir` (already resolved on
+    /// this host) without binding a loopback TCP socket.
     ///
-    /// The listen socket is bound before returning, so a successful `start`
-    /// means the port is ours and the server answers; a bind failure is this
-    /// call's error, not a background one.
+    /// Gateway callers talk to the engine directly through [`Self::handle`];
+    /// a TCP listener is opened only if [`Self::expose`] is called for outside
+    /// tools (INT-113).
     pub async fn start(
         config: &JoshuaInstanceConfig,
         models_dir: &Path,
@@ -194,18 +236,10 @@ impl EmbeddedServer {
         tokio::fs::create_dir_all(models_dir)
             .await
             .map_err(EmbeddedError::ModelsDirectory)?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, config.local_port));
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|source| EmbeddedError::Bind {
-                port: config.local_port,
-                source,
-            })?;
-        let addr = listener.local_addr().unwrap_or(addr);
 
         // Building the state can read files (a Whisper model, a chat
         // template), so it runs off the async workers. `--addr` and TLS are
-        // never among an instance's flags: the gateway owns the listener.
+        // never among an instance's flags: the gateway owns the lifecycle.
         let prepared = tokio::task::spawn_blocking(move || args.prepare())
             .await
             .map_err(EmbeddedError::PrepareTask)?
@@ -213,29 +247,24 @@ impl EmbeddedServer {
         let state = prepared.state;
         let router = joshua::server::create_router(state.clone());
         let shutdown = CancellationToken::new();
-        let stop = shutdown.clone();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async move { stop.cancelled().await })
-                .await
-        });
         tracing::info!(
-            addr = %addr,
             models_dir = %models_dir.display(),
-            "embedded Joshua server listening"
+            "embedded Joshua engine ready (in-process)"
         );
         Ok(Self {
-            addr,
             state,
+            router,
             shutdown,
-            task,
             exposed: None,
         })
     }
 
-    /// The loopback address the embedded server is bound to.
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    /// Return a cheap in-process dispatch handle to this embedded engine.
+    pub fn handle(&self) -> EmbeddedHandle {
+        EmbeddedHandle {
+            router: self.router.clone(),
+            shutdown: self.shutdown.clone(),
+        }
     }
 
     /// A router for outside tools (INT-113): this server's own state, so the
@@ -297,50 +326,29 @@ impl EmbeddedServer {
         self.exposed.as_ref().map(|exposed| exposed.addr)
     }
 
-    /// Whether the server task is still serving (not finished or aborted).
+    /// Whether the embedded engine is still active (not stopped).
     pub fn is_alive(&self) -> bool {
-        !self.task.is_finished()
+        !self.shutdown.is_cancelled()
     }
 
-    /// Gracefully stop serving and wait for the accept loop to end.
+    /// Gracefully stop any exposed listener and mark the embedded handle closed.
     pub async fn stop(mut self) {
+        self.shutdown.cancel();
         if let Some(exposed) = self.exposed.take() {
             exposed.stop().await;
-        }
-        self.shutdown.cancel();
-        // Bounded: graceful shutdown can wait on in-flight requests, and a
-        // stop must not hang the gateway. An unfinished task is aborted.
-        let joined = match tokio::time::timeout(STOP_GRACE, &mut self.task).await {
-            Ok(joined) => joined,
-            Err(_) => {
-                self.task.abort();
-                (&mut self.task).await
-            }
-        };
-        match joined {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => tracing::warn!(
-                error = &err as &dyn std::error::Error,
-                "embedded Joshua server stopped with an I/O error"
-            ),
-            Err(err) => tracing::warn!(
-                error = &err as &dyn std::error::Error,
-                "embedded Joshua server task ended before its stop"
-            ),
         }
     }
 }
 
 impl Drop for EmbeddedServer {
     /// Dropping an embedded server without `stop` (a gateway dropped or
-    /// reopened) still releases its port and ends its task.
+    /// reopened) still releases any exposed port and cancels in-process calls.
     fn drop(&mut self) {
+        self.shutdown.cancel();
         if let Some(exposed) = &self.exposed {
             exposed.handle.shutdown();
             exposed.task.abort();
         }
-        self.shutdown.cancel();
-        self.task.abort();
     }
 }
 
@@ -639,77 +647,86 @@ mod tests {
     }
 
     async fn free_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()
     }
 
+    async fn call_json(
+        handle: &EmbeddedHandle,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(serde_json::to_vec(&value).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = handle.call(builder.body(body).unwrap()).await.unwrap();
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
     #[tokio::test]
-    async fn the_embedded_server_answers_the_joshua_api_and_stops_with_its_port() {
+    async fn the_embedded_server_answers_in_process_without_binding_a_loopback_port() {
         let dir = tempfile::tempdir().unwrap();
         let models = dir.path().join("models");
         let port = free_port().await;
+        // Holding the configured port must not block an embedded server, because
+        // internal dispatch runs in-process with zero TCP listeners.
+        let held = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
         let server = EmbeddedServer::start(&config(port, JoshuaServeOptions::default()), &models)
             .await
             .unwrap();
-        assert_eq!(server.addr().port(), port);
         assert!(server.is_alive());
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let base = format!("http://127.0.0.1:{port}");
+        let handle = server.handle();
 
         // An empty model directory is a valid, empty inventory, and status
         // reports the embedded engine's own version.
-        let models_body: serde_json::Value = http
-            .get(format!("{base}/v1/models"))
-            .send()
-            .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let (status, models_body) = call_json(&handle, "GET", "/v1/models", None).await;
+        assert_eq!(status, 200);
         assert_eq!(models_body["object"], "list");
         assert_eq!(models_body["data"], serde_json::json!([]));
-        let status = http.get(format!("{base}/status")).send().await.unwrap();
-        assert!(status.status().is_success());
-        let status_body: serde_json::Value = status.json().await.unwrap();
+
+        let (status, status_body) = call_json(&handle, "GET", "/status", None).await;
+        assert_eq!(status, 200);
         assert!(status_body["version"].is_string());
 
         // Loading a model the directory does not hold is a typed 404, not a
         // crash of the embedded server.
         let missing = format!("missing-{}", Id::new_v4().simple());
-        let refused = http
-            .post(format!("{base}/v1/models/load"))
-            .json(&serde_json::json!({ "model": missing }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(refused.status().as_u16(), 404);
-
-        // Stopping releases the loopback port.
-        server.stop().await;
-        let rebound = TcpListener::bind(("127.0.0.1", port)).await;
-        assert!(rebound.is_ok(), "port was not released: {rebound:?}");
-    }
-
-    #[tokio::test]
-    async fn a_port_already_held_is_a_conflict_and_nothing_is_left_serving() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = held.local_addr().unwrap().port();
-        let refused = EmbeddedServer::start(
-            &config(port, JoshuaServeOptions::default()),
-            &dir.path().join("models"),
+        let (status, _) = call_json(
+            &handle,
+            "POST",
+            "/v1/models/load",
+            Some(serde_json::json!({ "model": missing })),
         )
         .await;
-        let Err(err) = refused else {
-            panic!("a held port must refuse to start an embedded server");
-        };
-        assert!(matches!(err, EmbeddedError::Bind { port: p, .. } if p == port));
-        assert_eq!(err.kind(), a206_core::ErrorKind::Conflict);
+        assert_eq!(status, 404);
+
+        // Stopping cancels the in-process handle so later calls fail fast.
+        server.stop().await;
+        assert!(!handle.is_alive());
+        let err = handle
+            .call(
+                Request::builder()
+                    .uri("/v1/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EmbeddedDispatchError::Stopped));
+        drop(held);
     }
 
     /// Lets through one key, and reports the vault locked for another.
@@ -777,18 +794,12 @@ mod tests {
         assert_eq!(get("/api/tags", Some("right")).await, 404);
         assert_eq!(get("/status", Some("right")).await, 404);
         assert_eq!(get("/api/tags", None).await, 401);
-        // The loopback server the gateway itself uses is unchanged.
-        assert_eq!(
-            http.get(format!("http://127.0.0.1:{port}/api/tags"))
-                .send()
-                .await
-                .unwrap()
-                .status()
-                .as_u16(),
-            200
-        );
+        // The gateway's own in-process handle still reaches every Joshua route.
+        let handle = server.handle();
+        let (status, _) = call_json(&handle, "GET", "/api/tags", None).await;
+        assert_eq!(status, 200);
         // Stopping the server ends the outside listener too.
         server.stop().await;
-        assert!(TcpListener::bind(exposed).await.is_ok());
+        assert!(tokio::net::TcpListener::bind(exposed).await.is_ok());
     }
 }

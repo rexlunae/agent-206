@@ -98,6 +98,15 @@ pub enum ProviderError {
     Upstream { code: Option<String> },
     #[error("the provider streamed an unusable tool call")]
     ToolCall(#[source] crate::tool_calls::StreamError),
+    #[cfg(unix)]
+    #[error("the embedded Joshua engine is unavailable")]
+    Embedded(#[from] a206_joshua::EmbeddedDispatchError),
+    #[cfg(unix)]
+    #[error("could not build an embedded Joshua request")]
+    EmbeddedRequest(#[source] axum::http::Error),
+    #[cfg(unix)]
+    #[error("could not read an embedded Joshua response body")]
+    EmbeddedBody(#[source] axum::Error),
 }
 impl crate::error::Classified for ProviderError {
     fn kind(&self) -> Option<ErrorKind> {
@@ -109,12 +118,16 @@ impl crate::error::Classified for ProviderError {
             | Self::GeminiEffort
             | Self::GeminiResource => ErrorKind::InvalidRequest,
             Self::Client(_) | Self::Method(_) | Self::MsgPackRequest(_) => ErrorKind::Internal,
+            #[cfg(unix)]
+            Self::EmbeddedRequest(_) => ErrorKind::Internal,
             Self::Transport(error) if error.is_timeout() => ErrorKind::Timeout,
             Self::Transport(error) if error.is_connect() => ErrorKind::Unavailable,
             Self::Timeout(_) => ErrorKind::Timeout,
             Self::VaultUnavailable(_) | Self::NoBroker | Self::NotPaired | Self::BrokerTooOld => {
                 ErrorKind::Unavailable
             }
+            #[cfg(unix)]
+            Self::Embedded(_) => ErrorKind::Unavailable,
             // The broker's own reply decides (denied, locked, upstream timeout).
             Self::Broker(_) => return None,
             Self::Transport(_)
@@ -129,6 +142,8 @@ impl crate::error::Classified for ProviderError {
             | Self::Incomplete
             | Self::Upstream { .. }
             | Self::ToolCall(_) => ErrorKind::Provider,
+            #[cfg(unix)]
+            Self::EmbeddedBody(_) => ErrorKind::Provider,
         })
     }
 }
@@ -525,16 +540,80 @@ pub(crate) async fn request_json(
     url: Url,
     body: Option<&Value>,
 ) -> Result<Value> {
-    call(config, broker, method, url, body).await
+    call(config, broker, None, method, url, body).await
+}
+
+#[cfg(unix)]
+fn embedded_uri(url: &Url) -> String {
+    match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    }
+}
+
+#[cfg(unix)]
+async fn call_embedded(
+    handle: &crate::joshua::EmbeddedHandle,
+    method: reqwest::Method,
+    url: &Url,
+    body: Option<&Value>,
+) -> Result<Value> {
+    let mut builder = axum::http::Request::builder()
+        .method(method.as_str())
+        .uri(embedded_uri(url))
+        .header(axum::http::header::ACCEPT, crate::msgpack::ACCEPT_JSON);
+    let req_body = match body {
+        Some(value) => {
+            let bytes = crate::msgpack::encode(value).map_err(ProviderError::MsgPackRequest)?;
+            builder = builder.header(axum::http::header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE);
+            axum::body::Body::from(bytes)
+        }
+        None => axum::body::Body::empty(),
+    };
+    let request = builder
+        .body(req_body)
+        .map_err(ProviderError::EmbeddedRequest)?;
+    let response = handle.call(request).await?;
+    let status = response.status();
+    let msgpack = crate::msgpack::is_msgpack_reply(response.headers());
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_RESPONSE)
+        .await
+        .map_err(ProviderError::EmbeddedBody)?;
+    if !status.is_success() {
+        return Err(ProviderError::Status {
+            status: status.as_u16(),
+            code: body_error_code(&bytes),
+            retry_after: None,
+        });
+    }
+    if msgpack {
+        crate::msgpack::decode(&bytes).map_err(ProviderError::MsgPack)
+    } else {
+        serde_json::from_slice(&bytes).map_err(ProviderError::Json)
+    }
+}
+
+#[cfg(not(unix))]
+async fn call_embedded(
+    handle: &crate::joshua::EmbeddedHandle,
+    _: reqwest::Method,
+    _: &Url,
+    _: Option<&Value>,
+) -> Result<Value> {
+    match handle.0 {}
 }
 
 async fn call(
     config: &ProviderConfig,
     broker: Broker<'_>,
+    embedded: Option<&crate::joshua::EmbeddedHandle>,
     method: reqwest::Method,
     url: Url,
     body: Option<&Value>,
 ) -> Result<Value> {
+    if let Some(handle) = embedded {
+        return call_embedded(handle, method, &url, body).await;
+    }
     let Some(credential) = &config.credential else {
         let negotiate = Negotiation::for_config(config, None);
         let mut retried = false;
@@ -1236,11 +1315,26 @@ async fn brokered(
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Follow provider cursors, never provider-supplied URLs; publication is all-or-nothing.
 pub async fn catalog(config: &ProviderConfig, broker: Broker<'_>) -> Result<Catalog> {
-    tokio::time::timeout(Duration::from_secs(180), catalog_pages(config, broker))
-        .await
-        .map_err(ProviderError::Timeout)?
+    catalog_with(config, broker, None).await
 }
-async fn catalog_pages(config: &ProviderConfig, broker: Broker<'_>) -> Result<Catalog> {
+/// Same as [`catalog`], routing directly in-process when `embedded` is set.
+pub async fn catalog_with(
+    config: &ProviderConfig,
+    broker: Broker<'_>,
+    embedded: Option<&crate::joshua::EmbeddedHandle>,
+) -> Result<Catalog> {
+    tokio::time::timeout(
+        Duration::from_secs(180),
+        catalog_pages(config, broker, embedded),
+    )
+    .await
+    .map_err(ProviderError::Timeout)?
+}
+async fn catalog_pages(
+    config: &ProviderConfig,
+    broker: Broker<'_>,
+    embedded: Option<&crate::joshua::EmbeddedHandle>,
+) -> Result<Catalog> {
     let source = endpoint(config, "models")?;
     let mut url = source.clone();
     let mut seen_cursors = BTreeSet::new();
@@ -1249,7 +1343,7 @@ async fn catalog_pages(config: &ProviderConfig, broker: Broker<'_>) -> Result<Ca
     let mut bytes = 0;
     let mut account = None;
     for page in 0..MAX_PAGES {
-        let value = call(config, broker, reqwest::Method::GET, url, None).await?;
+        let value = call(config, broker, embedded, reqwest::Method::GET, url, None).await?;
         bytes += serde_json::to_vec(&value)
             .map_err(ProviderError::Json)?
             .len();
@@ -1624,6 +1718,18 @@ pub async fn complete(
     progress: &tokio::sync::mpsc::Sender<crate::backends::Progress>,
     retry: &crate::retry::RetryPolicy,
 ) -> Result<Turn> {
+    complete_with(config, broker, None, ask, progress, retry).await
+}
+/// Same as [`complete`], dispatching directly in-process when `embedded` is set
+/// (zero loopback TCP sockets, no HTTP read timeout, and no retry pileup).
+pub async fn complete_with(
+    config: &ProviderConfig,
+    broker: Broker<'_>,
+    embedded: Option<&crate::joshua::EmbeddedHandle>,
+    ask: Ask<'_>,
+    progress: &tokio::sync::mpsc::Sender<crate::backends::Progress>,
+    retry: &crate::retry::RetryPolicy,
+) -> Result<Turn> {
     let Ask {
         thread,
         prompt,
@@ -1729,6 +1835,13 @@ pub async fn complete(
         &fitted
     };
     let (url, body) = build(images)?;
+    // An in-process embedded engine has no network jitter to retry across, and
+    // retrying a slow local prefill would stack duplicate work on the same GPU/CPU.
+    let retry = if embedded.is_some() {
+        &crate::retry::RetryPolicy::NONE
+    } else {
+        retry
+    };
     let mut attempt = 1;
     loop {
         let mut sink = Sink {
@@ -1737,9 +1850,10 @@ pub async fn complete(
             progress,
             received: false,
         };
-        let streamed = match &config.credential {
-            None => stream_direct(config, url.clone(), &body, &mut sink).await,
-            Some(credential) => {
+        let streamed = match (embedded, &config.credential) {
+            (Some(handle), _) => stream_embedded(handle, &url, &body, &mut sink).await,
+            (None, None) => stream_direct(config, url.clone(), &body, &mut sink).await,
+            (None, Some(credential)) => {
                 stream_brokered(config, broker, credential, url.clone(), &body, &mut sink).await
             }
         };
@@ -2109,6 +2223,69 @@ impl Sink<'_> {
         self.reply.finish()
     }
 }
+/// Stream directly from an in-process embedded Joshua router via MessagePack,
+/// without touching TCP sockets or `reqwest` timeouts.
+#[cfg(unix)]
+async fn stream_embedded(
+    handle: &crate::joshua::EmbeddedHandle,
+    url: &Url,
+    body: &Value,
+    sink: &mut Sink<'_>,
+) -> Result<()> {
+    let encoded = crate::msgpack::encode(body).map_err(ProviderError::MsgPackRequest)?;
+    let request = axum::http::Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(embedded_uri(url))
+        .header(axum::http::header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE)
+        .header(axum::http::header::ACCEPT, crate::msgpack::ACCEPT_STREAM)
+        .body(axum::body::Body::from(encoded))
+        .map_err(ProviderError::EmbeddedRequest)?;
+    let response = handle.call(request).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let retry_after = crate::retry::retry_after(response.headers());
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .map_err(ProviderError::EmbeddedBody)?;
+        return Err(ProviderError::Status {
+            status: status.as_u16(),
+            code: body_error_code(&bytes),
+            retry_after,
+        });
+    }
+    if crate::msgpack::is_msgpack_reply(response.headers()) {
+        sink.format = Format::MsgPack(crate::msgpack::Frames::default());
+    }
+    let mut stream = response.into_body().into_data_stream();
+    let mut total = 0;
+    loop {
+        let next = tokio::select! {
+            part = stream.next() => part,
+            _ = handle.cancelled() => {
+                return Err(ProviderError::Embedded(a206_joshua::EmbeddedDispatchError::Stopped));
+            }
+        };
+        let Some(part) = next else {
+            break;
+        };
+        let part = part.map_err(ProviderError::EmbeddedBody)?;
+        total += part.len();
+        check(total <= MAX_RESPONSE, ProviderError::ResponseTooLarge)?;
+        sink.feed(&part).await?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn stream_embedded(
+    handle: &crate::joshua::EmbeddedHandle,
+    _: &Url,
+    _: &Value,
+    _: &mut Sink<'_>,
+) -> Result<()> {
+    match handle.0 {}
+}
+
 /// A provider without a credential (a local or SSH-forwarded endpoint).
 async fn stream_direct(
     config: &ProviderConfig,
@@ -3112,5 +3289,188 @@ mod tests {
             assert!(notes.contains(&format!("{:?}", image.name)));
         }
         assert!(notes.contains("does not accept images"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn embedded_provider_streams_msgpack_in_process_and_never_retries() {
+        use axum::{
+            Router,
+            body::Body,
+            http::{HeaderMap, StatusCode, header},
+            response::Response,
+            routing::{get, post},
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let model_id = format!("model-{}", Id::new_v4());
+        let expected_reply = format!("reply-{}", Id::new_v4());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let fail_hits = Arc::new(AtomicUsize::new(0));
+
+        let catalog_model = model_id.clone();
+        let stream_reply = expected_reply.clone();
+        let stream_hits = hits.clone();
+        let router = Router::new()
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    let catalog_model = catalog_model.clone();
+                    async move {
+                        let accept = headers
+                            .get(header::ACCEPT)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        assert!(accept.contains(crate::msgpack::MEDIA_TYPE));
+                        let body = crate::msgpack::encode(&json!({
+                            "data": [{"id": catalog_model, "context_length": 4096}]
+                        }))
+                        .unwrap();
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE)
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                    let stream_reply = stream_reply.clone();
+                    let stream_hits = stream_hits.clone();
+                    async move {
+                        stream_hits.fetch_add(1, Ordering::SeqCst);
+                        assert!(crate::msgpack::is_msgpack_reply(&headers));
+                        let decoded: Value = rmp_serde::from_slice(&body).unwrap();
+                        assert_eq!(decoded["stream"], json!(true));
+                        let mut frames = Vec::new();
+                        for chunk in [
+                            json!({
+                                "choices": [{"delta": {"content": stream_reply}, "finish_reason": null}]
+                            }),
+                            json!({
+                                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 7, "completion_tokens": 3}
+                            }),
+                            json!("[DONE]"),
+                        ] {
+                            frames.extend_from_slice(&crate::msgpack::encode(&chunk).unwrap());
+                        }
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, crate::msgpack::MEDIA_TYPE)
+                            .body(Body::from(frames))
+                            .unwrap()
+                    }
+                }),
+            );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let handle = a206_joshua::EmbeddedHandle::from_router(router, shutdown.clone());
+
+        // Point base_url at an unbound port (port 1) to prove zero TCP sockets are opened.
+        let config = ProviderConfig {
+            id: Id::new_v4(),
+            label: Id::new_v4().to_string(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared: false,
+        };
+        let broker = Broker {
+            root: std::path::Path::new("/nonexistent"),
+            pairing: None,
+        };
+        let discovered = catalog_with(&config, broker, Some(&handle)).await.unwrap();
+        assert_eq!(discovered.models.len(), 1);
+        let info = &discovered.models[0];
+        assert_eq!(info.key.model, model_id);
+
+        let mut thread = Thread::new(Id::new_v4().to_string(), a206_core::Mode::Chat);
+        thread.model = Some(info.key.clone());
+        thread.messages.push(Message::new(
+            Role::User,
+            Id::new_v4().to_string(),
+            0,
+            CodingBackend::Native,
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let turn = complete_with(
+            &config,
+            broker,
+            Some(&handle),
+            Ask {
+                thread: &thread,
+                prompt: "system",
+                info,
+                tools: &[],
+                images: &ImageData(BTreeMap::new(), Absent::Size),
+            },
+            &tx,
+            &crate::retry::RetryPolicy::DEFAULT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn.text, expected_reply);
+        assert_eq!(turn.usage.input_tokens, Some(7));
+        assert_eq!(turn.usage.output_tokens, Some(3));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let mut deltas = String::new();
+        while let Ok(progress) = rx.try_recv() {
+            if let crate::backends::Progress::Delta(chunk) = progress {
+                deltas.push_str(&chunk);
+            }
+        }
+        assert_eq!(deltas, expected_reply);
+
+        // Even with RetryPolicy::DEFAULT, an embedded 503 must be tried once
+        // and never pile up retries on a slow local engine.
+        let fail_counter = fail_hits.clone();
+        let failing_router = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let fail_counter = fail_counter.clone();
+                async move {
+                    fail_counter.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({"error": {"code": "overloaded"}})),
+                    )
+                }
+            }),
+        );
+        let failing_handle =
+            a206_joshua::EmbeddedHandle::from_router(failing_router, shutdown.clone());
+        let err = complete_with(
+            &config,
+            broker,
+            Some(&failing_handle),
+            Ask {
+                thread: &thread,
+                prompt: "system",
+                info,
+                tools: &[],
+                images: &ImageData(BTreeMap::new(), Absent::Size),
+            },
+            &tx,
+            &crate::retry::RetryPolicy::DEFAULT,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::Status { status: 503, .. }));
+        assert_eq!(fail_hits.load(Ordering::SeqCst), 1);
+
+        // Stopping the embedded handle rejects further in-process calls cleanly.
+        shutdown.cancel();
+        let stopped = catalog_with(&config, broker, Some(&handle))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stopped,
+            ProviderError::Embedded(a206_joshua::EmbeddedDispatchError::Stopped)
+        ));
     }
 }

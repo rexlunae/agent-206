@@ -420,9 +420,11 @@ impl Gateway {
         drop(receiver);
         // The transcript names images; their bytes are not summarized.
         let no_images = provider::ImageData::default();
-        let operation = provider::complete(
+        let embedded = self.embedded_joshua_for_provider(request.config.id).await?;
+        let operation = provider::complete_with(
             request.config,
             broker,
+            embedded.as_ref(),
             provider::Ask {
                 thread: &thread,
                 prompt: SUMMARY_PROMPT,

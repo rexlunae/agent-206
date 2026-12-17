@@ -394,3 +394,78 @@ async fn scenario_deliberate_gateway_stop_persists_across_status_polls() -> Resu
     }
     Ok(())
 }
+
+/// Journey: an embedded Joshua instance starts automatically alongside the
+/// gateway daemon without manual `StartJoshuaInstance`, serves in-process
+/// without binding `local_port`, and stops cleanly when the gateway shuts down.
+#[tokio::test]
+async fn scenario_embedded_joshua_starts_and_stops_with_gateway() -> Result<()> {
+    let directory = tempfile::Builder::new().prefix("a206-scen-").tempdir()?;
+    let models_dir = directory.path().join("models");
+    std::fs::create_dir_all(&models_dir)?;
+    let port = available_port()?;
+    let instance_name = format!("embedded-{}", Uuid::new_v4().simple());
+
+    let mut app = App::start(directory, BTreeMap::new()).await?;
+    let Reply::JoshuaInstance(saved) = gateway_call(
+        &app.root,
+        GatewayCommand::SaveJoshuaInstance {
+            config: JoshuaInstanceConfig {
+                id: Uuid::new_v4(),
+                name: instance_name.clone(),
+                host: JoshuaHost::Local,
+                embedded: true,
+                local_port: port,
+                models_dir: models_dir.to_str().context("models_dir utf8")?.to_owned(),
+                options: Default::default(),
+                credential: None,
+                auto_register_provider: true,
+                build_backends: None,
+                expose: None,
+            },
+        },
+    )
+    .await?
+    else {
+        anyhow::bail!("expected Joshua instance reply");
+    };
+    let provider_id = saved
+        .provider_id
+        .context("auto-registered provider missing on save")?;
+
+    // Restart the gateway daemon: the embedded instance must come up
+    // automatically on boot without any manual StartJoshuaInstance call.
+    app.cli(&["gateway", "restart", "--now"]).await?;
+
+    let snapshot = app.snapshot().await?;
+    let inst = snapshot
+        .joshua_instances
+        .iter()
+        .find(|i| i.config.name == instance_name)
+        .context("embedded Joshua instance missing after gateway restart")?;
+    ensure!(
+        inst.run_state.is_managed_running(),
+        "embedded Joshua should auto-start with gateway, got {:?}",
+        inst.run_state
+    );
+
+    // No internal loopback TCP socket is bound for an unexposed embedded server.
+    let probe_bind = std::net::TcpListener::bind(("127.0.0.1", port));
+    ensure!(
+        probe_bind.is_ok(),
+        "embedded Joshua should not bind loopback port {port}: {probe_bind:?}"
+    );
+    drop(probe_bind);
+
+    // In-process catalog refresh works immediately after gateway boot.
+    let Reply::Catalog(catalog) = toml::from_str(
+        &app.cli(&["refresh-models", &provider_id.to_string()])
+            .await?,
+    )?
+    else {
+        anyhow::bail!("expected catalog reply for auto-started embedded Joshua");
+    };
+    ensure!(catalog.provider == provider_id);
+
+    app.shutdown().await
+}

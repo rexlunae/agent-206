@@ -82,18 +82,26 @@ extension can be launched in this build.
 
 Joshua is started as an owned child process, an SSH session with a loopback
 forward, or — for a local instance configured as embedded — as the `joshua`
-crate inside the gateway process: its engine loads models from the configured
-directory and its own `axum` router is served by the gateway's Tokio runtime on
-the instance's loopback port, with the same OpenAI-compatible API, provider
-registration, catalog discovery and MessagePack negotiation. An embedded
-instance has no executable to install or detect, refuses a vault-credentialed
-token (the gateway never reads the secret into its memory) and refuses
-distributed workers. Its settings are `joshua serve` flags parsed by Joshua's own
-definition (`joshua::serve_cli`), the same list an external instance is launched
-with, and the UI draws every option from Joshua's option catalog
-(`Command::JoshuaOptions`). It is built with every joshua feature that needs
-only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal on macOS);
-CUDA, OpenCL and SYCL are `a206-joshua` build features. An embedded instance can also be served to outside tools (spec INT-113): `EmbeddedServer::expose` serves Joshua's `create_router_with` of the same server state, with only the chosen route families, on a second listener (HTTPS off loopback, the web server's certificate helper), and every request's key is compared by the vault broker (`CheckInbound`) with a credential bound to that listener's origin. We never search for or kill unrelated processes. Stopping a remote SSH
+crate inside the gateway process: it starts and stops automatically alongside
+the gateway daemon, its engine loads models from the configured directory, and
+the gateway dispatches catalog, management, streaming chat, and backend-proxy
+requests directly into Joshua's `axum::Router` in-process via `EmbeddedHandle`
+(`tower::ServiceExt::oneshot`) with MessagePack framing and zero loopback TCP
+sockets. An embedded instance binds a TCP listener only when explicitly exposed
+to outside tools (spec INT-113): `EmbeddedServer::expose` serves Joshua's
+`create_router_with` of the same server state, with only the chosen route
+families, on an authenticated listener (HTTPS off loopback, using the web
+server's certificate helper), where every request's key is compared by
+the vault broker (`CheckInbound`) with a credential bound to that listener's
+origin. An embedded instance has no executable to install or detect, refuses a
+vault-credentialed token (the gateway never reads the secret into its memory)
+and refuses distributed workers. Its settings are `joshua serve` flags parsed
+by Joshua's own definition (`joshua::serve_cli`), the same list an external
+instance is launched with, and the UI draws every option from Joshua's option
+catalog (`Command::JoshuaOptions`). It is built with every joshua feature that
+needs only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal on
+macOS); CUDA, OpenCL and SYCL are `a206-joshua` build features. We never search
+for or kill unrelated processes. Stopping a remote SSH
 session does not establish a verified remote-process shutdown; remote supervision
 and signed installers need additional work. The process running is not equivalent
 to model readiness: readiness is established by a successful catalog API fetch.
