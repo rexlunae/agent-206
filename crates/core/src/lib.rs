@@ -37,12 +37,13 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaApi, JoshuaBackend,
-    JoshuaChoice, JoshuaExposed, JoshuaExposure, JoshuaExposureError, JoshuaExposureTls,
-    JoshuaFeature, JoshuaFlag, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
-    JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState,
-    JoshuaServeOptions, JoshuaValueKind, MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES,
-    MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
+    DEFAULT_JOSHUA_PORT, DEFAULT_JOSHUA_PREFILL_CHUNK, HubGgufFile, HubModelSummary,
+    JOSHUA_BUILDS_DIR, JoshuaApi, JoshuaBackend, JoshuaChoice, JoshuaExposed, JoshuaExposure,
+    JoshuaExposureError, JoshuaExposureTls, JoshuaFeature, JoshuaFlag, JoshuaHost,
+    JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
+    JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState, JoshuaServeOptions, JoshuaValueKind,
+    MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT, UnknownJoshuaBackend,
+    joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,

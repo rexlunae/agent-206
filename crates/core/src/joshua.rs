@@ -25,6 +25,15 @@ pub const DEFAULT_JOSHUA_N_CTX: u32 = 16384;
 /// experts through device memory or refusing the extra bytes. Like `--n-ctx`
 /// this is a launch setting, not a model fact.
 pub const DEFAULT_JOSHUA_EXPERT_PLACEMENT: &str = "host";
+/// Prefill chunk size (`--prefill-chunk` / `JOSHUA_PREFILL_CHUNK`) a managed
+/// instance falls back to when neither its configuration (`flags`) nor (for
+/// external daemons) the host's `JOSHUA_PREFILL_CHUNK` environment sets one.
+/// Joshua's own default (1024) pairs with its 4096-token context window (~1.25
+/// GiB attention workspace reserve), whereas Agent 206's 16384-token default
+/// scales that reserve 4× (~5 GiB) and starves the auto VRAM expert cache on
+/// 16 GiB GPUs. 512 keeps ~95% of 1024-token prefill throughput while returning
+/// ~2.5 GiB of VRAM to cached experts.
+pub const DEFAULT_JOSHUA_PREFILL_CHUNK: u32 = 512;
 /// Lowest unprivileged port allowed for Joshua instances.
 pub const MIN_JOSHUA_PORT: u16 = 1025;
 /// Maximum lines retained in an instance's deploy/install output tail.
@@ -150,6 +159,11 @@ impl JoshuaServeOptions {
     /// The flags set, none when the list was not stated.
     pub fn flag_list(&self) -> &[JoshuaFlag] {
         self.flags.as_deref().unwrap_or_default()
+    }
+
+    /// Whether [`JoshuaServeOptions::flags`] explicitly sets long flag `name`.
+    pub fn has_flag(&self, name: &str) -> bool {
+        self.flag_list().iter().any(|flag| flag.name.trim() == name)
     }
 }
 
