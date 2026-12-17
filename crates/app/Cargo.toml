@@ -5,7 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [features]
-default = ["desktop"]
+# Every embedded Joshua backend is built in by default. Off macOS, CUDA needs
+# the NVIDIA toolkit (nvcc) and OpenCL a system libOpenCL at build time;
+# `--no-default-features --features desktop` builds without both.
+default = ["desktop", "gpu"]
+gpu = ["cuda", "opencl"]
+cuda = ["a206-runtime/joshua-cuda"]
+opencl = ["a206-runtime/joshua-opencl"]
 desktop = ["dioxus/desktop", "a206-ui/desktop"]
 web = ["a206-ui/web", "dioxus/web"]
 tui = ["dep:dioxus-tui"]
