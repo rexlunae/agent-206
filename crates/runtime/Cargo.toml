@@ -75,6 +75,9 @@ rustix = { version = "1", features = ["pty", "termios", "fs", "event"] }
 # Test-only gateway hooks (attaching an in-process MCP session). Enabled for
 # this crate's own tests below; the application never enables it.
 test-support = []
+# Embedded Joshua's link-time accelerators (CUDA, OpenCL); nothing on macOS.
+joshua-cuda = ["a206-joshua/cuda"]
+joshua-opencl = ["a206-joshua/opencl"]
 [dev-dependencies]
 a206-runtime = { path = ".", features = ["test-support"] }
 totp-rs = { version = "5.7", default-features = false }

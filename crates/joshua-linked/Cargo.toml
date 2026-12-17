@@ -1,0 +1,19 @@
+[package]
+name = "a206-joshua-linked"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false }
+
+[features]
+# The NVIDIA toolkit (nvcc) at build time.
+cuda = ["joshua/cuda"]
+# A system libOpenCL at link time.
+opencl = ["joshua/opencl"]
+
+[lints]
+workspace = true

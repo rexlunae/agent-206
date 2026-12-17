@@ -200,10 +200,11 @@ the contract; the feature documents linked give the current detail.
   instance's isolated NPU plugin needs Joshua's helper executable to be
   found. A managed launch MUST NOT inherit the gateway's own Joshua startup
   model or TLS variables.
-- **INT-112** The embedded engine MUST be built with every joshua cargo feature
-  that needs only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal
-  on macOS); features that need a vendor toolkit at link time (CUDA, OpenCL,
-  SYCL) are build options of Agent 206. Installs of an external joshua MUST
+- **INT-112** The embedded engine MUST be built with every joshua backend by
+  default: pull, TLS, distributed, Vulkan and SYCL always, Metal on macOS,
+  and CUDA and OpenCL elsewhere. CUDA and OpenCL need a vendor toolkit at
+  build time (nvcc, libOpenCL), so a build MAY leave them out by turning off
+  Agent 206's default `gpu` feature. Installs of an external joshua MUST
   build the toolchain-only features beside the chosen GPU backends. The app
   MUST show which features a build has and what each needs.
 - **INT-113** An embedded instance MAY be served to outside tools on an
