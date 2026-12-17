@@ -20,11 +20,11 @@ clap = "4"
 # embedded engine runs whatever an external `joshua serve` can: Ollama pulls,
 # TLS, distributed placement and the Vulkan accelerator (its loader is opened
 # at run time, so there is no link-time dependency).
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "00acd4a93d4ece9dcdae64f572e85badc7aed716", default-features = false, features = ["pull", "tls", "distributed", "vulkan"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["pull", "tls", "distributed", "vulkan"] }
 
 # Metal is part of macOS, so every macOS build has it.
 [target.'cfg(target_os = "macos")'.dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "00acd4a93d4ece9dcdae64f572e85badc7aed716", default-features = false, features = ["metal"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["metal"] }
 
 [features]
 # Accelerators that need a vendor toolkit or system library at link time,
