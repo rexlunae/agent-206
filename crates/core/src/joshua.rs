@@ -650,24 +650,33 @@ impl JoshuaExposure {
     }
 }
 
-/// A host name or IP address as it goes in a URL (IPv6 bracketed), or why
-/// it cannot.
+/// A host name or IP address as it goes in a URL (IPv6 bracketed), in the
+/// one canonical spelling the URL parser, the vault origin and the
+/// certificate all use (`127.1` is `127.0.0.1`), or why it cannot. An
+/// unspecified address (`0.0.0.0`, `::`) names no machine, so it is refused.
 fn exposure_host(name: &str) -> Result<String, JoshuaExposureError> {
-    let trimmed = name.trim();
-    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V6(ip)) => Ok(format!("[{ip}]")),
-        Ok(std::net::IpAddr::V4(ip)) => Ok(ip.to_string()),
-        Err(_)
-            if !bare.is_empty()
-                && !bare.starts_with(['-', '.'])
-                && bare
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') =>
-        {
-            Ok(bare.to_ascii_lowercase())
-        }
-        Err(_) => Err(JoshuaExposureError::Name(name.to_owned())),
+    let refused = || JoshuaExposureError::Name(name.to_owned());
+    let bare = name.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(_) => match url::Host::parse(bare).map_err(|_| refused())? {
+            url::Host::Ipv4(ip) => Some(ip.into()),
+            url::Host::Ipv6(ip) => Some(ip.into()),
+            url::Host::Domain(domain) => {
+                let plain = !domain.is_empty()
+                    && !domain.starts_with(['-', '.'])
+                    && domain
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+                return if plain { Ok(domain) } else { Err(refused()) };
+            }
+        },
+    };
+    match ip {
+        Some(ip) if ip.is_unspecified() => Err(refused()),
+        Some(std::net::IpAddr::V6(ip)) => Ok(format!("[{ip}]")),
+        Some(std::net::IpAddr::V4(ip)) => Ok(ip.to_string()),
+        None => Err(refused()),
     }
 }
 
@@ -943,7 +952,20 @@ mod tests {
         );
         let one = exposure("192.168.1.20:11500", &[], JoshuaExposureTls::Generated);
         assert_eq!(one.certificate_names().unwrap(), ["192.168.1.20"]);
-        for bad in ["a b", "-x", "x/y", "x:1", ""] {
+        let odd = exposure("127.0.0.1:1", &["127.1"], JoshuaExposureTls::Generated);
+        assert_eq!(odd.origin().unwrap(), "https://127.0.0.1:1");
+        assert_eq!(odd.certificate_names().unwrap(), ["127.0.0.1"]);
+        for bad in [
+            "a b",
+            "-x",
+            "x/y",
+            "x:1",
+            "",
+            "192.168.1.256",
+            "0.0.0.0",
+            "::",
+            "[::]",
+        ] {
             let bad = exposure("0.0.0.0:1", &[bad], JoshuaExposureTls::Generated);
             assert!(
                 matches!(bad.validate(), Err(JoshuaExposureError::Name(_))),
