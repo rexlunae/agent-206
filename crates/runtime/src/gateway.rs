@@ -1895,6 +1895,59 @@ impl Gateway {
         self.start_joshua_locked(id).await
     }
 
+    /// Start every configured embedded Joshua instance so its lifecycle follows
+    /// the gateway's (called once during gateway daemon startup). Failures on
+    /// one instance are recorded on that instance and logged without preventing
+    /// the gateway from serving.
+    #[cfg(unix)]
+    pub(crate) async fn start_embedded_joshua(&self) {
+        let ids: Vec<Id> = match self.lock() {
+            Ok(store) => store
+                .state
+                .joshua_instances
+                .iter()
+                .filter(|i| i.config.embedded)
+                .map(|i| i.config.id)
+                .collect(),
+            Err(err) => {
+                crate::error::handle("start_embedded_joshua", &err);
+                return;
+            }
+        };
+        for id in ids {
+            if let Err(err) = self.start_joshua_instance(id).await {
+                crate::error::handle("start_embedded_joshua", &err);
+                if let Ok(mut store) = self.lock()
+                    && let Some(instance) = store
+                        .state
+                        .joshua_instances
+                        .iter_mut()
+                        .find(|i| i.config.id == id && !i.run_state.is_running())
+                {
+                    instance.run_state = JoshuaRunState::Error {
+                        message: err.to_string(),
+                    };
+                    if let Err(persist_err) = store.persist(Some(EventKind::JoshuaChanged { id })) {
+                        crate::error::handle("start_embedded_joshua_persist", &persist_err);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stop all gateway-owned Joshua instances (including embedded engines) on
+    /// daemon teardown, covering shutdown paths that bypass `Command::Shutdown`.
+    #[cfg(unix)]
+    pub(crate) async fn stop_joshua_on_shutdown(&self) {
+        self.joshua.lock().await.stop_all().await;
+        if let Ok(mut store) = self.lock() {
+            store.state.reset_runtime_joshua();
+            if let Err(err) = store.persist(Some(EventKind::SettingsChanged)) {
+                crate::error::handle("stop_joshua_on_shutdown", &err);
+            }
+        }
+    }
+
     async fn stop_joshua_instance(&self, id: Id) -> Result<Reply> {
         let lifecycle = self.joshua_lifecycle(id)?;
         let _held = lifecycle.lock().await;

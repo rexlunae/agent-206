@@ -203,6 +203,10 @@ async fn daemon_with(
         sealed_watch.then(|| tokio::spawn(stop_when_locked(root.to_owned(), gateway.clone())));
     // Repeat under the acquired store lock: an automatic starter can race stop.
     crate::error::check(explicit || !is_stopped(root), ServiceError::Stopped)?;
+    // Embedded Joshua engines share the gateway's lifecycle: bring them up
+    // before binding the client socket or running the initial catalog refresh
+    // so they are ready without manual startup.
+    gateway.start_embedded_joshua().await;
     let refresh = tokio::spawn(refresh_catalogs(gateway.clone()));
     // Ends when the gateway's stop signal fires; awaited after the drain.
     let messengers = tokio::spawn({
@@ -298,6 +302,7 @@ async fn daemon_with(
     if let Some(watch) = sealed {
         watch.abort();
     }
+    gateway.stop_joshua_on_shutdown().await;
     Ok(())
 }
 

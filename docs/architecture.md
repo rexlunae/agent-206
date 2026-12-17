@@ -82,15 +82,16 @@ extension can be launched in this build.
 
 Joshua is started as an owned child process, an SSH session with a loopback
 forward, or — for a local instance configured as embedded — as the `joshua`
-crate inside the gateway process: its engine loads models from the configured
-directory, and the gateway dispatches catalog, management, streaming chat, and
-backend-proxy requests directly into Joshua's `axum::Router` in-process via
-`EmbeddedHandle` (`tower::ServiceExt::oneshot`) with MessagePack framing and
-zero loopback TCP sockets. An embedded instance binds a TCP listener only when
-explicitly exposed to outside tools (spec INT-113): `EmbeddedServer::expose`
-serves Joshua's `create_router_with` of the same server state, with only the
-chosen route families, on an authenticated listener (HTTPS off loopback, using
-the web server's certificate helper), where every request's key is compared by
+crate inside the gateway process: it starts and stops automatically alongside
+the gateway daemon, its engine loads models from the configured directory, and
+the gateway dispatches catalog, management, streaming chat, and backend-proxy
+requests directly into Joshua's `axum::Router` in-process via `EmbeddedHandle`
+(`tower::ServiceExt::oneshot`) with MessagePack framing and zero loopback TCP
+sockets. An embedded instance binds a TCP listener only when explicitly exposed
+to outside tools (spec INT-113): `EmbeddedServer::expose` serves Joshua's
+`create_router_with` of the same server state, with only the chosen route
+families, on an authenticated listener (HTTPS off loopback, using the web
+server's certificate helper), where every request's key is compared by
 the vault broker (`CheckInbound`) with a credential bound to that listener's
 origin. An embedded instance has no executable to install or detect, refuses a
 vault-credentialed token (the gateway never reads the secret into its memory)
