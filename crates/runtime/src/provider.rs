@@ -761,6 +761,34 @@ pub async fn agent_named(
 ) -> Result<bool, ProviderError> {
     Err(ProviderError::NoBroker)
 }
+/// Whether `presented`, a key an outside caller sent to a server this
+/// gateway exposes, equals the value of `credential`, which must be bound to
+/// `destination` (INT-113). The broker compares; the value never comes here.
+#[cfg(unix)]
+pub async fn check_inbound(
+    root: &std::path::Path,
+    pairing: Option<&a206_core::BrokerPairing>,
+    credential: String,
+    destination: String,
+    presented: zeroize::Zeroizing<String>,
+) -> Result<bool, ProviderError> {
+    let mut client = paired_client(root, pairing).await?;
+    if client.version() < a206_broker::INBOUND_VERSION {
+        return Err(ProviderError::BrokerTooOld);
+    }
+    match client
+        .call(a206_broker::Request::CheckInbound {
+            credential,
+            destination,
+            presented: a206_broker::WireSecret::new(presented.to_string()),
+        })
+        .await
+        .map_err(ProviderError::Broker)?
+    {
+        a206_broker::Reply::Inbound(matched) => Ok(matched),
+        _ => Err(ProviderError::UnexpectedReply),
+    }
+}
 /// In a sealed environment: the main profile's providers, as the main
 /// broker lists them through this environment's broker (ENV-017).
 #[cfg(unix)]

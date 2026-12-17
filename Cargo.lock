@@ -29,6 +29,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2",
  "signature",
  "ssh-encoding",
  "ssh-key",
@@ -155,6 +156,7 @@ version = "0.1.0"
 dependencies = [
  "a206-core",
  "axum",
+ "axum-server 0.8.0",
  "clap",
  "joshua",
  "reqwest",
@@ -165,6 +167,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

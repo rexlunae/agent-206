@@ -33,6 +33,7 @@ mod health;
 mod imports;
 mod inbox;
 mod joshua;
+mod joshua_exposure;
 mod joshua_options;
 mod keyboard;
 #[cfg(test)]

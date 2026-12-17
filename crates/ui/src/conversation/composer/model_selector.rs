@@ -852,6 +852,7 @@ mod tests {
             credential: None,
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
         });
         instance.provider_id = Some(key.provider);
         snapshot.joshua_instances.push(instance);

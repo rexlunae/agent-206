@@ -93,7 +93,7 @@ definition (`joshua::serve_cli`), the same list an external instance is launched
 with, and the UI draws every option from Joshua's option catalog
 (`Command::JoshuaOptions`). It is built with every joshua feature that needs
 only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal on macOS);
-CUDA, OpenCL and SYCL are `a206-joshua` build features. We never search for or kill unrelated processes. Stopping a remote SSH
+CUDA, OpenCL and SYCL are `a206-joshua` build features. An embedded instance can also be served to outside tools (spec INT-113): `EmbeddedServer::expose` serves Joshua's `create_router_with` of the same server state, with only the chosen route families, on a second listener (HTTPS off loopback, the web server's certificate helper), and every request's key is compared by the vault broker (`CheckInbound`) with a credential bound to that listener's origin. We never search for or kill unrelated processes. Stopping a remote SSH
 session does not establish a verified remote-process shutdown; remote supervision
 and signed installers need additional work. The process running is not equivalent
 to model readiness: readiness is established by a successful catalog API fetch.

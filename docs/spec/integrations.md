@@ -206,3 +206,20 @@ the contract; the feature documents linked give the current detail.
   SYCL) are build options of Agent 206. Installs of an external joshua MUST
   build the toolchain-only features beside the chosen GPU backends. The app
   MUST show which features a build has and what each needs.
+- **INT-113** An embedded instance MAY be served to outside tools on an
+  address the user chooses, with only the route families the user picks
+  (OpenAI, Anthropic, Ollama, llama.cpp, rerank, audio; status, model
+  management and LoRA adapters are off unless chosen). Every request MUST
+  present a key (`Authorization: Bearer` or `x-api-key`) that the vault broker
+  compares with a credential the user bound to that listener's origin; the
+  gateway MUST NOT hold the key's value, MUST strip key headers before Joshua
+  sees the request, and MUST turn requests away (not let them through) when
+  the key cannot be checked. Key checks MUST share a small fixed number of
+  places across all callers, each refused key keeping its place through a
+  delay, so guesses are bounded however many connections send them. A
+  non-loopback address MUST be served over HTTPS. A wildcard listen address
+  MUST name the hosts or addresses clients use; the generated certificate
+  covers them, and the first is the advertised URL and the origin (normalized
+  as the vault normalizes origins). The listener opens and closes with the
+  instance, reopens at once on restart, and one that cannot open fails the
+  start.

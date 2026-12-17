@@ -37,8 +37,9 @@ pub use error::{ErrorKind, ErrorReport};
 pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend,
-    JoshuaChoice, JoshuaFeature, JoshuaFlag, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
+    DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaApi, JoshuaBackend,
+    JoshuaChoice, JoshuaExposed, JoshuaExposure, JoshuaExposureError, JoshuaExposureTls,
+    JoshuaFeature, JoshuaFlag, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
     JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState,
     JoshuaServeOptions, JoshuaValueKind, MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES,
     MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
@@ -1729,6 +1730,7 @@ impl Snapshot {
             .collect();
         for instance in &mut self.joshua_instances {
             instance.run_state = JoshuaRunState::Stopped;
+            instance.exposed = None;
             instance.deploy_running = false;
             if !instance.config.auto_register_provider {
                 instance.provider_id = None;

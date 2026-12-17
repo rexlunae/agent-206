@@ -1,12 +1,13 @@
 //! Joshua engine manager: multi-instance, multi-host `--model-dir` serving,
 //! Hugging Face Hub GGUF browsing & verified downloading, and host deployment.
 
+use crate::joshua_exposure::{ExposureSection, use_exposure_fields};
 use crate::joshua_options::{JoshuaFeatures, ServeOptions};
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
     Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
     DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorKind, ErrorReport, HubGgufFile,
-    HubModelSummary, Id, JoshuaBackend, JoshuaFlag, JoshuaHost, JoshuaHostBackends,
+    HubModelSummary, Id, JoshuaBackend, JoshuaExposure, JoshuaFlag, JoshuaHost, JoshuaHostBackends,
     JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog,
     JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
@@ -44,6 +45,8 @@ enum FormProblem {
     EmbeddedCredential,
     /// An embedded instance does not support distributed workers.
     EmbeddedWorkers,
+    /// The settings for serving to outside tools cannot be used.
+    Exposure,
 }
 
 /// Draft state for adding or editing a Joshua instance.
@@ -72,6 +75,8 @@ struct InstanceDraft {
     build_backends: Option<Vec<JoshuaBackend>>,
     /// The host's probed backends, shown beside the choice.
     host_backends: Option<JoshuaHostBackends>,
+    /// Serving the engine to outside tools (embedded only).
+    expose: Option<JoshuaExposure>,
 }
 
 impl InstanceDraft {
@@ -94,6 +99,7 @@ impl InstanceDraft {
             credential: String::new(),
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
             host_backends: None,
         }
     }
@@ -151,6 +157,7 @@ impl InstanceDraft {
             auto_register_provider: config.auto_register_provider,
             build_backends: config.build_backends.clone(),
             host_backends: None,
+            expose: config.expose.clone(),
         }
     }
 
@@ -231,6 +238,11 @@ impl InstanceDraft {
                 return Err(FormProblem::EmbeddedWorkers);
             }
         }
+        if let Some(expose) = &self.expose
+            && (!self.embedded || expose.validate().is_err())
+        {
+            return Err(FormProblem::Exposure);
+        }
         Ok(JoshuaInstanceConfig {
             id: self.id.unwrap_or_else(Id::new_v4),
             name: name.to_owned(),
@@ -249,6 +261,7 @@ impl InstanceDraft {
             credential,
             auto_register_provider: self.auto_register_provider,
             build_backends: self.build_backends.clone(),
+            expose: self.expose.clone(),
         })
     }
 }
@@ -1541,6 +1554,21 @@ fn DeployTab(
                         }
                         DescriptionItem { term: rsx! { "Local API port" }, "{instance.config.local_port}" }
                         DescriptionItem { term: rsx! { "Models directory" }, "{instance.config.models_dir}" }
+                        if let Some(expose) = &instance.config.expose {
+                            DescriptionItem {
+                                term: rsx! { "Outside tools" },
+                                match (&instance.exposed, instance.run_state.is_running()) {
+                                    (Some(exposed), true) => rsx! { "{exposed.url} (key: {expose.credential})" },
+                                    _ => rsx! { "{expose.listen} when running (key: {expose.credential})" },
+                                }
+                            }
+                            if let (Some(fingerprint), true) = (
+                                instance.exposed.as_ref().and_then(|e| e.fingerprint.as_ref()),
+                                instance.run_state.is_running(),
+                            ) {
+                                DescriptionItem { term: rsx! { "Certificate SHA-256" }, "{fingerprint}" }
+                            }
+                        }
                         DescriptionItem {
                             term: rsx! { "Auto-register chat provider" },
                             if instance.config.auto_register_provider { "Enabled" } else { "Disabled" }
@@ -1608,6 +1636,7 @@ fn InstanceFormDialog(
     let mut tool_call_parser = use_signal(|| initial.tool_call_parser);
     let mut workers = use_signal(|| initial.workers);
     let flags = use_signal(|| initial.flags.clone());
+    let exposure = use_exposure_fields(initial.expose.as_ref());
     let catalog = use_resource(|| async {
         match call(Command::JoshuaOptions).await {
             Ok(Reply::JoshuaOptions(catalog)) => Ok(*catalog),
@@ -1660,6 +1689,7 @@ fn InstanceFormDialog(
             auto_register_provider: auto_register(),
             build_backends: choose_backends().then(|| chosen_backends.cloned()),
             host_backends: None,
+            expose: exposure.value(),
         };
         match draft.validate() {
             Err(found) => problem.set(Some(found)),
@@ -1776,6 +1806,7 @@ fn InstanceFormDialog(
                         error: match problem() {
                             Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or use an external daemon." }),
                             Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or use an external daemon." }),
+                            Some(FormProblem::Exposure) if exec_mode() != "embedded" => Some(rsx! { "Only an embedded instance can be served to outside tools. Switch it off under Serve to outside tools, or run the engine embedded." }),
                             _ => None,
                         },
                         Select {
@@ -1941,6 +1972,11 @@ fn InstanceFormDialog(
                     Some(Ok(catalog)) => rsx! {
                         JoshuaOptionSections { catalog, flags, embedded: exec_mode() == "embedded" }
                     },
+                }
+                ExposureSection {
+                    fields: exposure,
+                    embedded: exec_mode() == "embedded",
+                    invalid: problem() == Some(FormProblem::Exposure),
                 }
                 if let Some(report) = failure() {
                     ErrorNotice { report, title: "Could not save Joshua instance".to_owned() }
@@ -2144,6 +2180,7 @@ mod tests {
             models_dir: "~/models".into(),
             auto_register_provider: true,
             build_backends: None,
+            expose: None,
             options: Default::default(),
             credential: None,
         });
@@ -2219,6 +2256,7 @@ mod tests {
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
                 build_backends: None,
+                expose: None,
                 options: Default::default(),
                 credential: None,
             });
@@ -2266,6 +2304,7 @@ mod tests {
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
                 build_backends: None,
+                expose: None,
                 options: Default::default(),
                 credential: None,
             });
@@ -2306,6 +2345,7 @@ mod tests {
                 models_dir: "~/models".into(),
                 auto_register_provider: true,
                 build_backends: None,
+                expose: None,
                 options: Default::default(),
                 credential: None,
             });
