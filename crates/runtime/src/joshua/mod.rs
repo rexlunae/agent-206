@@ -1993,7 +1993,10 @@ pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, JoshuaFlag};
+    use a206_core::{
+        DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PREFILL_CHUNK,
+        JoshuaFlag,
+    };
     use uuid::Uuid;
 
     #[test]
@@ -2172,6 +2175,8 @@ mod tests {
                 "16384",
                 "--expert-placement",
                 "device",
+                "--prefill-chunk",
+                &DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
                 "--worker",
                 "10.0.0.5:9001",
                 "--mmap",

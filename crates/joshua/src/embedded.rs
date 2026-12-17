@@ -437,8 +437,8 @@ pub fn option_catalog() -> JoshuaOptionCatalog {
 mod tests {
     use super::*;
     use a206_core::{
-        DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, Id, JoshuaFlag, JoshuaHost,
-        JoshuaServeOptions,
+        DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, DEFAULT_JOSHUA_PREFILL_CHUNK, Id,
+        JoshuaFlag, JoshuaHost, JoshuaServeOptions,
     };
 
     fn config(port: u16, options: JoshuaServeOptions) -> JoshuaInstanceConfig {
@@ -484,12 +484,31 @@ mod tests {
                 "4096",
                 "--expert-placement",
                 DEFAULT_JOSHUA_EXPERT_PLACEMENT,
+                "--prefill-chunk",
+                &DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
                 "--prefix-cache-mib=0",
             ]
         );
         let args = parse(&config, Path::new("/models")).unwrap();
         assert_eq!(args.load.n_ctx, 4096);
+        assert_eq!(
+            args.load.prefill_chunk,
+            DEFAULT_JOSHUA_PREFILL_CHUNK as usize
+        );
         assert_eq!(args.prefix_cache_mib, Some(0));
+        // An explicit `--prefill-chunk` in `flags` overrides Agent 206's default.
+        let explicit = self::config(
+            0,
+            JoshuaServeOptions {
+                flags: Some(vec![JoshuaFlag {
+                    name: "prefill-chunk".into(),
+                    values: vec!["1024".into()],
+                }]),
+                ..Default::default()
+            },
+        );
+        let explicit_args = parse(&explicit, Path::new("/models")).unwrap();
+        assert_eq!(explicit_args.load.prefill_chunk, 1024);
         // Unset, the context window is Agent 206's default, not Joshua's.
         let args = parse(
             &self::config(0, JoshuaServeOptions::default()),

@@ -25,6 +25,15 @@ pub const DEFAULT_JOSHUA_N_CTX: u32 = 16384;
 /// experts through device memory or refusing the extra bytes. Like `--n-ctx`
 /// this is a launch setting, not a model fact.
 pub const DEFAULT_JOSHUA_EXPERT_PLACEMENT: &str = "host";
+/// Prefill chunk size (`--prefill-chunk`) a managed instance is started with
+/// when its configuration sets none in [`JoshuaServeOptions::flags`]. Joshua's
+/// own default (1024) pairs with its 4096-token context window (~1.25 GiB
+/// attention workspace reserve), whereas Agent 206's 16384-token default scales
+/// that reserve 4× (~5 GiB) and starves the auto VRAM expert cache on 16 GiB
+/// GPUs. 512 keeps ~95% of 1024-token prefill throughput while returning ~2.5
+/// GiB of VRAM to cached experts. Users can still override `--prefill-chunk` in
+/// `flags`.
+pub const DEFAULT_JOSHUA_PREFILL_CHUNK: u32 = 512;
 /// Lowest unprivileged port allowed for Joshua instances.
 pub const MIN_JOSHUA_PORT: u16 = 1025;
 /// Maximum lines retained in an instance's deploy/install output tail.
@@ -124,6 +133,19 @@ impl JoshuaServeOptions {
         let placement = set(&self.expert_placement)
             .unwrap_or_else(|| DEFAULT_JOSHUA_EXPERT_PLACEMENT.to_owned());
         args.extend(["--expert-placement".to_owned(), placement]);
+        // Pair with Agent 206's larger default `--n-ctx` so Joshua's
+        // prefill-workspace VRAM reserve does not starve the auto expert cache,
+        // unless the user already configured `--prefill-chunk` explicitly.
+        if !self
+            .flag_list()
+            .iter()
+            .any(|flag| flag.name.trim() == "prefill-chunk")
+        {
+            args.extend([
+                "--prefill-chunk".to_owned(),
+                DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
+            ]);
+        }
         if let Some(parser) = set(&self.tool_call_parser) {
             args.extend(["--tool-call-parser".to_owned(), parser]);
         }
