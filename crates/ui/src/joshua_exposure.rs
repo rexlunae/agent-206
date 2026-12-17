@@ -1,5 +1,6 @@
 //! The instance dialog's section for serving an embedded Joshua to outside
-//! tools (INT-113): where it listens, which APIs it serves, the vault
+//! tools (INT-113): where it listens and the names clients reach it by,
+//! which APIs it serves, the vault
 //! credential callers present and the certificate it serves HTTPS with.
 
 use a206_core::{JoshuaApi, JoshuaExposure, JoshuaExposureTls};
@@ -14,6 +15,7 @@ pub(crate) const DEFAULT_LISTEN: &str = "0.0.0.0:11500";
 pub(crate) struct ExposureFields {
     on: Signal<bool>,
     listen: Signal<String>,
+    names: Signal<String>,
     apis: Signal<Vec<JoshuaApi>>,
     credential: Signal<String>,
     tls: Signal<String>,
@@ -31,9 +33,11 @@ pub(crate) fn use_exposure_fields(initial: Option<&JoshuaExposure>) -> ExposureF
     let listen = initial.map_or_else(|| DEFAULT_LISTEN.to_owned(), |e| e.listen.clone());
     let apis = initial.map_or_else(|| JoshuaApi::COMPATIBLE.to_vec(), |e| e.apis.clone());
     let credential = initial.map(|e| e.credential.clone()).unwrap_or_default();
+    let names = initial.map(|e| e.names.join(", ")).unwrap_or_default();
     ExposureFields {
         on: use_signal(|| initial.is_some()),
         listen: use_signal(|| listen),
+        names: use_signal(|| names),
         apis: use_signal(|| apis),
         credential: use_signal(|| credential),
         tls: use_signal(|| tls),
@@ -56,6 +60,7 @@ impl ExposureFields {
         exposure(
             (self.on)(),
             &self.listen.read(),
+            &self.names.read(),
             &self.apis.read(),
             &self.credential.read(),
             &self.tls.read(),
@@ -65,9 +70,11 @@ impl ExposureFields {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exposure(
     on: bool,
     listen: &str,
+    names: &str,
     apis: &[JoshuaApi],
     credential: &str,
     tls: &str,
@@ -76,6 +83,12 @@ fn exposure(
 ) -> Option<JoshuaExposure> {
     on.then(|| JoshuaExposure {
         listen: listen.trim().to_owned(),
+        names: names
+            .split([',', ' '])
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
         // In the order Joshua lists them, whatever order they were ticked in.
         apis: JoshuaApi::ALL
             .into_iter()
@@ -125,6 +138,7 @@ pub(crate) fn ExposureSection(fields: ExposureFields, embedded: bool, invalid: b
     let ExposureFields {
         mut on,
         mut listen,
+        mut names,
         apis,
         mut credential,
         mut tls,
@@ -147,6 +161,15 @@ pub(crate) fn ExposureSection(fields: ExposureFields, embedded: bool, invalid: b
             Stack {
                 if !embedded {
                     Text { tone: TextTone::Muted, "Only an embedded engine is served from Agent 206. An external joshua serve has its own --addr and --api-key options." }
+                    // Kept while it is on, so an engine switched away from
+                    // embedded can still turn it off and save.
+                    if on() {
+                        Checkbox {
+                            label: rsx! { "Serve this engine to outside tools" },
+                            checked: ReadSignal::from(on_state),
+                            onchange: move |v: bool| on.set(v),
+                        }
+                    }
                 } else {
                     Checkbox {
                         label: rsx! { "Serve this engine to outside tools" },
@@ -163,6 +186,16 @@ pub(crate) fn ExposureSection(fields: ExposureFields, embedded: bool, invalid: b
                                 invalid: invalid && problem.is_some(),
                                 placeholder: DEFAULT_LISTEN,
                                 oninput: move |v| listen.set(v),
+                            }
+                        }
+                        Field {
+                            label: rsx! { "Names outside tools use" },
+                            hint: rsx! { "Host names or IP addresses of this computer, separated by commas. The certificate covers each; the first is the address shown to tools. Needed for 0.0.0.0." },
+                            Input {
+                                value: ReadSignal::from(names),
+                                invalid: invalid && problem.is_some(),
+                                placeholder: "workstation.local, 192.168.1.20",
+                                oninput: move |v| names.set(v),
                             }
                         }
                         Field {
@@ -221,10 +254,11 @@ mod tests {
 
     #[test]
     fn the_fields_make_the_exposure_they_show() {
-        assert_eq!(exposure(false, "x", &[], "", "generated", "", ""), None);
+        assert_eq!(exposure(false, "x", "", &[], "", "generated", "", ""), None);
         let made = exposure(
             true,
             " 0.0.0.0:11500 ",
+            " box.local, 192.168.1.20 ",
             &[JoshuaApi::Ollama, JoshuaApi::OpenAi],
             " tools ",
             "files",
@@ -242,8 +276,19 @@ mod tests {
                 key: "/k.pem".into()
             }
         );
-        assert_eq!(made.origin().unwrap(), "https://0.0.0.0:11500");
-        let plain = exposure(true, "0.0.0.0:1", &[JoshuaApi::OpenAi], "k", "off", "", "").unwrap();
+        assert_eq!(made.names, ["box.local", "192.168.1.20"]);
+        assert_eq!(made.origin().unwrap(), "https://box.local:11500");
+        let plain = exposure(
+            true,
+            "0.0.0.0:1",
+            "box.local",
+            &[JoshuaApi::OpenAi],
+            "k",
+            "off",
+            "",
+            "",
+        )
+        .unwrap();
         assert!(plain.validate().is_err());
     }
 
@@ -256,6 +301,7 @@ mod tests {
                 apis: vec![JoshuaApi::OpenAi],
                 credential: "outside-tools".into(),
                 tls: JoshuaExposureTls::Generated,
+                names: vec!["box.local".into()],
             };
             let fields = use_exposure_fields(Some(&initial));
             rsx! {
@@ -273,7 +319,8 @@ mod tests {
         let html = render(true);
         for shown in [
             "Serve to outside tools",
-            "bound to https://0.0.0.0:11500",
+            "bound to https://box.local:11500",
+            "box.local",
             "OpenAI",
             "Ollama",
             "Model management (lets callers change the server)",
@@ -284,5 +331,10 @@ mod tests {
         let external = render(false);
         assert!(external.contains("Only an embedded engine"), "{external}");
         assert!(!external.contains("Listen address"), "{external}");
+        // Still switched on, so the switch stays to turn it off.
+        assert!(
+            external.contains("Serve this engine to outside tools"),
+            "{external}"
+        );
     }
 }

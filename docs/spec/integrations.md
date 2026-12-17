@@ -214,6 +214,12 @@ the contract; the feature documents linked give the current detail.
   compares with a credential the user bound to that listener's origin; the
   gateway MUST NOT hold the key's value, MUST strip key headers before Joshua
   sees the request, and MUST turn requests away (not let them through) when
-  the key cannot be checked. A non-loopback address MUST be served over
-  HTTPS. The listener opens and closes with the instance, and one that cannot
-  open fails the start.
+  the key cannot be checked. Key checks MUST share a small fixed number of
+  places across all callers, each refused key keeping its place through a
+  delay, so guesses are bounded however many connections send them. A
+  non-loopback address MUST be served over HTTPS. A wildcard listen address
+  MUST name the hosts or addresses clients use; the generated certificate
+  covers them, and the first is the advertised URL and the origin (normalized
+  as the vault normalizes origins). The listener opens and closes with the
+  instance, reopens at once on restart, and one that cannot open fails the
+  start.

@@ -515,6 +515,12 @@ pub struct JoshuaExposure {
     pub credential: String,
     #[serde(default)]
     pub tls: JoshuaExposureTls,
+    /// Host names or IP addresses outside tools use to reach the listener.
+    /// The generated certificate names each of them, and the first is the
+    /// advertised URL and the origin the credential is bound to. Required
+    /// for a wildcard listen address, which no client can connect to.
+    #[serde(default)]
+    pub names: Vec<String>,
 }
 
 /// Where a running instance is served to outside tools, as its start found.
@@ -542,6 +548,10 @@ pub enum JoshuaExposureError {
     TlsFiles,
     #[error("only an embedded Joshua can be served to outside tools")]
     NotEmbedded,
+    #[error("name the host or address outside tools use to reach {0}")]
+    NoNames(String),
+    #[error("`{0}` is not a host name or IP address")]
+    Name(String),
 }
 
 impl JoshuaExposure {
@@ -553,16 +563,62 @@ impl JoshuaExposure {
             .map_err(|_| JoshuaExposureError::Listen(self.listen.clone()))
     }
 
-    /// `https://host:port` (or `http://` without TLS): the origin the
-    /// credential must be bound to in the vault.
-    pub fn origin(&self) -> Result<String, JoshuaExposureError> {
+    /// The host clients use: the first of [`Self::names`], else the listen
+    /// address's IP. IPv6 addresses come bracketed.
+    pub fn host(&self) -> Result<String, JoshuaExposureError> {
         let addr = self.address()?;
+        match self.names.first() {
+            Some(name) => exposure_host(name),
+            None => Ok(match addr.ip() {
+                std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+                std::net::IpAddr::V4(ip) => ip.to_string(),
+            }),
+        }
+    }
+
+    /// `https://host:port` (or `http://` without TLS), normalized as the
+    /// vault normalizes origins (a default port is left out): the origin the
+    /// credential must be bound to, and the URL outside tools are shown.
+    pub fn origin(&self) -> Result<String, JoshuaExposureError> {
+        let port = self.address()?.port();
+        self.origin_on(port)
+    }
+
+    /// [`Self::origin`] with the port the listener actually bound (a listen
+    /// port of 0 asks the system for one).
+    pub fn origin_on(&self, port: u16) -> Result<String, JoshuaExposureError> {
         let scheme = if self.tls == JoshuaExposureTls::Off {
             "http"
         } else {
             "https"
         };
-        Ok(format!("{scheme}://{addr}"))
+        let host = self.host()?;
+        url::Url::parse(&format!("{scheme}://{host}:{port}"))
+            .map(|url| url.origin().ascii_serialization())
+            .map_err(|_| JoshuaExposureError::Name(host))
+    }
+
+    /// The names the generated certificate covers: each of [`Self::names`]
+    /// (unbracketed), or the listen IP; loopback names too for a wildcard
+    /// address, so tools on this machine can connect.
+    pub fn certificate_names(&self) -> Result<Vec<String>, JoshuaExposureError> {
+        let addr = self.address()?;
+        let mut names = Vec::new();
+        for name in &self.names {
+            let host = exposure_host(name)?;
+            names.push(
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_owned(),
+            );
+        }
+        if addr.ip().is_unspecified() {
+            names.extend(["localhost".into(), "127.0.0.1".into(), "::1".into()]);
+        } else if names.is_empty() {
+            names.push(addr.ip().to_string());
+        }
+        names.dedup();
+        Ok(names)
     }
 
     /// Check the settings on their own.
@@ -573,6 +629,12 @@ impl JoshuaExposure {
         }
         if self.credential.trim().is_empty() {
             return Err(JoshuaExposureError::NoCredential);
+        }
+        for name in &self.names {
+            exposure_host(name)?;
+        }
+        if addr.ip().is_unspecified() && self.names.is_empty() {
+            return Err(JoshuaExposureError::NoNames(self.listen.clone()));
         }
         match &self.tls {
             JoshuaExposureTls::Off if !addr.ip().is_loopback() => {
@@ -585,6 +647,27 @@ impl JoshuaExposure {
             }
             _ => Ok(()),
         }
+    }
+}
+
+/// A host name or IP address as it goes in a URL (IPv6 bracketed), or why
+/// it cannot.
+fn exposure_host(name: &str) -> Result<String, JoshuaExposureError> {
+    let trimmed = name.trim();
+    let bare = trimmed.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V6(ip)) => Ok(format!("[{ip}]")),
+        Ok(std::net::IpAddr::V4(ip)) => Ok(ip.to_string()),
+        Err(_)
+            if !bare.is_empty()
+                && !bare.starts_with(['-', '.'])
+                && bare
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') =>
+        {
+            Ok(bare.to_ascii_lowercase())
+        }
+        Err(_) => Err(JoshuaExposureError::Name(name.to_owned())),
     }
 }
 
@@ -807,6 +890,67 @@ pub struct HubGgufFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn exposure(listen: &str, names: &[&str], tls: JoshuaExposureTls) -> JoshuaExposure {
+        JoshuaExposure {
+            listen: listen.into(),
+            apis: JoshuaApi::COMPATIBLE.to_vec(),
+            credential: "tools".into(),
+            tls,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn an_exposure_origin_is_normalized_as_the_vault_normalizes_it() {
+        let https = exposure("0.0.0.0:443", &["Box.Local"], JoshuaExposureTls::Generated);
+        assert_eq!(https.origin().unwrap(), "https://box.local");
+        let http = exposure("127.0.0.1:80", &[], JoshuaExposureTls::Off);
+        assert_eq!(http.origin().unwrap(), "http://127.0.0.1");
+        let v6 = exposure("[::1]:11500", &[], JoshuaExposureTls::Off);
+        assert_eq!(v6.origin().unwrap(), "http://[::1]:11500");
+        let named = exposure(
+            "0.0.0.0:0",
+            &["fe80::1", "box"],
+            JoshuaExposureTls::Generated,
+        );
+        assert_eq!(named.origin_on(9).unwrap(), "https://[fe80::1]:9");
+    }
+
+    #[test]
+    fn a_wildcard_exposure_names_the_hosts_its_certificate_covers() {
+        let bare = exposure("0.0.0.0:11500", &[], JoshuaExposureTls::Generated);
+        assert_eq!(
+            bare.validate(),
+            Err(JoshuaExposureError::NoNames("0.0.0.0:11500".into()))
+        );
+        let named = exposure(
+            "0.0.0.0:11500",
+            &["box.local", "[fe80::1]", "192.168.1.20"],
+            JoshuaExposureTls::Generated,
+        );
+        assert_eq!(named.validate(), Ok(()));
+        assert_eq!(
+            named.certificate_names().unwrap(),
+            [
+                "box.local",
+                "fe80::1",
+                "192.168.1.20",
+                "localhost",
+                "127.0.0.1",
+                "::1"
+            ]
+        );
+        let one = exposure("192.168.1.20:11500", &[], JoshuaExposureTls::Generated);
+        assert_eq!(one.certificate_names().unwrap(), ["192.168.1.20"]);
+        for bad in ["a b", "-x", "x/y", "x:1", ""] {
+            let bad = exposure("0.0.0.0:1", &[bad], JoshuaExposureTls::Generated);
+            assert!(
+                matches!(bad.validate(), Err(JoshuaExposureError::Name(_))),
+                "{bad:?}"
+            );
+        }
+    }
 
     #[test]
     fn commits_compare_by_prefix() {

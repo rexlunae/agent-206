@@ -922,7 +922,7 @@ impl Manager {
             Some(certificate) => {
                 let loaded = crate::web::tls::load(
                     root,
-                    &certificate_names(addr),
+                    &expose.certificate_names()?,
                     &certificate,
                     std::time::SystemTime::now(),
                 )
@@ -937,13 +937,8 @@ impl Manager {
             None => (None, None),
         };
         let bound = server.expose(addr, tls, &expose.apis, check).await?;
-        let scheme = if fingerprint.is_some() {
-            "https"
-        } else {
-            "http"
-        };
         Ok(Some(a206_core::JoshuaExposed {
-            url: format!("{scheme}://{bound}"),
+            url: expose.origin_on(bound.port())?,
             fingerprint,
         }))
     }
@@ -1961,14 +1956,6 @@ pub fn hub_model_folder(repo_id: &str, gguf_path: &str) -> Option<String> {
 /// The names a generated certificate for an exposure covers: its address,
 /// or `localhost` and the loopback addresses when it listens on all of them.
 #[cfg(unix)]
-fn certificate_names(addr: std::net::SocketAddr) -> Vec<String> {
-    if addr.ip().is_unspecified() {
-        vec!["localhost".into(), "127.0.0.1".into(), "::1".into()]
-    } else {
-        vec![addr.ip().to_string()]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

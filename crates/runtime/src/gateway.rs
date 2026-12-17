@@ -7695,6 +7695,7 @@ mod tests {
                 apis: JoshuaApi::COMPATIBLE.to_vec(),
                 credential: "outside-tools".into(),
                 tls: JoshuaExposureTls::Off,
+                names: Vec::new(),
             }),
         };
         let save = |cfg: JoshuaInstanceConfig| {
@@ -7759,6 +7760,21 @@ mod tests {
         // No vault broker answers here, so no key can be checked: the
         // request is turned away for now rather than let through.
         assert_eq!(status(Some("anything")).await, 503);
+
+        // The client keeps its connection for reuse, so the restart closes
+        // it from the server side; the outside port must open again at once.
+        let Reply::JoshuaInstance(restarted) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::RestartJoshuaInstance { id },
+            })
+            .await
+            .body
+        else {
+            panic!("expected restarted JoshuaInstance");
+        };
+        assert_eq!(restarted.exposed, started.exposed);
+        assert_eq!(status(None).await, 401);
 
         let Reply::JoshuaInstance(stopped) = g
             .request(Request {
