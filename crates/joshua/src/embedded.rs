@@ -10,8 +10,8 @@
 //! [`EmbeddedServer::expose`] is called for outside tools (INT-113).
 
 use a206_core::{
-    JoshuaBackend, JoshuaChoice, JoshuaFeature, JoshuaInstanceConfig, JoshuaOptionCatalog,
-    JoshuaOptionSpec, JoshuaValueKind,
+    DEFAULT_JOSHUA_PREFILL_CHUNK, JoshuaBackend, JoshuaChoice, JoshuaFeature, JoshuaInstanceConfig,
+    JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaValueKind,
 };
 use axum::{body::Body, http::Request, response::Response};
 use joshua::serve_cli::{self, ServeArgs, ValueKind};
@@ -76,10 +76,16 @@ impl EmbeddedError {
 }
 
 /// The flags the embedded server is configured with: the instance's model
-/// directory, then the same serve flags an external `joshua serve` gets.
+/// directory, then the same serve flags an external `joshua serve` gets, plus
+/// Agent 206's default `--prefill-chunk` when the instance did not set one
+/// (embedded flag parsing ignores the gateway environment).
 pub fn serve_flags(config: &JoshuaInstanceConfig, models_dir: &Path) -> Vec<std::ffi::OsString> {
     let mut flags = vec!["--model-dir".into(), models_dir.as_os_str().to_owned()];
     flags.extend(config.options.serve_flags().into_iter().map(Into::into));
+    if !config.options.has_flag("prefill-chunk") {
+        flags.push("--prefill-chunk".into());
+        flags.push(DEFAULT_JOSHUA_PREFILL_CHUNK.to_string().into());
+    }
     flags
 }
 
@@ -484,9 +490,9 @@ mod tests {
                 "4096",
                 "--expert-placement",
                 DEFAULT_JOSHUA_EXPERT_PLACEMENT,
+                "--prefix-cache-mib=0",
                 "--prefill-chunk",
                 &DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
-                "--prefix-cache-mib=0",
             ]
         );
         let args = parse(&config, Path::new("/models")).unwrap();

@@ -639,7 +639,31 @@ fn build_local_serve_command(
     for name in INHERITED_MANAGED_ENV {
         cmd.env_remove(name);
     }
+    apply_local_prefill_chunk_default(
+        &mut cmd,
+        options,
+        std::env::var_os("JOSHUA_PREFILL_CHUNK").as_deref(),
+    );
     cmd
+}
+
+/// Supply Agent 206's default `JOSHUA_PREFILL_CHUNK` to an external local
+/// daemon only when neither the instance's flags nor the host environment
+/// already specifies one, so operator-configured `JOSHUA_PREFILL_CHUNK`
+/// survives restarts.
+fn apply_local_prefill_chunk_default(
+    cmd: &mut Command,
+    options: &JoshuaServeOptions,
+    host_env: Option<&std::ffi::OsStr>,
+) {
+    if !options.has_flag("prefill-chunk")
+        && host_env.is_none_or(|v| v.to_string_lossy().trim().is_empty())
+    {
+        cmd.env(
+            "JOSHUA_PREFILL_CHUNK",
+            a206_core::DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
+        );
+    }
 }
 
 /// `JOSHUA_*` variables of managed flags that a launch never passes, so an
@@ -672,9 +696,15 @@ fn build_remote_serve_command(
             .join(" ")
     );
     let env = remote_env(build);
+    let default_chunk = a206_core::DEFAULT_JOSHUA_PREFILL_CHUNK;
+    // Fallback to Agent 206's default prefill chunk only when the remote host
+    // has no non-empty JOSHUA_PREFILL_CHUNK; an explicit `--prefill-chunk` in
+    // `joined` still takes precedence over the environment variable.
     format!(
         "sh -c '\
-         {env}{env_prefix}mkdir -p \"{remote_dir}\" || exit; \
+         {env}{env_prefix}\
+         export JOSHUA_PREFILL_CHUNK=\"${{JOSHUA_PREFILL_CHUNK:-{default_chunk}}}\"; \
+         mkdir -p \"{remote_dir}\" || exit; \
          joshua {joined} </dev/null & \
          pid=$!; \
          trap \"kill $pid 2>/dev/null; wait $pid 2>/dev/null\" INT TERM HUP EXIT; \
@@ -2175,8 +2205,6 @@ mod tests {
                 "16384",
                 "--expert-placement",
                 "device",
-                "--prefill-chunk",
-                &DEFAULT_JOSHUA_PREFILL_CHUNK.to_string(),
                 "--worker",
                 "10.0.0.5:9001",
                 "--mmap",
@@ -2449,6 +2477,9 @@ mod tests {
                 .contains("unset JOSHUA_API_KEY JOSHUA_MODEL_PATH JOSHUA_TLS_CERT JOSHUA_TLS_KEY;")
         );
         assert!(serve.contains("mkdir -p \"$HOME/models\" || exit;"));
+        assert!(serve.contains(&format!(
+            "export JOSHUA_PREFILL_CHUNK=\"${{JOSHUA_PREFILL_CHUNK:-{DEFAULT_JOSHUA_PREFILL_CHUNK}}}\";"
+        )));
         assert!(serve.contains("cat >/dev/null"));
         assert!(serve.contains("kill $pid"));
 
@@ -2508,6 +2539,74 @@ mod tests {
         assert!(up.contains("mktemp"));
         assert!(up.contains("[ ! -L \"$dest\" ]"));
         assert!(up.contains("mv -n"));
+    }
+
+    #[test]
+    fn external_prefill_chunk_default_respects_host_env_and_instance_flags() {
+        let prefill_env = |cmd: &Command| {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == "JOSHUA_PREFILL_CHUNK")
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+
+        // Host env unset or blank -> fallback to Agent 206's default.
+        for host_env in [None, Some(std::ffi::OsStr::new("  "))] {
+            let mut cmd = Command::new("joshua");
+            apply_local_prefill_chunk_default(&mut cmd, &JoshuaServeOptions::default(), host_env);
+            assert_eq!(
+                prefill_env(&cmd).as_deref(),
+                Some(DEFAULT_JOSHUA_PREFILL_CHUNK.to_string().as_str())
+            );
+        }
+
+        // Host env set -> preserve the operator's setting rather than overriding.
+        let mut inherited = Command::new("joshua");
+        apply_local_prefill_chunk_default(
+            &mut inherited,
+            &JoshuaServeOptions::default(),
+            Some(std::ffi::OsStr::new("256")),
+        );
+        assert_eq!(prefill_env(&inherited), None);
+
+        // Instance flag explicitly set -> leave env alone so the CLI flag wins.
+        let with_flag = JoshuaServeOptions {
+            flags: Some(vec![JoshuaFlag {
+                name: "prefill-chunk".into(),
+                values: vec!["1024".into()],
+            }]),
+            ..Default::default()
+        };
+        let mut flagged = Command::new("joshua");
+        apply_local_prefill_chunk_default(&mut flagged, &with_flag, None);
+        assert_eq!(prefill_env(&flagged), None);
+
+        // Remote POSIX shell fallback preserves non-empty JOSHUA_PREFILL_CHUNK
+        // and falls back to DEFAULT_JOSHUA_PREFILL_CHUNK when unset or empty.
+        #[cfg(unix)]
+        {
+            let snippet = format!(
+                "export JOSHUA_PREFILL_CHUNK=\"${{JOSHUA_PREFILL_CHUNK:-{DEFAULT_JOSHUA_PREFILL_CHUNK}}}\"; printf %s \"$JOSHUA_PREFILL_CHUNK\""
+            );
+            let fallback = std::process::Command::new("sh")
+                .args(["-c", &snippet])
+                .env_remove("JOSHUA_PREFILL_CHUNK")
+                .output()
+                .unwrap();
+            assert!(fallback.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&fallback.stdout),
+                DEFAULT_JOSHUA_PREFILL_CHUNK.to_string()
+            );
+
+            let preserved = std::process::Command::new("sh")
+                .args(["-c", &snippet])
+                .env("JOSHUA_PREFILL_CHUNK", "256")
+                .output()
+                .unwrap();
+            assert!(preserved.status.success());
+            assert_eq!(String::from_utf8_lossy(&preserved.stdout), "256");
+        }
     }
 
     #[cfg(unix)]
