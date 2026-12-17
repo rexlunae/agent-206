@@ -61,6 +61,52 @@ const SYSTEM_READ: &[&str] = &[
     "/lib64",
     "/libx32",
 ];
+/// Directories of the shared libraries this executable was linked against
+/// that lie outside [`SYSTEM_READ`], such as a CUDA runtime under `/opt` or
+/// `/usr/local/cuda`. The helper is this executable, and so is a worker that
+/// runs it again, so the loader needs them before any of its code runs; they
+/// are mounted and readable, never writable or executable as programs. Read
+/// once from this process's own mappings, which hold exactly what it loaded.
+pub fn library_directories() -> &'static [PathBuf] {
+    static FOUND: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| {
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+        outside_system(&maps)
+    })
+}
+
+/// The directories of the executable shared objects `maps` lists (a
+/// `/proc/<pid>/maps` text) that the system read list does not cover.
+fn outside_system(maps: &str) -> Vec<PathBuf> {
+    let system: Vec<PathBuf> = SYSTEM_READ
+        .iter()
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .collect();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let executable = fields.nth(1).is_some_and(|perms| perms.contains('x'));
+        let Some(path) = fields.nth(3) else { continue };
+        let shared = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with(".so") || name.contains(".so."));
+        if !executable || !shared || !path.starts_with('/') {
+            continue;
+        }
+        let Some(directory) = std::fs::canonicalize(path)
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        else {
+            continue;
+        };
+        if !system.iter().any(|base| directory.starts_with(base)) && !found.contains(&directory) {
+            found.push(directory);
+        }
+    }
+    found
+}
+
 /// Dynamic linker configuration and the time zone, nothing else from `/etc`.
 const SYSTEM_ETC: &[&str] = &[
     "/etc/ld.so.cache",
@@ -177,6 +223,9 @@ impl Profile<'_> {
             if let Some(path) = existing(Path::new(path))? {
                 add(path, Access::Read);
             }
+        }
+        for directory in library_directories() {
+            add(directory.clone(), Access::Read);
         }
         add(PathBuf::from("/proc"), Access::Read);
         add(PathBuf::from("/dev/null"), Access::Device);
@@ -352,6 +401,9 @@ impl Profile<'_> {
             bind(&mut args, "--ro-bind-try", Path::new(path));
         }
         // First, so the grants below stay visible inside a broader one.
+        for directory in library_directories() {
+            bind(&mut args, "--ro-bind", directory);
+        }
         for program in self.programs {
             bind(&mut args, "--ro-bind", program);
         }
@@ -378,6 +430,7 @@ impl Profile<'_> {
             .chain(self.home)
             .chain(self.workspace.map(|(w, _)| w))
             .chain(self.programs.iter().map(PathBuf::as_path))
+            .chain(library_directories().iter().map(PathBuf::as_path))
             .collect();
         for hidden in self.hidden {
             if !mounted.iter().any(|base| hidden.starts_with(base)) {
@@ -482,6 +535,34 @@ mod tests {
         scratch: PathBuf,
         control: PathBuf,
         project: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn libraries_outside_the_system_directories_are_found_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let cuda = std::fs::canonicalize(directory.path()).unwrap();
+        let library = cuda.join("libcudart.so.12");
+        std::fs::write(&library, b"").unwrap();
+        let data = cuda.join("weights.so.bin.data");
+        std::fs::write(&data, b"").unwrap();
+        let system = std::fs::canonicalize("/lib")
+            .unwrap()
+            .join("x86_64-linux-gnu/libc.so.6");
+        let line = |perms: &str, path: &Path| {
+            format!("7f00-7f10 {perms} 00000000 08:01 42   {}", path.display())
+        };
+        let maps = [
+            line("r-xp", &library),
+            line("r--p", &library),
+            line("r-xp", &library),
+            line("r--p", &data),
+            line("r-xp", &system),
+            "7f00-7f10 rw-p 00000000 00:00 0 ".into(),
+            "7f00-7f10 r-xp 00000000 00:00 0   [vdso]".into(),
+        ]
+        .join("\n");
+        assert_eq!(outside_system(&maps), [cuda]);
     }
 
     fn layout() -> Layout {

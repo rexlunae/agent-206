@@ -302,7 +302,10 @@ also be changed, who holds it and until when.
 - **AUTH-070** Commands agents run, extension workers, MCP servers and coding
   backends MUST run under OS isolation: bubblewrap namespaces with Landlock on
   Linux, a Seatbelt profile on macOS. A platform without it MUST refuse to run
-  them.
+  them. On Linux the shared libraries the app's own executable links (such as
+  a CUDA runtime outside the system library directories) MUST be readable
+  inside, since its helper and workers run that executable; they are never
+  writable or runnable as programs.
 - **AUTH-071** Network from isolated processes MUST be denied unless the call's
   capabilities include Network, and then only to public addresses checked at
   every hop (no loopback or private ranges unless the user's settings name
