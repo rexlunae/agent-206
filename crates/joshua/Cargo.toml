@@ -23,16 +23,17 @@ serde_json.workspace = true
 # so the embedded engine runs whatever an external `joshua serve` can: Ollama
 # pulls, TLS, distributed placement, Vulkan (its loader is opened at run
 # time) and SYCL (its bridge library is opened at run time).
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "8d1d0636318438970f3f72747658eb37999df92c", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "b16c6c830d01384022537c675a2e2b5310b9bb4b", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
 
 # Metal is part of macOS, so every macOS build has it.
 [target.'cfg(target_os = "macos")'.dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "8d1d0636318438970f3f72747658eb37999df92c", default-features = false, features = ["metal"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "b16c6c830d01384022537c675a2e2b5310b9bb4b", default-features = false, features = ["metal"] }
 
 # CUDA and OpenCL are linked at build time, so they come through
 # a206-joshua-linked, a dependency only off macOS: on a Mac the
-# features do nothing (Metal is its accelerator), elsewhere they need the
-# NVIDIA toolkit (nvcc) and a system libOpenCL. The agent206 binary turns
+# features do nothing (Metal is its accelerator), elsewhere CUDA needs the
+# NVIDIA toolkit (nvcc) to build. Neither links a vendor library: they are
+# opened at run time, so sandboxed copies of the app still start. The agent206 binary turns
 # both on by default; `--no-default-features --features desktop` builds
 # without them.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
