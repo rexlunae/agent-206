@@ -23,11 +23,11 @@ serde_json.workspace = true
 # so the embedded engine runs whatever an external `joshua serve` can: Ollama
 # pulls, TLS, distributed placement, Vulkan (its loader is opened at run
 # time) and SYCL (its bridge library is opened at run time).
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "624a7f97f158f2dbf62b8edb0dcf0e6ba9e42074", default-features = false, features = ["pull", "tls", "distributed", "vulkan", "sycl"] }
 
 # Metal is part of macOS, so every macOS build has it.
 [target.'cfg(target_os = "macos")'.dependencies]
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["metal"] }
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "624a7f97f158f2dbf62b8edb0dcf0e6ba9e42074", default-features = false, features = ["metal"] }
 
 # CUDA and OpenCL are linked at build time, so they come through
 # a206-joshua-linked, a dependency only off macOS: on a Mac the
