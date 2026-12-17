@@ -274,6 +274,8 @@ pub struct Selection<'a> {
     pub info: &'a ModelInfo,
     /// Counts the model requests the backend sent to the provider.
     pub dispatched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// In-process handle when `config` points at an embedded Joshua instance.
+    pub embedded: Option<crate::joshua::EmbeddedHandle>,
 }
 pub struct Run<'a> {
     /// The provider and model, for Codex and Claude Agent; `None` for an ACP
@@ -350,8 +352,9 @@ pub async fn complete(run: Run<'_>) -> Result<(String, Usage)> {
             config,
             info,
             dispatched,
+            embedded,
         }) => Some(
-            proxy::Proxy::start(config.clone(), info.clone(), dispatched)
+            proxy::Proxy::start(config.clone(), info.clone(), dispatched, embedded)
                 .await
                 .map_err(BackendError::Proxy)?,
         ),

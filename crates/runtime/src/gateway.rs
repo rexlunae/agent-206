@@ -1552,6 +1552,70 @@ impl Gateway {
         Ok(Some(provider_id))
     }
 
+    /// Clone the in-process dispatch handle for an embedded Joshua instance.
+    async fn embedded_joshua(&self, instance_id: Id) -> Option<crate::joshua::EmbeddedHandle> {
+        let manager = self.joshua.lock().await;
+        manager.embedded_handle(instance_id)
+    }
+
+    /// Clone the in-process dispatch handle if `provider` is backed by an
+    /// embedded Joshua instance in this gateway.
+    ///
+    /// Returns `Ok(None)` for non-embedded providers, `Ok(Some(handle))` when
+    /// the embedded instance is running, and `Err(Unavailable)` when the
+    /// embedded instance is stopped (so callers never fall back to TCP).
+    pub(crate) async fn embedded_joshua_for_provider(
+        &self,
+        provider: Id,
+    ) -> Result<Option<crate::joshua::EmbeddedHandle>> {
+        let instance_id = self.lock()?.state.joshua_instances.iter().find_map(|i| {
+            (i.config.embedded && i.provider_id == Some(provider)).then_some(i.config.id)
+        });
+        let Some(instance_id) = instance_id else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            let handle = self.embedded_joshua(instance_id).await.ok_or(
+                provider::ProviderError::Embedded(a206_joshua::EmbeddedDispatchError::Stopped),
+            )?;
+            Ok(Some(handle))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = instance_id;
+            Err(crate::joshua::JoshuaError::EmbeddedUnsupported.into())
+        }
+    }
+
+    /// Build a typed Joshua management client: in-process for a running
+    /// embedded instance, HTTP/brokered otherwise.
+    async fn joshua_client(
+        &self,
+        config: &JoshuaInstanceConfig,
+    ) -> Result<crate::joshua::client::JoshuaClient> {
+        if config.embedded {
+            #[cfg(unix)]
+            {
+                let handle = self.embedded_joshua(config.id).await.ok_or(
+                    crate::joshua::JoshuaError::Api(
+                        crate::joshua::client::JoshuaApiError::Embedded(
+                            a206_joshua::EmbeddedDispatchError::Stopped,
+                        ),
+                    ),
+                )?;
+                return Ok(crate::joshua::client::JoshuaClient::embedded(handle));
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(crate::joshua::JoshuaError::EmbeddedUnsupported.into());
+            }
+        }
+        let auth = self.joshua_auth(config)?;
+        crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
+            .map_err(|err| crate::joshua::JoshuaError::Api(err).into())
+    }
+
     async fn refresh_provider_catalog_best_effort(&self, provider: Id) {
         let config = match self.lock() {
             Ok(store) => store
@@ -1578,7 +1642,10 @@ impl Gateway {
             root: &root,
             pairing: pairing.as_ref(),
         };
-        if let Ok(catalog) = provider::catalog(&config, broker).await
+        let Ok(embedded) = self.embedded_joshua_for_provider(provider).await else {
+            return;
+        };
+        if let Ok(catalog) = provider::catalog_with(&config, broker, embedded.as_ref()).await
             && let Ok(mut store) = self.lock()
             && store.state.settings.providers.contains(&config)
         {
@@ -1609,11 +1676,12 @@ impl Gateway {
             manager.check_instance(config.id)?.is_some()
         };
         let mut store = self.lock()?;
-        if store
-            .state
-            .joshua_instances
-            .iter()
-            .any(|i| i.config.id != config.id && i.config.local_port == config.local_port)
+        if !config.embedded
+            && store.state.joshua_instances.iter().any(|i| {
+                !i.config.embedded
+                    && i.config.id != config.id
+                    && i.config.local_port == config.local_port
+            })
         {
             return Err(crate::joshua::JoshuaError::PortConflict {
                 port: config.local_port,
@@ -1909,18 +1977,20 @@ impl Gateway {
             }
         }
 
-        // Wait for Joshua's HTTP API (`/v1/models`) to answer, checking process liveness.
+        // Wait for Joshua's API (`/v1/models`) to answer, checking process liveness.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut probe_err = None;
         loop {
-            let alive = {
+            let (alive, embedded) = {
                 let mut manager = self.joshua.lock().await;
-                manager.check_instance_generation(id, generation)?
+                let alive = manager.check_instance_generation(id, generation)?;
+                let embedded = manager.embedded_handle(id);
+                (alive, embedded)
             };
             if alive.is_none() {
                 break;
             }
-            match crate::joshua::probe_instance(&config, Some(pid), auth.clone()).await {
+            match crate::joshua::probe_instance(&config, Some(pid), auth.clone(), embedded).await {
                 Ok((run_state, _)) if run_state.is_running() => break,
                 Ok(_) => {}
                 Err(err) => {
@@ -1940,22 +2010,26 @@ impl Gateway {
             return Err(err.into());
         }
 
-        let (managed_pid, superseded) = {
+        let (managed_pid, superseded, embedded) = {
             let mut manager = self.joshua.lock().await;
             let current = manager.current_generation(id);
             let superseded = current.is_some_and(|gen_id| gen_id != generation);
-            let managed = if superseded {
-                None
+            let (managed, embedded) = if superseded {
+                (None, None)
             } else {
-                manager.check_instance_generation(id, generation)?
+                (
+                    manager.check_instance_generation(id, generation)?,
+                    manager.embedded_handle(id),
+                )
             };
-            (managed, superseded)
+            (managed, superseded, embedded)
         };
         if superseded {
             return Err(crate::joshua::JoshuaError::AlreadyRunning.into());
         }
         let (run_state, models) =
-            match crate::joshua::probe_instance(&config, managed_pid, auth.clone()).await {
+            match crate::joshua::probe_instance(&config, managed_pid, auth.clone(), embedded).await
+            {
                 Ok(probed) => probed,
                 Err(err) => {
                     self.abort_failed_joshua_start(
@@ -2070,7 +2144,7 @@ impl Gateway {
         let auth = self.joshua_auth(&config)?;
         if !stopped {
             let (probe_state, _) =
-                crate::joshua::probe_instance(&config, None, auth.clone()).await?;
+                crate::joshua::probe_instance(&config, None, auth.clone(), None).await?;
             if probe_state.is_external() {
                 return Err(crate::joshua::JoshuaError::ExternalProcess.into());
             }
@@ -2088,11 +2162,12 @@ impl Gateway {
         // its closed port says (the broker reports a refused connection as
         // an error for an instance with a credential).
         // The model list is then kept as it was: the files are still there.
-        let (run_state, models) = match crate::joshua::probe_instance(&config, None, auth).await {
-            Ok((run_state, models)) => (run_state, Some(models)),
-            Err(_) if stopped => (JoshuaRunState::Stopped, None),
-            Err(err) => return Err(err.into()),
-        };
+        let (run_state, models) =
+            match crate::joshua::probe_instance(&config, None, auth, None).await {
+                Ok((run_state, models)) => (run_state, Some(models)),
+                Err(_) if stopped => (JoshuaRunState::Stopped, None),
+                Err(err) => return Err(err.into()),
+            };
         let updated = {
             let mut store = self.lock()?;
             let instance = store
@@ -2122,12 +2197,13 @@ impl Gateway {
                 .ok_or(crate::joshua::JoshuaError::NotFound)?;
             (instance.config.clone(), joshua_launch_build(instance))
         };
-        let managed_pid = {
+        let (managed_pid, embedded) = {
             let mut manager = self.joshua.lock().await;
-            manager.check_instance(id)?
+            (manager.check_instance(id)?, manager.embedded_handle(id))
         };
         let auth = self.joshua_auth(&config)?;
-        let (run_state, models) = crate::joshua::probe_instance(&config, managed_pid, auth).await?;
+        let (run_state, models) =
+            crate::joshua::probe_instance(&config, managed_pid, auth, embedded).await?;
         // An embedded instance runs the joshua crate already in this build:
         // there is no executable, installation or host build to detect.
         let detection = if config.embedded {
@@ -2229,7 +2305,7 @@ impl Gateway {
         // A probe that fails (an API key the server rejects, say) keeps the
         // last known state: the install itself does not talk to the server.
         let probed: Result<_> = match self.joshua_auth(&config) {
-            Ok(auth) => crate::joshua::probe_instance(&config, managed_pid, auth)
+            Ok(auth) => crate::joshua::probe_instance(&config, managed_pid, auth, None)
                 .await
                 .map_err(GatewayError::from),
             Err(err) => Err(err),
@@ -2434,9 +2510,7 @@ impl Gateway {
                 .config
                 .clone()
         };
-        let auth = self.joshua_auth(&config)?;
-        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
-            .map_err(crate::joshua::JoshuaError::Api)?;
+        let client = self.joshua_client(&config).await?;
         client
             .load_model(&model, n_ctx)
             .await
@@ -2454,9 +2528,7 @@ impl Gateway {
                 .config
                 .clone()
         };
-        let auth = self.joshua_auth(&config)?;
-        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
-            .map_err(crate::joshua::JoshuaError::Api)?;
+        let client = self.joshua_client(&config).await?;
         client
             .unload_model(&model_id)
             .await
@@ -2482,10 +2554,18 @@ impl Gateway {
         // Query authoritative live load state so a model auto-loaded by a recent chat
         // cannot be deleted out from under Joshua. Refuse if a live engine's status
         // cannot be determined.
-        let auth = self.joshua_auth(&config)?;
-        let client = crate::joshua::client::JoshuaClient::with_auth(config.base_endpoint(), auth)
-            .map_err(crate::joshua::JoshuaError::Api)?;
-        match client.status().await {
+        let status_result = match self.joshua_client(&config).await {
+            Ok(client) => client.status().await,
+            Err(_) if config.embedded && !was_live && !owned_alive => {
+                // Stopped embedded engine has no live models loaded.
+                Ok(crate::joshua::client::ServerStatus {
+                    version: None,
+                    models: vec![],
+                })
+            }
+            Err(err) => return Err(err),
+        };
+        match status_result {
             Ok(status) => {
                 let stem = std::path::Path::new(&path)
                     .file_stem()
@@ -3599,6 +3679,10 @@ impl Gateway {
                 }
                 _ => crate::provider::ImageData::default(),
             };
+            let embedded = match selection.as_ref() {
+                Some((config, _)) => self.embedded_joshua_for_provider(config.id).await?,
+                None => None,
+            };
             Ok::<_, GatewayError>(
                 crate::backends::complete(crate::backends::Run {
                     selection: selection.as_ref().map(|(config, info)| {
@@ -3606,6 +3690,7 @@ impl Gateway {
                             config,
                             info,
                             dispatched: dispatched.clone(),
+                            embedded: embedded.clone(),
                         }
                     }),
                     thread: &thread,
@@ -3954,7 +4039,8 @@ impl Gateway {
                     root: &root,
                     pairing: pairing.as_ref(),
                 };
-                let catalog = provider::catalog(&config, broker).await?;
+                let embedded = self.embedded_joshua_for_provider(provider).await?;
+                let catalog = provider::catalog_with(&config, broker, embedded.as_ref()).await?;
                 let mut store = self.lock()?;
                 check(
                     store.state.settings.providers.contains(&config),
@@ -7619,21 +7705,30 @@ mod tests {
             started.run_state
         );
         assert_eq!(started.provider_id, Some(provider_id));
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
-        let models: serde_json::Value = http
-            .get(format!("http://127.0.0.1:{port}/v1/models"))
-            .send()
+        // Embedded Joshua dispatches strictly in-process without binding a
+        // loopback TCP port, so the configured port remains free for other uses.
+        let unbound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+        assert!(
+            unbound.is_ok(),
+            "embedded Joshua should not bind an unauthenticated loopback TCP port: {unbound:?}"
+        );
+        drop(unbound);
+
+        // Catalog refresh routes directly into the in-process Joshua router.
+        let Reply::Catalog(catalog) = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::RefreshCatalog {
+                    provider: provider_id,
+                },
+            })
             .await
-            .unwrap()
-            .error_for_status()
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(models["object"], "list");
+            .body
+        else {
+            panic!("expected Catalog reply from in-process embedded Joshua");
+        };
+        assert_eq!(catalog.provider, provider_id);
+        assert!(catalog.models.is_empty());
 
         // The engine is compiled into this build: installing a binary is refused.
         let install = g
@@ -7663,6 +7758,26 @@ mod tests {
             !stopped.run_state.is_running(),
             "embedded instance should stop, got {:?}",
             stopped.run_state
+        );
+        // Once stopped, refreshing the embedded provider reports the engine as
+        // unavailable without falling back to TCP on `local_port`.
+        let stopped_refresh = g
+            .request(Request {
+                id: Id::new_v4(),
+                body: Command::RefreshCatalog {
+                    provider: provider_id,
+                },
+            })
+            .await
+            .body;
+        assert!(
+            matches!(
+                stopped_refresh,
+                Reply::Error(ref report)
+                    if report.kind == ErrorKind::Unavailable
+                        && report.message.contains("embedded Joshua")
+            ),
+            "stopped embedded provider should not fall back to TCP: {stopped_refresh:?}"
         );
         let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
         assert!(rebound.is_ok(), "the port was not released: {rebound:?}");

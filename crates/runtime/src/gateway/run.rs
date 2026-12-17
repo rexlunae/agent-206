@@ -953,9 +953,11 @@ impl Gateway {
             provider::ImageData::default()
         };
         let (sender, mut progress) = tokio::sync::mpsc::channel(32);
-        let operation = provider::complete(
+        let embedded = self.embedded_joshua_for_provider(run.config.id).await?;
+        let operation = provider::complete_with(
             &run.config,
             broker,
+            embedded.as_ref(),
             provider::Ask {
                 thread,
                 prompt,

@@ -27,13 +27,26 @@ pub enum JoshuaApiError {
     Url(#[source] url::ParseError),
     #[error("vault-brokered Joshua request failed")]
     Broker(#[from] crate::provider::ProviderError),
+    #[cfg(unix)]
+    #[error("embedded Joshua request failed")]
+    Embedded(#[from] a206_joshua::EmbeddedDispatchError),
+    #[cfg(unix)]
+    #[error("could not build embedded Joshua request")]
+    EmbeddedRequest(#[source] axum::http::Error),
+    #[cfg(unix)]
+    #[error("could not read embedded Joshua response body")]
+    EmbeddedBody(#[source] axum::Error),
 }
 
 impl crate::error::Classified for JoshuaApiError {
     fn kind(&self) -> Option<ErrorKind> {
         Some(match self {
             Self::Client(_) | Self::Url(_) => ErrorKind::Internal,
+            #[cfg(unix)]
+            Self::EmbeddedRequest(_) => ErrorKind::Internal,
             Self::Request(_) => ErrorKind::Unavailable,
+            #[cfg(unix)]
+            Self::Embedded(_) => ErrorKind::Unavailable,
             Self::HttpStatus { status, .. } if *status == 400 || *status == 404 => {
                 ErrorKind::InvalidRequest
             }
@@ -42,6 +55,8 @@ impl crate::error::Classified for JoshuaApiError {
             }
             Self::HttpStatus { status, .. } if *status == 409 => ErrorKind::Conflict,
             Self::HttpStatus { .. } | Self::Decode(_) | Self::DecodeJson(_) => ErrorKind::Provider,
+            #[cfg(unix)]
+            Self::EmbeddedBody(_) => ErrorKind::Provider,
             Self::Broker(err) => return crate::error::classify(err),
         })
     }
@@ -83,13 +98,23 @@ pub struct JoshuaBrokerAuth {
     pub pairing: Option<BrokerPairing>,
 }
 
-/// Client targeting one Joshua HTTP endpoint (`http://127.0.0.1:<port>`).
+#[derive(Clone)]
+enum Transport {
+    Http {
+        base_url: String,
+        probe_http: reqwest::Client,
+        load_http: reqwest::Client,
+        auth: Option<JoshuaBrokerAuth>,
+    },
+    #[cfg(unix)]
+    Embedded(a206_joshua::EmbeddedHandle),
+}
+
+/// Client targeting one Joshua HTTP endpoint (`http://127.0.0.1:<port>`) or an
+/// in-process embedded Joshua router.
 #[derive(Clone)]
 pub struct JoshuaClient {
-    base_url: String,
-    probe_http: reqwest::Client,
-    load_http: reqwest::Client,
-    auth: Option<JoshuaBrokerAuth>,
+    transport: Transport,
 }
 
 impl JoshuaClient {
@@ -108,26 +133,69 @@ impl JoshuaClient {
             .build()
             .map_err(JoshuaApiError::Client)?;
         Ok(Self {
-            base_url,
-            probe_http,
-            load_http,
-            auth,
+            transport: Transport::Http {
+                base_url,
+                probe_http,
+                load_http,
+                auth,
+            },
         })
     }
 
+    /// Construct a zero-network client backed by an in-process embedded Joshua router.
+    #[cfg(unix)]
+    pub fn embedded(handle: a206_joshua::EmbeddedHandle) -> Self {
+        Self {
+            transport: Transport::Embedded(handle),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn embedded_json(
+        handle: &a206_joshua::EmbeddedHandle,
+        method: axum::http::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        let req_body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                let bytes = serde_json::to_vec(value).map_err(JoshuaApiError::DecodeJson)?;
+                axum::body::Body::from(bytes)
+            }
+            None => axum::body::Body::empty(),
+        };
+        let request = builder
+            .body(req_body)
+            .map_err(JoshuaApiError::EmbeddedRequest)?;
+        let response = handle.call(request).await?;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .map_err(JoshuaApiError::EmbeddedBody)?;
+        if !status.is_success() {
+            let detail = String::from_utf8_lossy(&bytes);
+            return Err(JoshuaApiError::HttpStatus {
+                status: status.as_u16(),
+                detail: truncate_detail(&detail),
+            });
+        }
+        serde_json::from_slice(&bytes).map_err(JoshuaApiError::DecodeJson)
+    }
+
     async fn brokered_json(
-        &self,
+        base_url: &str,
         auth: &JoshuaBrokerAuth,
         method: reqwest::Method,
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
-        let url =
-            url::Url::parse(&format!("{}{}", self.base_url, path)).map_err(JoshuaApiError::Url)?;
+        let url = url::Url::parse(&format!("{base_url}{path}")).map_err(JoshuaApiError::Url)?;
         let config = ProviderConfig {
             id: Id::nil(),
             label: "Joshua".to_owned(),
-            base_url: format!("{}/v1", self.base_url),
+            base_url: format!("{base_url}/v1"),
             credential: Some(auth.credential.clone()),
             api: ProviderApi::OpenAi,
             shared: false,
@@ -143,28 +211,48 @@ impl JoshuaClient {
 
     /// Fetch available/loaded models from `GET /v1/models`.
     pub async fn list_models(&self) -> Result<Vec<ApiModelEntry>> {
-        let body: ModelsListResponse = if let Some(auth) = &self.auth {
-            let value = self
-                .brokered_json(auth, reqwest::Method::GET, "/v1/models", None)
-                .await?;
-            serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
-        } else {
-            let url = format!("{}/v1/models", self.base_url);
-            let resp = self
-                .probe_http
-                .get(&url)
-                .send()
-                .await
-                .map_err(JoshuaApiError::Request)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(JoshuaApiError::HttpStatus {
-                    status: status.as_u16(),
-                    detail: truncate_detail(&body),
-                });
+        let body: ModelsListResponse = match &self.transport {
+            #[cfg(unix)]
+            Transport::Embedded(handle) => {
+                let value =
+                    Self::embedded_json(handle, axum::http::Method::GET, "/v1/models", None)
+                        .await?;
+                serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
             }
-            resp.json().await.map_err(JoshuaApiError::Decode)?
+            Transport::Http {
+                base_url,
+                probe_http,
+                auth,
+                ..
+            } => {
+                if let Some(auth) = auth {
+                    let value = Self::brokered_json(
+                        base_url,
+                        auth,
+                        reqwest::Method::GET,
+                        "/v1/models",
+                        None,
+                    )
+                    .await?;
+                    serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
+                } else {
+                    let url = format!("{base_url}/v1/models");
+                    let resp = probe_http
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(JoshuaApiError::Request)?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(JoshuaApiError::HttpStatus {
+                            status: status.as_u16(),
+                            detail: truncate_detail(&body),
+                        });
+                    }
+                    resp.json().await.map_err(JoshuaApiError::Decode)?
+                }
+            }
         };
         Ok(body
             .data
@@ -179,28 +267,42 @@ impl JoshuaClient {
 
     /// Fetch live server status and loaded-model telemetry from `GET /status`.
     pub async fn status(&self) -> Result<ServerStatus> {
-        let body: RawStatusResponse = if let Some(auth) = &self.auth {
-            let value = self
-                .brokered_json(auth, reqwest::Method::GET, "/status", None)
-                .await?;
-            serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
-        } else {
-            let url = format!("{}/status", self.base_url);
-            let resp = self
-                .probe_http
-                .get(&url)
-                .send()
-                .await
-                .map_err(JoshuaApiError::Request)?;
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(JoshuaApiError::HttpStatus {
-                    status: status.as_u16(),
-                    detail: truncate_detail(&body),
-                });
+        let body: RawStatusResponse = match &self.transport {
+            #[cfg(unix)]
+            Transport::Embedded(handle) => {
+                let value =
+                    Self::embedded_json(handle, axum::http::Method::GET, "/status", None).await?;
+                serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
             }
-            resp.json().await.map_err(JoshuaApiError::Decode)?
+            Transport::Http {
+                base_url,
+                probe_http,
+                auth,
+                ..
+            } => {
+                if let Some(auth) = auth {
+                    let value =
+                        Self::brokered_json(base_url, auth, reqwest::Method::GET, "/status", None)
+                            .await?;
+                    serde_json::from_value(value).map_err(JoshuaApiError::DecodeJson)?
+                } else {
+                    let url = format!("{base_url}/status");
+                    let resp = probe_http
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(JoshuaApiError::Request)?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(JoshuaApiError::HttpStatus {
+                            status: status.as_u16(),
+                            detail: truncate_detail(&body),
+                        });
+                    }
+                    resp.json().await.map_err(JoshuaApiError::Decode)?
+                }
+            }
         };
         Ok(ServerStatus {
             version: body.version,
@@ -224,64 +326,111 @@ impl JoshuaClient {
             model: model.to_owned(),
             n_ctx,
         };
-        if let Some(auth) = &self.auth {
-            let body = serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
-            let _ = self
-                .brokered_json(auth, reqwest::Method::POST, "/v1/models/load", Some(&body))
+        match &self.transport {
+            #[cfg(unix)]
+            Transport::Embedded(handle) => {
+                let body = serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
+                let _ = Self::embedded_json(
+                    handle,
+                    axum::http::Method::POST,
+                    "/v1/models/load",
+                    Some(&body),
+                )
                 .await?;
-            return Ok(());
+                Ok(())
+            }
+            Transport::Http {
+                base_url,
+                load_http,
+                auth,
+                ..
+            } => {
+                if let Some(auth) = auth {
+                    let body =
+                        serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
+                    let _ = Self::brokered_json(
+                        base_url,
+                        auth,
+                        reqwest::Method::POST,
+                        "/v1/models/load",
+                        Some(&body),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let url = format!("{base_url}/v1/models/load");
+                let resp = load_http
+                    .post(&url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(JoshuaApiError::Request)?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(JoshuaApiError::HttpStatus {
+                        status: status.as_u16(),
+                        detail: truncate_detail(&body),
+                    });
+                }
+                Ok(())
+            }
         }
-        let url = format!("{}/v1/models/load", self.base_url);
-        let resp = self
-            .load_http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(JoshuaApiError::Request)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(JoshuaApiError::HttpStatus {
-                status: status.as_u16(),
-                detail: truncate_detail(&body),
-            });
-        }
-        Ok(())
     }
 
     /// Ask Joshua to unload a model via `POST /v1/models/unload`.
     pub async fn unload_model(&self, id: &str) -> Result<()> {
         let payload = UnloadModelBody { id: id.to_owned() };
-        if let Some(auth) = &self.auth {
-            let body = serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
-            let _ = self
-                .brokered_json(
-                    auth,
-                    reqwest::Method::POST,
+        match &self.transport {
+            #[cfg(unix)]
+            Transport::Embedded(handle) => {
+                let body = serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
+                let _ = Self::embedded_json(
+                    handle,
+                    axum::http::Method::POST,
                     "/v1/models/unload",
                     Some(&body),
                 )
                 .await?;
-            return Ok(());
+                Ok(())
+            }
+            Transport::Http {
+                base_url,
+                probe_http,
+                auth,
+                ..
+            } => {
+                if let Some(auth) = auth {
+                    let body =
+                        serde_json::to_value(&payload).map_err(JoshuaApiError::DecodeJson)?;
+                    let _ = Self::brokered_json(
+                        base_url,
+                        auth,
+                        reqwest::Method::POST,
+                        "/v1/models/unload",
+                        Some(&body),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let url = format!("{base_url}/v1/models/unload");
+                let resp = probe_http
+                    .post(&url)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(JoshuaApiError::Request)?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    return Err(JoshuaApiError::HttpStatus {
+                        status: status.as_u16(),
+                        detail: truncate_detail(&body),
+                    });
+                }
+                Ok(())
+            }
         }
-        let url = format!("{}/v1/models/unload", self.base_url);
-        let resp = self
-            .probe_http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(JoshuaApiError::Request)?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(JoshuaApiError::HttpStatus {
-                status: status.as_u16(),
-                detail: truncate_detail(&body),
-            });
-        }
-        Ok(())
     }
 }
 

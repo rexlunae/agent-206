@@ -12,6 +12,7 @@ license.workspace = true
 a206-core.workspace = true
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls-no-provider"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 thiserror.workspace = true

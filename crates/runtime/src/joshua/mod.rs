@@ -6,6 +6,12 @@
 
 pub mod client;
 
+#[cfg(unix)]
+pub use a206_joshua::EmbeddedHandle;
+#[cfg(not(unix))]
+#[derive(Clone)]
+pub struct EmbeddedHandle(std::convert::Infallible);
+
 use a206_core::{
     ErrorKind, Id, JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
     JoshuaModelInfo, JoshuaOptionCatalog, JoshuaRunState, JoshuaServeOptions, MANAGED_JOSHUA_FLAGS,
@@ -756,6 +762,22 @@ impl Manager {
         self.check_instance(id)
     }
 
+    /// Clone the in-process dispatch handle for a running embedded instance.
+    pub fn embedded_handle(&self, id: Id) -> Option<EmbeddedHandle> {
+        #[cfg(unix)]
+        {
+            match &self.processes.get(&id)?.kind {
+                ManagedKind::Embedded(server) if server.is_alive() => Some(server.handle()),
+                _ => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
     /// Start a configured multi-model Joshua instance (`joshua serve --model-dir ...`).
     /// Returns `(pid, generation)` where `generation` uniquely identifies this launch.
     pub async fn start_instance(
@@ -768,32 +790,15 @@ impl Manager {
         if self.check_instance(config.id)?.is_some() {
             return Err(JoshuaError::AlreadyRunning);
         }
-        // Reserve-check the local port so we never claim an unrelated running service.
-        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.local_port))
-            .map_err(|source| JoshuaError::PortInUse {
-                port: config.local_port,
-                source,
-            })?;
-
-        let is_ssh = matches!(config.host, JoshuaHost::Ssh { .. });
-        let clear_api_key = config.credential.is_none();
-        drop(probe);
         if config.embedded {
-            // The engine runs in this process: its own axum router on our
-            // Tokio runtime, serving the instance's loopback port. It owns no
-            // OS process, so its "pid" is this gateway's own.
+            // The engine runs in this process with direct in-process router
+            // dispatch (zero loopback TCP socket bound unless `expose` is used).
             #[cfg(unix)]
             {
                 let dir = resolve_local_models_dir(&config.models_dir)?;
                 let server = a206_joshua::EmbeddedServer::start(config, &dir)
                     .await
-                    .map_err(|err| match err {
-                        // The port was taken between the probe and the bind.
-                        a206_joshua::EmbeddedError::Bind { port, source } => {
-                            JoshuaError::PortInUse { port, source }
-                        }
-                        other => JoshuaError::Embedded(other),
-                    })?;
+                    .map_err(JoshuaError::Embedded)?;
                 self.next_generation = self.next_generation.wrapping_add(1);
                 let generation = self.next_generation;
                 self.processes.insert(
@@ -812,6 +817,16 @@ impl Manager {
                 return Err(JoshuaError::EmbeddedUnsupported);
             }
         }
+        // Reserve-check the local port so we never claim an unrelated running service.
+        let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.local_port))
+            .map_err(|source| JoshuaError::PortInUse {
+                port: config.local_port,
+                source,
+            })?;
+
+        let is_ssh = matches!(config.host, JoshuaHost::Ssh { .. });
+        let clear_api_key = config.credential.is_none();
+        drop(probe);
         let mut command = match &config.host {
             JoshuaHost::Local => {
                 let dir = resolve_local_models_dir(&config.models_dir)?;
@@ -1170,12 +1185,15 @@ pub fn is_auth_or_broker_error(err: &client::JoshuaApiError) -> bool {
 
 /// Probe a Joshua instance: merges local directory scan with live `/v1/models` and `/status`.
 ///
+/// For embedded instances, probing dispatches directly in-process via `embedded`
+/// (and reports `Stopped` without touching TCP if no handle is running).
 /// Returns `Err(JoshuaError::Api(_))` when authentication or the vault broker failed so callers
 /// never misinterpret a locked vault or bad token as a stopped server.
 pub async fn probe_instance(
     config: &JoshuaInstanceConfig,
     managed_pid: Option<u32>,
     auth: Option<client::JoshuaBrokerAuth>,
+    embedded: Option<EmbeddedHandle>,
 ) -> Result<(JoshuaRunState, Vec<JoshuaModelInfo>)> {
     let mut by_id: BTreeMap<String, JoshuaModelInfo> = BTreeMap::new();
 
@@ -1187,8 +1205,24 @@ pub async fn probe_instance(
         }
     }
 
-    let Ok(client) = JoshuaClient::with_auth(config.base_endpoint(), auth) else {
-        return Ok((JoshuaRunState::Stopped, by_id.into_values().collect()));
+    let client = if config.embedded {
+        #[cfg(unix)]
+        {
+            let Some(handle) = embedded else {
+                return Ok((JoshuaRunState::Stopped, by_id.into_values().collect()));
+            };
+            JoshuaClient::embedded(handle)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = embedded;
+            return Ok((JoshuaRunState::Stopped, by_id.into_values().collect()));
+        }
+    } else {
+        let Ok(client) = JoshuaClient::with_auth(config.base_endpoint(), auth) else {
+            return Ok((JoshuaRunState::Stopped, by_id.into_values().collect()));
+        };
+        client
     };
 
     let api_models = client.list_models().await;

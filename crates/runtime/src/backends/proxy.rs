@@ -43,6 +43,7 @@ struct Scope {
     stop: tokio_util::sync::CancellationToken,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     dispatched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    embedded: Option<crate::joshua::EmbeddedHandle>,
 }
 pub struct Proxy {
     task: tokio::task::JoinHandle<()>,
@@ -63,6 +64,7 @@ impl Proxy {
         config: ProviderConfig,
         model: ModelInfo,
         dispatched: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        embedded: Option<crate::joshua::EmbeddedHandle>,
     ) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -75,6 +77,7 @@ impl Proxy {
             stop: stop.clone(),
             requests: Default::default(),
             dispatched,
+            embedded,
         };
         let router = Router::new()
             .route("/{*path}", any(forward))
@@ -188,18 +191,71 @@ async fn forward(
     let result = async {
         let url = crate::provider::endpoint(&scope.config, path)
             .map_err(crate::provider::ProviderError::from)?;
+        // Counting tokens is not a model request.
+        if path != "messages/count_tokens" {
+            scope
+                .dispatched
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(unix)]
+        if let Some(handle) = &scope.embedded {
+            let uri = match url.query() {
+                Some(q) => format!("{}?{q}", url.path()),
+                None => url.path().to_owned(),
+            };
+            let encoded =
+                serde_json::to_vec(&body).map_err(crate::provider::ProviderError::Json)?;
+            let mut builder = axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri(uri)
+                .header(header::CONTENT_TYPE, "application/json");
+            if scope.config.api == ProviderApi::Anthropic {
+                builder = builder.header("anthropic-version", "2023-06-01");
+                if let Some(beta) = headers.get("anthropic-beta") {
+                    builder = builder.header("anthropic-beta", beta);
+                }
+            }
+            let req = builder
+                .body(Body::from(encoded))
+                .map_err(crate::provider::ProviderError::EmbeddedRequest)?;
+            let upstream = tokio::select! {
+                res = handle.call(req) => res.map_err(crate::provider::ProviderError::Embedded)?,
+                _ = scope.stop.cancelled() => return Err(ProxyError::Cancelled),
+            };
+            let status = upstream.status();
+            if !status.is_success() {
+                return Ok::<_, ProxyError>(
+                    (status, "Provider rejected the backend request").into_response(),
+                );
+            }
+            let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+            let mut received = 0usize;
+            let stream = upstream
+                .into_body()
+                .into_data_stream()
+                .take_until(scope.stop.clone().cancelled_owned())
+                .map(move |chunk| {
+                    let chunk = chunk.map_err(std::io::Error::other)?;
+                    received = received.saturating_add(chunk.len());
+                    if received > 16 * 1024 * 1024 {
+                        return Err(std::io::Error::other(
+                            "backend API response exceeds its limit",
+                        ));
+                    }
+                    Ok(chunk)
+                });
+            let mut response = Body::from_stream(stream).into_response();
+            if let Some(content_type) = content_type {
+                response.headers_mut().insert(header::CONTENT_TYPE, content_type);
+            }
+            return Ok(response);
+        }
         let mut request = crate::provider::client()?.post(url).json(&body);
         if scope.config.api == ProviderApi::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
             if let Some(beta) = headers.get("anthropic-beta") {
                 request = request.header("anthropic-beta", beta);
             }
-        }
-        // Counting tokens is not a model request.
-        if path != "messages/count_tokens" {
-            scope
-                .dispatched
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let upstream = tokio::select! {
             result = request.send() => result.map_err(|error| crate::provider::ProviderError::Transport(error.without_url()))?,
@@ -301,7 +357,7 @@ mod tests {
         .unwrap()
         .models
         .remove(0);
-        let proxy = Proxy::start(config, info, Default::default())
+        let proxy = Proxy::start(config, info, Default::default(), None)
             .await
             .unwrap();
         let base = format!("http://127.0.0.1:{}/v1", proxy.port());
@@ -442,5 +498,73 @@ mod tests {
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn proxy_forwards_embedded_joshua_in_process_without_upstream_tcp() {
+        let model = format!("model-{}", Id::new_v4());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let received = seen.clone();
+        let router = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let received = received.clone();
+                async move {
+                    *received.lock().unwrap() = Some(body);
+                    axum::Json(json!({"ok": true}))
+                }
+            }),
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let handle = a206_joshua::EmbeddedHandle::from_router(router, shutdown.clone());
+        let provider_id = Id::new_v4();
+        let config = ProviderConfig {
+            id: provider_id,
+            label: Id::new_v4().to_string(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            credential: None,
+            api: ProviderApi::OpenAi,
+            shared: false,
+        };
+        let info = ModelInfo {
+            key: a206_core::ModelKey {
+                provider: provider_id,
+                model: model.clone(),
+            },
+            name: model.clone(),
+            context_limit: Some(4096),
+            output_limit: Some(512),
+            input_cost_per_token: None,
+            output_cost_per_token: None,
+            reasoning: None,
+            reasoning_efforts: vec![],
+            reasoning_object: false,
+            image_input: None,
+        };
+        let proxy = Proxy::start(config, info, Default::default(), Some(handle))
+            .await
+            .unwrap();
+        let base = format!("http://127.0.0.1:{}/v1", proxy.port());
+        let client = reqwest::Client::new();
+        let response = client
+            .post(format!("{base}/chat/completions"))
+            .bearer_auth(proxy.token())
+            .json(&json!({"model": model, "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert_eq!(seen.lock().unwrap().as_ref().unwrap()["model"], model);
+
+        shutdown.cancel();
+        let stopped = client
+            .post(format!("{base}/chat/completions"))
+            .bearer_auth(proxy.token())
+            .json(&json!({"model": model, "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.status(), StatusCode::BAD_GATEWAY);
     }
 }
