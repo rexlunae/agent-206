@@ -15,18 +15,24 @@ tokio = { workspace = true }
 tokio-util = { version = "0.7", features = ["rt"] }
 thiserror.workspace = true
 tracing.workspace = true
-joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed078683457668b18221d17a8196f1fdc049cef0", default-features = false }
+clap = "4"
+# Every joshua feature that builds with a Rust toolchain alone is on, so the
+# embedded engine runs whatever an external `joshua serve` can: Ollama pulls,
+# TLS, distributed placement and the Vulkan accelerator (its loader is opened
+# at run time, so there is no link-time dependency).
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["pull", "tls", "distributed", "vulkan"] }
+
+# Metal is part of macOS, so every macOS build has it.
+[target.'cfg(target_os = "macos")'.dependencies]
+joshua = { git = "https://github.com/rexlunae/joshua", rev = "ed2b783a89d5c78fd50036979bc168156a38c5e4", default-features = false, features = ["metal"] }
 
 [features]
-# GPUs the embedded engine is built for. Off by default: CPU inference needs
-# only a Rust toolchain; CUDA/Metal/OpenCL/Vulkan/SYCL need the matching
-# toolkit or system library at link time. Each forwards to the joshua crate.
+# Accelerators that need a vendor toolkit or system library at link time,
+# so a build opts in: CUDA (the NVIDIA toolkit), OpenCL (libOpenCL) and SYCL
+# (Intel oneAPI). Each forwards to the joshua crate.
 cuda = ["joshua/cuda"]
-metal = ["joshua/metal"]
 opencl = ["joshua/opencl"]
-vulkan = ["joshua/vulkan"]
 sycl = ["joshua/sycl"]
-distributed = ["joshua/distributed"]
 
 [dev-dependencies]
 reqwest.workspace = true

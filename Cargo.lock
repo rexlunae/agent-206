@@ -155,6 +155,7 @@ version = "0.1.0"
 dependencies = [
  "a206-core",
  "axum",
+ "clap",
  "joshua",
  "reqwest",
  "serde_json",
@@ -292,7 +293,7 @@ dependencies = [
  "agent-client-protocol",
  "async-io",
  "axum",
- "axum-server",
+ "axum-server 0.8.0",
  "base64 0.22.1",
  "bytes",
  "cap-fs-ext",
@@ -591,7 +592,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if 1.0.5",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -1075,6 +1075,28 @@ dependencies = [
 
 [[package]]
 name = "axum-server"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1ab4a3ec9ea8a657c72d99a03a824af695bd0fb5ec639ccbd9cd3543b41a5f9"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "fs-err",
+ "http",
+ "http-body",
+ "hyper",
+ "hyper-util",
+ "pin-project-lite",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+]
+
+[[package]]
+name = "axum-server"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1df331683d982a0b9492b38127151e6453639cd34926eb9c07d4cd8c6d22bfc"
@@ -1524,7 +1546,7 @@ dependencies = [
 [[package]]
 name = "candle-core"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "ash",
  "byteorder",
@@ -1558,7 +1580,7 @@ dependencies = [
 [[package]]
 name = "candle-kernels"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "cudaforge",
 ]
@@ -1566,7 +1588,7 @@ dependencies = [
 [[package]]
 name = "candle-metal-kernels"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "block2",
  "half",
@@ -1581,7 +1603,7 @@ dependencies = [
 [[package]]
 name = "candle-nn"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "candle-core",
  "candle-metal-kernels",
@@ -1598,7 +1620,7 @@ dependencies = [
 [[package]]
 name = "candle-transformers"
 version = "0.11.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "byteorder",
  "candle-core",
@@ -3459,7 +3481,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading 0.7.4",
 ]
 
 [[package]]
@@ -5201,7 +5223,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c48eccd894bd15555b0346470e63491ded94aefe76b3fcb1052084b5a393238"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.15.5",
 ]
 
 [[package]]
@@ -6796,10 +6818,11 @@ dependencies = [
 [[package]]
 name = "joshua"
 version = "0.1.0"
-source = "git+https://github.com/rexlunae/joshua?rev=ed078683457668b18221d17a8196f1fdc049cef0#ed078683457668b18221d17a8196f1fdc049cef0"
+source = "git+https://github.com/rexlunae/joshua?rev=ed2b783a89d5c78fd50036979bc168156a38c5e4#ed2b783a89d5c78fd50036979bc168156a38c5e4"
 dependencies = [
  "anyhow",
  "axum",
+ "axum-server 0.7.3",
  "base64 0.22.1",
  "candle-core",
  "candle-metal-kernels",
@@ -6825,6 +6848,7 @@ dependencies = [
  "rand 0.8.8",
  "rayon",
  "rmp-serde",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -6836,6 +6860,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq",
  "uuid",
 ]
 
@@ -9680,12 +9705,22 @@ version = "0.23.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-pemfile"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce314e5fee3f39953d46bb63bb8a46d40c2f8fb7cc5a3b6cab2bde9721d6e50"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]
@@ -11994,6 +12029,22 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "ureq"
+version = "2.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "02d1a66277ed75f640d608235660df48c8e3c19f3b4edb6a263315626cc3c01d"
+dependencies = [
+ "base64 0.22.1",
+ "flate2",
+ "log",
+ "once_cell",
+ "rustls",
+ "rustls-pki-types",
+ "url",
+ "webpki-roots 0.26.11",
+]
 
 [[package]]
 name = "url"

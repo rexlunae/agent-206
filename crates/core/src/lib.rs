@@ -38,9 +38,10 @@ pub use ignore::Ignore;
 pub use joshua::{
     DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
     DEFAULT_JOSHUA_PORT, HubGgufFile, HubModelSummary, JOSHUA_BUILDS_DIR, JoshuaBackend,
-    JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo,
-    JoshuaRunState, JoshuaServeOptions, MAX_DEPLOY_LOG_LINES, MIN_JOSHUA_PORT,
-    UnknownJoshuaBackend, joshua_build_at,
+    JoshuaChoice, JoshuaFeature, JoshuaFlag, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig,
+    JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog, JoshuaOptionSpec, JoshuaRunState,
+    JoshuaServeOptions, JoshuaValueKind, MANAGED_JOSHUA_FLAGS, MAX_DEPLOY_LOG_LINES,
+    MIN_JOSHUA_PORT, UnknownJoshuaBackend, joshua_build_at,
 };
 pub use operations::{
     Goal, GoalDraft, GoalStatus, WorkAssignee, WorkItem, WorkItemDraft, WorkPriority, WorkStatus,
@@ -1969,6 +1970,9 @@ pub enum Command {
         instance_id: Id,
         path: String,
     },
+    /// Every `joshua serve` flag and joshua cargo feature, as the embedded
+    /// engine's own option catalog describes them, for the instance settings.
+    JoshuaOptions,
     /// Search Hugging Face Hub for GGUF model repositories.
     SearchModelHub {
         query: String,
@@ -2644,6 +2648,7 @@ impl Command {
             Self::LoadJoshuaModel { .. } => "load_joshua_model",
             Self::UnloadJoshuaModel { .. } => "unload_joshua_model",
             Self::DeleteJoshuaModel { .. } => "delete_joshua_model",
+            Self::JoshuaOptions => "joshua_options",
             Self::SearchModelHub { .. } => "search_model_hub",
             Self::ListHubModelFiles { .. } => "list_hub_model_files",
             Self::DownloadHubModel { .. } => "download_hub_model",
@@ -2818,6 +2823,7 @@ pub enum Reply {
     TicketTrail(TicketTrail),
     AgentQueue(Box<AgentQueue>),
     JoshuaInstance(Box<JoshuaInstanceState>),
+    JoshuaOptions(Box<JoshuaOptionCatalog>),
     HubModels(Vec<HubModelSummary>),
     HubFiles(Vec<HubGgufFile>),
     Peers(Vec<peers::Peer>),

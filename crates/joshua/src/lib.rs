@@ -17,4 +17,6 @@
 mod embedded;
 
 #[cfg(unix)]
-pub use embedded::{EmbeddedError, EmbeddedServer, EngineSettings, engine_settings, gpu_backends};
+pub use embedded::{
+    EmbeddedError, EmbeddedServer, check, check_daemon, gpu_backends, option_catalog, serve_flags,
+};

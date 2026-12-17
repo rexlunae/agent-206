@@ -88,8 +88,12 @@ the instance's loopback port, with the same OpenAI-compatible API, provider
 registration, catalog discovery and MessagePack negotiation. An embedded
 instance has no executable to install or detect, refuses a vault-credentialed
 token (the gateway never reads the secret into its memory) and refuses
-distributed workers; it uses the CPU unless Agent 206 was built with a Joshua
-GPU backend feature. We never search for or kill unrelated processes. Stopping a remote SSH
+distributed workers. Its settings are `joshua serve` flags parsed by Joshua's own
+definition (`joshua::serve_cli`), the same list an external instance is launched
+with, and the UI draws every option from Joshua's option catalog
+(`Command::JoshuaOptions`). It is built with every joshua feature that needs
+only a Rust toolchain (pull, TLS, distributed, Vulkan, and Metal on macOS);
+CUDA, OpenCL and SYCL are `a206-joshua` build features. We never search for or kill unrelated processes. Stopping a remote SSH
 session does not establish a verified remote-process shutdown; remote supervision
 and signed installers need additional work. The process running is not equivalent
 to model readiness: readiness is established by a successful catalog API fetch.

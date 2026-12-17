@@ -1,23 +1,21 @@
 //! The embedded server: Joshua's engine and router hosted on our async runtime.
 //!
-//! `start` binds the instance's loopback port, builds Joshua's `ServerState`
-//! (model directory manager, no startup model — the first request naming a
-//! model loads it, as with `joshua serve --model-dir`), and serves Joshua's
-//! own `create_router` on that listener. The returned [`EmbeddedServer`] owns
-//! the task: `is_alive` reports whether the server is still serving, and
-//! `stop` gracefully shuts the listener down.
+//! `start` binds the instance's loopback port, parses the instance's serve
+//! flags with Joshua's own definition (`joshua::serve_cli`, the same flags an
+//! external `joshua serve` gets), builds the server state those flags
+//! describe (a model directory manager, no startup model: the first request
+//! naming a model loads it) and serves Joshua's own router on that listener.
+//! The returned [`EmbeddedServer`] owns the task: `is_alive` reports whether
+//! the server is still serving, and `stop` gracefully shuts the listener down.
 
-use a206_core::{DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, JoshuaInstanceConfig};
-use joshua::{
-    engine::{ComputeBackend, EngineOptions},
-    placement::ExpertPlacement,
-    server::{self, ModelManager, ModelRegistry, ServerMetrics, ServerState},
-    tools::ToolCallFormat,
+use a206_core::{
+    JoshuaBackend, JoshuaChoice, JoshuaFeature, JoshuaInstanceConfig, JoshuaOptionCatalog,
+    JoshuaOptionSpec, JoshuaValueKind,
 };
+use joshua::serve_cli::{self, ServeArgs, ValueKind};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
-    sync::Arc,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -25,20 +23,22 @@ use tokio_util::sync::CancellationToken;
 /// Why an embedded Joshua server could not start or serve.
 #[derive(Debug, thiserror::Error)]
 pub enum EmbeddedError {
-    #[error("device '{device}' is not one of auto, cpu, metal, cuda, opencl, vulkan, sycl")]
-    Device { device: String },
-    #[error(
-        "expert placement '{placement}' is not one of auto, device, host (aliases gpu, vram, cpu, ram)"
-    )]
-    ExpertPlacement { placement: String },
-    #[error("tool-call parser '{parser}' is not recognized by this Joshua build")]
-    ToolCallParser { parser: String },
     #[error(
         "this build of Agent 206 has no embedded Joshua {device} backend; use --device cpu or auto, or build with the matching a206-joshua feature"
     )]
     DeviceNotBuilt { device: String },
     #[error("embedded Joshua does not support distributed workers")]
     WorkersUnsupported,
+    #[error("Joshua refused the instance's serve flags")]
+    Flags(#[source] clap::Error),
+    #[error(
+        "an embedded engine cannot find joshua-npu-shim to isolate the NPU plugin ({detail}); set --npu-in-process, set JOSHUA_NPU_SHIM for the gateway, or run joshua as a daemon"
+    )]
+    NpuShim { detail: String },
+    #[error("the embedded Joshua server state could not be built")]
+    Prepare(#[source] serve_cli::ServeError),
+    #[error("the embedded Joshua server state could not be built")]
+    PrepareTask(#[source] tokio::task::JoinError),
     #[error("the configured model directory could not be created")]
     ModelsDirectory(#[source] std::io::Error),
     #[error("could not listen on 127.0.0.1:{port} for the embedded Joshua server")]
@@ -54,11 +54,11 @@ impl EmbeddedError {
     pub fn kind(&self) -> a206_core::ErrorKind {
         use a206_core::ErrorKind;
         match self {
-            Self::Device { .. }
-            | Self::DeviceNotBuilt { .. }
-            | Self::ExpertPlacement { .. }
-            | Self::ToolCallParser { .. }
-            | Self::WorkersUnsupported => ErrorKind::InvalidRequest,
+            Self::DeviceNotBuilt { .. }
+            | Self::WorkersUnsupported
+            | Self::Flags(_)
+            | Self::NpuShim { .. } => ErrorKind::InvalidRequest,
+            Self::Prepare(_) | Self::PrepareTask(_) => ErrorKind::Unavailable,
             Self::ModelsDirectory(_) => ErrorKind::Storage,
             Self::Bind { source, .. } if source.kind() == std::io::ErrorKind::AddrInUse => {
                 ErrorKind::Conflict
@@ -68,83 +68,17 @@ impl EmbeddedError {
     }
 }
 
-/// The engine settings an embedded server runs its models with, parsed from
-/// the instance's serve options.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineSettings {
-    pub n_ctx: u32,
-    pub device: ComputeBackend,
-    pub expert_placement: ExpertPlacement,
-    pub tool_call_parser: Option<ToolCallFormat>,
+/// The flags the embedded server is configured with: the instance's model
+/// directory, then the same serve flags an external `joshua serve` gets.
+pub fn serve_flags(config: &JoshuaInstanceConfig, models_dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut flags = vec!["--model-dir".into(), models_dir.as_os_str().to_owned()];
+    flags.extend(config.options.serve_flags().into_iter().map(Into::into));
+    flags
 }
 
-impl EngineSettings {
-    /// The `EngineOptions` Joshua's model directory manager builds each
-    /// loaded model with.
-    pub fn engine_options(&self) -> EngineOptions {
-        EngineOptions::with_n_ctx(self.n_ctx)
-            .backend(self.device)
-            .expert_placement(self.expert_placement)
-            .tool_call_parser(self.tool_call_parser)
-    }
-}
-
-fn parse_device(device: Option<&str>) -> Result<ComputeBackend, EmbeddedError> {
-    let trimmed = device
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("auto");
-    let (backend, accelerator) = match trimmed {
-        "auto" => return Ok(ComputeBackend::Auto),
-        "cpu" => return Ok(ComputeBackend::Cpu),
-        "metal" => (ComputeBackend::Metal, a206_core::JoshuaBackend::Metal),
-        "cuda" => (ComputeBackend::Cuda, a206_core::JoshuaBackend::Cuda),
-        "opencl" => (ComputeBackend::OpenCl, a206_core::JoshuaBackend::Opencl),
-        "vulkan" => (ComputeBackend::Vulkan, a206_core::JoshuaBackend::Vulkan),
-        "sycl" => (ComputeBackend::Sycl, a206_core::JoshuaBackend::Sycl),
-        other => {
-            return Err(EmbeddedError::Device {
-                device: other.to_owned(),
-            });
-        }
-    };
-    // The embedded engine can only use an accelerator this build of Agent 206
-    // was compiled with; refusing here names the reason at save/start time
-    // instead of failing every model load.
-    if !gpu_backends().contains(&accelerator) {
-        return Err(EmbeddedError::DeviceNotBuilt {
-            device: trimmed.to_owned(),
-        });
-    }
-    Ok(backend)
-}
-
-fn parse_expert_placement(placement: Option<&str>) -> Result<ExpertPlacement, EmbeddedError> {
-    let trimmed = placement
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_JOSHUA_EXPERT_PLACEMENT);
-    trimmed
-        .parse::<ExpertPlacement>()
-        .map_err(|_| EmbeddedError::ExpertPlacement {
-            placement: trimmed.to_owned(),
-        })
-}
-
-fn parse_tool_call_parser(parser: Option<&str>) -> Result<Option<ToolCallFormat>, EmbeddedError> {
-    let Some(trimmed) = parser.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    ToolCallFormat::parse_override(trimmed).map_err(|_| EmbeddedError::ToolCallParser {
-        parser: trimmed.to_owned(),
-    })
-}
-
-/// Map a configured instance's serve options to the engine settings an
-/// embedded server runs with. The same defaults as `joshua serve` launched by
-/// Agent 206 apply: the instance `--n-ctx` (or [`DEFAULT_JOSHUA_N_CTX`]) and
-/// the `host` expert placement (or the configured one).
-pub fn engine_settings(config: &JoshuaInstanceConfig) -> Result<EngineSettings, EmbeddedError> {
+/// Parse the instance's serve flags with Joshua's definition, ignoring the
+/// gateway's own `JOSHUA_*` environment.
+fn parse(config: &JoshuaInstanceConfig, models_dir: &Path) -> Result<ServeArgs, EmbeddedError> {
     if config
         .options
         .workers
@@ -153,17 +87,65 @@ pub fn engine_settings(config: &JoshuaInstanceConfig) -> Result<EngineSettings, 
     {
         return Err(EmbeddedError::WorkersUnsupported);
     }
-    let n_ctx = config
+    let args = serve_cli::parse_flags(serve_flags(config, models_dir), false)
+        .map_err(EmbeddedError::Flags)?;
+    // The embedded engine can only use an accelerator this build of Agent 206
+    // was compiled with; refusing here names the reason at save/start time
+    // instead of failing every model load.
+    let device = config
         .options
-        .n_ctx
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_JOSHUA_N_CTX);
-    Ok(EngineSettings {
-        n_ctx,
-        device: parse_device(config.options.device.as_deref())?,
-        expert_placement: parse_expert_placement(config.options.expert_placement.as_deref())?,
-        tool_call_parser: parse_tool_call_parser(config.options.tool_call_parser.as_deref())?,
-    })
+        .device
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    if let Ok(backend) = device.parse::<JoshuaBackend>()
+        && !gpu_backends().contains(&backend)
+    {
+        return Err(EmbeddedError::DeviceNotBuilt {
+            device: device.to_owned(),
+        });
+    }
+    // An isolated NPU plugin runs in Joshua's helper executable, which Joshua
+    // looks for beside the running program: Agent 206 here, which does not
+    // ship one.
+    if let Some(plugin) = &args.load.npu_plugin
+        && !args.load.npu_in_process
+    {
+        joshua::npu::ShimBackend::locate(plugin.clone())
+            .map_err(|detail| EmbeddedError::NpuShim { detail })?;
+    }
+    Ok(args)
+}
+
+/// Check that an embedded server could start with this configuration: its
+/// flags parse, and name no GPU this build lacks.
+pub fn check(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
+    parse(config, Path::new(&config.models_dir)).map(drop)
+}
+
+/// Check an external `joshua serve`'s flags with the same definition, so a
+/// value Joshua refuses (`--mirostat=3`) is refused when the instance is
+/// saved rather than when it starts. A flag this build does not know is let
+/// through (the daemon may be a newer joshua that has it), and so is a
+/// missing prerequisite the daemon may read from its own environment.
+pub fn check_daemon(config: &JoshuaInstanceConfig) -> Result<(), EmbeddedError> {
+    let flags = serve_flags(config, Path::new(&config.models_dir));
+    match serve_cli::parse_flags(flags, false) {
+        Ok(_) => Ok(()),
+        // A flag a newer daemon may know, or a prerequisite the daemon may
+        // take from its own environment (`JOSHUA_MLOCK_HOT_WEIGHTS` for
+        // `--mlock-weight-budget`), which may be another host's.
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument
+                    | clap::error::ErrorKind::MissingRequiredArgument
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(EmbeddedError::Flags(err)),
+    }
 }
 
 /// A running embedded Joshua server in this process.
@@ -184,7 +166,7 @@ impl EmbeddedServer {
         config: &JoshuaInstanceConfig,
         models_dir: &Path,
     ) -> Result<Self, EmbeddedError> {
-        let settings = Arc::new(engine_settings(config)?);
+        let args = parse(config, models_dir)?;
         tokio::fs::create_dir_all(models_dir)
             .await
             .map_err(EmbeddedError::ModelsDirectory)?;
@@ -197,35 +179,14 @@ impl EmbeddedServer {
             })?;
         let addr = listener.local_addr().unwrap_or(addr);
 
-        // One set of options is shared by every model the directory loads.
-        let engine_options: Arc<dyn Fn(&Path) -> EngineOptions + Send + Sync> = {
-            let settings = Arc::clone(&settings);
-            Arc::new(move |_path| settings.engine_options())
-        };
-        let manager = ModelManager {
-            model_dir: models_dir.to_path_buf(),
-            engine_options,
-            npu_backend: None,
-            max_concurrency: None,
-            max_output_tokens: None,
-            allow_private_pull: false,
-            #[cfg(feature = "distributed")]
-            workers: Vec::new(),
-            #[cfg(feature = "distributed")]
-            cluster_key: None,
-        };
-        let state = Arc::new(ServerState {
-            models: ModelRegistry::default(),
-            manager: Some(manager),
-            whisper: None,
-            api_key: None,
-            cors_origins: Vec::new(),
-            reasoning_format: Default::default(),
-            metrics: Arc::new(ServerMetrics::default()),
-            responses: Default::default(),
-            allow_runtime_lora: false,
-        });
-        let router = server::create_router(state);
+        // Building the state can read files (a Whisper model, a chat
+        // template), so it runs off the async workers. `--addr` and TLS are
+        // never among an instance's flags: the gateway owns the listener.
+        let prepared = tokio::task::spawn_blocking(move || args.prepare())
+            .await
+            .map_err(EmbeddedError::PrepareTask)?
+            .map_err(EmbeddedError::Prepare)?;
+        let router = joshua::server::create_router(prepared.state);
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
         let task = tokio::spawn(async move {
@@ -236,7 +197,6 @@ impl EmbeddedServer {
         tracing::info!(
             addr = %addr,
             models_dir = %models_dir.display(),
-            n_ctx = settings.n_ctx,
             "embedded Joshua server listening"
         );
         Ok(Self {
@@ -293,31 +253,73 @@ impl Drop for EmbeddedServer {
 }
 
 /// The GPU backends this build of the embedded engine can use: the `joshua`
-/// Cargo features this crate enables, CPU always being available.
-pub fn gpu_backends() -> Vec<a206_core::JoshuaBackend> {
-    let mut backends = Vec::new();
-    if cfg!(feature = "cuda") {
-        backends.push(a206_core::JoshuaBackend::Cuda);
+/// Cargo features it was built with, CPU always being available.
+pub fn gpu_backends() -> Vec<JoshuaBackend> {
+    let built = serve_cli::build_features();
+    JoshuaBackend::ALL
+        .into_iter()
+        .filter(|backend| built.iter().any(|name| name == backend.feature()))
+        .collect()
+}
+
+/// The embedded engine's option catalog: every `joshua serve` flag and
+/// joshua cargo feature, from Joshua's own definition.
+pub fn option_catalog() -> JoshuaOptionCatalog {
+    let catalog = serve_cli::catalog();
+    JoshuaOptionCatalog {
+        version: catalog.version,
+        features: catalog
+            .features
+            .into_iter()
+            .map(|f| JoshuaFeature {
+                name: f.name,
+                summary: f.summary,
+                needs: f.needs,
+                enabled: f.enabled,
+            })
+            .collect(),
+        options: catalog
+            .options
+            .into_iter()
+            .map(|o| JoshuaOptionSpec {
+                name: o.name,
+                heading: o.heading,
+                help: o.help,
+                long_help: o.long_help,
+                kind: match o.kind {
+                    ValueKind::Switch => JoshuaValueKind::Switch,
+                    ValueKind::Value => JoshuaValueKind::Value,
+                    ValueKind::OptionalValue => JoshuaValueKind::OptionalValue,
+                    ValueKind::Values => JoshuaValueKind::Values,
+                },
+                values_per_use: o.values_per_use,
+                repeatable: o.repeatable,
+                delimiter: o.delimiter,
+                value_names: o.value_names,
+                choices: o
+                    .choices
+                    .into_iter()
+                    .map(|c| JoshuaChoice {
+                        name: c.name,
+                        help: c.help,
+                        feature: c.feature,
+                    })
+                    .collect(),
+                defaults: o.defaults,
+                env: o.env,
+                feature: o.feature,
+            })
+            .collect(),
     }
-    if cfg!(feature = "metal") {
-        backends.push(a206_core::JoshuaBackend::Metal);
-    }
-    if cfg!(feature = "opencl") {
-        backends.push(a206_core::JoshuaBackend::Opencl);
-    }
-    if cfg!(feature = "vulkan") {
-        backends.push(a206_core::JoshuaBackend::Vulkan);
-    }
-    if cfg!(feature = "sycl") {
-        backends.push(a206_core::JoshuaBackend::Sycl);
-    }
-    backends
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use a206_core::{Id, JoshuaHost, JoshuaServeOptions};
+    use a206_core::{
+        DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_N_CTX, Id, JoshuaFlag, JoshuaHost,
+        JoshuaServeOptions,
+    };
 
     fn config(port: u16, options: JoshuaServeOptions) -> JoshuaInstanceConfig {
         JoshuaInstanceConfig {
@@ -335,101 +337,192 @@ mod tests {
     }
 
     #[test]
-    fn engine_settings_apply_the_instance_defaults() {
-        let settings = engine_settings(&config(0, JoshuaServeOptions::default())).unwrap();
-        assert_eq!(settings.n_ctx, DEFAULT_JOSHUA_N_CTX);
-        assert_eq!(settings.device, ComputeBackend::Auto);
-        assert_eq!(settings.expert_placement, ExpertPlacement::Host);
-        assert_eq!(settings.tool_call_parser, None);
-        let options = settings.engine_options();
-        assert_eq!(options.n_ctx, DEFAULT_JOSHUA_N_CTX);
-        assert_eq!(options.expert_placement, ExpertPlacement::Host);
-    }
-
-    #[test]
-    fn engine_settings_parse_the_configured_options() {
-        let settings = engine_settings(&config(
+    fn the_embedded_server_gets_the_flags_an_external_one_would() {
+        let config = config(
             0,
             JoshuaServeOptions {
                 device: Some(" cpu ".into()),
                 n_ctx: Some(4096),
-                expert_placement: Some("gpu".into()),
-                tool_call_parser: Some("auto".into()),
-                workers: Vec::new(),
-            },
-        ))
-        .unwrap();
-        assert_eq!(settings.n_ctx, 4096);
-        assert_eq!(settings.device, ComputeBackend::Cpu);
-        assert_eq!(settings.expert_placement, ExpertPlacement::Device);
-        assert_eq!(settings.tool_call_parser, None);
-        // A zero context is what "unset" means, as in the launched server.
-        let zero = engine_settings(&config(
-            0,
-            JoshuaServeOptions {
-                n_ctx: Some(0),
+                flags: Some(vec![JoshuaFlag {
+                    name: "prefix-cache-mib".into(),
+                    values: vec!["0".into()],
+                }]),
                 ..Default::default()
             },
-        ))
+        );
+        let flags = serve_flags(&config, Path::new("/models"));
+        let flags: Vec<&str> = flags.iter().map(|f| f.to_str().unwrap()).collect();
+        assert_eq!(
+            flags,
+            [
+                "--model-dir",
+                "/models",
+                "--device",
+                "cpu",
+                "--n-ctx",
+                "4096",
+                "--expert-placement",
+                DEFAULT_JOSHUA_EXPERT_PLACEMENT,
+                "--prefix-cache-mib=0",
+            ]
+        );
+        let args = parse(&config, Path::new("/models")).unwrap();
+        assert_eq!(args.load.n_ctx, 4096);
+        assert_eq!(args.prefix_cache_mib, Some(0));
+        // Unset, the context window is Agent 206's default, not Joshua's.
+        let args = parse(
+            &self::config(0, JoshuaServeOptions::default()),
+            Path::new("/models"),
+        )
         .unwrap();
-        assert_eq!(zero.n_ctx, DEFAULT_JOSHUA_N_CTX);
+        assert_eq!(args.load.n_ctx, DEFAULT_JOSHUA_N_CTX);
     }
 
     #[test]
-    fn engine_settings_reject_what_an_embedded_server_cannot_run() {
-        assert!(matches!(
-            engine_settings(&config(
+    fn a_daemons_flags_are_checked_but_flags_a_newer_joshua_may_know_pass() {
+        let flag = |name: &str, value: &str| JoshuaFlag {
+            name: name.into(),
+            values: vec![value.into()],
+        };
+        let daemon = |flags: Vec<JoshuaFlag>| {
+            let mut config = config(
                 0,
                 JoshuaServeOptions {
-                    device: Some("tpu".into()),
+                    flags: Some(flags),
                     ..Default::default()
                 },
-            )),
-            Err(EmbeddedError::Device { .. })
+            );
+            config.embedded = false;
+            check_daemon(&config)
+        };
+        assert!(matches!(
+            daemon(vec![flag("mirostat", "3")]),
+            Err(EmbeddedError::Flags(_))
+        ));
+        assert!(daemon(vec![flag("mirostat", "2")]).is_ok());
+        assert!(daemon(vec![flag("from-a-newer-joshua", "1")]).is_ok());
+        // `--mlock-hot-weights` may come from the daemon's environment.
+        assert!(daemon(vec![flag("mlock-weight-budget", "1024")]).is_ok());
+        assert!(matches!(
+            daemon(vec![flag("mlock-weight-budget", "0")]),
+            Err(EmbeddedError::Flags(_))
+        ));
+    }
+
+    #[test]
+    fn an_isolated_npu_plugin_needs_the_helper_an_embedded_engine_lacks() {
+        let flags = |in_process: bool| {
+            let mut flags = vec![JoshuaFlag {
+                name: "npu-plugin".into(),
+                values: vec!["/opt/vendor/libnpu.so".into()],
+            }];
+            if in_process {
+                flags.push(JoshuaFlag {
+                    name: "npu-in-process".into(),
+                    values: Vec::new(),
+                });
+            }
+            config(
+                0,
+                JoshuaServeOptions {
+                    flags: Some(flags),
+                    ..Default::default()
+                },
+            )
+        };
+        // The test binary has no joshua-npu-shim beside it.
+        if std::env::var_os("JOSHUA_NPU_SHIM").is_none() {
+            assert!(matches!(
+                check(&flags(false)),
+                Err(EmbeddedError::NpuShim { .. })
+            ));
+        }
+        assert!(check(&flags(true)).is_ok());
+    }
+
+    #[test]
+    fn check_refuses_what_an_embedded_server_cannot_run() {
+        let refused = |options: JoshuaServeOptions| check(&config(0, options)).unwrap_err();
+        assert!(matches!(
+            refused(JoshuaServeOptions {
+                device: Some("tpu".into()),
+                ..Default::default()
+            }),
+            EmbeddedError::Flags(_)
         ));
         // An accelerator this build was not compiled with is refused by name.
-        if !gpu_backends().contains(&a206_core::JoshuaBackend::Cuda) {
+        if !gpu_backends().contains(&JoshuaBackend::Cuda) {
             assert!(matches!(
-                engine_settings(&config(
-                    0,
-                    JoshuaServeOptions {
-                        device: Some("cuda".into()),
-                        ..Default::default()
-                    },
-                )),
-                Err(EmbeddedError::DeviceNotBuilt { .. })
+                refused(JoshuaServeOptions {
+                    device: Some("cuda".into()),
+                    ..Default::default()
+                }),
+                EmbeddedError::DeviceNotBuilt { .. }
             ));
         }
         assert!(matches!(
-            engine_settings(&config(
-                0,
-                JoshuaServeOptions {
-                    expert_placement: Some("disk".into()),
-                    ..Default::default()
-                },
-            )),
-            Err(EmbeddedError::ExpertPlacement { .. })
+            refused(JoshuaServeOptions {
+                expert_placement: Some("disk".into()),
+                ..Default::default()
+            }),
+            EmbeddedError::Flags(_)
         ));
         assert!(matches!(
-            engine_settings(&config(
-                0,
-                JoshuaServeOptions {
-                    tool_call_parser: Some("no-such-parser".into()),
-                    ..Default::default()
-                },
-            )),
-            Err(EmbeddedError::ToolCallParser { .. })
+            refused(JoshuaServeOptions {
+                tool_call_parser: Some("no-such-parser".into()),
+                ..Default::default()
+            }),
+            EmbeddedError::Flags(_)
         ));
         assert!(matches!(
-            engine_settings(&config(
-                0,
-                JoshuaServeOptions {
-                    workers: vec!["10.0.0.2:9000".into()],
-                    ..Default::default()
-                },
-            )),
-            Err(EmbeddedError::WorkersUnsupported)
+            refused(JoshuaServeOptions {
+                workers: vec!["10.0.0.2:9000".into()],
+                ..Default::default()
+            }),
+            EmbeddedError::WorkersUnsupported
         ));
+        for flag in [
+            JoshuaFlag {
+                name: "no-such-flag".into(),
+                values: Vec::new(),
+            },
+            JoshuaFlag {
+                name: "prefix-cache-mib".into(),
+                values: vec!["lots".into()],
+            },
+        ] {
+            let err = refused(JoshuaServeOptions {
+                flags: Some(vec![flag]),
+                ..Default::default()
+            });
+            assert!(matches!(err, EmbeddedError::Flags(_)), "{err:?}");
+            assert_eq!(err.kind(), a206_core::ErrorKind::InvalidRequest);
+        }
+        check(&config(0, JoshuaServeOptions::default())).unwrap();
+    }
+
+    #[test]
+    fn the_catalog_lists_every_serve_flag_and_the_features_built_in() {
+        let catalog = option_catalog();
+        assert!(!catalog.version.is_empty());
+        let option = |name: &str| catalog.options.iter().find(|o| o.name == name);
+        assert_eq!(option("n-ctx").unwrap().kind, JoshuaValueKind::Value);
+        assert_eq!(option("mmap").unwrap().kind, JoshuaValueKind::Switch);
+        assert!(option("temp").is_some());
+        assert!(option("worker").is_some(), "distributed is built in");
+        let enabled = |name: &str| {
+            catalog
+                .features
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .enabled
+        };
+        for feature in ["pull", "tls", "distributed", "vulkan"] {
+            assert!(enabled(feature), "{feature}");
+        }
+        assert_eq!(enabled("metal"), cfg!(target_os = "macos"));
+        assert!(gpu_backends().contains(&JoshuaBackend::Vulkan));
     }
 
     async fn free_port() -> u16 {

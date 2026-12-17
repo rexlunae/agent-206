@@ -1,12 +1,14 @@
 //! Joshua engine manager: multi-instance, multi-host `--model-dir` serving,
 //! Hugging Face Hub GGUF browsing & verified downloading, and host deployment.
 
+use crate::joshua_options::{JoshuaFeatures, ServeOptions};
 use crate::{PageFrame, State, call, dispatch, error::ErrorNotice, route::Route, use_snapshot};
 use a206_core::{
     Command, DEFAULT_JOSHUA_EXPERT_PLACEMENT, DEFAULT_JOSHUA_MODELS_DIR, DEFAULT_JOSHUA_N_CTX,
-    DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorReport, HubGgufFile, HubModelSummary, Id,
-    JoshuaBackend, JoshuaHost, JoshuaHostBackends, JoshuaInstanceConfig, JoshuaInstanceState,
-    JoshuaModelInfo, JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
+    DEFAULT_JOSHUA_PORT, Download, DownloadState, ErrorKind, ErrorReport, HubGgufFile,
+    HubModelSummary, Id, JoshuaBackend, JoshuaFlag, JoshuaHost, JoshuaHostBackends,
+    JoshuaInstanceConfig, JoshuaInstanceState, JoshuaModelInfo, JoshuaOptionCatalog,
+    JoshuaRunState, JoshuaServeOptions, MIN_JOSHUA_PORT, Reply,
 };
 use fc_dioxus::prelude::*;
 
@@ -62,6 +64,8 @@ struct InstanceDraft {
     expert_placement: String,
     tool_call_parser: String,
     workers: String,
+    /// Every other `joshua serve` flag, edited from Joshua's option catalog.
+    flags: Vec<JoshuaFlag>,
     credential: String,
     auto_register_provider: bool,
     /// `None` builds the host's recommended backends.
@@ -86,6 +90,7 @@ impl InstanceDraft {
             expert_placement: "host".to_owned(),
             tool_call_parser: String::new(),
             workers: String::new(),
+            flags: Vec::new(),
             credential: String::new(),
             auto_register_provider: true,
             build_backends: None,
@@ -141,6 +146,7 @@ impl InstanceDraft {
             },
             tool_call_parser: config.options.tool_call_parser.clone().unwrap_or_default(),
             workers: config.options.workers.join(", "),
+            flags: config.options.flag_list().to_vec(),
             credential: config.credential.clone().unwrap_or_default(),
             auto_register_provider: config.auto_register_provider,
             build_backends: config.build_backends.clone(),
@@ -238,6 +244,7 @@ impl InstanceDraft {
                 expert_placement,
                 tool_call_parser,
                 workers,
+                flags: Some(self.flags.clone()),
             },
             credential,
             auto_register_provider: self.auto_register_provider,
@@ -275,7 +282,7 @@ fn build_summary(config: &JoshuaInstanceConfig, host: Option<&JoshuaHostBackends
 fn recommended_line(host: &JoshuaHostBackends) -> String {
     let wanted = host.recommended();
     if wanted.is_empty() {
-        "CPU only (no --features)".to_owned()
+        format!("CPU only ({})", build_flags(&[]))
     } else {
         format!("{} ({})", backend_names(&wanted), build_flags(&wanted))
     }
@@ -299,14 +306,12 @@ fn wanted_backends(
 
 /// The `cargo install` flags that build `backends`, as the install runs them.
 fn build_flags(backends: &[JoshuaBackend]) -> String {
+    // Installs also build the features that need no GPU toolkit.
     let mut features: Vec<&str> = backends.iter().map(|b| b.feature()).collect();
+    features.extend(["distributed", "tls"]);
     features.sort_unstable();
     features.dedup();
-    if features.is_empty() {
-        "no --features (CPU only)".to_owned()
-    } else {
-        format!("--features {}", features.join(","))
-    }
+    format!("--features {}", features.join(","))
 }
 
 /// Why the installed binary should be rebuilt, if it should: it was built
@@ -1337,7 +1342,7 @@ fn DeployTab(
         None => "unknown (not built by Agent 206)".to_owned(),
     };
     let recommended = match wanted_backends(&instance.config, instance.host_backends.as_ref()) {
-        Some(wanted) if wanted.is_empty() => "CPU only (no --features)".to_owned(),
+        Some(wanted) if wanted.is_empty() => format!("CPU only ({})", build_flags(&[])),
         Some(wanted) => format!(
             "{} ({}){}",
             backend_names(&wanted),
@@ -1383,7 +1388,7 @@ fn DeployTab(
                     CardBody {
                         Stack { gap: StackGap::S2,
                             Text { "Joshua runs as a library inside the gateway process from this build of Agent 206: there is no joshua binary to install, detect or update." }
-                            Text { tone: TextTone::Muted, "Models from the configured directory and their context windows are managed on the Models tab. Embedded instances use the CPU unless this build of Agent 206 was compiled with a Joshua GPU backend." }
+                            Text { tone: TextTone::Muted, "Models from the configured directory and their context windows are managed on the Models tab. The embedded engine has every Joshua feature that needs only a Rust toolchain (Vulkan, and Metal on macOS); CUDA, OpenCL and SYCL need Agent 206 built with them. Edit the instance to see its serve options and compile features." }
                             if !instance.run_state.is_running() && !matches!(instance.run_state, JoshuaRunState::Starting) {
                                 Cluster {
                                     Button {
@@ -1602,6 +1607,17 @@ fn InstanceFormDialog(
     let mut expert_placement = use_signal(|| initial.expert_placement);
     let mut tool_call_parser = use_signal(|| initial.tool_call_parser);
     let mut workers = use_signal(|| initial.workers);
+    let flags = use_signal(|| initial.flags.clone());
+    let catalog = use_resource(|| async {
+        match call(Command::JoshuaOptions).await {
+            Ok(Reply::JoshuaOptions(catalog)) => Ok(*catalog),
+            Ok(_) => Err(ErrorReport::new(
+                ErrorKind::Protocol,
+                "Unexpected Joshua options response",
+            )),
+            Err(report) => Err(report),
+        }
+    });
     let mut credential = use_signal(|| initial.credential);
     let mut auto_register = use_signal(|| initial.auto_register_provider);
     let host_backends = initial.host_backends.clone();
@@ -1639,6 +1655,7 @@ fn InstanceFormDialog(
             expert_placement: expert_placement(),
             tool_call_parser: tool_call_parser(),
             workers: workers(),
+            flags: flags.cloned(),
             credential: credential(),
             auto_register_provider: auto_register(),
             build_backends: choose_backends().then(|| chosen_backends.cloned()),
@@ -1755,7 +1772,7 @@ fn InstanceFormDialog(
                 if host_mode() != "ssh" {
                     Field {
                         label: rsx! { "Execution" },
-                        hint: rsx! { "External daemon: the gateway spawns joshua as its own process on this host. Embedded: the joshua library runs inside the gateway process on the same async runtime, so there is no joshua executable, no vault-credentialed token, no distributed workers, and the CPU is used unless agent206 was built with a Joshua GPU backend feature." },
+                        hint: rsx! { "External daemon: the gateway spawns joshua as its own process on this host. Embedded: the joshua library built into Agent 206 runs inside the gateway process on the same async runtime, so there is no joshua executable, no vault-credentialed token and no distributed workers. Both get the same serve options." },
                         error: match problem() {
                             Some(FormProblem::EmbeddedCredential) => Some(rsx! { "An embedded instance cannot use a vault-credentialed API token. Clear the credential or use an external daemon." }),
                             Some(FormProblem::EmbeddedWorkers) => Some(rsx! { "An embedded instance does not support distributed workers. Clear the workers or use an external daemon." }),
@@ -1918,10 +1935,41 @@ fn InstanceFormDialog(
                         }
                     }
                 }
+                match catalog.read().clone() {
+                    None => rsx! { Text { tone: TextTone::Muted, "Loading Joshua's options…" } },
+                    Some(Err(report)) => rsx! { ErrorNotice { report, title: "Joshua's options are unavailable".to_owned() } },
+                    Some(Ok(catalog)) => rsx! {
+                        JoshuaOptionSections { catalog, flags, embedded: exec_mode() == "embedded" }
+                    },
+                }
                 if let Some(report) = failure() {
                     ErrorNotice { report, title: "Could not save Joshua instance".to_owned() }
                 }
             }
+        }
+    }
+}
+
+/// Every other serve option and the compile features, from Joshua's catalog.
+#[component]
+fn JoshuaOptionSections(
+    catalog: JoshuaOptionCatalog,
+    flags: Signal<Vec<JoshuaFlag>>,
+    embedded: bool,
+) -> Element {
+    rsx! {
+        Disclosure {
+            summary: rsx! { "All Joshua options" },
+            hint: rsx! { "Every joshua serve option, as Joshua {catalog.version} describes it; empty uses Joshua's default" },
+            Stack {
+                Text { tone: TextTone::Muted, "These apply on the next start, to an embedded engine and an external joshua alike. Saving checks them: an embedded instance is checked by Joshua's own parser." }
+                ServeOptions { catalog: catalog.clone(), flags, embedded }
+            }
+        }
+        Disclosure {
+            summary: rsx! { "Compile features" },
+            hint: rsx! { if embedded { "What this build of Agent 206's Joshua has" } else { "What installs build into joshua" } },
+            JoshuaFeatures { catalog, embedded }
         }
     }
 }
@@ -2123,7 +2171,10 @@ mod tests {
 
         instance.config.build_backends = Some(vec![JoshuaBackend::Cuda, JoshuaBackend::Vulkan]);
         let reason = rebuild_reason(&instance).expect("the chosen set changed");
-        assert!(reason.contains("--features cuda,vulkan"), "{reason}");
+        assert!(
+            reason.contains("--features cuda,distributed,tls,vulkan"),
+            "{reason}"
+        );
 
         // Another instance's CUDA+Vulkan build on this account serves as is.
         instance.installed_backends = None;
@@ -2354,5 +2405,85 @@ mod tests {
         assert!(html.contains("Save and start"));
         assert!(html.contains("Start engine immediately after saving"));
         assert!(html.contains("Expert placement"), "{html}");
+    }
+
+    #[test]
+    fn option_sections_show_every_catalog_option_and_the_build_features() {
+        use a206_core::{JoshuaChoice, JoshuaFeature, JoshuaOptionSpec, JoshuaValueKind};
+        fn option(name: &str, heading: &str, kind: JoshuaValueKind) -> JoshuaOptionSpec {
+            JoshuaOptionSpec {
+                name: name.to_owned(),
+                heading: Some(heading.to_owned()),
+                help: format!("Help for {name}"),
+                long_help: None,
+                kind,
+                values_per_use: 1,
+                repeatable: false,
+                delimiter: None,
+                value_names: Vec::new(),
+                choices: Vec::new(),
+                defaults: Vec::new(),
+                env: None,
+                feature: None,
+            }
+        }
+        #[component]
+        fn Host(embedded: bool) -> Element {
+            let mut device = option("huge-pages", "Memory", JoshuaValueKind::Value);
+            device.choices = vec![JoshuaChoice {
+                name: "transparent".to_owned(),
+                help: None,
+                feature: None,
+            }];
+            let catalog = JoshuaOptionCatalog {
+                version: "9.9.9".to_owned(),
+                features: vec![JoshuaFeature {
+                    name: "vulkan".to_owned(),
+                    summary: "Vulkan accelerator".to_owned(),
+                    needs: None,
+                    enabled: true,
+                }],
+                options: vec![
+                    option("n-ctx", "Model", JoshuaValueKind::Value),
+                    option("mmap", "Memory", JoshuaValueKind::Switch),
+                    device,
+                    option("temp", "Sampling defaults", JoshuaValueKind::Value),
+                ],
+            };
+            let flags = use_signal(|| {
+                vec![JoshuaFlag {
+                    name: "temp".to_owned(),
+                    values: vec!["0.25".to_owned()],
+                }]
+            });
+            rsx! {
+                FutureCss {
+                    stylesheets: Stylesheets::Inline,
+                    JoshuaOptionSections { catalog, flags, embedded }
+                }
+            }
+        }
+        for embedded in [true, false] {
+            let mut dom = VirtualDom::new_with_props(Host, HostProps { embedded });
+            dom.rebuild_in_place();
+            let html = dioxus_ssr::render(&dom);
+            for shown in [
+                "All Joshua options",
+                "Joshua 9.9.9",
+                "--mmap",
+                "--huge-pages",
+                "--temp",
+                "0.25",
+                "Sampling defaults",
+                "1 option set",
+                "Compile features",
+                "Vulkan accelerator",
+            ] {
+                assert!(html.contains(shown), "{shown} missing: {html}");
+            }
+            // n-ctx has a field of its own in the form.
+            assert!(!html.contains("--n-ctx"), "{html}");
+            assert_eq!(html.contains("built in"), embedded);
+        }
     }
 }

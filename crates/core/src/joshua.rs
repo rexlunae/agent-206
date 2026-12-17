@@ -85,6 +85,192 @@ pub struct JoshuaServeOptions {
     /// Worker addresses (`--worker host:port`) for distributed placement.
     #[serde(default)]
     pub workers: Vec<String>,
+    /// Every other `joshua serve` flag the instance sets, by its long name,
+    /// in the order given. The fields above and the flags Agent 206 sets
+    /// itself ([`MANAGED_JOSHUA_FLAGS`]) are never among them. `None` is a
+    /// save from a client that predates these flags: the gateway keeps the
+    /// stored list rather than erase it; the current editor always sends
+    /// one, empty to clear them.
+    #[serde(default)]
+    pub flags: Option<Vec<JoshuaFlag>>,
+}
+
+impl JoshuaServeOptions {
+    /// Every `joshua serve` flag these options give, after the instance's
+    /// own `--model-dir` and `--addr`: the device, the context window and
+    /// expert placement (always explicit, with Agent 206's defaults), the
+    /// tool-call parser, workers, then [`JoshuaServeOptions::flags`]. An
+    /// external `joshua serve` and the embedded engine get the same list.
+    pub fn serve_flags(&self) -> Vec<String> {
+        let set = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let mut args = Vec::new();
+        if let Some(device) = set(&self.device) {
+            args.extend(["--device".to_owned(), device]);
+        }
+        // Always explicit: Joshua's own default window cannot hold a run's prompt.
+        let n_ctx = self
+            .n_ctx
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_JOSHUA_N_CTX);
+        args.extend(["--n-ctx".to_owned(), n_ctx.to_string()]);
+        // Always explicit: keep routed experts in host RAM by default so a MoE
+        // model larger than VRAM still runs with the GPU-built dense set.
+        let placement = set(&self.expert_placement)
+            .unwrap_or_else(|| DEFAULT_JOSHUA_EXPERT_PLACEMENT.to_owned());
+        args.extend(["--expert-placement".to_owned(), placement]);
+        if let Some(parser) = set(&self.tool_call_parser) {
+            args.extend(["--tool-call-parser".to_owned(), parser]);
+        }
+        for worker in self
+            .workers
+            .iter()
+            .map(|w| w.trim())
+            .filter(|w| !w.is_empty())
+        {
+            args.extend(["--worker".to_owned(), worker.to_owned()]);
+        }
+        args.extend(self.flag_args());
+        args
+    }
+
+    /// The command-line form of [`JoshuaServeOptions::flags`].
+    pub fn flag_args(&self) -> Vec<String> {
+        self.flag_list()
+            .iter()
+            .flat_map(JoshuaFlag::to_args)
+            .collect()
+    }
+
+    /// The flags set, none when the list was not stated.
+    pub fn flag_list(&self) -> &[JoshuaFlag] {
+        self.flags.as_deref().unwrap_or_default()
+    }
+}
+
+/// `joshua serve` flags Agent 206 sets from an instance's own settings, or
+/// that would take the loopback server out of its hands; an instance's
+/// [`JoshuaServeOptions::flags`] may not name them. `n-ctx`, `device`,
+/// `expert-placement`, `tool-call-parser` and `worker` have fields of their
+/// own; `model-dir` and `addr` come from the instance; `api-key` is a vault
+/// credential; `model` would start every launch on one model and TLS would
+/// stop the gateway's plain-HTTP loopback client. `lora` and `lora-scaled`
+/// apply adapters to a startup model, which a served model directory never
+/// has, so Joshua refuses them at launch.
+pub const MANAGED_JOSHUA_FLAGS: &[&str] = &[
+    "model",
+    "model-dir",
+    "addr",
+    "n-ctx",
+    "device",
+    "expert-placement",
+    "tool-call-parser",
+    "worker",
+    "api-key",
+    "tls-cert",
+    "tls-key",
+    "lora",
+    "lora-scaled",
+    "help",
+];
+
+/// One `joshua serve` flag an instance sets: `--name` alone for a switch,
+/// `--name=value` for one value, `--name v1 v2` for several (`--lora-scaled
+/// FNAME SCALE`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaFlag {
+    /// The long flag without its dashes (`prefix-cache-mib`).
+    pub name: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+impl JoshuaFlag {
+    pub fn to_args(&self) -> Vec<String> {
+        match self.values.as_slice() {
+            [] => vec![format!("--{}", self.name)],
+            // `=` keeps a value that starts with `-` (a negative penalty) and
+            // an optional value (`--prefetch-model=false`) attached.
+            [value] => vec![format!("--{}={value}", self.name)],
+            values => std::iter::once(format!("--{}", self.name))
+                .chain(values.iter().cloned())
+                .collect(),
+        }
+    }
+}
+
+/// What one `joshua serve` flag takes (Joshua's `serve_cli::ValueKind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoshuaValueKind {
+    Switch,
+    Value,
+    OptionalValue,
+    Values,
+}
+
+/// One allowed value of a `joshua serve` flag.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaChoice {
+    pub name: String,
+    #[serde(default)]
+    pub help: Option<String>,
+    /// The joshua cargo feature this value needs.
+    #[serde(default)]
+    pub feature: Option<String>,
+}
+
+/// One `joshua serve` flag, as Joshua's own option catalog describes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaOptionSpec {
+    pub name: String,
+    #[serde(default)]
+    pub heading: Option<String>,
+    pub help: String,
+    #[serde(default)]
+    pub long_help: Option<String>,
+    pub kind: JoshuaValueKind,
+    pub values_per_use: usize,
+    pub repeatable: bool,
+    #[serde(default)]
+    pub delimiter: Option<char>,
+    #[serde(default)]
+    pub value_names: Vec<String>,
+    #[serde(default)]
+    pub choices: Vec<JoshuaChoice>,
+    #[serde(default)]
+    pub defaults: Vec<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    /// The joshua cargo feature this flag needs.
+    #[serde(default)]
+    pub feature: Option<String>,
+}
+
+/// A cargo feature of the joshua crate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaFeature {
+    pub name: String,
+    pub summary: String,
+    /// What a build with it needs beyond a Rust toolchain.
+    #[serde(default)]
+    pub needs: Option<String>,
+    /// Whether the described build has it.
+    pub enabled: bool,
+}
+
+/// Every `joshua serve` flag and cargo feature of one Joshua build.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoshuaOptionCatalog {
+    /// The joshua crate version.
+    pub version: String,
+    pub features: Vec<JoshuaFeature>,
+    pub options: Vec<JoshuaOptionSpec>,
 }
 
 /// A GPU backend `joshua` can be built with (a Cargo feature of the joshua
