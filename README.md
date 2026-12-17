@@ -23,7 +23,7 @@ dx serve --platform desktop -p agent206
 
 # Headless CLI and local gateway; no GUI system dependencies. `gpu` builds
 # the embedded Joshua's CUDA and OpenCL backends (on by default; off macOS
-# they need nvcc and libOpenCL at build time; leave it out without them).
+# CUDA needs nvcc at build time; leave it out without it).
 cargo build -p agent206 --no-default-features --features gpu
 ./target/debug/agent206 gateway setup --local   # once per profile
 ./target/debug/agent206 new 'A new idea'

@@ -202,9 +202,11 @@ the contract; the feature documents linked give the current detail.
   model or TLS variables.
 - **INT-112** The embedded engine MUST be built with every joshua backend by
   default: pull, TLS, distributed, Vulkan and SYCL always, Metal on macOS,
-  and CUDA and OpenCL elsewhere. CUDA and OpenCL need a vendor toolkit at
-  build time (nvcc, libOpenCL), so a build MAY leave them out by turning off
-  Agent 206's default `gpu` feature. Installs of an external joshua MUST
+  and CUDA and OpenCL elsewhere. CUDA needs nvcc at build time, so a build
+  MAY leave them out by turning off Agent 206's default `gpu` feature. No
+  backend may link a vendor library: each is opened at run time, so the app's
+  sandboxed helpers and workers (which run its own executable) start on any
+  host, and a missing library means that backend is unavailable. Installs of an external joshua MUST
   build the toolchain-only features beside the chosen GPU backends. The app
   MUST show which features a build has and what each needs.
 - **INT-113** An embedded instance MAY be served to outside tools on an
