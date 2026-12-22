@@ -5,87 +5,71 @@ use super::protocol::{
     CONFIG_MODE, CONFIG_MODEL, CONFIG_THOUGHT_LEVEL, EFFORT_AUTO, ProtocolError,
     SetSessionModelRequest, SetSessionModelResponse, SlashAction, advertised_efforts, arguments,
     available_commands, call_id, config_options, elicitation_for_prompt, format_timestamp, kind,
-    list_sessions_page, mode_id, output, parse_elicitation_answer, parse_mode,
+    list_sessions_page, mode_id, output, parse_acp_cwd, parse_elicitation_answer, parse_mode,
     parse_permission_prompt_answer, parse_slash_command, permission_for_prompt, prepare_message,
-    render_fork_history, replay_updates, resolve_catalog_model, session_mode_state, status,
-    thread_updated_at,
+    replay_updates, resolve_catalog_model, session_mode_state, status, thread_updated_at,
 };
 use a206_core::{
-    ApprovalDecision, ApprovalRequest, Command, EventKind, Id, Ignore, Message, Mode, Reply, Role,
-    RunState, Snapshot, TextAttachment, Thread, ToolCallState, UserPrompt,
+    ApprovalDecision, ApprovalRequest, CodingBackend, Command, ErrorKind, EventKind, Id, Ignore,
+    Mode, Reply, Role, RunState, Snapshot, Thread, ToolCallState, UserPrompt,
 };
 use agent_client_protocol::schema::v1::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// How often a running prompt polls the gateway event journal.
 pub const POLL: Duration = Duration::from_millis(150);
 
-pub type Connection = agent_client_protocol::ConnectionTo<agent_client_protocol::Client>;
-
-/// Frozen source-conversation transcript retained on a forked ACP session
-/// until the first prompt attaches it to the branched gateway conversation.
+/// Maximum concurrent long-lived gateway runs (`Command::Send` and
+/// `Command::CompactThreadAs`) admitted on one ACP connection.
 ///
-/// This preserves append-only source history using standard `Command::CreateThread`
-/// and `Command::Send` without mutating the source conversation or requiring a
-/// dedicated gateway fork opcode.
-#[derive(Debug)]
-struct ForkContext {
-    source_thread: Id,
-    history: Vec<Message>,
-    injected: AtomicBool,
-}
+/// Kept strictly below [`crate::gateway::CONNECTION_CONCURRENCY`] so the
+/// remaining transport slots stay free for polling, tool approvals,
+/// `ask_user` answers and cancellation.
+pub const MAX_CONCURRENT_PROMPTS: usize = crate::gateway::CONNECTION_CONCURRENCY / 2;
 
-impl ForkContext {
-    fn new(source_thread: Id, history: Vec<Message>) -> Self {
-        let injected = history.is_empty();
-        Self {
-            source_thread,
-            history,
-            injected: AtomicBool::new(injected),
-        }
-    }
+const _: () = assert!(
+    MAX_CONCURRENT_PROMPTS > 0 && MAX_CONCURRENT_PROMPTS < crate::gateway::CONNECTION_CONCURRENCY
+);
 
-    fn take_attachment(&self) -> Option<TextAttachment> {
-        if self.injected.swap(true, Ordering::SeqCst) {
-            return None;
-        }
-        Some(TextAttachment::new(
-            "forked-history.md".to_owned(),
-            render_fork_history(self.source_thread, &self.history),
-        ))
-    }
-
-    fn uninjected_history(&self) -> Option<&[Message]> {
-        (!self.injected.load(Ordering::SeqCst)).then_some(self.history.as_slice())
-    }
-}
+pub type Connection = agent_client_protocol::ConnectionTo<agent_client_protocol::Client>;
 
 /// Per-session ACP handle attached to one gateway conversation.
 #[derive(Debug)]
 pub struct SessionHandle {
     pub thread: Id,
     pub session_id: SessionId,
-    /// Set when the client cancels or closes this session while a prompt is in flight.
-    cancelled: AtomicBool,
-    /// The user message ID that started this session's current prompt run, if known.
+    /// Active turn cancellation token, cancelled on `session/cancel` or `session/close`.
+    cancel_token: Mutex<CancellationToken>,
+    /// The operation/message ID that started this session's current prompt or
+    /// compaction run, if known.
     active_origin: Mutex<Option<Id>>,
-    /// Frozen source history when this session was created via `session/fork`.
-    fork: Option<ForkContext>,
 }
 
 impl SessionHandle {
-    fn new(thread: Id, fork: Option<ForkContext>) -> Self {
+    fn new(thread: Id) -> Self {
         Self {
             thread,
             session_id: SessionId::new(thread.to_string()),
-            cancelled: AtomicBool::new(false),
+            cancel_token: Mutex::new(CancellationToken::new()),
             active_origin: Mutex::new(None),
-            fork,
+        }
+    }
+
+    fn begin_turn(&self) -> CancellationToken {
+        let fresh = CancellationToken::new();
+        if let Ok(mut guard) = self.cancel_token.lock() {
+            *guard = fresh.clone();
+        }
+        self.set_origin(None);
+        fresh
+    }
+
+    fn trigger_cancel(&self) {
+        if let Ok(guard) = self.cancel_token.lock() {
+            guard.cancel();
         }
     }
 
@@ -109,6 +93,10 @@ pub struct ServerState<G: Gateway> {
     sessions: Mutex<HashMap<SessionId, Arc<SessionHandle>>>,
     /// Sessions explicitly closed via `session/close` until reloaded or resumed.
     closed: Mutex<HashSet<SessionId>>,
+    /// Bounds concurrent long-lived gateway runs below the gateway transport
+    /// permit limit so control commands (answers, approvals, cancels, polls)
+    /// can never deadlock behind occupied slots.
+    run_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl<G: Gateway> ServerState<G> {
@@ -119,6 +107,7 @@ impl<G: Gateway> ServerState<G> {
             client_capabilities: Mutex::new(ClientCapabilities::default()),
             sessions: Mutex::new(HashMap::new()),
             closed: Mutex::new(HashSet::new()),
+            run_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROMPTS)),
         }
     }
 
@@ -136,23 +125,20 @@ impl<G: Gateway> ServerState<G> {
         })
     }
 
-    fn attach(&self, thread: Id, fork: Option<ForkContext>) -> Arc<SessionHandle> {
+    fn attach(&self, thread: Id) -> Arc<SessionHandle> {
         let session_id = SessionId::new(thread.to_string());
         if let Ok(mut closed) = self.closed.lock() {
             closed.remove(&session_id);
         }
         if let Ok(mut sessions) = self.sessions.lock() {
-            if fork.is_none()
-                && let Some(existing) = sessions.get(&session_id)
-            {
-                existing.cancelled.store(false, Ordering::SeqCst);
+            if let Some(existing) = sessions.get(&session_id) {
                 return Arc::clone(existing);
             }
-            let handle = Arc::new(SessionHandle::new(thread, fork));
+            let handle = Arc::new(SessionHandle::new(thread));
             sessions.insert(session_id, Arc::clone(&handle));
             return handle;
         }
-        Arc::new(SessionHandle::new(thread, fork))
+        Arc::new(SessionHandle::new(thread))
     }
 
     fn detach(&self, session_id: &SessionId) -> Option<Arc<SessionHandle>> {
@@ -190,7 +176,7 @@ impl<G: Gateway> ServerState<G> {
         // In single-thread pinned mode, allow direct use of the pinned ID
         // even before an explicit load/resume, provided it was not closed.
         if self.pinned == Some(thread_id) {
-            return Ok(self.attach(thread_id, None));
+            return Ok(self.attach(thread_id));
         }
         Err(ProtocolError::SessionNotFound)
     }
@@ -237,13 +223,14 @@ impl<G: Gateway> ServerState<G> {
             let thread = snapshot
                 .thread(pinned)
                 .ok_or(ProtocolError::SessionNotFound)?;
-            let handle = self.attach(pinned, None);
+            let handle = self.attach(pinned);
             let response = NewSessionResponse::new(handle.session_id.clone())
                 .modes(session_mode_state(thread))
                 .config_options(config_options(&snapshot, thread, now));
             return Ok((response, handle.session_id.clone()));
         }
 
+        let cwd = parse_acp_cwd(&request.cwd)?;
         let title = request
             .meta
             .as_ref()
@@ -280,9 +267,23 @@ impl<G: Gateway> ServerState<G> {
             Some(Reply::Error(report)) => return Err(ProtocolError::Gateway { report }),
             _ => return Err(ProtocolError::GatewayUnavailable),
         };
+        if let Some(cwd) = cwd {
+            match self
+                .gateway
+                .call(Command::SetAcpCwd {
+                    thread: created.id,
+                    cwd: Some(cwd),
+                })
+                .await
+            {
+                Some(Reply::Ok) => {}
+                Some(Reply::Error(report)) => return Err(ProtocolError::Gateway { report }),
+                _ => return Err(ProtocolError::GatewayUnavailable),
+            }
+        }
         let snapshot = self.snapshot().await?;
         let thread = snapshot.thread(created.id).unwrap_or(&created);
-        let handle = self.attach(thread.id, None);
+        let handle = self.attach(thread.id);
         let response = NewSessionResponse::new(handle.session_id.clone())
             .modes(session_mode_state(thread))
             .config_options(config_options(&snapshot, thread, now));
@@ -303,18 +304,9 @@ impl<G: Gateway> ServerState<G> {
         let thread = snapshot
             .thread(thread_id)
             .ok_or(ProtocolError::SessionNotFound)?;
-        let handle = self.attach(thread_id, None);
+        let handle = self.attach(thread_id);
 
-        // Replay frozen fork history first if this was a forked session not yet prompted.
-        if let Some(fork) = &handle.fork
-            && let Some(source_history) = fork.uninjected_history()
-        {
-            for update in replay_updates(source_history) {
-                notify(connection, &handle.session_id, update)
-                    .map_err(|_| ProtocolError::GatewayUnavailable)?;
-            }
-        }
-        for update in replay_updates(&thread.messages) {
+        for update in replay_updates(&self.gateway, &thread.messages).await {
             notify(connection, &handle.session_id, update)
                 .map_err(|_| ProtocolError::GatewayUnavailable)?;
         }
@@ -339,7 +331,7 @@ impl<G: Gateway> ServerState<G> {
         let thread = snapshot
             .thread(thread_id)
             .ok_or(ProtocolError::SessionNotFound)?;
-        let handle = self.attach(thread_id, None);
+        let handle = self.attach(thread_id);
         let now = crate::provider::now();
         let response = ResumeSessionResponse::new()
             .modes(session_mode_state(thread))
@@ -360,13 +352,11 @@ impl<G: Gateway> ServerState<G> {
             return Err(ProtocolError::ForkDisabledWhenPinned);
         }
         let source_id = self.parse_and_check_session_id(&request.session_id)?;
+        let cwd = parse_acp_cwd(&request.cwd)?;
         let snapshot = self.snapshot().await?;
         let source = snapshot
             .thread(source_id)
             .ok_or(ProtocolError::SessionNotFound)?;
-        let source_history = source.messages.clone();
-        let source_model = source.model.clone();
-        let source_effort = source.effort.clone();
         let fork_mode = if source.mode.agent_only() {
             Mode::Chat
         } else {
@@ -384,9 +374,11 @@ impl<G: Gateway> ServerState<G> {
 
         let created = match self
             .gateway
-            .call(Command::CreateThread {
+            .call(Command::ForkThread {
+                source: source_id,
                 title: fork_title,
                 mode: fork_mode,
+                cwd,
             })
             .await
         {
@@ -396,38 +388,10 @@ impl<G: Gateway> ServerState<G> {
         };
 
         let now = crate::provider::now();
-        // Preserve the source conversation's model if still valid in a live catalog.
-        if let Some(model) = source_model
-            && snapshot
-                .catalogs
-                .iter()
-                .any(|c| !c.stale(now) && c.models.iter().any(|m| m.key == model))
-            && let Some(Reply::Thread(_)) = self
-                .gateway
-                .call(Command::ConfigureThread {
-                    id: created.id,
-                    mode: fork_mode,
-                    model: Some(model.clone()),
-                    subagent_models: BTreeSet::new(),
-                })
-                .await
-            && let Some(effort) = source_effort
-            && advertised_efforts(&snapshot, Some(&model), now)
-                .iter()
-                .any(|allowed| allowed == &effort)
-        {
-            self.gateway
-                .call(Command::SetEffort {
-                    thread: created.id,
-                    effort: Some(effort),
-                })
-                .await;
-        }
-
         let updated_snapshot = self.snapshot().await?;
         let thread = updated_snapshot.thread(created.id).unwrap_or(&created);
-        let preserved = source_history.len();
-        let handle = self.attach(thread.id, Some(ForkContext::new(source_id, source_history)));
+        let preserved = thread.messages.len();
+        let handle = self.attach(thread.id);
 
         let mut meta = Meta::new();
         meta.insert(
@@ -443,7 +407,8 @@ impl<G: Gateway> ServerState<G> {
         Ok((response, handle.session_id.clone()))
     }
 
-    /// `session/close`: cancel any prompt run started by this handle and detach it.
+    /// `session/close`: cancel any prompt or compaction run started by this
+    /// handle and detach it.
     pub async fn close_session(
         &self,
         request: CloseSessionRequest,
@@ -452,7 +417,7 @@ impl<G: Gateway> ServerState<G> {
         let handle = self
             .detach(&request.session_id)
             .ok_or(ProtocolError::SessionNotFound)?;
-        handle.cancelled.store(true, Ordering::SeqCst);
+        handle.trigger_cancel();
         if let Some(origin) = handle.current_origin() {
             self.gateway
                 .call(Command::CancelRunOf {
@@ -578,6 +543,9 @@ impl<G: Gateway> ServerState<G> {
         let thread = snapshot
             .thread(handle.thread)
             .ok_or(ProtocolError::SessionNotFound)?;
+        if thread.backend == CodingBackend::Acp {
+            return Err(ProtocolError::ExternalBackendModelManaged);
+        }
         let now = crate::provider::now();
         let resolved = resolve_catalog_model(&snapshot, raw_model, now)?;
         let updated = match self
@@ -615,6 +583,9 @@ impl<G: Gateway> ServerState<G> {
         let thread = snapshot
             .thread(handle.thread)
             .ok_or(ProtocolError::SessionNotFound)?;
+        if thread.backend == CodingBackend::Acp {
+            return Err(ProtocolError::ExternalBackendModelManaged);
+        }
         let now = crate::provider::now();
         if let Some(level) = effort.as_deref() {
             if thread.model.is_none() {
@@ -658,7 +629,7 @@ impl<G: Gateway> ServerState<G> {
         if let Ok(sessions) = self.sessions.lock()
             && let Some(handle) = sessions.get(session_id)
         {
-            handle.cancelled.store(true, Ordering::SeqCst);
+            handle.trigger_cancel();
         }
     }
 
@@ -671,27 +642,28 @@ impl<G: Gateway> ServerState<G> {
         let handle = self
             .resolve_attached(&request.session_id)
             .map_err(ProtocolError::into_rpc)?;
-        handle.cancelled.store(false, Ordering::SeqCst);
-        handle.set_origin(None);
+        let cancel_token = handle.begin_turn();
 
         // Handle slash commands directly through standard gateway commands.
         if let Some(action) =
             parse_slash_command(&request.prompt).map_err(ProtocolError::into_rpc)?
         {
             return self
-                .run_slash_command(&handle, action, connection)
+                .run_slash_command(&handle, action, cancel_token, connection)
                 .await
                 .map_err(ProtocolError::into_rpc);
         }
 
-        let (text, mut attachments, images) = prepare_message(&self.gateway, request.prompt)
+        let permit = self.run_permits.clone().try_acquire_owned().map_err(|_| {
+            ProtocolError::TooManyConcurrentPrompts {
+                limit: MAX_CONCURRENT_PROMPTS,
+            }
+            .into_rpc()
+        })?;
+
+        let (text, attachments, images) = prepare_message(&self.gateway, request.prompt)
             .await
             .map_err(ProtocolError::into_rpc)?;
-        if let Some(fork) = &handle.fork
-            && let Some(history_attachment) = fork.take_attachment()
-        {
-            attachments.insert(0, history_attachment);
-        }
 
         let (mut cursor, mut mirror) = match self.gateway.call(Command::Snapshot).await {
             Some(Reply::Snapshot(snapshot)) => {
@@ -708,7 +680,7 @@ impl<G: Gateway> ServerState<G> {
         };
 
         // Cancelled while preparing attachments/images: never send.
-        if handle.cancelled.load(Ordering::SeqCst) {
+        if cancel_token.is_cancelled() {
             return Ok(StopReason::Cancelled);
         }
 
@@ -717,6 +689,7 @@ impl<G: Gateway> ServerState<G> {
         let sending = tokio::spawn({
             let gateway = self.gateway.clone();
             async move {
+                let _permit = permit;
                 gateway
                     .call(Command::Send {
                         thread,
@@ -730,11 +703,30 @@ impl<G: Gateway> ServerState<G> {
         tokio::pin!(sending);
 
         let supports_elicitation = self.client_supports_form_elicitation();
+        let mut cancel_notified = false;
         let reply = loop {
             tokio::select! {
                 reply = &mut sending => break reply.ok().flatten(),
+                () = cancel_token.cancelled(), if !cancel_notified => {
+                    cancel_notified = true;
+                    if !stopped {
+                        self.refresh(
+                            &handle,
+                            &mut mirror,
+                            connection,
+                            supports_elicitation,
+                        )
+                        .await?;
+                        if let Some(message) = mirror.ours {
+                            stopped = true;
+                            self.gateway
+                                .call(Command::CancelRunOf { thread, message })
+                                .await;
+                        }
+                    }
+                }
                 () = tokio::time::sleep(POLL) => {
-                    if handle.cancelled.load(Ordering::SeqCst) && !stopped {
+                    if cancel_token.is_cancelled() && !stopped {
                         self.refresh(
                             &handle,
                             &mut mirror,
@@ -803,19 +795,75 @@ impl<G: Gateway> ServerState<G> {
         &self,
         handle: &SessionHandle,
         action: SlashAction,
+        cancel_token: CancellationToken,
         connection: &Connection,
     ) -> Result<StopReason, ProtocolError> {
         let confirmation = match action {
             SlashAction::Compact => {
-                match self
-                    .gateway
-                    .call(Command::CompactThread {
-                        thread: handle.thread,
-                    })
-                    .await
-                {
+                let permit = self.run_permits.clone().try_acquire_owned().map_err(|_| {
+                    ProtocolError::TooManyConcurrentPrompts {
+                        limit: MAX_CONCURRENT_PROMPTS,
+                    }
+                })?;
+                if cancel_token.is_cancelled() {
+                    return Ok(StopReason::Cancelled);
+                }
+                let thread = handle.thread;
+                let operation = Id::new_v4();
+                handle.set_origin(Some(operation));
+                let compacting = tokio::spawn({
+                    let gateway = self.gateway.clone();
+                    async move {
+                        let _permit = permit;
+                        gateway
+                            .call(Command::CompactThreadAs { thread, operation })
+                            .await
+                    }
+                });
+                tokio::pin!(compacting);
+
+                let mut cancel_notified = false;
+                let mut stopped = false;
+                let reply = loop {
+                    tokio::select! {
+                        reply = &mut compacting => break reply.ok().flatten(),
+                        () = cancel_token.cancelled(), if !cancel_notified => {
+                            cancel_notified = true;
+                            if matches!(
+                                self.gateway
+                                    .call(Command::CancelRunOf {
+                                        thread,
+                                        message: operation,
+                                    })
+                                    .await,
+                                Some(Reply::Ok)
+                            ) {
+                                stopped = true;
+                            }
+                        }
+                        () = tokio::time::sleep(POLL), if cancel_notified && !stopped => {
+                            if matches!(
+                                self.gateway
+                                    .call(Command::CancelRunOf {
+                                        thread,
+                                        message: operation,
+                                    })
+                                    .await,
+                                Some(Reply::Ok)
+                            ) {
+                                stopped = true;
+                            }
+                        }
+                    }
+                };
+                handle.set_origin(None);
+
+                match reply {
                     Some(Reply::Thread(_)) | Some(Reply::Ok) => {
                         "Conversation compacted.".to_owned()
+                    }
+                    Some(Reply::Error(report)) if report.kind == ErrorKind::Cancelled => {
+                        return Ok(StopReason::Cancelled);
                     }
                     Some(Reply::Error(report)) => return Err(ProtocolError::Gateway { report }),
                     _ => return Err(ProtocolError::GatewayUnavailable),

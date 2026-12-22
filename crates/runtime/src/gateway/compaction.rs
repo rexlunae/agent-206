@@ -468,6 +468,7 @@ impl Gateway {
     fn commit(&self, request: &Request<'_>, plan: &Plan, text: String, usage: Usage) -> Result<()> {
         let id = request.thread;
         let mut store = self.lock()?;
+        check(!request.cancel.is_cancelled(), CompactionError::Cancelled)?;
         let mut message = Message::new(Role::System, text, now(), CodingBackend::Native);
         message.compaction = Some(Compaction {
             trigger: request.trigger,
@@ -507,9 +508,12 @@ impl Gateway {
         store.persist(Some(EventKind::ThreadChanged { id }))?;
         Ok(())
     }
-    /// `CompactThread`: compact a native conversation between runs, keeping
-    /// its latest turn. Works whether or not its context limit is known.
-    pub(super) async fn compact_thread(&self, id: Id) -> Result<Reply> {
+    /// `CompactThread` / `CompactThreadAs`: compact a native conversation
+    /// between runs, keeping its latest turn. Works whether or not its context
+    /// limit is known. When `operation` is `Some`, registers that identity so
+    /// [`Command::CancelRunOf`] cancels this compaction alone and never a later
+    /// operation on the conversation.
+    pub(super) async fn compact_thread(&self, id: Id, operation: Option<Id>) -> Result<Reply> {
         let cancel = CancellationToken::new();
         let (config, info, root, prior, input_tokens) = {
             let mut store = self.lock()?;
@@ -542,13 +546,22 @@ impl Gateway {
             store.persist(Some(EventKind::ThreadChanged { id }))?;
             // Registered only once the Running state is saved, still under the
             // store lock, so a failed save leaves no run behind and
-            // `CancelRun` always finds the token.
+            // `CancelRun` / `CancelRunOf` always finds the token.
             self.running
                 .lock()
                 .map_err(poisoned("run"))?
                 .insert(id, cancel.clone());
-            // No message started this; `CancelRunOf` never stops it.
-            self.origins.lock().map_err(poisoned("run"))?.remove(&id);
+            {
+                let mut origins = self.origins.lock().map_err(poisoned("run"))?;
+                match operation {
+                    Some(op) => {
+                        origins.insert(id, op);
+                    }
+                    None => {
+                        origins.remove(&id);
+                    }
+                }
+            }
             (config, info, root, prior, input_tokens)
         };
         let result = self
@@ -563,8 +576,9 @@ impl Gateway {
                 input_tokens,
             })
             .await;
-        self.running.lock().map_err(poisoned("run"))?.remove(&id);
         let mut store = self.lock()?;
+        self.running.lock().map_err(poisoned("run"))?.remove(&id);
+        self.origins.lock().map_err(poisoned("run"))?.remove(&id);
         let thread = store.thread_mut(id)?;
         // Compaction is not a run: the previous run's outcome stays.
         thread.state = prior;

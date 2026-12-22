@@ -4110,63 +4110,56 @@ impl Gateway {
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
                 not_agent_only(mode)?;
-                let mut thread = Thread::new(title, mode);
                 let mut store = self.lock()?;
-                // Standalone conversations have no attached project, so grant
-                // only project-independent capabilities from the mode defaults.
-                thread.grant.capabilities = store
-                    .state
-                    .settings
-                    .default_capabilities_for(mode)
-                    .into_iter()
-                    .filter(|c| {
-                        matches!(
-                            c,
-                            Capability::ReadHarness | Capability::Network | Capability::Web
-                        )
-                    })
-                    .collect();
-                let budget = store.state.settings.default_tool_budget;
-                thread.tool_budget = if (1..=ToolBudget::MAX).contains(&budget.rounds)
-                    && (1..=ToolBudget::MAX).contains(&budget.tool_calls)
-                    && budget.tokens != Some(0)
-                {
-                    budget
-                } else {
-                    ToolBudget::default()
-                };
-                let preferred_model = store
-                    .state
-                    .settings
-                    .default_model
-                    .clone()
-                    .filter(|model| validate_model(&store.state, model).is_ok())
-                    .or_else(|| {
-                        let mut candidates: Vec<(u64, usize, &ModelKey)> = store
-                            .state
-                            .threads
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(idx, t)| {
-                                let model = t.model.as_ref()?;
-                                let recency = t.messages.last().map_or(0, |m| m.at);
-                                Some((recency, idx, model))
-                            })
-                            .collect();
-                        candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                        candidates.into_iter().find_map(|(_, _, model)| {
-                            validate_model(&store.state, model)
-                                .ok()
-                                .map(|()| model.clone())
-                        })
-                    });
-                if let Some(model) = preferred_model {
-                    thread.grant.models.insert(model.clone());
-                    thread.model = Some(model);
-                }
+                let thread = new_standalone_thread(&store.state, title, mode, None, None);
                 store.state.threads.push(thread.clone());
                 store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
                 Ok(Reply::Thread(Box::new(thread)))
+            }
+            Command::ForkThread {
+                source,
+                title,
+                mode,
+                cwd,
+            } => {
+                check(
+                    !title.trim().is_empty() && title.len() <= 512,
+                    GatewayError::Invalid("thread title must be 1–512 bytes"),
+                )?;
+                not_agent_only(mode)?;
+                let cwd = validate_acp_cwd(cwd)?;
+                let mut store = self.lock()?;
+                let source_thread = store.thread(source)?.clone();
+                let preferred = if source_thread.backend != CodingBackend::Acp {
+                    source_thread
+                        .model
+                        .as_ref()
+                        .filter(|model| validate_model(&store.state, model).is_ok())
+                        .cloned()
+                } else {
+                    None
+                };
+                let effort = preferred.as_ref().and_then(|model| {
+                    offered_effort(
+                        &store.state.catalogs,
+                        model,
+                        source_thread.effort.as_deref(),
+                    )
+                });
+                let mut thread =
+                    new_standalone_thread(&store.state, title, mode, preferred, effort);
+                thread.acp_cwd = cwd;
+                thread.messages = clone_forked_messages(&source_thread.messages);
+                store.state.threads.push(thread.clone());
+                store.persist(Some(EventKind::ThreadCreated { id: thread.id }))?;
+                Ok(Reply::Thread(Box::new(thread)))
+            }
+            Command::SetAcpCwd { thread: id, cwd } => {
+                let cwd = validate_acp_cwd(cwd)?;
+                let mut store = self.lock()?;
+                store.thread_mut(id)?.acp_cwd = cwd;
+                store.persist(Some(EventKind::ThreadChanged { id }))?;
+                Ok(Reply::Ok)
             }
             Command::SetSubagentModel { id, model, allowed } => {
                 let mut store = self.lock()?;
@@ -4310,7 +4303,10 @@ impl Gateway {
             Command::Activity { before, limit } => {
                 Ok(Reply::Activity(self.lock()?.activity(before, limit)?))
             }
-            Command::CompactThread { thread } => self.compact_thread(thread).await,
+            Command::CompactThread { thread } => self.compact_thread(thread, None).await,
+            Command::CompactThreadAs { thread, operation } => {
+                self.compact_thread(thread, Some(operation)).await
+            }
             Command::ListTools { thread } => self.list_tools(thread).await,
             Command::SetToolPermission {
                 thread,
@@ -5365,6 +5361,9 @@ fn validate_model(snapshot: &Snapshot, key: &ModelKey) -> Result<()> {
     )?;
     Ok(())
 }
+/// Maximum concurrent requests dispatched on one gateway byte-stream connection.
+pub const CONNECTION_CONCURRENCY: usize = 16;
+
 pub async fn serve_connection<R, W>(gateway: Gateway, mut input: R, mut output: W) -> Result<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -5382,7 +5381,7 @@ where
         }
         Ok::<(), transport::FrameError>(())
     });
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(CONNECTION_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
     let stop = gateway.stop_signal();
     loop {
@@ -5417,6 +5416,121 @@ where
     drop(sender);
     writer.await??;
     Ok(())
+}
+
+/// Build a standalone conversation (no attached project) with default
+/// project-independent capabilities, tool budget and preferred live model.
+fn new_standalone_thread(
+    state: &Snapshot,
+    title: String,
+    mode: Mode,
+    preferred_model: Option<ModelKey>,
+    effort: Option<String>,
+) -> Thread {
+    let mut thread = Thread::new(title, mode);
+    // Standalone conversations have no attached project, so grant
+    // only project-independent capabilities from the mode defaults.
+    thread.grant.capabilities = state
+        .settings
+        .default_capabilities_for(mode)
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c,
+                Capability::ReadHarness | Capability::Network | Capability::Web
+            )
+        })
+        .collect();
+    let budget = state.settings.default_tool_budget;
+    thread.tool_budget = if (1..=ToolBudget::MAX).contains(&budget.rounds)
+        && (1..=ToolBudget::MAX).contains(&budget.tool_calls)
+        && budget.tokens != Some(0)
+    {
+        budget
+    } else {
+        ToolBudget::default()
+    };
+    let chosen_model = preferred_model
+        .or_else(|| {
+            state
+                .settings
+                .default_model
+                .clone()
+                .filter(|model| validate_model(state, model).is_ok())
+        })
+        .or_else(|| {
+            let mut candidates: Vec<(u64, usize, &ModelKey)> = state
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, t)| {
+                    let model = t.model.as_ref()?;
+                    let recency = t.messages.last().map_or(0, |m| m.at);
+                    Some((recency, idx, model))
+                })
+                .collect();
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            candidates
+                .into_iter()
+                .find_map(|(_, _, model)| validate_model(state, model).ok().map(|()| model.clone()))
+        });
+    if let Some(model) = chosen_model {
+        thread.grant.models.insert(model.clone());
+        thread.model = Some(model);
+        thread.effort = effort;
+    }
+    thread
+}
+
+fn validate_acp_cwd(cwd: Option<String>) -> Result<Option<String>> {
+    let Some(cwd) = cwd else {
+        return Ok(None);
+    };
+    check(
+        !cwd.trim().is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control),
+        GatewayError::Invalid("working directory metadata must be 1–4096 printable bytes"),
+    )?;
+    Ok(Some(cwd))
+}
+
+fn settle_forked_tool_calls(calls: &mut [ToolCall]) {
+    for call in calls {
+        if matches!(
+            call.state,
+            ToolCallState::Requested | ToolCallState::AwaitingApproval | ToolCallState::Running
+        ) {
+            call.state = ToolCallState::Cancelled;
+        }
+        settle_forked_tool_calls(&mut call.steps);
+    }
+}
+
+/// Clone `source` messages for a forked conversation, assigning fresh message
+/// IDs, remapping compaction pointers and cancelling any unfinished tool calls.
+fn clone_forked_messages(source: &[Message]) -> Vec<Message> {
+    let mut id_map = std::collections::HashMap::with_capacity(source.len());
+    let mut cloned = Vec::with_capacity(source.len());
+    for message in source {
+        let new_id = Id::new_v4();
+        id_map.insert(message.id, new_id);
+        let mut copy = message.clone();
+        copy.id = new_id;
+        settle_forked_tool_calls(&mut copy.tool_calls);
+        if let Some(compaction) = copy.compaction.as_mut() {
+            if let Some(prev) = compaction.previous
+                && let Some(&mapped) = id_map.get(&prev)
+            {
+                compaction.previous = Some(mapped);
+            }
+            if let Some(req) = compaction.request
+                && let Some(&mapped) = id_map.get(&req)
+            {
+                compaction.request = Some(mapped);
+            }
+        }
+        cloned.push(copy);
+    }
+    cloned
 }
 
 /// `effort` when the listing of `model` in `catalogs` offers it, for a conversation that

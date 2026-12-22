@@ -2,9 +2,9 @@
 //! model resolution, multimodal bounds, transcript replay and elicitation
 //! schemas.
 use a206_core::{
-    ErrorKind, ErrorReport, ImageAttachment, ImageType, MAX_IMAGE_BYTES, MAX_IMAGES, Message, Mode,
-    ModelInfo, ModelKey, PromptAnswer, Role, RunState, Snapshot, TextAttachment, Thread,
-    ToolCallState, UserPrompt,
+    CodingBackend, ErrorKind, ErrorReport, ImageAttachment, ImageType, MAX_IMAGE_BYTES, MAX_IMAGES,
+    Message, Mode, ModelInfo, ModelKey, PromptAnswer, Role, RunState, Snapshot, TextAttachment,
+    Thread, ToolCallState, UserPrompt,
 };
 use agent_client_protocol::schema::v1::*;
 use agent_client_protocol::{JsonRpcMessage, JsonRpcRequest, JsonRpcResponse, UntypedMessage};
@@ -31,8 +31,8 @@ pub const MAX_LIST_LIMIT: usize = 200;
 pub const MAX_OUTPUT: usize = 64 * 1024;
 /// Longest attachment name accepted by the gateway.
 pub const MAX_NAME: usize = 255;
-/// Bound on frozen source history attached to a forked conversation's first prompt.
-pub const MAX_FORK_HISTORY_BYTES: usize = 128 * 1024;
+/// Maximum byte length of ACP working directory metadata.
+pub const MAX_CWD_BYTES: usize = 4096;
 
 /// Typed validation and protocol failures mapped to structured JSON-RPC errors.
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +49,12 @@ pub enum ProtocolError {
     ForkDisabledWhenPinned,
     #[error("session is closed; call session/load or session/resume to reattach")]
     SessionClosed,
+    #[error("working directory must be printable UTF-8 up to {MAX_CWD_BYTES} bytes")]
+    InvalidCwd,
+    #[error(
+        "too many concurrent prompts are running on this ACP connection (limit: {limit}); wait for a prompt to finish or cancel one"
+    )]
+    TooManyConcurrentPrompts { limit: usize },
     #[error("MCP server installation must be approved in the application")]
     McpServersDisallowed,
     #[error("invalid pagination cursor")]
@@ -69,6 +75,10 @@ pub enum ProtocolError {
     NoModelForEffort,
     #[error("reasoning effort is not advertised by the selected model API: {effort}")]
     UnsupportedEffort { effort: String },
+    #[error(
+        "this conversation runs on an external ACP agent that manages its own model and reasoning effort; switch its backend to Agent 206 first"
+    )]
+    ExternalBackendModelManaged,
     #[error("unknown session configuration option: {id}")]
     UnknownConfigOption { id: String },
     #[error("configuration option expects a string value: {id}")]
@@ -117,7 +127,8 @@ impl ProtocolError {
                     | Self::McpServersDisallowed
                     | Self::AgentOnlyMode { .. } => "denied",
                     Self::ModelCatalogExpired => "catalog_expired",
-                    Self::SessionClosed => "conflict",
+                    Self::SessionClosed | Self::ExternalBackendModelManaged => "conflict",
+                    Self::TooManyConcurrentPrompts { .. } => "busy",
                     _ => "invalid",
                 };
                 Error::invalid_params().data(serde_json::json!({
@@ -387,64 +398,69 @@ pub fn config_options(snapshot: &Snapshot, thread: &Thread, now: u64) -> Vec<Ses
             .category(SessionConfigOptionCategory::Mode),
     );
 
-    // 2. Live API-catalog model option (only advertised when live models exist).
-    let live_models = live_catalog_models(snapshot, now);
-    if !live_models.is_empty() {
-        let model_choices: Vec<SessionConfigSelectOption> = live_models
-            .iter()
-            .map(|info| {
-                let provider_label = snapshot
-                    .provider(info.key.provider)
-                    .map_or_else(|| info.key.provider.to_string(), |p| p.label.clone());
-                let value = canonical_model_id(&info.key);
-                let label = if info.name.is_empty() {
-                    info.key.model.clone()
-                } else {
-                    info.name.clone()
-                };
-                SessionConfigSelectOption::new(value, label)
-                    .description(format!("Provider: {provider_label}"))
-            })
-            .collect();
-        let current_model = thread
-            .model
-            .as_ref()
-            .map(canonical_model_id)
-            .unwrap_or_default();
-        options.push(
-            SessionConfigOption::select(CONFIG_MODEL, "Model", current_model, model_choices)
-                .description("Model selected from the gateway's live provider catalogs")
-                .category(SessionConfigOptionCategory::Model),
-        );
-    }
-
-    // 3. API-advertised reasoning effort option (never fabricated).
-    let efforts = advertised_efforts(snapshot, thread.model.as_ref(), now);
-    if !efforts.is_empty() {
-        let mut effort_choices = Vec::with_capacity(efforts.len() + 1);
-        effort_choices.push(
-            SessionConfigSelectOption::new(EFFORT_AUTO, "Auto")
-                .description("Use the provider's default reasoning effort"),
-        );
-        for level in efforts {
-            effort_choices.push(SessionConfigSelectOption::new(level.clone(), level.clone()));
+    // External ACP agents run under their own sign-in and manage their own
+    // model and reasoning effort; hide gateway catalog selectors until the
+    // conversation switches back to a gateway-managed backend.
+    if thread.backend != CodingBackend::Acp {
+        // 2. Live API-catalog model option (only advertised when live models exist).
+        let live_models = live_catalog_models(snapshot, now);
+        if !live_models.is_empty() {
+            let model_choices: Vec<SessionConfigSelectOption> = live_models
+                .iter()
+                .map(|info| {
+                    let provider_label = snapshot
+                        .provider(info.key.provider)
+                        .map_or_else(|| info.key.provider.to_string(), |p| p.label.clone());
+                    let value = canonical_model_id(&info.key);
+                    let label = if info.name.is_empty() {
+                        info.key.model.clone()
+                    } else {
+                        info.name.clone()
+                    };
+                    SessionConfigSelectOption::new(value, label)
+                        .description(format!("Provider: {provider_label}"))
+                })
+                .collect();
+            let current_model = thread
+                .model
+                .as_ref()
+                .map(canonical_model_id)
+                .unwrap_or_default();
+            options.push(
+                SessionConfigOption::select(CONFIG_MODEL, "Model", current_model, model_choices)
+                    .description("Model selected from the gateway's live provider catalogs")
+                    .category(SessionConfigOptionCategory::Model),
+            );
         }
-        let current_effort = thread
-            .effort
-            .as_deref()
-            .filter(|e| efforts.iter().any(|allowed| allowed == e))
-            .unwrap_or(EFFORT_AUTO)
-            .to_owned();
-        options.push(
-            SessionConfigOption::select(
-                CONFIG_THOUGHT_LEVEL,
-                "Reasoning effort",
-                current_effort,
-                effort_choices,
-            )
-            .description("Reasoning effort advertised by the selected model API")
-            .category(SessionConfigOptionCategory::ThoughtLevel),
-        );
+
+        // 3. API-advertised reasoning effort option (never fabricated).
+        let efforts = advertised_efforts(snapshot, thread.model.as_ref(), now);
+        if !efforts.is_empty() {
+            let mut effort_choices = Vec::with_capacity(efforts.len() + 1);
+            effort_choices.push(
+                SessionConfigSelectOption::new(EFFORT_AUTO, "Auto")
+                    .description("Use the provider's default reasoning effort"),
+            );
+            for level in efforts {
+                effort_choices.push(SessionConfigSelectOption::new(level.clone(), level.clone()));
+            }
+            let current_effort = thread
+                .effort
+                .as_deref()
+                .filter(|e| efforts.iter().any(|allowed| allowed == e))
+                .unwrap_or(EFFORT_AUTO)
+                .to_owned();
+            options.push(
+                SessionConfigOption::select(
+                    CONFIG_THOUGHT_LEVEL,
+                    "Reasoning effort",
+                    current_effort,
+                    effort_choices,
+                )
+                .description("Reasoning effort advertised by the selected model API")
+                .category(SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
     }
 
     options
@@ -461,8 +477,29 @@ pub fn format_timestamp(unix_seconds: u64) -> Option<String> {
         .map(|ts| ts.to_string())
 }
 
-/// Working directory (`cwd`) of `thread`: its attached project root, or `"/"`.
+/// Validate and normalize editor working directory metadata for ACP sessions.
+///
+/// This metadata is stored solely for `session/list` display and `cwd`
+/// filtering; it never confers workspace grants or attaches a project.
+pub fn parse_acp_cwd(path: &std::path::Path) -> Result<Option<String>, ProtocolError> {
+    let Some(raw) = path.to_str() else {
+        return Err(ProtocolError::InvalidCwd);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    if raw.trim().is_empty() || raw.len() > MAX_CWD_BYTES || raw.chars().any(char::is_control) {
+        return Err(ProtocolError::InvalidCwd);
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+/// Working directory (`cwd`) of `thread`: its recorded ACP session `cwd`, its
+/// attached project root, or `"/"`.
 pub fn thread_cwd(snapshot: &Snapshot, thread: &Thread) -> PathBuf {
+    if let Some(cwd) = thread.acp_cwd.as_deref().filter(|s| !s.is_empty()) {
+        return PathBuf::from(cwd);
+    }
     thread
         .project
         .and_then(|project_id| snapshot.projects.iter().find(|p| p.id == project_id))
@@ -505,11 +542,18 @@ pub fn session_info(snapshot: &Snapshot, thread: &Thread) -> SessionInfo {
             meta.insert("projectName".into(), serde_json::json!(project.name));
         }
     }
-    if let Some(model) = &thread.model {
-        meta.insert("model".into(), serde_json::json!(canonical_model_id(model)));
-    }
-    if let Some(effort) = &thread.effort {
-        meta.insert("effort".into(), serde_json::json!(effort));
+    if thread.backend == CodingBackend::Acp {
+        meta.insert("backend".into(), serde_json::json!("acp"));
+        if let Some(agent) = &thread.acp_agent {
+            meta.insert("acpAgent".into(), serde_json::json!(agent));
+        }
+    } else {
+        if let Some(model) = &thread.model {
+            meta.insert("model".into(), serde_json::json!(canonical_model_id(model)));
+        }
+        if let Some(effort) = &thread.effort {
+            meta.insert("effort".into(), serde_json::json!(effort));
+        }
     }
 
     SessionInfo::new(thread.id.to_string(), thread_cwd(snapshot, thread))
@@ -707,8 +751,14 @@ pub fn parse_slash_command(blocks: &[ContentBlock]) -> Result<Option<SlashAction
     Ok(Some(action))
 }
 
-/// Replay notifications for `messages` during `session/load`.
-pub fn replay_updates(messages: &[Message]) -> Vec<SessionUpdate> {
+/// Replay notifications for `messages` during `session/load`, including stored
+/// user text attachments and images (resolved via `Command::ReadImage`, with a
+/// `ResourceLink` reference fallback when image bytes cannot be read).
+pub async fn replay_updates<G: super::Gateway>(
+    gateway: &G,
+    messages: &[Message],
+) -> Vec<SessionUpdate> {
+    use base64::Engine as _;
     let mut updates = Vec::new();
     for message in messages {
         match message.role {
@@ -717,6 +767,55 @@ pub fn replay_updates(messages: &[Message]) -> Vec<SessionUpdate> {
                     updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
                         message.text.clone().into(),
                     )));
+                }
+                for attachment in &message.attachments {
+                    let uri = attachment
+                        .path
+                        .as_ref()
+                        .map(|attached| attached.path.clone())
+                        .unwrap_or_else(|| attachment.name.clone());
+                    let resource =
+                        EmbeddedResource::new(EmbeddedResourceResource::TextResourceContents(
+                            TextResourceContents::new(attachment.text.clone(), uri)
+                                .mime_type("text/plain"),
+                        ));
+                    updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
+                        ContentBlock::Resource(resource),
+                    )));
+                }
+                for image in &message.images {
+                    let block = match gateway
+                        .call(a206_core::Command::ReadImage {
+                            digest: image.digest.clone(),
+                        })
+                        .await
+                    {
+                        Some(a206_core::Reply::ImageData(bytes))
+                            if bytes.len() <= MAX_IMAGE_BYTES =>
+                        {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                            let mut content = ImageContent::new(encoded, image.media_type.mime());
+                            if !image.name.is_empty() {
+                                content = content.uri(image.name.clone());
+                            }
+                            ContentBlock::Image(content)
+                        }
+                        _ => {
+                            let label = if image.name.is_empty() {
+                                image.digest.clone()
+                            } else {
+                                image.name.clone()
+                            };
+                            let mut link =
+                                ResourceLink::new(label, format!("image://{}", image.digest))
+                                    .mime_type(image.media_type.mime());
+                            if let Ok(size) = i64::try_from(image.size) {
+                                link = link.size(size);
+                            }
+                            ContentBlock::ResourceLink(link)
+                        }
+                    };
+                    updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(block)));
                 }
             }
             Role::Assistant => {
@@ -751,30 +850,6 @@ pub fn replay_updates(messages: &[Message]) -> Vec<SessionUpdate> {
         }
     }
     updates
-}
-
-/// Format a frozen source conversation transcript into a bounded Markdown
-/// attachment for the first turn of a forked session.
-pub fn render_fork_history(source_id: a206_core::Id, messages: &[Message]) -> String {
-    let mut rendered = format!(
-        "# Forked conversation history\n\nBranched from session `{source_id}` (append-only snapshot of {} message(s)):\n\n",
-        messages.len()
-    );
-    for message in messages {
-        let heading = match message.role {
-            Role::User => "User",
-            Role::Assistant => "Assistant",
-            Role::System => "System",
-            Role::Tool => "Tool",
-        };
-        let entry = format!("## {heading}\n{}\n\n", message.text);
-        if rendered.len().saturating_add(entry.len()) > MAX_FORK_HISTORY_BYTES {
-            rendered.push_str("\n[earlier fork history truncated to size limit]\n");
-            break;
-        }
-        rendered.push_str(&entry);
-    }
-    rendered
 }
 
 /// Build an ACP v1 form-mode elicitation request for an `ask_user` [`UserPrompt`].

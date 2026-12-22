@@ -6,15 +6,16 @@ use super::protocol::{
     CONFIG_MODE, CONFIG_MODEL, CONFIG_THOUGHT_LEVEL, EFFORT_AUTO, MAX_NAME, ProtocolError,
     SetSessionModelRequest, canonical_model_id, name, names, prepare_message,
 };
-use super::session::{POLL, appended};
+use super::session::{MAX_CONCURRENT_PROMPTS, POLL, appended};
 use super::*;
 use a206_core::{
     ApprovalDecision, ApprovalRequest, Capability, Catalog, CodingBackend, ErrorKind, ErrorReport,
-    Event, EventKind, ImageAttachment, Message, Mode, ModelInfo, ModelKey, Project, PromptAnswer,
-    ProviderApi, ProviderConfig, Role, RunState, Settings, Snapshot, Thread, UserPrompt,
+    Event, EventKind, Ignore, ImageAttachment, Message, Mode, ModelInfo, ModelKey, Project,
+    PromptAnswer, ProviderApi, ProviderConfig, Role, RunState, Settings, Snapshot, TextAttachment,
+    Thread, ToolPermission, UserPrompt,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +101,7 @@ struct MockState {
     origin: Option<Id>,
     decisions: Vec<(Id, String, ApprovalDecision)>,
     answers: Vec<(Id, PromptAnswer)>,
+    images: HashMap<String, Vec<u8>>,
     commands: Vec<Command>,
 }
 
@@ -129,6 +131,7 @@ impl MockGateway {
                 origin: None,
                 decisions: Vec::new(),
                 answers: Vec::new(),
+                images: HashMap::new(),
                 commands: Vec::new(),
             })),
             decided: Arc::default(),
@@ -463,6 +466,54 @@ impl Gateway for MockGateway {
                 state.threads.push(thread.clone());
                 Some(Reply::Thread(Box::new(thread)))
             }
+            Command::ForkThread {
+                source,
+                title,
+                mode,
+                cwd,
+            } => {
+                if mode.agent_only() {
+                    return Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::InvalidRequest,
+                        "agent-only mode",
+                    )));
+                }
+                let mut state = self.inner.lock().unwrap();
+                let Some(src) = state.threads.iter().find(|t| t.id == source).cloned() else {
+                    return Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::NotFound,
+                        "thread not found",
+                    )));
+                };
+                let mut thread = Thread::new(title, mode);
+                thread.acp_cwd = cwd;
+                thread.messages = src.messages;
+                if src.backend != CodingBackend::Acp {
+                    let now = crate::provider::now();
+                    if let Some(model) = src.model
+                        && state
+                            .catalogs
+                            .iter()
+                            .any(|c| !c.stale(now) && c.models.iter().any(|m| m.key == model))
+                    {
+                        thread.model = Some(model);
+                        thread.effort = src.effort;
+                    }
+                }
+                state.threads.push(thread.clone());
+                Some(Reply::Thread(Box::new(thread)))
+            }
+            Command::SetAcpCwd { thread: id, cwd } => {
+                let mut state = self.inner.lock().unwrap();
+                let Some(thread) = state.threads.iter_mut().find(|t| t.id == id) else {
+                    return Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::NotFound,
+                        "thread not found",
+                    )));
+                };
+                thread.acp_cwd = cwd;
+                Some(Reply::Ok)
+            }
             Command::RenameThread { id, title } => {
                 let mut state = self.inner.lock().unwrap();
                 let Some(thread) = state.threads.iter_mut().find(|t| t.id == id) else {
@@ -525,7 +576,7 @@ impl Gateway for MockGateway {
                 thread.effort = effort;
                 Some(Reply::Ok)
             }
-            Command::CompactThread { thread: id } => {
+            Command::CompactThread { thread: id } | Command::CompactThreadAs { thread: id, .. } => {
                 let state = self.inner.lock().unwrap();
                 let Some(thread) = state.threads.iter().find(|t| t.id == id) else {
                     return Some(Reply::Error(ErrorReport::new(
@@ -545,12 +596,25 @@ impl Gateway for MockGateway {
                 let media_type = a206_core::ImageType::sniff(&data)?;
                 let mut state = self.inner.lock().unwrap();
                 state.staged += 1;
+                let digest = runtime_id("img");
+                let size = data.len() as u64;
+                state.images.insert(digest.clone(), data);
                 Some(Reply::Image(ImageAttachment {
                     name,
                     media_type,
-                    digest: runtime_id("img"),
-                    size: data.len() as u64,
+                    digest,
+                    size,
                 }))
+            }
+            Command::ReadImage { digest } => {
+                let state = self.inner.lock().unwrap();
+                match state.images.get(&digest) {
+                    Some(bytes) => Some(Reply::ImageData(bytes.clone())),
+                    None => Some(Reply::Error(ErrorReport::new(
+                        ErrorKind::NotFound,
+                        "image not found",
+                    ))),
+                }
             }
             Command::ResolveApproval {
                 approval,
@@ -1172,7 +1236,7 @@ async fn int018_load_resume_fork_and_close_lifecycle() {
                 );
             }
 
-            // 4. session/fork creates a branched thread preserving append-only source history
+            // 4. session/fork creates a branched thread preserving append-only source history on the gateway
             let forked = connection
                 .send_request(ForkSessionRequest::new(existing_id.to_string(), "/"))
                 .block_task()
@@ -1184,7 +1248,7 @@ async fn int018_load_resume_fork_and_close_lifecycle() {
             );
             assert_eq!(forked.meta.as_ref().unwrap()["preservedMessages"], json!(2));
 
-            // First prompt on forked session attaches frozen source history via Command::Send
+            // First prompt on forked session does NOT consume user attachment slots
             let stop = connection
                 .send_request(PromptRequest::new(
                     forked.session_id.clone(),
@@ -1194,7 +1258,7 @@ async fn int018_load_resume_fork_and_close_lifecycle() {
                 .await?;
             assert_eq!(stop.stop_reason, StopReason::EndTurn);
 
-            // Second prompt on forked session does NOT re-attach the frozen history
+            // Second prompt on forked session continues cleanly
             let stop2 = connection
                 .send_request(PromptRequest::new(
                     forked.session_id.clone(),
@@ -1220,6 +1284,23 @@ async fn int018_load_resume_fork_and_close_lifecycle() {
     );
 
     let state = gateway.inner.lock().unwrap();
+    let forked_thread = state
+        .threads
+        .iter()
+        .find(|t| t.id != existing_id && t.title.ends_with("(fork)"))
+        .expect("forked thread persisted on gateway");
+    assert!(
+        forked_thread
+            .messages
+            .iter()
+            .any(|m| m.text == "Earlier question")
+    );
+    assert!(
+        forked_thread
+            .messages
+            .iter()
+            .any(|m| m.text == "Earlier answer")
+    );
     let sends: Vec<_> = state
         .commands
         .iter()
@@ -1231,10 +1312,7 @@ async fn int018_load_resume_fork_and_close_lifecycle() {
         })
         .collect();
     assert_eq!(sends.len(), 2);
-    assert_eq!(sends[0].1.len(), 1);
-    assert_eq!(sends[0].1[0].name, "forked-history.md");
-    assert!(sends[0].1[0].text.contains("Earlier question"));
-    assert!(sends[0].1[0].text.contains("Earlier answer"));
+    assert!(sends[0].1.is_empty());
     assert!(sends[1].1.is_empty());
 }
 
@@ -1534,7 +1612,7 @@ async fn int018_slash_commands_advertised_and_executed_through_gateway() {
         state
             .commands
             .iter()
-            .any(|c| matches!(c, Command::CompactThread { .. }))
+            .any(|c| matches!(c, Command::CompactThreadAs { .. }))
     );
     // Only the escaped `//compact` was sent as a regular message, with a single leading `/`.
     let sends: Vec<_> = state
@@ -1900,4 +1978,1265 @@ fn rewritten_text_is_left_as_shown() {
     );
     assert_eq!(appended(&mut sent, "Goodbye"), None);
     assert_eq!(sent, "Hello there");
+}
+
+// ── Real gateway + real `serve_connection` transport regression harness ──────
+
+/// A `Gateway` client speaking real MessagePack frames over `tokio::io::duplex`
+/// to `crate::gateway::serve_connection` (exercising its `CONNECTION_CONCURRENCY`
+/// semaphore and real gateway persistence).
+#[derive(Clone)]
+struct DuplexGateway {
+    sender: tokio::sync::mpsc::Sender<(
+        a206_protocol::Request<Command>,
+        tokio::sync::oneshot::Sender<Option<Reply>>,
+    )>,
+}
+
+impl DuplexGateway {
+    fn connect(gateway: crate::gateway::Gateway) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        // Detached: lives for the duration of the test's duplex connection.
+        tokio::spawn(async move {
+            (crate::gateway::serve_connection(gateway, server_read, server_write).await).ignore();
+        });
+
+        let (mut client_read, mut client_write) = tokio::io::split(client_io);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<(
+            a206_protocol::Request<Command>,
+            tokio::sync::oneshot::Sender<Option<Reply>>,
+        )>(64);
+        let pending: Arc<
+            tokio::sync::Mutex<HashMap<uuid::Uuid, tokio::sync::oneshot::Sender<Option<Reply>>>>,
+        > = Arc::default();
+        let reads = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Ok(Some(response)) =
+                crate::transport::read_frame::<a206_protocol::Response<Reply>>(&mut client_read)
+                    .await
+            {
+                if let Some(waiter) = reads.lock().await.remove(&response.id) {
+                    (waiter.send(Some(response.body))).ignore();
+                }
+            }
+            for (_, waiter) in reads.lock().await.drain() {
+                (waiter.send(None)).ignore();
+            }
+        });
+        tokio::spawn(async move {
+            while let Some((req, waiter)) = rx.recv().await {
+                pending.lock().await.insert(req.id, waiter);
+                if crate::transport::write_frame(&mut client_write, &req)
+                    .await
+                    .is_err()
+                {
+                    if let Some(waiter) = pending.lock().await.remove(&req.id) {
+                        (waiter.send(None)).ignore();
+                    }
+                    break;
+                }
+            }
+        });
+        Self { sender: tx }
+    }
+}
+
+impl Gateway for DuplexGateway {
+    async fn call(&self, body: Command) -> Option<Reply> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let req = a206_protocol::Request {
+            id: uuid::Uuid::new_v4(),
+            body,
+        };
+        self.sender.send((req, tx)).await.ok()?;
+        rx.await.ok().flatten()
+    }
+}
+
+struct OpenedProviderRequest {
+    body: serde_json::Value,
+    feed: tokio::sync::mpsc::Sender<Vec<u8>>,
+}
+
+impl OpenedProviderRequest {
+    async fn respond_text(self, text: &str) {
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {"content": text}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        );
+        (self.feed.send(sse.into_bytes()).await).ignore();
+    }
+
+    async fn respond_ask_user(self, call_id: &str, question: &str) {
+        let args = json!({
+            "question": question,
+            "choices": ["yes", "no"],
+            "allow_other": false,
+        })
+        .to_string();
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"index": 0, "delta": {"role": "assistant"}}]}),
+            json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": call_id, "type": "function", "function": {"name": "ask_user", "arguments": args}}]}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        );
+        (self.feed.send(sse.into_bytes()).await).ignore();
+    }
+}
+
+/// Start a local loopback OpenAI-compatible mock server, register its provider
+/// and live catalog in `gateway`, and return `(model_key, incoming_requests)`.
+async fn start_mock_provider(
+    gateway: &crate::gateway::Gateway,
+) -> (ModelKey, tokio::sync::mpsc::Receiver<OpenedProviderRequest>) {
+    use axum::response::IntoResponse;
+
+    #[derive(Clone)]
+    struct MockApi {
+        opened: tokio::sync::mpsc::Sender<OpenedProviderRequest>,
+        catalog: serde_json::Value,
+    }
+
+    async fn handle(
+        axum::extract::State(api): axum::extract::State<MockApi>,
+        method: axum::http::Method,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        if method == axum::http::Method::GET {
+            return axum::Json(api.catalog).into_response();
+        }
+        let (feed, pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (api.opened
+            .send(OpenedProviderRequest { body: parsed, feed })
+            .await)
+            .ignore();
+        let stream = futures_util::stream::unfold(pieces, |mut pieces| async move {
+            let piece = pieces.recv().await?;
+            Some((Ok::<Vec<u8>, std::io::Error>(piece), pieces))
+        });
+        (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response()
+    }
+
+    let model_name = runtime_id("model");
+    let catalog = json!({
+        "data": [{ "id": model_name, "context_length": 64_000 }]
+    });
+    let (opened_tx, opened_rx) = tokio::sync::mpsc::channel(32);
+    let router = axum::Router::new().fallback(handle).with_state(MockApi {
+        opened: opened_tx,
+        catalog,
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        (axum::serve(listener, router).await).ignore();
+    });
+
+    let provider_id = Id::new_v4();
+    let mut settings = gateway.snapshot().unwrap().settings;
+    settings.providers.push(ProviderConfig {
+        id: provider_id,
+        label: runtime_id("mock-provider"),
+        base_url: format!("http://{addr}/v1"),
+        credential: None,
+        api: ProviderApi::OpenAi,
+        shared: false,
+    });
+    let req = |body: Command| a206_protocol::Request {
+        id: uuid::Uuid::new_v4(),
+        body,
+    };
+    let saved = gateway
+        .request(req(Command::SaveSettings(Box::new(settings))))
+        .await;
+    assert!(matches!(saved.body, Reply::Ok), "{saved:?}");
+    let refreshed = gateway
+        .request(req(Command::RefreshCatalog {
+            provider: provider_id,
+        }))
+        .await;
+    assert!(matches!(refreshed.body, Reply::Catalog(_)), "{refreshed:?}");
+
+    (
+        ModelKey {
+            provider: provider_id,
+            model: model_name,
+        },
+        opened_rx,
+    )
+}
+
+#[tokio::test]
+async fn finding1_fork_history_survives_close_and_acp_restart_before_first_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let (model, mut provider_rx) = start_mock_provider(&real_gw).await;
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    // Create a source conversation and record one real user + assistant turn.
+    let Reply::Thread(source) = duplex
+        .call(Command::CreateThread {
+            title: "Deployment".into(),
+            mode: Mode::Chat,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Thread");
+    };
+    let source_id = source.id;
+    let Reply::Thread(_) = duplex
+        .call(Command::ConfigureThread {
+            id: source_id,
+            mode: Mode::Chat,
+            model: Some(model),
+            subagent_models: BTreeSet::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected configured Thread");
+    };
+    let send_task = {
+        let gw = duplex.clone();
+        tokio::spawn(async move {
+            gw.call(Command::Send {
+                thread: source_id,
+                text: "Deploy cluster blue-green".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            })
+            .await
+        })
+    };
+    let req = provider_rx.recv().await.unwrap();
+    req.respond_text("Blue-green checklist ready.").await;
+    assert!(matches!(send_task.await.unwrap(), Some(Reply::Thread(_))));
+
+    // Connection 1: fork the source session, then immediately close it BEFORE any prompt.
+    let (server_1, client_1) = agent_client_protocol::Channel::duplex();
+    let gw_1 = duplex.clone();
+    let srv_1 = tokio::spawn(async move { serve_on(gw_1, None, server_1).await });
+    let forked_session_id: SessionId = agent_client_protocol::Client
+        .builder()
+        .connect_with(client_1, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let forked = connection
+                .send_request(ForkSessionRequest::new(source_id.to_string(), "/deploy"))
+                .block_task()
+                .await?;
+            assert_eq!(forked.meta.as_ref().unwrap()["preservedMessages"], json!(2));
+            connection
+                .send_request(CloseSessionRequest::new(forked.session_id.clone()))
+                .block_task()
+                .await?;
+            Ok(forked.session_id)
+        })
+        .await
+        .unwrap();
+    srv_1.await.unwrap().unwrap();
+
+    // Connection 2 (fresh ServerState simulating ACP process restart):
+    // load the closed fork and verify its full inherited history is replayed!
+    let replayed: Arc<Mutex<Vec<SessionUpdate>>> = Arc::default();
+    let replayed_ref = Arc::clone(&replayed);
+    let (server_2, client_2) = agent_client_protocol::Channel::duplex();
+    let gw_2 = duplex.clone();
+    let srv_2 = tokio::spawn(async move { serve_on(gw_2, None, server_2).await });
+    let sid_for_load = forked_session_id.clone();
+    agent_client_protocol::Client
+        .builder()
+        .on_receive_notification(
+            async move |note: SessionNotification, _cx| {
+                replayed_ref.lock().unwrap().push(note.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client_2, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            connection
+                .send_request(LoadSessionRequest::new(sid_for_load.clone(), "/deploy"))
+                .block_task()
+                .await?;
+            // Also verify closing and resuming still retains gateway-stored history.
+            connection
+                .send_request(CloseSessionRequest::new(sid_for_load.clone()))
+                .block_task()
+                .await?;
+            connection
+                .send_request(ResumeSessionRequest::new(sid_for_load, "/deploy"))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    srv_2.await.unwrap().unwrap();
+
+    let seen = replayed.lock().unwrap();
+    let user_replayed: Vec<String> = seen
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+                ContentBlock::Text(t) => Some(t.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let agent_replayed = text_updates(&seen, false);
+    assert_eq!(user_replayed, vec!["Deploy cluster blue-green"]);
+    assert_eq!(agent_replayed, "Blue-green checklist ready.");
+
+    // Source thread stayed untouched and fork has its own persisted messages.
+    let snap = real_gw.snapshot().unwrap();
+    let fork_id = Id::parse_str(forked_session_id.0.as_ref()).unwrap();
+    assert_eq!(snap.thread(source_id).unwrap().messages.len(), 2);
+    assert_eq!(snap.thread(fork_id).unwrap().messages.len(), 2);
+    assert_ne!(
+        snap.thread(source_id).unwrap().messages[0].id,
+        snap.thread(fork_id).unwrap().messages[0].id
+    );
+}
+
+#[tokio::test]
+async fn finding2_fork_first_prompt_keeps_history_across_rejection_cancel_and_eight_attachments() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let (model, mut provider_rx) = start_mock_provider(&real_gw).await;
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    let Reply::Thread(source) = duplex
+        .call(Command::CreateThread {
+            title: "Original".into(),
+            mode: Mode::Chat,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Thread");
+    };
+    let source_id = source.id;
+    duplex
+        .call(Command::ConfigureThread {
+            id: source_id,
+            mode: Mode::Chat,
+            model: Some(model),
+            subagent_models: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+    let seed_task = {
+        let gw = duplex.clone();
+        tokio::spawn(async move {
+            gw.call(Command::Send {
+                thread: source_id,
+                text: "Inherited deployment context token alpha-99".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            })
+            .await
+        })
+    };
+    provider_rx
+        .recv()
+        .await
+        .unwrap()
+        .respond_text("Noted alpha-99.")
+        .await;
+    assert!(matches!(seed_task.await.unwrap(), Some(Reply::Thread(_))));
+
+    // Responder for the single accepted prompt (after rejected 9-attachment attempt).
+    let captured_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::default();
+    let captured_ref = Arc::clone(&captured_body);
+    let provider_task = tokio::spawn(async move {
+        let req = provider_rx.recv().await.unwrap();
+        *captured_ref.lock().unwrap() = Some(req.body.clone());
+        req.respond_text("Fork accepted all eight documents.").await;
+    });
+
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    agent_client_protocol::Client
+        .builder()
+        .connect_with(client, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let forked = connection
+                .send_request(ForkSessionRequest::new(source_id.to_string(), "/"))
+                .block_task()
+                .await?;
+
+            let make_docs = |count: usize| -> Vec<ContentBlock> {
+                let mut blocks = vec![ContentBlock::from("Review these files")];
+                for i in 0..count {
+                    blocks.push(ContentBlock::Resource(EmbeddedResource::new(
+                        EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+                            format!("doc body {i}"),
+                            format!("file:///repo/doc-{i}.txt"),
+                        )),
+                    )));
+                }
+                blocks
+            };
+
+            // 1. Sending 9 user attachments is rejected by the gateway's 8-attachment limit.
+            let rejected = connection
+                .send_request(PromptRequest::new(forked.session_id.clone(), make_docs(9)))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.code, ErrorCode::InvalidParams);
+
+            // 2. Retrying with 8 user attachments (full gateway limit) succeeds AND keeps fork history!
+            let accepted = connection
+                .send_request(PromptRequest::new(forked.session_id.clone(), make_docs(8)))
+                .block_task()
+                .await?;
+            assert_eq!(accepted.stop_reason, StopReason::EndTurn);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    provider_task.await.unwrap();
+    let body = captured_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("provider received retried prompt");
+    let serialized = body.to_string();
+    assert!(
+        serialized.contains("Inherited deployment context token alpha-99"),
+        "inherited fork history must reach model after rejected first attempt: {serialized}"
+    );
+    assert!(serialized.contains("Noted alpha-99."));
+    for i in 0..8 {
+        assert!(
+            serialized.contains(&format!("doc body {i}")),
+            "missing user attachment {i} in model request"
+        );
+    }
+}
+
+#[tokio::test]
+async fn finding3_concurrent_prompts_do_not_deadlock_answers_or_cancel_over_real_transport() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let (model, mut provider_rx) = start_mock_provider(&real_gw).await;
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    // Create MAX_CONCURRENT_PROMPTS + 1 conversations with `ask_user` allowed.
+    let mut thread_ids = Vec::new();
+    for i in 0..=MAX_CONCURRENT_PROMPTS {
+        let Reply::Thread(thread) = duplex
+            .call(Command::CreateThread {
+                title: format!("Concurrent {i}"),
+                mode: Mode::Chat,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Thread");
+        };
+        duplex
+            .call(Command::ConfigureThread {
+                id: thread.id,
+                mode: Mode::Chat,
+                model: Some(model.clone()),
+                subagent_models: BTreeSet::new(),
+            })
+            .await
+            .unwrap();
+        duplex
+            .call(Command::SetToolPermission {
+                thread: thread.id,
+                tool: "ask_user".into(),
+                permission: Some(ToolPermission::Allow),
+            })
+            .await
+            .unwrap();
+        thread_ids.push(thread.id);
+    }
+
+    // Provider responds to each first turn with an `ask_user` tool call and to
+    // any follow-up turn (after answer) with a plain text completion.
+    let provider_task = tokio::spawn(async move {
+        let mut idx = 0usize;
+        while let Some(req) = provider_rx.recv().await {
+            let has_tool_result = req.body["messages"]
+                .as_array()
+                .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+            if has_tool_result {
+                req.respond_text("Answered cleanly.").await;
+            } else {
+                idx += 1;
+                req.respond_ask_user(&format!("ask-{idx}"), &format!("Confirm batch {idx}?"))
+                    .await;
+            }
+        }
+    });
+
+    // Gate elicitation answers so ALL MAX_CONCURRENT_PROMPTS prompts stay
+    // blocked inside `serve_connection` at the same time before we test the
+    // overflow rejection, cancellations, and answers!
+    let arrived_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let all_arrived = Arc::new(tokio::sync::Notify::new());
+    let release_answers = Arc::new(tokio::sync::Semaphore::new(0));
+
+    let arrived_ref = Arc::clone(&arrived_count);
+    let all_arrived_ref = Arc::clone(&all_arrived);
+    let release_ref = Arc::clone(&release_answers);
+
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    let tids = thread_ids.clone();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        agent_client_protocol::Client
+            .builder()
+            .on_receive_request(
+                async move |_req: CreateElicitationRequest, responder, connection| {
+                    let count = arrived_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if count == MAX_CONCURRENT_PROMPTS {
+                        all_arrived_ref.notify_one();
+                    }
+                    let gate = Arc::clone(&release_ref);
+                    connection.spawn(async move {
+                        gate.acquire().await.expect("semaphore open").forget();
+                        let mut content = BTreeMap::new();
+                        content.insert(
+                            "choice".to_owned(),
+                            ElicitationContentValue::String("0".into()),
+                        );
+                        responder.respond(CreateElicitationResponse::new(
+                            ElicitationAction::Accept(
+                                ElicitationAcceptAction::new().content(content),
+                            ),
+                        ))
+                    })
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_with(client, async move |connection| {
+                let caps = ClientCapabilities::new().elicitation(
+                    ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
+                );
+                connection
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(caps),
+                    )
+                    .block_task()
+                    .await?;
+
+                // Attach all sessions.
+                let mut sessions = Vec::new();
+                for id in &tids {
+                    let sid = SessionId::new(id.to_string());
+                    connection
+                        .send_request(ResumeSessionRequest::new(sid.clone(), "/"))
+                        .block_task()
+                        .await?;
+                    sessions.push(sid);
+                }
+
+                // Start MAX_CONCURRENT_PROMPTS concurrent prompts (filling all ACP run permits).
+                let mut handles = Vec::new();
+                for sid in sessions.iter().take(MAX_CONCURRENT_PROMPTS) {
+                    let conn = connection.clone();
+                    let sid = sid.clone();
+                    handles.push(tokio::spawn(async move {
+                        conn.send_request(PromptRequest::new(
+                            sid,
+                            vec![ContentBlock::from("Ask me a question")],
+                        ))
+                        .block_task()
+                        .await
+                    }));
+                }
+
+                // Wait until all MAX_CONCURRENT_PROMPTS runs are waiting on `ask_user`.
+                while arrived_count.load(std::sync::atomic::Ordering::SeqCst)
+                    < MAX_CONCURRENT_PROMPTS
+                {
+                    all_arrived.notified().await;
+                }
+
+                // 1. An extra prompt above MAX_CONCURRENT_PROMPTS is refused immediately with "busy".
+                let overflow = connection
+                    .send_request(PromptRequest::new(
+                        sessions[MAX_CONCURRENT_PROMPTS].clone(),
+                        vec![ContentBlock::from("Should be rejected cleanly")],
+                    ))
+                    .block_task()
+                    .await
+                    .unwrap_err();
+                assert_eq!(overflow.code, ErrorCode::InvalidParams);
+                assert_eq!(overflow.data.as_ref().unwrap()["kind"], json!("busy"));
+
+                // 2. Cancel the first 2 waiting prompts — cancellation MUST NOT deadlock!
+                for sid in sessions.iter().take(2) {
+                    connection.send_notification(CancelNotification::new(sid.clone()))?;
+                }
+                for handle in handles.drain(..2) {
+                    let stop = handle.await.unwrap()?;
+                    assert_eq!(stop.stop_reason, StopReason::Cancelled);
+                }
+
+                // 3. Release answers for the remaining waiting prompts — AnswerPrompt MUST NOT deadlock!
+                release_answers.add_permits(MAX_CONCURRENT_PROMPTS);
+                for handle in handles {
+                    let stop = handle.await.unwrap()?;
+                    assert_eq!(stop.stop_reason, StopReason::EndTurn);
+                }
+
+                Ok(())
+            }),
+    )
+    .await
+    .expect("concurrent prompts must not deadlock answers or cancellation")
+    .unwrap();
+
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn finding4_new_and_forked_sessions_persist_acp_cwd_without_workspace_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    let (alpha_id, beta_id, forked_alpha_id) = agent_client_protocol::Client
+        .builder()
+        .connect_with(client, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+
+            // Create two sessions in distinct non-root workspaces.
+            let alpha = connection
+                .send_request(NewSessionRequest::new("/workspace/repo-alpha"))
+                .block_task()
+                .await?
+                .session_id;
+            let beta = connection
+                .send_request(NewSessionRequest::new("/workspace/repo-beta"))
+                .block_task()
+                .await?
+                .session_id;
+
+            // Fork alpha into the same workspace.
+            let forked_alpha = connection
+                .send_request(ForkSessionRequest::new(
+                    alpha.clone(),
+                    "/workspace/repo-alpha",
+                ))
+                .block_task()
+                .await?
+                .session_id;
+
+            // Control chars in cwd are refused.
+            let bad = connection
+                .send_request(NewSessionRequest::new("/workspace/\nbad"))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(bad.code, ErrorCode::InvalidParams);
+
+            // Listing /workspace/repo-alpha finds both the new and forked sessions with exact cwd.
+            let listed_alpha = connection
+                .send_request(
+                    ListSessionsRequest::new().cwd(PathBuf::from("/workspace/repo-alpha")),
+                )
+                .block_task()
+                .await?;
+            let alpha_ids: Vec<&str> = listed_alpha
+                .sessions
+                .iter()
+                .map(|s| s.session_id.0.as_ref())
+                .collect();
+            assert_eq!(alpha_ids.len(), 2);
+            assert!(alpha_ids.contains(&alpha.0.as_ref()));
+            assert!(alpha_ids.contains(&forked_alpha.0.as_ref()));
+            assert!(!alpha_ids.contains(&beta.0.as_ref()));
+            for info in &listed_alpha.sessions {
+                assert_eq!(info.cwd, PathBuf::from("/workspace/repo-alpha"));
+            }
+
+            // Listing "/" does NOT include the non-root workspace sessions.
+            let listed_root = connection
+                .send_request(ListSessionsRequest::new().cwd(PathBuf::from("/")))
+                .block_task()
+                .await?;
+            assert!(listed_root.sessions.is_empty());
+
+            Ok((alpha, beta, forked_alpha))
+        })
+        .await
+        .unwrap();
+
+    // Verify metadata is persisted on gateway threads AND confers zero project/workspace grants!
+    let snap = real_gw.snapshot().unwrap();
+    for (sid, expected_cwd) in [
+        (&alpha_id, "/workspace/repo-alpha"),
+        (&beta_id, "/workspace/repo-beta"),
+        (&forked_alpha_id, "/workspace/repo-alpha"),
+    ] {
+        let id = Id::parse_str(sid.0.as_ref()).unwrap();
+        let thread = snap.thread(id).unwrap();
+        assert_eq!(thread.acp_cwd.as_deref(), Some(expected_cwd));
+        assert!(thread.project.is_none());
+        assert!(
+            !thread
+                .grant
+                .capabilities
+                .contains(&Capability::ReadWorkspace)
+        );
+        assert!(
+            !thread
+                .grant
+                .capabilities
+                .contains(&Capability::WriteWorkspace)
+        );
+        assert!(!thread.grant.capabilities.contains(&Capability::Execute));
+    }
+}
+
+#[tokio::test]
+async fn finding5_load_session_replays_attachment_only_and_image_only_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let (model, mut provider_rx) = start_mock_provider(&real_gw).await;
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    let Reply::Thread(thread) = duplex
+        .call(Command::CreateThread {
+            title: "Attachments".into(),
+            mode: Mode::Chat,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Thread");
+    };
+    let thread_id = thread.id;
+    duplex
+        .call(Command::ConfigureThread {
+            id: thread_id,
+            mode: Mode::Chat,
+            model: Some(model),
+            subagent_models: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+
+    // Answer two real attachment-only / image-only prompts.
+    let provider_task = tokio::spawn(async move {
+        provider_rx
+            .recv()
+            .await
+            .unwrap()
+            .respond_text("Read your attached file.")
+            .await;
+        provider_rx
+            .recv()
+            .await
+            .unwrap()
+            .respond_text("Saw your screenshot.")
+            .await;
+    });
+
+    let updates: Arc<Mutex<Vec<SessionUpdate>>> = Arc::default();
+    let updates_ref = Arc::clone(&updates);
+    let updates_in = Arc::clone(&updates);
+
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    let png_encoded = png_b64();
+    let png_expected = png_encoded.clone();
+    agent_client_protocol::Client
+        .builder()
+        .on_receive_notification(
+            async move |note: SessionNotification, _cx| {
+                updates_ref.lock().unwrap().push(note.update);
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(client, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let sid = SessionId::new(thread_id.to_string());
+            connection
+                .send_request(ResumeSessionRequest::new(sid.clone(), "/"))
+                .block_task()
+                .await?;
+
+            // Turn 1: text-attachment-only (no caption text).
+            let r1 = connection
+                .send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Resource(EmbeddedResource::new(
+                        EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
+                            "fn main() {}",
+                            "file:///repo/main.rs",
+                        )),
+                    ))],
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(r1.stop_reason, StopReason::EndTurn);
+
+            // Turn 2: image-only (no caption text).
+            let r2 = connection
+                .send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::Image(
+                        ImageContent::new(png_encoded, "image/png").uri("file:///shot.png"),
+                    )],
+                ))
+                .block_task()
+                .await?;
+            assert_eq!(r2.stop_reason, StopReason::EndTurn);
+
+            // Close, clear live updates, and reload via session/load.
+            connection
+                .send_request(CloseSessionRequest::new(sid.clone()))
+                .block_task()
+                .await?;
+            updates_in.lock().unwrap().clear();
+            connection
+                .send_request(LoadSessionRequest::new(sid, "/"))
+                .block_task()
+                .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    provider_task.await.unwrap();
+
+    // Verify both attachment-only turns were replayed before their replies!
+    let replayed = updates.lock().unwrap().clone();
+    let user_blocks: Vec<ContentBlock> = replayed
+        .iter()
+        .filter_map(|u| match u {
+            SessionUpdate::UserMessageChunk(chunk) => Some(chunk.content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        user_blocks.len(),
+        2,
+        "expected 2 user attachment blocks: {user_blocks:?}"
+    );
+    match &user_blocks[0] {
+        ContentBlock::Resource(res) => match &res.resource {
+            EmbeddedResourceResource::TextResourceContents(txt) => {
+                assert_eq!(txt.text, "fn main() {}");
+                assert_eq!(txt.uri, "main.rs");
+            }
+            other => panic!("expected text resource, got {other:?}"),
+        },
+        other => panic!("expected Resource block, got {other:?}"),
+    }
+    match &user_blocks[1] {
+        ContentBlock::Image(img) => {
+            assert_eq!(img.mime_type, "image/png");
+            assert_eq!(img.data, png_expected);
+            assert_eq!(img.uri.as_deref(), Some("shot.png"));
+        }
+        other => panic!("expected Image block, got {other:?}"),
+    }
+
+    // Also verify fallback ResourceLink when an image blob is missing from ReadImage.
+    let mut mock_thread = Thread::new("MissingImg".into(), Mode::Chat);
+    let missing_digest = runtime_id("missing");
+    let mut msg = Message::new(Role::User, String::new(), 100, CodingBackend::Native);
+    msg.attachments
+        .push(TextAttachment::new("notes.txt".into(), "hello".into()));
+    msg.images.push(ImageAttachment {
+        name: "lost.png".into(),
+        media_type: a206_core::ImageType::Png,
+        digest: missing_digest.clone(),
+        size: 128,
+    });
+    mock_thread.messages.push(msg);
+    let mock_gw = MockGateway::with_threads(vec![mock_thread], Scenario::QuickEcho);
+    let fallback_updates =
+        protocol::replay_updates(&mock_gw, &mock_gw.thread_clone(mock_gw.first_id()).messages)
+            .await;
+    assert!(fallback_updates.iter().any(|u| matches!(
+        u,
+        SessionUpdate::UserMessageChunk(ContentChunk {
+            content: ContentBlock::ResourceLink(link),
+            ..
+        }) if link.name == "lost.png" && link.uri == format!("image://{missing_digest}")
+    )));
+}
+
+#[tokio::test]
+async fn finding6_external_acp_backend_hides_and_refuses_model_and_effort_controls() {
+    let mut thread = Thread::new("External Agent".into(), Mode::Code);
+    let agent_name = runtime_id("vendor-acp");
+    thread.backend = CodingBackend::Acp;
+    thread.acp_agent = Some(agent_name.clone());
+    let thread_id = thread.id;
+
+    let gateway = MockGateway::with_threads(vec![thread], Scenario::QuickEcho);
+    let live_model = runtime_id("live-m");
+    let effort_level = runtime_id("eff");
+    let (_p, keys) = gateway.add_catalog(
+        "LiveProvider",
+        vec![(live_model.clone(), vec![effort_level.clone()])],
+        false,
+    );
+    let key = keys[0].clone();
+
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = gateway.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    let model_id_str = canonical_model_id(&key);
+    let eff_clone = effort_level.clone();
+    let expected_agent = agent_name.clone();
+    agent_client_protocol::Client
+        .builder()
+        .connect_with(client, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+
+            // session/list reports backend="acp" and omits catalog model/effort.
+            let listed = connection
+                .send_request(ListSessionsRequest::new())
+                .block_task()
+                .await?;
+            let meta = listed.sessions[0].meta.as_ref().unwrap();
+            assert_eq!(meta["backend"], json!("acp"));
+            assert_eq!(meta["acpAgent"], json!(expected_agent));
+            assert!(meta.get("model").is_none());
+            assert!(meta.get("effort").is_none());
+
+            // session/resume hides model and thought_level config options on external ACP thread.
+            let sid = SessionId::new(thread_id.to_string());
+            let resumed = connection
+                .send_request(ResumeSessionRequest::new(sid.clone(), "/"))
+                .block_task()
+                .await?;
+            let opt_ids: Vec<&str> = resumed
+                .config_options
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|o| o.id.0.as_ref())
+                .collect();
+            assert_eq!(opt_ids, vec![CONFIG_MODE]);
+
+            // 1. session/set_model refused with conflict
+            let err = connection
+                .send_request(SetSessionModelRequest::new(
+                    sid.clone(),
+                    model_id_str.clone(),
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams);
+            assert_eq!(err.data.as_ref().unwrap()["kind"], json!("conflict"));
+
+            // 2. session/set_config_option(model) refused with conflict
+            let err = connection
+                .send_request(SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    CONFIG_MODEL,
+                    model_id_str.as_str(),
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.as_ref().unwrap()["kind"], json!("conflict"));
+
+            // 3. session/set_config_option(thought_level) refused with conflict
+            let err = connection
+                .send_request(SetSessionConfigOptionRequest::new(
+                    sid.clone(),
+                    CONFIG_THOUGHT_LEVEL,
+                    eff_clone.as_str(),
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.as_ref().unwrap()["kind"], json!("conflict"));
+
+            // 4. /model and /effort slash commands refused with conflict
+            let err = connection
+                .send_request(PromptRequest::new(
+                    sid.clone(),
+                    vec![ContentBlock::from(format!("/model {model_id_str}"))],
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.as_ref().unwrap()["kind"], json!("conflict"));
+
+            let err = connection
+                .send_request(PromptRequest::new(
+                    sid,
+                    vec![ContentBlock::from(format!("/effort {eff_clone}"))],
+                ))
+                .block_task()
+                .await
+                .unwrap_err();
+            assert_eq!(err.data.as_ref().unwrap()["kind"], json!("conflict"));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Neither ConfigureThread nor SetEffort was ever issued for the external ACP thread.
+    let commands = &gateway.inner.lock().unwrap().commands;
+    assert!(
+        !commands.iter().any(|c| matches!(
+            c,
+            Command::ConfigureThread { .. } | Command::SetEffort { .. }
+        )),
+        "external ACP backend must not accept catalog model/effort mutations: {commands:?}"
+    );
+}
+
+#[tokio::test]
+async fn finding7_compact_cancellation_stops_compaction_and_preserves_operation_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_gw = crate::gateway::Gateway::open(dir.path()).unwrap();
+    let (model, mut provider_rx) = start_mock_provider(&real_gw).await;
+    let duplex = DuplexGateway::connect(real_gw.clone());
+
+    // Create a conversation with 2 completed turns so compaction has older history to summarize.
+    let Reply::Thread(thread) = duplex
+        .call(Command::CreateThread {
+            title: "Long Chat".into(),
+            mode: Mode::Chat,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Thread");
+    };
+    let thread_id = thread.id;
+    duplex
+        .call(Command::ConfigureThread {
+            id: thread_id,
+            mode: Mode::Chat,
+            model: Some(model),
+            subagent_models: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+
+    for turn in 1..=2 {
+        let gw = duplex.clone();
+        let text = format!("Turn {turn}: {}", "x".repeat(400));
+        let send_task = tokio::spawn(async move {
+            gw.call(Command::Send {
+                thread: thread_id,
+                text,
+                attachments: Vec::new(),
+                images: Vec::new(),
+            })
+            .await
+        });
+        provider_rx
+            .recv()
+            .await
+            .unwrap()
+            .respond_text(&format!("Reply {turn}: {}", "y".repeat(400)))
+            .await;
+        assert!(matches!(send_task.await.unwrap(), Some(Reply::Thread(_))));
+    }
+    let before_count = real_gw
+        .snapshot()
+        .unwrap()
+        .thread(thread_id)
+        .unwrap()
+        .messages
+        .len();
+    assert_eq!(before_count, 4);
+
+    // Part A: Start `/compact` over ACP; while the summary model request is held open,
+    // send `session/cancel` and verify compaction cancels cleanly with no summary saved.
+    let (server, client) = agent_client_protocol::Channel::duplex();
+    let gw = duplex.clone();
+    tokio::spawn(async move {
+        (serve_on(gw, None, server).await).ignore();
+    });
+
+    let summary_started = Arc::new(tokio::sync::Notify::new());
+    let summary_started_ref = Arc::clone(&summary_started);
+    let hold_summary = tokio::spawn(async move {
+        let req = provider_rx.recv().await.unwrap();
+        summary_started_ref.notify_one();
+        // Hold the stream open until cancelled (never completes on its own).
+        let _keep_feed_open = req.feed;
+        std::future::pending::<()>().await;
+    });
+
+    let summary_wait = Arc::clone(&summary_started);
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        agent_client_protocol::Client
+            .builder()
+            .connect_with(client, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let sid = SessionId::new(thread_id.to_string());
+                connection
+                    .send_request(ResumeSessionRequest::new(sid.clone(), "/"))
+                    .block_task()
+                    .await?;
+
+                let conn = connection.clone();
+                let compact_sid = sid.clone();
+                let compact_task = tokio::spawn(async move {
+                    conn.send_request(PromptRequest::new(
+                        compact_sid,
+                        vec![ContentBlock::from("/compact")],
+                    ))
+                    .block_task()
+                    .await
+                });
+
+                // Wait until the gateway actually sent the summarization request to the model.
+                summary_wait.notified().await;
+                connection.send_notification(CancelNotification::new(sid))?;
+
+                let result = compact_task.await.unwrap()?;
+                assert_eq!(result.stop_reason, StopReason::Cancelled);
+                Ok(())
+            }),
+    )
+    .await
+    .expect("/compact cancellation must not hang")
+    .unwrap();
+    hold_summary.abort();
+
+    let after_cancel = real_gw
+        .snapshot()
+        .unwrap()
+        .thread(thread_id)
+        .unwrap()
+        .clone();
+    assert_eq!(after_cancel.messages.len(), before_count);
+    assert!(after_cancel.compacting.is_none());
+    assert_eq!(after_cancel.state, RunState::Complete);
+
+    // Part B: Operation ownership — a late `CancelRunOf` carrying a finished compaction's
+    // operation ID must NOT cancel a subsequent run started by another client!
+    let (model2, mut provider_rx2) = start_mock_provider(&real_gw).await;
+    duplex
+        .call(Command::ConfigureThread {
+            id: thread_id,
+            mode: Mode::Chat,
+            model: Some(model2),
+            subagent_models: BTreeSet::new(),
+        })
+        .await
+        .unwrap();
+
+    let finished_op = Id::new_v4();
+    let compact_done = {
+        let gw = duplex.clone();
+        tokio::spawn(async move {
+            gw.call(Command::CompactThreadAs {
+                thread: thread_id,
+                operation: finished_op,
+            })
+            .await
+        })
+    };
+    provider_rx2
+        .recv()
+        .await
+        .unwrap()
+        .respond_text("Concise summary.")
+        .await;
+    assert!(matches!(
+        compact_done.await.unwrap(),
+        Some(Reply::Thread(_))
+    ));
+
+    // Start another client's run on the same thread.
+    let next_run = {
+        let gw = duplex.clone();
+        tokio::spawn(async move {
+            gw.call(Command::Send {
+                thread: thread_id,
+                text: "Next client prompt".into(),
+                attachments: Vec::new(),
+                images: Vec::new(),
+            })
+            .await
+        })
+    };
+    let next_req = provider_rx2.recv().await.unwrap();
+
+    // Late cancel with `finished_op` MUST be rejected and leave `next_run` alive!
+    let late_cancel = duplex
+        .call(Command::CancelRunOf {
+            thread: thread_id,
+            message: finished_op,
+        })
+        .await;
+    assert!(
+        matches!(late_cancel, Some(Reply::Error(ref r)) if r.kind == ErrorKind::NotFound),
+        "late cancel for finished compaction must be rejected: {late_cancel:?}"
+    );
+    next_req.respond_text("Next client finished intact.").await;
+    match next_run.await.unwrap() {
+        Some(Reply::Thread(t)) => assert_eq!(t.state, RunState::Complete),
+        other => panic!("subsequent run should complete unharmed, got {other:?}"),
+    }
 }

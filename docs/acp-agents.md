@@ -117,9 +117,9 @@ approvals always remain enforced by the gateway:
   - `session/resume` reattaches to an existing conversation without replaying
     previous messages.
   - `session/fork` branches an existing conversation into a new gateway thread
-    while preserving the source conversation's append-only history (attaching a
-    bounded frozen snapshot of the source transcript on the forked session's
-    first turn without mutating the source conversation).
+    through `Command::ForkThread`, durably preserving the source conversation's
+    append-only history on the gateway without mutating the source conversation
+    or consuming prompt attachment limits.
   - `session/close` cancels any active prompt run started by that ACP session
     handle and detaches the handle without deleting the conversation or
     bypassing gateway policy.
