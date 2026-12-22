@@ -244,6 +244,18 @@ pub async fn runs_an_acp_agent_under_its_own_sign_in() {
     else {
         panic!("expected the project");
     };
+    assert_eq!(
+        command(
+            &gateway,
+            Command::SetWorkspaceTrust {
+                path: project.root,
+                trusted: true,
+                note: None,
+            }
+        )
+        .await,
+        Reply::Ok
+    );
     let thread = project.manager;
     let configured = command(
         &gateway,

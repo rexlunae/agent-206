@@ -478,6 +478,18 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
             else {
                 panic!();
             };
+            assert_eq!(
+                command(
+                    &gateway,
+                    Command::SetWorkspaceTrust {
+                        path: project.root,
+                        trusted: true,
+                        note: None,
+                    }
+                )
+                .await,
+                Reply::Ok
+            );
             (
                 project.manager,
                 [Capability::ReadWorkspace, Capability::Execute].into(),
@@ -731,6 +743,18 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
         else {
             panic!();
         };
+        assert_eq!(
+            command(
+                &gateway,
+                Command::SetWorkspaceTrust {
+                    path: project.root,
+                    trusted: true,
+                    note: None,
+                }
+            )
+            .await,
+            Reply::Ok
+        );
         command(
             &gateway,
             Command::ConfigureThread {
@@ -791,6 +815,18 @@ pub async fn drives_both_agent_protocols_in_the_real_os_sandbox() {
     else {
         panic!();
     };
+    assert_eq!(
+        command(
+            &gateway,
+            Command::SetWorkspaceTrust {
+                path: project.root,
+                trusted: true,
+                note: None,
+            }
+        )
+        .await,
+        Reply::Ok
+    );
     command(
         &gateway,
         Command::ConfigureThread {

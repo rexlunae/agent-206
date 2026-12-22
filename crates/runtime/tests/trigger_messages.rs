@@ -43,6 +43,7 @@ impl Desk {
         else {
             panic!("project creation failed");
         };
+        trust_project(&gateway, &project).await;
         let agent = format!("a{}", &nonce()[..12]);
         let draft = AgentDraft {
             id: agent.clone(),

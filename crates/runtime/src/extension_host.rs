@@ -1103,6 +1103,9 @@ impl HostCalls {
             .as_ref()
             .filter(|_| self.may_read_project());
         let sources = |settings: &a206_core::Settings| {
+            let project = project.filter(|p| {
+                crate::gateway::trust::is_root_trusted(&settings.trusted_workspaces, &p.root)
+            });
             crate::skill_tool::Sources::new(settings, &self.skills_root, project)
         };
         let pins = sources(&self.lock()?.state.settings);

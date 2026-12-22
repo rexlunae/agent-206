@@ -216,6 +216,34 @@ impl Gateway {
         Ok(())
     }
 
+    /// Stop live sessions of project-scoped MCP servers whose project is no
+    /// longer trusted (AUTH-039, AUTH-032).
+    pub(super) fn stop_untrusted_project_mcp(&self, untrusted: &BTreeSet<Id>) -> Result<()> {
+        let names: Vec<String> = {
+            let store = self.lock()?;
+            store
+                .state
+                .settings
+                .mcp_servers
+                .iter()
+                .filter(|server| server.project.is_some_and(|p| untrusted.contains(&p)))
+                .map(|server| server.name.clone())
+                .collect()
+        };
+        for name in names {
+            self.mcp.servers.remove(&name)?;
+            self.mcp
+                .set_status(&name, |status| {
+                    if status.state != McpServerState::Disconnected {
+                        status.state = McpServerState::Disconnected;
+                        status.failure = None;
+                    }
+                })
+                .ignore_missing()?;
+        }
+        Ok(())
+    }
+
     /// Start an enabled server in its sandbox at the user's request.
     pub(super) async fn connect_mcp(&self, name: &str) -> Result<()> {
         self.mcp.config(name)?;
@@ -417,6 +445,19 @@ impl McpClient {
     }
 
     async fn start_claimed(&self, name: &str) -> Result<()> {
+        {
+            let store = self.lock()?;
+            let launch = Launch::read(&store, name)?;
+            check(launch.config.enabled, McpError::Disabled)?;
+            if let Some(project) = launch.config.project {
+                check(
+                    super::trust::is_project_trusted(&store, project),
+                    super::trust::TrustError::Restricted {
+                        reason: "project-scoped MCP server cannot start in Workspace Trust Restricted Mode; trust this workspace first",
+                    },
+                )?;
+            }
+        }
         self.servers.remove(name)?;
         let (launch, project_root, state_root) = {
             // Read under the lock that records Connecting, so a save cannot
@@ -424,6 +465,14 @@ impl McpClient {
             let mut store = self.lock()?;
             let launch = Launch::read(&store, name)?;
             check(launch.config.enabled, McpError::Disabled)?;
+            if let Some(project) = launch.config.project {
+                check(
+                    super::trust::is_project_trusted(&store, project),
+                    super::trust::TrustError::Restricted {
+                        reason: "project-scoped MCP server cannot start in Workspace Trust Restricted Mode; trust this workspace first",
+                    },
+                )?;
+            }
             let project_root = launch
                 .config
                 .project
@@ -526,6 +575,21 @@ impl McpClient {
                     "the MCP server was changed or disconnected while it started; connect it again",
                 ));
             }
+            // Trust may have been revoked while the server started, after
+            // the start checked it but before this session could be found
+            // and stopped by the revocation (AUTH-039, AUTH-032).
+            if let Some(project) = launch.config.project
+                && !super::trust::is_project_trusted(&store, project)
+            {
+                drop(store);
+                session.stop();
+                self.set_status(name, |status| status.state = McpServerState::Disconnected)
+                    .ignore_missing()?;
+                return Err(super::trust::TrustError::Restricted {
+                    reason: "project-scoped MCP server cannot start in Workspace Trust Restricted Mode; trust this workspace first",
+                }
+                .into());
+            }
             self.servers
                 .sessions
                 .lock()
@@ -616,15 +680,30 @@ impl McpClient {
         thread: Id,
         ceiling: Option<&BTreeSet<Capability>>,
     ) -> Result<McpOffers> {
-        let (caller, servers) = {
+        let (caller, servers, trusted_projects) = {
             let store = self.lock()?;
+            let trusted_projects: BTreeSet<Id> = store
+                .state
+                .settings
+                .mcp_servers
+                .iter()
+                .filter_map(|s| s.project)
+                .filter(|&project| super::trust::is_project_trusted(&store, project))
+                .collect();
             (
                 store.thread(thread)?.clone(),
                 store.state.settings.mcp_servers.clone(),
+                trusted_projects,
             )
         };
         let mut offers = McpOffers::default();
         for server in servers {
+            if server
+                .project
+                .is_some_and(|project| !trusted_projects.contains(&project))
+            {
+                continue;
+            }
             if a206_mcp::server_callable(&server, &caller).is_err()
                 || ceiling.is_some_and(|ceiling| !server.capabilities.is_subset(ceiling))
             {
@@ -684,6 +763,14 @@ impl McpClient {
                 .find(|s| s.name == server)
                 .cloned()
                 .ok_or(GatewayError::NotFound("MCP server is not configured"))?;
+            if let Some(project) = config.project {
+                check(
+                    super::trust::is_project_trusted(&store, project),
+                    super::trust::TrustError::Restricted {
+                        reason: "project-scoped MCP server is blocked in Workspace Trust Restricted Mode; trust this workspace to use it",
+                    },
+                )?;
+            }
             (store.thread(thread)?.clone(), config)
         };
         a206_mcp::authorize(&config, &caller, tool, approval)?;

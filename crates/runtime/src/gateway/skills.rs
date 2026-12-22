@@ -584,6 +584,18 @@ mod tests {
         else {
             panic!("project created");
         };
+        assert_eq!(
+            send(
+                g,
+                Command::SetWorkspaceTrust {
+                    path: project.root.clone(),
+                    trusted: true,
+                    note: None,
+                },
+            )
+            .await,
+            Reply::Ok
+        );
         (project.id, project.manager)
     }
     /// Let `thread` read its project, or not, within the Plan mode ceiling.

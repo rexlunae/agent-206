@@ -98,6 +98,9 @@ pub(crate) fn project_scope(
         return None;
     }
     let project = store.thread(thread).ok()?.project?;
+    if !crate::gateway::trust::is_project_trusted(store, project) {
+        return None;
+    }
     let root = &store.state.projects.iter().find(|p| p.id == project)?.root;
     Some(ProjectSkills {
         project,
