@@ -634,6 +634,10 @@ pub enum EntryKind {
 pub enum BrowserRequest {
     /// Open a new isolated browser session backed by a private profile directory.
     OpenSession,
+    /// Atomically open a new isolated browser session and navigate to a validated
+    /// public `http:` or `https:` URL. The session is only registered after
+    /// navigation succeeds; any failure drops the new browser process and profile.
+    OpenAndNavigate { url: String },
     /// Navigate an existing session to a validated public `http:` or `https:` URL.
     Navigate { session_id: String, url: String },
     /// Capture a bounded readable text and interactive-element snapshot of the page.

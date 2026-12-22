@@ -1,14 +1,18 @@
 //! Isolated-profile interactive browser host driver (`INT-082`, `INT-026`).
 //!
 //! Each session owns an ephemeral, mode-0700 profile directory (`--user-data-dir`),
-//! never touching the user's real browser profile. Navigation validates URL
-//! schemes (`http:`/`https:` only) and reuses [`crate::network::public_address`]
-//! to refuse private, loopback, and link-local destinations. Pages are inspected
-//! for CAPTCHA / anti-bot gates and payment/checkout flows so automated actions
-//! halt cleanly instead of attempting bypasses. Brokered vault secret injection
-//! (`FillSecret`) verifies the live page's exact origin via CDP and injects the
-//! secret directly without exposing it to guest memory, replies, DOM echoes, or
-//! logs.
+//! never touching the user's real browser profile, and communicates with Chromium
+//! over a private inherited pipe (`--remote-debugging-pipe`, no TCP listener).
+//! Navigation and every intercepted browser request (redirects and subresources)
+//! validate URL schemes (`http:`/`https:` only for documents) and reuse
+//! [`crate::network::public_address`] to refuse private, loopback, and link-local
+//! destinations before Chromium connects. Pages are inspected for CAPTCHA /
+//! anti-bot gates and payment/checkout flows — including immediately before every
+//! click, type, or secret injection — so automated actions halt cleanly instead
+//! of attempting bypasses or unapproved checkouts. Brokered vault secret
+//! injection (`FillSecret`) verifies the live page's exact origin via CDP and
+//! injects the secret directly without exposing it to guest memory, replies, DOM
+//! echoes, or logs.
 use super::failure;
 use crate::network::{Net, public_address};
 use a206_core::Ignore;
@@ -18,9 +22,8 @@ use a206_extensions::abi::{
     BrowserSnapshot, BrowserStopReason, HostErrorCode, HostFailure, HostReply,
 };
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     net::IpAddr,
     path::{Path, PathBuf},
@@ -31,9 +34,11 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::{Notify, mpsc, oneshot},
+    task::JoinSet,
+};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -57,11 +62,15 @@ pub const MAX_CONSOLE_MESSAGE: usize = 1024;
 pub const MAX_SELECTOR_LEN: usize = 512;
 /// Longest non-secret text typed in a single `Type` call.
 pub const MAX_TYPE_LEN: usize = 16 * 1024;
+/// Largest single NUL-delimited CDP frame accepted from Chromium.
+const MAX_CDP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Number of recent navigation loader outcomes retained per session.
+const MAX_TRACKED_LOADERS: usize = 64;
 /// Timeout for a single CDP command roundtrip.
 pub const CDP_TIMEOUT: Duration = Duration::from_secs(8);
-/// Timeout for launching Chromium and discovering its DevTools WebSocket.
+/// Timeout for launching Chromium and attaching its initial page target.
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Timeout for DNS resolution during navigation SSRF checks.
+/// Timeout for DNS resolution during navigation/request SSRF checks.
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Boxed future returned by browser driver traits.
@@ -97,12 +106,15 @@ pub enum BrowserError {
     ProfileIo(#[source] std::io::Error),
     #[error("no Chromium/Chrome executable found (set CHROME_PATH or install Chromium)")]
     BrowserNotFound,
+    #[error("isolated browser pipe transport is only supported on Unix platforms")]
+    #[cfg_attr(unix, expect(dead_code, reason = "used on non-Unix platforms"))]
+    UnsupportedPlatform,
     #[error("could not start isolated Chromium process")]
     LaunchIo(#[source] std::io::Error),
-    #[error("isolated Chromium process did not report a loopback DevTools endpoint in time")]
+    #[error("isolated Chromium process did not initialize its private DevTools pipe in time")]
     LaunchTimeout,
-    #[error("Chromium reported an invalid or non-loopback DevTools endpoint")]
-    InvalidDevToolsEndpoint,
+    #[error("browser navigation failed: {reason}")]
+    NavigationFailed { reason: String },
     #[error("CDP transport failed: {0}")]
     Transport(String),
     #[error("CDP command `{method}` failed: {message}")]
@@ -111,8 +123,10 @@ pub enum BrowserError {
     Timeout(String),
     #[error("invalid selector or input: {0}")]
     InvalidInput(String),
-    #[error("element matching selector was not found or is not interactable")]
+    #[error("element matching selector was not found")]
     ElementNotFound,
+    #[error("element matching selector is not interactable: {0}")]
+    ElementNotInteractable(String),
     #[error("automated interaction refused: session is halted ({reason}) — {detail}")]
     HaltedOnGate {
         reason: &'static str,
@@ -163,13 +177,14 @@ impl BrowserError {
             | Self::SecretBrokerUnavailable
             | Self::SecretDenied(_) => HostErrorCode::Denied,
             Self::SessionNotFound(_) | Self::ElementNotFound => HostErrorCode::NotFound,
+            Self::ElementNotInteractable(_) => HostErrorCode::Conflict,
             Self::TooManySessions => HostErrorCode::Budget,
-            Self::BrowserNotFound => HostErrorCode::Unsupported,
+            Self::BrowserNotFound | Self::UnsupportedPlatform => HostErrorCode::Unsupported,
             Self::ProfileIo(_) | Self::LaunchIo(_) | Self::Poisoned => HostErrorCode::Io,
             Self::Resolve(_)
+            | Self::NavigationFailed { .. }
             | Self::Transport(_)
-            | Self::CdpProtocol { .. }
-            | Self::InvalidDevToolsEndpoint => HostErrorCode::Network,
+            | Self::CdpProtocol { .. } => HostErrorCode::Network,
             Self::ResolveTimeout(_) | Self::LaunchTimeout | Self::Timeout(_) => {
                 HostErrorCode::Timeout
             }
@@ -202,25 +217,15 @@ pub struct ValidatedUrl {
     pub origin: String,
 }
 
-/// Validate a browser navigation URL against scheme, credential, and public-IP
-/// SSRF rules (`INT-082`, reusing [`crate::network::public_address`]).
-pub async fn validate_navigation_url(
-    raw: &str,
+async fn validate_host_and_credentials(
+    url: &Url,
     policy: &BrowserPolicy,
     net: &dyn Net,
-) -> Result<ValidatedUrl, BrowserError> {
-    let url = Url::parse(raw).map_err(BrowserError::InvalidUrl)?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(BrowserError::DisallowedScheme);
-    }
+) -> Result<(), BrowserError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(BrowserError::CredentialsInUrl);
     }
     let host_str = url.host_str().ok_or(BrowserError::MissingHost)?;
-    let origin = url.origin().ascii_serialization();
-    if origin == "null" || origin.is_empty() {
-        return Err(BrowserError::OpaqueOrigin);
-    }
     if !policy.allows_private(host_str) {
         let lower = host_str.to_ascii_lowercase();
         if lower == "localhost" || lower.ends_with(".localhost") {
@@ -249,7 +254,52 @@ pub async fn validate_navigation_url(
             None => return Err(BrowserError::MissingHost),
         }
     }
+    Ok(())
+}
+
+/// Validate a browser navigation URL against scheme, credential, and public-IP
+/// SSRF rules (`INT-082`, reusing [`crate::network::public_address`]).
+pub async fn validate_navigation_url(
+    raw: &str,
+    policy: &BrowserPolicy,
+    net: &dyn Net,
+) -> Result<ValidatedUrl, BrowserError> {
+    let url = Url::parse(raw).map_err(BrowserError::InvalidUrl)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(BrowserError::DisallowedScheme);
+    }
+    validate_host_and_credentials(&url, policy, net).await?;
+    let origin = url.origin().ascii_serialization();
+    if origin == "null" || origin.is_empty() {
+        return Err(BrowserError::OpaqueOrigin);
+    }
     Ok(ValidatedUrl { url, origin })
+}
+
+/// Validate a CDP-intercepted browser request (top-level document, redirect hop,
+/// or subresource) BEFORE Chromium opens a network connection.
+pub(crate) async fn validate_intercepted_request_url(
+    raw_url: &str,
+    resource_type: &str,
+    policy: &BrowserPolicy,
+    net: &dyn Net,
+) -> Result<(), BrowserError> {
+    let is_document = resource_type.eq_ignore_ascii_case("Document");
+    if is_document && raw_url == "about:blank" {
+        return Ok(());
+    }
+    if !is_document && (raw_url.starts_with("data:") || raw_url.starts_with("blob:")) {
+        return Ok(());
+    }
+    let parsed = Url::parse(raw_url).map_err(BrowserError::InvalidUrl)?;
+    match parsed.scheme() {
+        "http" | "https" => {
+            validate_navigation_url(raw_url, policy, net).await?;
+            Ok(())
+        }
+        "ws" | "wss" if !is_document => validate_host_and_credentials(&parsed, policy, net).await,
+        _ => Err(BrowserError::DisallowedScheme),
+    }
 }
 
 /// Validate an exact origin string (`http://host[:port]` or `https://host[:port]`).
@@ -279,6 +329,55 @@ pub struct PageSignals<'a> {
     pub title: &'a str,
     pub text: &'a str,
     pub markers: &'a [String],
+}
+
+/// Check whether `raw_url` belongs to a verified hosted checkout origin.
+fn hosted_checkout_reason(raw_url: &str) -> Option<&'static str> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path().to_ascii_lowercase();
+    if host == "checkout.stripe.com" {
+        return Some("Stripe hosted checkout detected");
+    }
+    if host == "pay.google.com" {
+        return Some("Google Pay checkout detected");
+    }
+    if host == "checkout.shopify.com" {
+        return Some("Shopify checkout detected");
+    }
+    if (host == "paypal.com" || host.ends_with(".paypal.com"))
+        && (path.starts_with("/checkout") || path.starts_with("/webapps/hermes"))
+    {
+        return Some("PayPal checkout detected");
+    }
+    None
+}
+
+/// Check whether a DOM/iframe marker represents an embedded payment control iframe
+/// (as opposed to a site-wide payment library `<script>` tag).
+fn is_payment_iframe_marker(marker: &str) -> bool {
+    let Some(src) = marker.strip_prefix("iframe:") else {
+        return false;
+    };
+    if hosted_checkout_reason(src).is_some() {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(src) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "js.stripe.com" {
+        let rest = format!("{}?{}", parsed.path(), parsed.query().unwrap_or_default())
+            .to_ascii_lowercase();
+        return rest.contains("elements-inner")
+            || rest.contains("payment-element")
+            || rest.contains("card")
+            || rest.contains("payment");
+    }
+    false
 }
 
 /// Detect CAPTCHA / anti-bot gates (`CaptchaRequired`) and payment / checkout
@@ -359,30 +458,38 @@ pub fn detect_stop_reason(signals: &PageSignals<'_>) -> Option<(BrowserStopReaso
     }
 
     // 2. Payment / checkout flows (require explicit user approval).
-    const HOSTED_CHECKOUT_URLS: &[(&str, &str)] = &[
-        ("checkout.stripe.com", "Stripe hosted checkout detected"),
-        ("paypal.com/checkout", "PayPal checkout detected"),
-        ("pay.google.com", "Google Pay checkout detected"),
-        ("checkout.shopify.com", "Shopify checkout detected"),
-    ];
-    for (needle, reason) in HOSTED_CHECKOUT_URLS {
-        if url.contains(needle) {
-            return Some((BrowserStopReason::PaymentApprovalRequired, (*reason).into()));
-        }
+    if let Some(reason) = hosted_checkout_reason(signals.url) {
+        return Some((BrowserStopReason::PaymentApprovalRequired, reason.into()));
     }
 
-    const PAYMENT_MARKERS: &[&str] = &[
+    // Strong payment controls: actual card/CVV fields or mounted payment iframes.
+    const STRONG_PAYMENT_MARKERS: &[&str] = &[
         "cc-number",
         "cc-csc",
         "cc-exp",
         "data-stripe",
-        "js.stripe.com",
         "card-number",
         "cardnumber",
         "cvv",
         "cvc",
     ];
-    let has_payment_marker = PAYMENT_MARKERS.iter().any(|m| has_marker(m));
+    let has_strong_payment_control = STRONG_PAYMENT_MARKERS.iter().any(|m| {
+        markers
+            .iter()
+            .any(|marker| !marker.starts_with("script:") && marker.contains(m))
+    }) || markers.iter().any(|m| is_payment_iframe_marker(m));
+
+    // Supporting evidence only: payment SDK scripts (e.g. Stripe.js) are commonly
+    // loaded site-wide on ordinary product pages for fraud telemetry and must not
+    // block non-checkout browsing on their own.
+    const PAYMENT_SCRIPT_MARKERS: &[&str] = &[
+        "js.stripe.com",
+        "js.braintreegateway.com",
+        "checkoutshopper-live.adyen.com",
+        "paypal.com/sdk/js",
+    ];
+    let has_payment_script = PAYMENT_SCRIPT_MARKERS.iter().any(|m| has_marker(m));
+
     let checkout_url = url.contains("/checkout")
         || url.contains("/payment")
         || url.contains("/billing/pay")
@@ -394,7 +501,10 @@ pub fn detect_stop_reason(signals: &PageSignals<'_>) -> Option<(BrowserStopReaso
         || text.contains("credit card number")
         || text.contains("billing address");
 
-    if has_payment_marker || (checkout_url && checkout_phrase) {
+    if has_strong_payment_control
+        || (checkout_url && checkout_phrase)
+        || (has_payment_script && (checkout_url || checkout_phrase))
+    {
         return Some((
             BrowserStopReason::PaymentApprovalRequired,
             "payment or checkout form detected; explicit user approval is required".into(),
@@ -468,6 +578,24 @@ pub trait CdpTransport: Send + Sync {
         params: serde_json::Value,
     ) -> BrowserFuture<'a, Result<serde_json::Value, BrowserError>>;
 
+    /// Wait for a cross-document navigation identified by `loader_id` to finish
+    /// loading. Same-document navigations omit `loaderId` and do not call this.
+    fn wait_for_navigation<'a>(
+        &'a self,
+        _frame_id: &'a str,
+        _loader_id: &'a str,
+    ) -> BrowserFuture<'a, Result<(), BrowserError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Clear any recorded policy-blocked document error before a fresh navigation.
+    fn clear_blocked_document_error(&self) {}
+
+    /// Take the policy error if our pre-request interceptor refused the document.
+    fn take_blocked_document_error(&self) -> Option<BrowserError> {
+        None
+    }
+
     /// Snapshot the session's bounded console log buffer.
     fn console_entries(&self) -> Vec<BrowserConsoleEntry>;
 
@@ -475,11 +603,14 @@ pub trait CdpTransport: Send + Sync {
     fn close<'a>(&'a self) -> BrowserFuture<'a, ()>;
 }
 
-/// Launches an isolated browser bound to a private `profile_dir`.
+/// Launches an isolated browser bound to a private `profile_dir` and enforcing
+/// `policy` / `net` on every intercepted request.
 pub trait BrowserLauncher: Send + Sync {
     fn launch<'a>(
         &'a self,
         profile_dir: &'a Path,
+        policy: &'a BrowserPolicy,
+        net: Arc<dyn Net>,
     ) -> BrowserFuture<'a, Result<Arc<dyn CdpTransport>, BrowserError>>;
 }
 
@@ -538,7 +669,30 @@ pub fn discover_chromium_binary() -> Option<PathBuf> {
     None
 }
 
-/// Real Chromium launcher using an isolated `--user-data-dir` and loopback CDP.
+/// Build the argv list passed to Chromium for an isolated private-pipe session.
+/// Never passes `--remote-debugging-port` or `--remote-debugging-address`, so no
+/// local TCP listener is exposed to other processes.
+pub(crate) fn chromium_launch_args(profile_dir: &Path) -> Vec<String> {
+    vec![
+        "--headless=new".into(),
+        format!("--user-data-dir={}", profile_dir.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-extensions".into(),
+        "--disable-background-networking".into(),
+        "--disable-sync".into(),
+        "--disable-default-apps".into(),
+        "--metrics-recording-only".into(),
+        "--mute-audio".into(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        "--disable-features=WebRtcHideLocalIpsWithMdns".into(),
+        "--remote-debugging-pipe".into(),
+        "about:blank".into(),
+    ]
+}
+
+/// Real Chromium launcher using an isolated `--user-data-dir` and a private
+/// inherited DevTools pipe (`--remote-debugging-pipe` on FD 3 / FD 4).
 #[derive(Debug, Default)]
 pub struct ChromiumLauncher;
 
@@ -546,163 +700,288 @@ impl BrowserLauncher for ChromiumLauncher {
     fn launch<'a>(
         &'a self,
         profile_dir: &'a Path,
+        policy: &'a BrowserPolicy,
+        net: Arc<dyn Net>,
     ) -> BrowserFuture<'a, Result<Arc<dyn CdpTransport>, BrowserError>> {
         let profile_dir = profile_dir.to_path_buf();
+        let policy = policy.clone();
         Box::pin(async move {
-            let binary = discover_chromium_binary().ok_or(BrowserError::BrowserNotFound)?;
-            let mut child = tokio::process::Command::new(&binary)
-                .arg("--headless=new")
-                .arg(format!("--user-data-dir={}", profile_dir.display()))
-                .arg("--no-first-run")
-                .arg("--no-default-browser-check")
-                .arg("--disable-extensions")
-                .arg("--disable-background-networking")
-                .arg("--disable-sync")
-                .arg("--disable-default-apps")
-                .arg("--metrics-recording-only")
-                .arg("--mute-audio")
-                .arg("--remote-debugging-address=127.0.0.1")
-                .arg("--remote-debugging-port=0")
-                .arg("about:blank")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(BrowserError::LaunchIo)?;
+            #[cfg(not(unix))]
+            {
+                let _ = (profile_dir, policy, net);
+                return Err(BrowserError::UnsupportedPlatform);
+            }
+            #[cfg(unix)]
+            {
+                let binary = discover_chromium_binary().ok_or(BrowserError::BrowserNotFound)?;
+                let args = chromium_launch_args(&profile_dir);
+                // Constant POSIX redirection wrapper (zero interpolated inputs,
+                // zero `unsafe`): binds inherited pipe stdin/stdout onto FD 3/4
+                // for Chromium's `--remote-debugging-pipe`, points 0/1 to
+                // `/dev/null`, and replaces the shell image with Chromium via
+                // `exec "$@"` so no TCP listener or socket path ever exists.
+                let mut child = tokio::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg("exec \"$@\" 3<&0 4>&1 </dev/null >/dev/null")
+                    .arg("a206-chromium-pipe")
+                    .arg(&binary)
+                    .args(&args)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(BrowserError::LaunchIo)?;
 
-            let stderr = child.stderr.take().ok_or(BrowserError::LaunchTimeout)?;
-            let browser_ws = tokio::time::timeout(LAUNCH_TIMEOUT, read_devtools_ws_url(stderr))
+                let cdp_in = child.stdin.take().ok_or(BrowserError::LaunchTimeout)?;
+                let cdp_out = child.stdout.take().ok_or(BrowserError::LaunchTimeout)?;
+                let transport = tokio::time::timeout(
+                    LAUNCH_TIMEOUT,
+                    PipeCdpTransport::start(cdp_out, cdp_in, Some(child), policy, net),
+                )
                 .await
                 .map_err(|_| BrowserError::LaunchTimeout)??;
-            let page_ws = resolve_page_target_ws(&browser_ws).await?;
-            let transport = WsCdpTransport::connect(&page_ws, child).await?;
-            transport.send("Page.enable", serde_json::json!({})).await?;
-            transport
-                .send("Runtime.enable", serde_json::json!({}))
-                .await?;
-            transport.send("Log.enable", serde_json::json!({})).await?;
-            Ok(Arc::new(transport) as Arc<dyn CdpTransport>)
+                Ok(Arc::new(transport) as Arc<dyn CdpTransport>)
+            }
         })
     }
 }
 
-async fn read_devtools_ws_url(stderr: tokio::process::ChildStderr) -> Result<Url, BrowserError> {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Some(line) = lines.next_line().await.map_err(BrowserError::LaunchIo)? {
-        if let Some((_, rest)) = line.split_once("DevTools listening on ") {
-            let candidate = rest.trim();
-            let parsed =
-                Url::parse(candidate).map_err(|_| BrowserError::InvalidDevToolsEndpoint)?;
-            ensure_loopback_ws(&parsed)?;
-            return Ok(parsed);
+#[derive(Debug, Clone)]
+enum BlockedDocumentReason {
+    PrivateAddress,
+    DisallowedScheme,
+    CredentialsInUrl,
+    InvalidInput(String),
+    NavigationFailed(String),
+}
+
+impl BlockedDocumentReason {
+    fn from_error(err: &BrowserError) -> Self {
+        match err {
+            BrowserError::PrivateAddress => Self::PrivateAddress,
+            BrowserError::DisallowedScheme => Self::DisallowedScheme,
+            BrowserError::CredentialsInUrl => Self::CredentialsInUrl,
+            BrowserError::InvalidUrl(_)
+            | BrowserError::MissingHost
+            | BrowserError::OpaqueOrigin => Self::InvalidInput(err.to_string()),
+            _ => Self::NavigationFailed(err.to_string()),
         }
     }
-    Err(BrowserError::LaunchTimeout)
-}
 
-fn ensure_loopback_ws(url: &Url) -> Result<(), BrowserError> {
-    if url.scheme() != "ws" {
-        return Err(BrowserError::InvalidDevToolsEndpoint);
+    fn into_error(self) -> BrowserError {
+        match self {
+            Self::PrivateAddress => BrowserError::PrivateAddress,
+            Self::DisallowedScheme => BrowserError::DisallowedScheme,
+            Self::CredentialsInUrl => BrowserError::CredentialsInUrl,
+            Self::InvalidInput(msg) => BrowserError::InvalidInput(msg),
+            Self::NavigationFailed(reason) => BrowserError::NavigationFailed { reason },
+        }
     }
-    let is_loopback = match url.host() {
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
-        None => false,
-    };
-    if !is_loopback {
-        return Err(BrowserError::InvalidDevToolsEndpoint);
+}
+
+#[derive(Debug, Default)]
+struct NavState {
+    loaded_loaders: VecDeque<String>,
+    failed_loaders: BTreeMap<String, String>,
+    blocked_document: Option<BlockedDocumentReason>,
+    transport_closed: bool,
+}
+
+#[derive(Debug, Default)]
+struct NavTracker {
+    state: Mutex<NavState>,
+    notify: Notify,
+}
+
+impl NavTracker {
+    fn mark_loaded(&self, loader_id: &str) {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.loaded_loaders.iter().any(|id| id == loader_id)
+        {
+            if guard.loaded_loaders.len() >= MAX_TRACKED_LOADERS {
+                guard.loaded_loaders.pop_front();
+            }
+            guard.loaded_loaders.push_back(loader_id.to_owned());
+        }
+        self.notify.notify_waiters();
     }
-    Ok(())
+
+    fn mark_failed(&self, loader_id: &str, error_text: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.failed_loaders.len() >= MAX_TRACKED_LOADERS
+                && let Some(first) = guard.failed_loaders.keys().next().cloned()
+            {
+                guard.failed_loaders.remove(&first);
+            }
+            guard
+                .failed_loaders
+                .insert(loader_id.to_owned(), error_text.to_owned());
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn record_blocked_document(&self, err: &BrowserError) {
+        if let Ok(mut guard) = self.state.lock()
+            && guard.blocked_document.is_none()
+        {
+            guard.blocked_document = Some(BlockedDocumentReason::from_error(err));
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn clear_blocked_document(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.blocked_document = None;
+        }
+    }
+
+    fn take_blocked_document(&self) -> Option<BrowserError> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.blocked_document.take())
+            .map(BlockedDocumentReason::into_error)
+    }
+
+    fn mark_closed(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.transport_closed = true;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn check_loader(&self, loader_id: &str) -> Option<Result<(), BrowserError>> {
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return Some(Err(BrowserError::Poisoned)),
+        };
+        if let Some(err_text) = guard.failed_loaders.remove(loader_id) {
+            if let Some(blocked) = guard.blocked_document.take() {
+                return Some(Err(blocked.into_error()));
+            }
+            return Some(Err(BrowserError::NavigationFailed { reason: err_text }));
+        }
+        if guard.loaded_loaders.iter().any(|id| id == loader_id) {
+            return Some(Ok(()));
+        }
+        if guard.transport_closed {
+            return Some(Err(BrowserError::Transport("CDP pipe closed".into())));
+        }
+        None
+    }
 }
 
-async fn resolve_page_target_ws(browser_ws: &Url) -> Result<Url, BrowserError> {
-    let port = browser_ws
-        .port()
-        .ok_or(BrowserError::InvalidDevToolsEndpoint)?;
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(CDP_TIMEOUT)
-        .build()
-        .map_err(|e| BrowserError::Transport(e.to_string()))?;
-    let targets: Vec<serde_json::Value> = client
-        .get(&list_url)
-        .send()
-        .await
-        .map_err(|e| BrowserError::Transport(e.to_string()))?
-        .json()
-        .await
-        .map_err(|e| BrowserError::Transport(e.to_string()))?;
-    let page_ws_str = targets
-        .iter()
-        .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
-        .and_then(|t| t.get("webSocketDebuggerUrl"))
-        .and_then(|v| v.as_str())
-        .ok_or(BrowserError::InvalidDevToolsEndpoint)?;
-    let page_ws = Url::parse(page_ws_str).map_err(|_| BrowserError::InvalidDevToolsEndpoint)?;
-    ensure_loopback_ws(&page_ws)?;
-    Ok(page_ws)
+enum OutboundCdp {
+    Command {
+        id: u64,
+        session_id: Option<String>,
+        method: String,
+        params: serde_json::Value,
+        reply: oneshot::Sender<Result<serde_json::Value, BrowserError>>,
+    },
+    Internal {
+        id: u64,
+        session_id: Option<String>,
+        method: String,
+        params: serde_json::Value,
+    },
 }
 
-struct OutboundCdp {
-    id: u64,
-    payload: String,
-    reply: oneshot::Sender<Result<serde_json::Value, BrowserError>>,
-}
-
-/// WebSocket-backed CDP transport using `tokio-tungstenite` over loopback.
-struct WsCdpTransport {
-    next_id: AtomicU64,
+/// Private-pipe CDP transport using NUL-delimited JSON messages over inherited
+/// anonymous pipes (`--remote-debugging-pipe`), with pre-request `Fetch` SSRF
+/// interception on the main page and every auto-attached child target.
+pub(crate) struct PipeCdpTransport {
+    next_id: Arc<AtomicU64>,
+    page_session_id: String,
     tx: mpsc::UnboundedSender<OutboundCdp>,
     console: Arc<Mutex<VecDeque<BrowserConsoleEntry>>>,
+    nav: Arc<NavTracker>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     child: Mutex<Option<tokio::process::Child>>,
 }
 
-impl WsCdpTransport {
-    async fn connect(ws_url: &Url, child: tokio::process::Child) -> Result<Self, BrowserError> {
-        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url.as_str())
-            .await
-            .map_err(|e| BrowserError::Transport(e.to_string()))?;
-        let (mut sink, mut stream) = ws_stream.split();
+impl PipeCdpTransport {
+    pub(crate) async fn start<R, W>(
+        reader: R,
+        mut writer: W,
+        child: Option<tokio::process::Child>,
+        policy: BrowserPolicy,
+        net: Arc<dyn Net>,
+    ) -> Result<Self, BrowserError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        let next_id = Arc::new(AtomicU64::new(1));
         let (tx, mut rx) = mpsc::unbounded_channel::<OutboundCdp>();
         let console: Arc<Mutex<VecDeque<BrowserConsoleEntry>>> = Arc::default();
-        let console_bg = Arc::clone(&console);
+        let nav: Arc<NavTracker> = Arc::default();
+        let main_session_slot: Arc<Mutex<Option<String>>> = Arc::default();
 
-        // Single connection task owns the WebSocket and pending request map;
-        // aborted and awaited on `close()` or aborted on `Drop`.
+        let tx_bg = tx.clone();
+        let next_id_bg = Arc::clone(&next_id);
+        let console_bg = Arc::clone(&console);
+        let nav_bg = Arc::clone(&nav);
+        let main_session_bg = Arc::clone(&main_session_slot);
+
+        // Single connection task owns the pipe reader/writer, pending map, and
+        // `JoinSet` of in-flight Fetch URL validations; aborted and awaited on
+        // `close()` or aborted on `Drop`.
         let task = tokio::spawn(async move {
+            let mut buf_reader = BufReader::new(reader);
             let mut pending: BTreeMap<
                 u64,
                 oneshot::Sender<Result<serde_json::Value, BrowserError>>,
             > = BTreeMap::new();
+            let mut fetch_enabled_sessions: BTreeSet<String> = BTreeSet::new();
+            let mut fetch_tasks: JoinSet<()> = JoinSet::new();
+
             loop {
                 tokio::select! {
                     cmd = rx.recv() => {
                         let Some(cmd) = cmd else {
-                            sink.close().await.ignore();
                             break;
                         };
-                        pending.insert(cmd.id, cmd.reply);
-                        if let Err(err) = sink.send(WsMessage::Text(cmd.payload.into())).await {
-                            if let Some(waiter) = pending.remove(&cmd.id) {
+                        let (id, session_id, method, params, reply) = match cmd {
+                            OutboundCdp::Command { id, session_id, method, params, reply } => {
+                                (id, session_id, method, params, Some(reply))
+                            }
+                            OutboundCdp::Internal { id, session_id, method, params } => {
+                                (id, session_id, method, params, None)
+                            }
+                        };
+                        let payload = encode_cdp_command(id, session_id.as_deref(), &method, params);
+                        if let Some(reply) = reply {
+                            pending.insert(id, reply);
+                        }
+                        if let Err(err) = write_nul_frame(&mut writer, payload.as_bytes()).await {
+                            if let Some(waiter) = pending.remove(&id) {
                                 waiter.send(Err(BrowserError::Transport(err.to_string()))).ignore();
                             }
                             break;
                         }
                     }
-                    incoming = stream.next() => {
-                        let Some(frame) = incoming else {
-                            break;
-                        };
+                    frame = read_nul_frame(&mut buf_reader, MAX_CDP_FRAME_BYTES) => {
                         match frame {
-                            Ok(WsMessage::Text(text)) => {
-                                handle_cdp_frame(&text, &mut pending, &console_bg);
+                            Ok(Some(bytes)) => {
+                                if let Ok(text) = std::str::from_utf8(&bytes) {
+                                    handle_cdp_frame(
+                                        text,
+                                        &mut pending,
+                                        &console_bg,
+                                        &nav_bg,
+                                        &main_session_bg,
+                                        &mut fetch_enabled_sessions,
+                                        &mut fetch_tasks,
+                                        &tx_bg,
+                                        &next_id_bg,
+                                        &policy,
+                                        &net,
+                                    );
+                                }
                             }
-                            Ok(WsMessage::Close(_)) => break,
-                            Ok(_) => {}
+                            Ok(None) => break,
                             Err(err) => {
                                 for (_, waiter) in std::mem::take(&mut pending) {
                                     waiter.send(Err(BrowserError::Transport(err.to_string()))).ignore();
@@ -711,29 +990,238 @@ impl WsCdpTransport {
                             }
                         }
                     }
+                    Some(_) = fetch_tasks.join_next(), if !fetch_tasks.is_empty() => {}
                 }
             }
+            fetch_tasks.abort_all();
+            nav_bg.mark_closed();
             for (_, waiter) in pending {
                 waiter
-                    .send(Err(BrowserError::Transport("CDP connection closed".into())))
+                    .send(Err(BrowserError::Transport("CDP pipe closed".into())))
                     .ignore();
             }
         });
 
-        Ok(Self {
-            next_id: AtomicU64::new(1),
+        let mut transport = Self {
+            next_id,
+            page_session_id: String::new(),
             tx,
             console,
+            nav,
             task: Mutex::new(Some(task)),
-            child: Mutex::new(Some(child)),
-        })
+            child: Mutex::new(child),
+        };
+
+        let init_result = async {
+            let target_id = transport.discover_or_create_page_target().await?;
+            let attach = transport
+                .send_raw(
+                    None,
+                    "Target.attachToTarget",
+                    serde_json::json!({
+                        "targetId": target_id,
+                        "flatten": true,
+                    }),
+                )
+                .await?;
+            let page_session_id = attach
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    BrowserError::Transport("Target.attachToTarget returned no sessionId".into())
+                })?
+                .to_owned();
+            if let Ok(mut guard) = main_session_slot.lock() {
+                *guard = Some(page_session_id.clone());
+            }
+            transport.page_session_id = page_session_id;
+
+            // Enable auto-attach for subframes/workers/popups so every new target
+            // gets pre-request Fetch interception before running any code.
+            transport
+                .send_raw(
+                    None,
+                    "Target.setAutoAttach",
+                    serde_json::json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": true,
+                        "flatten": true,
+                    }),
+                )
+                .await?;
+
+            // Enable pre-request Fetch interception on the page target BEFORE any navigation.
+            transport
+                .send(
+                    "Fetch.enable",
+                    serde_json::json!({
+                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
+                    }),
+                )
+                .await?;
+            transport.send("Page.enable", serde_json::json!({})).await?;
+            transport
+                .send(
+                    "Page.setLifecycleEventsEnabled",
+                    serde_json::json!({ "enabled": true }),
+                )
+                .await?;
+            transport
+                .send("Network.enable", serde_json::json!({}))
+                .await?;
+            transport
+                .send("Runtime.enable", serde_json::json!({}))
+                .await?;
+            transport.send("Log.enable", serde_json::json!({})).await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = init_result {
+            transport.close().await;
+            return Err(err);
+        }
+
+        Ok(transport)
+    }
+
+    async fn discover_or_create_page_target(&self) -> Result<String, BrowserError> {
+        let targets = self
+            .send_raw(None, "Target.getTargets", serde_json::json!({}))
+            .await?;
+        if let Some(target_id) = targets
+            .get("targetInfos")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+                    .and_then(|t| t.get("targetId"))
+                    .and_then(|v| v.as_str())
+            })
+        {
+            return Ok(target_id.to_owned());
+        }
+        let created = self
+            .send_raw(
+                None,
+                "Target.createTarget",
+                serde_json::json!({ "url": "about:blank" }),
+            )
+            .await?;
+        created
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                BrowserError::Transport("Target.createTarget returned no targetId".into())
+            })
+    }
+
+    async fn send_raw(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, BrowserError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(OutboundCdp::Command {
+                id,
+                session_id: session_id.map(str::to_owned),
+                method: method.to_owned(),
+                params,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrowserError::Transport("CDP channel closed".into()))?;
+        tokio::time::timeout(CDP_TIMEOUT, reply_rx)
+            .await
+            .map_err(|_| BrowserError::Timeout(method.to_owned()))?
+            .map_err(|_| BrowserError::Transport("CDP responder dropped".into()))?
     }
 }
 
+fn encode_cdp_command(
+    id: u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: serde_json::Value,
+) -> String {
+    match session_id {
+        Some(sid) if !sid.is_empty() => serde_json::json!({
+            "id": id,
+            "sessionId": sid,
+            "method": method,
+            "params": params,
+        })
+        .to_string(),
+        _ => serde_json::json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string(),
+    }
+}
+
+async fn write_nul_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), std::io::Error> {
+    writer.write_all(bytes).await?;
+    writer.write_all(&[0u8]).await?;
+    writer.flush().await
+}
+
+async fn read_nul_frame<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, BrowserError> {
+    let mut out = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| BrowserError::Transport(e.to_string()))?;
+        if available.is_empty() {
+            return Ok(if out.is_empty() { None } else { Some(out) });
+        }
+        if let Some(pos) = available.iter().position(|&b| b == 0) {
+            if out.len() + pos > max_bytes {
+                return Err(BrowserError::Transport(
+                    "CDP frame exceeded maximum size".into(),
+                ));
+            }
+            out.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            return Ok(Some(out));
+        }
+        let len = available.len();
+        if out.len() + len > max_bytes {
+            return Err(BrowserError::Transport(
+                "CDP frame exceeded maximum size".into(),
+            ));
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_cdp_frame(
     text: &str,
     pending: &mut BTreeMap<u64, oneshot::Sender<Result<serde_json::Value, BrowserError>>>,
     console: &Mutex<VecDeque<BrowserConsoleEntry>>,
+    nav: &Arc<NavTracker>,
+    main_session: &Mutex<Option<String>>,
+    fetch_enabled_sessions: &mut BTreeSet<String>,
+    fetch_tasks: &mut JoinSet<()>,
+    tx: &mpsc::UnboundedSender<OutboundCdp>,
+    next_id: &Arc<AtomicU64>,
+    policy: &BrowserPolicy,
+    net: &Arc<dyn Net>,
 ) {
     let Ok(msg) = serde_json::from_str::<serde_json::Value>(text) else {
         return;
@@ -765,6 +1253,141 @@ fn handle_cdp_frame(
     let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
         return;
     };
+    let event_session_id = msg
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+
+    match method {
+        "Fetch.requestPaused" => {
+            let Some(request_id) = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            let req_url = msg
+                .pointer("/params/request/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            let resource_type = msg
+                .pointer("/params/resourceType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Other")
+                .to_owned();
+            let policy = policy.clone();
+            let net = Arc::clone(net);
+            let tx = tx.clone();
+            let next_id = Arc::clone(next_id);
+            let nav = Arc::clone(nav);
+            fetch_tasks.spawn(async move {
+                let decision = validate_intercepted_request_url(
+                    &req_url,
+                    &resource_type,
+                    &policy,
+                    net.as_ref(),
+                )
+                .await;
+                let (reply_method, reply_params) = match decision {
+                    Ok(()) => (
+                        "Fetch.continueRequest".to_owned(),
+                        serde_json::json!({ "requestId": request_id }),
+                    ),
+                    Err(err) => {
+                        if resource_type.eq_ignore_ascii_case("Document") {
+                            nav.record_blocked_document(&err);
+                        }
+                        (
+                            "Fetch.failRequest".to_owned(),
+                            serde_json::json!({
+                                "requestId": request_id,
+                                "errorReason": "BlockedByClient",
+                            }),
+                        )
+                    }
+                };
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                tx.send(OutboundCdp::Internal {
+                    id,
+                    session_id: event_session_id,
+                    method: reply_method,
+                    params: reply_params,
+                })
+                .ignore();
+            });
+            return;
+        }
+        "Target.attachedToTarget" => {
+            let Some(child_session_id) = msg
+                .pointer("/params/sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            let waiting = msg
+                .pointer("/params/waitingForDebugger")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let is_main = main_session
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .is_some_and(|main_id| main_id == child_session_id);
+            if !is_main && fetch_enabled_sessions.insert(child_session_id.clone()) {
+                let fetch_id = next_id.fetch_add(1, Ordering::Relaxed);
+                tx.send(OutboundCdp::Internal {
+                    id: fetch_id,
+                    session_id: Some(child_session_id.clone()),
+                    method: "Fetch.enable".into(),
+                    params: serde_json::json!({
+                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
+                    }),
+                })
+                .ignore();
+            }
+            if waiting {
+                let resume_id = next_id.fetch_add(1, Ordering::Relaxed);
+                tx.send(OutboundCdp::Internal {
+                    id: resume_id,
+                    session_id: Some(child_session_id),
+                    method: "Runtime.runIfWaitingForDebugger".into(),
+                    params: serde_json::json!({}),
+                })
+                .ignore();
+            }
+            return;
+        }
+        "Page.lifecycleEvent" => {
+            let name = msg
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if name == "load"
+                && let Some(loader_id) = msg.pointer("/params/loaderId").and_then(|v| v.as_str())
+                && !loader_id.is_empty()
+            {
+                nav.mark_loaded(loader_id);
+            }
+            return;
+        }
+        "Network.loadingFailed" => {
+            if let Some(request_id) = msg.pointer("/params/requestId").and_then(|v| v.as_str())
+                && !request_id.is_empty()
+            {
+                let error_text = msg
+                    .pointer("/params/errorText")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("navigation failed");
+                nav.mark_failed(request_id, error_text);
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let entry = match method {
         "Runtime.consoleAPICalled" => {
             let level = msg
@@ -826,7 +1449,7 @@ fn handle_cdp_frame(
     }
 }
 
-impl CdpTransport for WsCdpTransport {
+impl CdpTransport for PipeCdpTransport {
     fn send<'a>(
         &'a self,
         method: &'a str,
@@ -834,26 +1457,40 @@ impl CdpTransport for WsCdpTransport {
     ) -> BrowserFuture<'a, Result<serde_json::Value, BrowserError>> {
         let method_owned = method.to_owned();
         Box::pin(async move {
-            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            let payload = serde_json::json!({
-                "id": id,
-                "method": method_owned,
-                "params": params,
-            })
-            .to_string();
-            let (reply_tx, reply_rx) = oneshot::channel();
-            self.tx
-                .send(OutboundCdp {
-                    id,
-                    payload,
-                    reply: reply_tx,
-                })
-                .map_err(|_| BrowserError::Transport("CDP channel closed".into()))?;
-            tokio::time::timeout(CDP_TIMEOUT, reply_rx)
+            self.send_raw(Some(&self.page_session_id), &method_owned, params)
                 .await
-                .map_err(|_| BrowserError::Timeout(method_owned.clone()))?
-                .map_err(|_| BrowserError::Transport("CDP responder dropped".into()))?
         })
+    }
+
+    fn wait_for_navigation<'a>(
+        &'a self,
+        _frame_id: &'a str,
+        loader_id: &'a str,
+    ) -> BrowserFuture<'a, Result<(), BrowserError>> {
+        let loader_id = loader_id.to_owned();
+        Box::pin(async move {
+            tokio::time::timeout(CDP_TIMEOUT, async {
+                loop {
+                    let notified = self.nav.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if let Some(result) = self.nav.check_loader(&loader_id) {
+                        return result;
+                    }
+                    notified.await;
+                }
+            })
+            .await
+            .map_err(|_| BrowserError::Timeout("Page.lifecycleEvent(load)".into()))?
+        })
+    }
+
+    fn clear_blocked_document_error(&self) {
+        self.nav.clear_blocked_document();
+    }
+
+    fn take_blocked_document_error(&self) -> Option<BrowserError> {
+        self.nav.take_blocked_document()
     }
 
     fn console_entries(&self) -> Vec<BrowserConsoleEntry> {
@@ -879,12 +1516,12 @@ impl CdpTransport for WsCdpTransport {
     }
 }
 
-impl Drop for WsCdpTransport {
+impl Drop for PipeCdpTransport {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.task.lock()
             && let Some(handle) = guard.take()
         {
-            // Explicitly abort the background WebSocket loop when dropped synchronously.
+            // Explicitly abort the background pipe loop when dropped synchronously.
             handle.abort();
         }
         if let Ok(mut guard) = self.child.lock()
@@ -972,7 +1609,7 @@ impl BrowserManager {
     pub async fn handle(
         &self,
         request: BrowserRequest,
-        net: &dyn Net,
+        net: Arc<dyn Net>,
         use_for: Option<&a206_broker::UseFor>,
     ) -> Result<HostReply, HostFailure> {
         self.dispatch(request, net, use_for)
@@ -984,29 +1621,30 @@ impl BrowserManager {
     async fn dispatch(
         &self,
         request: BrowserRequest,
-        net: &dyn Net,
+        net: Arc<dyn Net>,
         use_for: Option<&a206_broker::UseFor>,
     ) -> Result<BrowserReply, BrowserError> {
         match request {
-            BrowserRequest::OpenSession => self.open_session().await,
+            BrowserRequest::OpenSession => self.open_session(net).await,
+            BrowserRequest::OpenAndNavigate { url } => self.open_and_navigate(&url, net).await,
             BrowserRequest::Navigate { session_id, url } => {
-                self.navigate(&session_id, &url, net).await
+                self.navigate(&session_id, &url, net.as_ref()).await
             }
             BrowserRequest::Snapshot {
                 session_id,
                 max_chars,
-            } => self.snapshot(&session_id, max_chars, net).await,
+            } => self.snapshot(&session_id, max_chars, net.as_ref()).await,
             BrowserRequest::Click {
                 session_id,
                 selector,
-            } => self.click(&session_id, &selector).await,
+            } => self.click(&session_id, &selector, net.as_ref()).await,
             BrowserRequest::Type {
                 session_id,
                 selector,
                 text,
                 clear_first,
             } => {
-                self.type_text(&session_id, &selector, &text, clear_first)
+                self.type_text(&session_id, &selector, &text, clear_first, net.as_ref())
                     .await
             }
             BrowserRequest::FillSecret {
@@ -1015,8 +1653,15 @@ impl BrowserManager {
                 selector,
                 credential_name,
             } => {
-                self.fill_secret(&session_id, &origin, &selector, &credential_name, use_for)
-                    .await
+                self.fill_secret(
+                    &session_id,
+                    &origin,
+                    &selector,
+                    &credential_name,
+                    net.as_ref(),
+                    use_for,
+                )
+                .await
             }
             BrowserRequest::Screenshot {
                 session_id,
@@ -1047,29 +1692,46 @@ impl BrowserManager {
             .map(|s| s.profile_path())
     }
 
-    async fn open_session(&self) -> Result<BrowserReply, BrowserError> {
-        {
-            let guard = self.sessions.lock().map_err(|_| BrowserError::Poisoned)?;
-            if guard.len() >= MAX_SESSIONS {
-                return Err(BrowserError::TooManySessions);
-            }
+    #[cfg(test)]
+    pub(crate) fn session_count(&self) -> usize {
+        self.sessions.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    fn check_session_capacity(&self) -> Result<(), BrowserError> {
+        let guard = self.sessions.lock().map_err(|_| BrowserError::Poisoned)?;
+        if guard.len() >= MAX_SESSIONS {
+            return Err(BrowserError::TooManySessions);
         }
+        Ok(())
+    }
+
+    async fn create_unregistered_session(
+        &self,
+        net: Arc<dyn Net>,
+    ) -> Result<Arc<BrowserSession>, BrowserError> {
+        self.check_session_capacity()?;
         let profile = IsolatedProfile::create(&self.profile_root)?;
-        let transport = self.launcher.launch(profile.path()).await?;
+        let transport = self
+            .launcher
+            .launch(profile.path(), &self.policy, net)
+            .await?;
         let session_id = format!("br-{}", uuid::Uuid::new_v4().simple());
-        let session = Arc::new(BrowserSession {
-            id: session_id.clone(),
+        Ok(Arc::new(BrowserSession {
+            id: session_id,
             _profile: profile,
             transport,
             gate: Mutex::new(SessionGateState::default()),
-        });
+        }))
+    }
+
+    async fn register_session(&self, session: &Arc<BrowserSession>) -> Result<(), BrowserError> {
         // Never hold the std lock across an await: decide first, close after.
         let full = {
             let mut guard = self.sessions.lock().map_err(|_| BrowserError::Poisoned)?;
             if guard.len() >= MAX_SESSIONS {
                 true
             } else {
-                guard.insert(session_id.clone(), Arc::clone(&session));
+                guard.insert(session.id.clone(), Arc::clone(session));
                 false
             }
         };
@@ -1077,10 +1739,42 @@ impl BrowserManager {
             session.transport.close().await;
             return Err(BrowserError::TooManySessions);
         }
+        Ok(())
+    }
+
+    async fn open_session(&self, net: Arc<dyn Net>) -> Result<BrowserReply, BrowserError> {
+        let session = self.create_unregistered_session(net).await?;
+        self.register_session(&session).await?;
         Ok(BrowserReply::SessionOpened(BrowserSessionInfo {
-            session_id,
+            session_id: session.id.clone(),
             isolated_profile: true,
         }))
+    }
+
+    /// Atomically open a new session and navigate to `raw_url`. The session is
+    /// only registered in `self.sessions` after navigation succeeds; any error
+    /// or cancellation drops the new process and profile without consuming a slot.
+    async fn open_and_navigate(
+        &self,
+        raw_url: &str,
+        net: Arc<dyn Net>,
+    ) -> Result<BrowserReply, BrowserError> {
+        let validated = validate_navigation_url(raw_url, &self.policy, net.as_ref()).await?;
+        let session = self.create_unregistered_session(Arc::clone(&net)).await?;
+        match self
+            .navigate_session(&session, validated, net.as_ref())
+            .await
+        {
+            Ok(nav) => {
+                self.register_session(&session).await?;
+                Ok(BrowserReply::Navigated(nav))
+            }
+            Err(err) => {
+                session.transport.close().await;
+                drop(session);
+                Err(err)
+            }
+        }
     }
 
     async fn navigate(
@@ -1091,7 +1785,18 @@ impl BrowserManager {
     ) -> Result<BrowserReply, BrowserError> {
         let validated = validate_navigation_url(raw_url, &self.policy, net).await?;
         let session = self.get_session(session_id)?;
-        session
+        let nav = self.navigate_session(&session, validated, net).await?;
+        Ok(BrowserReply::Navigated(nav))
+    }
+
+    async fn navigate_session(
+        &self,
+        session: &BrowserSession,
+        validated: ValidatedUrl,
+        net: &dyn Net,
+    ) -> Result<BrowserNavigation, BrowserError> {
+        session.transport.clear_blocked_document_error();
+        let nav_reply = session
             .transport
             .send(
                 "Page.navigate",
@@ -1099,13 +1804,51 @@ impl BrowserManager {
             )
             .await?;
 
+        // CDP reports navigation failures (connection refused, DNS error,
+        // blocked request, etc.) via `errorText` in a normal result payload.
+        if let Some(error_text) = nav_reply
+            .get("errorText")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(blocked) = session.transport.take_blocked_document_error() {
+                return Err(blocked);
+            }
+            return Err(BrowserError::NavigationFailed {
+                reason: error_text.to_owned(),
+            });
+        }
+
+        // Cross-document navigations return `loaderId`; wait for that loader's
+        // readiness before inspecting. Same-document navigations omit `loaderId`.
+        if let Some(loader_id) = nav_reply
+            .get("loaderId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let frame_id = nav_reply
+                .get("frameId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            session
+                .transport
+                .wait_for_navigation(frame_id, loader_id)
+                .await?;
+        }
+
+        if let Some(blocked) = session.transport.take_blocked_document_error() {
+            return Err(blocked);
+        }
+
         let inspected = inspect_page(session.transport.as_ref(), DEFAULT_SNAPSHOT_CHARS).await?;
-        // Re-validate final landed URL to catch HTTP/JS redirects to disallowed schemes or private IPs.
-        let final_validated = if inspected.url.is_empty() || inspected.url == "about:blank" {
-            validated
-        } else {
-            validate_navigation_url(&inspected.url, &self.policy, net).await?
-        };
+        if inspected.url.is_empty() || inspected.url == "about:blank" {
+            return Err(BrowserError::NavigationFailed {
+                reason: "navigation did not leave about:blank".into(),
+            });
+        }
+
+        // Defense-in-depth: re-validate the landed URL even after pre-request interception.
+        let final_validated = validate_navigation_url(&inspected.url, &self.policy, net).await?;
         let stop = detect_stop_reason(&PageSignals {
             url: final_validated.url.as_str(),
             title: &inspected.title,
@@ -1117,14 +1860,14 @@ impl BrowserManager {
             Some((r, d)) => (Some(r), Some(d)),
             None => (None, None),
         };
-        Ok(BrowserReply::Navigated(BrowserNavigation {
+        Ok(BrowserNavigation {
             session_id: session.id.clone(),
             url: final_validated.url.into(),
             origin: final_validated.origin,
             title: inspected.title,
             stop_reason,
             stop_detail,
-        }))
+        })
     }
 
     async fn snapshot(
@@ -1170,23 +1913,22 @@ impl BrowserManager {
         }))
     }
 
-    async fn click(&self, session_id: &str, selector: &str) -> Result<BrowserReply, BrowserError> {
+    async fn click(
+        &self,
+        session_id: &str,
+        selector: &str,
+        net: &dyn Net,
+    ) -> Result<BrowserReply, BrowserError> {
         validate_selector(selector)?;
         let session = self.get_session(session_id)?;
-        ensure_not_halted(&session)?;
-        let sel_json = serde_json::to_string(selector)
-            .map_err(|e| BrowserError::InvalidInput(e.to_string()))?;
-        let expr = format!(
-            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return {{ found: false }}; el.scrollIntoView({{ block: 'center' }}); el.click(); return {{ found: true, url: location.href, origin: location.origin, title: document.title || '' }}; }})()"
-        );
+        // Re-inspect live page right before clicking so dynamically rendered
+        // checkout forms or CAPTCHAs cannot be acted upon using stale gate state.
+        ensure_live_page_not_halted(&session, &self.policy, net).await?;
+
+        let expr = click_element_script(selector)?;
         let value = eval_json(session.transport.as_ref(), &expr).await?;
-        if !value
-            .get("found")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            return Err(BrowserError::ElementNotFound);
-        }
+        check_click_result(&value)?;
+
         let inspected = inspect_page(session.transport.as_ref(), 4096).await?;
         let stop = detect_stop_reason(&PageSignals {
             url: &inspected.url,
@@ -1216,6 +1958,7 @@ impl BrowserManager {
         selector: &str,
         text: &str,
         clear_first: bool,
+        net: &dyn Net,
     ) -> Result<BrowserReply, BrowserError> {
         validate_selector(selector)?;
         if text.len() > MAX_TYPE_LEN {
@@ -1224,7 +1967,7 @@ impl BrowserManager {
             )));
         }
         let session = self.get_session(session_id)?;
-        ensure_not_halted(&session)?;
+        ensure_live_page_not_halted(&session, &self.policy, net).await?;
         focus_input_element(session.transport.as_ref(), selector, clear_first).await?;
         session
             .transport
@@ -1255,6 +1998,7 @@ impl BrowserManager {
         requested_origin: &str,
         selector: &str,
         credential_name: &str,
+        net: &dyn Net,
         use_for: Option<&a206_broker::UseFor>,
     ) -> Result<BrowserReply, BrowserError> {
         let expected_origin = validate_exact_origin(requested_origin)?;
@@ -1265,7 +2009,7 @@ impl BrowserManager {
             ));
         }
         let session = self.get_session(session_id)?;
-        ensure_not_halted(&session)?;
+        ensure_live_page_not_halted(&session, &self.policy, net).await?;
 
         // Query live origin directly from the page rather than trusting cached metadata.
         let page = read_location(session.transport.as_ref()).await?;
@@ -1284,7 +2028,8 @@ impl BrowserManager {
             .resolve_for_origin(credential_name, &expected_origin, use_for)
             .await?;
 
-        // Focus & clear target input without ever reading back its value.
+        // Focus & clear target input (verifying visibility, editability, and
+        // active focus) without ever reading back its value.
         focus_input_element(session.transport.as_ref(), selector, true).await?;
         // Inject via Input.insertText so the secret never appears in JS source/eval frames.
         session
@@ -1405,6 +2150,34 @@ fn ensure_not_halted(session: &BrowserSession) -> Result<(), BrowserError> {
     Ok(())
 }
 
+/// Check both cached halt state and the current live page before executing any
+/// interactive action (`click`, `type_text`, `fill_secret`).
+async fn ensure_live_page_not_halted(
+    session: &BrowserSession,
+    policy: &BrowserPolicy,
+    net: &dyn Net,
+) -> Result<PageInspection, BrowserError> {
+    ensure_not_halted(session)?;
+    let inspected = inspect_page(session.transport.as_ref(), 4096).await?;
+    if !inspected.url.is_empty() && inspected.url != "about:blank" {
+        validate_navigation_url(&inspected.url, policy, net).await?;
+    }
+    let stop = detect_stop_reason(&PageSignals {
+        url: &inspected.url,
+        title: &inspected.title,
+        text: &inspected.text,
+        markers: &inspected.markers,
+    });
+    if let Some((reason, detail)) = stop {
+        session.set_stopped(Some((reason, detail.clone())))?;
+        return Err(BrowserError::HaltedOnGate {
+            reason: reason.as_str(),
+            detail,
+        });
+    }
+    Ok(inspected)
+}
+
 struct PageLocation {
     url: String,
     origin: String,
@@ -1419,6 +2192,123 @@ struct PageInspection {
     truncated: bool,
     markers: Vec<String>,
     elements: Vec<BrowserElement>,
+}
+
+/// Shared JS visibility + disabled checks embedded in page interaction scripts.
+const JS_CONTROL_HELPERS: &str = r#"
+const isVisible = (el) => {
+    if (!el || !el.isConnected) return false;
+    if (el.closest('[hidden], [inert]')) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+        return false;
+    }
+    const rect = el.getBoundingClientRect();
+    return el.getClientRects().length > 0 && (rect.width > 0 || rect.height > 0);
+};
+const isDisabled = (el) => {
+    if (!el) return true;
+    return Boolean(el.disabled)
+        || (typeof el.matches === 'function' && el.matches(':disabled'))
+        || el.getAttribute('aria-disabled') === 'true';
+};
+const deepActiveElement = () => {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+        active = active.shadowRoot.activeElement;
+    }
+    return active;
+};
+"#;
+
+/// Build the JS evaluation script for clicking the first visible enabled control
+/// matching `selector`.
+pub(crate) fn click_element_script(selector: &str) -> Result<String, BrowserError> {
+    let sel_json =
+        serde_json::to_string(selector).map_err(|e| BrowserError::InvalidInput(e.to_string()))?;
+    Ok(format!(
+        r#"(() => {{
+            {JS_CONTROL_HELPERS}
+            const matches = Array.from(document.querySelectorAll({sel_json}));
+            if (matches.length === 0) return {{ status: 'not_found', found: false }};
+            const el = matches.find(isVisible);
+            if (!el) return {{ status: 'not_visible', found: false, reason: 'matching elements are hidden' }};
+            if (isDisabled(el)) return {{ status: 'disabled', found: false, reason: 'matching element is disabled' }};
+            el.scrollIntoView({{ block: 'center' }});
+            el.click();
+            return {{ status: 'ok', found: true, url: String(location.href || ''), origin: String(location.origin || ''), title: String(document.title || '') }};
+        }})()"#
+    ))
+}
+
+fn check_click_result(value: &serde_json::Value) -> Result<(), BrowserError> {
+    match value.get("status").and_then(|v| v.as_str()) {
+        Some("ok") => Ok(()),
+        Some("not_found") => Err(BrowserError::ElementNotFound),
+        Some(other) => {
+            let reason = value
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(other);
+            Err(BrowserError::ElementNotInteractable(reason.to_owned()))
+        }
+        None => {
+            if value.get("found").and_then(|v| v.as_bool()) == Some(true) {
+                Ok(())
+            } else {
+                Err(BrowserError::ElementNotFound)
+            }
+        }
+    }
+}
+
+/// Build the JS evaluation script for verifying visibility, editability, and
+/// active focus before clearing or typing into `selector`.
+pub(crate) fn focus_input_script(
+    selector: &str,
+    clear_first: bool,
+) -> Result<String, BrowserError> {
+    let sel_json =
+        serde_json::to_string(selector).map_err(|e| BrowserError::InvalidInput(e.to_string()))?;
+    let clear_js = if clear_first {
+        "if ('value' in el) el.value = ''; else if (el.isContentEditable) el.textContent = '';"
+    } else {
+        ""
+    };
+    Ok(format!(
+        r#"(() => {{
+            {JS_CONTROL_HELPERS}
+            const NON_TEXT_INPUTS = new Set(['hidden','button','submit','reset','image','checkbox','radio','file','range','color']);
+            const isEditable = (el) => {{
+                const tag = el.tagName ? el.tagName.toLowerCase() : '';
+                if (el.isContentEditable) return true;
+                if (tag === 'textarea') return true;
+                if (tag === 'input') {{
+                    const type = (el.getAttribute('type') || 'text').toLowerCase();
+                    return !NON_TEXT_INPUTS.has(type);
+                }}
+                return false;
+            }};
+            const matches = Array.from(document.querySelectorAll({sel_json}));
+            if (matches.length === 0) return {{ status: 'not_found', found: false, focused: false }};
+            const el = matches.find(isVisible);
+            if (!el) return {{ status: 'not_visible', found: false, focused: false, reason: 'matching elements are hidden' }};
+            if (isDisabled(el)) return {{ status: 'disabled', found: false, focused: false, reason: 'target input is disabled' }};
+            if (Boolean(el.readOnly) || el.getAttribute('aria-readonly') === 'true') {{
+                return {{ status: 'readonly', found: false, focused: false, reason: 'target input is read-only' }};
+            }}
+            if (!isEditable(el)) {{
+                return {{ status: 'not_editable', found: false, focused: false, reason: 'target element is not an editable input' }};
+            }}
+            el.scrollIntoView({{ block: 'center' }});
+            el.focus();
+            if (deepActiveElement() !== el) {{
+                return {{ status: 'not_focused', found: false, focused: false, reason: 'target input did not receive focus' }};
+            }}
+            {clear_js}
+            return {{ status: 'ok', found: true, focused: true }};
+        }})()"#
+    ))
 }
 
 async fn eval_json(
@@ -1483,41 +2373,193 @@ async fn focus_input_element(
     selector: &str,
     clear_first: bool,
 ) -> Result<(), BrowserError> {
-    let sel_json =
-        serde_json::to_string(selector).map_err(|e| BrowserError::InvalidInput(e.to_string()))?;
-    let clear_js = if clear_first {
-        "if ('value' in el) el.value = '';"
-    } else {
-        ""
-    };
-    let expr = format!(
-        "(() => {{ const el = document.querySelector({sel_json}); if (!el) return {{ found: false }}; el.scrollIntoView({{ block: 'center' }}); el.focus(); {clear_js} return {{ found: true }}; }})()"
-    );
+    let expr = focus_input_script(selector, clear_first)?;
     let value = eval_json(transport, &expr).await?;
-    if !value
-        .get("found")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        return Err(BrowserError::ElementNotFound);
+    match value.get("status").and_then(|v| v.as_str()) {
+        Some("ok") => {
+            if value.get("focused").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(BrowserError::ElementNotInteractable(
+                    "target input did not confirm focus".into(),
+                ));
+            }
+            Ok(())
+        }
+        Some("not_found") => Err(BrowserError::ElementNotFound),
+        Some(other) => {
+            let reason = value
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or(other);
+            Err(BrowserError::ElementNotInteractable(reason.to_owned()))
+        }
+        None => Err(BrowserError::ElementNotInteractable(
+            "target input did not confirm focus".into(),
+        )),
     }
-    Ok(())
 }
 
-async fn inspect_page(
-    transport: &dyn CdpTransport,
-    max_chars: usize,
-) -> Result<PageInspection, BrowserError> {
-    let expr = format!(
+/// Escape an identifier per W3C CSSOM `CSS.escape()` so arbitrary HTML `id` or
+/// tag values containing CSS punctuation round-trip cleanly in selectors.
+pub(crate) fn escape_css_ident(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let chars: Vec<char> = value.chars().collect();
+    let len = chars.len();
+    let first = chars.first().copied();
+    for (i, &ch) in chars.iter().enumerate() {
+        let cp = ch as u32;
+        if cp == 0x0000 {
+            out.push('\u{FFFD}');
+        } else if (0x0001..=0x001F).contains(&cp)
+            || cp == 0x007F
+            || (i == 0 && ch.is_ascii_digit())
+            || (i == 1 && ch.is_ascii_digit() && first == Some('-'))
+        {
+            out.push_str(&format!("\\{cp:x} "));
+        } else if i == 0 && len == 1 && ch == '-' {
+            out.push_str("\\-");
+        } else if cp >= 0x0080 || ch == '-' || ch == '_' || ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('\\');
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Escape a string literal for a double-quoted CSS attribute selector `[name="..."]`.
+pub(crate) fn escape_css_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        let cp = ch as u32;
+        match ch {
+            '\0' => out.push('\u{FFFD}'),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ if (0x0001..=0x001F).contains(&cp) || cp == 0x007F => {
+                out.push_str(&format!("\\{cp:x} "));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// One node along a DOM ancestry chain from document root (or nearest unique
+/// `#id` ancestor) down to an interactive element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DomPathStep {
+    pub tag: String,
+    pub id: String,
+    pub id_unique: bool,
+    pub nth_of_type: usize,
+    pub same_tag_count: usize,
+}
+
+/// Structured DOM facts for one interactive element, used to emit a unique,
+/// properly escaped CSS selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DomElementInfo {
+    pub tag: String,
+    pub id: String,
+    pub id_unique: bool,
+    pub name: String,
+    pub name_unique: bool,
+    pub path: Vec<DomPathStep>,
+}
+
+/// Build an escaped CSS selector that uniquely targets the element described by
+/// `info`, falling back to a position-qualified DOM path (`> tag:nth-of-type(k)`)
+/// whenever `id` and `name` are absent or ambiguous.
+pub(crate) fn build_element_selector(info: &DomElementInfo) -> String {
+    if !info.id.is_empty() && info.id_unique {
+        return format!("#{}", escape_css_ident(&info.id));
+    }
+    if !info.name.is_empty() && info.name_unique {
+        return format!(
+            "{}[name=\"{}\"]",
+            escape_css_ident(&info.tag),
+            escape_css_string(&info.name)
+        );
+    }
+    if info.path.is_empty() {
+        return escape_css_ident(&info.tag);
+    }
+    let mut parts = Vec::with_capacity(info.path.len());
+    for (idx, step) in info.path.iter().enumerate() {
+        if idx == 0 && !step.id.is_empty() && step.id_unique {
+            parts.push(format!("#{}", escape_css_ident(&step.id)));
+        } else if step.same_tag_count > 1 {
+            parts.push(format!(
+                "{}:nth-of-type({})",
+                escape_css_ident(&step.tag),
+                step.nth_of_type.max(1)
+            ));
+        } else {
+            parts.push(escape_css_ident(&step.tag));
+        }
+    }
+    parts.join(" > ")
+}
+
+/// Build the JS evaluation script for `inspect_page`.
+pub(crate) fn inspect_page_script(max_chars: usize) -> String {
+    format!(
         r#"(() => {{
+            {JS_CONTROL_HELPERS}
+            const cssEscape = (v) => {{
+                if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {{
+                    return CSS.escape(v);
+                }}
+                return String(v).replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+            }};
+            const escapeAttr = (v) => String(v)
+                .replace(/\\/g, '\\\\')
+                .replace(/"/g, '\\"')
+                .replace(/\n/g, '\\a ')
+                .replace(/\r/g, '\\d ');
+            const isUnique = (sel, el) => {{
+                try {{
+                    const m = document.querySelectorAll(sel);
+                    return m.length === 1 && m[0] === el;
+                }} catch (_) {{
+                    return false;
+                }}
+            }};
+            const buildPath = (el) => {{
+                const steps = [];
+                let cur = el;
+                while (cur && cur.nodeType === 1) {{
+                    const tag = cur.tagName.toLowerCase();
+                    const id = cur.id || '';
+                    const idUnique = Boolean(id) && isUnique('#' + cssEscape(id), cur);
+                    let nthOfType = 1;
+                    let sameTagCount = 1;
+                    if (cur.parentElement) {{
+                        const siblings = Array.from(cur.parentElement.children)
+                            .filter((c) => c.tagName === cur.tagName);
+                        sameTagCount = siblings.length;
+                        nthOfType = siblings.indexOf(cur) + 1;
+                    }}
+                    steps.push({{ tag, id, idUnique, nthOfType, sameTagCount }});
+                    if (cur !== el && idUnique) break;
+                    cur = cur.parentElement;
+                }}
+                steps.reverse();
+                return steps;
+            }};
             const rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
             const limit = {max_chars};
             const truncated = rawText.length > limit;
             const text = truncated ? rawText.slice(0, limit) : rawText;
             const markers = [];
-            for (const f of document.querySelectorAll('iframe[src], script[src]')) {{
+            for (const f of document.querySelectorAll('iframe[src]')) {{
                 const s = f.getAttribute('src');
-                if (s) markers.push(s);
+                if (s) markers.push('iframe:' + s);
+            }}
+            for (const sEl of document.querySelectorAll('script[src]')) {{
+                const s = sEl.getAttribute('src');
+                if (s) markers.push('script:' + s);
             }}
             for (const el of document.querySelectorAll('[class*="recaptcha"],[class*="hcaptcha"],[class*="turnstile"],[class*="altcha"],altcha-widget,[data-stripe],[autocomplete^="cc-"],input[name*="card"],input[name*="cvv"],input[name*="cvc"]')) {{
                 markers.push([el.tagName, el.className || '', el.getAttribute('autocomplete') || '', el.getAttribute('name') || '', el.hasAttribute('data-stripe') ? 'data-stripe' : ''].join(' '));
@@ -1525,12 +2567,15 @@ async fn inspect_page(
             const elements = [];
             for (const el of document.querySelectorAll('a[href],button,input:not([type="password"]),textarea,select')) {{
                 if (elements.length >= {MAX_ELEMENTS}) break;
+                if (!isVisible(el)) continue;
                 const tag = el.tagName.toLowerCase();
-                const id = el.id ? '#' + el.id : '';
-                const name = el.getAttribute('name') ? '[name="' + el.getAttribute('name') + '"]' : '';
-                const selector = id || (tag + name);
+                const id = el.id || '';
+                const idUnique = Boolean(id) && isUnique('#' + cssEscape(id), el);
+                const name = el.getAttribute('name') || '';
+                const nameUnique = Boolean(name) && isUnique(tag + '[name="' + escapeAttr(name) + '"]', el);
+                const path = buildPath(el);
                 const label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('value') || '').trim().slice(0, 80);
-                elements.push({{ tag, selector, label }});
+                elements.push({{ tag, id, idUnique, name, nameUnique, path, label }});
             }}
             return {{
                 url: String(location.href || ''),
@@ -1542,7 +2587,78 @@ async fn inspect_page(
                 elements
             }};
         }})()"#
-    );
+    )
+}
+
+fn parse_element_item(item: &serde_json::Value) -> Option<BrowserElement> {
+    let tag = item.get("tag")?.as_str()?.to_owned();
+    let label = item
+        .get("label")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let selector = if let Some(path_arr) = item.get("path").and_then(|v| v.as_array()) {
+        let path: Vec<DomPathStep> = path_arr
+            .iter()
+            .filter_map(|step| {
+                Some(DomPathStep {
+                    tag: step.get("tag")?.as_str()?.to_owned(),
+                    id: step
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    id_unique: step
+                        .get("idUnique")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    nth_of_type: step.get("nthOfType").and_then(|v| v.as_u64()).unwrap_or(1)
+                        as usize,
+                    same_tag_count: step
+                        .get("sameTagCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1) as usize,
+                })
+            })
+            .collect();
+        let info = DomElementInfo {
+            tag: tag.clone(),
+            id: item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            id_unique: item
+                .get("idUnique")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            name: item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            name_unique: item
+                .get("nameUnique")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            path,
+        };
+        build_element_selector(&info)
+    } else {
+        item.get("selector")?.as_str()?.to_owned()
+    };
+    Some(BrowserElement {
+        tag,
+        selector,
+        label,
+    })
+}
+
+async fn inspect_page(
+    transport: &dyn CdpTransport,
+    max_chars: usize,
+) -> Result<PageInspection, BrowserError> {
+    let expr = inspect_page_script(max_chars);
     let value = eval_json(transport, &expr).await?;
     let markers = value
         .get("markers")
@@ -1556,21 +2672,7 @@ async fn inspect_page(
     let elements = value
         .get("elements")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    Some(BrowserElement {
-                        tag: item.get("tag")?.as_str()?.to_owned(),
-                        selector: item.get("selector")?.as_str()?.to_owned(),
-                        label: item
-                            .get("label")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or_default()
-                            .to_owned(),
-                    })
-                })
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(parse_element_item).collect())
         .unwrap_or_default();
     Ok(PageInspection {
         url: value

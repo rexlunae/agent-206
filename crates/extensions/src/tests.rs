@@ -1400,6 +1400,12 @@ fn browser_required_capabilities_gate_browser_and_use_secret() {
         &[Capability::Browser]
     );
     assert_eq!(
+        required_capabilities(&HostRequest::Browser(BrowserRequest::OpenAndNavigate {
+            url: "https://example.org".into(),
+        })),
+        &[Capability::Browser]
+    );
+    assert_eq!(
         required_capabilities(&HostRequest::Browser(BrowserRequest::Navigate {
             session_id: "s".into(),
             url: "https://example.org".into(),
@@ -1440,15 +1446,9 @@ fn bundled_browser_wasm_navigates_snapshots_interacts_and_renders_panel() {
     let origin_for_nav = origin.clone();
     let state_nav = std::rc::Rc::clone(&state);
     let (bridge, seen) = mock(move |request| match request {
-        HostRequest::Browser(BrowserRequest::OpenSession) => {
-            HostReply::Browser(BrowserReply::SessionOpened(BrowserSessionInfo {
-                session_id: sid_for_nav.clone(),
-                isolated_profile: true,
-            }))
-        }
-        HostRequest::Browser(BrowserRequest::Navigate { session_id, url }) => {
+        HostRequest::Browser(BrowserRequest::OpenAndNavigate { url }) => {
             HostReply::Browser(BrowserReply::Navigated(BrowserNavigation {
-                session_id: session_id.clone(),
+                session_id: sid_for_nav.clone(),
                 url: url.clone(),
                 origin: origin_for_nav.clone(),
                 title: "Challenge".into(),
@@ -1484,12 +1484,61 @@ fn bundled_browser_wasm_navigates_snapshots_interacts_and_renders_panel() {
     assert!(output.text.contains(&session_id));
     assert!(output.text.contains("STOP [captcha_required]"));
     assert!(output.text.contains("Cloudflare Turnstile"));
-    assert!(
-        seen.borrow()
-            .iter()
-            .any(|r| matches!(r, HostRequest::Browser(BrowserRequest::OpenSession)))
-    );
     assert!(seen.borrow().iter().any(|r| matches!(
+        r,
+        HostRequest::Browser(BrowserRequest::OpenAndNavigate { .. })
+    )));
+    assert!(
+        !seen
+            .borrow()
+            .iter()
+            .any(|r| matches!(r, HostRequest::Browser(BrowserRequest::OpenSession))),
+        "initial navigation must use atomic OpenAndNavigate rather than OpenSession"
+    );
+
+    // Navigating with an existing session_id reuses it via BrowserRequest::Navigate.
+    let origin_reuse = origin.clone();
+    let state_reuse = std::rc::Rc::clone(&state);
+    let (reuse_bridge, reuse_seen) = mock(move |request| match request {
+        HostRequest::Browser(BrowserRequest::Navigate { session_id, url }) => {
+            HostReply::Browser(BrowserReply::Navigated(BrowserNavigation {
+                session_id: session_id.clone(),
+                url: url.clone(),
+                origin: origin_reuse.clone(),
+                title: "Docs".into(),
+                stop_reason: None,
+                stop_detail: None,
+            }))
+        }
+        HostRequest::StateGet { key } => {
+            HostReply::State(state_reuse.borrow().get(key).cloned().map(Into::into))
+        }
+        HostRequest::StatePut { key, value } => {
+            match value {
+                Some(v) => state_reuse.borrow_mut().insert(key.clone(), v.to_vec()),
+                None => state_reuse.borrow_mut().remove(key),
+            };
+            HostReply::Done
+        }
+        _ => HostReply::Failed(HostFailure {
+            code: HostErrorCode::Unsupported,
+            message: "unexpected".into(),
+        }),
+    });
+    let (reuse_outcome, _) = engine::run(
+        browser.wasm,
+        &tool(
+            "browser_navigate",
+            &[
+                ("session_id", Value::Str(session_id.clone())),
+                ("url", Value::Str(format!("{origin}/docs"))),
+            ],
+        ),
+        Limits::default(),
+        reuse_bridge,
+    );
+    assert!(matches!(reuse_outcome, Ok(Outcome::Tool(_))));
+    assert!(reuse_seen.borrow().iter().any(|r| matches!(
         r,
         HostRequest::Browser(BrowserRequest::Navigate { session_id: s, .. }) if s == &session_id
     )));
@@ -1566,6 +1615,39 @@ fn bundled_browser_wasm_navigates_snapshots_interacts_and_renders_panel() {
         r,
         HostRequest::Browser(BrowserRequest::CloseSession { session_id: s }) if s == &session_id
     )));
+}
+
+#[test]
+fn bundled_browser_wasm_failed_initial_navigate_never_opens_or_records_session() {
+    let browser = builtin("agent206.browser").unwrap().unwrap();
+    let (bridge, seen) = mock(|request| match request {
+        HostRequest::Browser(BrowserRequest::OpenAndNavigate { .. }) => {
+            HostReply::Failed(HostFailure {
+                code: HostErrorCode::Denied,
+                message: "destination resolves to a private, reserved or local address".into(),
+            })
+        }
+        other => panic!("unexpected host call on failed initial navigate: {other:?}"),
+    });
+    let (outcome, _) = engine::run(
+        browser.wasm,
+        &tool(
+            "browser_navigate",
+            &[("url", Value::Str("http://127.0.0.1/admin".into()))],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Failed(err)) = outcome else {
+        panic!("expected failure, got {outcome:?}");
+    };
+    assert_eq!(err.code, "denied");
+    assert_eq!(
+        *seen.borrow(),
+        vec![HostRequest::Browser(BrowserRequest::OpenAndNavigate {
+            url: "http://127.0.0.1/admin".into(),
+        })]
+    );
 }
 
 #[test]

@@ -578,6 +578,14 @@ pub mod host {
             _ => Err(unexpected()),
         }
     }
+    /// Atomically open a new isolated browser session and navigate to a
+    /// validated public `http(s)` URL. On failure, no session is leaked.
+    pub fn browser_open_and_navigate(url: &str) -> Result<BrowserNavigation, HostFailure> {
+        match browser(BrowserRequest::OpenAndNavigate { url: url.into() })? {
+            BrowserReply::Navigated(nav) => Ok(nav),
+            _ => Err(unexpected()),
+        }
+    }
     /// Navigate an isolated browser session to a validated public `http(s)` URL.
     pub fn browser_navigate(session_id: &str, url: &str) -> Result<BrowserNavigation, HostFailure> {
         match browser(BrowserRequest::Navigate {

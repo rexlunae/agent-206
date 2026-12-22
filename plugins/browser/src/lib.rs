@@ -54,11 +54,10 @@ fn required<'a>(args: &'a Args, name: &str) -> Result<&'a str, GuestError> {
 
 fn browser_navigate(args: &Args) -> Result<String, GuestError> {
     let url = required(args, "url")?;
-    let session_id = match string_arg(args, "session_id")?.filter(|s| !s.trim().is_empty()) {
-        Some(existing) => existing.to_owned(),
-        None => host::browser_open_session()?.session_id,
+    let nav = match string_arg(args, "session_id")?.filter(|s| !s.trim().is_empty()) {
+        Some(existing) => host::browser_navigate(existing, url)?,
+        None => host::browser_open_and_navigate(url)?,
     };
-    let nav = host::browser_navigate(&session_id, url)?;
     record_session(SessionRecord {
         session_id: nav.session_id.clone(),
         origin: nav.origin.clone(),

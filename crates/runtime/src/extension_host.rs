@@ -1554,7 +1554,7 @@ impl HostCalls {
             }
             HostRequest::Browser(request) => {
                 self.browser
-                    .handle(request, self.net.as_ref(), self.use_for.as_ref())
+                    .handle(request, Arc::clone(&self.net), self.use_for.as_ref())
                     .await
             }
         }
