@@ -414,6 +414,11 @@ mod native {
             /// PEM private key for `--tls-cert`.
             #[arg(long, requires_all = ["listen", "tls_cert"])]
             tls_key: Option<PathBuf>,
+            /// Also serve the Antigravity Connect HTTP+JSON compatibility API
+            /// (docs/cli.md). Off by default; with `--listen` it needs the
+            /// same HTTPS sign-in as the web client.
+            #[arg(long)]
+            compat_antigravity: bool,
         },
         Render {
             output: PathBuf,
@@ -1354,6 +1359,7 @@ mod native {
                     names,
                     tls_cert,
                     tls_key,
+                    compat_antigravity,
                 } = action
                 {
                     use a206_runtime::web::{Certificate, Exposure, NetworkOptions};
@@ -1369,11 +1375,14 @@ mod native {
                         }),
                     };
                     // The bridge offers first-time setup to the browser itself.
-                    return Ok(a206_runtime::web::serve(
+                    return Ok(a206_runtime::web::serve_with(
                         root.clone(),
                         one_gateway(args.remote.clone(), args.gateway.clone())?,
                         static_dir,
                         exposure,
+                        a206_runtime::web::Features {
+                            antigravity_compat: compat_antigravity,
+                        },
                     )
                     .await?);
                 }

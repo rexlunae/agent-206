@@ -130,6 +130,7 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> Option<ErrorKind> {
         crate::web::SignInError,
         crate::web::TlsError,
         crate::web::WebError,
+        crate::web::compat::CompatBackendError,
         a206_broker::BrokerError,
         a206_broker::ClientError,
         crate::extension_host::ExtensionError,
