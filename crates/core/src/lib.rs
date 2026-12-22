@@ -54,9 +54,9 @@ pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
 pub use teams::{AgentTeam, AgentTeamDraft, AgentTeams, TeamMember, TeamRole, ThreadTeam};
 pub use threads::{
-    DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_GROUP_LEN, MAX_THREAD_LIST_LIMIT, MAX_THREAD_TAG_LEN,
-    MAX_THREAD_TAGS, MAX_THREAD_TITLE_LEN, ThreadAnnotationError, ThreadAnnotations,
-    ThreadListFilter, ThreadPage, ThreadSummary,
+    Clearable, DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_GROUP_LEN, MAX_THREAD_LIST_LIMIT,
+    MAX_THREAD_TAG_LEN, MAX_THREAD_TAGS, MAX_THREAD_TITLE_LEN, ThreadAnnotationError,
+    ThreadAnnotations, ThreadListFilter, ThreadPage, ThreadSummary,
 };
 pub use tickets::{
     AgentQueue, Ticket, TicketChange, TicketDraft, TicketHistory, TicketPage, TicketQuery,
@@ -2694,7 +2694,7 @@ pub enum Command {
         #[serde(default)]
         tags: Option<Vec<String>>,
         #[serde(default)]
-        group_id: Option<Option<String>>,
+        group_id: Clearable<String>,
     },
     /// Permanently delete a conversation (GW-009). User-only; refused while
     /// the conversation has an active run (`Running` or `Cancelling`).

@@ -8,6 +8,12 @@ use a206_core::{
 use rusqlite::{Transaction, params, params_from_iter, types::Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Maximum encoded bytes of replayed events returned inside one
+/// `Reply::Subscribed` frame, leaving headroom for the frame envelope under
+/// [`a206_protocol::MAX_FRAME`]. Replays exceeding this return
+/// [`ReplayResult::ResyncRequired`] so the subscriber never disconnects.
+pub const MAX_SUBSCRIBE_REPLAY_BYTES: usize = a206_protocol::MAX_FRAME - 64 * 1024;
+
 pub(super) const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS thread_index(
         id TEXT PRIMARY KEY,
@@ -295,9 +301,19 @@ impl Store {
             .db
             .prepare("SELECT payload FROM events WHERE seq > ?1 ORDER BY seq")?;
         let rows = stmt.query_map([since], |row| row.get::<_, Vec<u8>>(0))?;
-        let events = rows
-            .map(|r| Ok(rmp_serde::from_slice(&r?)?))
-            .collect::<Result<Vec<_>>>()?;
+        let mut events = Vec::new();
+        let mut encoded_bytes = 0usize;
+        for row in rows {
+            let payload = row?;
+            encoded_bytes = encoded_bytes.saturating_add(payload.len());
+            if encoded_bytes > MAX_SUBSCRIBE_REPLAY_BYTES {
+                return Ok(ReplayResult::ResyncRequired {
+                    last_event,
+                    earliest_available: earliest.unwrap_or(last_event),
+                });
+            }
+            events.push(rmp_serde::from_slice(&payload)?);
+        }
         Ok(ReplayResult::Replay { last_event, events })
     }
 
@@ -464,6 +480,51 @@ mod tests {
                 assert_eq!(seqs, vec![4, 5]);
             }
             ReplayResult::ResyncRequired { .. } => panic!("expected replay from 3"),
+        }
+    }
+
+    #[test]
+    fn subscribe_replay_returns_resync_when_encoded_bytes_exceed_frame_budget() {
+        // Retained cursor whose replay fits within the 10,000-event window but
+        // exceeds the framed MessagePack byte budget must return ResyncRequired
+        // rather than producing an unencodable Subscribed reply.
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        let huge_download = a206_core::Download {
+            id: Id::new_v4(),
+            name: "model.gguf".into(),
+            source: "x".repeat(64 * 1024),
+            received: 0,
+            total: Some(1),
+            state: a206_core::DownloadState::Running,
+            error: None,
+            sha256: None,
+            failure: None,
+            joshua_instance: None,
+        };
+        // Persist 80 events of ~64 KiB each (~5.1 MiB > 4 MiB MAX_FRAME).
+        store
+            .persist_all(vec![EventKind::DownloadChanged(huge_download); 80])
+            .unwrap();
+        assert_eq!(store.state.last_event, 80);
+
+        // Replaying from 0 exceeds MAX_SUBSCRIBE_REPLAY_BYTES -> ResyncRequired.
+        assert!(matches!(
+            store.events_for_subscribe(0).unwrap(),
+            ReplayResult::ResyncRequired {
+                last_event: 80,
+                earliest_available: 1,
+            }
+        ));
+
+        // Replaying just the last event (~64 KiB) still fits cleanly.
+        match store.events_for_subscribe(79).unwrap() {
+            ReplayResult::Replay { last_event, events } => {
+                assert_eq!(last_event, 80);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].sequence, 80);
+            }
+            ReplayResult::ResyncRequired { .. } => panic!("small replay should succeed"),
         }
     }
 }

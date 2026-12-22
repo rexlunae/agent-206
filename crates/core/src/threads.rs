@@ -17,6 +17,16 @@ pub const DEFAULT_THREAD_LIST_LIMIT: u32 = 50;
 /// Maximum page size for [`crate::Command::ListThreads`] (GW-008).
 pub const MAX_THREAD_LIST_LIMIT: u32 = 200;
 
+/// Three-state update for an optional field sent over MessagePack or JSON:
+/// leave unchanged, clear to `None`, or set to a new value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Clearable<T> {
+    #[default]
+    Unchanged,
+    Clear,
+    Set(T),
+}
+
 /// User-managed metadata on a conversation (GW-009).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadAnnotations {
@@ -344,5 +354,42 @@ mod tests {
         assert!(!RunState::Complete.is_active());
         assert!(!RunState::Failed.is_active());
         assert!(!RunState::Cancelled.is_active());
+    }
+
+    #[test]
+    fn clearable_group_id_round_trips_all_three_states() {
+        let thread = Id::new_v4();
+        let cases = [
+            Clearable::Unchanged,
+            Clearable::Clear,
+            Clearable::Set("sprint-4".into()),
+        ];
+        for group_id in cases {
+            let cmd = crate::Command::UpdateThreadAnnotations {
+                thread,
+                title: None,
+                archived: None,
+                starred: None,
+                tags: None,
+                group_id: group_id.clone(),
+            };
+            let named = rmp_serde::to_vec_named(&cmd).unwrap();
+            let decoded_named: crate::Command = rmp_serde::from_slice(&named).unwrap();
+            assert_eq!(
+                decoded_named, cmd,
+                "named msgpack mismatch for {group_id:?}"
+            );
+
+            let positional = rmp_serde::to_vec(&cmd).unwrap();
+            let decoded_pos: crate::Command = rmp_serde::from_slice(&positional).unwrap();
+            assert_eq!(
+                decoded_pos, cmd,
+                "positional msgpack mismatch for {group_id:?}"
+            );
+
+            let json = serde_json::to_string(&cmd).unwrap();
+            let decoded_json: crate::Command = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded_json, cmd, "json mismatch for {group_id:?}");
+        }
     }
 }

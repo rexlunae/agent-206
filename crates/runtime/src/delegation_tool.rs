@@ -594,7 +594,7 @@ impl DelegationHost {
                     self.delegator.steer(child.id, message).await?;
                     return Ok(json!({"thread": child.id, "state": "running", "steered": true}));
                 }
-                if self.started(child.id).is_some() {
+                if child.state == RunState::Cancelling || self.started(child.id).is_some() {
                     return Err(fail(DelegationToolError::Busy));
                 }
                 if self.running(&children) >= MAX_RUNNING {
@@ -754,11 +754,12 @@ impl DelegationHost {
             tokio::time::sleep(POLL).await;
         }
     }
-    /// Subagents running, or started here and about to run.
+    /// Subagents active (`Running` or `Cancelling`), or started here and about to run.
     fn running(&self, children: &[Child]) -> usize {
+        let runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
         children
             .iter()
-            .filter(|c| self.state(c) == "running")
+            .filter(|c| c.state.is_active() || runs.active.contains_key(&c.id))
             .count()
     }
     /// Returns once `child` has no run: one this host started ends when its
@@ -771,7 +772,7 @@ impl DelegationHost {
             let (_, children) = self.delegator.family(caller)?;
             let running = children
                 .iter()
-                .any(|c| c.id == child && c.state == RunState::Running);
+                .any(|c| c.id == child && c.state.is_active());
             if !running && self.started(child).is_none() {
                 return Ok(());
             }

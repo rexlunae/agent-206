@@ -1305,6 +1305,10 @@ impl Gateway {
     fn lock(&self) -> Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(poisoned("state"))
     }
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> MutexGuard<'_, Store> {
+        self.lock().unwrap()
+    }
     /// Wakes the automatic catalog refresh when a new broker pairing arrives.
     pub(crate) fn paired_signal(&self) -> Arc<tokio::sync::Notify> {
         self.paired.clone()
@@ -4123,10 +4127,7 @@ impl Gateway {
                     GatewayError::Invalid("thread title must be 1–512 bytes"),
                 )?;
                 not_agent_only(mode)?;
-                let mut thread = Thread::new(title, mode);
-                let created_at = now();
-                thread.created_at = created_at;
-                thread.updated_at = created_at;
+                let mut thread = threads::new_thread(title, mode);
                 let mut store = self.lock()?;
                 // Standalone conversations have no attached project, so grant
                 // only project-independent capabilities from the mode defaults.
@@ -4393,7 +4394,7 @@ impl Gateway {
                 )?;
                 let root = self.fence()?.workspace(&root, create)?;
                 let id = Id::new_v4();
-                let mut manager = Thread::new(format!("{name} · coordinator"), Mode::Plan);
+                let mut manager = threads::new_thread(format!("{name} · coordinator"), Mode::Plan);
                 manager.project = Some(id);
                 let project = Project {
                     id,
@@ -5441,8 +5442,9 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     let stop = gateway.stop_signal();
     let conn_cancel = tokio_util::sync::CancellationToken::new();
-    let subscriptions: Arc<Mutex<BTreeMap<Id, tokio_util::sync::CancellationToken>>> =
+    let subscriptions: Arc<Mutex<BTreeMap<Id, (u64, tokio_util::sync::CancellationToken)>>> =
         Arc::default();
+    let mut next_sub_gen: u64 = 0;
     loop {
         let request = tokio::select! {
             _ = stop.cancelled() => break,
@@ -5453,23 +5455,27 @@ where
             Command::Subscribe { since } => {
                 let sub_id = request.id;
                 let sub_cancel = conn_cancel.child_token();
-                let too_many = {
+                next_sub_gen = next_sub_gen.wrapping_add(1);
+                let sub_gen = next_sub_gen;
+                let reject = {
                     let mut active = subscriptions
                         .lock()
                         .map_err(poisoned("connection subscriptions"))?;
-                    if active.len() >= MAX_CONN_SUBSCRIPTIONS {
-                        true
+                    if active.contains_key(&sub_id) {
+                        Some(GatewayError::Conflict(
+                            "subscription id is already active on this connection",
+                        ))
+                    } else if active.len() >= MAX_CONN_SUBSCRIPTIONS {
+                        Some(GatewayError::Conflict(
+                            "too many active subscriptions on this connection",
+                        ))
                     } else {
-                        active.insert(sub_id, sub_cancel.clone());
-                        false
+                        active.insert(sub_id, (sub_gen, sub_cancel.clone()));
+                        None
                     }
                 };
-                if too_many {
-                    let body = Reply::Error(crate::error::correlated(
-                        "subscribe",
-                        sub_id,
-                        &GatewayError::Conflict("too many active subscriptions on this connection"),
-                    ));
+                if let Some(error) = reject {
+                    let body = Reply::Error(crate::error::correlated("subscribe", sub_id, &error));
                     sender
                         .send((Response { id: sub_id, body }, StopAfterReply(None)))
                         .await
@@ -5514,72 +5520,91 @@ where
                                 replay,
                                 mut live,
                             }) => {
-                                if sender
-                                    .send((
-                                        Response {
-                                            id: sub_id,
-                                            body: Reply::Subscribed {
-                                                subscription: sub_id,
-                                                last_event,
-                                                replay,
+                                let ack = Response {
+                                    id: sub_id,
+                                    body: Reply::Subscribed {
+                                        subscription: sub_id,
+                                        last_event,
+                                        replay,
+                                    },
+                                };
+                                let fits_frame = a206_protocol::encoded_size(&ack).is_ok_and(
+                                    |size| size <= a206_protocol::HEADER + a206_protocol::MAX_FRAME,
+                                );
+                                if !fits_frame {
+                                    sender
+                                        .send((
+                                            Response {
+                                                id: sub_id,
+                                                body: Reply::ResyncRequired {
+                                                    last_event,
+                                                    earliest_available: last_event,
+                                                },
                                             },
-                                        },
-                                        StopAfterReply(None),
-                                    ))
-                                    .await
-                                    .is_ok()
-                                {
-                                    loop {
-                                        let pushed = tokio::select! {
-                                            _ = sub_cancel.cancelled() => break,
-                                            _ = stop_signal.cancelled() => break,
-                                            item = live.recv() => item,
-                                        };
-                                        match pushed {
-                                            Ok(event) => {
-                                                if sender
-                                                    .send((
-                                                        Response {
-                                                            id: sub_id,
-                                                            body: Reply::EventPush(event),
-                                                        },
-                                                        StopAfterReply(None),
-                                                    ))
-                                                    .await
-                                                    .is_err()
-                                                {
+                                            StopAfterReply(None),
+                                        ))
+                                        .await
+                                        .map_err(|_| GatewayError::ReplyChannel)
+                                } else {
+                                    if sender.send((ack, StopAfterReply(None))).await.is_ok() {
+                                        loop {
+                                            let pushed = tokio::select! {
+                                                _ = sub_cancel.cancelled() => break,
+                                                _ = stop_signal.cancelled() => break,
+                                                item = live.recv() => item,
+                                            };
+                                            match pushed {
+                                                Ok(event) => {
+                                                    if sender
+                                                        .send((
+                                                            Response {
+                                                                id: sub_id,
+                                                                body: Reply::EventPush(event),
+                                                            },
+                                                            StopAfterReply(None),
+                                                        ))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                                Err(
+                                                    tokio::sync::broadcast::error::RecvError::Lagged(
+                                                        _,
+                                                    ),
+                                                ) => {
+                                                    let last_event = gateway.last_event_sequence();
+                                                    // Writer closing ends the connection anyway.
+                                                    sender
+                                                        .send((
+                                                            Response {
+                                                                id: sub_id,
+                                                                body: Reply::SubscriptionResync {
+                                                                    last_event,
+                                                                },
+                                                            },
+                                                            StopAfterReply(None),
+                                                        ))
+                                                        .await
+                                                        .ignore();
                                                     break;
                                                 }
+                                                Err(
+                                                    tokio::sync::broadcast::error::RecvError::Closed,
+                                                ) => break,
                                             }
-                                            Err(
-                                                tokio::sync::broadcast::error::RecvError::Lagged(_),
-                                            ) => {
-                                                let last_event = gateway.last_event_sequence();
-                                                // Writer closing ends the connection anyway.
-                                                sender
-                                                    .send((
-                                                        Response {
-                                                            id: sub_id,
-                                                            body: Reply::SubscriptionResync {
-                                                                last_event,
-                                                            },
-                                                        },
-                                                        StopAfterReply(None),
-                                                    ))
-                                                    .await
-                                                    .ignore();
-                                                break;
-                                            }
-                                            Err(
-                                                tokio::sync::broadcast::error::RecvError::Closed,
-                                            ) => break,
                                         }
                                     }
+                                    Ok(())
                                 }
-                                Ok(())
                             }
                         };
-                        if let Ok(mut active) = subscriptions.lock() {
+                        if let Ok(mut active) = subscriptions.lock()
+                            && active
+                                .get(&sub_id)
+                                .is_some_and(|(generation, _)| *generation == sub_gen)
+                        {
                             active.remove(&sub_id);
                         }
                         result
@@ -5588,7 +5613,7 @@ where
             }
             Command::Unsubscribe { subscription } => {
                 if let Ok(mut active) = subscriptions.lock()
-                    && let Some(token) = active.remove(&subscription)
+                    && let Some((_, token)) = active.remove(&subscription)
                 {
                     token.cancel();
                 }

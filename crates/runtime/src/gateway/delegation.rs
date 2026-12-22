@@ -194,7 +194,7 @@ pub(super) fn descendants(store: &Store, id: Id) -> Vec<Id> {
 }
 
 impl Gateway {
-    pub(super) fn delegator(&self) -> Delegator {
+    pub(crate) fn delegator(&self) -> Delegator {
         let mut base = self.clone();
         base.tool_hosts = Arc::default();
         base.delegation.host = None;
