@@ -24,6 +24,7 @@ pub mod prompts;
 pub mod search;
 pub mod ssh_host;
 pub mod teams;
+pub mod threads;
 pub mod tickets;
 pub mod tools;
 pub mod triggers;
@@ -52,6 +53,11 @@ pub use profiles::{AgentProfile, AgentProfileDraft, AgentProfiles, ProfileProble
 pub use prompts::{AnswerError, PromptAnswer, PromptOutcome, UserPrompt};
 pub use search::{MessageHit, SearchError};
 pub use teams::{AgentTeam, AgentTeamDraft, AgentTeams, TeamMember, TeamRole, ThreadTeam};
+pub use threads::{
+    DEFAULT_THREAD_LIST_LIMIT, MAX_THREAD_GROUP_LEN, MAX_THREAD_LIST_LIMIT, MAX_THREAD_TAG_LEN,
+    MAX_THREAD_TAGS, MAX_THREAD_TITLE_LEN, ThreadAnnotationError, ThreadAnnotations,
+    ThreadListFilter, ThreadPage, ThreadSummary,
+};
 pub use tickets::{
     AgentQueue, Ticket, TicketChange, TicketDraft, TicketHistory, TicketPage, TicketQuery,
     TicketTrail, TicketView,
@@ -743,9 +749,19 @@ pub enum Role {
 pub enum RunState {
     Idle,
     Running,
+    /// Cancellation has been requested; the run is stopping until it settles
+    /// as [`RunState::Cancelled`] (GW-009).
+    Cancelling,
     Complete,
     Failed,
     Cancelled,
+}
+impl RunState {
+    /// Whether this conversation currently has an active run in flight
+    /// (`Running` or `Cancelling`).
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Running | Self::Cancelling)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextAttachment {
@@ -1294,6 +1310,23 @@ pub struct Thread {
     /// it is stays the ancestor that carries the agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub works_as: Option<Box<agents::ThreadAgent>>,
+    /// User-managed metadata annotations (archive, star, tags, group) (GW-009).
+    #[serde(default, skip_serializing_if = "ThreadAnnotations::is_empty")]
+    pub annotations: ThreadAnnotations,
+    /// Provenance of a forked conversation: `(source_thread_id, up_to_message_id)`
+    /// (RUN-005).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "threads::forked_from_serde"
+    )]
+    pub forked_from: Option<(Id, Option<Id>)>,
+    /// Seconds since the Unix epoch when this thread was created (`0` for legacy threads).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub created_at: u64,
+    /// Seconds since the Unix epoch when this thread last changed (`0` for legacy threads).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub updated_at: u64,
 }
 /// Most bytes of a helper report's `status`.
 pub const MAX_REPORT_STATUS: usize = 280;
@@ -1356,6 +1389,9 @@ pub struct MemoryFlush {
 fn is_default_approval(mode: &ApprovalMode) -> bool {
     *mode == ApprovalMode::default()
 }
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 impl Thread {
     /// The user's setting of tool `name`, which uses `capabilities`: in an
@@ -1412,6 +1448,12 @@ impl Thread {
             .find(|m| m.compaction.is_some())
             .map(|m| m.id)
     }
+    /// Effective last-activity timestamp in seconds since the Unix epoch,
+    /// falling back to the latest message timestamp for legacy threads.
+    pub fn effective_updated_at(&self) -> u64 {
+        let last_msg = self.messages.last().map_or(0, |m| m.at);
+        self.updated_at.max(self.created_at).max(last_msg)
+    }
     pub fn new(title: String, mode: Mode) -> Self {
         Self {
             id: Id::new_v4(),
@@ -1457,6 +1499,10 @@ impl Thread {
             report: None,
             agent: None,
             works_as: None,
+            annotations: ThreadAnnotations::default(),
+            forked_from: None,
+            created_at: 0,
+            updated_at: 0,
         }
     }
 }
@@ -1781,6 +1827,10 @@ pub enum EventKind {
     },
     /// A conversation's title changed; the thread has the new one.
     ThreadRenamed {
+        id: Id,
+    },
+    /// A conversation was deleted by the user (GW-009).
+    ThreadDeleted {
         id: Id,
     },
     /// A reply ended; `state` is `Complete`, `Failed` or `Cancelled`.
@@ -2631,6 +2681,55 @@ pub enum Command {
     UnpairPeer {
         name: String,
     },
+    /// Update user-managed metadata annotations (and optional title) on a
+    /// conversation (GW-009).
+    UpdateThreadAnnotations {
+        thread: Id,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        archived: Option<bool>,
+        #[serde(default)]
+        starred: Option<bool>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        group_id: Option<Option<String>>,
+    },
+    /// Permanently delete a conversation (GW-009). User-only; refused while
+    /// the conversation has an active run (`Running` or `Cancelling`).
+    DeleteThread {
+        thread: Id,
+    },
+    /// Cursor-paginated listing of lightweight thread metadata without full
+    /// message transcripts (GW-008, GW-009).
+    ListThreads {
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        filter: ThreadListFilter,
+    },
+    /// Fork an existing conversation into a new thread copying messages up to
+    /// `up_to_message` (inclusive, or full transcript if `None`), leaving the
+    /// source conversation untouched (RUN-002, RUN-005).
+    ForkThread {
+        source: Id,
+        #[serde(default)]
+        up_to_message: Option<Id>,
+        #[serde(default)]
+        title: Option<String>,
+    },
+    /// Subscribe to server-pushed gateway events starting after cursor `since`
+    /// (GW-008).
+    Subscribe {
+        since: u64,
+    },
+    /// Stop an active server-push event subscription on this connection (GW-008).
+    Unsubscribe {
+        subscription: Id,
+    },
 }
 impl Command {
     /// A stable operation name for logs and diagnostics; never includes arguments.
@@ -2776,6 +2875,12 @@ impl Command {
             Self::Peers => "peers",
             Self::PairPeer { .. } => "pair_peer",
             Self::UnpairPeer { .. } => "unpair_peer",
+            Self::UpdateThreadAnnotations { .. } => "update_thread_annotations",
+            Self::DeleteThread { .. } => "delete_thread",
+            Self::ListThreads { .. } => "list_threads",
+            Self::ForkThread { .. } => "fork_thread",
+            Self::Subscribe { .. } => "subscribe",
+            Self::Unsubscribe { .. } => "unsubscribe",
         }
     }
 }
@@ -2834,6 +2939,28 @@ pub enum Reply {
     Graphs(Vec<graphs::GraphSummary>),
     Graph(Box<graphs::GraphDetail>),
     Folders(browse::FolderListing),
+    /// Cursor-paginated lightweight thread metadata (GW-008, GW-009).
+    ThreadPage(ThreadPage),
+    /// Initial acknowledgement for [`Command::Subscribe`] with any replay
+    /// catch-up events since the requested cursor (GW-008).
+    Subscribed {
+        subscription: Id,
+        last_event: u64,
+        replay: Vec<Event>,
+    },
+    /// Requested subscription cursor is outside the gateway's replay window;
+    /// fetch a fresh snapshot and resubscribe from `last_event` (GW-008).
+    ResyncRequired {
+        last_event: u64,
+        earliest_available: u64,
+    },
+    /// Live event pushed to an active subscription (GW-008).
+    EventPush(Event),
+    /// Active subscription lagged behind the broadcast buffer and must resync
+    /// from a fresh snapshot (GW-008).
+    SubscriptionResync {
+        last_event: u64,
+    },
 }
 impl Reply {
     /// Separate a gateway-reported failure from a successful reply.

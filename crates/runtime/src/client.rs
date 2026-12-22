@@ -1,8 +1,35 @@
 //! Dedicated gateway I/O worker. Reconnect unsent work; never repeat an accepted mutation.
-use a206_core::{Command, ErrorKind, Ignore, Reply};
+use a206_core::{Command, ErrorKind, Event, Ignore, Reply};
 use a206_protocol::{Request, Response};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, mpsc, oneshot};
+
+/// A server-pushed item delivered to an active [`Client::subscribe`] stream
+/// (GW-008).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PushEvent {
+    Event(Box<Event>),
+    /// The server dropped live events because this subscriber lagged behind;
+    /// fetch a fresh snapshot and resubscribe from `last_event`.
+    ResyncRequired {
+        last_event: u64,
+    },
+}
+
+/// Result of [`Client::subscribe`] (GW-008).
+#[derive(Debug)]
+pub enum ClientSubscription {
+    Subscribed {
+        subscription: uuid::Uuid,
+        last_event: u64,
+        replay: Vec<Event>,
+        events: mpsc::Receiver<PushEvent>,
+    },
+    ResyncRequired {
+        last_event: u64,
+        earliest_available: u64,
+    },
+}
 /// Why a gateway call did not produce a reply. A command the gateway ran and
 /// rejected is `Ok(Reply::Error(..))`, not one of these.
 #[derive(Debug, thiserror::Error)]
@@ -23,6 +50,10 @@ pub enum ClientError {
     Busy,
     #[error("request id is already in flight")]
     InFlight,
+    #[error("gateway returned an unexpected reply to subscribe")]
+    UnexpectedReply,
+    #[error(transparent)]
+    Rejected(a206_core::ErrorReport),
     #[error(
         "gateway connection was lost; the command may have completed; refresh state before retrying"
     )]
@@ -41,6 +72,8 @@ impl crate::error::Classified for ClientError {
             | Self::Busy
             | Self::Lost { .. } => ErrorKind::Unavailable,
             Self::InFlight => ErrorKind::Conflict,
+            Self::UnexpectedReply => ErrorKind::Protocol,
+            Self::Rejected(report) => return Some(report.kind).filter(|k| *k != ErrorKind::Other),
             Self::Runtime(_) | Self::Pipe(_) => ErrorKind::Internal,
             // `transparent` hides the launch error from the chain.
             Self::Launch(error) => return crate::error::classify(error),
@@ -52,8 +85,15 @@ impl crate::error::Classified for ClientError {
 #[error("{0}")]
 pub struct Diagnostics(pub String);
 type Result<T, E = ClientError> = std::result::Result<T, E>;
-type Call = (Request<Command>, oneshot::Sender<Result<Reply>>);
+struct Call {
+    request: Request<Command>,
+    reply: oneshot::Sender<Result<Reply>>,
+    /// When set, registers a server-push sink under `request.id` before the
+    /// `Subscribe` frame is written, preventing any race with live pushes.
+    push: Option<mpsc::Sender<PushEvent>>,
+}
 type Pending = Arc<Mutex<HashMap<uuid::Uuid, oneshot::Sender<Result<Reply>>>>>;
+type Subscriptions = Arc<Mutex<HashMap<uuid::Uuid, mpsc::Sender<PushEvent>>>>;
 #[derive(Clone)]
 pub struct Client {
     sender: mpsc::Sender<Call>,
@@ -89,10 +129,64 @@ impl Client {
     pub async fn call_with_id(&self, id: uuid::Uuid, body: Command) -> Result<Reply> {
         let (sender, receiver) = oneshot::channel();
         self.sender
-            .send((Request { id, body }, sender))
+            .send(Call {
+                request: Request { id, body },
+                reply: sender,
+                push: None,
+            })
             .await
             .map_err(|_| ClientError::Disconnected)?;
         receiver.await.map_err(|_| ClientError::ReplyLost)?
+    }
+
+    /// Subscribe to server-pushed gateway events starting after cursor `since`
+    /// without disrupting concurrent request/response calls (GW-008).
+    pub async fn subscribe(&self, since: u64) -> Result<ClientSubscription> {
+        let id = uuid::Uuid::new_v4();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (push_tx, push_rx) = mpsc::channel(256);
+        self.sender
+            .send(Call {
+                request: Request {
+                    id,
+                    body: Command::Subscribe { since },
+                },
+                reply: reply_tx,
+                push: Some(push_tx),
+            })
+            .await
+            .map_err(|_| ClientError::Disconnected)?;
+        let reply = reply_rx.await.map_err(|_| ClientError::ReplyLost)??;
+        match reply {
+            Reply::Subscribed {
+                subscription,
+                last_event,
+                replay,
+            } => Ok(ClientSubscription::Subscribed {
+                subscription,
+                last_event,
+                replay,
+                events: push_rx,
+            }),
+            Reply::ResyncRequired {
+                last_event,
+                earliest_available,
+            } => Ok(ClientSubscription::ResyncRequired {
+                last_event,
+                earliest_available,
+            }),
+            Reply::Error(report) => Err(ClientError::Rejected(report)),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    /// Stop an active server-push event subscription (GW-008).
+    pub async fn unsubscribe(&self, subscription: uuid::Uuid) -> Result<()> {
+        match self.call(Command::Unsubscribe { subscription }).await? {
+            Reply::Ok => Ok(()),
+            Reply::Error(report) => Err(ClientError::Rejected(report)),
+            _ => Err(ClientError::UnexpectedReply),
+        }
     }
 }
 async fn run(
@@ -119,7 +213,7 @@ async fn run(
             }
             Err(error) => {
                 // The caller stopped waiting; there is no one left to tell.
-                first.1.send(Err(error)).ignore();
+                first.reply.send(Err(error)).ignore();
             }
         }
     }
@@ -151,14 +245,38 @@ async fn connection(
             .to_owned()
     });
     let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let subscriptions: Subscriptions = Arc::new(Mutex::new(HashMap::new()));
     let reads = pending.clone();
+    let subs = subscriptions.clone();
     let mut reader = tokio::spawn(async move {
         while let Some(response) =
             crate::transport::read_frame::<Response<Reply>>(&mut stdout).await?
         {
-            if let Some(sender) = reads.lock().await.remove(&response.id) {
-                // The caller stopped waiting; there is no one left to tell.
-                sender.send(Ok(response.body)).ignore();
+            match response.body {
+                Reply::EventPush(event) => {
+                    let sink = subs.lock().await.get(&response.id).cloned();
+                    if let Some(sink) = sink
+                        && sink.try_send(PushEvent::Event(Box::new(event))).is_err()
+                    {
+                        subs.lock().await.remove(&response.id);
+                    }
+                }
+                Reply::SubscriptionResync { last_event } => {
+                    if let Some(sink) = subs.lock().await.remove(&response.id) {
+                        // A dropped or full consumer already triggers reconnect/resync.
+                        sink.try_send(PushEvent::ResyncRequired { last_event })
+                            .ignore();
+                    }
+                }
+                body => {
+                    if matches!(body, Reply::ResyncRequired { .. } | Reply::Error(_)) {
+                        subs.lock().await.remove(&response.id);
+                    }
+                    if let Some(sender) = reads.lock().await.remove(&response.id) {
+                        // The caller stopped waiting; there is no one left to tell.
+                        sender.send(Ok(body)).ignore();
+                    }
+                }
             }
         }
         Ok::<(), crate::transport::FrameError>(())
@@ -166,7 +284,12 @@ async fn connection(
     let mut next = Some(first);
     let mut stopped = false;
     loop {
-        if let Some((request, sender)) = next.take() {
+        if let Some(call) = next.take() {
+            let Call {
+                request,
+                reply: sender,
+                push,
+            } = call;
             let mut outstanding = pending.lock().await;
             outstanding.retain(|_, sender| !sender.is_closed());
             if outstanding.len() >= 32 {
@@ -183,6 +306,12 @@ async fn connection(
                 continue;
             }
             drop(outstanding);
+            if let Some(push_tx) = push {
+                subscriptions.lock().await.insert(request.id, push_tx);
+            }
+            if let Command::Unsubscribe { subscription } = &request.body {
+                subscriptions.lock().await.remove(subscription);
+            }
             stopped |= matches!(request.body, Command::Shutdown);
             if !matches!(
                 tokio::time::timeout(
@@ -201,6 +330,8 @@ async fn connection(
         }
     }
     reader.abort();
+    // Drop subscription channels so push consumers observe disconnection and resync.
+    subscriptions.lock().await.clear();
     // The connection already failed; a child that already exited needs no kill.
     child.kill().await.ignore();
     let detail = tokio::time::timeout(std::time::Duration::from_secs(1), &mut diagnostics)

@@ -2,9 +2,9 @@
 //! attachments, run settings, usage widgets and send controls.
 use super::{Draft, Drafts, Selected};
 use crate::{State, dispatch, route::Route};
-use a206_core::{
-    ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Reply, RunState, Thread,
-};
+#[cfg(test)]
+use a206_core::RunState;
+use a206_core::{ApprovalMode, CodingBackend, Command, ErrorKind, ErrorReport, Reply, Thread};
 use fc_dioxus::prelude::*;
 mod attach;
 mod model_selector;
@@ -23,7 +23,7 @@ pub(super) struct Offers {
 /// `sending` is this composer's `Send`, pending until its run ends;
 /// `steering` is a `Steer` it has not yet had answered.
 pub(super) fn offers(thread: &Thread, sending: bool, steering: bool) -> Offers {
-    let active = thread.state == RunState::Running;
+    let active = thread.state.is_active();
     Offers {
         running: active || sending,
         // A native run takes further messages while it works, including the

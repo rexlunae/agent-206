@@ -1,6 +1,8 @@
 //! `agent206 running`: every conversation with a response in progress, and
 //! what each is waiting on, as the desktop's Running page shows it.
-use a206_core::{Command, Reply, RunState, Snapshot};
+#[cfg(test)]
+use a206_core::RunState;
+use a206_core::{Command, Reply, Snapshot};
 use a206_runtime::client::Client;
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -32,7 +34,7 @@ fn listing(snapshot: Snapshot) -> Listing {
         running: snapshot
             .threads
             .into_iter()
-            .filter(|t| t.state == RunState::Running)
+            .filter(|t| t.state.is_active())
             .map(|t| Entry {
                 id: t.id,
                 title: t.title,

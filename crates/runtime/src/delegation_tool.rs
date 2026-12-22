@@ -790,13 +790,14 @@ impl DelegationHost {
             if runs.active.contains_key(&child.id) {
                 return "running";
             }
-            if child.state != RunState::Running && runs.refused.contains_key(&child.id) {
+            if !child.state.is_active() && runs.refused.contains_key(&child.id) {
                 return "refused";
             }
         }
         match child.state {
             RunState::Idle => "idle",
             RunState::Running => "running",
+            RunState::Cancelling => "cancelling",
             RunState::Complete => "complete",
             RunState::Failed => "failed",
             RunState::Cancelled => "cancelled",
