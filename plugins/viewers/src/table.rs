@@ -1,19 +1,22 @@
 //! RFC-4180 compliant pure-Rust CSV/TSV parser and paginated formatter.
 #![forbid(unsafe_code)]
 
-use crate::error::ViewerError;
+use crate::{error::ViewerError, host::MAX_DOCUMENT_BYTES};
 use a206_extension_sdk::prefix;
 
-/// Maximum raw CSV/TSV file size accepted by the viewer.
-pub const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw CSV/TSV file size accepted by the viewer (matches gateway `ReadFile` cap).
+pub const MAX_TABLE_BYTES: usize = MAX_DOCUMENT_BYTES;
 pub const DEFAULT_MAX_ROWS: i64 = 50;
 pub const MAX_ROWS_LIMIT: i64 = 500;
 const MAX_CELL_DISPLAY_BYTES: usize = 500;
 /// Approximate work budget to stay well inside the 50M WASM fuel limit
-/// (accounting for MessagePack reply decoding, UTF-8 validation and formatting).
-const WORK_BUDGET: u64 = 15_000_000;
-const BYTE_WORK: u64 = 120;
-const FIELD_WORK: u64 = 400;
+/// (accounting for MessagePack reply decoding, UTF-8 validation and formatting)
+/// while allowing a full single-pass scan of any valid 512 KiB CSV/TSV file.
+const WORK_BUDGET: u64 = 25_000_000;
+const COLLECT_BYTE_WORK: u64 = 60;
+const COLLECT_FIELD_WORK: u64 = 200;
+const SKIP_BYTE_WORK: u64 = 15;
+const SKIP_FIELD_WORK: u64 = 25;
 
 /// Options for reading rows from a delimited table.
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +58,15 @@ pub fn resolve_delimiter(path: &str, explicit: Option<&str>) -> Result<u8, Viewe
 
 /// Parse a CSV/TSV document into headers, total row count and the requested row slice.
 pub fn parse(path: &str, bytes: &[u8], options: TableOptions) -> Result<ParsedTable, ViewerError> {
+    parse_with_budget(path, bytes, options, WORK_BUDGET)
+}
+
+pub(crate) fn parse_with_budget(
+    path: &str,
+    bytes: &[u8],
+    options: TableOptions,
+    work_budget: u64,
+) -> Result<ParsedTable, ViewerError> {
     if bytes.len() > MAX_TABLE_BYTES {
         return Err(ViewerError::TooLarge {
             path: path.into(),
@@ -95,7 +107,7 @@ pub fn parse(path: &str, bytes: &[u8], options: TableOptions) -> Result<ParsedTa
     let mut scan_truncated = false;
 
     while !parser.is_eof() {
-        if parser.work >= WORK_BUDGET {
+        if parser.work >= work_budget {
             scan_truncated = true;
             break;
         }
@@ -132,6 +144,10 @@ pub fn parse(path: &str, bytes: &[u8], options: TableOptions) -> Result<ParsedTa
 /// Parse and render a CSV/TSV file for tool output.
 pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, ViewerError> {
     let table = parse(path, bytes, options)?;
+    Ok(render_table(path, &table, options))
+}
+
+pub(crate) fn render_table(path: &str, table: &ParsedTable, options: TableOptions) -> String {
     let delim_label = match options.delimiter {
         b'\t' => "tab (\\t)".to_string(),
         b',' => "comma (,)".to_string(),
@@ -146,7 +162,7 @@ pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, V
     if table.headers.is_empty() {
         out.push("Columns (0): (empty file)".into());
         out.push("Rows: 0".into());
-        return Ok(out.join("\n"));
+        return out.join("\n");
     }
 
     let schema: Vec<String> = table
@@ -169,13 +185,18 @@ pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, V
     ));
 
     let total_label = if table.scan_truncated {
-        format!("{}+ (row count stopped at fuel bound)", table.total_rows)
+        format!("{}+ (row count stopped at work limit)", table.total_rows)
     } else {
         table.total_rows.to_string()
     };
 
     if table.rows.is_empty() {
-        if table.total_rows == 0 {
+        if table.scan_truncated {
+            out.push(format!(
+                "Rows: {total_label} (start_row {} was not reached before the scan work limit)",
+                options.start_row
+            ));
+        } else if table.total_rows == 0 {
             out.push("Rows: 0 data rows".into());
         } else {
             out.push(format!(
@@ -184,7 +205,7 @@ pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, V
                 table.total_rows - 1
             ));
         }
-        return Ok(out.join("\n"));
+        return out.join("\n");
     }
 
     let first_idx = table.rows.first().map_or(0, |(idx, _)| *idx);
@@ -231,22 +252,34 @@ pub fn read(path: &str, bytes: &[u8], options: TableOptions) -> Result<String, V
         out.push(format!("| {} |", cells.join(" | ")));
     }
 
-    if last_idx < table.total_rows || table.scan_truncated {
+    if last_idx < table.total_rows {
         out.push(String::new());
         out.push(format!(
             "[more rows follow: pass start_row={last_idx} to continue]"
         ));
+    } else if table.scan_truncated {
+        out.push(String::new());
+        out.push(format!(
+            "[scan stopped at work limit after {} rows; later rows could not be reached]",
+            table.total_rows
+        ));
     }
 
-    Ok(out.join("\n"))
+    out.join("\n")
 }
 
 fn escape_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(MAX_CELL_DISPLAY_BYTES));
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '|' => out.push_str("\\|"),
-            '\r' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
             '\n' => out.push_str("\\n"),
             other => out.push(other),
         }
@@ -285,11 +318,18 @@ impl<'a> Rfc4180<'a> {
     fn charge_bytes(&mut self, count: usize) {
         self.work = self
             .work
-            .saturating_add((count as u64).saturating_mul(BYTE_WORK));
+            .saturating_add((count as u64).saturating_mul(COLLECT_BYTE_WORK));
     }
 
     fn charge_field(&mut self) {
-        self.work = self.work.saturating_add(FIELD_WORK);
+        self.work = self.work.saturating_add(COLLECT_FIELD_WORK);
+    }
+
+    fn charge_skip(&mut self, bytes: usize, fields: usize) {
+        self.work = self
+            .work
+            .saturating_add((bytes as u64).saturating_mul(SKIP_BYTE_WORK))
+            .saturating_add((fields as u64).saturating_mul(SKIP_FIELD_WORK));
     }
 
     fn next_record(&mut self, row: usize) -> Result<Option<Vec<String>>, ViewerError> {
@@ -298,8 +338,8 @@ impl<'a> Rfc4180<'a> {
         }
         let mut fields = Vec::new();
         loop {
-            let field = self.parse_field(row, true)?;
-            fields.push(field.unwrap_or_default());
+            let field = self.parse_field(row)?;
+            fields.push(field);
             if !self.consume_after_field() {
                 break;
             }
@@ -307,18 +347,116 @@ impl<'a> Rfc4180<'a> {
         Ok(Some(fields))
     }
 
+    /// Single-pass zero-allocation RFC-4180 record skip for rows outside the
+    /// requested page, validating quotes and counting fields accurately.
     fn skip_record(&mut self, row: usize) -> Result<Option<usize>, ViewerError> {
-        if self.is_eof() {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        if pos >= len {
             return Ok(None);
         }
+        let start_pos = pos;
+        let delim = self.delimiter;
         let mut count = 0usize;
+
         loop {
-            let _ = self.parse_field(row, false)?;
             count += 1;
-            if !self.consume_after_field() {
+            if pos >= len {
+                break;
+            }
+            if bytes[pos] == b'"' {
+                pos += 1;
+                let mut closed = false;
+                while pos < len {
+                    if bytes[pos] == b'"' {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'"' {
+                            pos += 1;
+                            continue;
+                        }
+                        closed = true;
+                        break;
+                    }
+                    pos += 1;
+                }
+                if !closed {
+                    self.pos = pos;
+                    self.charge_skip(pos - start_pos, count);
+                    return Err(ViewerError::InvalidTable {
+                        path: self.path.into(),
+                        row,
+                        reason: "unclosed quoted field".into(),
+                    });
+                }
+                if pos < len {
+                    let next = bytes[pos];
+                    if next == delim {
+                        pos += 1;
+                        continue;
+                    }
+                    if next == b'\r' {
+                        pos += 1;
+                        if pos < len && bytes[pos] == b'\n' {
+                            pos += 1;
+                        }
+                        break;
+                    }
+                    if next == b'\n' {
+                        pos += 1;
+                        break;
+                    }
+                    self.pos = pos;
+                    self.charge_skip(pos - start_pos, count);
+                    return Err(ViewerError::InvalidTable {
+                        path: self.path.into(),
+                        row,
+                        reason: "unexpected character after closing quote".into(),
+                    });
+                }
+                break;
+            }
+
+            let mut had_delim = false;
+            while pos < len {
+                let ch = bytes[pos];
+                if ch == delim {
+                    pos += 1;
+                    had_delim = true;
+                    break;
+                }
+                if ch == b'\r' {
+                    pos += 1;
+                    if pos < len && bytes[pos] == b'\n' {
+                        pos += 1;
+                    }
+                    self.pos = pos;
+                    self.charge_skip(pos - start_pos, count);
+                    return Ok(Some(count));
+                }
+                if ch == b'\n' {
+                    pos += 1;
+                    self.pos = pos;
+                    self.charge_skip(pos - start_pos, count);
+                    return Ok(Some(count));
+                }
+                if ch == b'"' {
+                    self.pos = pos;
+                    self.charge_skip(pos - start_pos, count);
+                    return Err(ViewerError::InvalidTable {
+                        path: self.path.into(),
+                        row,
+                        reason: "quote character inside unquoted field".into(),
+                    });
+                }
+                pos += 1;
+            }
+            if !had_delim {
                 break;
             }
         }
+        self.pos = pos;
+        self.charge_skip(pos - start_pos, count);
         Ok(Some(count))
     }
 
@@ -352,40 +490,32 @@ impl<'a> Rfc4180<'a> {
         false
     }
 
-    fn parse_field(&mut self, row: usize, collect: bool) -> Result<Option<String>, ViewerError> {
+    fn parse_field(&mut self, row: usize) -> Result<String, ViewerError> {
         self.charge_field();
         if self.pos >= self.bytes.len() {
-            return Ok(collect.then(String::new));
+            return Ok(String::new());
         }
         if self.bytes[self.pos] == b'"' {
-            self.parse_quoted_field(row, collect)
+            self.parse_quoted_field(row)
         } else {
-            self.parse_unquoted_field(row, collect)
+            self.parse_unquoted_field(row)
         }
     }
 
-    fn parse_quoted_field(
-        &mut self,
-        row: usize,
-        collect: bool,
-    ) -> Result<Option<String>, ViewerError> {
+    fn parse_quoted_field(&mut self, row: usize) -> Result<String, ViewerError> {
         // Consume opening quote.
         self.pos += 1;
         let start = self.pos;
-        let mut out = collect.then(Vec::new);
+        let mut out = Vec::new();
         let mut seg_start = self.pos;
 
         while self.pos < self.bytes.len() {
             if self.bytes[self.pos] == b'"' {
-                if let Some(buf) = out.as_mut() {
-                    buf.extend_from_slice(&self.bytes[seg_start..self.pos]);
-                }
+                out.extend_from_slice(&self.bytes[seg_start..self.pos]);
                 self.pos += 1;
                 if self.pos < self.bytes.len() && self.bytes[self.pos] == b'"' {
                     // RFC-4180 escaped quote (`""` -> `"`).
-                    if let Some(buf) = out.as_mut() {
-                        buf.push(b'"');
-                    }
+                    out.push(b'"');
                     self.pos += 1;
                     seg_start = self.pos;
                     continue;
@@ -402,12 +532,7 @@ impl<'a> Rfc4180<'a> {
                         });
                     }
                 }
-                return match out {
-                    Some(buf) => String::from_utf8(buf)
-                        .map(Some)
-                        .map_err(|_| ViewerError::NotText(self.path.into())),
-                    None => Ok(None),
-                };
+                return String::from_utf8(out).map_err(|_| ViewerError::NotText(self.path.into()));
             }
             self.pos += 1;
         }
@@ -419,11 +544,7 @@ impl<'a> Rfc4180<'a> {
         })
     }
 
-    fn parse_unquoted_field(
-        &mut self,
-        row: usize,
-        collect: bool,
-    ) -> Result<Option<String>, ViewerError> {
+    fn parse_unquoted_field(&mut self, row: usize) -> Result<String, ViewerError> {
         let start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
@@ -440,13 +561,8 @@ impl<'a> Rfc4180<'a> {
             self.pos += 1;
         }
         self.charge_bytes(self.pos - start);
-        if collect {
-            let slice = &self.bytes[start..self.pos];
-            let s =
-                std::str::from_utf8(slice).map_err(|_| ViewerError::NotText(self.path.into()))?;
-            Ok(Some(s.to_string()))
-        } else {
-            Ok(None)
-        }
+        let slice = &self.bytes[start..self.pos];
+        let s = std::str::from_utf8(slice).map_err(|_| ViewerError::NotText(self.path.into()))?;
+        Ok(s.to_string())
     }
 }

@@ -7,7 +7,7 @@ capabilities = ["read_workspace"]
 
 [[tools]]
 name = "notebook_read"
-description = "Read a Jupyter notebook (.ipynb) from the project workspace, returning kernel metadata, cell sources and text/error outputs while replacing binary or base64 image payloads with byte-size placeholders."
+description = "Read a Jupyter notebook (.ipynb, up to 512 KiB) from the project workspace, returning kernel metadata, cell sources and text/error outputs while replacing binary or base64 image payloads with byte-size placeholders."
 capabilities = ["read_workspace"]
 
 [[tools.params]]
@@ -33,7 +33,7 @@ description = "Include cell outputs (streams, text results, tracebacks and binar
 
 [[tools]]
 name = "notebook_outline"
-description = "Summarize a Jupyter notebook (.ipynb) with its kernel metadata, cell counts, Markdown headings, first-line code signatures and error flags."
+description = "Summarize a Jupyter notebook (.ipynb, up to 512 KiB) with its kernel metadata, cell counts, Markdown headings, first-line code signatures and error flags."
 capabilities = ["read_workspace"]
 
 [[tools.params]]
@@ -44,7 +44,7 @@ required = true
 
 [[tools]]
 name = "table_read"
-description = "Read a CSV or TSV table from the project workspace using an RFC-4180 parser, returning the header schema, total row count and a paginated slice of formatted rows."
+description = "Read a CSV or TSV table (up to 512 KiB) from the project workspace using an RFC-4180 parser, returning the header schema, total row count and a paginated slice of formatted rows."
 capabilities = ["read_workspace"]
 
 [[tools.params]]
@@ -70,7 +70,7 @@ description = "Single ASCII delimiter character (or \"tab\"). Auto-detected from
 
 [[tools]]
 name = "pdf_read"
-description = "Inspect a PDF document (.pdf) in the project workspace, returning its PDF version, page count, /Info metadata and extracted text from uncompressed or FlateDecode content streams. Reports encrypted, scanned/image-only, or unsupported encodings honestly without fabricating text."
+description = "Inspect a PDF document (.pdf, up to 512 KiB) in the project workspace, returning its PDF version, page count, /Info metadata and extracted text from uncompressed or FlateDecode content streams (including Form XObjects). Reports encrypted, scanned/image-only, or unsupported encodings honestly without fabricating text."
 capabilities = ["read_workspace"]
 
 [[tools.params]]

@@ -4,6 +4,10 @@
 
 use a206_extension_sdk::{FindResult, HostFailure, host};
 
+/// Maximum document size accepted by the viewers, matching the gateway's
+/// `HostRequest::ReadFile` 512 KiB cap (`docs/plugin-api.md`).
+pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
+
 pub trait Host {
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, HostFailure>;
     fn find(&mut self, path: &str, glob: &str, max_results: u32)

@@ -1541,24 +1541,28 @@ fn viewers_table_and_pdf_tools_execute_in_wasm() {
 
 #[test]
 fn viewers_overview_panel_executes_in_wasm() {
-    let nb = format!("nb/{}.ipynb", unique("f"));
-    let pdf = format!("docs/{}.pdf", unique("d"));
+    let nb = format!("nb/{}.IPYNB", unique("f"));
+    let pdf = format!("docs/{}.PDF", unique("d"));
     let (nb_ret, pdf_ret) = (nb.clone(), pdf.clone());
     let (bridge, seen) = mock(move |request| match request {
-        HostRequest::Find { glob, .. } if glob == "*.ipynb" => HostReply::Found(FindResult {
-            entries: vec![FoundEntry {
-                path: nb_ret.clone(),
-                kind: EntryKind::File,
-            }],
-            truncated: false,
-        }),
-        HostRequest::Find { glob, .. } if glob == "*.pdf" => HostReply::Found(FindResult {
-            entries: vec![FoundEntry {
-                path: pdf_ret.clone(),
-                kind: EntryKind::File,
-            }],
-            truncated: false,
-        }),
+        HostRequest::Find { glob, .. } if glob == "*.[iI][pP][yY][nN][bB]" => {
+            HostReply::Found(FindResult {
+                entries: vec![FoundEntry {
+                    path: nb_ret.clone(),
+                    kind: EntryKind::File,
+                }],
+                truncated: false,
+            })
+        }
+        HostRequest::Find { glob, .. } if glob == "*.[pP][dD][fF]" => {
+            HostReply::Found(FindResult {
+                entries: vec![FoundEntry {
+                    path: pdf_ret.clone(),
+                    kind: EntryKind::File,
+                }],
+                truncated: false,
+            })
+        }
         HostRequest::Find { .. } => HostReply::Found(FindResult::default()),
         other => panic!("unexpected host request from viewers panel: {other:?}"),
     });
@@ -1633,12 +1637,21 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
     );
     assert!(!output.text.contains(&secret));
 
-    // A large CSV (~512 KiB) still completes cleanly within the default 50M WASM fuel limit.
+    // A ~512 KiB CSV (matching the gateway ReadFile cap) completes cleanly within the
+    // default 50M WASM fuel limit, including paginating all the way to the last rows.
     let mut big_csv = String::from("a,b,c\n");
     for i in 0..15_000 {
-        big_csv.push_str(&format!("{i},\"row {i}, quoted\",value_{i}\n"));
+        let row = format!("{i},\"row {i}, quoted\",value_{i}\n");
+        if big_csv.len() + row.len() > 512 * 1024 {
+            break;
+        }
+        big_csv.push_str(&row);
     }
-    let (bridge, _) = mock(move |_| HostReply::File(big_csv.as_bytes().to_vec().into()));
+    let total_rows = big_csv.lines().count() - 1;
+    assert!(total_rows > 10_000, "expected >10k rows, got {total_rows}");
+
+    let big_csv_first = big_csv.clone();
+    let (bridge, _) = mock(move |_| HostReply::File(big_csv_first.as_bytes().to_vec().into()));
     let (outcome, _) = engine::run(
         viewers().wasm,
         &tool(
@@ -1659,5 +1672,58 @@ fn viewers_wasm_handles_denial_encrypted_pdf_and_large_table_within_fuel() {
         output
             .text
             .contains("| 10 | 10 | row 10, quoted | value_10 |")
+    );
+    assert!(
+        output
+            .text
+            .contains(&format!("Rows: {total_rows} total (showing 10..15)")),
+        "{}",
+        output.text
+    );
+
+    // Reading the final rows of the ~512 KiB CSV (well past the old 2,852 scan stop)
+    // must also succeed cleanly within the default 50M WASM fuel limit.
+    let tail_start = (total_rows - 3) as i64;
+    let last_idx = total_rows - 1;
+    let (bridge, _) = mock(move |_| HostReply::File(big_csv.as_bytes().to_vec().into()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool(
+            "table_read",
+            &[
+                ("path", Value::Str("large.csv".into())),
+                ("start_row", Value::Int(tail_start)),
+                ("max_rows", Value::Int(5)),
+            ],
+        ),
+        Limits::default(),
+        bridge,
+    );
+    let Ok(Outcome::Tool(tail_output)) = outcome else {
+        panic!("expected tail page within fuel limit, got {outcome:?}");
+    };
+    assert!(
+        tail_output.text.contains(&format!(
+            "| {last_idx} | {last_idx} | row {last_idx}, quoted | value_{last_idx} |"
+        )),
+        "{}",
+        tail_output.text
+    );
+
+    // Gateway `too_large` (e.g. >512 KiB) propagates cleanly with typed code.
+    let too_large = HostFailure {
+        code: HostErrorCode::TooLarge,
+        message: "the file exceeds 512 KiB".into(),
+    };
+    let (bridge, _) = mock(move |_| HostReply::Failed(too_large.clone()));
+    let (outcome, _) = engine::run(
+        viewers().wasm,
+        &tool("pdf_read", &[("path", Value::Str("big.pdf".into()))]),
+        Limits::default(),
+        bridge,
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Outcome::Failed(GuestError::new("too_large", "the file exceeds 512 KiB"))
     );
 }

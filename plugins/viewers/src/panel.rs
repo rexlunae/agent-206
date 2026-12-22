@@ -16,26 +16,32 @@ struct Category {
     glob: &'static str,
 }
 
+/// Case-insensitive extension globs passed to `HostRequest::Find`.
+pub const NOTEBOOK_GLOB: &str = "*.[iI][pP][yY][nN][bB]";
+pub const CSV_GLOB: &str = "*.[cC][sS][vV]";
+pub const TSV_GLOB: &str = "*.[tT][sS][vV]";
+pub const PDF_GLOB: &str = "*.[pP][dD][fF]";
+
 const CATEGORIES: &[Category] = &[
     Category {
         title: "Notebooks (.ipynb)",
         field_label: "Notebooks",
-        glob: "*.ipynb",
+        glob: NOTEBOOK_GLOB,
     },
     Category {
         title: "CSV tables (.csv)",
         field_label: "CSV tables",
-        glob: "*.csv",
+        glob: CSV_GLOB,
     },
     Category {
         title: "TSV tables (.tsv)",
         field_label: "TSV tables",
-        glob: "*.tsv",
+        glob: TSV_GLOB,
     },
     Category {
         title: "PDF documents (.pdf)",
         field_label: "PDF documents",
-        glob: "*.pdf",
+        glob: PDF_GLOB,
     },
 ];
 

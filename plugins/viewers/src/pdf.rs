@@ -7,11 +7,11 @@
 //! font encodings honestly without fabricating text.
 #![forbid(unsafe_code)]
 
-use crate::error::ViewerError;
+use crate::{error::ViewerError, host::MAX_DOCUMENT_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Maximum raw PDF size accepted by the viewer.
-pub const MAX_PDF_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum raw PDF size accepted by the viewer (matches gateway `ReadFile` cap).
+pub const MAX_PDF_BYTES: usize = MAX_DOCUMENT_BYTES;
 pub const DEFAULT_MAX_PAGES: i64 = 10;
 pub const MAX_PAGES_LIMIT: i64 = 100;
 
@@ -21,6 +21,9 @@ const MAX_PAGES_COLLECTED: usize = 10_000;
 const MAX_STREAM_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_TOTAL_DECOMPRESSED: usize = 4 * 1024 * 1024;
 const MAX_OBJSTM_PARSE: usize = 16;
+const MAX_GSTATE_DEPTH: usize = 64;
+const MAX_FORM_DEPTH: usize = 8;
+const MAX_FORMS_PER_PAGE: usize = 128;
 const MAX_WORK: u64 = 15_000_000;
 
 /// Options for inspecting and extracting pages from a PDF.
@@ -507,17 +510,23 @@ impl<'a> PdfDoc<'a> {
         parser.parse_value(0)
     }
 
-    fn resolve(&mut self, val: &PdfVal) -> Option<PdfVal> {
+    fn resolve_with_id(&mut self, val: &PdfVal) -> Option<(Option<u32>, PdfVal)> {
         let mut current = val.clone();
+        let mut last_id = None;
         for _ in 0..8 {
             match current {
                 PdfVal::Ref(num) => {
+                    last_id = Some(num);
                     current = self.load_object(num)?;
                 }
-                other => return Some(other),
+                other => return Some((last_id, other)),
             }
         }
         None
+    }
+
+    fn resolve(&mut self, val: &PdfVal) -> Option<PdfVal> {
+        self.resolve_with_id(val).map(|(_, v)| v)
     }
 
     fn resolve_dict_entry(
@@ -731,27 +740,58 @@ impl<'a> PdfDoc<'a> {
             }
         }
 
-        let extracted = extract_content_text(&combined_stream, &fonts, &mut self.work);
-        if extracted.used_unmapped_cid {
-            notes.push(format!(
+        let mut ctx = PageExtractCtx {
+            page_num,
+            out: String::new(),
+            has_images,
+            used_unmapped_cid: false,
+            unsupported_encodings: BTreeSet::new(),
+            used_unmapped_glyphs: false,
+            had_skipped_or_unsupported_stream: had_unsupported_filter,
+            notes,
+            active_forms: BTreeSet::new(),
+            form_invocations: 0,
+        };
+
+        self.extract_content_stream(&combined_stream, &resources_dict, &fonts, None, 0, &mut ctx);
+
+        let text = normalize_extracted_text(&ctx.out);
+        if ctx.used_unmapped_cid {
+            ctx.notes.push(format!(
                 "page {page_num} uses CID/Identity font encoding without a supported ToUnicode CMap; text may be incomplete or non-extractable"
             ));
         }
+        for enc in &ctx.unsupported_encodings {
+            ctx.notes.push(format!(
+                "page {page_num} uses unsupported font encoding /{enc} without a ToUnicode CMap; text may be incomplete or non-extractable"
+            ));
+        }
+        if ctx.used_unmapped_glyphs {
+            ctx.notes.push(format!(
+                "page {page_num} contains character codes with unmapped glyph names in its font encoding; some characters were omitted"
+            ));
+        }
 
-        if extracted.text.is_empty() {
-            if has_images && !had_unsupported_filter && !extracted.used_unmapped_cid {
-                notes.push(format!(
+        let has_known_gap = ctx.had_skipped_or_unsupported_stream
+            || ctx.used_unmapped_cid
+            || !ctx.unsupported_encodings.is_empty()
+            || ctx.used_unmapped_glyphs;
+
+        if text.is_empty() {
+            if ctx.has_images && !has_known_gap {
+                ctx.notes.push(format!(
                     "page {page_num} contains image objects and no extractable text (likely scanned/image-only)"
                 ));
-            } else if !had_unsupported_filter && !extracted.used_unmapped_cid && !has_images {
-                notes.push(format!("page {page_num} contains no extractable text"));
+            } else if !has_known_gap && !ctx.has_images {
+                ctx.notes
+                    .push(format!("page {page_num} contains no extractable text"));
             }
         }
 
         PageOutcome {
-            text: extracted.text,
-            has_images,
-            notes,
+            text,
+            has_images: ctx.has_images,
+            notes: ctx.notes,
         }
     }
 
@@ -775,13 +815,9 @@ impl<'a> PdfDoc<'a> {
             let Some(dict) = resolved.as_dict().cloned() else {
                 continue;
             };
-            let encoding = dict
-                .get("Encoding")
-                .and_then(|v| self.resolve(v))
-                .and_then(|v| v.as_name().map(str::to_string));
             let subtype = dict.get("Subtype").and_then(PdfVal::as_name);
-            let is_cid = matches!(subtype, Some("Type0"))
-                || matches!(encoding.as_deref(), Some("Identity-H" | "Identity-V"));
+            let base_font = dict.get("BaseFont").and_then(PdfVal::as_name);
+            let encoding_val = dict.get("Encoding").and_then(|v| self.resolve(v));
 
             let mut to_unicode = None;
             if let Some(tu_ref) = dict.get("ToUnicode").cloned()
@@ -815,16 +851,110 @@ impl<'a> PdfDoc<'a> {
                 }
             }
 
-            let unmapped_cid = is_cid && to_unicode.is_none();
+            let encoding = self.resolve_font_encoding(subtype, base_font, encoding_val.as_ref());
             fonts.insert(
                 name,
                 FontInfo {
                     to_unicode,
-                    unmapped_cid,
+                    encoding,
                 },
             );
         }
         (fonts, notes)
+    }
+
+    fn resolve_font_encoding(
+        &mut self,
+        subtype: Option<&str>,
+        base_font: Option<&str>,
+        encoding_val: Option<&PdfVal>,
+    ) -> FontEncoding {
+        if matches!(subtype, Some("Type0")) {
+            return FontEncoding::UnmappedCid;
+        }
+        match encoding_val {
+            Some(PdfVal::Name(enc_name)) => match enc_name.as_str() {
+                "WinAnsiEncoding" => FontEncoding::Simple {
+                    base: Some(BaseEncoding::WinAnsi),
+                    differences: BTreeMap::new(),
+                },
+                "MacRomanEncoding" => FontEncoding::Simple {
+                    base: Some(BaseEncoding::MacRoman),
+                    differences: BTreeMap::new(),
+                },
+                "StandardEncoding" => FontEncoding::Simple {
+                    base: Some(BaseEncoding::Standard),
+                    differences: BTreeMap::new(),
+                },
+                "PDFDocEncoding" => FontEncoding::Simple {
+                    base: Some(BaseEncoding::PdfDoc),
+                    differences: BTreeMap::new(),
+                },
+                "Identity-H" | "Identity-V" => FontEncoding::UnmappedCid,
+                other => FontEncoding::Unsupported(other.to_string()),
+            },
+            Some(PdfVal::Dict(enc_dict)) => {
+                let base = match enc_dict.get("BaseEncoding").and_then(|v| self.resolve(v)) {
+                    None => {
+                        if is_symbolic_base_font(base_font) {
+                            None
+                        } else {
+                            Some(BaseEncoding::Standard)
+                        }
+                    }
+                    Some(PdfVal::Name(base_name)) => match base_name.as_str() {
+                        "WinAnsiEncoding" => Some(BaseEncoding::WinAnsi),
+                        "MacRomanEncoding" => Some(BaseEncoding::MacRoman),
+                        "StandardEncoding" => Some(BaseEncoding::Standard),
+                        "PDFDocEncoding" => Some(BaseEncoding::PdfDoc),
+                        other => return FontEncoding::Unsupported(other.to_string()),
+                    },
+                    Some(_) => return FontEncoding::Unsupported("Encoding".to_string()),
+                };
+
+                let mut differences = BTreeMap::new();
+                if let Some(diffs_val) = enc_dict.get("Differences").and_then(|v| self.resolve(v))
+                    && let PdfVal::Array(items) = diffs_val
+                {
+                    let mut current_code: Option<u32> = None;
+                    for item in items {
+                        match item {
+                            PdfVal::Int(n) => {
+                                current_code = u8::try_from(n).ok().map(u32::from);
+                            }
+                            PdfVal::Name(glyph) => {
+                                if let Some(code) = current_code {
+                                    if let Ok(byte) = u8::try_from(code) {
+                                        differences.insert(byte, glyph_name_to_unicode(&glyph));
+                                    }
+                                    current_code = code.checked_add(1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if base.is_none() && differences.is_empty() {
+                    FontEncoding::Unsupported(base_font.unwrap_or("symbolic").to_string())
+                } else {
+                    FontEncoding::Simple { base, differences }
+                }
+            }
+            None => {
+                if is_symbolic_base_font(base_font) {
+                    FontEncoding::Unsupported(base_font.unwrap_or("symbolic").to_string())
+                } else if matches!(subtype, Some("Type3")) {
+                    FontEncoding::Unsupported("Type3".to_string())
+                } else {
+                    FontEncoding::Simple {
+                        base: Some(BaseEncoding::Standard),
+                        differences: BTreeMap::new(),
+                    }
+                }
+            }
+            Some(_) => FontEncoding::Unsupported("Encoding".to_string()),
+        }
     }
 
     fn page_has_images(&mut self, resources: &BTreeMap<String, PdfVal>) -> bool {
@@ -956,10 +1086,36 @@ fn decode_ascii_hex(input: &[u8]) -> Vec<u8> {
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BaseEncoding {
+    WinAnsi,
+    MacRoman,
+    Standard,
+    PdfDoc,
+}
+
+#[derive(Debug, Clone)]
+enum FontEncoding {
+    Simple {
+        base: Option<BaseEncoding>,
+        differences: BTreeMap<u8, Option<String>>,
+    },
+    UnmappedCid,
+    Unsupported(String),
+}
+
+#[derive(Debug)]
 struct FontInfo {
     to_unicode: Option<ToUnicodeMap>,
-    unmapped_cid: bool,
+    encoding: FontEncoding,
+}
+
+fn is_symbolic_base_font(base_font: Option<&str>) -> bool {
+    let Some(raw) = base_font else {
+        return false;
+    };
+    let name = raw.rsplit_once('+').map_or(raw, |(_, rest)| rest);
+    matches!(name, "Symbol" | "ZapfDingbats")
 }
 
 #[derive(Debug, Default)]
@@ -1191,210 +1347,920 @@ fn decode_utf16be_raw(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-struct ContentExtraction {
-    text: String,
+struct PageExtractCtx {
+    page_num: usize,
+    out: String,
+    has_images: bool,
     used_unmapped_cid: bool,
+    unsupported_encodings: BTreeSet<String>,
+    used_unmapped_glyphs: bool,
+    had_skipped_or_unsupported_stream: bool,
+    notes: Vec<String>,
+    active_forms: BTreeSet<u32>,
+    form_invocations: usize,
 }
 
-/// Extract text from a decoded PDF content stream (`BT`..`ET`, `Tj`, `TJ`, `'`, `"`, positioning).
-fn extract_content_text(
-    stream: &[u8],
-    fonts: &BTreeMap<String, FontInfo>,
-    work: &mut u64,
-) -> ContentExtraction {
-    let mut parser = Parser::new(stream, 0);
-    let mut operands: Vec<PdfVal> = Vec::new();
-    let mut in_text = false;
-    let mut current_font: Option<String> = None;
-    let mut out = String::new();
-    let mut used_unmapped_cid = false;
-    let mut last_tm_y: Option<f64> = None;
+impl PdfDoc<'_> {
+    /// Extract text from a decoded PDF content stream (`BT`..`ET`, `Tj`, `TJ`, `'`, `"`,
+    /// positioning, `q`/`Q` graphics state font stack, and `Do` Form/Image XObjects).
+    fn extract_content_stream(
+        &mut self,
+        stream: &[u8],
+        resources: &BTreeMap<String, PdfVal>,
+        fonts: &BTreeMap<String, FontInfo>,
+        initial_font: Option<String>,
+        form_depth: usize,
+        ctx: &mut PageExtractCtx,
+    ) {
+        let mut parser = Parser::new(stream, 0);
+        let mut operands: Vec<PdfVal> = Vec::new();
+        let mut in_text = false;
+        let mut current_font: Option<String> = initial_font;
+        let mut font_stack: Vec<Option<String>> = Vec::new();
+        let mut gstate_overflow = 0usize;
+        let mut last_tm_y: Option<f64> = None;
 
-    while parser.pos < stream.len() && *work < MAX_WORK {
-        parser.skip_ws();
-        if parser.pos >= stream.len() {
-            break;
-        }
-        *work = work.saturating_add(15);
+        while parser.pos < stream.len() && self.work < MAX_WORK {
+            parser.skip_ws();
+            if parser.pos >= stream.len() {
+                break;
+            }
+            self.charge(15);
 
-        let b = stream[parser.pos];
-        // Check whether next token is an operator (keyword) vs operand value.
-        if is_operator_start(b) {
-            let op = parser.read_keyword();
-            match op.as_str() {
-                "BT" => {
-                    in_text = true;
-                    last_tm_y = None;
-                    operands.clear();
-                }
-                "ET" => {
-                    if in_text && !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    in_text = false;
-                    operands.clear();
-                }
-                "Tf" => {
-                    if let Some(PdfVal::Name(font_name)) =
-                        operands.iter().rev().find(|v| matches!(v, PdfVal::Name(_)))
-                    {
-                        current_font = Some(font_name.clone());
-                    }
-                    operands.clear();
-                }
-                "T*" => {
-                    if in_text && !out.is_empty() && !out.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    operands.clear();
-                }
-                "Td" | "TD" => {
-                    if in_text && operands.len() >= 2 {
-                        let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
-                        let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
-                        if ty.abs() > 0.5 {
-                            if !out.is_empty() && !out.ends_with('\n') {
-                                out.push('\n');
-                            }
-                        } else if tx.abs() > 0.5 && needs_space(&out) {
-                            out.push(' ');
+            let b = stream[parser.pos];
+            // Check whether next token is an operator (keyword) vs operand value.
+            if is_operator_start(b) {
+                let op = parser.read_keyword();
+                match op.as_str() {
+                    "q" => {
+                        if font_stack.len() < MAX_GSTATE_DEPTH {
+                            font_stack.push(current_font.clone());
+                        } else {
+                            gstate_overflow += 1;
                         }
+                        operands.clear();
                     }
-                    operands.clear();
-                }
-                "Tm" => {
-                    if in_text && operands.len() >= 6 {
-                        let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
-                        if let Some(prev_y) = last_tm_y
-                            && (ty - prev_y).abs() > 0.5
-                            && !out.is_empty()
-                            && !out.ends_with('\n')
+                    "Q" => {
+                        if gstate_overflow > 0 {
+                            gstate_overflow -= 1;
+                        } else if let Some(saved_font) = font_stack.pop() {
+                            current_font = saved_font;
+                        }
+                        operands.clear();
+                    }
+                    "Do" => {
+                        if let Some(PdfVal::Name(xobj_name)) =
+                            operands.iter().rev().find(|v| matches!(v, PdfVal::Name(_)))
                         {
-                            out.push('\n');
-                        }
-                        last_tm_y = Some(ty);
-                    }
-                    operands.clear();
-                }
-                "Tj" => {
-                    if in_text && let Some(PdfVal::Str(raw)) = operands.pop() {
-                        append_decoded_text(
-                            &mut out,
-                            &raw,
-                            current_font.as_deref(),
-                            fonts,
-                            &mut used_unmapped_cid,
-                        );
-                    }
-                    operands.clear();
-                }
-                "'" => {
-                    if in_text {
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        if let Some(PdfVal::Str(raw)) = operands.pop() {
-                            append_decoded_text(
-                                &mut out,
-                                &raw,
-                                current_font.as_deref(),
+                            let xobj_name = xobj_name.clone();
+                            self.invoke_xobject(
+                                &xobj_name,
+                                resources,
                                 fonts,
-                                &mut used_unmapped_cid,
+                                &current_font,
+                                form_depth,
+                                ctx,
                             );
                         }
+                        operands.clear();
                     }
-                    operands.clear();
-                }
-                "\"" => {
-                    if in_text {
-                        if !out.is_empty() && !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        if let Some(PdfVal::Str(raw)) = operands.pop() {
-                            append_decoded_text(
-                                &mut out,
-                                &raw,
-                                current_font.as_deref(),
-                                fonts,
-                                &mut used_unmapped_cid,
-                            );
-                        }
+                    "BT" => {
+                        in_text = true;
+                        last_tm_y = None;
+                        operands.clear();
                     }
-                    operands.clear();
-                }
-                "TJ" => {
-                    if in_text && let Some(PdfVal::Array(items)) = operands.pop() {
-                        for item in items {
-                            match item {
-                                PdfVal::Str(raw) => {
-                                    append_decoded_text(
-                                        &mut out,
-                                        &raw,
-                                        current_font.as_deref(),
-                                        fonts,
-                                        &mut used_unmapped_cid,
-                                    );
+                    "ET" => {
+                        if in_text && !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+                            ctx.out.push('\n');
+                        }
+                        in_text = false;
+                        operands.clear();
+                    }
+                    "Tf" => {
+                        if let Some(PdfVal::Name(font_name)) =
+                            operands.iter().rev().find(|v| matches!(v, PdfVal::Name(_)))
+                        {
+                            current_font = Some(font_name.clone());
+                        }
+                        operands.clear();
+                    }
+                    "T*" => {
+                        if in_text && !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+                            ctx.out.push('\n');
+                        }
+                        operands.clear();
+                    }
+                    "Td" | "TD" => {
+                        if in_text && operands.len() >= 2 {
+                            let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
+                            let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
+                            if ty.abs() > 0.5 {
+                                if !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+                                    ctx.out.push('\n');
                                 }
-                                PdfVal::Int(adj) if adj < -120 && needs_space(&out) => {
-                                    out.push(' ');
-                                }
-                                PdfVal::Real(adj) if adj < -120.0 && needs_space(&out) => {
-                                    out.push(' ');
-                                }
-                                _ => {}
+                            } else if tx.abs() > 0.5 && needs_space(&ctx.out) {
+                                ctx.out.push(' ');
                             }
                         }
+                        operands.clear();
                     }
-                    operands.clear();
+                    "Tm" => {
+                        if in_text && operands.len() >= 6 {
+                            let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
+                            if let Some(prev_y) = last_tm_y
+                                && (ty - prev_y).abs() > 0.5
+                                && !ctx.out.is_empty()
+                                && !ctx.out.ends_with('\n')
+                            {
+                                ctx.out.push('\n');
+                            }
+                            last_tm_y = Some(ty);
+                        }
+                        operands.clear();
+                    }
+                    "Tj" => {
+                        if in_text && let Some(PdfVal::Str(raw)) = operands.pop() {
+                            append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                        }
+                        operands.clear();
+                    }
+                    "'" => {
+                        if in_text {
+                            if !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+                                ctx.out.push('\n');
+                            }
+                            if let Some(PdfVal::Str(raw)) = operands.pop() {
+                                append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                            }
+                        }
+                        operands.clear();
+                    }
+                    "\"" => {
+                        if in_text {
+                            if !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+                                ctx.out.push('\n');
+                            }
+                            if let Some(PdfVal::Str(raw)) = operands.pop() {
+                                append_decoded_text(&raw, current_font.as_deref(), fonts, ctx);
+                            }
+                        }
+                        operands.clear();
+                    }
+                    "TJ" => {
+                        if in_text && let Some(PdfVal::Array(items)) = operands.pop() {
+                            for item in items {
+                                match item {
+                                    PdfVal::Str(raw) => {
+                                        append_decoded_text(
+                                            &raw,
+                                            current_font.as_deref(),
+                                            fonts,
+                                            ctx,
+                                        );
+                                    }
+                                    PdfVal::Int(adj) if adj < -120 && needs_space(&ctx.out) => {
+                                        ctx.out.push(' ');
+                                    }
+                                    PdfVal::Real(adj) if adj < -120.0 && needs_space(&ctx.out) => {
+                                        ctx.out.push(' ');
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        operands.clear();
+                    }
+                    "BI" => {
+                        // Inline image: skip until `EI` delimiter to avoid misinterpreting binary bytes.
+                        skip_inline_image(&mut parser);
+                        operands.clear();
+                    }
+                    _ => {
+                        operands.clear();
+                    }
                 }
-                "BI" => {
-                    // Inline image: skip until `EI` delimiter to avoid misinterpreting binary bytes.
-                    skip_inline_image(&mut parser);
-                    operands.clear();
-                }
-                _ => {
-                    operands.clear();
-                }
+                continue;
             }
-            continue;
-        }
 
-        if let Some(val) = parser.parse_value(0) {
-            if operands.len() < 64 {
-                operands.push(val);
+            if let Some(val) = parser.parse_value(0) {
+                if operands.len() < 64 {
+                    operands.push(val);
+                }
+            } else {
+                parser.pos += 1;
             }
-        } else {
-            parser.pos += 1;
         }
     }
 
-    let cleaned = normalize_extracted_text(&out);
-    ContentExtraction {
-        text: cleaned,
-        used_unmapped_cid,
+    fn invoke_xobject(
+        &mut self,
+        xobj_name: &str,
+        resources: &BTreeMap<String, PdfVal>,
+        parent_fonts: &BTreeMap<String, FontInfo>,
+        parent_font: &Option<String>,
+        form_depth: usize,
+        ctx: &mut PageExtractCtx,
+    ) {
+        let Some(xobjs) = self.resolve_dict_entry(resources, "XObject") else {
+            return;
+        };
+        let Some(entry) = xobjs.get(xobj_name).cloned() else {
+            return;
+        };
+        let Some((obj_id, resolved)) = self.resolve_with_id(&entry) else {
+            return;
+        };
+        let Some(dict) = resolved.as_dict() else {
+            return;
+        };
+        match dict.get("Subtype").and_then(PdfVal::as_name) {
+            Some("Image") => {
+                ctx.has_images = true;
+            }
+            Some("Form") => {
+                let PdfVal::Stream { dict, start, end } = resolved else {
+                    return;
+                };
+                if let Some(id) = obj_id
+                    && !ctx.active_forms.insert(id)
+                {
+                    ctx.had_skipped_or_unsupported_stream = true;
+                    ctx.notes.push(format!(
+                        "page {} skipped recursive Form XObject /{xobj_name}",
+                        ctx.page_num
+                    ));
+                    return;
+                }
+                self.extract_form_xobject(
+                    xobj_name,
+                    &dict,
+                    start,
+                    end,
+                    resources,
+                    parent_fonts,
+                    parent_font,
+                    form_depth,
+                    ctx,
+                );
+                if let Some(id) = obj_id {
+                    ctx.active_forms.remove(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_form_xobject(
+        &mut self,
+        xobj_name: &str,
+        dict: &BTreeMap<String, PdfVal>,
+        start: usize,
+        end: usize,
+        parent_resources: &BTreeMap<String, PdfVal>,
+        parent_fonts: &BTreeMap<String, FontInfo>,
+        parent_font: &Option<String>,
+        form_depth: usize,
+        ctx: &mut PageExtractCtx,
+    ) {
+        if form_depth >= MAX_FORM_DEPTH {
+            ctx.had_skipped_or_unsupported_stream = true;
+            ctx.notes.push(format!(
+                "page {} skipped nested Form XObject /{xobj_name} beyond depth limit",
+                ctx.page_num
+            ));
+            return;
+        }
+        if ctx.form_invocations >= MAX_FORMS_PER_PAGE {
+            ctx.had_skipped_or_unsupported_stream = true;
+            ctx.notes.push(format!(
+                "page {} stopped expanding Form XObjects at limit ({MAX_FORMS_PER_PAGE})",
+                ctx.page_num
+            ));
+            return;
+        }
+        if self.work >= MAX_WORK {
+            ctx.had_skipped_or_unsupported_stream = true;
+            ctx.notes.push("stopped early at guest work budget".into());
+            return;
+        }
+        ctx.form_invocations += 1;
+
+        let decoded = match self.decode_stream(dict, start, end) {
+            Ok(bytes) => bytes,
+            Err(StreamError::UnsupportedFilter(name)) => {
+                ctx.had_skipped_or_unsupported_stream = true;
+                ctx.notes.push(format!(
+                    "page {} Form XObject /{xobj_name} uses unsupported stream compression/filter /{name}",
+                    ctx.page_num
+                ));
+                return;
+            }
+            Err(StreamError::UnsupportedPredictor(pred)) => {
+                ctx.had_skipped_or_unsupported_stream = true;
+                ctx.notes.push(format!(
+                    "page {} Form XObject /{xobj_name} uses unsupported FlateDecode predictor {pred}",
+                    ctx.page_num
+                ));
+                return;
+            }
+            Err(StreamError::TooLarge) => {
+                ctx.had_skipped_or_unsupported_stream = true;
+                ctx.notes.push(format!(
+                    "page {} Form XObject /{xobj_name} exceeds viewer decompression limit",
+                    ctx.page_num
+                ));
+                return;
+            }
+            Err(StreamError::Corrupt(reason)) => {
+                ctx.had_skipped_or_unsupported_stream = true;
+                ctx.notes.push(format!(
+                    "page {} Form XObject /{xobj_name} could not be decoded: {reason}",
+                    ctx.page_num
+                ));
+                return;
+            }
+        };
+
+        let added_sep = if !ctx.out.is_empty() && !ctx.out.ends_with('\n') {
+            ctx.out.push('\n');
+            true
+        } else {
+            false
+        };
+        let len_after_sep = ctx.out.len();
+
+        if let Some(form_res) = self.resolve_dict_entry(dict, "Resources") {
+            let (form_fonts, font_notes) = self.load_page_fonts(ctx.page_num, &form_res);
+            ctx.notes.extend(font_notes);
+            if self.page_has_images(&form_res) {
+                ctx.has_images = true;
+            }
+            self.extract_content_stream(
+                &decoded,
+                &form_res,
+                &form_fonts,
+                None,
+                form_depth + 1,
+                ctx,
+            );
+        } else {
+            self.extract_content_stream(
+                &decoded,
+                parent_resources,
+                parent_fonts,
+                parent_font.clone(),
+                form_depth + 1,
+                ctx,
+            );
+        }
+
+        if added_sep && ctx.out.len() == len_after_sep {
+            ctx.out.pop();
+        }
     }
 }
 
 fn append_decoded_text(
-    out: &mut String,
     raw: &[u8],
     font_name: Option<&str>,
     fonts: &BTreeMap<String, FontInfo>,
-    used_unmapped_cid: &mut bool,
+    ctx: &mut PageExtractCtx,
 ) {
     if let Some(name) = font_name
         && let Some(font) = fonts.get(name)
     {
         if let Some(map) = &font.to_unicode {
-            out.push_str(&map.decode(raw));
+            ctx.out.push_str(&map.decode(raw));
             return;
         }
-        if font.unmapped_cid {
-            *used_unmapped_cid = true;
-            return;
+        match &font.encoding {
+            FontEncoding::Simple { base, differences } => {
+                if decode_simple_bytes(raw, *base, differences, &mut ctx.out) {
+                    ctx.used_unmapped_glyphs = true;
+                }
+            }
+            FontEncoding::UnmappedCid => {
+                ctx.used_unmapped_cid = true;
+            }
+            FontEncoding::Unsupported(enc) => {
+                ctx.unsupported_encodings.insert(enc.clone());
+            }
+        }
+        return;
+    }
+
+    // Fallback when a content stream references a font not present in `/Resources /Font`:
+    // decode printable StandardEncoding characters rather than PDFDocEncoding metadata bytes.
+    let empty_diffs = BTreeMap::new();
+    if decode_simple_bytes(
+        raw,
+        Some(BaseEncoding::Standard),
+        &empty_diffs,
+        &mut ctx.out,
+    ) {
+        ctx.used_unmapped_glyphs = true;
+    }
+}
+
+fn decode_simple_bytes(
+    raw: &[u8],
+    base: Option<BaseEncoding>,
+    differences: &BTreeMap<u8, Option<String>>,
+    out: &mut String,
+) -> bool {
+    let mut unmapped = false;
+    for &b in raw {
+        if let Some(override_val) = differences.get(&b) {
+            match override_val {
+                Some(text) => out.push_str(text),
+                None => unmapped = true,
+            }
+            continue;
+        }
+        if let Some(base_enc) = base {
+            if let Some(ch) = decode_base_encoding_byte(base_enc, b) {
+                out.push(ch);
+            } else if matches!(b, 0x09 | 0x0A | 0x0D) {
+                out.push(char::from(b));
+            } else if b >= 0x20 {
+                unmapped = true;
+            }
+        } else if matches!(b, 0x09 | 0x0A | 0x0D) {
+            out.push(char::from(b));
+        } else {
+            unmapped = true;
         }
     }
-    out.push_str(&decode_pdf_text_string(raw));
+    unmapped
+}
+
+fn decode_base_encoding_byte(base: BaseEncoding, b: u8) -> Option<char> {
+    match base {
+        BaseEncoding::WinAnsi => win_ansi_char(b),
+        BaseEncoding::MacRoman => mac_roman_char(b),
+        BaseEncoding::Standard => standard_encoding_char(b),
+        BaseEncoding::PdfDoc => match b {
+            0x20..=0x7E => Some(char::from(b)),
+            0x80..=0xFF => pdf_doc_encoding_char(b),
+            _ => None,
+        },
+    }
+}
+
+/// ISO 32000-1 Annex D.2 WinAnsiEncoding (Windows-1252).
+fn win_ansi_char(b: u8) -> Option<char> {
+    match b {
+        0x20..=0x7E => Some(char::from(b)),
+        0x80 => Some('\u{20AC}'), // Euro
+        0x82 => Some('\u{201A}'), // quotesinglbase
+        0x83 => Some('\u{0192}'), // florin
+        0x84 => Some('\u{201E}'), // quotedblbase
+        0x85 => Some('\u{2026}'), // ellipsis
+        0x86 => Some('\u{2020}'), // dagger
+        0x87 => Some('\u{2021}'), // daggerdbl
+        0x88 => Some('\u{02C6}'), // circumflex
+        0x89 => Some('\u{2030}'), // perthousand
+        0x8A => Some('\u{0160}'), // Scaron
+        0x8B => Some('\u{2039}'), // guilsinglleft
+        0x8C => Some('\u{0152}'), // OE
+        0x8E => Some('\u{017D}'), // Zcaron
+        0x91 => Some('\u{2018}'), // quoteleft
+        0x92 => Some('\u{2019}'), // quoteright
+        0x93 => Some('\u{201C}'), // quotedblleft
+        0x94 => Some('\u{201D}'), // quotedblright
+        0x95 => Some('\u{2022}'), // bullet
+        0x96 => Some('\u{2013}'), // endash
+        0x97 => Some('\u{2014}'), // emdash
+        0x98 => Some('\u{02DC}'), // tilde
+        0x99 => Some('\u{2122}'), // trademark
+        0x9A => Some('\u{0161}'), // scaron
+        0x9B => Some('\u{203A}'), // guilsinglright
+        0x9C => Some('\u{0153}'), // oe
+        0x9E => Some('\u{017E}'), // zcaron
+        0x9F => Some('\u{0178}'), // Ydieresis
+        0xA0..=0xFF => Some(char::from(b)),
+        _ => None,
+    }
+}
+
+/// ISO 32000-1 Annex D.2 MacRomanEncoding.
+fn mac_roman_char(b: u8) -> Option<char> {
+    if (0x20..=0x7E).contains(&b) {
+        return Some(char::from(b));
+    }
+    match b {
+        0x80 => Some('\u{00C4}'), // Adieresis
+        0x81 => Some('\u{00C5}'), // Aring
+        0x82 => Some('\u{00C7}'), // Ccedilla
+        0x83 => Some('\u{00C9}'), // Eacute
+        0x84 => Some('\u{00D1}'), // Ntilde
+        0x85 => Some('\u{00D6}'), // Odieresis
+        0x86 => Some('\u{00DC}'), // Udieresis
+        0x87 => Some('\u{00E1}'), // aacute
+        0x88 => Some('\u{00E0}'), // agrave
+        0x89 => Some('\u{00E2}'), // acircumflex
+        0x8A => Some('\u{00E4}'), // adieresis
+        0x8B => Some('\u{00E3}'), // atilde
+        0x8C => Some('\u{00E5}'), // aring
+        0x8D => Some('\u{00E7}'), // ccedilla
+        0x8E => Some('\u{00E9}'), // eacute
+        0x8F => Some('\u{00E8}'), // egrave
+        0x90 => Some('\u{00EA}'), // ecircumflex
+        0x91 => Some('\u{00EB}'), // edieresis
+        0x92 => Some('\u{00ED}'), // iacute
+        0x93 => Some('\u{00EC}'), // igrave
+        0x94 => Some('\u{00EE}'), // icircumflex
+        0x95 => Some('\u{00EF}'), // idieresis
+        0x96 => Some('\u{00F1}'), // ntilde
+        0x97 => Some('\u{00F3}'), // oacute
+        0x98 => Some('\u{00F2}'), // ograve
+        0x99 => Some('\u{00F4}'), // ocircumflex
+        0x9A => Some('\u{00F6}'), // odieresis
+        0x9B => Some('\u{00F5}'), // otilde
+        0x9C => Some('\u{00FA}'), // uacute
+        0x9D => Some('\u{00F9}'), // ugrave
+        0x9E => Some('\u{00FB}'), // ucircumflex
+        0x9F => Some('\u{00FC}'), // udieresis
+        0xA0 => Some('\u{2020}'), // dagger
+        0xA1 => Some('\u{00B0}'), // degree
+        0xA2 => Some('\u{00A2}'), // cent
+        0xA3 => Some('\u{00A3}'), // sterling
+        0xA4 => Some('\u{00A7}'), // section
+        0xA5 => Some('\u{2022}'), // bullet
+        0xA6 => Some('\u{00B6}'), // paragraph
+        0xA7 => Some('\u{00DF}'), // germandbls
+        0xA8 => Some('\u{00AE}'), // registered
+        0xA9 => Some('\u{00A9}'), // copyright
+        0xAA => Some('\u{2122}'), // trademark
+        0xAB => Some('\u{00B4}'), // acute
+        0xAC => Some('\u{00A8}'), // dieresis
+        0xAE => Some('\u{00C6}'), // AE
+        0xAF => Some('\u{00D8}'), // Oslash
+        0xB1 => Some('\u{00B1}'), // plusminus
+        0xB4 => Some('\u{00A5}'), // yen
+        0xB5 => Some('\u{00B5}'), // mu
+        0xBB => Some('\u{00AA}'), // ordfeminine
+        0xBC => Some('\u{00BA}'), // ordmasculine
+        0xBE => Some('\u{00E6}'), // ae
+        0xBF => Some('\u{00F8}'), // oslash
+        0xC0 => Some('\u{00BF}'), // questiondown
+        0xC1 => Some('\u{00A1}'), // exclamdown
+        0xC2 => Some('\u{00AC}'), // logicalnot
+        0xC4 => Some('\u{0192}'), // florin
+        0xC7 => Some('\u{00AB}'), // guillemotleft
+        0xC8 => Some('\u{00BB}'), // guillemotright
+        0xC9 => Some('\u{2026}'), // ellipsis
+        0xCA => Some('\u{00A0}'), // nbspace
+        0xCB => Some('\u{00C0}'), // Agrave
+        0xCC => Some('\u{00C3}'), // Atilde
+        0xCD => Some('\u{00D5}'), // Otilde
+        0xCE => Some('\u{0152}'), // OE
+        0xCF => Some('\u{0153}'), // oe
+        0xD0 => Some('\u{2013}'), // endash
+        0xD1 => Some('\u{2014}'), // emdash
+        0xD2 => Some('\u{201C}'), // quotedblleft
+        0xD3 => Some('\u{201D}'), // quotedblright
+        0xD4 => Some('\u{2018}'), // quoteleft
+        0xD5 => Some('\u{2019}'), // quoteright
+        0xD6 => Some('\u{00F7}'), // divide
+        0xD8 => Some('\u{00FF}'), // ydieresis
+        0xD9 => Some('\u{0178}'), // Ydieresis
+        0xDA => Some('\u{2044}'), // fraction
+        0xDB => Some('\u{00A4}'), // currency (ISO 32000-1 Table D.2)
+        0xDC => Some('\u{2039}'), // guilsinglleft
+        0xDD => Some('\u{203A}'), // guilsinglright
+        0xDE => Some('\u{FB01}'), // fi
+        0xDF => Some('\u{FB02}'), // fl
+        0xE0 => Some('\u{2021}'), // daggerdbl
+        0xE1 => Some('\u{00B7}'), // periodcentered
+        0xE2 => Some('\u{201A}'), // quotesinglbase
+        0xE3 => Some('\u{201E}'), // quotedblbase
+        0xE4 => Some('\u{2030}'), // perthousand
+        0xE5 => Some('\u{00C2}'), // Acircumflex
+        0xE6 => Some('\u{00CA}'), // Ecircumflex
+        0xE7 => Some('\u{00C1}'), // Aacute
+        0xE8 => Some('\u{00CB}'), // Edieresis
+        0xE9 => Some('\u{00C8}'), // Egrave
+        0xEA => Some('\u{00CD}'), // Iacute
+        0xEB => Some('\u{00CE}'), // Icircumflex
+        0xEC => Some('\u{00CF}'), // Idieresis
+        0xED => Some('\u{00CC}'), // Igrave
+        0xEE => Some('\u{00D3}'), // Oacute
+        0xEF => Some('\u{00D4}'), // Ocircumflex
+        0xF1 => Some('\u{00D2}'), // Ograve
+        0xF2 => Some('\u{00DA}'), // Uacute
+        0xF3 => Some('\u{00DB}'), // Ucircumflex
+        0xF4 => Some('\u{00D9}'), // Ugrave
+        0xF5 => Some('\u{0131}'), // dotlessi
+        0xF6 => Some('\u{02C6}'), // circumflex
+        0xF7 => Some('\u{02DC}'), // tilde
+        0xF8 => Some('\u{00AF}'), // macron
+        0xF9 => Some('\u{02D8}'), // breve
+        0xFA => Some('\u{02D9}'), // dotaccent
+        0xFB => Some('\u{02DA}'), // ring
+        0xFC => Some('\u{00B8}'), // cedilla
+        0xFD => Some('\u{02DD}'), // hungarumlaut
+        0xFE => Some('\u{02DB}'), // ogonek
+        0xFF => Some('\u{02C7}'), // caron
+        _ => None,
+    }
+}
+
+/// ISO 32000-1 Annex D.2 StandardEncoding.
+fn standard_encoding_char(b: u8) -> Option<char> {
+    match b {
+        0x27 => Some('\u{2019}'), // quoteright
+        0x60 => Some('\u{2018}'), // quoteleft
+        0x20..=0x7E => Some(char::from(b)),
+        0xA1 => Some('\u{00A1}'), // exclamdown
+        0xA2 => Some('\u{00A2}'), // cent
+        0xA3 => Some('\u{00A3}'), // sterling
+        0xA4 => Some('\u{2044}'), // fraction
+        0xA5 => Some('\u{00A5}'), // yen
+        0xA6 => Some('\u{0192}'), // florin
+        0xA7 => Some('\u{00A7}'), // section
+        0xA8 => Some('\u{00A4}'), // currency
+        0xA9 => Some('\''),       // quotesingle
+        0xAA => Some('\u{201C}'), // quotedblleft
+        0xAB => Some('\u{00AB}'), // guillemotleft
+        0xAC => Some('\u{2039}'), // guilsinglleft
+        0xAD => Some('\u{203A}'), // guilsinglright
+        0xAE => Some('\u{FB01}'), // fi
+        0xAF => Some('\u{FB02}'), // fl
+        0xB1 => Some('\u{2013}'), // endash
+        0xB2 => Some('\u{2020}'), // dagger
+        0xB3 => Some('\u{2021}'), // daggerdbl
+        0xB4 => Some('\u{00B7}'), // periodcentered
+        0xB6 => Some('\u{00B6}'), // paragraph
+        0xB7 => Some('\u{2022}'), // bullet
+        0xB8 => Some('\u{201A}'), // quotesinglbase
+        0xB9 => Some('\u{201E}'), // quotedblbase
+        0xBA => Some('\u{201D}'), // quotedblright
+        0xBB => Some('\u{00BB}'), // guillemotright
+        0xBC => Some('\u{2026}'), // ellipsis
+        0xBD => Some('\u{2030}'), // perthousand
+        0xBF => Some('\u{00BF}'), // questiondown
+        0xC1 => Some('`'),        // grave
+        0xC2 => Some('\u{00B4}'), // acute
+        0xC3 => Some('\u{02C6}'), // circumflex
+        0xC4 => Some('\u{02DC}'), // tilde
+        0xC5 => Some('\u{00AF}'), // macron
+        0xC6 => Some('\u{02D8}'), // breve
+        0xC7 => Some('\u{02D9}'), // dotaccent
+        0xC8 => Some('\u{00A8}'), // dieresis
+        0xCA => Some('\u{02DA}'), // ring
+        0xCB => Some('\u{00B8}'), // cedilla
+        0xCD => Some('\u{02DD}'), // hungarumlaut
+        0xCE => Some('\u{02DB}'), // ogonek
+        0xCF => Some('\u{02C7}'), // caron
+        0xD0 => Some('\u{2014}'), // emdash
+        0xE1 => Some('\u{00C6}'), // AE
+        0xE3 => Some('\u{00AA}'), // ordfeminine
+        0xE8 => Some('\u{0141}'), // Lslash
+        0xE9 => Some('\u{00D8}'), // Oslash
+        0xEA => Some('\u{0152}'), // OE
+        0xEB => Some('\u{00BA}'), // ordmasculine
+        0xF1 => Some('\u{00E6}'), // ae
+        0xF5 => Some('\u{0131}'), // dotlessi
+        0xF8 => Some('\u{0142}'), // lslash
+        0xF9 => Some('\u{00F8}'), // oslash
+        0xFA => Some('\u{0153}'), // oe
+        0xFB => Some('\u{00DF}'), // germandbls
+        _ => None,
+    }
+}
+
+/// Map an Adobe Glyph List / AGLFN glyph name (used in `/Differences`) to Unicode.
+fn glyph_name_to_unicode(raw_name: &str) -> Option<String> {
+    if raw_name == ".notdef" {
+        return Some(String::new());
+    }
+    // Strip AGLFN glyph variant suffix (e.g. `a.sc` -> `a`).
+    let name = raw_name.split('.').next().unwrap_or(raw_name);
+    if name.is_empty() {
+        return None;
+    }
+    // Single ASCII letter (e.g. `A`..`Z`, `a`..`z`).
+    if name.len() == 1 {
+        let b = name.as_bytes()[0];
+        if b.is_ascii_alphabetic() {
+            return Some(char::from(b).to_string());
+        }
+    }
+    // AGLFN `uniXXXX` (one or more 4-hex-digit BMP code points).
+    if let Some(hex) = name.strip_prefix("uni")
+        && !hex.is_empty()
+        && hex.len().is_multiple_of(4)
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        let mut out = String::new();
+        for chunk in hex.as_bytes().as_chunks::<4>().0 {
+            let s = std::str::from_utf8(chunk).ok()?;
+            let code = u32::from_str_radix(s, 16).ok()?;
+            let ch = char::from_u32(code)?;
+            out.push(ch);
+        }
+        return Some(out);
+    }
+    // AGLFN `uXXXX`..`uXXXXXX`.
+    if let Some(hex) = name.strip_prefix('u')
+        && (4..=6).contains(&hex.len())
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+
+    let mapped = match name {
+        "space" => " ",
+        "nbspace" | "nonbreakingspace" => "\u{00A0}",
+        "exclam" => "!",
+        "quotedbl" => "\"",
+        "numbersign" => "#",
+        "dollar" => "$",
+        "percent" => "%",
+        "ampersand" => "&",
+        "quotesingle" => "'",
+        "parenleft" => "(",
+        "parenright" => ")",
+        "asterisk" => "*",
+        "plus" => "+",
+        "comma" => ",",
+        "hyphen" | "sfthyphen" => "-",
+        "period" => ".",
+        "slash" => "/",
+        "zero" => "0",
+        "one" => "1",
+        "two" => "2",
+        "three" => "3",
+        "four" => "4",
+        "five" => "5",
+        "six" => "6",
+        "seven" => "7",
+        "eight" => "8",
+        "nine" => "9",
+        "colon" => ":",
+        "semicolon" => ";",
+        "less" => "<",
+        "equal" => "=",
+        "greater" => ">",
+        "question" => "?",
+        "at" => "@",
+        "bracketleft" => "[",
+        "backslash" => "\\",
+        "bracketright" => "]",
+        "asciicircum" => "^",
+        "underscore" => "_",
+        "grave" => "`",
+        "braceleft" => "{",
+        "bar" => "|",
+        "braceright" => "}",
+        "asciitilde" => "~",
+        "Euro" => "\u{20AC}",
+        "bullet" => "\u{2022}",
+        "dagger" => "\u{2020}",
+        "daggerdbl" => "\u{2021}",
+        "ellipsis" => "\u{2026}",
+        "emdash" => "\u{2014}",
+        "endash" => "\u{2013}",
+        "florin" => "\u{0192}",
+        "fraction" => "\u{2044}",
+        "guilsinglleft" => "\u{2039}",
+        "guilsinglright" => "\u{203A}",
+        "guillemotleft" => "\u{00AB}",
+        "guillemotright" => "\u{00BB}",
+        "minus" => "\u{2212}",
+        "perthousand" => "\u{2030}",
+        "quotedblbase" => "\u{201E}",
+        "quotedblleft" => "\u{201C}",
+        "quotedblright" => "\u{201D}",
+        "quoteleft" => "\u{2018}",
+        "quoteright" => "\u{2019}",
+        "quotesinglbase" => "\u{201A}",
+        "trademark" => "\u{2122}",
+        "fi" => "\u{FB01}",
+        "fl" => "\u{FB02}",
+        "ff" => "\u{FB00}",
+        "ffi" => "\u{FB03}",
+        "ffl" => "\u{FB04}",
+        "Lslash" => "\u{0141}",
+        "lslash" => "\u{0142}",
+        "OE" => "\u{0152}",
+        "oe" => "\u{0153}",
+        "Scaron" => "\u{0160}",
+        "scaron" => "\u{0161}",
+        "Ydieresis" => "\u{0178}",
+        "Zcaron" => "\u{017D}",
+        "zcaron" => "\u{017E}",
+        "dotlessi" => "\u{0131}",
+        "exclamdown" => "\u{00A1}",
+        "cent" => "\u{00A2}",
+        "sterling" => "\u{00A3}",
+        "currency" => "\u{00A4}",
+        "yen" => "\u{00A5}",
+        "brokenbar" => "\u{00A6}",
+        "section" => "\u{00A7}",
+        "dieresis" => "\u{00A8}",
+        "copyright" => "\u{00A9}",
+        "ordfeminine" => "\u{00AA}",
+        "logicalnot" => "\u{00AC}",
+        "registered" => "\u{00AE}",
+        "macron" => "\u{00AF}",
+        "degree" => "\u{00B0}",
+        "plusminus" => "\u{00B1}",
+        "twosuperior" => "\u{00B2}",
+        "threesuperior" => "\u{00B3}",
+        "acute" => "\u{00B4}",
+        "mu" => "\u{00B5}",
+        "paragraph" => "\u{00B6}",
+        "periodcentered" => "\u{00B7}",
+        "cedilla" => "\u{00B8}",
+        "onesuperior" => "\u{00B9}",
+        "ordmasculine" => "\u{00BA}",
+        "onequarter" => "\u{00BC}",
+        "onehalf" => "\u{00BD}",
+        "threequarters" => "\u{00BE}",
+        "questiondown" => "\u{00BF}",
+        "Agrave" => "\u{00C0}",
+        "Aacute" => "\u{00C1}",
+        "Acircumflex" => "\u{00C2}",
+        "Atilde" => "\u{00C3}",
+        "Adieresis" => "\u{00C4}",
+        "Aring" => "\u{00C5}",
+        "AE" => "\u{00C6}",
+        "Ccedilla" => "\u{00C7}",
+        "Egrave" => "\u{00C8}",
+        "Eacute" => "\u{00C9}",
+        "Ecircumflex" => "\u{00CA}",
+        "Edieresis" => "\u{00CB}",
+        "Igrave" => "\u{00CC}",
+        "Iacute" => "\u{00CD}",
+        "Icircumflex" => "\u{00CE}",
+        "Idieresis" => "\u{00CF}",
+        "Eth" => "\u{00D0}",
+        "Ntilde" => "\u{00D1}",
+        "Ograve" => "\u{00D2}",
+        "Oacute" => "\u{00D3}",
+        "Ocircumflex" => "\u{00D4}",
+        "Otilde" => "\u{00D5}",
+        "Odieresis" => "\u{00D6}",
+        "multiply" => "\u{00D7}",
+        "Oslash" => "\u{00D8}",
+        "Ugrave" => "\u{00D9}",
+        "Uacute" => "\u{00DA}",
+        "Ucircumflex" => "\u{00DB}",
+        "Udieresis" => "\u{00DC}",
+        "Yacute" => "\u{00DD}",
+        "Thorn" => "\u{00DE}",
+        "germandbls" => "\u{00DF}",
+        "agrave" => "\u{00E0}",
+        "aacute" => "\u{00E1}",
+        "acircumflex" => "\u{00E2}",
+        "atilde" => "\u{00E3}",
+        "adieresis" => "\u{00E4}",
+        "aring" => "\u{00E5}",
+        "ae" => "\u{00E6}",
+        "ccedilla" => "\u{00E7}",
+        "egrave" => "\u{00E8}",
+        "eacute" => "\u{00E9}",
+        "ecircumflex" => "\u{00EA}",
+        "edieresis" => "\u{00EB}",
+        "igrave" => "\u{00EC}",
+        "iacute" => "\u{00ED}",
+        "icircumflex" => "\u{00EE}",
+        "idieresis" => "\u{00EF}",
+        "eth" => "\u{00F0}",
+        "ntilde" => "\u{00F1}",
+        "ograve" => "\u{00F2}",
+        "oacute" => "\u{00F3}",
+        "ocircumflex" => "\u{00F4}",
+        "otilde" => "\u{00F5}",
+        "odieresis" => "\u{00F6}",
+        "divide" => "\u{00F7}",
+        "oslash" => "\u{00F8}",
+        "ugrave" => "\u{00F9}",
+        "uacute" => "\u{00FA}",
+        "ucircumflex" => "\u{00FB}",
+        "udieresis" => "\u{00FC}",
+        "yacute" => "\u{00FD}",
+        "thorn" => "\u{00FE}",
+        "ydieresis" => "\u{00FF}",
+        "circumflex" => "\u{02C6}",
+        "caron" => "\u{02C7}",
+        "breve" => "\u{02D8}",
+        "dotaccent" => "\u{02D9}",
+        "ring" => "\u{02DA}",
+        "ogonek" => "\u{02DB}",
+        "tilde" => "\u{02DC}",
+        "hungarumlaut" => "\u{02DD}",
+        _ => return None,
+    };
+    Some(mapped.to_string())
 }
 
 fn needs_space(out: &str) -> bool {
@@ -1428,7 +2294,7 @@ fn is_operator_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || matches!(b, b'\'' | b'"' | b'*')
 }
 
-/// Decode a PDF string (UTF-16BE with BOM, UTF-8 with BOM, or PDFDocEncoding/Latin-1).
+/// Decode a PDF metadata text string (UTF-16BE with BOM, UTF-8 with BOM, or PDFDocEncoding).
 fn decode_pdf_text_string(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return decode_utf16be_raw(&bytes[2..]);
@@ -1441,48 +2307,53 @@ fn decode_pdf_text_string(bytes: &[u8]) -> String {
         match b {
             0x09 | 0x0A | 0x0D => out.push(char::from(b)),
             0x20..=0x7E => out.push(char::from(b)),
-            0x80..=0xFF => out.push(pdf_doc_encoding_char(b)),
+            0x80..=0xFF => {
+                if let Some(ch) = pdf_doc_encoding_char(b) {
+                    out.push(ch);
+                }
+            }
             _ => {}
         }
     }
     out
 }
 
-fn pdf_doc_encoding_char(b: u8) -> char {
+fn pdf_doc_encoding_char(b: u8) -> Option<char> {
     match b {
-        0x80 => '\u{2022}', // bullet
-        0x81 => '\u{2020}', // dagger
-        0x82 => '\u{2021}', // double dagger
-        0x83 => '\u{2026}', // ellipsis
-        0x84 => '\u{2014}', // em dash
-        0x85 => '\u{2013}', // en dash
-        0x86 => '\u{0192}',
-        0x87 => '\u{2044}',
-        0x88 => '\u{2039}',
-        0x89 => '\u{203A}',
-        0x8A => '\u{2212}',
-        0x8B => '\u{2030}',
-        0x8C => '\u{201E}',
-        0x8D => '\u{201C}',
-        0x8E => '\u{201D}',
-        0x8F => '\u{2018}',
-        0x90 => '\u{2019}',
-        0x91 => '\u{201A}',
-        0x92 => '\u{2122}',
-        0x93 => '\u{FB01}',
-        0x94 => '\u{FB02}',
-        0x95 => '\u{0141}',
-        0x96 => '\u{0152}',
-        0x97 => '\u{0160}',
-        0x98 => '\u{0178}',
-        0x99 => '\u{017D}',
-        0x9A => '\u{0131}',
-        0x9B => '\u{0142}',
-        0x9C => '\u{0153}',
-        0x9D => '\u{0161}',
-        0x9E => '\u{017E}',
-        0xA0 => '\u{20AC}',
-        other => char::from(other),
+        0x80 => Some('\u{2022}'), // bullet
+        0x81 => Some('\u{2020}'), // dagger
+        0x82 => Some('\u{2021}'), // double dagger
+        0x83 => Some('\u{2026}'), // ellipsis
+        0x84 => Some('\u{2014}'), // em dash
+        0x85 => Some('\u{2013}'), // en dash
+        0x86 => Some('\u{0192}'),
+        0x87 => Some('\u{2044}'),
+        0x88 => Some('\u{2039}'),
+        0x89 => Some('\u{203A}'),
+        0x8A => Some('\u{2212}'),
+        0x8B => Some('\u{2030}'),
+        0x8C => Some('\u{201E}'),
+        0x8D => Some('\u{201C}'),
+        0x8E => Some('\u{201D}'),
+        0x8F => Some('\u{2018}'),
+        0x90 => Some('\u{2019}'),
+        0x91 => Some('\u{201A}'),
+        0x92 => Some('\u{2122}'),
+        0x93 => Some('\u{FB01}'),
+        0x94 => Some('\u{FB02}'),
+        0x95 => Some('\u{0141}'),
+        0x96 => Some('\u{0152}'),
+        0x97 => Some('\u{0160}'),
+        0x98 => Some('\u{0178}'),
+        0x99 => Some('\u{017D}'),
+        0x9A => Some('\u{0131}'),
+        0x9B => Some('\u{0142}'),
+        0x9C => Some('\u{0153}'),
+        0x9D => Some('\u{0161}'),
+        0x9E => Some('\u{017E}'),
+        0x9F => None,
+        0xA0 => Some('\u{20AC}'),
+        other => Some(char::from(other)),
     }
 }
 

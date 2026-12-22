@@ -1,13 +1,13 @@
 //! Jupyter notebook (`.ipynb`) parser, reader and outliner.
 #![forbid(unsafe_code)]
 
-use crate::error::ViewerError;
+use crate::{error::ViewerError, host::MAX_DOCUMENT_BYTES};
 use a206_extension_sdk::prefix;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// Maximum raw `.ipynb` file size accepted by the viewer.
-pub const MAX_NOTEBOOK_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum raw `.ipynb` file size accepted by the viewer (matches gateway `ReadFile` cap).
+pub const MAX_NOTEBOOK_BYTES: usize = MAX_DOCUMENT_BYTES;
 pub const DEFAULT_MAX_CELLS: i64 = 30;
 pub const MAX_CELLS_LIMIT: i64 = 200;
 const MAX_CELL_SOURCE_BYTES: usize = 16 * 1024;
@@ -402,7 +402,7 @@ fn format_output(out: &mut Vec<String>, output: &RawOutput) {
                     let bytes = payload_byte_count(mime, payload);
                     out.push(format!("  [text/html: {bytes} bytes omitted]"));
                 } else {
-                    let text = value_as_text(payload);
+                    let text = render_mime_payload(mime, payload);
                     if !text.is_empty() {
                         out.push(format!("  [{mime}]"));
                         push_indented(
@@ -441,7 +441,7 @@ fn format_output(out: &mut Vec<String>, output: &RawOutput) {
 }
 
 fn is_binary_mime(mime: &str) -> bool {
-    let lower = mime.to_ascii_lowercase();
+    let lower = mime_essence(mime);
     lower.starts_with("image/")
         || lower.starts_with("audio/")
         || lower.starts_with("video/")
@@ -449,9 +449,34 @@ fn is_binary_mime(mime: &str) -> bool {
         || lower == "application/octet-stream"
 }
 
+fn is_json_mime(mime: &str) -> bool {
+    let lower = mime_essence(mime);
+    lower == "application/json" || lower.ends_with("+json")
+}
+
+fn mime_essence(mime: &str) -> String {
+    mime.split(';')
+        .next()
+        .unwrap_or(mime)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn render_mime_payload(mime: &str, value: &serde_json::Value) -> String {
+    if is_json_mime(mime) {
+        value.to_string()
+    } else {
+        value_as_text(value)
+    }
+}
+
 fn payload_byte_count(mime: &str, value: &serde_json::Value) -> usize {
+    let lower = mime_essence(mime);
+    if is_json_mime(&lower) {
+        return value.to_string().len();
+    }
     let text = value_as_text(value);
-    if mime.eq_ignore_ascii_case("image/svg+xml") || mime.starts_with("text/") {
+    if lower == "image/svg+xml" || lower.starts_with("text/") {
         return text.len();
     }
     estimate_base64_bytes(&text)
@@ -486,14 +511,17 @@ fn value_as_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Array(items) => {
-            let mut out = String::new();
-            for item in items {
-                match item {
-                    serde_json::Value::String(s) => out.push_str(s),
-                    other => out.push_str(&other.to_string()),
+            if items.iter().all(serde_json::Value::is_string) {
+                let mut out = String::new();
+                for item in items {
+                    if let serde_json::Value::String(s) = item {
+                        out.push_str(s);
+                    }
                 }
+                out
+            } else {
+                value.to_string()
             }
-            out
         }
         serde_json::Value::Null => String::new(),
         other => other.to_string(),

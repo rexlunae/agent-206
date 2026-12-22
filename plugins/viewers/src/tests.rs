@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    host::Host,
+    host::{Host, MAX_DOCUMENT_BYTES},
     notebook,
-    panel::{self, REFRESH_BUTTON},
+    panel::{self, CSV_GLOB, NOTEBOOK_GLOB, PDF_GLOB, REFRESH_BUTTON, TSV_GLOB},
     pdf, table, tools,
 };
 use a206_extension_sdk::{
@@ -246,6 +246,75 @@ fn notebook_rejects_malformed_json_and_missing_cells() {
     assert_eq!(empty_type.code(), "invalid_notebook");
 }
 
+#[test]
+fn notebook_read_preserves_json_structure_for_json_mime_outputs() {
+    let nb = serde_json::to_vec(&serde_json::json!({
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": 1,
+                "source": "display(JSON([1, 2]))",
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "data": {
+                            "text/plain": ["line one\n", "line two"],
+                            "application/json": [1, 2],
+                            "application/vnd.custom+json; charset=utf-8": {
+                                "items": ["alpha", "beta"]
+                            }
+                        }
+                    },
+                    {
+                        "output_type": "display_data",
+                        "data": {
+                            "application/json": ["first", "second"]
+                        }
+                    }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let rendered = notebook::read(
+        "json_outputs.ipynb",
+        &nb,
+        notebook::ReadOptions {
+            start_cell: 0,
+            max_cells: 10,
+            include_outputs: true,
+        },
+    )
+    .unwrap();
+
+    // Multiline text/plain still concatenates lines.
+    assert!(
+        rendered.contains("    line one\n    line two"),
+        "{rendered}"
+    );
+    // application/json arrays preserve valid JSON structure instead of concatenating elements.
+    assert!(
+        rendered.contains("  [application/json]\n    [1,2]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("  [application/json]\n    [\"first\",\"second\"]"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("    12\n"), "{rendered}");
+    assert!(!rendered.contains("    firstsecond"), "{rendered}");
+    // +json vendor MIME types also serialize as JSON.
+    assert!(
+        rendered.contains(
+            "  [application/vnd.custom+json; charset=utf-8]\n    {\"items\":[\"alpha\",\"beta\"]}"
+        ),
+        "{rendered}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Table (CSV / TSV) tests
 // ---------------------------------------------------------------------------
@@ -376,6 +445,183 @@ fn table_rejects_malformed_quotes_and_non_utf8() {
     )
     .unwrap_err();
     assert_eq!(non_utf8.code(), "not_text");
+}
+
+#[test]
+fn table_read_preserves_standalone_cr_and_collapses_crlf_in_quoted_cells() {
+    let csv = concat!(
+        "kind,body\n",
+        "cr,\"first\rsecond\"\n",
+        "lf,\"line1\nline2\"\n",
+        "crlf,\"win1\r\nwin2\"\n",
+        "mixed,\"a\r\r\nb\"\n",
+    );
+    let rendered = table::read(
+        "breaks.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 10,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+
+    assert!(
+        rendered.contains("| 0 | cr | first\\nsecond |"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("| 1 | lf | line1\\nline2 |"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("| 2 | crlf | win1\\nwin2 |"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("win1\\n\\nwin2"),
+        "CRLF must collapse to a single break: {rendered}"
+    );
+    assert!(
+        rendered.contains("| 3 | mixed | a\\n\\nb |"),
+        "standalone CR followed by CRLF should preserve two breaks: {rendered}"
+    );
+}
+
+#[test]
+fn table_read_reaches_rows_across_entire_512kib_csv() {
+    // 10,000 rows fit cleanly under the 512 KiB gateway limit (~320 KiB) and used to
+    // stop at row 2,852 before reaching later continuations.
+    let mut csv = String::from("a,b,c\n");
+    for i in 0..10_000 {
+        csv.push_str(&format!("{i},\"row {i}, quoted\",value_{i}\n"));
+    }
+    assert!(csv.len() <= MAX_DOCUMENT_BYTES);
+
+    let mid = table::read(
+        "big.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 2852,
+            max_rows: 3,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(
+        mid.contains("Rows: 10000 total (showing 2852..2855)"),
+        "{mid}"
+    );
+    assert!(
+        mid.contains("| 2852 | 2852 | row 2852, quoted | value_2852 |"),
+        "{mid}"
+    );
+    assert!(mid.contains("pass start_row=2855 to continue"), "{mid}");
+
+    let tail = table::read(
+        "big.csv",
+        csv.as_bytes(),
+        table::TableOptions {
+            start_row: 9998,
+            max_rows: 10,
+            delimiter: b',',
+        },
+    )
+    .unwrap();
+    assert!(
+        tail.contains("Rows: 10000 total (showing 9998..10000)"),
+        "{tail}"
+    );
+    assert!(
+        tail.contains("| 9999 | 9999 | row 9999, quoted | value_9999 |"),
+        "{tail}"
+    );
+    assert!(!tail.contains("more rows follow"), "{tail}");
+}
+
+#[test]
+fn table_read_distinguishes_unscanned_rows_from_out_of_range_when_truncated() {
+    let mut csv = String::from("a,b\n");
+    for i in 0..200 {
+        csv.push_str(&format!("{i},val_{i}\n"));
+    }
+
+    // Force truncation after a few rows using a tight work budget.
+    let opts_past = table::TableOptions {
+        start_row: 150,
+        max_rows: 5,
+        delimiter: b',',
+    };
+    let parsed_past =
+        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_past, 5_000).unwrap();
+    assert!(parsed_past.scan_truncated);
+    assert!(parsed_past.rows.is_empty());
+    let rendered_past = table::render_table("cut.csv", &parsed_past, opts_past);
+    assert!(
+        rendered_past.contains("was not reached before the scan work limit"),
+        "{rendered_past}"
+    );
+    assert!(
+        !rendered_past.contains("past the last row index"),
+        "{rendered_past}"
+    );
+
+    // When the returned page ends right at the truncation boundary, do not advertise
+    // an unreachable `start_row` continuation.
+    let opts_edge = table::TableOptions {
+        start_row: 0,
+        max_rows: 500,
+        delimiter: b',',
+    };
+    let parsed_edge =
+        table::parse_with_budget("cut.csv", csv.as_bytes(), opts_edge, 5_000).unwrap();
+    assert!(parsed_edge.scan_truncated);
+    let rendered_edge = table::render_table("cut.csv", &parsed_edge, opts_edge);
+    assert!(
+        !rendered_edge.contains("pass start_row="),
+        "{rendered_edge}"
+    );
+    assert!(
+        rendered_edge.contains("scan stopped at work limit"),
+        "{rendered_edge}"
+    );
+}
+
+#[test]
+fn viewers_align_document_size_limits_with_512kib_gateway_cap() {
+    assert_eq!(MAX_DOCUMENT_BYTES, 512 * 1024);
+    assert_eq!(table::MAX_TABLE_BYTES, MAX_DOCUMENT_BYTES);
+    assert_eq!(notebook::MAX_NOTEBOOK_BYTES, MAX_DOCUMENT_BYTES);
+    assert_eq!(pdf::MAX_PDF_BYTES, MAX_DOCUMENT_BYTES);
+
+    let oversize = vec![b'x'; MAX_DOCUMENT_BYTES + 1];
+    let tbl_err = table::parse(
+        "huge.csv",
+        &oversize,
+        table::TableOptions {
+            start_row: 0,
+            max_rows: 5,
+            delimiter: b',',
+        },
+    )
+    .unwrap_err();
+    assert_eq!(tbl_err.code(), "too_large");
+    assert!(tbl_err.to_string().contains("524288"));
+
+    let nb_err = notebook::outline("huge.ipynb", &oversize).unwrap_err();
+    assert_eq!(nb_err.code(), "too_large");
+
+    let pdf_err = pdf::inspect(
+        "huge.pdf",
+        &oversize,
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 1,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(pdf_err.code(), "too_large");
 }
 
 // ---------------------------------------------------------------------------
@@ -665,6 +911,240 @@ fn pdf_rejects_non_pdf_bytes() {
     assert_eq!(err.code(), "invalid_pdf");
 }
 
+#[test]
+fn pdf_read_decodes_winansi_macroman_standard_and_differences_encodings() {
+    let mut b = PdfBuilder::new("1.4");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /FWin 4 0 R /FMac 5 0 R /FStd 6 0 R /FDiff 7 0 R >> >> /Contents 8 0 R >>",
+    );
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    );
+    b.obj(
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>",
+    );
+    b.obj(
+        6,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /StandardEncoding >>",
+    );
+    b.obj(
+        7,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [ 128 /Euro 129 /uni03B1 130 /fi ] >> >>",
+    );
+    // WinAnsi: 0x80='€', 0x95='•', 0xE9='é'
+    // MacRoman: 0x8E='é', 0xA5='•', 0xDB='¤'
+    // Standard: 0xAE='ﬁ', 0xD0='—'
+    // Differences: 0x80='€', 0x81='α', 0x82='ﬁ'
+    b.stream_obj(
+        8,
+        "",
+        b"BT /FWin 12 Tf <8095E9> Tj T* /FMac 12 Tf <8EA5DB> Tj T* /FStd 12 Tf <AED0> Tj T* /FDiff 12 Tf <808182> Tj ET",
+    );
+
+    let inspection = pdf::inspect(
+        "encodings.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 1);
+    assert_eq!(
+        inspection.pages[0].text,
+        "\u{20AC}\u{2022}\u{00E9}\n\u{00E9}\u{2022}\u{00A4}\n\u{FB01}\u{2014}\n\u{20AC}\u{03B1}\u{FB01}"
+    );
+    assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
+}
+
+#[test]
+fn pdf_read_reports_unsupported_simple_font_encoding_honestly() {
+    let mut b = PdfBuilder::new("1.4");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /FBad 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacExpertEncoding >>",
+    );
+    b.stream_obj(5, "", b"BT /FBad 12 Tf <804142> Tj ET");
+
+    let inspection = pdf::inspect(
+        "unsupported_enc.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 0);
+    assert!(inspection.pages[0].text.is_empty());
+    assert!(
+        inspection
+            .notes
+            .iter()
+            .any(|n| n.contains("MacExpertEncoding") && n.contains("unsupported font encoding")),
+        "{:?}",
+        inspection.notes
+    );
+}
+
+#[test]
+fn pdf_read_extracts_text_from_embedded_form_xobjects() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /FmLeft 4 0 R /FmRight 5 0 R >> >> /Contents 8 0 R >>",
+    );
+    // Left embedded page with its own WinAnsi font (0x80 -> Euro).
+    b.stream_obj(
+        4,
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 400] /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>",
+        b"BT /F1 12 Tf (Price: ) Tj <80> Tj (10) Tj ET",
+    );
+    // Right embedded page containing a nested Form XObject (/FmInner).
+    b.stream_obj(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 400] /Resources << /Font << /F2 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> /XObject << /FmInner 6 0 R >> >>",
+        b"BT /F2 12 Tf (Right page) Tj ET /FmInner Do",
+    );
+    // Nested Form XObject inheriting parent resources (no own /Resources).
+    b.stream_obj(
+        6,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+        b"BT /F2 10 Tf (Nested note) Tj ET",
+    );
+    // Outer page only places and draws the two Form XObjects (and reuses /FmLeft).
+    b.stream_obj(
+        8,
+        "",
+        b"q 1 0 0 1 0 0 cm /FmLeft Do Q q 1 0 0 1 300 0 cm /FmRight Do Q",
+    );
+
+    let inspection = pdf::inspect(
+        "forms.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 1);
+    assert_eq!(
+        inspection.pages[0].text,
+        "Price: \u{20AC}10\nRight page\nNested note"
+    );
+    assert!(inspection.notes.is_empty(), "{:?}", inspection.notes);
+}
+
+#[test]
+fn pdf_read_handles_cyclic_form_xobjects_honestly() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /FmA 4 0 R >> >> /Contents 6 0 R >>",
+    );
+    b.stream_obj(
+        4,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmB 5 0 R >> >>",
+        b"/FmB Do",
+    );
+    b.stream_obj(
+        5,
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /FmA 4 0 R >> >>",
+        b"/FmA Do",
+    );
+    b.stream_obj(6, "", b"/FmA Do");
+
+    let inspection = pdf::inspect(
+        "cycle.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert!(
+        inspection
+            .notes
+            .iter()
+            .any(|n| n.contains("skipped recursive Form XObject")),
+        "{:?}",
+        inspection.notes
+    );
+    assert!(
+        !inspection
+            .notes
+            .iter()
+            .any(|n| n.contains("contains no extractable text")),
+        "skipped forms should not be misreported as empty page: {:?}",
+        inspection.notes
+    );
+}
+
+#[test]
+fn pdf_read_restores_font_on_graphics_state_save_restore() {
+    let mut b = PdfBuilder::new("1.5");
+    b.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    b.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    b.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /FA 4 0 R /FB 6 0 R >> >> /Contents 8 0 R >>",
+    );
+    // Font A maps 0x01 -> 'A'
+    b.obj(
+        4,
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 5 0 R >>",
+    );
+    b.stream_obj(5, "", b"beginbfchar\n<0001> <0041>\nendbfchar\n");
+    // Font B maps 0x01 -> 'B'
+    b.obj(
+        6,
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 7 0 R >>",
+    );
+    b.stream_obj(7, "", b"beginbfchar\n<0001> <0042>\nendbfchar\n");
+    // Select FA, save state (q), select FB in a second text object, restore state (Q),
+    // and show <0001> again without a new Tf -> must decode using restored FA ('A')!
+    b.stream_obj(
+        8,
+        "",
+        b"BT /FA 12 Tf <0001> Tj ET q BT /FB 12 Tf <0001> Tj ET Q BT <0001> Tj ET",
+    );
+
+    let inspection = pdf::inspect(
+        "gstate_font.pdf",
+        &b.build(),
+        pdf::PdfOptions {
+            start_page: 1,
+            max_pages: 5,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(inspection.extractable_text_pages, 1);
+    assert_eq!(inspection.pages[0].text, "A\nB\nA");
+}
+
 // ---------------------------------------------------------------------------
 // Panel tests
 // ---------------------------------------------------------------------------
@@ -673,10 +1153,10 @@ fn pdf_rejects_non_pdf_bytes() {
 fn panel_overview_scans_documents_and_validates() {
     let mut host = MemHost::new()
         .with_found(
-            "*.ipynb",
+            NOTEBOOK_GLOB,
             vec![
                 FoundEntry {
-                    path: "notebooks/explore.ipynb".into(),
+                    path: "notebooks/Explore.IPYNB".into(),
                     kind: EntryKind::File,
                 },
                 FoundEntry {
@@ -687,17 +1167,17 @@ fn panel_overview_scans_documents_and_validates() {
             false,
         )
         .with_found(
-            "*.csv",
+            CSV_GLOB,
             vec![FoundEntry {
-                path: "data/sales.csv".into(),
+                path: "data/Sales.CSV".into(),
                 kind: EntryKind::File,
             }],
             true,
         )
         .with_found(
-            "*.pdf",
+            PDF_GLOB,
             vec![FoundEntry {
-                path: "docs/spec.pdf".into(),
+                path: "docs/Spec.PDF".into(),
                 kind: EntryKind::File,
             }],
             false,
@@ -707,6 +1187,10 @@ fn panel_overview_scans_documents_and_validates() {
     view.validate().unwrap();
 
     assert_eq!(host.find_calls.len(), 4);
+    assert_eq!(host.find_calls[0].1, "*.[iI][pP][yY][nN][bB]");
+    assert_eq!(host.find_calls[1].1, "*.[cC][sS][vV]");
+    assert_eq!(host.find_calls[2].1, "*.[tT][sS][vV]");
+    assert_eq!(host.find_calls[3].1, "*.[pP][dD][fF]");
     assert!(view.nodes.iter().any(|n| matches!(
         n,
         Node::Heading { text } if text == "Workspace documents"
@@ -723,7 +1207,7 @@ fn panel_overview_scans_documents_and_validates() {
         n,
         Node::Section { title: Some(t), nodes }
             if t == "Notebooks (.ipynb)"
-            && nodes.contains(&Node::List { items: vec!["notebooks/explore.ipynb".into()] })
+            && nodes.contains(&Node::List { items: vec!["notebooks/Explore.IPYNB".into()] })
     )));
     // Directory entry ending in .ipynb must be filtered out.
     let serialized = format!("{view:?}");
@@ -741,9 +1225,9 @@ fn panel_overview_handles_empty_workspace_refresh_and_denial() {
     )));
 
     let mut populated = MemHost::new().with_found(
-        "*.tsv",
+        TSV_GLOB,
         vec![FoundEntry {
-            path: "a.tsv".into(),
+            path: "a.TSV".into(),
             kind: EntryKind::File,
         }],
         false,

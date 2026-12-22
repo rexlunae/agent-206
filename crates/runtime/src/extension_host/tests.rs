@@ -1385,3 +1385,63 @@ async fn project_skills_follow_the_conversations_current_grant() {
     assert!(listing.contains("notes"));
     assert_eq!(*reads.lock().unwrap(), 2);
 }
+
+#[tokio::test]
+async fn viewers_gateway_read_limit_and_case_insensitive_find_globs() {
+    let (dir, store) = store();
+    let root = dir.path().join("project");
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    // Exact 512 KiB boundary vs 512 KiB + 1.
+    std::fs::write(root.join("at_limit.csv"), vec![b'a'; MAX_FILE as usize]).unwrap();
+    std::fs::write(
+        root.join("over_limit.pdf"),
+        vec![b'x'; MAX_FILE as usize + 1],
+    )
+    .unwrap();
+    // Uppercase and mixed-case extensions must match the viewers panel globs.
+    std::fs::write(root.join("docs/Report.PDF"), b"%PDF-1.4\n").unwrap();
+    std::fs::write(root.join("Data.CSV"), b"a,b\n1,2\n").unwrap();
+    std::fs::write(root.join("Metrics.Tsv"), b"a\tb\n1\t2\n").unwrap();
+    std::fs::write(root.join("Lab.IPYNB"), b"{\"cells\":[]}").unwrap();
+
+    grant(&store, "agent206.viewers", &[Capability::ReadWorkspace]);
+    let mut host = calls_for(
+        "agent206.viewers",
+        &store,
+        Some(root),
+        &[Capability::ReadWorkspace],
+    );
+
+    match host.handle(read("at_limit.csv")).await {
+        HostReply::File(bytes) => assert_eq!(bytes.len(), MAX_FILE as usize),
+        other => panic!("expected 512 KiB file to succeed, got {other:?}"),
+    }
+    assert_eq!(
+        code(host.handle(read("over_limit.pdf")).await),
+        Some(HostErrorCode::TooLarge)
+    );
+
+    for (glob, expected_path) in [
+        ("*.[pP][dD][fF]", "docs/Report.PDF"),
+        ("*.[cC][sS][vV]", "Data.CSV"),
+        ("*.[tT][sS][vV]", "Metrics.Tsv"),
+        ("*.[iI][pP][yY][nN][bB]", "Lab.IPYNB"),
+    ] {
+        let HostReply::Found(found) = host
+            .handle(HostRequest::Find {
+                path: ".".into(),
+                glob: glob.into(),
+                max_results: 50,
+                include_ignored: false,
+            })
+            .await
+        else {
+            panic!("find failed for glob {glob}");
+        };
+        assert!(
+            found.entries.iter().any(|e| e.path == expected_path),
+            "glob {glob} did not match {expected_path}: {:?}",
+            found.entries
+        );
+    }
+}
